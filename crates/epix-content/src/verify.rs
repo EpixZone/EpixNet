@@ -1005,6 +1005,298 @@ pub fn is_valid_relative_path(path: &str) -> bool {
     })
 }
 
+/// One path part the way a data folder opens it, for comparing it with a
+/// plain ASCII name (without case, [`str::eq_ignore_ascii_case`]): without
+/// the code points HFS+ leaves out of a name, an NTFS `:stream` suffix
+/// (`name::$DATA` is `name` itself) or the trailing dots and spaces NTFS
+/// drops. A part with other than ASCII in it is also put in one case the
+/// Unicode way, as a case-insensitive data folder compares names (`ı`
+/// upper-cases to `I`). Plain ASCII parts, nearly all of them, are borrowed:
+/// this runs for every file a manifest lists.
+fn folded_component(component: &str) -> std::borrow::Cow<'_, str> {
+    if component.is_ascii() {
+        return std::borrow::Cow::Borrowed(
+            component
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches([' ', '.']),
+        );
+    }
+    let visible: String = component
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200c}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{206a}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+        })
+        .collect();
+    std::borrow::Cow::Owned(
+        visible
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.'])
+            .chars()
+            .flat_map(char::to_lowercase)
+            .flat_map(char::to_uppercase)
+            .collect(),
+    )
+}
+
+/// Whether a folded name is the NTFS short name `<base>~<digits>`.
+fn is_short_name(folded: &str, base: &str) -> bool {
+    folded
+        .get(..base.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(base))
+        && folded[base.len()..]
+            .strip_prefix('~')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether one path part names a git metadata folder the way git itself
+/// refuses to check one out: `.git` in any case, or a spelling a data folder
+/// opens as `.git`. NTFS drops trailing dots and spaces, reads `.git:stream`
+/// as `.git` and may give `.git` the short name `git~1`; HFS+ leaves some
+/// invisible code points out of a name. A `.git` folder in a xite would make
+/// any git command run inside it obey a config and hooks the xite's author
+/// wrote, so the node never writes, signs or serves one.
+pub fn is_dotgit_component(component: &str) -> bool {
+    let name = folded_component(component);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
+}
+
+/// Whether any part of `path` (split on `/` and `\`) names a git metadata
+/// folder ([`is_dotgit_component`]).
+pub fn has_dotgit_component(path: &str) -> bool {
+    path.split(['/', '\\']).any(is_dotgit_component)
+}
+
+fn is_dothg_name(folded: &str) -> bool {
+    folded.eq_ignore_ascii_case(".hg")
+        || is_short_name(folded, "hg")
+        || is_short_name(folded, "hg8b6c")
+}
+
+/// Whether one path part names a Mercurial metadata folder the way Mercurial
+/// itself refuses one in a checkout: `.hg` in any case, or a spelling a data
+/// folder opens as `.hg` (NTFS trailing dots and spaces, `.hg:stream`, the
+/// short names `hg~N` and `hg8b6c~N`, HFS-ignorable code points).
+pub fn is_dothg_component(component: &str) -> bool {
+    is_dothg_name(&folded_component(component))
+}
+
+/// Whether `path` names a file Mercurial reads as a repository's settings:
+/// `hgrc` or `hgrc-not-shared` (hooks that run commands, extensions that load
+/// code, aliases) or `sharedpath` (another folder whose store, and with
+/// share-safe whose hgrc, the repository uses), directly inside a `.hg`
+/// folder of any spelling ([`is_dothg_component`]). Any hg command run inside
+/// a folder that holds such a `.hg` obeys them. The rest of a `.hg` folder is
+/// a repository's data, which xites keep (Git Epix stores its Mercurial
+/// repositories as `<folder>/.hg/`), and no repository needs these three.
+pub fn has_hg_settings_component(path: &str) -> bool {
+    let mut in_dothg = false;
+    for part in path.split(['/', '\\']) {
+        let name = folded_component(part);
+        // The storage layer drops empty and `.` parts: `.hg//hgrc` is
+        // `.hg/hgrc`.
+        if name.is_empty() {
+            continue;
+        }
+        if in_dothg
+            && (name.eq_ignore_ascii_case("hgrc")
+                || name.eq_ignore_ascii_case("hgrc-not-shared")
+                || name.eq_ignore_ascii_case("sharedpath")
+                || is_short_name(&name, "hgrc-n")
+                || is_short_name(&name, "shared"))
+        {
+            return true;
+        }
+        in_dothg = is_dothg_name(&name);
+    }
+    false
+}
+
+/// Why the node never stores `path` in a xite, or `None`: a git metadata
+/// folder anywhere in it ([`has_dotgit_component`]), or Mercurial's settings
+/// in a `.hg` folder ([`has_hg_settings_component`]). Such a path is never
+/// written, read, deleted, signed, served or downloaded, whoever asks; a
+/// signed entry naming one is left out and the rest of its xite kept.
+pub fn vcs_control_refusal(path: &str) -> Option<&'static str> {
+    if has_dotgit_component(path) {
+        Some("a .git path (git metadata is never stored in a xite)")
+    } else if has_hg_settings_component(path) {
+        Some("a Mercurial settings path (a repository's hgrc and sharedpath are never stored in a xite)")
+    } else {
+        None
+    }
+}
+
+/// Whether the node never stores `path` in a xite ([`vcs_control_refusal`]).
+pub fn is_vcs_control_path(path: &str) -> bool {
+    vcs_control_refusal(path).is_some()
+}
+
+#[cfg(test)]
+mod dotgit_tests {
+    use super::{
+        has_dotgit_component, has_hg_settings_component, is_dotgit_component, is_dothg_component,
+        is_vcs_control_path, vcs_control_refusal,
+    };
+
+    #[test]
+    fn every_spelling_git_refuses_is_a_git_folder() {
+        for name in [
+            ".git",
+            ".GIT",
+            ".Git",
+            ".git.",
+            ".git ",
+            ".git. .",
+            ".git:stream",
+            ".git::$INDEX_ALLOCATION",
+            "git~1",
+            "GIT~1",
+            "git~1.",
+            ".g\u{200c}it",
+            "\u{feff}.git",
+            ".gi\u{206f}t",
+            // Unicode case: dotless i upper-cases to I.
+            ".g\u{131}t",
+        ] {
+            assert!(is_dotgit_component(name), "{name:?}");
+        }
+        for name in [
+            ".gitignore",
+            ".github",
+            ".gitmodules",
+            "repo.git",
+            "git",
+            "git~2",
+            ".g it",
+            "x.git",
+            "..git",
+            ".git-old",
+        ] {
+            assert!(!is_dotgit_component(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_git_folder_anywhere_in_a_path_counts() {
+        for path in [
+            ".git/config",
+            "a/.git/hooks/post-checkout",
+            "data/users/u/.GIT/HEAD",
+            "a\\.git\\config",
+        ] {
+            assert!(has_dotgit_component(path), "{path}");
+        }
+        for path in [
+            "repo.git/config",
+            ".github/workflows/x.yml",
+            "a/.gitignore",
+            "index.html",
+        ] {
+            assert!(!has_dotgit_component(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn every_spelling_mercurial_refuses_is_a_mercurial_folder() {
+        for name in [
+            ".hg",
+            ".HG",
+            ".Hg",
+            ".hg.",
+            ".hg ",
+            ".hg:stream",
+            "hg~1",
+            "HG~12",
+            "hg8b6c~2",
+            ".h\u{200c}g",
+            "\u{feff}.hg",
+            "\u{200c}HG~1",
+        ] {
+            assert!(is_dothg_component(name), "{name:?}");
+        }
+        for name in [
+            ".hgignore",
+            ".hgtags",
+            "repo.hg",
+            "hg",
+            "hg~",
+            "hg~x",
+            "x.hg",
+            "..hg",
+            ".hg-old",
+        ] {
+            assert!(!is_dothg_component(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_mercurials_settings_in_a_mercurial_folder_are_refused() {
+        for path in [
+            ".hg/hgrc",
+            "repo/.hg/hgrc",
+            "repo/.HG/HGRC",
+            "repo/.hg./hgrc",
+            "repo/hg~1/hgrc",
+            "repo/.hg/hgrc.",
+            "repo/.hg/hgrc::$DATA",
+            "repo/.hg/hgrc-not-shared",
+            "repo/.hg/HGRC-N~1",
+            "repo/.hg/sharedpath",
+            "repo/.hg/SHARED~1",
+            "repo/.h\u{200c}g/hg\u{200d}rc",
+            // Unicode case: long s upper-cases to S.
+            "repo/.hg/\u{17f}haredpath",
+            "repo/.hg//hgrc",
+            "repo/.hg/./hgrc",
+            "repo\\.hg\\hgrc",
+            "repo/.hg/hgrc/x",
+            "a/.hg/store/data/x/.hg/hgrc",
+        ] {
+            assert!(has_hg_settings_component(path), "{path}");
+            assert!(is_vcs_control_path(path), "{path}");
+        }
+        // A Mercurial repository's data, and names that only look alike.
+        for path in [
+            "repo/.hg/requires",
+            "repo/.hg/00changelog.i",
+            "repo/.hg/store/requires",
+            "repo/.hg/store/00changelog.i",
+            "repo/.hg/store/data/hgrc.i",
+            "repo/.hg/store/hgrc",
+            "repo/.hg/cache/branch2-served",
+            "repo/hgrc",
+            ".hgrc",
+            "repo/.hgignore",
+            "hgrc/.hg",
+        ] {
+            assert!(!has_hg_settings_component(path), "{path}");
+            assert!(!is_vcs_control_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn each_refusal_names_what_it_refused() {
+        assert!(vcs_control_refusal(".git/config")
+            .unwrap()
+            .contains(".git path"));
+        assert!(vcs_control_refusal(".hg/hgrc")
+            .unwrap()
+            .contains("Mercurial settings"));
+        assert_eq!(vcs_control_refusal("repo.git/config"), None);
+        assert_eq!(vcs_control_refusal("repo/.hg/requires"), None);
+    }
+}
+
 /// Whether a merge-file path's Windows-normalized terminal component aliases
 /// a content manifest. State uses the same predicate before taking path locks.
 pub fn is_merge_manifest_alias(path: &str) -> bool {

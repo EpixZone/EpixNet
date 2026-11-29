@@ -262,8 +262,11 @@ fn hash_entry(
 }
 
 /// Paths a sign never declares whatever the `ignore` pattern says: dotfiles
-/// (the sign cache, `.git`), the `-old`/`-new` swap files, and SQLite's
-/// runtime companions (`-shm`, `-wal`, `-journal`). The last are per-process
+/// (the sign cache), anything inside a git metadata folder (`.git/config`
+/// and every NTFS or HFS spelling of `.git`) and Mercurial's settings in a
+/// `.hg` folder (`.hg/hgrc`, see
+/// [`epix_content::verify::vcs_control_refusal`]), the `-old`/`-new` swap
+/// files, and SQLite's runtime companions (`-shm`, `-wal`, `-journal`). The last are per-process
 /// scratch next to a node-built database; declaring them ships a moment of
 /// one node's lock state to every peer and then fails their hash check as
 /// soon as the database is touched again. The `.db` file itself is a
@@ -272,6 +275,7 @@ fn hash_entry(
 fn skip_hashing(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
     base.starts_with('.')
+        || epix_content::verify::is_vcs_control_path(rel)
         || rel.ends_with("-old")
         || rel.ends_with("-new")
         || rel.ends_with("-shm")
@@ -293,6 +297,46 @@ mod skip_hashing_tests {
         }
         assert!(skip_hashing(".sign-cache.json"));
         assert!(skip_hashing("content.json-old"));
+    }
+
+    #[test]
+    fn a_git_metadata_folder_is_never_signed() {
+        for path in [
+            ".git/config",
+            ".git/hooks/post-checkout",
+            "src/.GIT/HEAD",
+            "a/git~1/config",
+            ".git. /x",
+        ] {
+            assert!(skip_hashing(path), "{path}");
+        }
+        for path in [
+            "repo.git/config",
+            ".github/workflows/ci.yml",
+            "repo.git/hooks/README",
+        ] {
+            assert!(!skip_hashing(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn mercurial_settings_are_never_signed_but_its_repository_is() {
+        for path in [
+            ".hg/hgrc",
+            "repo/.hg/hgrc-not-shared",
+            "repo/.HG/sharedpath",
+            "repo/hg~1/hgrc",
+        ] {
+            assert!(skip_hashing(path), "{path}");
+        }
+        for path in [
+            "repo/.hg/requires",
+            "repo/.hg/00changelog.i",
+            "repo/.hg/store/00changelog.i",
+            "repo/.hg/store/data/hgrc.i",
+        ] {
+            assert!(!skip_hashing(path), "{path}");
+        }
     }
 }
 
@@ -621,6 +665,11 @@ impl Xite {
             .map(|files| {
                 files
                     .iter()
+                    // A signed entry the node never stores (a git metadata
+                    // folder, Mercurial's settings) is left out (never
+                    // needed, fetched or written), the rest of the xite is
+                    // kept.
+                    .filter(|(path, _)| !epix_content::verify::is_vcs_control_path(path))
                     .filter_map(|(path, info)| {
                         Some(FileEntry {
                             inner_path: path.clone(),
@@ -796,6 +845,11 @@ impl Xite {
         for node in ["files", "files_optional"] {
             if let Some(files) = json.get(node).and_then(|f| f.as_object()) {
                 for (path, info) in files {
+                    // Left out like the root's (see `files_under`), judged by
+                    // the whole path: a child in `repo/.hg/` lists `hgrc`.
+                    if epix_content::verify::is_vcs_control_path(&join(path)) {
+                        continue;
+                    }
                     if let (Some(size), Some(sha512)) = (
                         info.get("size")
                             .and_then(epix_content::verify::exact_nonnegative_size),
@@ -2167,6 +2221,10 @@ impl Xite {
         for key in ["files", "files_optional"] {
             let Some(entries) = content.get(key).and_then(Value::as_object) else { continue };
             for (rel, e) in entries {
+                let path = format!("{dir_prefix}{rel}");
+                if epix_content::verify::is_vcs_control_path(&path) {
+                    continue; // never stored, so never served
+                }
                 let Some(id) =
                     e.get("b3").and_then(Value::as_str).and_then(epix_blob::ObjId::from_hex)
                 else {
@@ -2180,7 +2238,6 @@ impl Xite {
                     skipped += 1;
                     continue;
                 };
-                let path = format!("{dir_prefix}{rel}");
                 if self.register_entry(store, id, &path, size, now)? {
                     registered += 1;
                 } else {
@@ -2703,11 +2760,15 @@ fn collect_object_paths(
     for key in ["files", "files_optional"] {
         let Some(entries) = content.get(key).and_then(Value::as_object) else { continue };
         for (rel, e) in entries {
+            let path = format!("{dir_prefix}{rel}");
+            if epix_content::verify::is_vcs_control_path(&path) {
+                continue; // never stored, so never served
+            }
             let Some(id) = e.get("b3").and_then(Value::as_str).and_then(epix_blob::ObjId::from_hex)
             else {
                 continue; // pre-EDX entry: never served by object id
             };
-            out.push((id, format!("{dir_prefix}{rel}")));
+            out.push((id, path));
         }
     }
 }
@@ -2721,6 +2782,68 @@ mod tests {
     fn signed(mut content: Value, privkey: &str) -> Vec<u8> {
         epix_content::sign(&mut content, privkey).unwrap();
         serde_json::to_vec(&content).unwrap()
+    }
+
+    /// A signed manifest that lists files inside a git metadata folder keeps
+    /// the rest of its xite: those entries are left out of every list a
+    /// download works from, so the xite completes without them.
+    #[test]
+    fn a_signed_git_folder_is_left_out_and_the_rest_of_the_xite_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let mut xite = Xite::new(Address::parse(address.clone()).unwrap(), storage.clone());
+        let page = json!({ "size": 4, "sha512": XiteStorage::hash_bytes(b"page") });
+        xite.content = Some(json!({
+            "address": address,
+            "files": {
+                "index.html": page,
+                ".git/config": page,
+                "docs/.GIT/hooks/post-checkout": page,
+                "a/.git. /HEAD": page,
+                "repo/.hg/hgrc": page,
+                "repo/.hg/requires": page,
+            },
+            "files_optional": { "git~1/x": page, "media/clip.bin": page, "r/.hg/sharedpath": page },
+        }));
+        let needed: Vec<_> = xite
+            .files_needed()
+            .into_iter()
+            .map(|f| f.inner_path)
+            .collect();
+        assert_eq!(
+            needed,
+            vec!["index.html".to_string(), "repo/.hg/requires".to_string()]
+        );
+        let optional: Vec<_> = xite
+            .optional_files()
+            .into_iter()
+            .map(|f| f.inner_path)
+            .collect();
+        assert_eq!(optional, vec!["media/clip.bin".to_string()]);
+        storage.write("index.html", b"page").unwrap();
+        storage.write("repo/.hg/requires", b"page").unwrap();
+        assert!(
+            xite.files_needed().is_empty(),
+            "complete without the git folder and the hgrc"
+        );
+        assert!(xite.file_info(".git/config").is_none());
+        assert!(xite.file_info("repo/.hg/hgrc").is_none());
+
+        let child =
+            json!({ "files": { "data.json": page, ".git/config": page, ".hg/hgrc": page } });
+        let entries: Vec<_> = Xite::child_file_entries("data/users/u/content.json", &child)
+            .into_iter()
+            .map(|f| f.inner_path)
+            .collect();
+        assert_eq!(entries, vec!["data/users/u/data.json".to_string()]);
+        // A child inside a Mercurial folder names its hgrc without the folder.
+        let child = json!({ "files": { "requires": page, "hgrc": page } });
+        let entries: Vec<_> = Xite::child_file_entries("repo/.hg/content.json", &child)
+            .into_iter()
+            .map(|f| f.inner_path)
+            .collect();
+        assert_eq!(entries, vec!["repo/.hg/requires".to_string()]);
     }
 
     /// During a clone the root content.json is staged in memory and only

@@ -467,6 +467,67 @@ async fn top_level_identity_navigation_returns_to_the_node_wrapper() {
     );
 }
 
+/// The escape page's target, when the body is one.
+fn escape_target(body: &str) -> Option<String> {
+    let start = body.find("top.location.replace(")? + "top.location.replace(".len();
+    let end = body[start..].find(")}catch")? + start;
+    serde_json::from_str(&body[start..end]).ok()
+}
+
+/// An older Git Epix start page sends its own frame to another xite's page
+/// by path. That page needs its own wrapper, which never renders in a frame:
+/// the frame gets a page that moves the top window to the node-origin URL.
+/// Served raw in the frame, the other xite's page ran inside this one's
+/// wrapper.
+#[tokio::test]
+async fn a_frame_sent_to_another_xites_page_moves_the_top_window_there() {
+    let fixture = Fixture::new().await;
+    let host = fixture.content_host();
+    let b = fixture.b.clone();
+    for (path, want) in [
+        (
+            format!("/{b}/?index.html"),
+            format!("http://{NODE}/{b}/?index.html"),
+        ),
+        (
+            "/beta.epix/?x=1&wrapper_nonce=abc".to_string(),
+            format!("http://{NODE}/beta.epix/?x=1"),
+        ),
+    ] {
+        let response = fixture.request(&host, &path, IFRAME).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let csp = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            csp.contains("script-src 'sha256-") && !csp.contains("frame-ancestors"),
+            "{csp}"
+        );
+        let body = text(response).await;
+        assert_eq!(escape_target(&body), Some(want), "{path}: {body}");
+        assert!(
+            !body.contains("Beta fixture") && !body.contains("wrapper_key"),
+            "{body}"
+        );
+    }
+    // A framed HTML file of another xite still moves to that xite's own
+    // content origin (its page, not a wrapper), and this xite's own pages
+    // keep loading in its frame.
+    let response = fixture
+        .request(&host, &format!("/{b}/index.html"), IFRAME)
+        .await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location = response.headers()["location"].to_str().unwrap().to_string();
+    assert!(
+        location.starts_with(&format!("http://epix-{b}.localhost:{PORT}/")),
+        "{location}"
+    );
+    let response = fixture.request(&host, "/index.html", IFRAME).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(text(response).await.contains("Alpha fixture"));
+}
+
 #[tokio::test]
 async fn encoded_navigation_cannot_choose_an_external_redirect_host() {
     let fixture = Fixture::new().await;

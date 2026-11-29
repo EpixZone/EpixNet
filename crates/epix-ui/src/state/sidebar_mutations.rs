@@ -54,7 +54,8 @@ impl AppState {
                 Some((key.clone(), previous))
             })
             .collect();
-        let saved = Self::xite_registry_bytes(&xites, &Default::default())
+        let saved = self
+            .xite_registry_bytes(&xites, &Default::default())
             .and_then(|bytes| self.write_xite_registry_bytes(&bytes));
         if let Err(error) = saved {
             for (key, settings) in previous {

@@ -57,6 +57,7 @@ impl AppState {
         &self,
         address: &str,
         progress: &XiteRemovalProgress,
+        take_back: bool,
     ) -> Result<XiteRemovalOutcome, String> {
         // Cancel before waiting for the activation and manifest guards. An
         // old download must not recreate progress after cleanup.
@@ -78,6 +79,17 @@ impl AppState {
             .tree_mutation_lock(&target.canonical)
             .lock_owned()
             .await;
+        // A take-back is only for an add that never got content, which the
+        // command checked before this waited for the locks. Content can land
+        // in between: the download's own commit finishes even after the
+        // cancel above. Held locks mean nothing else can land now.
+        if take_back && self.removal_target_has_content(&target).await {
+            drop(tree);
+            drop(manifest);
+            drop(registry);
+            drop(activation);
+            return Ok(XiteRemovalOutcome::Kept);
+        }
         let active = self.edx_store().await;
         let store = RemovalStore {
             dormant: active.is_none() && self.dormant_edx_store_may_exist(),
@@ -149,6 +161,16 @@ impl AppState {
             XiteRemovalOutcome::Complete
         } else {
             XiteRemovalOutcome::Pending
+        })
+    }
+
+    /// Whether a content.json reached the xite: loaded, or on disk.
+    async fn removal_target_has_content(&self, target: &RemovalTarget) -> bool {
+        let xites = self.xites.read().await;
+        target.keys.iter().any(|key| {
+            xites
+                .get(key)
+                .is_some_and(|xite| xite.content.is_some() || xite.storage.exists("content.json"))
         })
     }
 
@@ -343,7 +365,7 @@ impl AppState {
         let excluded = HashSet::from([canonical.to_string()]);
         let bytes = {
             let xites = self.xites.read().await;
-            Self::xite_registry_bytes(&xites, &excluded)
+            self.xite_registry_bytes(&xites, &excluded)
         };
         if let Err(error) = bytes.and_then(|bytes| self.write_xite_registry_bytes(&bytes)) {
             self.log(

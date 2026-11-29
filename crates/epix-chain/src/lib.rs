@@ -446,6 +446,34 @@ pub fn pinned_validators() -> Option<finality::PinnedSet> {
     PINNED_VALIDATORS.read().ok().and_then(|r| r.clone())
 }
 
+/// The trust-root fingerprint ([`finality_pin_fingerprint`]) of the operator
+/// pin (`xid_pin.json`) the active pin descends from: the pin itself while it
+/// is active, then every set the light client verified forward from it.
+/// `None` when the active pin came from a network bootstrap, or from a light
+/// client that never spliced onto an operator pin (or ran an older build that
+/// did not record it). The light client writes it into each pin it persists,
+/// so a node that boots with the same operator pin after the light client
+/// advanced can tell the advanced pin was verified from that very pin.
+static PIN_ANCHOR: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Record which operator pin the active pin descends from (see [`PIN_ANCHOR`]).
+pub fn set_finality_pin_anchor(anchor: Option<String>) {
+    if let Ok(mut w) = PIN_ANCHOR.write() {
+        *w = anchor;
+    }
+}
+
+/// The operator pin the active pin descends from, if known.
+pub fn finality_pin_anchor() -> Option<String> {
+    PIN_ANCHOR.read().ok().and_then(|r| r.clone())
+}
+
+/// The fingerprint of a pin's exact trust root (chain, height, time and
+/// validator set), the value the durable checkpoint binds to.
+pub fn finality_pin_fingerprint(pin: &finality::PinnedSet) -> String {
+    checkpoint::pinned_set_fingerprint(pin)
+}
+
 /// Enable/disable client-side finality verification (and leaf-binding enforcement).
 pub fn set_verify_finality(on: bool) {
     XID_VERIFY_FINALITY.store(on, Ordering::Relaxed);
@@ -537,6 +565,20 @@ pub fn configure_finality_checkpoint(
         "install the xID finality pin before configuring its checkpoint".to_string()
     })?;
     checkpoint::configure(path, &pinned)
+}
+
+/// [`configure_finality_checkpoint`] for a pin the node resumes from rather
+/// than installs: the durable checkpoint must already be bound to exactly the
+/// installed pin. It is never created here, and the pin never supersedes a
+/// checkpoint bound to another one, so node-written files alone cannot make
+/// a new trust root. The light client rebinds the checkpoint to each pin it
+/// verified before it records that pin, so the pin it last recorded matches.
+pub fn resume_finality_checkpoint(
+    path: impl Into<std::path::PathBuf>,
+) -> std::result::Result<Option<FinalityCheckpoint>, String> {
+    let pinned = pinned_validators()
+        .ok_or_else(|| "install the xID finality pin before resuming its checkpoint".to_string())?;
+    checkpoint::resume(path, &pinned)
 }
 
 /// Return whether an exact finality height and digest still identify the
@@ -633,6 +675,13 @@ pub fn parse_finality_pin(json: &[u8]) -> std::result::Result<finality::PinnedSe
 /// at boot with no network. Validators are sorted by valcons for a stable
 /// file.
 pub fn finality_pin_json(pin: &finality::PinnedSet) -> Vec<u8> {
+    finality_pin_json_anchored(pin, None)
+}
+
+/// [`finality_pin_json`] that also records `anchor`, the operator pin the set
+/// descends from ([`finality_pin_anchor`]). [`parse_finality_pin`] ignores
+/// the field; [`parse_finality_pin_anchor`] reads it back.
+pub fn finality_pin_json_anchored(pin: &finality::PinnedSet, anchor: Option<&str>) -> Vec<u8> {
     let mut validators: Vec<_> = pin.validators.iter().collect();
     validators.sort_by(|a, b| a.0.cmp(b.0));
     let validators: Vec<serde_json::Value> = validators
@@ -645,13 +694,52 @@ pub fn finality_pin_json(pin: &finality::PinnedSet) -> Vec<u8> {
             })
         })
         .collect();
-    serde_json::to_vec_pretty(&serde_json::json!({
+    let mut json = serde_json::json!({
         "chain_id": pin.chain_id,
         "pinned_at_height": pin.pinned_at_height,
         "pinned_at_unix": pin.pinned_at_unix,
         "validators": validators,
-    }))
-    .unwrap_or_default()
+    });
+    if let Some(anchor) = anchor {
+        json["anchor"] = serde_json::json!(anchor);
+    }
+    serde_json::to_vec_pretty(&json).unwrap_or_default()
+}
+
+/// The light client's persisted pin (`xid_lc_pin.json` bytes) when it may
+/// continue the operator pin `operator`: it records that the light client
+/// verified it forward from exactly that pin (the same trust-root
+/// fingerprint), and it is for the same chain, at a higher height and no
+/// earlier in time. Anything else is an error. The record is a hint, not a
+/// proof (the fingerprint is public): the result is trusted only when the
+/// durable checkpoint is already bound to exactly it
+/// ([`resume_finality_checkpoint`]).
+pub fn operator_pin_successor(
+    operator: &finality::PinnedSet,
+    lc_pin: &[u8],
+) -> std::result::Result<finality::PinnedSet, String> {
+    let root = finality_pin_fingerprint(operator);
+    if parse_finality_pin_anchor(lc_pin).as_deref() != Some(root.as_str()) {
+        return Err("the light client's pin does not descend from this operator pin".into());
+    }
+    let successor = parse_finality_pin(lc_pin)?;
+    if successor.chain_id != operator.chain_id
+        || successor.pinned_at_height <= operator.pinned_at_height
+        || successor.pinned_at_unix < operator.pinned_at_unix
+    {
+        return Err("the light client's pin is not a newer pin of the same chain".into());
+    }
+    Ok(successor)
+}
+
+/// The operator-pin anchor a persisted pin records
+/// ([`finality_pin_json_anchored`]): a fingerprint, or `None` when it records
+/// none or anything else.
+pub fn parse_finality_pin_anchor(json: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let anchor = value.get("anchor")?.as_str()?;
+    (anchor.len() == 64 && anchor.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| anchor.to_ascii_lowercase())
 }
 
 /// Whether a durable cache entry proven at `height` may still be used as a
@@ -1116,6 +1204,98 @@ mod boot_trust_tests {
         assert_eq!(parsed.validators.len(), 2);
         assert_eq!(parsed.validators["epixvalcons1aaa"].pubkey, [7u8; 32]);
         assert_eq!(parsed.validators["epixvalcons1bbb"].voting_power, 20);
+    }
+
+    /// The light client's pin records the operator pin it was verified
+    /// forward from, and that record leaves the trust root itself unchanged.
+    #[test]
+    fn a_persisted_pin_carries_its_operator_pin_anchor() {
+        let mut validators = std::collections::HashMap::new();
+        validators.insert(
+            "epixvalcons1aaa".to_string(),
+            finality::PinnedValidator {
+                pubkey: [7u8; 32],
+                voting_power: 10,
+            },
+        );
+        let operator =
+            finality::PinnedSet::new(validators.clone(), "epix_1917-1", 1_790_000_000, 42).unwrap();
+        let advanced =
+            finality::PinnedSet::new(validators, "epix_1917-1", 1_790_000_600, 900).unwrap();
+        let root = finality_pin_fingerprint(&operator);
+        assert_ne!(root, finality_pin_fingerprint(&advanced));
+        let json = finality_pin_json_anchored(&advanced, Some(&root));
+        assert_eq!(parse_finality_pin_anchor(&json), Some(root.clone()));
+        let parsed = parse_finality_pin(&json).unwrap();
+        assert_eq!(
+            finality_pin_fingerprint(&parsed),
+            finality_pin_fingerprint(&advanced)
+        );
+        // No record, or anything but a fingerprint, is no anchor.
+        assert_eq!(
+            parse_finality_pin_anchor(&finality_pin_json(&advanced)),
+            None
+        );
+        let mut forged: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        forged["anchor"] = serde_json::json!("not-a-fingerprint");
+        assert_eq!(
+            parse_finality_pin_anchor(&serde_json::to_vec(&forged).unwrap()),
+            None
+        );
+        forged["anchor"] = serde_json::json!(42);
+        assert_eq!(
+            parse_finality_pin_anchor(&serde_json::to_vec(&forged).unwrap()),
+            None
+        );
+    }
+
+    /// LAB-3: a node with an operator xid_pin.json refused to boot once its
+    /// light client had advanced, because the checkpoint is then bound to the
+    /// newer pin. The newer pin takes the operator pin's place only when the
+    /// light client recorded that it verified it forward from that exact pin,
+    /// for the same chain, higher and no earlier in time.
+    #[test]
+    fn only_a_pin_verified_forward_from_the_operator_pin_continues_it() {
+        let set = |unix: i64, height: u64, chain: &str, power: u64| {
+            let mut validators = std::collections::HashMap::new();
+            validators.insert(
+                "epixvalcons1aaa".to_string(),
+                finality::PinnedValidator {
+                    pubkey: [7u8; 32],
+                    voting_power: power,
+                },
+            );
+            finality::PinnedSet::new(validators, chain, unix, height).unwrap()
+        };
+        let operator = set(1_790_000_000, 3, "test_262144-1", 10);
+        let root = finality_pin_fingerprint(&operator);
+        let advanced = set(1_790_009_000, 2_534, "test_262144-1", 10);
+        let json = |pin: &finality::PinnedSet, anchor: Option<&str>| {
+            finality_pin_json_anchored(pin, anchor)
+        };
+
+        let resumed = operator_pin_successor(&operator, &json(&advanced, Some(&root))).unwrap();
+        assert_eq!(resumed.pinned_at_height, 2_534);
+        assert_eq!(
+            finality_pin_fingerprint(&resumed),
+            finality_pin_fingerprint(&advanced)
+        );
+
+        // No record (a network bootstrap, an older build), or another pin's.
+        assert!(operator_pin_successor(&operator, &json(&advanced, None)).is_err());
+        let other = finality_pin_fingerprint(&set(1_790_000_000, 3, "test_262144-1", 11));
+        assert!(operator_pin_successor(&operator, &json(&advanced, Some(&other))).is_err());
+        // Never lower, the same height, earlier, or another chain, even with
+        // the right record.
+        for wrong in [
+            set(1_790_009_000, 2, "test_262144-1", 10),
+            set(1_790_009_000, 3, "test_262144-1", 10),
+            set(1_789_999_000, 2_534, "test_262144-1", 10),
+            set(1_790_009_000, 2_534, "epix_1916-1", 10),
+        ] {
+            assert!(operator_pin_successor(&operator, &json(&wrong, Some(&root))).is_err());
+        }
+        assert!(operator_pin_successor(&operator, b"not json").is_err());
     }
 
     /// The durable-cache gate: nothing is covered without verification, a

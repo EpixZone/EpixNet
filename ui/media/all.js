@@ -774,7 +774,39 @@ if (window.getComputedStyle(document.body).transform) {
        */
       $(".fixbutton-bg").on("mousedown", function () { });
       $(".fixbutton-bg").on("mouseup", function () { });
+      var button = document.querySelector(".fixbutton");
+      if (button) {
+        button.addEventListener("touchstart", Fixbutton.guardTouch, { capture: true, passive: false });
+      }
     }
+
+    // A touch that starts outside the drawn circle is not the button's.
+    // Chromium moves a finger's touch onto a nearby link (touch adjustment),
+    // so taps up to about 10 px below the logo went to the button and opened
+    // the Dashboard over the page the person was tapping. The browser has
+    // already given that touch to the wrapper, so the page under it cannot
+    // get it: cancel it before the button acts on it. Only the fingers that
+    // just touched count (changedTouches; touches also holds fingers that
+    // were resting on the screen already).
+    Fixbutton.SLACK = 2;
+    Fixbutton.outsideCircle = function (logo, touch) {
+      var box = logo.getBoundingClientRect(), radius = box.width / 2 + Fixbutton.SLACK;
+      var dx = touch.clientX - (box.left + box.width / 2), dy = touch.clientY - (box.top + box.height / 2);
+      return dx * dx + dy * dy > radius * radius;
+    };
+    Fixbutton.guardTouch = function (e) {
+      var logo = e.currentTarget.querySelector(".fixbutton-bg"), landed = e.changedTouches;
+      if (!logo || !landed || !landed.length) {
+        return;
+      }
+      for (var i = 0; i < landed.length; i++) {
+        if (!Fixbutton.outsideCircle(logo, landed[i])) {
+          return;
+        }
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
 
     return Fixbutton;
 
@@ -1449,8 +1481,14 @@ if (window.getComputedStyle(document.body).transform) {
       id = id.replace(/[^A-Za-z0-9-]/g, "");
       ref = $(".notification-" + id);
       for (i = 0, len = ref.length; i < len; i++) {
-        elem = ref[i];
-        this.close($(elem));
+        elem = $(ref[i]);
+        // This toast takes the older one's place. A dialog still open there
+        // can never be answered any more: it ends as if dismissed, so whoever
+        // waits on it stops waiting. One already closing has its answer.
+        if (!elem.data("closing")) {
+          elem.triggerHandler("displaced");
+        }
+        this.close(elem);
       }
       elem = $(".notification.template", this.elem).clone().removeClass("template");
       elem.addClass("notification-" + type).addClass("notification-" + id);
@@ -1525,6 +1563,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Notifications.prototype.close = function (elem) {
+      elem.data("closing", true);
       elem.stop().animate({
         "width": 0,
         "opacity": 0
@@ -1552,7 +1591,7 @@ if (window.getComputedStyle(document.body).transform) {
 
 
 (function () {
-  var Wrapper, cmdError, origin, proto, ws_url,
+  var Wrapper, cmdError, origin, page_id, proto, ws_url,
     bind = function (fn, me) { return function () { return fn.apply(me, arguments); }; },
     indexOf = [].indexOf || function (item) { for (var i = 0, l = this.length; i < l; i++) { if (i in this && this[i] === item) return i; } return -1; },
     slice = [].slice;
@@ -1687,7 +1726,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.handleMessageWebsocket = function (message) {
-      var cmd, id, ref, script_tag, type;
+      var answer, cmd, id, ref, script_tag, type;
       cmd = message.cmd;
       if (cmd === "response") {
         if (this.ws.waiting_cb[message.to] != null) {
@@ -1711,17 +1750,15 @@ if (window.getComputedStyle(document.body).transform) {
       } else if (cmd === "progress") {
         return this.actionProgress(message);
       } else if (cmd === "prompt") {
-        return this.displayPrompt(message.params[0], message.params[1], message.params[2], message.params[3], (function (_this) {
-          return function (res) {
-            return _this.ws.response(message.id, res);
-          };
-        })(this));
+        answer = this.nodeDialogAnswer(message);
+        return this.displayPrompt(message.params[0], message.params[1], message.params[2], message.params[3], answer, function () {
+          return answer(null);
+        });
       } else if (cmd === "confirm") {
-        return this.displayConfirm(message.params[0], message.params[1], (function (_this) {
-          return function (res) {
-            return _this.ws.response(message.id, res);
-          };
-        })(this));
+        answer = this.nodeDialogAnswer(message);
+        return this.displayConfirm(message.params[0], message.params[1], answer, void 0, function () {
+          return answer(false);
+        });
       } else if (cmd === "setSiteInfo") {
         this.sendInner(message);
         if (message.params.address === (this.address || window.address)) {
@@ -1755,6 +1792,26 @@ if (window.getComputedStyle(document.body).transform) {
       } else {
         return this.sendInner(message);
       }
+    };
+
+    // The answer to a dialog the node pushed (`confirm`/`prompt`). The node
+    // keeps waiting for it while this page is open, so closing the dialog
+    // with its close cross answers too, as a decline, instead of leaving the
+    // node waiting on a dialog that is gone. Sent once, whichever way the
+    // dialog ends first, and always from this chrome's own socket: the node
+    // takes a dialog's answer only from the chrome's elevated ids.
+    Wrapper.prototype.nodeDialogAnswer = function (message) {
+      var answered;
+      answered = false;
+      return (function (_this) {
+        return function (res) {
+          if (answered) {
+            return false;
+          }
+          answered = true;
+          return _this.ws.response(message.id, res);
+        };
+      })(this);
     };
 
     Wrapper.prototype.expectedInnerOrigin = function () {
@@ -2576,7 +2633,8 @@ if (window.getComputedStyle(document.body).transform) {
 
     // `id` is optional: the chrome's own confirms are keyed by their caption.
     // `dismissed`, when given, runs if the user closes the dialog with its
-    // close cross instead of choosing a button.
+    // close cross instead of choosing a button, or if a newer dialog with the
+    // same caption takes its place.
     Wrapper.prototype.displayConfirm = function (body, captions, cb, id, dismissed) {
       var button, buttons, caption, elem, fn, i, j, len;
       body = $("<span class='message-outer'><span class='message'>" + body + "</span></span>");
@@ -2608,6 +2666,10 @@ if (window.getComputedStyle(document.body).transform) {
       elem = this.notifications.add(id != null ? id : "notification-" + caption, "ask", body);
       if (dismissed) {
         $(".close", elem).on("click", function () {
+          dismissed();
+        });
+        // A newer dialog of the same caption took its place.
+        elem.on("displaced", function () {
           dismissed();
         });
       }
@@ -2682,6 +2744,11 @@ if (window.getComputedStyle(document.body).transform) {
       return $(".notification").scrollLeft(0);
     };
 
+    // A page's confirm and prompt each get their own toast, keyed by the
+    // page's request id. Sharing one by caption (or one for every prompt)
+    // let a newer dialog close an older one that then never answered the
+    // page. Answering it for the user is not safe either: many pages run
+    // the action in a callback that ignores the result.
     Wrapper.prototype.actionConfirm = function (message, cb) {
       var caption;
       if (cb == null) {
@@ -2702,11 +2769,14 @@ if (window.getComputedStyle(document.body).transform) {
           });
           return false;
         };
-      })(this), this.pageNotificationId(caption));
+      })(this), this.pageNotificationId("confirm-" + message.id));
     };
 
-    Wrapper.prototype.displayPrompt = function (message, type, caption, placeholder, cb) {
-      var body, button, input;
+    // `dismissed`, when given, runs if the user closes the prompt with its
+    // close cross instead of submitting it, or if a newer prompt takes its
+    // place. `id` is optional: the node's prompts share one toast.
+    Wrapper.prototype.displayPrompt = function (message, type, caption, placeholder, cb, dismissed, id) {
+      var body, button, elem, input;
       body = $("<span class='message'></span>").html(message);
       if (placeholder == null) {
         placeholder = "";
@@ -2737,7 +2807,16 @@ if (window.getComputedStyle(document.body).transform) {
         };
       })(this));
       body.append(button);
-      this.notifications.add("notification-" + message.id, "ask", body);
+      elem = this.notifications.add(id != null ? id : "notification-" + message.id, "ask", body);
+      if (dismissed) {
+        $(".close", elem).on("click", function () {
+          dismissed();
+        });
+        // A newer prompt took its place.
+        elem.on("displaced", function () {
+          dismissed();
+        });
+      }
       input.focus();
       return $(".notification").scrollLeft(0);
     };
@@ -2764,7 +2843,7 @@ if (window.getComputedStyle(document.body).transform) {
             "result": res
           });
         };
-      })(this));
+      })(this), void 0, this.pageNotificationId("prompt-" + message.id));
     };
 
     Wrapper.prototype.displayProgress = function (type, body, percent) {
@@ -3935,7 +4014,12 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.siteSign = function (inner_path, cb) {
-      var onSigned;
+      var onSigned, plain;
+      // The toast renders as markup; the path and the node's reason (which
+      // can quote a file name or what a page sent) are text.
+      plain = function (value) {
+        return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      };
       // Shared by both branches below. A key that is malformed, or valid but
       // for a different xite, fails server-side; without a notification here
       // the prompt just closes and nothing at all tells the user why.
@@ -3946,7 +4030,7 @@ if (window.getComputedStyle(document.body).transform) {
               cb(true);
             }
           } else {
-            _this.notifications.add("sign", "error", "Signing " + inner_path + " failed: " + cmdError(res));
+            _this.notifications.add("sign", "error", "Signing " + plain(inner_path) + " failed: " + plain(cmdError(res)));
             if (typeof cb === "function") {
               cb(false);
             }
@@ -4186,7 +4270,25 @@ if (window.getComputedStyle(document.body).transform) {
     };
   }
 
-  ws_url = proto.ws + ":" + origin.replace(proto.http + ":", "") + "/EpixNet-Internal/Websocket?wrapper_key=" + window.wrapper_key;
+  // This load of the wrapper page, named once: every reconnect of its socket
+  // sends the same id and a reload sends a new one. The node keeps a dialog
+  // asked on this tab waiting only while this page can still answer it.
+  page_id = (function () {
+    var bytes, i, id;
+    try {
+      bytes = new Uint8Array(16);
+      window.crypto.getRandomValues(bytes);
+      id = "";
+      for (i = 0; i < bytes.length; i++) {
+        id += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+      }
+      return id;
+    } catch (err) {
+      return Date.now().toString(16) + Math.random().toString(16).slice(2);
+    }
+  })();
+
+  ws_url = proto.ws + ":" + origin.replace(proto.http + ":", "") + "/EpixNet-Internal/Websocket?wrapper_key=" + window.wrapper_key + "&page=" + page_id;
 
   window.wrapper = new Wrapper(ws_url);
 

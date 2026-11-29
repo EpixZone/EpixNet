@@ -580,8 +580,13 @@ async fn resolve_target(ctx: &Ctx, content: &ContentRequest) -> Result<ResourceT
 }
 
 fn top_redirect(content: &ContentRequest, target: &ResourceTarget, uri: &Uri) -> Response {
+    Redirect::temporary(&top_url(content, target, uri)).into_response()
+}
+
+/// The node-origin URL a top-level navigation to `target` belongs at.
+fn top_url(content: &ContentRequest, target: &ResourceTarget, uri: &Uri) -> String {
     let query = navigation_query(uri);
-    let url = if target.merged {
+    if target.merged {
         resource_url(
             &content.node_server,
             &format!("{}/{}", target.xite, target.path),
@@ -602,8 +607,7 @@ fn top_redirect(content: &ContentRequest, target: &ResourceTarget, uri: &Uri) ->
                 uri.path()
             )
         }
-    };
-    Redirect::temporary(&url).into_response()
+    }
 }
 
 struct RequestIdentity<'a> {
@@ -875,6 +879,18 @@ async fn serve(
     }
     if top_navigation(headers) && needs_wrapper(&target) {
         return top_redirect(content, &target, uri);
+    }
+    // A frame sent to another xite's page by path (an older Git Epix start
+    // page does this) needs that xite's wrapper, which never renders in a
+    // frame: send the top window to it, as a framed wrapper URL does on the
+    // node origin. Served raw in this frame instead, the page ran inside the
+    // wrong xite's wrapper.
+    if super::framed_document(headers)
+        && !target.merged
+        && target.xite != content.xite
+        && super::wrapper_inner_path(&target.path, false).is_some()
+    {
+        return super::framed_wrapper_escape(&top_url(content, &target, uri));
     }
     let request = ResourceRequest {
         content,

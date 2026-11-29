@@ -124,20 +124,61 @@ async fn redirect(router: &axum::Router, host: &str, uri: &str) -> String {
 async fn consent_wrapper_refuses_framing_in_path_and_host_modes() {
     let (_directory, router, _address) = fixture().await;
     for (host, uri) in [("127.0.0.1:42222", "/talk.epix/"), ("talk.epix", "/")] {
-        let request = Request::builder()
-            .uri(uri)
-            .header("host", host)
-            .header("sec-fetch-mode", "navigate")
-            .header("sec-fetch-dest", "iframe")
-            .body(Body::empty())
+        for dest in ["document", "iframe"] {
+            let request = Request::builder()
+                .uri(uri)
+                .header("host", host)
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", dest)
+                .body(Body::empty())
+                .unwrap();
+            let response = router
+                .clone()
+                .oneshot(rewrite_proxy_host(request))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{host}{uri}");
+            let csp = response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let frame_options = response
+                .headers()
+                .get("x-frame-options")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
             .unwrap();
-        let response = router.clone().oneshot(rewrite_proxy_host(request)).await.unwrap();
-        assert_eq!(response.status(), 200, "{host}{uri}");
-        let csp = response.headers()["content-security-policy"].to_str().unwrap();
-        assert!(csp.split(';').any(|directive| directive.trim() == "frame-ancestors 'none'"),
-            "the real wrapper response allows framing on {host}: {csp}");
-        assert_eq!(response.headers().get("x-frame-options").and_then(|value| value.to_str().ok()),
-            Some("DENY"), "legacy framing protection on {host}");
+            if dest == "document" {
+                assert!(
+                    csp.split(';')
+                        .any(|directive| directive.trim() == "frame-ancestors 'none'"),
+                    "the real wrapper response allows framing on {host}: {csp}"
+                );
+                assert_eq!(
+                    frame_options.as_deref(),
+                    Some("DENY"),
+                    "legacy framing protection on {host}"
+                );
+                assert!(body.contains("wrapper_key"), "the wrapper itself on {host}");
+            } else {
+                // A frame never receives the wrapper (its consent dialogs and
+                // keys): only a page that moves the top window to this URL.
+                for wrapper in ["wrapper_key", "ajax_key", "inner-iframe", "wrapper_nonce"] {
+                    assert!(
+                        !body.contains(wrapper),
+                        "the framed response carries {wrapper} on {host}: {body}"
+                    );
+                }
+                assert!(body.contains("top.location.replace("), "{body}");
+                assert!(csp.contains("script-src 'sha256-"), "{csp}");
+            }
+        }
     }
 }
 

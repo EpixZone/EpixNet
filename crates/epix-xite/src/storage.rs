@@ -727,6 +727,19 @@ fn delete_durable_beneath(root: &Path, inner_path: &str) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Refuse a path with a git metadata folder in it, or one of the files
+/// Mercurial reads as a repository's settings in a `.hg` folder
+/// ([`epix_content::verify::vcs_control_refusal`]): the node never writes,
+/// deletes, hashes or serves one, whoever asks (a download, a page, a sign).
+/// Either would make a git or hg command run inside the xite's folder obey
+/// a config and hooks the xite's author wrote.
+fn refuse_vcs_control(inner_path: &str) -> Result<()> {
+    if let Some(what) = epix_content::verify::vcs_control_refusal(inner_path) {
+        return Err(Error::Other(format!("refused {what}: {inner_path}")));
+    }
+    Ok(())
+}
+
 /// Files for one xite live under `root`. Cheap to clone (just a path), so each
 /// download worker can hold its own handle.
 #[derive(Debug, Clone)]
@@ -766,6 +779,7 @@ impl XiteStorage {
     /// Read one regular file without following links and reject it before
     /// allocation when its recorded size exceeds `max_bytes`.
     pub fn read_bounded(&self, inner_path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        refuse_vcs_control(inner_path)?;
         let relative = Path::new(inner_path);
         self.path(inner_path)?;
         #[cfg(unix)]
@@ -803,6 +817,7 @@ impl XiteStorage {
         offset: u64,
         length: usize,
     ) -> Result<Vec<u8>> {
+        refuse_vcs_control(inner_path)?;
         let relative = Path::new(inner_path);
         self.path(inner_path)?;
         #[cfg(unix)]
@@ -850,6 +865,7 @@ impl XiteStorage {
     /// transient rename failure is returned so the caller can retain and retry
     /// its durable source record.
     pub fn write_atomic_durable(&self, inner_path: &str, bytes: &[u8]) -> Result<()> {
+        refuse_vcs_control(inner_path)?;
         self.path(inner_path)?;
         write_atomic_durable_beneath(&self.root, inner_path, bytes).map_err(Error::Io)
     }
@@ -862,6 +878,7 @@ impl XiteStorage {
     /// Delete one recovery-critical file without following links or pruning
     /// its parent directory, then persist the parent entry change.
     pub fn delete_durable(&self, inner_path: &str) -> Result<()> {
+        refuse_vcs_control(inner_path)?;
         self.path(inner_path)?;
         delete_durable_beneath(&self.root, inner_path).map_err(Error::Io)
     }
@@ -1041,6 +1058,72 @@ mod tests {
             (large.len() as u64, XiteStorage::hash_bytes(&large))
         );
         assert!(storage.verify("large.bin", &XiteStorage::hash_bytes(&large)));
+    }
+
+    #[test]
+    fn git_metadata_is_never_written_read_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        for path in [
+            ".git/config",
+            "src/.GIT/hooks/post-checkout",
+            "a/.git./HEAD",
+            "git~1/config",
+        ] {
+            let error = storage.write(path, b"[core]\n").unwrap_err().to_string();
+            assert!(error.contains("refused a .git path"), "{path}: {error}");
+        }
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "nothing was created"
+        );
+        // One that is on disk already (an owner's working copy) is never
+        // served or deleted through the xite.
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), b"[remote]\n").unwrap();
+        assert!(storage.read(".git/config").is_err());
+        assert!(storage.read_range(".git/config", 0, 4).is_err());
+        assert!(storage.delete(".git/config").is_err());
+        assert!(dir.path().join(".git/config").exists());
+        // Names that only look alike stay ordinary files.
+        for path in [".gitignore", "repo.git/config", ".github/x.yml"] {
+            storage.write(path, b"x").unwrap();
+            assert_eq!(storage.read(path).unwrap(), b"x");
+        }
+    }
+
+    #[test]
+    fn mercurial_settings_are_never_written_read_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        for path in [
+            ".hg/hgrc",
+            "repo/.HG/hgrc",
+            "repo/hg~1/hgrc-not-shared",
+            "repo/.hg/sharedpath",
+            "repo/.hg//hgrc",
+        ] {
+            let error = storage.write(path, b"[hooks]\n").unwrap_err().to_string();
+            assert!(
+                error.contains("refused a Mercurial settings path"),
+                "{path}: {error}"
+            );
+        }
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "nothing was created"
+        );
+        // A Mercurial repository's data is ordinary xite data.
+        for path in ["repo/.hg/requires", "repo/.hg/store/00changelog.i"] {
+            storage.write(path, b"x").unwrap();
+            assert_eq!(storage.read(path).unwrap(), b"x");
+        }
+        // The owner's own hgrc is never served or deleted through the xite.
+        std::fs::write(dir.path().join("repo/.hg/hgrc"), b"[paths]\n").unwrap();
+        assert!(storage.read("repo/.hg/hgrc").is_err());
+        assert!(storage.read_range("repo/.hg/hgrc", 0, 4).is_err());
+        assert!(storage.delete("repo/.hg/hgrc").is_err());
+        assert!(dir.path().join("repo/.hg/hgrc").exists());
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod geoip;
 pub mod local_feed;
 mod nmh_auth;
 mod nmh_status;
+mod page_path;
 pub mod paths;
 pub mod pool;
 pub mod startup_hold;
@@ -1465,6 +1466,86 @@ fn wrapper_inner_path(path: &str, top_level_document: bool) -> Option<String> {
     }
 }
 
+/// A document request for a frame (`Sec-Fetch-Dest: iframe` or `frame`).
+fn framed_document(headers: &header::HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|dest| {
+            dest.eq_ignore_ascii_case("iframe") || dest.eq_ignore_ascii_case("frame")
+        })
+}
+
+/// The top-level URL of a framed wrapper request: the same path and query on
+/// the same origin, root-relative, so the browser resolves it against the
+/// frame's own URL. It comes from the request's own path only, never from a
+/// parameter. `requested` must name a xite (no URL delimiter can hide in it)
+/// and the rest of the path must not begin with a slash or backslash, which a
+/// browser reads as the start of another host. `None`: no escape page.
+fn framed_wrapper_target(
+    proxy_mode: bool,
+    requested: &str,
+    requested_path: &str,
+    raw_query: Option<&str>,
+) -> Option<String> {
+    if requested_path.starts_with(['/', '\\']) || requested_path.contains(|c: char| c.is_control())
+    {
+        return None;
+    }
+    let path = if proxy_mode {
+        format!("/{requested_path}")
+    } else {
+        let plain = requested
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+        if !plain || cross_xite_origin(requested).is_none() {
+            return None;
+        }
+        format!("/{requested}/{requested_path}")
+    };
+    let query = raw_query
+        .map(strip_wrapper_nonce)
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    Some(format!("{path}{query}"))
+}
+
+/// The answer to a framed wrapper request: a page with no content whose one
+/// script sends the top window to `target`, a URL of this node built from
+/// the request's own path ([`framed_wrapper_target`], or the node-origin URL
+/// the loopback content gate picks for a page of another xite). It
+/// carries no wrapper nonce, key or UI, so framing it shows nothing, and its
+/// only effect is a top-level navigation to a URL of this node that any page
+/// could open with a link. Xite frames allow top navigation; `replace` keeps
+/// the framing page out of the history, so Back does not bounce. The wrapper
+/// itself keeps `frame-ancestors 'none'`.
+fn framed_wrapper_escape(target: &str) -> Response {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let script = format!(
+        "try{{top.location.replace({})}}catch(e){{}}",
+        script_json(&json!(target))
+    );
+    let hash =
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(script.as_bytes()));
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                format!("default-src 'none'; script-src 'sha256-{hash}'; base-uri 'none'; form-action 'none'"),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::VARY, "Sec-Fetch-Dest".to_string()),
+            (header::REFERRER_POLICY, "same-origin".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        format!("<!doctype html><html><head><meta charset=\"utf-8\"><script>{script}</script></head><body></body></html>"),
+    )
+        .into_response()
+}
+
 /// A relative xite link on a path-form page resolves under its source address:
 /// `/source.epix/target.epix/`. Host-form pages already route `target.epix/` to
 /// that xite. Give browser navigations the same meaning in path mode, without
@@ -1544,6 +1625,21 @@ async fn render_wrapper(
         return Redirect::temporary(&format!("//{origin}/{requested_path}{query}")).into_response();
     }
     let proxy_mode = host.eq_ignore_ascii_case(&requested);
+    // The wrapper can never render inside a frame (frame-ancestors 'none').
+    // A frame that navigates to a wrapper URL - an older xite start page
+    // sending its own frame to another xite's page - would dead-end on the
+    // browser's "Can't Open This Page". Send the top window to the same URL
+    // instead, before any side effect of a wrapper render.
+    if framed_document(&headers) {
+        if let Some(target) = framed_wrapper_target(
+            proxy_mode,
+            &requested,
+            &requested_path,
+            raw_query.as_deref(),
+        ) {
+            return framed_wrapper_escape(&target);
+        }
+    }
     // Proxy hosts and the local loopback UI use a separate content origin per
     // xite. Shared LAN/gateway path access retains the opaque iframe sandbox.
     // The loopback host is selected below after resolving the canonical address.
@@ -2163,7 +2259,7 @@ async fn discover_and_link_identities(ctx: &Ctx) -> String {
     for candidate in found.iter().filter(|d| !d.held_locally && d.active) {
         let result = ctx
             .state
-            .identity_link_complete(&candidate.auth_address, Some(&candidate.name), None)
+            .identity_link_complete(&candidate.auth_address, Some(&candidate.name), None, None)
             .await;
         if result.is_ok_and(|r| r.get("xid").is_some()) {
             linked += 1;
@@ -3483,7 +3579,8 @@ async fn serve_file(
             // never fetch silently - ask the user once (wrapper confirm) and
             // 404 this request; the page retries after they accept.
             if optional && !ctx.state.optional_fetch_allowed(&address).await {
-                ctx.state.prompt_optional_download(&address, &path, info.size);
+                ctx.state
+                    .prompt_optional_download(&address, &path, info.size, None);
                 return (StatusCode::NOT_FOUND, "optional file (downloads disabled)")
                     .into_response();
             }
@@ -3594,7 +3691,8 @@ async fn serve_file(
         if on_disk.is_none() {
             if let Some((info, true)) = ctx.state.file_info_any(&address, &path).await {
                 if !ctx.state.optional_fetch_allowed(&address).await {
-                    ctx.state.prompt_optional_download(&address, &path, info.size);
+                    ctx.state
+                        .prompt_optional_download(&address, &path, info.size, None);
                     return (StatusCode::NOT_FOUND, "optional file (downloads disabled)")
                         .into_response();
                 }
@@ -4072,6 +4170,18 @@ fn content_type(path: &str) -> &'static str {
 struct WsQuery {
     wrapper_key: Option<String>,
     xite: Option<String>,
+    /// The wrapper page load this socket belongs to: new on every load of
+    /// the wrapper page, the same on each of its reconnects.
+    page: Option<String>,
+}
+
+/// Whether `page` is a page-load id a wrapper sends (`page` on its socket
+/// URL): 8 to 64 characters of `[A-Za-z0-9_-]`.
+fn valid_page_id(page: &str) -> bool {
+    (8..=64).contains(&page.len())
+        && page
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 async fn ws_upgrade(
@@ -4127,7 +4237,8 @@ async fn ws_upgrade(
             None => (None, false),
         },
     };
-    ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper))
+    let page = q.page.filter(|page| valid_page_id(page));
+    ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper, page))
 }
 
 /// One item pumped from the shared event broadcast to a connection's queue.
@@ -4139,7 +4250,13 @@ enum Pumped {
     Lagged,
 }
 
-async fn handle_ws(socket: WebSocket, ctx: Ctx, xite: Option<String>, wrapper: bool) {
+async fn handle_ws(
+    socket: WebSocket,
+    ctx: Ctx,
+    xite: Option<String>,
+    wrapper: bool,
+    page: Option<String>,
+) {
     use futures_util::{SinkExt, StreamExt};
     let session = if wrapper {
         WsSession::new_wrapper(ctx.state.clone(), xite)
@@ -4173,6 +4290,12 @@ async fn handle_ws(socket: WebSocket, ctx: Ctx, xite: Option<String>, wrapper: b
     // pushed for the xite while nothing was bound - the fix for prompts that
     // only appeared after a restart. Delivered once, to this connection.
     if let Some(addr) = session.xite.clone() {
+        // A wrapper names its page load: a dialog asked on this tab then
+        // lives while the page does, across this socket's reconnects, and a
+        // reload (a new page that never saw it) frees its caller.
+        if let Some(page) = page.as_deref().filter(|_| wrapper) {
+            ctx.state.set_conn_page(session.id, page);
+        }
         for payload in ctx.state.register_bound_conn(&addr, session.id) {
             ctx.state.deliver_payload_to(session.id, payload);
         }
@@ -4230,9 +4353,21 @@ async fn handle_ws(socket: WebSocket, ctx: Ctx, xite: Option<String>, wrapper: b
                             continue;
                         }
                         if let Some(only) = ev.only {
-                            if only == session.id
-                                && sink.send(Message::Text(ev.payload.into())).await.is_err()
-                            {
+                            if only != session.id {
+                                continue;
+                            }
+                            let merged = match (&ev.target, session.xite.as_deref()) {
+                                (Some(addr), Some(xite)) if addr != xite => {
+                                    merger_receives(&ctx.state, Some(xite), addr).await
+                                }
+                                _ => false,
+                            };
+                            let payload = if merged {
+                                merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
+                            } else {
+                                ev.payload
+                            };
+                            if sink.send(Message::Text(payload.into())).await.is_err() {
                                 break;
                             }
                             continue;
@@ -4244,8 +4379,10 @@ async fn handle_ws(socket: WebSocket, ctx: Ctx, xite: Option<String>, wrapper: b
                             None => true,
                             Some(ch) => session.in_channel(ch),
                         };
-                        let target_ok = match (&ev.target, &ev.channel) {
-                            (None, _) => true,
+                        // None: not for this connection. Some(true): a merged
+                        // xite's event on its merger's page.
+                        let delivery = match (&ev.target, &ev.channel) {
+                            (None, _) => Some(false),
                             // Bound xite matches, or the connection joined this
                             // channel for all xites (channelJoinAllsite), or the
                             // event is for a xite merged into this connection's
@@ -4253,12 +4390,26 @@ async fn handle_ws(socket: WebSocket, ctx: Ctx, xite: Option<String>, wrapper: b
                             // to their merger's sockets - Git Epix's repo pages
                             // track their repo xite's download this way).
                             (Some(addr), channel) => {
-                                session.xite.as_deref() == Some(addr.as_str())
+                                if session.xite.as_deref() == Some(addr.as_str())
                                     || channel.as_deref().is_some_and(|ch| session.in_allsite(ch))
-                                    || merger_receives(&ctx.state, session.xite.as_deref(), addr).await
+                                {
+                                    Some(false)
+                                } else if merger_receives(&ctx.state, session.xite.as_deref(), addr).await {
+                                    Some(true)
+                                } else {
+                                    None
+                                }
                             }
                         };
-                        if channel_ok && target_ok && sink.send(Message::Text(ev.payload.into())).await.is_err() {
+                        let Some(merged) = delivery.filter(|_| channel_ok) else {
+                            continue;
+                        };
+                        let payload = if merged {
+                            merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
+                        } else {
+                            ev.payload
+                        };
+                        if sink.send(Message::Text(payload.into())).await.is_err() {
                             break;
                         }
                     }
@@ -4282,6 +4433,17 @@ async fn handle_ws(socket: WebSocket, ctx: Ctx, xite: Option<String>, wrapper: b
     // stopped once its websocket closed).
     ctx.state.console_log_streams_close(session.id).await;
     pump.abort();
+}
+
+/// A merged xite's event as its merger's page gets it: a `setSiteInfo` carries
+/// the merger's identity fields, because that page's writes into the merged
+/// xite sign as the merger's identity ([`AppState::merger_view_of_event`]).
+async fn merger_payload(state: &Arc<AppState>, merger: Option<&str>, payload: String) -> String {
+    let Some(merger) = merger else { return payload };
+    state
+        .merger_view_of_event(&payload, merger)
+        .await
+        .unwrap_or(payload)
 }
 
 /// Whether a session bound to `session_xite` should also receive events
@@ -4328,7 +4490,14 @@ async fn handle_text(ctx: &Ctx, session: &WsSession, text: &str) -> String {
         }
         if let Some(to) = req.get("to").and_then(|v| v.as_i64()) {
             let result = req.get("result").cloned().unwrap_or(Value::Null);
-            ctx.state.resolve_callback(to, result);
+            // Nothing waits on `to` any more: the dialog was answered already,
+            // or its wait was given up. Say so rather than drop it silently,
+            // but never log the answer itself (a prompt's may be a secret).
+            if !ctx.state.resolve_callback(to, result) {
+                ctx.state
+                    .log("INFO", format!("ws response to unknown or expired callback {to} ignored"))
+                    .await;
+            }
         }
         return String::new(); // no reply to a response
     }
