@@ -100,7 +100,7 @@ ALTER TABLE runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'once';
 
 const XITE_GRANT_COLUMNS: &str = "xite, publisher, enabled, capabilities, runtime_profiles, \
                                   limits, allow_run_once, allow_background, created_unix, \
-                                  expires_unix, label";
+                                  expires_unix, label, tracker_signer";
 const RUN_COLUMNS: &str = "started_unix, finished_unix, program, declaration_digest, \
                            artifact_sha256, input_digest, status, message, cpu_seconds, peak_rss, \
                            occurrence, trigger";
@@ -123,6 +123,9 @@ pub struct XiteGrant {
     pub xite: String,
     /// Root address of the publisher whose signature the grant trusts.
     pub publisher: String,
+    /// User signing address bound at consent for the tracker refresh capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_signer: Option<String>,
     /// Whether the xite may activate and run at all.
     pub enabled: bool,
     /// Capabilities the xite's programs may hold.
@@ -218,6 +221,9 @@ fn decode<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
 
 fn validate_grant(grant: &XiteGrant) -> Result<()> {
     identifier(&grant.xite)?;
+    if let Some(signer) = &grant.tracker_signer {
+        identifier(signer).map_err(|_| Error::invalid("invalid tracker signer"))?;
+    }
     identifier(&grant.publisher).map_err(|_| Error::invalid("invalid publisher"))?;
     if grant.runtime_profiles.len() > MAX_RUNTIME_PROFILES {
         return Err(Error::invalid("too many runtime profiles"));
@@ -282,6 +288,7 @@ fn xite_grant_row(row: &rusqlite::Row<'_>) -> Result<XiteGrant> {
         created_unix: row.get(8)?,
         expires_unix: row.get(9)?,
         label: row.get(10)?,
+        tracker_signer: row.get(11)?,
     })
 }
 
@@ -394,7 +401,7 @@ impl DurableState {
     ///
     /// The authority generation advances when the row is new, when a policy
     /// row existed without a xite grant, or when `enabled`, `capabilities`,
-    /// `runtime_profiles` or `publisher` change; the limits generation only
+    /// `runtime_profiles`, `publisher` or `tracker_signer` change; the limits generation only
     /// when `limits` change. `allow_run_once`, `allow_background`,
     /// `expires_unix`, `created_unix` and `label` never move a generation:
     /// none of them widens what a running invocation may do. Existing usage,
@@ -418,7 +425,8 @@ impl DurableState {
                                 prev.enabled != grant.enabled
                                     || prev.capabilities != grant.capabilities
                                     || prev.runtime_profiles != grant.runtime_profiles
-                                    || prev.publisher != grant.publisher,
+                                    || prev.publisher != grant.publisher
+                                    || prev.tracker_signer != grant.tracker_signer,
                                 prev.limits != grant.limits,
                             ),
                         };
@@ -457,14 +465,14 @@ impl DurableState {
             conn.execute(
                 &format!(
                     "INSERT INTO xite_grants ({XITE_GRANT_COLUMNS}) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
                      ON CONFLICT(xite) DO UPDATE SET publisher=excluded.publisher, \
                      enabled=excluded.enabled, capabilities=excluded.capabilities, \
                      runtime_profiles=excluded.runtime_profiles, limits=excluded.limits, \
                      allow_run_once=excluded.allow_run_once, \
                      allow_background=excluded.allow_background, \
                      created_unix=excluded.created_unix, expires_unix=excluded.expires_unix, \
-                     label=excluded.label"
+                     label=excluded.label, tracker_signer=excluded.tracker_signer"
                 ),
                 params![
                     grant.xite,
@@ -478,6 +486,7 @@ impl DurableState {
                     grant.created_unix,
                     grant.expires_unix,
                     grant.label,
+                    grant.tracker_signer,
                 ],
             )?;
             Ok(Generations {

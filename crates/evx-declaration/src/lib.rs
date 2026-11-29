@@ -160,9 +160,7 @@ pub struct Job {
     pub max_concurrency: u32,
 }
 
-/// A trigger this host understands. Only interval schedules exist in this
-/// milestone; calendar and event triggers are declared with another `type`
-/// and land in `unsupported`.
+/// A durable trigger with an explicit cadence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Schedule {
@@ -175,6 +173,13 @@ pub enum Schedule {
         /// Where the period is counted from.
         anchor: Anchor,
         /// What to do with occurrences that passed while the host was off.
+        missed: Missed,
+    },
+    /// Run once a day at the given UTC minute, counted from midnight.
+    DailyUtc {
+        /// 0 for midnight through 1439 for 23:59 UTC.
+        minute: u16,
+        /// Missed-occurrence policy.
         missed: Missed,
     },
 }

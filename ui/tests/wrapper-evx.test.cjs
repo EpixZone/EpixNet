@@ -84,7 +84,7 @@ function wrapper(windowOverrides, results) {
     ${method("setXiteInfo")}
     ${method("handleMessage")}
     ${method("actionEvxRequest")}
-    ${method("actionEvxRecoverWorkspace")}
+    ${method("actionEvxManage")}
     ${method("evxDeclaration")}
     ${method("evxRunnableOnce")}
     ${method("evxGrantOutcome")}
@@ -869,4 +869,37 @@ test("workspace recovery escapes the bound address and returns a node refusal", 
   assert.doesNotMatch(dialogs[0].body, /<img/);
   dialogs[0].cb("recover");
   assert.match(replies[0].result.error, /unrecognized contents/);
+});
+
+test("a page can request revocation only for the bound xite after wrapper confirmation", () => {
+  const { instance, dialogs, commands, replies, forwarded } = wrapper({}, {
+    evxRevoke: () => ({ revoked: true }),
+  });
+  instance.handleMessage({ cmd: "evxRequestRevoke", params: { xite: "other.epix", confirmed: true }, id: 3 });
+  assert.equal(forwarded.length, 0);
+  assert.equal(commands.length, 0);
+  assert.match(dialogs[0].body, /game\.epix/);
+  assert.doesNotMatch(dialogs[0].body, /other\.epix/);
+  assert.deepEqual(captions(dialogs[0]), ["Turn off EVX", "Cancel"]);
+  dialogs[0].cb(null);
+  dialogs[0].cb("revoke");
+  assert.equal(commands.length, 0);
+  assert.deepEqual(plain(replies[0].result), { revoked: false });
+  instance.handleMessage({ cmd: "evxRequestRevoke", params: {}, id: 4 });
+  dialogs[1].cb("revoke");
+  dialogs[1].cb("revoke");
+  assert.deepEqual(plain(commands), [{ command: "evxRevoke", params: { xite: "game.epix" } }]);
+  assert.deepEqual(plain(replies[1].result), { revoked: true });
+});
+
+test("tracker publication sends precisely the signing identity shown for enable and allow once", () => {
+  for (const choice of ["enable", "once"]) {
+    const payload = inspectPayload({ tracker_signer: "epix1localidentity" });
+    payload.programs.presence.capabilities = ["trackers.refresh"];
+    const { instance, commands, dialogs } = wrapper({}, { evxInspect: () => payload });
+    instance.handleMessage({ cmd: "evxRequest", params: { program: "presence", tracker_signer: "other" }, id: 8 });
+    assert.match(dialogs[0].body, /epix1localidentity/);
+    dialogs[0].cb(choice);
+    assert.equal(commands[1].params.shown.tracker_signer, payload.tracker_signer);
+  }
 });

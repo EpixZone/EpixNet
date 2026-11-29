@@ -412,9 +412,38 @@ fn parse_schedule(
         required(schedule, &field, "type")?,
         &format!("{field}.type"),
     )?;
-    if kind != "interval" {
+    if !matches!(kind, "interval" | "daily_utc") {
         reasons.push(format!("schedule type {kind:?} not supported"));
         return Ok(None);
+    }
+    let missed_name = string(
+        required(schedule, &field, "missed")?,
+        &format!("{field}.missed"),
+    )?;
+    let missed = match missed_name {
+        "skip" => Some(Missed::Skip),
+        "coalesce" => Some(Missed::Coalesce),
+        other => {
+            reasons.push(format!("schedule missed policy {other:?} not supported"));
+            None
+        }
+    };
+
+    if kind == "daily_utc" {
+        only_fields(schedule, &field, &["type", "minute", "missed"])?;
+        let minute = integer(
+            required(schedule, &field, "minute")?,
+            &format!("{field}.minute"),
+        )?;
+        if !(0..1440).contains(&minute) {
+            return Err(DeclarationError::malformed(format!(
+                "{field}.minute: must be 0 through 1439"
+            )));
+        }
+        return Ok(missed.map(|missed| Schedule::DailyUtc {
+            minute: minute as u16,
+            missed,
+        }));
     }
     only_fields(schedule, &field, &["type", "seconds", "anchor", "missed"])?;
 
@@ -437,19 +466,6 @@ fn parse_schedule(
         "unix_epoch" => Some(Anchor::UnixEpoch),
         other => {
             reasons.push(format!("schedule anchor {other:?} not supported"));
-            None
-        }
-    };
-
-    let missed_name = string(
-        required(schedule, &field, "missed")?,
-        &format!("{field}.missed"),
-    )?;
-    let missed = match missed_name {
-        "skip" => Some(Missed::Skip),
-        "coalesce" => Some(Missed::Coalesce),
-        other => {
-            reasons.push(format!("schedule missed policy {other:?} not supported"));
             None
         }
     };

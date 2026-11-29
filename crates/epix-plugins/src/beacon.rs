@@ -123,15 +123,25 @@ async fn run_cycle(state: &Arc<AppState>, book: &mut TrackerBook, path: &PathBuf
         discover_from_peers(state, book).await;
     }
 
-    // The optional community list published on a xite.
+    // Re-resolve the configured community source on each pass.
+    let mut sources = Vec::new();
+    match state.config_get("trackers_file").await {
+        Some(Value::String(paths)) => sources.extend(paths.lines().map(|s| s.trim().to_owned())),
+        Some(Value::Array(paths)) => sources.extend(paths.iter().filter_map(Value::as_str).map(|s| s.trim().to_owned())),
+        _ => {}
+    }
     if let Some(spec) = state
         .config_get("trackers_xite")
         .await
         .and_then(|v| v.as_str().map(str::to_string))
         .filter(|s| !s.trim().is_empty())
     {
-        for tracker in load_xite_list(state, spec.trim()).await {
-            book.found(&tracker.to_string());
+        if user_source(spec.trim()).is_some() {
+            sources.push(spec.trim().to_owned());
+        } else if !reserved_user_source(spec.trim()) {
+            for tracker in load_xite_list(state, spec.trim()).await {
+                book.found(&tracker.to_string());
+            }
         }
     }
 
@@ -143,11 +153,23 @@ async fn run_cycle(state: &Arc<AppState>, book: &mut TrackerBook, path: &PathBuf
         .and_then(|v| v.as_str().map(str::to_string))
         .map(|m| m != "disable" && !m.is_empty())
         .unwrap_or(false);
-    let live: Vec<Tracker> = book
+    let mut live: Vec<Tracker> = book
         .addresses()
         .into_iter()
         .filter(|t| i2p_enabled || !matches!(t, Tracker::Epix(PeerAddr::I2p { .. })))
         .collect();
+    // Keep this snapshot out of the persistent gossip book. Switching the
+    // selected user (or clearing the setting) drops the old contribution.
+    let mut checked = std::collections::HashSet::new();
+    for (address, trusted) in sources.iter().filter_map(|spec| user_source(spec)) {
+        if checked.insert((address, trusted)) {
+            for tracker in load_user_list(state, address, trusted).await {
+                if !live.iter().any(|known| known.to_string() == tracker.to_string()) {
+                    live.push(tracker);
+                }
+            }
+        }
+    }
     let prev = state.extra_trackers().await;
     if live != prev {
         state
@@ -214,6 +236,10 @@ async fn publish_owned_list(state: &Arc<AppState>, book: &mut TrackerBook) -> bo
     else {
         return false;
     };
+    // A dynamic user source is read-only, including on the owner's node.
+    if reserved_user_source(spec.trim()) {
+        return false;
+    }
     let Some((address, inner_path)) = spec.trim().split_once('/') else { return false };
     // Consume-only unless this node holds the xite's signing key.
     let Some(key) = state.xite_privatekey(address).await else { return false };
@@ -266,6 +292,53 @@ async fn publish_owned_list(state: &Arc<AppState>, book: &mut TrackerBook) -> bo
         )
         .await;
     true
+}
+
+fn reserved_user_source(spec: &str) -> bool {
+    spec.contains(['{', '}'])
+        || spec.split_once('/').is_some_and(|(_, path)| path.starts_with("data/users/") && path.ends_with("/trackers.txt"))
+}
+
+/// A logical path in the synced xite store. No host filesystem expansion.
+fn user_source(spec: &str) -> Option<(&str, Option<&str>)> {
+    let spec = spec.strip_prefix("{data_dir}/").unwrap_or(spec);
+    let (address, rest) = spec.split_once("/data/users/")?;
+    let user = rest.strip_suffix("/trackers.txt")?;
+    if !epix_crypt::is_valid_address(address) {
+        return None;
+    }
+    if user == "{newest_dir}" {
+        return Some((address, None));
+    }
+    let (name, tld) = user.split_once('.')?;
+    (tld.eq_ignore_ascii_case("epix") && (1..=63).contains(&name.len())
+        && !name.starts_with('-') && !name.ends_with('-')
+        && name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'-'))
+        .then_some((address, Some(user)))
+}
+
+async fn load_user_list(state: &Arc<AppState>, address: &str, trusted: Option<&str>) -> Vec<Tracker> {
+    if !state.has_xite(address).await {
+        state.ensure_xite(address).await;
+    }
+    // Use the node's bounded sync coordinator. The next pass sees new
+    // contributions even if no peer pushed an announcement to this reader.
+    state.request_xite_update(address).await;
+    state.user_tracker_list(address, trusted, |bytes| {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut trackers = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if let Some(tracker) = Tracker::community_bt(line) {
+                if !trackers.contains(&tracker) {
+                    trackers.push(tracker);
+                }
+                if trackers.len() == BOOK_CAP {
+                    break;
+                }
+            }
+        }
+        (!trackers.is_empty()).then_some(trackers)
+    }).await.unwrap_or_default()
 }
 
 /// Read + parse a tracker list published on a xite (`<address>/<inner_path>`),
@@ -329,7 +402,7 @@ fn canonical_groups(working: &[String]) -> (Vec<String>, Vec<String>) {
                     epix.push(s);
                 }
             }
-            Some(t @ Tracker::Bt(_)) => {
+            Some(t @ (Tracker::Bt(_) | Tracker::CommunityBt(_))) => {
                 let s = t.to_string();
                 if !bt.contains(&s) {
                     bt.push(s);
@@ -715,6 +788,24 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn community_sources_support_rotation_and_explicit_identity() {
+        let address = "epix1th0pdva7du8y3uw0l8zxe42dctc4v36j9sfqv6";
+        for prefix in ["", "{data_dir}/"] {
+            let base = format!("{prefix}{address}/data/users/");
+            let newest = format!("{base}{{newest_dir}}/trackers.txt");
+            assert_eq!(user_source(&newest), Some((address, None)));
+            let fixed = format!("{base}mud.epix/trackers.txt");
+            assert_eq!(user_source(&fixed), Some((address, Some("mud.epix"))));
+            assert!(reserved_user_source(&fixed));
+            for name in ["..", "x/y", "mud.epix/..", "-mud.epix", "mud.example"] {
+                let invalid = format!("{base}{name}/trackers.txt");
+                assert_eq!(user_source(&invalid), None);
+                assert!(reserved_user_source(&invalid));
+            }
+        }
+    }
 
     #[test]
     fn book_reads_and_extends_the_python_format() {

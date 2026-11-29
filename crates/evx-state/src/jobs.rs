@@ -297,10 +297,9 @@ pub(crate) fn seed_job_guards(conn: &Connection) -> Result<()> {
     for xite in xites {
         for job in load_jobs(conn, &xite)? {
             if let Some(index) = job.last_slot {
-                let seconds = period(&parse_schedule(&job.schedule)?)?;
-                let start = index
-                    .checked_mul(seconds)
-                    .ok_or_else(|| Error::conflict("stored job slot overflows"))?;
+                let cadence = Cadence::from_schedule(&parse_schedule(&job.schedule)?)?;
+                let seconds = cadence.seconds;
+                let start = cadence.slot(index)?.start_unix;
                 timestamp(start, "stored slot start")?;
                 conn.execute(
                     "INSERT INTO job_guards VALUES (?1,?2,?3,?4) ON CONFLICT(xite,job,period) \
@@ -396,23 +395,41 @@ pub struct Slot {
     pub end_unix: u64,
 }
 
-/// The period of a schedule, after checking it is one this host can slot.
-/// The declaration parser already requires `seconds >= 1`, but a schedule
-/// reaches this crate as a value that may have been stored by an older
-/// build or handed over by a caller, so the bound is checked again here
-/// rather than trusted; a zero period would divide by zero.
-fn period(schedule: &Schedule) -> Result<u64> {
-    match schedule {
-        Schedule::Interval {
-            seconds,
-            anchor: Anchor::UnixEpoch,
-            missed: _,
-        } => {
-            if *seconds == 0 || *seconds > MAX_LIMIT {
-                return Err(Error::invalid("invalid schedule period"));
+/// `advance` is the distance from the start of the first (possibly partial)
+/// slot to the Unix epoch. This keeps slot indexes nonnegative near 1970.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cadence {
+    seconds: u64,
+    advance: u64,
+}
+
+impl Cadence {
+    fn from_schedule(schedule: &Schedule) -> Result<Self> {
+        match *schedule {
+            Schedule::Interval { seconds, anchor: Anchor::UnixEpoch, .. }
+                if (1..=MAX_LIMIT).contains(&seconds) => Ok(Self { seconds, advance: 0 }),
+            Schedule::DailyUtc { minute, .. } if minute < 1440 => {
+                let seconds = 86_400;
+                Ok(Self { seconds, advance: (seconds - u64::from(minute) * 60) % seconds })
             }
-            Ok(*seconds)
+            _ => Err(Error::invalid("invalid schedule period or UTC minute")),
         }
+    }
+
+    fn slot(&self, index: u64) -> Result<Slot> {
+        let boundary = index.checked_mul(self.seconds)
+            .ok_or_else(|| Error::invalid("slot timestamp overflow"))?;
+        let end = boundary.checked_add(self.seconds)
+            .ok_or_else(|| Error::invalid("slot timestamp overflow"))?;
+        Ok(Slot {
+            index,
+            start_unix: boundary.saturating_sub(self.advance),
+            end_unix: end - self.advance,
+        })
+    }
+
+    fn at(&self, now: u64) -> Result<Slot> {
+        self.slot((now + self.advance) / self.seconds)
     }
 }
 
@@ -425,7 +442,7 @@ fn encode_schedule(schedule: &Schedule) -> Result<String> {
     serde_json::to_string(schedule).map_err(|_| Error::invalid("unsupported schedule"))
 }
 
-fn validate_spec(spec: &JobSpec) -> Result<u64> {
+fn validate_spec(spec: &JobSpec) -> Result<Cadence> {
     identifier(&spec.job).map_err(|_| Error::invalid("invalid job"))?;
     if spec.job.len() > MAX_JOB_ID {
         return Err(Error::invalid("job id too long for an occurrence id"));
@@ -434,7 +451,7 @@ fn validate_spec(spec: &JobSpec) -> Result<u64> {
     if spec.max_concurrency == 0 || spec.max_concurrency > MAX_JOB_CONCURRENCY {
         return Err(Error::invalid("invalid max_concurrency"));
     }
-    period(&spec.schedule)
+    Cadence::from_schedule(&spec.schedule)
 }
 
 fn validate_digest(declaration_digest: &str) -> Result<()> {
@@ -579,8 +596,8 @@ impl DurableState {
         }
         let mut encoded = Vec::with_capacity(jobs.len());
         for spec in jobs {
-            let seconds = validate_spec(spec)?;
-            encoded.push((spec, seconds, encode_schedule(&spec.schedule)?));
+            let cadence = validate_spec(spec)?;
+            encoded.push((spec, cadence, encode_schedule(&spec.schedule)?));
         }
         let mut names: Vec<&str> = jobs.iter().map(|spec| spec.job.as_str()).collect();
         names.sort_unstable();
@@ -597,8 +614,15 @@ impl DurableState {
                     )?;
                 }
             }
-            for (spec, seconds, schedule) in &encoded {
-                let slot_start = (now / seconds) * seconds;
+            for (spec, cadence, schedule) in &encoded {
+                let slot = cadence.at(now)?;
+                // New daily jobs first run at the next requested UTC minute.
+                // Existing jobs retain overdue work across restarts.
+                let first_due = match spec.schedule {
+                    Schedule::DailyUtc { minute, .. }
+                        if now % 86_400 != u64::from(minute) * 60 => slot.end_unix,
+                    _ => slot.start_unix,
+                };
                 match load_job(conn, xite, &spec.job)? {
                     None => {
                         conn.execute(
@@ -613,7 +637,7 @@ impl DurableState {
                                 schedule,
                                 spec.max_concurrency,
                                 declaration_digest,
-                                slot_start,
+                                first_due,
                                 now,
                             ],
                         )?;
@@ -625,8 +649,8 @@ impl DurableState {
                         )?;
                     }
                     Some(old) => {
-                        let same_period = period(&parse_schedule(&old.schedule)?)? == *seconds;
-                        if same_period {
+                        let old_cadence = Cadence::from_schedule(&parse_schedule(&old.schedule)?)?;
+                        if old_cadence == *cadence {
                             update_job(
                                 conn,
                                 "UPDATE jobs SET program=?1, schedule=?2, max_concurrency=?3, \
@@ -655,7 +679,7 @@ impl DurableState {
                                     spec.max_concurrency,
                                     declaration_digest,
                                     now,
-                                    slot_start,
+                                    first_due,
                                     xite,
                                     spec.job,
                                 ],
@@ -865,20 +889,15 @@ impl DurableState {
         Ok(xites)
     }
 
-    /// The slot an interval schedule puts `now` in: `index = now / seconds`,
-    /// `start = index * seconds`, `end = start + seconds`, anchored at the
-    /// Unix epoch. A boundary second belongs to the slot it starts. Pure:
-    /// touches no database.
+    /// The slot containing a Unix timestamp. A boundary belongs to the slot it starts.
     pub fn slot_at(schedule: &Value, now: u64) -> Result<Slot> {
         timestamp(now, "now")?;
-        let seconds = period(&parse_schedule(schedule)?)?;
-        let index = now / seconds;
-        let start_unix = index * seconds;
-        Ok(Slot {
-            index,
-            start_unix,
-            end_unix: start_unix + seconds,
-        })
+        Cadence::from_schedule(&parse_schedule(schedule)?)?.at(now)
+    }
+
+    /// Resolve a recorded index using the original schedule boundaries.
+    pub fn slot_by_index(schedule: &Value, index: u64) -> Result<Slot> {
+        Cadence::from_schedule(&parse_schedule(schedule)?)?.slot(index)
     }
 
     /// The occurrence id for a job slot: the job id, [`OCCURRENCE_SEPARATOR`]
@@ -931,7 +950,9 @@ impl DurableState {
             return Err(Error::invalid("job belongs to another xite"));
         }
         identifier(&job.job).map_err(|_| Error::invalid("invalid job"))?;
-        if Self::slot_at(&job.schedule, slot.start_unix)? != *slot {
+        let cadence = Cadence::from_schedule(&parse_schedule(&job.schedule)?)?;
+        timestamp(slot.start_unix, "slot start")?;
+        if cadence.at(slot.start_unix)? != *slot {
             return Err(Error::invalid("slot does not belong to the job's schedule"));
         }
         let occurrence = Self::occurrence_id(&job.job, slot);
@@ -977,7 +998,7 @@ impl DurableState {
             }
             let latest: Option<u64> = conn.query_row(
                 "SELECT latest_start_unix FROM job_guards WHERE xite=?1 AND job=?2 AND period=?3",
-                params![xite, job.job, slot.end_unix - slot.start_unix], |row| row.get(0),
+                params![xite, job.job, cadence.seconds], |row| row.get(0),
             ).optional()?;
             if load_invocation(conn, xite, &occurrence)?.is_none() {
                 if latest.is_some_and(|last| slot.start_unix <= last) {
@@ -1002,7 +1023,7 @@ impl DurableState {
                 conn.execute(
                     "INSERT INTO job_guards VALUES (?1,?2,?3,?4) ON CONFLICT(xite,job,period) \
                      DO UPDATE SET latest_start_unix=MAX(latest_start_unix,excluded.latest_start_unix)",
-                    params![xite, job.job, slot.end_unix - slot.start_unix, slot.start_unix],
+                    params![xite, job.job, cadence.seconds, slot.start_unix],
                 )?;
                 update_job(
                     conn,

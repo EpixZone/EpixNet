@@ -382,6 +382,13 @@ pub(crate) fn chain_egress_ok() -> Result<()> {
     chain_route_snapshot().map(|_| ())
 }
 
+/// The egress route for node-owned HTTPS requests, with the same atomic
+/// Tor readiness and proxy validation as chain RPC. Take a fresh snapshot for
+/// each request so that a Tor-only node never falls back to direct DNS or HTTP.
+pub fn node_https_proxy() -> Result<Option<String>> {
+    chain_route_snapshot().map(|route| route.socks)
+}
+
 /// Build an HTTP client and return the exact atomic route generation it uses.
 /// Proxy parse/build failures are errors and never fall back to a direct client.
 pub(crate) fn http_client(timeout: std::time::Duration) -> Result<(u64, reqwest::Client)> {

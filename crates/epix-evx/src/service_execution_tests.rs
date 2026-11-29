@@ -113,28 +113,41 @@ impl Drop for TestRoot {
 }
 
 async fn fixture(with_job: bool, scheduler: bool) -> (TestRoot, Arc<AppState>, Arc<EvxService>, String) {
+    fixture_with_program(with_job, scheduler, READY_THEN_SPIN, "game.score.get").await
+}
+
+async fn fixture_with_program(
+    with_job: bool, scheduler: bool, program: &str, capability: &str,
+) -> (TestRoot, Arc<AppState>, Arc<EvxService>, String) {
     let worker = worker_binary();
     let dir = tempfile::tempdir().unwrap();
     let app = AppState::with_data_dir("test", dir.path());
     let key = epix_crypt::new_seed();
     let xite = epix_crypt::privatekey_to_address(&key).unwrap();
+    if capability == "trackers.refresh" {
+        let signer = app.test_support_link_identity("tracker").await;
+        app.identity_select(&xite, Some(&signer)).await.unwrap();
+    }
     let served = dir.path().join("data").join(&xite);
     tokio::fs::create_dir_all(served.join("evx")).await.unwrap();
     let storage = XiteStorage::new(&served);
-    let module = evx_runtime::text_to_binary(READY_THEN_SPIN).unwrap();
+    let module = evx_runtime::text_to_binary(program).unwrap();
     storage.write("evx/main.wasm", &module).unwrap();
     let mut content = json!({
         "address": xite, "title": "EVX cancellation fixture", "modified": 1_700_000_000.0,
         "files": { "evx/main.wasm": { "size": module.len(), "sha512": XiteStorage::hash_bytes(&module) } },
         "evx": { "version": 1, "programs": { "calc": {
             "runtime_profile": "wasm-core-v1", "entry": "evx/main.wasm", "allow_run_once": true,
-            "capabilities": [{ "api": "game.score.get" }],
+            "capabilities": [{ "api": capability }],
             "limits": { "fuel": HOST_CEILING.fuel, "wall_seconds": 30.0, "process_cpu_seconds": 30.0 }
         } }, "jobs": { "sync": {
             "program": "calc", "schedule": { "type": "interval", "seconds": 1, "anchor": "unix_epoch", "missed": "skip" },
             "max_concurrency": 1
         } } }
     });
+    if capability == "trackers.refresh" && with_job {
+        install_tracker_fixture(&app, &storage, &mut content, &key);
+    }
     if !with_job {
         content["evx"]["jobs"] = json!({});
     }
@@ -154,6 +167,165 @@ async fn fixture(with_job: bool, scheduler: bool) -> (TestRoot, Arc<AppState>, A
     }).await.unwrap();
 
     (TestRoot(dir), app, service, xite)
+}
+
+const TRACKER_REQUEST: &str = r#"(module
+  (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{\"op\":\"trackers.refresh\"}")
+  (data (i32.const 32) "{\"ok\":true,\"queued\":true}")
+
+  (func (export "run") (result i32)
+    (local $i i32)
+    ;; Only the broker's positive acknowledgement permits normal completion.
+    (if (i32.ne (call $call (i32.const 0) (i32.const 25)
+                            (i32.const 128) (i32.const 4096))
+                (i32.const 25))
+      (then unreachable))
+    (loop $compare
+      (if (i32.ne (i32.load8_u offset=32 (local.get $i))
+                  (i32.load8_u offset=128 (local.get $i)))
+        (then unreachable))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $compare (i32.lt_u (local.get $i) (i32.const 25))))
+    (i32.const 0)))"#;
+
+fn install_tracker_fixture(
+    app: &AppState, storage: &XiteStorage, root: &mut serde_json::Value, owner: &str,
+) {
+    const PRIMARY: &str = "https://newtrackon.com/api/stable";
+    const MIRROR: &str = "https://ngosang.github.io/trackerslist/trackers_best.txt";
+    const SECOND: &str = "https://cf.trackerslist.com/best.txt";
+    let feeds = json!({"sources": [{"url": PRIMARY, "mirrors": [MIRROR]}, SECOND]});
+    let bytes = serde_json::to_vec(&feeds).unwrap();
+    storage.write("sources.json", &bytes).unwrap();
+    root["inner_path"] = json!("content.json");
+    root["evx"]["programs"]["calc"]["limits"] = json!({
+        "host_calls": 1, "host_call_seconds": 5, "wall_seconds": 30,
+        "fuel": 10000, "memory_bytes": 65536, "storage_bytes": 0
+    });
+    root["files"]["sources.json"] = json!({"size": bytes.len(), "sha512": XiteStorage::hash_bytes(&bytes)});
+    root["includes"] = json!({"data/users/content.json": {"signers": [], "signers_required": 1}});
+    let mut governor = json!({
+        "address": root["address"], "inner_path": "data/users/content.json", "modified": 1,
+        "files": {}, "user_contents": {
+            "cert_signers": {"xid.epix": ["chain"]},
+            "permission_rules": {".*": {
+                "files_allowed": "^trackers\\.txt$", "max_size": 131072,
+                "files_allowed_optional": "^$", "max_size_optional": 0, "includes_allowed": false
+            }}
+        }
+    });
+    epix_content::sign(&mut governor, owner).unwrap();
+    storage.write("data/users/content.json", &serde_json::to_vec(&governor).unwrap()).unwrap();
+
+    // A closed feed map exercises fallback without using external DNS or HTTP.
+    crate::trackers::set_test_feeds(app, [
+        (MIRROR.into(), "# mirror\nudp://one.example:80/announce\ninvalid".into()),
+        (SECOND.into(), "udp://one.example:80/announce\nhttps://two.example/announce".into()),
+    ].into());
+    // The current slot started an hour ago, outside startup jitter on every host.
+    let now = crate::service::now_unix().unwrap();
+    root["evx"]["jobs"]["sync"]["schedule"] = json!({
+        "type": "daily_utc", "minute": (now / 60 + 1440 - 60) % 1440, "missed": "coalesce"
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daily_tracker_job_publishes_a_signed_user_list_without_a_browser() {
+    let (dir, app, service, xite) =
+        fixture_with_program(true, true, TRACKER_REQUEST, "trackers.refresh").await;
+    let auth = app.user_auth_address(&xite).await.unwrap();
+    let storage = XiteStorage::new(dir.0.path().join("data").join(&xite));
+    let root = storage.read("content.json").unwrap();
+    let governor = storage.read("data/users/content.json").unwrap();
+    assert!(!app.xite_owned(&xite).await);
+    assert!(!storage.exists(&format!("data/users/{auth}/trackers.txt")));
+
+    // Place the granted daily job at its current overdue slot, as after a
+    // node restart. Wake the ordinary scheduler; no run-once or page call.
+    let job = service.durable().jobs(&xite).unwrap().remove(0);
+    let now = crate::service::now_unix().unwrap();
+    let slot = evx_state::DurableState::slot_at(&job.schedule, now).unwrap();
+    service.durable().set_job_next_due(&xite, &job.job, Some(slot.start_unix)).unwrap();
+    service.wake();
+    wait_for("the persisted daily tracker update", || {
+        !service.durable().runs(&xite).unwrap().is_empty()
+            && service.durable().incomplete_occurrences(Some(&xite)).unwrap().is_empty()
+    }).await;
+    let runs = service.durable().runs(&xite).unwrap();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.status, "ok", "{run:?}");
+    let occurrence = evx_state::DurableState::occurrence_id(&job.job, &slot);
+    assert_eq!(run.occurrence.as_deref(), Some(occurrence.as_str()));
+    let row = service.durable().jobs(&xite).unwrap().remove(0);
+    assert_eq!(row.last_slot, Some(slot.index));
+    assert_eq!(row.failures, 0);
+    assert!(row.next_due_unix.unwrap() > now);
+
+    let expected = b"udp://one.example:80/announce\nhttps://two.example/announce";
+    let child_dir = format!("data/users/{auth}");
+    let signed = storage.read(&format!("{child_dir}/content.json")).unwrap();
+    let child: serde_json::Value = serde_json::from_slice(&signed).unwrap();
+    assert!(epix_content::verify_signer(&child, &auth));
+    assert_eq!(child["cert_user_id"], "tracker@xid.epix");
+    assert_eq!(child["files"]["trackers.txt"]["sha512"], XiteStorage::hash_bytes(expected));
+    assert_eq!(storage.read(&format!("{child_dir}/trackers.txt")).unwrap(), expected);
+    assert_eq!(storage.read("content.json").unwrap(), root);
+    assert_eq!(storage.read("data/users/content.json").unwrap(), governor);
+    assert!(!storage.exists("trackers.txt"));
+    for signer in [None, Some("tracker.epix")] {
+        let bytes = app.user_tracker_list(&xite, signer, |data| Some(data.to_vec())).await;
+        assert_eq!(bytes.as_deref(), Some(expected.as_slice()), "reader {signer:?}");
+    }
+    assert!(app.user_tracker_list(&xite, Some("someoneelse.epix"), |_| Some(())).await.is_none());
+    service.shutdown();
+}
+
+// The worker finishes with a real, authorized intent. A concurrent revocation
+// or limits change between that request and the node effect must still win.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
+    for revoke in [true, false] {
+        let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh").await;
+        let state = Arc::clone(&service);
+        let target = xite.clone();
+        service.before_run_classification.lock().unwrap().replace(Box::new(move |_, result| {
+            assert!(result.tracker_refresh_requested, "{result:?}");
+            if revoke {
+                state.durable().revoke_xite(&target).unwrap();
+            } else {
+                let (grant, _) = state.durable().xite_grant(&target).unwrap().unwrap();
+                let limits = evx_api::Limits { host_calls: grant.limits.host_calls - 1, ..grant.limits };
+                state.durable().set_xite_limits(&target, &limits).unwrap();
+            }
+        }));
+        let result = service.run_once(&app, &xite, "calc", None).await.unwrap();
+        assert_eq!(result["status"], "denied", "{result}");
+        let expected = if revoke { "execution grant revoked" } else { "limits changed during tracker refresh" };
+        assert_eq!(result["error"], expected);
+        assert_eq!(service.durable().runs(&xite).unwrap()[0].message.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_grants_and_once_tokens_bind_the_selected_identity() {
+    let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh").await;
+    let first = service.inspect(&app, &xite).await.unwrap();
+    let shown = Shown::of(&first);
+    let request = || GrantRequest {
+        xite: xite.clone(), declaration_digest: first.digest.clone(), mode: GrantMode::Once,
+        program: Some("calc".into()), limits: None, label: None, shown: Some(shown.clone()),
+    };
+    let token = service.grant(&app, request()).await.unwrap();
+    let other = app.test_support_link_identity("another").await;
+    app.identity_select(&xite, Some(&other)).await.unwrap();
+
+    assert!(service.grant(&app, request()).await.is_err(), "a pending prompt binds its original signer");
+    assert!(service.run_once(&app, &xite, "calc", None).await.unwrap_err().contains("identity"));
+    assert!(service.run_once(&app, &xite, "calc", token["token"].as_str()).await.unwrap_err().contains("token refused"));
+    assert!(service.durable().runs(&xite).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

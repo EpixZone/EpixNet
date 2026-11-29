@@ -89,11 +89,11 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "text",
     ),
     ("Network", "trackers", "Trackers", "145.223.69.23:26959", "textarea"),
-    ("Network", "trackers_file", "Trackers files (one path per line)", "", "textarea"),
+    ("Network", "trackers_file", "Tracker files (one user list path per line)", "", "textarea"),
     (
         "Network",
         "trackers_xite",
-        "Announcer list xite (optional: <address>/<inner path> of a published tracker list)",
+        "Announcer list xite (address/path, newest user list, or trusted xID list)",
         "",
         "text",
     ),

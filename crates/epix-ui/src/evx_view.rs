@@ -375,6 +375,9 @@ fn render_programs(
                 .join(", ")
         };
         body.push_str(&format!("<dt>Capabilities</dt><dd>{capabilities}</dd>"));
+        if declared.capabilities.iter().any(|cap| cap.name() == "trackers.refresh") {
+            body.push_str("<dt>Tracker publication</dt><dd>Downloads configured feeds and signs and shares your user directory’s trackers.txt with peers.</dd>");
+        }
         body.push_str(&format!("<dt>Limits</dt><dd>{}</dd>", render_limits(declared)));
         body.push_str("</dl>");
     }
@@ -409,13 +412,17 @@ fn render_jobs(body: &mut String, decl: &evx_declaration::Declaration, summary: 
     for (id, job) in jobs {
         match decl.jobs.get(id) {
             Some(declared) => {
-                let evx_declaration::Schedule::Interval { seconds, anchor, missed } = &declared.schedule;
+                let (cadence, missed) = match &declared.schedule {
+                    evx_declaration::Schedule::Interval { seconds, anchor, missed } =>
+                        (format!("every {seconds} s from {}", esc(&wire_name(anchor))), missed),
+                    evx_declaration::Schedule::DailyUtc { minute, missed } =>
+                        (format!("daily at {:02}:{:02} UTC", minute / 60, minute % 60), missed),
+                };
                 body.push_str(&format!(
                     "<tr><td><code>{id}</code></td><td><code>{program}</code></td>\
-                     <td>every {seconds} s from {anchor}, missed: {missed}</td><td>{concurrency}</td></tr>",
+                     <td>{cadence}, missed: {missed}</td><td>{concurrency}</td></tr>",
                     id = esc(id),
                     program = esc(&declared.program),
-                    anchor = esc(&wire_name(anchor)),
                     missed = esc(&wire_name(missed)),
                     concurrency = declared.max_concurrency,
                 ));

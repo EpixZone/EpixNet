@@ -80,11 +80,15 @@ async fn ask_tracker(
         Tracker::Epix(addr) => discover_via_epix_tracker_attempt(sender, addr, params)
             .await
             .map_err(|error| error.map_failure(|error| error.to_string())),
-        Tracker::Bt(url) => {
+        Tracker::Bt(url) | Tracker::CommunityBt(url) => {
             #[cfg(feature = "bittorrent")]
             {
-                epix_discovery::announce_bittorrent(url, xite_address, port)
-                    .await
+                let result = if matches!(tracker, Tracker::CommunityBt(_)) {
+                    epix_discovery::announce_community_tracker(url, xite_address, port).await
+                } else {
+                    epix_discovery::announce_bittorrent(url, xite_address, port).await
+                };
+                result
                     .map_err(AttemptError::Failed)
             }
             #[cfg(not(feature = "bittorrent"))]

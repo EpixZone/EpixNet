@@ -342,9 +342,8 @@ pub(crate) fn plan(candidates: &[Candidate], busy: usize, workers: usize, daily_
 
 /// The period of a registered job's schedule, from its stored JSON form.
 fn period(row: &JobRow) -> Result<u64, String> {
-    // One second past the slot start is still that slot, so its end is the
-    // start of the next one and the period is their difference.
-    let slot = DurableState::slot_at(&row.schedule, 0).map_err(|error| format!("EVX state: {error}"))?;
+    // Slot zero can be shorter when the first UTC boundary is after midnight.
+    let slot = DurableState::slot_by_index(&row.schedule, 1).map_err(|error| format!("EVX state: {error}"))?;
     Ok(slot.end_unix - slot.start_unix)
 }
 
@@ -788,8 +787,11 @@ async fn admit(service: &Arc<EvxService>, app: &Arc<AppState>, row: JobRow, now:
         }
     };
     if let Some(last) = row.last_slot.filter(|last| slot.index < *last) {
-        let period = slot.end_unix - slot.start_unix;
-        let passed = (last + 1).saturating_mul(period);
+        let Ok(previous) = DurableState::slot_by_index(&row.schedule, last) else {
+            hints.push(now + RETRY_INTERVAL);
+            return;
+        };
+        let passed = previous.end_unix;
         app.log("WARN", format!("EVX scheduler: clock rollback for job {job} of {xite}: slot {} before {last}; waiting until {passed}", slot.index)).await;
         if let Err(error) = service.state.set_job_next_due(&xite, &job, Some(passed)) {
             app.log("ERROR", format!("EVX scheduler: job {job} of {xite}: {error}")).await;
@@ -934,7 +936,7 @@ async fn recover(
             }
         };
         if open.execution_started {
-            let message = "execution was interrupted after admission; reconcile workspace effects before resuming";
+            let message = "execution was interrupted after admission; check program effects before resuming";
             match service.state.abandon_uncertain(&invocation, message) {
                 Ok(()) => {
                     app.log("WARN", format!("EVX recovery: {} of {} requires reconciliation", open.occurrence, open.xite)).await;
@@ -974,8 +976,8 @@ async fn recover(
             (row, _) => {
                 let next_due = row
                     .as_ref()
-                    .and_then(|row| period(row).ok())
-                    .map(|period| (index + 1).saturating_mul(period));
+                    .and_then(|row| DurableState::slot_by_index(&row.schedule, index).ok())
+                    .map(|slot| slot.end_unix);
                 close_abandoned(service, app, &invocation, row.as_ref(), Close::Finish(next_due), RECOVERED_SLOT_PASSED, now).await;
             }
         }
@@ -1122,6 +1124,7 @@ mod tests {
     fn grant(service: &EvxService, xite: &str) {
         let grant = XiteGrant {
             xite: xite.into(),
+            tracker_signer: None,
             publisher: xite.into(),
             enabled: true,
             capabilities: BTreeSet::new(),
