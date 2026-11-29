@@ -40,6 +40,7 @@ fn fixture() -> Fixture {
 fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         xite: xite.to_owned(),
+        tracker_signer: None,
         publisher: "1PublisherAddressXXXXXXXXXXXXXXXXX".to_owned(),
         enabled: true,
         capabilities: BTreeSet::from([Capability::WorkspaceRead, Capability::WorkspaceWrite]),
@@ -110,6 +111,20 @@ fn xite_grant_round_trips_every_field_and_derives_a_policy_row() {
     assert_eq!(policy.budget_limit, XITE_BUDGET_LIMIT);
     assert_eq!(policy.publication_prefix, None);
     assert_eq!(f.state.xite_grant("game-b").unwrap(), None);
+}
+
+#[test]
+fn changing_the_tracker_signer_fences_the_previous_identity() {
+    let f = fixture();
+    let mut tracked = grant("game-a");
+    tracked.capabilities.insert(Capability::TrackersRefresh);
+    tracked.tracker_signer = Some("signer-a".into());
+    let original = f.state.set_xite_grant(&tracked).unwrap();
+    tracked.tracker_signer = Some("signer-b".into());
+    let changed = f.state.set_xite_grant(&tracked).unwrap();
+    assert_eq!(changed.generation, original.generation + 1);
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    assert_eq!(reopened.xite_grant("game-a").unwrap().unwrap().0, tracked);
 }
 
 #[test]

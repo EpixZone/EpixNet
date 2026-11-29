@@ -83,6 +83,8 @@ type HelperSpawnHook = dyn Fn(u32, u64, &mpsc::SyncSender<Event>) + Send;
 #[derive(Default)]
 pub struct RunOptions {
     pub activation_context: Option<ActivationContext>,
+    /// Only a host with a tracker refresh handler can accept this request.
+    pub accepts_tracker_refresh: bool,
     pub revoke_before_call: Option<u32>,
     pub stall_broker: bool,
     pub revoke_at_file_commit: bool,
@@ -199,6 +201,7 @@ struct Loop<'a> {
     finished: Vec<Peer>,
     events: Vec<String>,
     commit_unknown: bool,
+    tracker_refresh_requested: bool,
     peak_rss: u64,
     started: Instant,
     pending_response: Option<Response>,
@@ -279,6 +282,7 @@ fn execute(
         finished: Vec::new(),
         events: Vec::new(),
         commit_unknown: false,
+        tracker_refresh_requested: false,
         peak_rss: 0,
         started,
         pending_response: None,
@@ -302,6 +306,7 @@ fn execute(
         finished,
         events,
         mut commit_unknown,
+        tracker_refresh_requested,
         mut peak_rss,
         ..
     } = state;
@@ -392,6 +397,7 @@ fn execute(
         supervisor_elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         broker_calls: inner.calls,
         responses: inner.responses.clone(),
+        tracker_refresh_requested: tracker_refresh_requested && status == Status::Ok,
         events,
         diagnostics: safe_text(&String::from_utf8_lossy(&peers[0].diagnostics), 4096),
         effective_limits: Some(limits),
@@ -774,6 +780,18 @@ impl<'a> Loop<'a> {
                     Ok(request) => request,
                     Err(_) => return self.reply(Response::error("request or capability denied")),
                 };
+                if decoded == Request::TrackersRefresh {
+                    if !self.options.accepts_tracker_refresh {
+                        return self.reply(Response::error("tracker refresh unavailable"));
+                    }
+                    // Coalesce repeated requests in this invocation. The host performs
+                    // the effect only after the worker has exited successfully.
+                    self.tracker_refresh_requested = true;
+                    return self.reply(Response::Queued {
+                        ok: true,
+                        queued: true,
+                    });
+                }
                 if decoded == Request::GameScoreGet {
                     return self.reply(Response::Score {
                         ok: true,

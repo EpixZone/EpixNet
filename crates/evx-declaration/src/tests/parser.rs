@@ -669,7 +669,7 @@ fn capability_names_are_case_sensitive_and_closed() {
     let decl = parse_evx(set(
         evx(),
         "/programs/score/capabilities",
-        json!([{ "api": "workspace.read" }, { "api": "workspace.write" }, { "api": "game.score.get" }]),
+        json!([{ "api": "workspace.read" }, { "api": "workspace.write" }, { "api": "game.score.get" }, { "api": "trackers.refresh" }]),
     ))
     .unwrap();
     assert_eq!(
@@ -907,6 +907,19 @@ fn a_job_for_an_unsupported_program_is_unsupported() {
             "program \"presence\" is unsupported".to_string()
         )
     );
+}
+
+#[test]
+fn daily_utc_accepts_only_a_valid_minute_of_day() {
+    let path = "/jobs/presence-every-30m/schedule";
+    for minute in [0, 720, 1439] {
+        let value = json!({ "type": "daily_utc", "minute": minute, "missed": "coalesce" });
+        let decl = parse_evx(set(evx(), path, value)).unwrap();
+        assert_eq!(decl.jobs["presence-every-30m"].schedule, Schedule::DailyUtc { minute, missed: Missed::Coalesce });
+    }
+    for minute in [json!(-1), json!(1440), json!("720")] {
+        assert!(parse_evx(set(evx(), path, json!({ "type": "daily_utc", "minute": minute, "missed": "skip" }))).is_err());
+    }
 }
 
 #[test]

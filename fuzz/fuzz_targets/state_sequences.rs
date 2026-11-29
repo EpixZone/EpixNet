@@ -13,6 +13,7 @@ const XITES: [&str; 2] = ["game-one", "game-two"];
 
 fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
+        tracker_signer: None,
         xite: xite.into(),
         publisher: "fixture-publisher".into(),
         enabled: true,

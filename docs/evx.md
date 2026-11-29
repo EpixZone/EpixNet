@@ -24,7 +24,7 @@ Objects, through the Pulley interpreter; see
 as an interpreter backend on the Unix hosts. A separate macOS Developer ID
 package can select the signed XPC backend; App Store and mobile product
 integration remain open. The Android fixture does not enable product
-execution. No mobile OS wake, publication or chain operations are added.
+execution. Mobile OS wake and chain operations remain separate work.
 An external independent security review remains a release gate.
 Compiler-free Pulley and mobile limits are described in
 [`evx-mobile.md`](evx-mobile.md). Workspace read provenance and explicit
@@ -203,7 +203,7 @@ on a desktop do not establish iOS device support.
   Broader supported-kernel, architecture and package coverage remains required;
   see [`evx-linux-acceptance.md`](evx-linux-acceptance.md).
 - RSS is sampled, not capped. Native allocations can overshoot between polls.
-- Background jobs run inside the desktop node. Mobile OS wake, publication,
+- Background jobs run inside the desktop node. Mobile OS wake, general publication,
   retained streams, shared-data APIs, chain operations and the resource
   dashboard remain separate work.
 - The trusted UI boundary includes escaped template values, single-pass
@@ -212,3 +212,53 @@ on a desktop do not establish iOS device support.
 - Bounded fuzz campaigns and a separate internal review are documented in
   [`evx-review.md`](evx-review.md). Longer campaigns, OS-specific crash testing,
   and an external independent audit remain release gates.
+
+
+## Signed tracker contributions
+
+A xite can declare the argument-free `trackers.refresh` capability and a
+`{"type":"daily_utc","minute":720,"missed":"coalesce"}` job. The UTC minute
+ranges from 0 through 1439. New daily jobs wait for their first scheduled
+minute. An existing overdue job can catch up when the node returns.
+
+Publishing starts disabled on every installation. The user selects an xID
+and approves the xite's EVX request. A successful guest invocation that asks
+for a refresh lets the node fetch the root-signed `sources.json`, write and
+sign that user's `data/users/<auth address>/trackers.txt`, and announce the
+child manifest. Closing the browser leaves the job running in the desktop
+node. Revoking the grant stops future contributions. A successful local
+signature can precede delivery when no peers are online.
+
+The guest supplies at least 4,096 writable output bytes to `evx.call`. The
+broker replies `{"ok":true,"queued":true}` to an accepted request. The
+node performs one refresh after the guest returns successfully. Fetching and
+publication share the remaining invocation wall time, up to 30 seconds. The
+run history reports whether the node signed the contribution locally and
+whether any peer acknowledged it.
+
+Approval binds the selected xID signing address to the grant or allow-once
+token. Selecting another identity requires its own approval. A page can
+request the wrapper's opt-out confirmation with `evxRequestRevoke`.
+
+EVX state schema 10 adds an optional tracker signer to existing grant rows.
+Older node versions refuse this database after migration. Keep a copy of
+the pre-upgrade EVX state if you plan to run the older version again.
+
+### Choosing which list the node reads
+
+In **Settings > Network > Announcer list xite**, enter one of the following
+paths, replacing `<address>` with the shared xite address.
+
+| Source | Setting |
+| --- | --- |
+| Newest verified user list | `{data_dir}/<address>/data/users/{newest_dir}/trackers.txt` |
+| A trusted xID, including your own | `{data_dir}/<address>/data/users/mud.epix/trackers.txt` |
+
+The same user paths also work in **Tracker files**, one path per line.
+Beacon requests a sync and resolves the settings on every discovery cycle
+(about five minutes, plus sync time). It ranks available contributions by
+their signed modification time and breaks ties by directory name. It checks
+the signed file size and hashes and the contributor's chain-linked identity.
+The named form considers only that xID's contributions, including lists
+stored under one of its signing addresses. A reader can use either option
+without enabling EVX publishing. The selected snapshot is replaced on refresh.

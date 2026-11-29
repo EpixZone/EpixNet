@@ -2,6 +2,7 @@
 //! the peers they report (compact format). The `info_hash` is `sha1(address)`,
 //! matching how EpixNet maps a xite onto the BitTorrent DHT/tracker space.
 
+use super::public_tracker_ip;
 use epix_core::PeerAddr;
 use sha1::{Digest, Sha1};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -22,6 +23,87 @@ pub async fn announce_bittorrent(
     announce_bittorrent_http(tracker_url, address, my_port).await
 }
 
+/// Community lists are user-authored. Resolve once for each announce and dial only
+/// a public answer. The HTTP client retains the hostname for Host and TLS SNI.
+pub async fn announce_community_tracker(
+    raw: &str,
+    address: &str,
+    port: u16,
+) -> Result<Vec<PeerAddr>, String> {
+    announce_community_with_policy(raw, address, port, epix_core::route_all_via_overlay).await
+}
+
+async fn announce_community_with_policy(
+    raw: &str,
+    address: &str,
+    port: u16,
+    overlay_only: impl Fn() -> bool,
+) -> Result<Vec<PeerAddr>, String> {
+    // The UI's Tor status can be Bootstrapping or Recovering. Direct
+    // tracker DNS and sockets must obey the node's configured route policy
+    // throughout those transitions.
+    let allow_direct = || {
+        if overlay_only() {
+            Err("community trackers require a direct route".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    tokio::time::timeout(HTTP_ANNOUNCE_TIMEOUT, async {
+        allow_direct()?;
+        let url = reqwest::Url::parse(raw).map_err(|_| "invalid tracker URL")?;
+        if !matches!(url.scheme(), "http" | "https" | "udp")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("unsupported community tracker URL".into());
+        }
+        let host = url
+            .host_str()
+            .ok_or("missing tracker host")?
+            .trim_matches(['[', ']']);
+        let destination_port = url
+            .port_or_known_default()
+            .filter(|port| *port != 0)
+            .ok_or("missing tracker port")?;
+        let target = tokio::net::lookup_host((host, destination_port))
+            .await
+            .map_err(|_| "tracker lookup failed")?
+            .find(|addr| public_tracker_ip(addr.ip()))
+            .ok_or("no public tracker address")?;
+        let peers = if url.scheme() == "udp" {
+            let bind = if target.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let sock = tokio::net::UdpSocket::bind(bind)
+                .await
+                .map_err(|e| e.to_string())?;
+            allow_direct()?;
+            sock.connect(target).await.map_err(|e| e.to_string())?;
+            udp_announce(sock, address, port).await?
+        } else {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve(host, target)
+                .timeout(HTTP_ANNOUNCE_TIMEOUT)
+                .build()
+                .map_err(|e| e.to_string())?;
+            allow_direct()?;
+            http_announce(&client, url.as_str(), address, port, Some(128 * 1024)).await?
+        };
+        Ok(peers
+            .into_iter()
+            .filter(|peer| matches!(peer, PeerAddr::Ip(addr) if public_tracker_ip(addr.ip())))
+            .collect())
+    })
+    .await
+    .map_err(|_| "community tracker timed out".to_string())?
+}
+
 /// The whole-request budget for one HTTP(S) tracker announce. Without it a
 /// tracker that accepts the connection and stalls holds the announce until
 /// the caller's outer timeout.
@@ -34,6 +116,20 @@ pub async fn announce_bittorrent_http(
     address: &str,
     my_port: u16,
 ) -> Result<Vec<PeerAddr>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_ANNOUNCE_TIMEOUT)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    http_announce(&client, tracker_url, address, my_port, None).await
+}
+
+async fn http_announce(
+    client: &reqwest::Client,
+    tracker_url: &str,
+    address: &str,
+    my_port: u16,
+    max_response: Option<usize>,
+) -> Result<Vec<PeerAddr>, String> {
     let info_hash: [u8; 20] = Sha1::digest(address.as_bytes()).into();
     let peer_id = b"-EPX0001-aaaaaaaaaaaa";
     let url = format!(
@@ -43,15 +139,25 @@ pub async fn announce_bittorrent_http(
         percent_encode(&peer_id[..20]),
         my_port,
     );
-    let client = reqwest::Client::builder()
-        .timeout(HTTP_ANNOUNCE_TIMEOUT)
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let resp = client.get(&url).send().await.map_err(|e| format!("announce failed: {e}"))?;
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("announce failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("announce failed: HTTP {}", resp.status()));
     }
-    let body = resp.bytes().await.map_err(|e| format!("announce body: {e}"))?;
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("announce body: {e}"))?
+    {
+        if max_response.is_some_and(|limit| chunk.len() > limit.saturating_sub(body.len())) {
+            return Err("tracker reply too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
     // A bencoded dict without `peers` is either a tracker failure message or
     // not a tracker at all - not a "zero peers" answer.
     if find_subslice(&body, b"5:peers").is_none() {
@@ -77,21 +183,38 @@ pub async fn announce_bittorrent_udp(
     my_port: u16,
 ) -> Result<Vec<PeerAddr>, String> {
     use tokio::net::UdpSocket;
-    use tokio::time::{timeout, Duration};
 
-    let host_port = tracker_url.trim_start_matches("udp://").split('/').next().unwrap_or("");
+    let host_port = tracker_url
+        .trim_start_matches("udp://")
+        .split('/')
+        .next()
+        .unwrap_or("");
     if host_port.is_empty() {
         return Err("no host in tracker url".into());
     }
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("bind: {e}"))?;
+    sock.connect(host_port)
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    udp_announce(sock, address, my_port).await
+}
+
+async fn udp_announce(
+    sock: tokio::net::UdpSocket,
+    address: &str,
+    my_port: u16,
+) -> Result<Vec<PeerAddr>, String> {
+    use tokio::time::{timeout, Duration};
     let info_hash: [u8; 20] = Sha1::digest(address.as_bytes()).into();
     let peer_id = b"-EPX0001-aaaaaaaaaaaa";
-
-    let sock = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| format!("bind: {e}"))?;
-    sock.connect(host_port).await.map_err(|e| format!("connect: {e}"))?;
     let wait = Duration::from_secs(5);
 
     // Connect handshake -> connection_id.
-    sock.send(&build_connect_request()).await.map_err(|e| format!("send: {e}"))?;
+    sock.send(&build_connect_request())
+        .await
+        .map_err(|e| format!("send: {e}"))?;
     let mut buf = [0u8; 2048];
     let n = match timeout(wait, sock.recv(&mut buf)).await {
         Ok(res) => res.map_err(|e| format!("recv: {e}"))?,
@@ -109,7 +232,8 @@ pub async fn announce_bittorrent_udp(
         Ok(res) => res.map_err(|e| format!("recv: {e}"))?,
         Err(_) => return Err("announce timed out".into()),
     };
-    parse_announce_response(&buf[..n]).ok_or_else(|| "bad announce response".into())
+    let ipv6 = sock.peer_addr().map_err(|e| e.to_string())?.is_ipv6();
+    parse_announce_response(&buf[..n], ipv6).ok_or_else(|| "bad announce response".into())
 }
 
 /// 16-byte connect request: protocol id, action=connect, transaction id.
@@ -163,7 +287,7 @@ fn build_announce_request(
 /// leechers, seeders) and read the trailing compact peer list. `None` when the
 /// datagram is not our announce's answer at all - distinct from a well-formed
 /// answer naming zero peers.
-fn parse_announce_response(buf: &[u8]) -> Option<Vec<PeerAddr>> {
+fn parse_announce_response(buf: &[u8], ipv6: bool) -> Option<Vec<PeerAddr>> {
     if buf.len() < 20 {
         return None;
     }
@@ -172,7 +296,23 @@ fn parse_announce_response(buf: &[u8]) -> Option<Vec<PeerAddr>> {
     if action != ACTION_ANNOUNCE || txn != TXN_ID {
         return None;
     }
-    Some(parse_compact_peers(&buf[20..]))
+    if !ipv6 {
+        return Some(parse_compact_peers(&buf[20..]));
+    }
+    // BEP 15 encodes each peer in the address family used by the socket.
+    let data = &buf[20..];
+    if data.len() % 18 != 0 {
+        return None;
+    }
+    Some(
+        data.chunks_exact(18)
+            .filter_map(|peer| {
+                let address = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&peer[..16]).ok()?);
+                let port = u16::from_be_bytes([peer[16], peer[17]]);
+                (port != 0).then(|| PeerAddr::Ip(SocketAddr::new(address.into(), port)))
+            })
+            .collect(),
+    )
 }
 
 /// Percent-encode raw bytes for a URL query value (BitTorrent `info_hash` style).
@@ -205,18 +345,29 @@ fn parse_compact_peers(data: &[u8]) -> Vec<PeerAddr> {
 /// Read a bencoded byte-string value for `key` from a tracker response body.
 fn extract_bstring(body: &[u8], key: &str) -> Vec<u8> {
     let needle = format!("{}:{}", key.len(), key);
-    let Some(pos) = find_subslice(body, needle.as_bytes()) else { return Vec::new() };
+    let Some(pos) = find_subslice(body, needle.as_bytes()) else {
+        return Vec::new();
+    };
     let mut i = pos + needle.len();
     let mut len = 0usize;
     while i < body.len() && body[i].is_ascii_digit() {
-        len = len * 10 + (body[i] - b'0') as usize;
+        let Some(next) = len
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((body[i] - b'0') as usize))
+        else {
+            return Vec::new();
+        };
+        len = next;
         i += 1;
     }
     if i >= body.len() || body[i] != b':' {
         return Vec::new();
     }
     i += 1;
-    body.get(i..i + len).map(|s| s.to_vec()).unwrap_or_default()
+    body.get(i..)
+        .and_then(|rest| rest.get(..len))
+        .map(|s| s.to_vec())
+        .unwrap_or_default()
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -229,6 +380,48 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn community_announce_refuses_overlay_only_before_lookup_and_before_dial() {
+        let reason = "community trackers require a direct route";
+        let blocked = announce_community_with_policy("invalid", "test", 0, || true).await;
+        assert_eq!(blocked.unwrap_err(), reason);
+        // A numeric public literal needs no DNS. Changing the policy on
+        // the next check must refuse both transports without dialing it.
+        for scheme in ["https", "udp"] {
+            let url = format!("{scheme}://1.1.1.1:443/announce");
+            let checks = std::sync::atomic::AtomicUsize::new(0);
+            let result = announce_community_with_policy(&url, "test", 0, || {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0
+            })
+            .await;
+            assert_eq!(result.unwrap_err(), reason);
+        }
+    }
+
+    #[test]
+    fn community_destinations_are_public_unicast() {
+        for address in [
+            "127.0.0.1",
+            "10.0.12.8",
+            "224.0.0.1",
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::a00:1",
+            "fd00::1",
+            "2001:db8::1",
+            "2002:7f00:1::",
+            "ff02::1",
+        ] {
+            assert!(!public_tracker_ip(address.parse().unwrap()), "{address}");
+        }
+        for address in ["1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(public_tracker_ip(address.parse().unwrap()), "{address}");
+        }
+    }
 
     #[test]
     fn parses_compact_peers_from_a_bencode_response() {
@@ -252,8 +445,14 @@ mod tests {
     #[test]
     fn udp_connect_request_and_response_roundtrip() {
         let req = build_connect_request();
-        assert_eq!(u64::from_be_bytes(req[0..8].try_into().unwrap()), UDP_PROTOCOL_ID);
-        assert_eq!(u32::from_be_bytes(req[8..12].try_into().unwrap()), ACTION_CONNECT);
+        assert_eq!(
+            u64::from_be_bytes(req[0..8].try_into().unwrap()),
+            UDP_PROTOCOL_ID
+        );
+        assert_eq!(
+            u32::from_be_bytes(req[8..12].try_into().unwrap()),
+            ACTION_CONNECT
+        );
 
         // A well-formed connect response yields the connection id.
         let mut resp = Vec::new();
@@ -275,7 +474,10 @@ mod tests {
         let req = build_announce_request(0xABCD, &info_hash, &peer_id[..20], 26552);
         assert_eq!(req.len(), 98);
         assert_eq!(u64::from_be_bytes(req[0..8].try_into().unwrap()), 0xABCD);
-        assert_eq!(u32::from_be_bytes(req[8..12].try_into().unwrap()), ACTION_ANNOUNCE);
+        assert_eq!(
+            u32::from_be_bytes(req[8..12].try_into().unwrap()),
+            ACTION_ANNOUNCE
+        );
         assert_eq!(u16::from_be_bytes(req[96..98].try_into().unwrap()), 26552);
 
         // Announce response: 20-byte header then two compact peers.
@@ -287,16 +489,34 @@ mod tests {
         resp.extend_from_slice(&2u32.to_be_bytes()); // seeders
         resp.extend_from_slice(&[1, 2, 3, 4, 0x3c, 0x41]); // 1.2.3.4:15425
         resp.extend_from_slice(&[10, 0, 0, 1, 0x1a, 0xe1]); // 10.0.0.1:6881
-        let peers = parse_announce_response(&resp).unwrap();
+        let peers = parse_announce_response(&resp, false).unwrap();
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[0].to_string(), "1.2.3.4:15425");
 
+        let mut ipv6 = resp[..20].to_vec();
+        let endpoint: SocketAddr = "[2606:4700:4700::1111]:6881".parse().unwrap();
+        if let IpAddr::V6(ip) = endpoint.ip() {
+            ipv6.extend_from_slice(&ip.octets());
+        }
+        ipv6.extend_from_slice(&endpoint.port().to_be_bytes());
+        assert_eq!(
+            parse_announce_response(&ipv6, true),
+            Some(vec![PeerAddr::Ip(endpoint)])
+        );
+        assert_eq!(parse_announce_response(&ipv6[..ipv6.len() - 1], true), None);
+        assert!(
+            extract_bstring(b"5:peers99999999999999999999999999999999999:", "peers").is_empty()
+        );
+
         // A valid response naming zero peers is an answer, not a failure.
-        assert_eq!(parse_announce_response(&resp[..20]), Some(Vec::new()));
+        assert_eq!(
+            parse_announce_response(&resp[..20], false),
+            Some(Vec::new())
+        );
 
         // A response for a different action is no answer at all.
         let mut wrong = resp.clone();
         wrong[3] = 9;
-        assert_eq!(parse_announce_response(&wrong), None);
+        assert_eq!(parse_announce_response(&wrong, false), None);
     }
 }

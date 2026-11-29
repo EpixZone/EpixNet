@@ -44,6 +44,7 @@ fn fixture() -> Fixture {
 fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         xite: xite.to_owned(),
+        tracker_signer: None,
         publisher: "1PublisherAddressXXXXXXXXXXXXXXXXX".to_owned(),
         enabled: true,
         capabilities: BTreeSet::from([Capability::WorkspaceRead]),
@@ -759,6 +760,30 @@ fn slot_at_puts_now_in_the_slot_the_anchor_and_period_define() {
         (slot.index, slot.start_unix, slot.end_unix),
         (NOW, NOW, NOW + 1)
     );
+}
+
+#[test]
+fn daily_utc_uses_the_next_wall_clock_boundary_and_keeps_it_across_restarts() {
+    let f = fixture();
+    let site = "zinc";
+    f.state.set_xite_grant(&grant(site)).unwrap();
+    let mut task = spec("daily", 86400, Missed::Coalesce);
+    task.schedule = Schedule::DailyUtc { minute: 720, missed: Missed::Coalesce };
+    let schedule = serde_json::to_value(&task.schedule).unwrap();
+    assert_eq!(DurableState::slot_at(&schedule, 0).unwrap().end_unix, 43_200);
+    let before = DurableState::slot_at(&schedule, 129_599).unwrap();
+    let noon = DurableState::slot_at(&schedule, 129_600).unwrap();
+    assert_eq!((before.start_unix, before.end_unix), (43_200, 129_600));
+    assert_eq!((noon.index, noon.end_unix), (before.index + 1, 216_000));
+    assert_eq!(DurableState::slot_by_index(&schedule, noon.index).unwrap(), noon);
+    f.state.set_jobs(site, DIGEST_A, &[task.clone()], 110_000).unwrap();
+    assert_eq!(job(&f.state, site, "daily").next_due_unix, Some(129_600));
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    reopened.set_jobs(site, DIGEST_A, &[task.clone()], 129_650).unwrap();
+    assert_eq!(job(&reopened, site, "daily").next_due_unix, Some(129_600));
+    task.schedule = Schedule::DailyUtc { minute: 735, missed: Missed::Coalesce };
+    reopened.set_jobs(site, DIGEST_B, &[task], 129_650).unwrap();
+    assert_eq!(job(&reopened, site, "daily").next_due_unix, Some(130_500));
 }
 
 #[test]

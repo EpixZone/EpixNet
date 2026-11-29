@@ -65,6 +65,10 @@ pub struct RunResult {
     pub supervisor_elapsed_ms: f64,
     pub broker_calls: u32,
     pub responses: Vec<Response>,
+    /// Trusted process-local intent, produced only after an authorized broker
+    /// request and clean guest termination. Never accepted from a wire result.
+    #[serde(skip)]
+    pub tracker_refresh_requested: bool,
     pub events: Vec<String>,
     pub diagnostics: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +111,7 @@ impl RunResult {
             supervisor_elapsed_ms: 0.0,
             broker_calls: 0,
             responses: Vec::new(),
+            tracker_refresh_requested: false,
             events: Vec::new(),
             diagnostics: String::new(),
             effective_limits: None,

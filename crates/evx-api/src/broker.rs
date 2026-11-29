@@ -22,14 +22,17 @@ pub enum Capability {
     WorkspaceWrite,
     #[serde(rename = "game.score.get")]
     GameScoreGet,
+    #[serde(rename = "trackers.refresh")]
+    TrackersRefresh,
 }
 
 impl Capability {
-    pub fn all() -> [Capability; 3] {
+    pub fn all() -> [Capability; 4] {
         [
             Capability::WorkspaceRead,
             Capability::WorkspaceWrite,
             Capability::GameScoreGet,
+            Capability::TrackersRefresh,
         ]
     }
 
@@ -38,6 +41,7 @@ impl Capability {
             Capability::WorkspaceRead => "workspace.read",
             Capability::WorkspaceWrite => "workspace.write",
             Capability::GameScoreGet => "game.score.get",
+            Capability::TrackersRefresh => "trackers.refresh",
         }
     }
 
@@ -56,6 +60,8 @@ pub enum Request {
     WorkspaceWrite { path: String, text: String },
     #[serde(rename = "game.score.get")]
     GameScoreGet,
+    #[serde(rename = "trackers.refresh")]
+    TrackersRefresh,
 }
 
 impl Request {
@@ -64,6 +70,7 @@ impl Request {
             Request::WorkspaceRead { .. } => Capability::WorkspaceRead,
             Request::WorkspaceWrite { .. } => Capability::WorkspaceWrite,
             Request::GameScoreGet => Capability::GameScoreGet,
+            Request::TrackersRefresh => Capability::TrackersRefresh,
         }
     }
 
@@ -86,7 +93,7 @@ impl Request {
         let expected: &[&str] = match capability {
             Capability::WorkspaceRead => &["op", "path"],
             Capability::WorkspaceWrite => &["op", "path", "text"],
-            Capability::GameScoreGet => &["op"],
+            Capability::GameScoreGet | Capability::TrackersRefresh => &["op"],
         };
         let keys: Vec<&str> = object.keys().map(String::as_str).collect();
         let mut expected_sorted = expected.to_vec();
@@ -106,7 +113,7 @@ impl Request {
                     return Err(Denied::new("file write limit"));
                 }
             }
-            Request::GameScoreGet => {}
+            Request::GameScoreGet | Request::TrackersRefresh => {}
         }
         Ok(request)
     }
@@ -125,6 +132,10 @@ pub enum Response {
     Write {
         ok: bool,
         bytes: usize,
+    },
+    Queued {
+        ok: bool,
+        queued: bool,
     },
     Score {
         ok: bool,
@@ -151,6 +162,7 @@ impl Response {
         match self {
             Response::Read { ok, .. }
             | Response::Write { ok, .. }
+            | Response::Queued { ok, .. }
             | Response::Score { ok, .. }
             | Response::Error { ok, .. } => *ok,
         }
@@ -191,7 +203,14 @@ mod tests {
             Request::decode(br#"{"op":"workspace.read","path":"a/b"}"#).unwrap(),
             Request::WorkspaceRead { path: "a/b".into() }
         );
+        assert_eq!(
+            Request::decode(br#"{"op":"trackers.refresh"}"#).unwrap(),
+            Request::TrackersRefresh
+        );
         for bad in [
+            &br#"{"op":"trackers.refresh","url":"https://other.example"}"#[..],
+            br#"{"op":"trackers.refresh","xite":"other"}"#,
+            br#"{"op":"trackers.refresh","path":"other"}"#,
             &br#"{"op":"game.score.get","xite":"game-b"}"#[..],
             br#"{"op":"permissionAdd","permission":"ADMIN"}"#,
             br#"{"op":"exec","command":"true"}"#,

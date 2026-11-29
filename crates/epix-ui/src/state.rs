@@ -2,6 +2,9 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod xite_export;
+mod tracker_contribution;
+mod tracker_lists;
+pub use tracker_contribution::TrackerContribution;
 mod xite_removal_progress;
 mod xite_removal_transaction;
 mod sidebar_mutations;
@@ -5758,6 +5761,9 @@ fn tracker_gated(
 ) -> bool {
     match tracker {
         epix_xite::Tracker::Bt(_) => tor_on && tor_status == "Always",
+        epix_xite::Tracker::CommunityBt(_) => {
+            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
+        }
         epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on,
         epix_xite::Tracker::Epix(PeerAddr::I2p { .. }) => !i2p_on,
         epix_xite::Tracker::Epix(_) => false,
@@ -13465,6 +13471,7 @@ impl AppState {
                     &files,
                     &transaction,
                     &mut owned_payload,
+                    None,
                 )
                 .await;
             (result, owned_payload)
@@ -13491,6 +13498,7 @@ impl AppState {
         files: &[epix_xite::FileEntry],
         transaction: &ManifestTransaction,
         payload: &mut UpdatePayload,
+        before_promotion: Option<&(dyn Fn() -> Result<(), String> + Send + Sync)>,
     ) -> Result<Vec<String>, String> {
         let lease = &transaction.lease;
         if lease.governing != inner_path || epix_blob::ObjId::of(bytes) != lease.digest {
@@ -13663,6 +13671,9 @@ impl AppState {
                 payload,
             )
             .await?;
+            if let Some(check) = before_promotion {
+                check()?;
+            }
             let mut promotion = Self::begin_staged_promotion(
                 &xite.storage,
                 transaction,

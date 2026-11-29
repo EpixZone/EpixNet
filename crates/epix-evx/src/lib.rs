@@ -78,6 +78,7 @@ pub mod commands;
 pub mod limits;
 pub mod scheduler;
 pub mod service;
+mod trackers;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod service_execution_tests;
 

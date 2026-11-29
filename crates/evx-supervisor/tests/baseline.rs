@@ -299,6 +299,45 @@ fn host_call_budget_capability_denial_and_live_revocation() {
 }
 
 #[test]
+fn tracker_refresh_intent_requires_authorized_call_and_clean_completion() {
+    let f = Fixture::new();
+    let guest = call_wat(&serde_json::json!({"op": "trackers.refresh"}));
+    let node = || RunOptions {
+        accepts_tracker_refresh: true,
+        ..RunOptions::default()
+    };
+
+    let no_handler = f.run(&guest);
+    assert!(!no_handler.tracker_refresh_requested);
+    assert!(!no_handler.responses[0].is_ok());
+
+    f.set_capabilities(&[Capability::WorkspaceRead]);
+    let denied = f.run_with(&guest, node());
+    assert!(!denied.tracker_refresh_requested);
+    assert!(!denied.responses[0].is_ok());
+
+    f.set_capabilities(&[Capability::TrackersRefresh]);
+    assert!(!f.run_with(calc(), node()).tracker_refresh_requested);
+    let requested = f.run_with(&guest, node());
+    assert!(requested.tracker_refresh_requested, "{requested:?}");
+    assert_eq!(
+        requested.responses,
+        [Response::Queued {
+            ok: true,
+            queued: true
+        }]
+    );
+
+    let trapped = f.run_with(
+        &guest.replace("call $call))", "call $call drop unreachable))"),
+        node(),
+    );
+    assert_eq!(trapped.status, Status::Error);
+    assert_eq!(trapped.responses, requested.responses);
+    assert!(!trapped.tracker_refresh_requested);
+}
+
+#[test]
 fn storage_quota_rejects_growth_and_preserves_data_after_reduction() {
     let f = Fixture::new();
     // Keep the fixture's platform-specific helper deadline while changing quota.

@@ -13,7 +13,7 @@ pub mod tracker;
 pub mod tracker_pc;
 
 #[cfg(feature = "bittorrent")]
-pub use bittorrent::announce_bittorrent;
+pub use bittorrent::{announce_bittorrent, announce_community_tracker};
 
 use epix_core::PeerAddr;
 use sha2::{Digest, Sha256};
@@ -43,9 +43,55 @@ pub enum Tracker {
     /// A BitTorrent tracker announce URL (`udp://host:port/announce`,
     /// `http(s)://host/announce`).
     Bt(String),
+    /// From a signed community contribution. Dial only pinned public destinations.
+    CommunityBt(String),
+}
+
+fn public_tracker_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
+                && !(a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            // Global unicast only. Exclude special-use, documentation, and 6to4.
+            (a & 0xe000) == 0x2000
+                && a != 0x2002
+                && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
+                && !(a == 0x3fff && (b & 0xf000) == 0)
+        }
+    }
 }
 
 impl Tracker {
+    /// Parse a shared BitTorrent endpoint. Dial code separately checks the
+    /// actual DNS answer and pins it for the duration of the connection.
+    pub fn community_bt(raw: &str) -> Option<Self> {
+        if raw.len() > 1024 || raw.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let url = url::Url::parse(raw).ok()?;
+        let host = url.host_str()?.trim_matches(['[', ']']);
+        if !matches!(url.scheme(), "udp" | "http" | "https")
+            || url.port_or_known_default().is_none_or(|port| port == 0)
+            || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+            || host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| !public_tracker_ip(ip)) {
+            return None;
+        }
+        Some(Self::CommunityBt(raw.to_owned()))
+    }
+
     /// Parse one announcer entry. `udp://` / `http://` / `https://` URLs are
     /// BitTorrent trackers. Epix announcers name their transport explicitly -
     /// `tcp://host:port`, `onion://…`, `i2p://…` (a node can front its
@@ -91,7 +137,7 @@ impl std::fmt::Display for Tracker {
             // The canonical form names the actual transport - the same key
             // the per-announcer stats use, so the two never drift apart.
             Tracker::Epix(p) => write!(f, "{}://{p}", p.scheme()),
-            Tracker::Bt(url) => write!(f, "{url}"),
+            Tracker::Bt(url) | Tracker::CommunityBt(url) => write!(f, "{url}"),
         }
     }
 }

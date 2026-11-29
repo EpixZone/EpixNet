@@ -93,10 +93,11 @@ pub use xite::{
 /// Version 7 retains reconciliation guards across job removal.
 /// Version 8 retains host pause and enable controls across job removal.
 /// Version 9 fences workspace recovery against later job management actions.
+/// Version 10 binds tracker publication consent to the selected signing identity.
 /// [`DurableState::open`]
 /// applies every step up to this version with `IF NOT EXISTS` statements
 /// and guarded `ADD COLUMN`s only, so an older file keeps all of its rows.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Most invocations or outbox rows retained per xite, and most receipts or
 /// published entries retained by the mock destination.
@@ -990,6 +991,12 @@ impl DurableState {
             jobs::seed_job_controls(&conn)?;
         }
         conn.execute_batch(jobs::SCHEMA_V9)?;
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('xite_grants') WHERE name='tracker_signer')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE xite_grants ADD COLUMN tracker_signer TEXT;")?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};COMMIT;"))?;
         Ok(state)
     }

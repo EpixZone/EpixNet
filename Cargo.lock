@@ -2814,6 +2814,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2855,6 +2856,7 @@ dependencies = [
  "async-trait",
  "axum",
  "epix-browser-net",
+ "epix-chain",
  "epix-content",
  "epix-crypt",
  "epix-plugin",
@@ -2869,6 +2871,7 @@ dependencies = [
  "evx-supervisor",
  "evx-workspace",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",

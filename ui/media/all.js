@@ -1966,8 +1966,8 @@ if (window.getComputedStyle(document.body).transform) {
         return this.actionPermissionAdd(message);
       } else if (cmd === "evxRequest") {
         return this.actionEvxRequest(message);
-      } else if (cmd === "evxRecoverWorkspace") {
-        return this.actionEvxRecoverWorkspace(message);
+      } else if (cmd === "evxRecoverWorkspace" || cmd === "evxRequestRevoke") {
+        return this.actionEvxManage(message);
       } else if (cmd === "evxGrant" || cmd === "evxRunOnce") {
         // A page may only ask for EVX; granting it, or running one of its
         // programs once, is the user's decision in this chrome. Route the raw
@@ -2302,7 +2302,12 @@ if (window.getComputedStyle(document.body).transform) {
                   return answer(_this.evxGrantOutcome(res, "enable"));
                 });
               } else if (choice === "once") {
-                return _this.ws.cmd("evxGrant", {"xite": xite, "declaration_digest": digest, "mode": "once", "program": program}, function (res) {
+                var params = {"xite": xite, "declaration_digest": digest, "mode": "once", "program": program};
+                var entry = _this.evxDeclaration(payload).programs[program];
+                if (Array.isArray(entry.capabilities) && entry.capabilities.indexOf("trackers.refresh") !== -1) {
+                  params.shown = _this.evxShown(payload);
+                }
+                return _this.ws.cmd("evxGrant", params, function (res) {
                   var outcome;
                   outcome = _this.evxGrantOutcome(res, "once");
                   if (!outcome.granted) {
@@ -2333,10 +2338,11 @@ if (window.getComputedStyle(document.body).transform) {
       })(this));
     };
 
-    // Recovery is a host management choice, not a guest capability. A page
-    // can request this fixed confirmation for its bound xite only.
-    Wrapper.prototype.actionEvxRecoverWorkspace = function (message) {
-      var settled, chosen, prompt_id, answer;
+    // Only a choice in the wrapper can authorize either operation. The page
+    // supplies no address, confirmation text, dialog identifier or target.
+    Wrapper.prototype.actionEvxManage = function (message) {
+      var settled, chosen, prompt_id, answer, revoke;
+      revoke = message.cmd === "evxRequestRevoke";
       settled = false;
       chosen = false;
       this.evx_prompt_count = (this.evx_prompt_count || 0) + 1;
@@ -2349,7 +2355,7 @@ if (window.getComputedStyle(document.body).transform) {
         };
       })(this);
       if (window.ui_restrict) {
-        return answer({"error": "Workspace recovery is unavailable on a public gateway"});
+        return answer({"error": "EVX management is unavailable on a public gateway"});
       }
       return $.when(this.event_xite_info).done((function (_this) {
         return function () {
@@ -2358,14 +2364,18 @@ if (window.getComputedStyle(document.body).transform) {
           // Escape as plain text without the wrapper's small tag allowlist.
           label = String(xite).slice(0, 200).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
           return _this.displayChoice(prompt_id,
-            "Recover interrupted EVX workspace writes for <b>" + label + "</b>?<br>" +
-            "This checks pending files against their previously authorized contents. It does not run a program, grant permissions or resume jobs. Unknown contents remain blocked.",
-            [{"caption": "Recover workspace", "value": "recover"}, {"caption": "Cancel", "value": "cancel", "safe": true}],
+            revoke ? "Turn off EVX for <b>" + label + "</b> on this node? Scheduled jobs stop and the xite loses its local EVX grant." :
+              "Recover interrupted EVX workspace writes for <b>" + label + "</b>?<br>" +
+              "This checks pending files against their previously authorized contents. It does not run a program, grant permissions or resume jobs. Unknown contents remain blocked.",
+            [revoke ? {"caption": "Turn off EVX", "value": "revoke"} : {"caption": "Recover workspace", "value": "recover"},
+              {"caption": "Cancel", "value": "cancel", "safe": true}],
             function (choice) {
               if (settled || chosen) { return false; }
               chosen = true;
-              if (choice !== "recover") { return answer({"recovered": false}); }
-              return _this.ws.cmd("evxRecoverWorkspace", {"xite": xite}, function (result) { return answer(result); });
+              if (choice !== (revoke ? "revoke" : "recover")) {
+                return answer(revoke ? {"revoked": false} : {"recovered": false});
+              }
+              return _this.ws.cmd(revoke ? "evxRevoke" : "evxRecoverWorkspace", {"xite": xite}, function (result) { return answer(result); });
             });
         };
       })(this));
@@ -2396,12 +2406,14 @@ if (window.getComputedStyle(document.body).transform) {
         }
         return out;
       };
-      return {
+      var shown = {
         "programs": ids(requested.programs),
         "jobs": ids(requested.jobs),
         "allow_run_once": effective.allow_run_once === true,
         "allow_background": effective.allow_background === true
       };
+      if (typeof payload.tracker_signer === "string") { shown.tracker_signer = payload.tracker_signer; }
+      return shown;
     };
 
     // Whether the inspect payload lets `program` run once: it must be a
@@ -2506,8 +2518,7 @@ if (window.getComputedStyle(document.body).transform) {
       ids = function (value) {
         return value && typeof value === "object" ? Object.keys(value).sort() : [];
       };
-      // How often a job runs, from its schedule: the period of an interval
-      // schedule, the only kind the declaration parser admits. Any other
+      // How often a job runs, from its signed schedule. Any other
       // shape in the payload is named by its type so the user still sees
       // what was declared rather than a line that silently says nothing.
       // Shared by the trigger line and the background paragraph so the two
@@ -2516,11 +2527,18 @@ if (window.getComputedStyle(document.body).transform) {
         if (value && typeof value === "object" && value.type === "interval") {
           return "every " + esc(value.seconds) + " s";
         }
+        if (value && value.type === "daily_utc" && Number.isInteger(value.minute) && value.minute >= 0 && value.minute < 1440) {
+          return "daily at " + String(Math.floor(value.minute / 60)).padStart(2, "0") + ":" + String(value.minute % 60).padStart(2, "0") + " UTC";
+        }
         return "on a " + esc(value && typeof value === "object" ? value.type : value) + " schedule";
       };
       body = "This xite asks to run EVX programs on this node.";
       body += "<br><small>Xite: <b>" + esc(payload.xite) + "</b> &middot; Publisher: " + esc(payload.publisher) + "</small>";
       body += "<br><small>Integrity: " + esc(payload.integrity) + " &middot; Declaration: " + esc(String(payload.declaration_digest).slice(0, 16)) + "\u2026</small>";
+      if (typeof payload.tracker_signer === "string") {
+        body += "<br><small>Tracker refresh downloads this xite’s configured feeds and signs and shares trackers.txt in your own user directory with peers.</small>";
+        body += "<br><small>Tracker signing identity: " + esc(payload.tracker_signer) + "</small>";
+      }
       grant = payload.grant;
       if (grant && typeof grant === "object") {
         body += "<br><small>Current grant: " + (grant.expired === true ? "expired" : grant.enabled === true ? "enabled" : "disabled") + " (generation " + esc(grant.generation) + ")</small>";
@@ -2575,6 +2593,8 @@ if (window.getComputedStyle(document.body).transform) {
         body += " runs " + esc(job.program) + " " + cadence(schedule);
         if (schedule && typeof schedule === "object" && schedule.type === "interval") {
           body += " from " + esc(schedule.anchor) + ", missed: " + esc(schedule.missed);
+        } else if (schedule && schedule.type === "daily_utc") {
+          body += ", missed: " + esc(schedule.missed);
         }
         body += ", concurrency " + esc(job.max_concurrency);
       }

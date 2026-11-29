@@ -9,6 +9,8 @@ apple-xpc = ["evx-supervisor/apple-xpc", "evx-host/apple-xpc"]
 apple-xpc-development = ["apple-xpc"]
 
 [dependencies]
+epix-chain = { path = "../epix-chain" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 epix-plugin = { path = "../epix-plugin" }
 epix-ui = { path = "../epix-ui" }
 epix-xite = { path = "../epix-xite" }
@@ -33,6 +35,7 @@ hex = "0.4"
 tempfile = "3"
 
 [dev-dependencies]
+epix-ui = { path = "../epix-ui", features = ["test-support"] }
 epix-crypt = { path = "../epix-crypt" }
 # Fixture programs are written as WebAssembly text and compiled to the binary
 # the manifest pins. The service itself never links the text format.
