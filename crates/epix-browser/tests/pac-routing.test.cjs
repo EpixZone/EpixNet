@@ -25,11 +25,20 @@ test("generated PAC URLs preserve native paths and route onion services through 
     // without building the browser or reimplementing native path conversion.
     const lockfile = fs.readFileSync(path.join(__dirname, "../../../Cargo.lock"), "utf8");
     const urlVersion = lockfile.match(/\[\[package\]\]\r?\nname = "url"\r?\nversion = "([^"]+)"/)[1];
+    // pac_url inlines the PAC with base64. Use the series the browser asks for,
+    // since the lockfile holds more than one.
+    const browserManifest = fs.readFileSync(path.join(__dirname, "../Cargo.toml"), "utf8");
+    const base64Series = browserManifest.match(/^base64 = "([^"]+)"/m)[1];
+    const base64Version = [...lockfile.matchAll(/\[\[package\]\]\r?\nname = "base64"\r?\nversion = "([^"]+)"/g)]
+      .map(match => match[1])
+      .find(version => version.startsWith(`${base64Series}.`));
+    assert.ok(base64Version, `no locked base64 ${base64Series}`);
     fs.writeFileSync(path.join(root, "Cargo.toml"), `[package]
 name = "epix-pac-regressions"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
+base64 = "=${base64Version}"
 url = "=${urlVersion}"
 `);
     fs.writeFileSync(path.join(root, "Cargo.lock"), lockfile);
@@ -38,6 +47,7 @@ url = "=${urlVersion}"
     const rust = `use std::{path::Path, net::SocketAddr, io::Write};
 ${extract("write_profile")}
 ${extract("file_url")}
+${extract("pac_url")}
 #[cfg(test)]
 mod file_url_tests;
 fn main() {
