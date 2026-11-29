@@ -229,12 +229,20 @@ async fn xite_clone_copies_template_not_live_data() {
     let new_address = res["address"].as_str().expect("new address").to_string();
     assert_ne!(new_address, address);
 
-    // A `redirect` to `/<new_address>/`, routed to the source xite so it reaches
-    // that xite's wrapper connection (EpixNet's `self.cmd("redirect", ...)`).
-    let redirect = std::iter::from_fn(|| events.try_recv().ok())
-        .find(|ev| ev.payload.contains("\"redirect\""))
+    // A `redirect` to `/<new_address>/` for the connection that asked, and no
+    // other (EpixNet's `self.cmd("redirect", ...)`).
+    let redirect = redirect_events(&mut events)
+        .pop()
         .expect("siteClone emits a redirect event");
-    assert_eq!(redirect.target.as_deref(), Some(address.as_str()));
+    assert_eq!(
+        redirect.only,
+        Some(session.id),
+        "only the requesting connection navigates"
+    );
+    assert_eq!(
+        redirect.target, None,
+        "not broadcast to the source xite's connections"
+    );
     assert!(
         redirect.payload.contains(&format!("/{new_address}/")),
         "redirect targets the new xite: {}",
@@ -259,6 +267,166 @@ async fn xite_clone_copies_template_not_live_data() {
     // The clone is served and owned; its own privatekey is saved.
     assert!(state.has_xite(&new_address).await);
     assert!(state.xite_privatekey(&new_address).await.is_some());
+}
+
+/// Every pushed `redirect` event still in `events`. Panics if the receiver
+/// lagged, so an assertion that no redirect was sent cannot pass because the
+/// redirect was dropped.
+fn redirect_events(
+    events: &mut tokio::sync::broadcast::Receiver<epix_ui::state::UiEvent>,
+) -> Vec<epix_ui::state::UiEvent> {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut redirects = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                let payload: Value = serde_json::from_str(&event.payload).unwrap();
+                if payload["cmd"] == "redirect" {
+                    redirects.push(event);
+                }
+            }
+            Err(TryRecvError::Empty) => return redirects,
+            Err(error) => panic!("event receiver failed: {error}"),
+        }
+    }
+}
+
+/// `redirect: false` (the object key, or EpixNet's fourth positional
+/// parameter after `target_address`) creates the clone without navigating any
+/// tab: a page that clones on the user's behalf (Git Epix's "New repository")
+/// finishes the setup itself. Any other value keeps the redirect.
+#[tokio::test]
+async fn xite_clone_with_redirect_false_does_not_navigate() {
+    let (state, root, address, _key) = state_with_xite().await;
+    let registry = CommandRegistry::with_defaults();
+    let session = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    for params in [
+        json!({ "address": address, "redirect": false }),
+        json!([address, "", null, false]),
+    ] {
+        let mut events = state.subscribe_events();
+        let res = registry
+            .dispatch(&session, "siteClone", &params, 1)
+            .await
+            .unwrap();
+        let new_address = res["address"].as_str().expect("new address").to_string();
+        assert_ne!(new_address, address);
+        assert!(
+            state.has_xite(&new_address).await,
+            "{params}: the clone is served"
+        );
+        assert!(root
+            .path()
+            .join("data")
+            .join(&new_address)
+            .join("index.html")
+            .exists());
+        assert!(
+            redirect_events(&mut events).is_empty(),
+            "{params}: no tab may navigate"
+        );
+    }
+    for params in [
+        json!([address, "", null, true]),
+        json!({ "address": address, "redirect": true }),
+        json!({ "address": address }),
+    ] {
+        let mut events = state.subscribe_events();
+        let res = registry
+            .dispatch(&session, "siteClone", &params, 1)
+            .await
+            .unwrap();
+        let new_address = res["address"].as_str().expect("new address").to_string();
+        let redirects = redirect_events(&mut events);
+        assert_eq!(redirects.len(), 1, "{params}: one redirect");
+        assert_eq!(redirects[0].only, Some(session.id), "{params}");
+        assert!(
+            redirects[0].payload.contains(&format!("/{new_address}/")),
+            "{params}"
+        );
+    }
+}
+
+/// A xite whose root content.json delegates signing to other keys (legacy
+/// root `signers` authorized by `signers_sign`, as every repository the old
+/// Git Epix created has) clones into a xite signed by its new owner alone.
+/// The copied list without the source's `signers_sign` used to fail the root
+/// commit ("Could not commit signed root"), so such a xite could not be
+/// cloned or forked at all.
+#[tokio::test]
+async fn xite_clone_drops_the_sources_legacy_root_signers() {
+    let (state, root, address, key) = state_with_xite().await;
+    let legacy = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    let src_storage = XiteStorage::new(root.path().join("data").join(&address));
+    let mut content: Value =
+        serde_json::from_slice(&src_storage.read("content.json").unwrap()).unwrap();
+    content["signers"] = json!([legacy]);
+    content["signers_required"] = json!(1);
+    content["signs_required"] = json!(1);
+    // Verification joins the listed signers with the xite's own address.
+    content["signers_sign"] =
+        json!(epix_crypt::sign(&format!("1:{legacy},{address}"), &key).unwrap());
+    src_storage
+        .write(
+            "content.json",
+            epix_content::dumps_content(&content).as_bytes(),
+        )
+        .unwrap();
+    state
+        .add_xite(
+            &address,
+            XiteEntry {
+                storage: src_storage,
+                content: Some(content),
+            },
+        )
+        .await;
+    state
+        .sign_xite(&address, &key)
+        .await
+        .expect("the source itself verifies");
+
+    let cloned = state
+        .clone_xite(&address, "", None)
+        .await
+        .expect("clone succeeds");
+    let bytes = std::fs::read(root.path().join("data").join(&cloned).join("content.json")).unwrap();
+    let content: Value = serde_json::from_slice(&bytes).unwrap();
+    for field in ["signers", "signers_required", "signers_sign"] {
+        assert!(
+            content.get(field).is_none(),
+            "{field} inherited from the source: {content}"
+        );
+    }
+    assert_eq!(content["address"], cloned);
+    assert_eq!(content["cloned_from"], address);
+    assert!(
+        epix_content::verify_signer(&content, &cloned),
+        "signed by the clone's key"
+    );
+    assert!(!content["signs"].as_object().unwrap().contains_key(&legacy));
+    assert_eq!(
+        state.content(&cloned).await.unwrap()["address"],
+        cloned,
+        "the clone is served"
+    );
+    assert!(state.xite_owned(&cloned).await);
+
+    // The same through the `siteClone` page command.
+    let session = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    let res = CommandRegistry::with_defaults()
+        .dispatch(
+            &session,
+            "siteClone",
+            &json!({ "address": address, "redirect": false }),
+            1,
+        )
+        .await
+        .expect("siteClone succeeds");
+    let forked = res["address"].as_str().expect("new address");
+    let content = state.content(forked).await.unwrap();
+    assert!(content.get("signers").is_none(), "{content}");
+    assert!(epix_content::verify_signer(&content, forked));
 }
 
 /// The dashboard's "Create new, empty xite" clones with a `template-new` root.
@@ -402,6 +570,7 @@ async fn xite_clone_upgrade_with_dot_root_copies_files_and_keeps_identity() {
     state.set_xite_privatekey(&clone_addr, &clone_key).await.unwrap();
     state.sign_xite(&clone_addr, &clone_key).await.unwrap();
 
+    let mut events = state.subscribe_events();
     let res = registry
         .dispatch(
             &session,
@@ -412,6 +581,25 @@ async fn xite_clone_upgrade_with_dot_root_copies_files_and_keeps_identity() {
         .await
         .unwrap();
     assert_eq!(res["address"], clone_addr, "upgrade stays on the target address");
+    // An upgrade never navigates, and its toast is for the page that asked,
+    // not every open tab on the node.
+    let mut toasts = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        let payload: Value = serde_json::from_str(&event.payload).unwrap();
+        assert_ne!(payload["cmd"], "redirect", "an upgrade must not navigate");
+        if payload["cmd"] == "notification" {
+            toasts.push((event, payload));
+        }
+    }
+    let (toast, payload) = toasts
+        .iter()
+        .find(|(_, payload)| payload["params"][1] == "Xite source code upgraded!")
+        .expect("upgrade toast");
+    assert_eq!(
+        toast.only,
+        Some(session.id),
+        "toast reached other tabs: {payload}"
+    );
 
     // The source's code files replaced the fork's.
     let index = std::fs::read_to_string(clone_dir.join("index.html")).unwrap();

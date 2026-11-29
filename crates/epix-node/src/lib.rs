@@ -3967,8 +3967,9 @@ impl OnDemand {
                     self.state.push_notification(
                         "info",
                         &format!(
-                            "{display} has been updated to a new version. It will download the \
-                             next time you open it."
+                            "{} has been updated to a new version. It will download the \
+                             next time you open it.",
+                            epix_ui::state::html_escape(display)
                         ),
                         0,
                     );
@@ -4192,6 +4193,15 @@ enum XidFinalityBoot {
         validator_count: usize,
         restored_height: Option<u64>,
     },
+    /// The operator pin, which the light client has since verified forward:
+    /// trust resumes from the newer pin it recorded as descending from it,
+    /// the pin the checkpoint is bound to.
+    AdvancedFromPin {
+        validator_count: usize,
+        pin_height: u64,
+        advanced_height: u64,
+        restored_height: Option<u64>,
+    },
     /// No local pin: verification is ON and fails closed until the light
     /// client establishes trust from network-quorum agreement (seconds after
     /// the first successful chain contact). `restore_warning` carries why a
@@ -4215,18 +4225,76 @@ fn initialize_xid_finality(data_root: &std::path::Path) -> Result<XidFinalityBoo
                     pin_path.display()
                 )
             })?;
+            let operator = epix_chain::pinned_validators()
+                .ok_or("xID finality pin vanished right after it was installed")?;
+            let operator_root = epix_chain::finality_pin_fingerprint(&operator);
             let checkpoint_path = data_root.join("xid_finality_checkpoint.json");
-            let restored =
-                epix_chain::configure_finality_checkpoint(&checkpoint_path).map_err(|e| {
-                    format!(
-                        "xID finality checkpoint {} could not be restored: {e}",
-                        checkpoint_path.display()
-                    )
-                })?;
-            Ok(XidFinalityBoot::Verified {
-                validator_count,
-                restored_height: restored.map(|checkpoint| checkpoint.height),
-            })
+            match epix_chain::configure_finality_checkpoint(&checkpoint_path) {
+                Ok(restored) => {
+                    epix_chain::set_finality_pin_anchor(Some(operator_root));
+                    Ok(XidFinalityBoot::Verified {
+                        validator_count,
+                        restored_height: restored.map(|checkpoint| checkpoint.height),
+                    })
+                }
+                Err(error) => {
+                    // Once the light client advanced, the checkpoint is bound
+                    // to its newer pin. Trust resumes from that pin, as a run
+                    // without the operator pin resumes from it, only when the
+                    // light client recorded it as verified forward from
+                    // exactly this pin AND the checkpoint is already bound to
+                    // exactly it (the light client rebinds the checkpoint
+                    // before it records a pin). The record alone is public
+                    // data, so the pin never supersedes the checkpoint here.
+                    // Anything else fails closed, as before.
+                    let auto_pin_path = data_root.join("xid_lc_pin.json");
+                    let advanced = read_xid_finality_pin(&auto_pin_path)
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            epix_chain::operator_pin_successor(&operator, &bytes).ok()
+                        });
+                    let Some(advanced) = advanced else {
+                        return Err(format!(
+                            "xID finality checkpoint {} could not be restored: {error}. If the \
+                             light client advanced from another trust root, delete xid_pin.json \
+                             to continue from the light client's verified pin, or delete \
+                             xid_lc_pin.json, xid_lc_state.json and \
+                             xid_finality_checkpoint.json to start over from xid_pin.json.",
+                            checkpoint_path.display()
+                        ));
+                    };
+                    let pin_height = operator.pinned_at_height;
+                    let advanced_height = advanced.pinned_at_height;
+                    let advanced_count = advanced.validators.len();
+                    epix_chain::set_pinned_validators(Some(advanced));
+                    match epix_chain::resume_finality_checkpoint(&checkpoint_path) {
+                        Ok(restored) => {
+                            epix_chain::set_finality_pin_anchor(Some(operator_root));
+                            Ok(XidFinalityBoot::AdvancedFromPin {
+                                validator_count: advanced_count,
+                                pin_height,
+                                advanced_height,
+                                restored_height: restored.map(|checkpoint| checkpoint.height),
+                            })
+                        }
+                        Err(second) => {
+                            // A pin the checkpoint was never bound to: a
+                            // write the light client did not finish, or a
+                            // file someone else wrote. Only starting over
+                            // from xid_pin.json is safe in both cases.
+                            epix_chain::set_pinned_validators(Some(operator));
+                            Err(format!(
+                                "xID finality checkpoint {} could not be restored: {error} \
+                                 (nor from the light client's pin: {second}). Delete \
+                                 xid_lc_pin.json, xid_lc_state.json and \
+                                 xid_finality_checkpoint.json to start over from xid_pin.json.",
+                                checkpoint_path.display()
+                            ))
+                        }
+                    }
+                }
+            }
         }
         None if allow_insecure_legacy => {
             epix_chain::set_pinned_validators(None);
@@ -4249,6 +4317,12 @@ fn initialize_xid_finality(data_root: &std::path::Path) -> Result<XidFinalityBoo
                         let checkpoint_path = data_root.join("xid_finality_checkpoint.json");
                         match epix_chain::configure_finality_checkpoint(&checkpoint_path) {
                             Ok(restored) => {
+                                // Keep the lineage the light client recorded,
+                                // so an operator pin put back later is still
+                                // recognised as this trust's root.
+                                epix_chain::set_finality_pin_anchor(
+                                    epix_chain::parse_finality_pin_anchor(&bytes),
+                                );
                                 return Ok(XidFinalityBoot::RestoredFromLightClient {
                                     validator_count,
                                     restored_height: restored
@@ -4691,6 +4765,27 @@ async fn serve(
                     format!(
                         "xID finality: re-anchored {validator_count} validators from the \
                          light client's persisted pin (no network needed){checkpoint_note}"
+                    ),
+                )
+                .await;
+            spawn_xid_lightclient(state.clone(), opts.data_root.clone());
+        }
+        XidFinalityBoot::AdvancedFromPin {
+            validator_count,
+            pin_height,
+            advanced_height,
+            restored_height,
+        } => {
+            let checkpoint_note = restored_height
+                .map(|height| format!("; restored height {height}"))
+                .unwrap_or_default();
+            state
+                .log(
+                    "INFO",
+                    format!(
+                        "xID finality: resumed from the light client's pin at height \
+                         {advanced_height} ({validator_count} validators), recorded as descending \
+                         from xid_pin.json (height {pin_height}){checkpoint_note}"
                     ),
                 )
                 .await;

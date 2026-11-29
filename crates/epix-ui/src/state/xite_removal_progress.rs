@@ -6,6 +6,9 @@ pub(super) enum XiteRemovalOutcome {
     Unknown,
     Complete,
     Pending,
+    /// A take-back found content that arrived while it waited, and kept the
+    /// xite (see [`AppState::take_back_merger_add`]).
+    Kept,
 }
 
 /// One notification survives removal of the xite's registry entry. Commands
@@ -16,6 +19,8 @@ pub(super) struct XiteRemovalProgress {
     address: String,
     heading: String,
     origin: Option<u64>,
+    /// Shows nothing (see [`AppState::take_back_merger_add`]).
+    quiet: bool,
 }
 
 impl XiteRemovalProgress {
@@ -30,10 +35,22 @@ impl XiteRemovalProgress {
             address: address.to_string(),
             heading: format!("Deleting site {title}...\n"),
             origin,
+            quiet: false,
+        }
+    }
+
+    /// The same removal, with no notification at all.
+    pub(super) fn quiet(self) -> Self {
+        Self {
+            quiet: true,
+            ..self
         }
     }
 
     pub(super) fn report(&self, detail: &str, percent: i64) {
+        if self.quiet {
+            return;
+        }
         self.state.push_event_routed(
             "progress",
             json!([
@@ -73,6 +90,9 @@ impl XiteRemovalProgress {
             }
             Ok(XiteRemovalOutcome::Pending) => {
                 self.report("Site deletion is pending and will retry.", -1);
+            }
+            Ok(XiteRemovalOutcome::Kept) => {
+                self.report("Kept: its content arrived.", 100);
             }
             Ok(XiteRemovalOutcome::Unknown) => {
                 self.report(

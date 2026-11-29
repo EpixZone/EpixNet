@@ -691,6 +691,9 @@ static ROOT_COMMIT_PREFLIGHT_PAUSES: std::sync::LazyLock<
         HashMap<PathBuf, (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     >,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// [`AppState::nudge_db_rebuild`]'s single-flight key for the merger
+/// projections, which one refresh rebuilds together. Never a xite address.
+const MERGER_NUDGE_KEY: &str = "\0merger";
 #[cfg(test)]
 type DbTestPause = std::sync::Mutex<
     Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
@@ -3604,6 +3607,10 @@ pub const UPDATE_PHASE_UPDATING: &str = "updating";
 /// as working, not ignored.
 pub const UPDATE_PHASE_DELETING: &str = "deleting";
 
+/// How a merger's take-back answers when the xite got its content while the
+/// take-back waited, so the xite was kept.
+pub const TAKE_BACK_KEPT: &str = "its content arrived while the take-back waited";
+
 /// How an update pass ended, as the dashboard's row pill renders it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateOutcome {
@@ -4512,6 +4519,16 @@ pub struct AppState {
     /// registered used to count the hub as newly added: one "Added 1 new
     /// xite" per call. Only the call that owns the add announces it.
     merger_adds_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Xites a merger brought onto this node through `mergerSiteAdd` while
+    /// the node did not have them: canonical address -> merger address. As
+    /// long as such a xite has no content.json, that merger alone may take
+    /// the add back with `mergerSiteDelete` ([`Self::merger_may_discard`]):
+    /// an address nobody serves, or a mistyped one, otherwise stays an empty
+    /// folder the node retries forever. Saved with the registration in
+    /// `xites.json` (`merger_added`) while it has no content: the empty
+    /// registration survives a restart and keeps being retried, so the right
+    /// to withdraw it has to as well. Dropped when the xite is removed.
+    merger_added: std::sync::Mutex<HashMap<String, String>>,
     /// Legacy user-content files (declared without a b3, so no peer can
     /// serve them until their author re-signs) that a fetch pass just failed
     /// on, keyed by xite and `path#sha512`, with the time they may be tried
@@ -4536,6 +4553,12 @@ pub struct AppState {
     /// answered with "database is locked" style errors, which froze app boot
     /// chains that expected rows (EpixTalk's loading overlay, stuck forever).
     db_rebuilds_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The rebuilds a waiting `db_query` asked for and that still run (a
+    /// xite address, or [`MERGER_NUDGE_KEY`] for the merger projections), so
+    /// queries waiting together ask for one, not one each.
+    db_receipt_nudges: std::sync::Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    db_receipt_nudge_count: AtomicUsize,
     // A fixture's synchronization hooks must not pause another AppState.
     #[cfg(test)]
     store_before_exposure_pause: StoreTestPause,
@@ -4554,6 +4577,11 @@ pub struct AppState {
     /// fingerprint the last [`Self::reverify_incomplete_indexes`] pass acted
     /// on, so a child the chain rejects for good is not re-walked every tick.
     incomplete_index_checks: std::sync::Mutex<HashMap<String, (u64, u64)>>,
+    /// Canonicals whose verified index dropped manifests because a parent they
+    /// were verified under changed (a hub's `data/users/content.json`, the
+    /// mute list): the next ingest of a manifest there re-walks instead of
+    /// rebuilding from the index that lacks them. Cleared by every install.
+    descendants_revoked: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Guards [`Self::retry_deferred_xid_xites`] so the Tor-egress and
     /// light-client triggers - which can fire seconds apart - cannot both walk
     /// the set at once.
@@ -4606,6 +4634,17 @@ pub struct AppState {
     clone_statuses: std::sync::Mutex<HashMap<String, CloneStatus>>,
     clone_retry_wakes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     clone_retry_dirty: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Per address, how many of its registrations a removal ended this run
+    /// ([`Self::retire_clone_attempts`]). A clone attempt carries the
+    /// generation it was started for and stops before the resolver once that
+    /// one is over, so a retry spawned before a delete cannot clone the
+    /// deleted xite again.
+    clone_generations: std::sync::Mutex<HashMap<String, u64>>,
+    /// The `ensure_xite` attempts in flight per address, by the generation
+    /// each carries ([`CloneAttempt`]).
+    clone_attempts: std::sync::Mutex<HashMap<String, Vec<u64>>>,
+    /// Woken whenever a [`CloneAttempt`] ends.
+    clone_attempt_ended: tokio::sync::Notify,
     download_retry_wake: tokio::sync::Notify,
     /// Xite addresses with a bulk optional-file download running
     /// ([`Self::download_optional_files`]), so overlapping triggers (the
@@ -4645,10 +4684,19 @@ pub struct AppState {
     /// broadcast reaches nobody and the dialog is lost - the "prompt only
     /// shows after a restart" race. [`Self::pending_prompts`] buffers those.
     bound_conns: std::sync::Mutex<HashMap<String, std::collections::HashSet<u64>>>,
+    /// The page load each bound wrapper connection belongs to: the `page` id
+    /// in its socket URL, new on every load of the wrapper page and the same
+    /// on each of its reconnects. A dialog asked on one tab lives as long as
+    /// that page does ([`DialogAudience::Page`]), and a reply to a request
+    /// whose connection has closed goes to the page's next one
+    /// ([`PageRoutes`]).
+    page_routes: std::sync::Mutex<PageRoutes>,
     /// Confirm/prompt payloads pushed for a xite while no connection was bound
     /// to it, flushed to the next connection that binds (delivered once). The
     /// callback ids are still live in [`Self::callbacks`], so the answer routes
-    /// back normally. Capped per address so an unwatched xite can't grow it.
+    /// back normally. Capped per address so an unwatched xite can't grow it,
+    /// and a payload leaves when its wait is given up, so a later connection
+    /// is never handed a dialog nobody is waiting for.
     pending_prompts: std::sync::Mutex<HashMap<String, Vec<String>>>,
     /// Per-file locks keyed by `(address, inner_path)` so concurrent
     /// `file_need`s for the same file download it once: later callers wait on
@@ -4657,6 +4705,8 @@ pub struct AppState {
     file_need_locks: std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
     /// Pending wrapper callbacks (`confirm`/`prompt`): a pushed event's `to` id
     /// maps to the oneshot awaiting the wrapper's `{cmd:"response", to}` reply.
+    /// An entry leaves when it is answered or when its wait is given up
+    /// ([`Self::await_pushed_answer`]).
     callbacks: std::sync::Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>,
     /// Optional file that `log()` also appends each line to (`debug.log`), so
     /// the node's activity survives restarts for support/debugging. Set by the
@@ -4896,6 +4946,205 @@ pub struct UiEvent {
     /// Deliver ONLY to this connection id (EpixNet's `self.cmd(...)` - e.g.
     /// publish progress goes to the page that asked, not every open tab).
     pub only: Option<u64>,
+}
+
+/// A confirm/prompt pushed by [`AppState::push_cmd_await`]: the callback id
+/// its answer routes back by, the exact payload that went out (or was
+/// buffered for the next connection), and the receiver the answer lands on.
+struct PushedDialog {
+    id: i64,
+    payload: String,
+    answer: tokio::sync::oneshot::Receiver<Value>,
+    /// Who can still answer it, which is how long it is worth waiting for.
+    audience: DialogAudience,
+}
+
+/// Who can still answer a pushed confirm/prompt
+/// ([`AppState::await_pushed_answer`] waits while they are connected).
+enum DialogAudience {
+    /// Shown on every tab of the dialog's xite, or buffered for the next one
+    /// to bind: answerable while a tab of that xite is bound.
+    Xite,
+    /// Asked on one tab whose wrapper names its page load: answerable while
+    /// that page is connected. A wrapper that reconnects keeps its page and
+    /// the dialog on its screen, while a reload is a new page that never saw
+    /// it, so the old page's absence frees the caller after the grace. This
+    /// holds wherever the tab is bound: a command run through `as` asks on
+    /// the caller's tab, which belongs to another xite.
+    Page(String),
+    /// Asked on one connection that names no page: answerable while the xite
+    /// it was bound to when it asked has a tab bound. A reload there cannot
+    /// be told from a reconnect, so the hard cap bounds the wait.
+    BoundTo(String),
+    /// Asked on a connection that was already gone: nobody saw it.
+    Nobody,
+}
+
+/// One `ensure_xite` attempt in flight for an address, holding the
+/// registration generation it was started for
+/// ([`AppState::begin_clone_attempt`]). Dropping it ends the attempt.
+struct CloneAttempt {
+    state: std::sync::Weak<AppState>,
+    key: String,
+    generation: u64,
+}
+
+impl Drop for CloneAttempt {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            state.end_clone_attempt(&self.key, self.generation);
+        }
+    }
+}
+
+impl DialogAudience {
+    /// Why a wait for this audience was given up when it stayed away.
+    fn gone(&self) -> &'static str {
+        match self {
+            Self::Xite | Self::BoundTo(_) => "no page bound to answer it",
+            Self::Page(_) => "the page that asked it is gone",
+            Self::Nobody => "the connection that asked it was gone",
+        }
+    }
+}
+
+/// Wrapper connections by the page load they belong to, for the replies a
+/// page's requests get (toasts, progress, dialogs, redirects). They go to
+/// the connection that made the request, but a wrapper that reconnects is
+/// the same tab, its toasts and dialogs still on screen, on a new
+/// connection: a reply for a connection that has closed goes to its page's
+/// newest open connection instead, or, while the page has none, waits for
+/// its next one. A reload is a new page and gets none of the old page's
+/// replies. A connection that named no page keeps its replies, which reach
+/// nobody once it has closed.
+#[derive(Default)]
+struct PageRoutes {
+    /// Open wrapper connections and their page.
+    open: HashMap<u64, String>,
+    /// Closed ones: their page, and when they closed.
+    closed: HashMap<u64, (String, tokio::time::Instant)>,
+    /// Replies for a page with no open connection, oldest first, with when
+    /// each was held.
+    held: HashMap<String, Vec<(tokio::time::Instant, String)>>,
+}
+
+/// Where a reply addressed to one connection goes ([`PageRoutes::route`]).
+enum ReplyRoute {
+    /// To this connection.
+    Conn(u64),
+    /// Held for this page's next connection.
+    Hold(String),
+}
+
+impl PageRoutes {
+    /// How long the page of a closed connection is remembered: about as long
+    /// as a request it made may still be answering (an add that waits out a
+    /// name's resolve, a publish walking its peers, a dialog's longest wait).
+    const CLOSED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    const CLOSED_MAX: usize = 4096;
+    /// How long a reply waits for its page to reconnect: the wrapper does
+    /// within seconds, a hidden tab when it is shown again. A page that never
+    /// comes back (closed, or reloaded into a new page) leaves them to expire.
+    const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    /// At most this many replies per page (the newest), and pages.
+    const HELD_PER_PAGE: usize = 64;
+    const HELD_PAGES: usize = 64;
+
+    fn route(&self, conn: u64) -> ReplyRoute {
+        if self.open.contains_key(&conn) {
+            return ReplyRoute::Conn(conn);
+        }
+        let Some((page, _)) = self.closed.get(&conn) else {
+            return ReplyRoute::Conn(conn);
+        };
+        match self.newest_open(page) {
+            Some(newer) => ReplyRoute::Conn(newer),
+            None => ReplyRoute::Hold(page.clone()),
+        }
+    }
+
+    fn newest_open(&self, page: &str) -> Option<u64> {
+        self.open
+            .iter()
+            .filter(|(_, open)| open.as_str() == page)
+            .map(|(conn, _)| *conn)
+            .max()
+    }
+
+    /// The page connection `conn` belongs, or belonged, to.
+    fn page_of(&self, conn: u64) -> Option<&str> {
+        self.open
+            .get(&conn)
+            .or_else(|| self.closed.get(&conn).map(|(page, _)| page))
+            .map(String::as_str)
+    }
+
+    fn connected(&self, page: &str) -> bool {
+        self.open.values().any(|open| open == page)
+    }
+
+    /// `conn` opened for `page`: the replies held for the page, for it.
+    fn open(&mut self, conn: u64, page: &str, now: tokio::time::Instant) -> Vec<String> {
+        self.open.insert(conn, page.to_string());
+        self.held
+            .remove(page)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(at, _)| now.duration_since(*at) < Self::HELD_FOR)
+            .map(|(_, payload)| payload)
+            .collect()
+    }
+
+    fn close(&mut self, conn: u64, now: tokio::time::Instant) {
+        if let Some(page) = self.open.remove(&conn) {
+            self.closed.insert(conn, (page, now));
+        }
+        self.closed
+            .retain(|_, (_, at)| now.duration_since(*at) < Self::CLOSED_FOR);
+        while self.closed.len() > Self::CLOSED_MAX {
+            let oldest = self
+                .closed
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(conn, _)| *conn);
+            match oldest {
+                Some(conn) => self.closed.remove(&conn),
+                None => break,
+            };
+        }
+    }
+
+    fn hold(&mut self, page: String, payload: String, now: tokio::time::Instant) {
+        self.held.retain(|_, replies| {
+            replies.retain(|(at, _)| now.duration_since(*at) < Self::HELD_FOR);
+            !replies.is_empty()
+        });
+        let replies = self.held.entry(page).or_default();
+        replies.push((now, payload));
+        if replies.len() > Self::HELD_PER_PAGE {
+            let excess = replies.len() - Self::HELD_PER_PAGE;
+            replies.drain(..excess);
+        }
+        while self.held.len() > Self::HELD_PAGES {
+            let stalest = self
+                .held
+                .iter()
+                .min_by_key(|(_, replies)| replies.last().map(|(at, _)| *at))
+                .map(|(page, _)| page.clone());
+            match stalest {
+                Some(page) => self.held.remove(&page),
+                None => break,
+            };
+        }
+    }
+
+    /// A held reply nobody may get any more (a dialog whose wait ended).
+    fn forget(&mut self, payload: &str) {
+        self.held.retain(|_, replies| {
+            replies.retain(|(_, held)| held != payload);
+            !replies.is_empty()
+        });
+    }
 }
 
 /// Outcome of an accepted inbound `update` push (errors are `Err` strings that
@@ -5516,8 +5765,10 @@ fn tracker_gated(
 }
 
 /// Escape a string for safe interpolation into dialog HTML (cert names,
-/// addresses shown in the certXid picker).
-pub(crate) fn html_escape(s: &str) -> String {
+/// addresses shown in the certXid picker, and every value in a node toast or
+/// dialog that is not the node's own text: the wrapper renders their body as
+/// markup).
+pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -5845,10 +6096,14 @@ impl AppState {
             activation_writers_waiting: std::sync::atomic::AtomicUsize::new(0),
             activation_writer_landed: tokio::sync::Notify::new(),
             merger_adds_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            merger_added: std::sync::Mutex::new(HashMap::new()),
             legacy_unavailable: std::sync::Mutex::new(HashMap::new()),
             pending_updates: std::sync::Mutex::new(HashMap::new()),
             pending_child_relays: std::sync::Mutex::new(HashMap::new()),
             db_rebuilds_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            db_receipt_nudges: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            db_receipt_nudge_count: AtomicUsize::new(0),
             #[cfg(test)]
             store_before_exposure_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -5857,6 +6112,7 @@ impl AppState {
             db_query_after_receipt_pause: std::sync::Mutex::new(None),
             xid_deferred_xites: std::sync::Mutex::new(std::collections::HashSet::new()),
             incomplete_index_checks: std::sync::Mutex::new(HashMap::new()),
+            descendants_revoked: std::sync::Mutex::new(std::collections::HashSet::new()),
             xid_retry_in_flight: std::sync::atomic::AtomicBool::new(false),
             xid_retry_last: std::sync::Mutex::new(None),
             xid_retry_backoff_secs: std::sync::atomic::AtomicU64::new(
@@ -5871,6 +6127,9 @@ impl AppState {
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
             clone_retry_wakes: std::sync::Mutex::new(HashMap::new()),
             clone_retry_dirty: std::sync::Mutex::new(std::collections::HashSet::new()),
+            clone_generations: std::sync::Mutex::new(HashMap::new()),
+            clone_attempts: std::sync::Mutex::new(HashMap::new()),
+            clone_attempt_ended: tokio::sync::Notify::new(),
             download_retry_wake: tokio::sync::Notify::new(),
             optional_downloads_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             optional_one_shots: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -5879,6 +6138,7 @@ impl AppState {
             retention_consents: std::sync::Mutex::new(std::collections::HashSet::new()),
             modified_scan_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             bound_conns: std::sync::Mutex::new(HashMap::new()),
+            page_routes: std::sync::Mutex::new(PageRoutes::default()),
             pending_prompts: std::sync::Mutex::new(HashMap::new()),
             file_need_locks: std::sync::Mutex::new(HashMap::new()),
             callbacks: std::sync::Mutex::new(HashMap::new()),
@@ -8115,9 +8375,11 @@ impl AppState {
     }
 
     fn xite_registry_bytes(
+        &self,
         xites: &HashMap<String, ManagedXite>,
         excluded: &std::collections::HashSet<String>,
     ) -> Result<Vec<u8>, String> {
+        let merger_added = self.merger_added.lock().unwrap();
         let mut map: serde_json::Map<String, Value> = serde_json::Map::new();
         for (key, x) in xites {
             let canonical = canonical_address(x.content.as_ref(), key);
@@ -8130,9 +8392,20 @@ impl AppState {
                 .display
                 .clone()
                 .or_else(|| (key != &canonical).then(|| key.clone()));
+            // Only an empty registration carries its merger: once a
+            // content.json has arrived, the merged_type rule decides.
+            let merger = match &x.content {
+                None => merger_added.get(&canonical),
+                Some(_) => None,
+            };
             let entry = map.entry(canonical).or_insert_with(|| json!(x.settings));
-            if let (Some(display), Value::Object(object)) = (display, entry) {
-                object.insert("display".to_string(), json!(display));
+            if let Value::Object(object) = entry {
+                if let Some(display) = display {
+                    object.insert("display".to_string(), json!(display));
+                }
+                if let Some(merger) = merger {
+                    object.insert("merger_added".to_string(), json!(merger));
+                }
             }
         }
         serde_json::to_vec_pretty(&Value::Object(map))
@@ -8162,7 +8435,7 @@ impl AppState {
         }
         let _registry = self.xite_registry_lock.lock().await;
         let xites = self.xites.read().await;
-        let bytes = Self::xite_registry_bytes(&xites, &std::collections::HashSet::new())?;
+        let bytes = self.xite_registry_bytes(&xites, &std::collections::HashSet::new())?;
         drop(xites);
         Self::write_durable_private_file(path, &bytes)
     }
@@ -8451,7 +8724,7 @@ impl AppState {
             .collect::<std::collections::HashSet<_>>();
         let registry = {
             let xites = self.xites.read().await;
-            Self::xite_registry_bytes(&xites, &excluded)?
+            self.xite_registry_bytes(&xites, &excluded)?
         };
         let registry_persisted = self.write_xite_registry_bytes(&registry).is_ok();
 
@@ -8618,6 +8891,13 @@ impl AppState {
                 format!("{canonical}: no content yet; keeping it registered, download resumes in background"),
             )
             .await;
+            // The merger that asked for it may still take the add back.
+            if let Some(merger) = entry.get("merger_added").and_then(Value::as_str) {
+                self.merger_added
+                    .lock()
+                    .unwrap()
+                    .insert(canonical.to_string(), merger.to_string());
+            }
             self.add_xite(canonical, XiteEntry { storage, content: None,
                 },
             ).await;
@@ -9706,6 +9986,12 @@ impl AppState {
         trackers: &[epix_xite::Tracker],
     ) -> Vec<PeerAddr> {
         let membership = self.xite_membership_generation(address).await;
+        // A xite removed this run is not announced again by work that was on
+        // its way when it went (the periodic pass's list, a queued optional
+        // pass): only a new registration brings it back.
+        if membership.is_none() && self.clone_generation(address) > 0 {
+            return Vec::new();
+        }
         // Epix trackers are announced to over EDX; without the fetcher there is
         // no link to carry the announce (and no peers to find).
         let Some(fetcher) = self.edx_fetcher.read().await.clone() else { return Vec::new();
@@ -10549,10 +10835,16 @@ impl AppState {
             let map = content
                 .as_object_mut()
                 .ok_or("Invalid template content.json")?;
+            // The root's signer list goes too. The source's `signers_sign`
+            // authorizes that list for the source's address only, so a copied
+            // list leaves the new root unverifiable ("Could not commit signed
+            // root"); the new owner's key alone signs the clone.
             for key in [
                 "domain",
                 "xid_name",
                 "signs",
+                "signers",
+                "signers_required",
                 "signers_sign",
                 "address_index",
                 "inner_path",
@@ -10578,7 +10870,7 @@ impl AppState {
                 // a load order naming files the starter does not have, its
                 // distribution and postMessage policies, and its ignore,
                 // optional and shard patterns. Structural fields (includes,
-                // user_contents, merged_type, signers) are kept.
+                // user_contents, merged_type) are kept.
                 for key in [
                     "description",
                     "favicon",
@@ -10640,6 +10932,10 @@ impl AppState {
                 || rel == "content.json-default"
                 || rel.ends_with("-old")
                 || rel.ends_with("-new")
+                // The owner's git working copy (or a Mercurial clone's hgrc)
+                // in the source's folder is not part of the xite: the node
+                // never reads, signs or stores one.
+                || epix_content::verify::is_vcs_control_path(inner)
             {
                 continue;
             }
@@ -10673,7 +10969,9 @@ impl AppState {
                         .get("files_optional")
                         .and_then(Value::as_object)
                         .is_some_and(|files| files.contains_key(&target_rel));
-                if !dst_storage.exists(&target_rel) && !declared_optional {
+                // A starter for a git folder or an hgrc sets up nothing.
+                let never_stored = epix_content::verify::is_vcs_control_path(&target_rel);
+                if !dst_storage.exists(&target_rel) && !declared_optional && !never_stored {
                     dst_storage
                         .write(&target_rel, &bytes)
                         .map_err(|e| format!("Could not initialize {target_rel}: {e}"))?;
@@ -11657,6 +11955,8 @@ impl AppState {
     /// waiting attempt ahead of its deadline.
     pub async fn request_clone_retry(self: &Arc<Self>, address: &str) -> Result<(), String> {
         let address = self.canonical_key(address).await;
+        // Taken before the registration check below: see `retry_clone_candidate`.
+        let attempt = self.begin_clone_attempt(&address);
         {
             let xites = self.xites.read().await;
             let xite = xites.get(&address).ok_or("Xite is not registered")?;
@@ -11674,7 +11974,9 @@ impl AppState {
         self.wake_clone_retry(&address);
         if !self.is_cloning(&address) {
             let state = self.clone();
-            tokio::spawn(async move { state.ensure_xite(&address).await; });
+            tokio::spawn(async move {
+                state.resume_xite(&address, attempt).await;
+            });
         }
         Ok(())
     }
@@ -12881,6 +13183,9 @@ impl AppState {
                 Some(epix_xite::FileEntry { inner_path, size, sha512,
                 })
             })
+            // Never stored (see epix_content::verify::vcs_control_refusal),
+            // so never waited for: the rest of the child still commits.
+            .filter(|entry| !epix_content::verify::is_vcs_control_path(&entry.inner_path))
             .collect()
     }
 
@@ -14679,6 +14984,87 @@ impl AppState {
         }
     }
 
+    /// A xite that has a database can still be between receipts: right after
+    /// a sign its merger's projection is withdrawn and re-issued while the
+    /// merged inputs settle, and a rebuild that lost a race to the next write
+    /// leaves the receipt stale until that write's own rebuild lands. Wait for
+    /// the new receipt (bounded) instead of failing the page's query at once.
+    /// Only a xite whose schema the node built waits (a withdrawn merger
+    /// keeps its schema). One with a dbschema.json the node never builds (not
+    /// declared by its root, a root not accepted, a schema that fails to
+    /// build) answers at once, as does a xite with no database. Holds no lock
+    /// while waiting, and asks for a rebuild once a second in case nothing
+    /// else will, through [`Self::nudge_db_rebuild`].
+    async fn await_reissued_db_receipt(&self, address: &str) -> Option<DbQueryReceipt> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+        const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let mut next_rebuild = tokio::time::Instant::now() + REBUILD_EVERY;
+        loop {
+            let merger = match self
+                .xites
+                .read()
+                .await
+                .get(address)
+                .and_then(|xite| xite.db_schema.as_ref())
+            {
+                Some(schema) => schema.version == 3,
+                None => return None,
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(POLL).await;
+            if let Some(receipt) = self.current_receipt_for(address).await {
+                return Some(receipt);
+            }
+            if tokio::time::Instant::now() >= next_rebuild {
+                next_rebuild = tokio::time::Instant::now() + REBUILD_EVERY;
+                self.nudge_db_rebuild(address, merger).await;
+            }
+        }
+    }
+
+    /// Rebuild `address`'s database (every merger projection, for a merger)
+    /// in the background, unless a rebuild is already running: one of this
+    /// xite, a merger refresh, or an earlier nudge. Queries waiting together
+    /// so ask for one rebuild, not one each, and each keeps its own deadline
+    /// however long the rebuild takes.
+    async fn nudge_db_rebuild(&self, address: &str, merger: bool) {
+        if self.db_rebuild_or_clone_in_flight(address).await
+            || merger && self.merger_index_refresh.try_lock().is_err()
+        {
+            return;
+        }
+        let key = if merger {
+            MERGER_NUDGE_KEY.to_string()
+        } else {
+            address.to_string()
+        };
+        if !self.db_receipt_nudges.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        #[cfg(test)]
+        self.db_receipt_nudge_count.fetch_add(1, Ordering::SeqCst);
+        struct Nudged(Arc<AppState>, String);
+        impl Drop for Nudged {
+            fn drop(&mut self) {
+                self.0.db_receipt_nudges.lock().unwrap().remove(&self.1);
+            }
+        }
+        let nudged = Nudged(self.owned_state(), key);
+        let address = address.to_string();
+        tokio::spawn(async move {
+            if merger {
+                nudged.0.rebuild_merger_dbs().await;
+            } else {
+                nudged.0.rebuild_xite_db(&address).await;
+            }
+            drop(nudged);
+        });
+    }
+
     /// The current query receipt for `address`, if it has a database.
     async fn current_receipt_for(&self, address: &str) -> Option<DbQueryReceipt> {
         self.xites
@@ -14843,6 +15229,9 @@ impl AppState {
         let mut receipt = self.current_receipt_for(address).await;
         if receipt.is_none() {
             receipt = self.lazy_build_db_receipt(address).await;
+        }
+        if receipt.is_none() {
+            receipt = self.await_reissued_db_receipt(address).await;
         }
         let receipt = receipt.ok_or_else(|| "xite has no current database".to_string())?;
         #[cfg(test)]
@@ -15050,19 +15439,75 @@ impl AppState {
         self.user.read().await.identities().to_vec()
     }
 
-    /// Refuse writes and signatures under `data/users/` when `address` has no
-    /// identity: browsing needs none, posting needs an xID.
+    /// Refuse a page's write, delete or signed write under `data/users/` of
+    /// `address` unless that page may post there. `identity_xite` is the xite
+    /// whose page acts (see [`Self::write_file_as`]):
+    /// - it needs an identity: browsing needs none, posting needs an xID
+    /// - inside a user directory (`data/users/<dir>/...`) that identity must
+    ///   be one the directory takes signatures from: its own (`<dir>` is its
+    ///   xid_directory or auth address), or one the xite's rules add as a
+    ///   signer of the directory (a moderator). Otherwise a page (a tab still
+    ///   on the old siteInfo after Switch xID, a merger of the xite) could
+    ///   plant or remove files in another identity's directory, and that
+    ///   identity's next sign would publish them as its own.
+    ///
+    /// A xite this node owns is exempt, as in EpixNet's hasFilePermission:
+    /// its own key is a valid signer of every directory in it. Call this
+    /// without holding the activation gate: the rules check takes it.
+    ///
+    /// The checks read the path the way the storage resolves it
+    /// ([`crate::page_path`]): `data//users/<dir>/`, `data/./users/<dir>/`
+    /// and, on a case-insensitive data folder, `Data/Users/<dir>/` reach the
+    /// same folder as `data/users/<dir>/`.
     pub(crate) async fn require_identity_for(
         &self,
         address: &str,
+        identity_xite: &str,
         inner_path: &str,
     ) -> Result<(), String> {
-        if inner_path.starts_with("data/users/")
-            && self.user.read().await.identity_for(address).is_none()
-        {
-            return Err(epix_user::XID_REQUIRED.to_string());
+        let inner_path = crate::page_path::canonical(inner_path)?;
+        let Some(directory) = crate::page_path::user_folder(&inner_path) else {
+            return Ok(());
+        };
+        let (xid, auth_address, cert_user_id) = {
+            let user = self.user.read().await;
+            let identity = user
+                .identity_for(identity_xite)
+                .ok_or_else(|| epix_user::XID_REQUIRED.to_string())?;
+            (
+                identity.xid(),
+                identity.auth_address.clone(),
+                identity.cert_user_id(),
+            )
+        };
+        let Some(directory) = directory else {
+            return Ok(());
+        };
+        let is_this_identity = |signer: &str| {
+            signer.eq_ignore_ascii_case(&xid) || signer.eq_ignore_ascii_case(&auth_address)
+        };
+        if is_this_identity(directory) || self.xite_owned(address).await {
+            return Ok(());
         }
-        Ok(())
+        let manifest = format!("data/users/{directory}/content.json");
+        let signs_there = self
+            .user_content_rules(address, &manifest, identity_xite)
+            .await
+            .as_ref()
+            .and_then(|rules| rules.get("signers"))
+            .and_then(Value::as_array)
+            .is_some_and(|signers| {
+                signers
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(is_this_identity)
+            });
+        if signs_there {
+            return Ok(());
+        }
+        Err(format!(
+            "data/users/{directory}/ is another xID's folder, and this page writes as {cert_user_id}"
+        ))
     }
 
     // --- Identities (identityList / identitySelect / identitySetDefault /
@@ -15318,11 +15763,14 @@ impl AppState {
     /// page). Returns `{xid, auth_address, cert_user_id, added}`, or
     /// `{error: "identity_not_linked", auth_address}` when the chain does not
     /// list the address - offering, on a xite, to open the xID xite to link it.
+    /// `asker` is the connection whose request this is ([`Self::dialog_conn`]):
+    /// that offer is asked there alone.
     pub async fn identity_link_complete(
         &self,
         auth_address: &str,
         name: Option<&str>,
         select_for: Option<&str>,
+        asker: Option<u64>,
     ) -> Result<Value, String> {
         let privatekey = self
             .user
@@ -15346,7 +15794,8 @@ impl AppState {
         };
         if !identities.iter().any(|i| i.address == auth_address && i.active) {
             if let Some(xite) = select_for {
-                self.offer_link_on_xite(auth_address, xite, label, tld).await;
+                self.offer_link_on_xite(auth_address, xite, label, tld, asker)
+                    .await;
             }
             return Ok(not_linked);
         }
@@ -15357,11 +15806,16 @@ impl AppState {
             .map_err(|e| format!("Failed to sign certificate: {e}"))?;
         let (added, became_default) =
             self.record_linked_identity(label, auth_address, &cert_sign, select_for).await?;
-        self.push_notification(
-            "done",
-            &format!("xID linked: {label}@{}", epix_user::XID_CERT_DOMAIN),
-            5000,
+        // It answers the request that linked it, when one did: that tab.
+        let linked = format!(
+            "xID linked: {}@{}",
+            html_escape(label),
+            epix_user::XID_CERT_DOMAIN
         );
+        match asker {
+            Some(conn) => self.push_notification_to(conn, "done", &linked, 5000),
+            None => self.push_notification("done", &linked, 5000),
+        }
         if added {
             let _ = self.identity_events.send(IdentityEvent::Added(auth_address.to_string()));
         }
@@ -15392,8 +15846,17 @@ impl AppState {
 
     /// The address is not linked on chain: ask the user on `xite` whether to
     /// open the xID xite to link it, remembering the link in flight so the
-    /// xite's later poll can complete it.
-    async fn offer_link_on_xite(&self, auth_address: &str, xite: &str, label: &str, tld: &str) {
+    /// xite's later poll can complete it. Asked, and followed, on `asker`'s
+    /// tab alone when the offer answers a request; a link completing in the
+    /// background (`xidInvalidateCache`) has none and asks every tab of `xite`.
+    async fn offer_link_on_xite(
+        &self,
+        auth_address: &str,
+        xite: &str,
+        label: &str,
+        tld: &str,
+        asker: Option<u64>,
+    ) {
         let url = Self::xid_link_url(auth_address, xite);
         let body = format!(
             "Your address is not linked as an identity for <b>{}.{}</b>.<br><br>\
@@ -15401,9 +15864,12 @@ impl AppState {
             html_escape(label),
             html_escape(tld)
         );
-        if self.confirm(xite, &body, "Open xID").await {
+        if self.confirm_to(asker, xite, &body, "Open xID").await {
             self.record_pending_link(auth_address, xite);
-            self.push_redirect(xite, &url);
+            match asker {
+                Some(conn) => self.push_redirect_to(conn, &url),
+                None => self.push_redirect(xite, &url),
+            }
         }
     }
 
@@ -15459,7 +15925,10 @@ impl AppState {
         let state = self.owned_state();
         tokio::spawn(async move {
             let select_for = (pending.return_to != "Config").then_some(pending.return_to.as_str());
-            match state.identity_link_complete(&pending.auth_address, None, select_for).await {
+            match state
+                .identity_link_complete(&pending.auth_address, None, select_for, None)
+                .await
+            {
                 Ok(result) if result.get("xid").is_some() => {}
                 Ok(result) => {
                     state
@@ -15486,7 +15955,15 @@ impl AppState {
     ///
     /// With `xid_name` set, skips the dialog: selects the held identity of that
     /// name, or links the discovered one.
-    pub async fn cert_xid(&self, xite_address: &str, xid_name: Option<&str>,
+    ///
+    /// `asker` is the connection whose request this is ([`Self::dialog_conn`]):
+    /// the picker, and the sidebar's "Checking..." on the way to it, show on
+    /// that tab alone.
+    pub async fn cert_xid(
+        &self,
+        xite_address: &str,
+        xid_name: Option<&str>,
+        asker: Option<u64>,
     ) -> Result<Value, String> {
         if let Some(name) = xid_name {
             let held = self
@@ -15507,8 +15984,13 @@ impl AppState {
             let discovered = self.identity_discover(&[]).await;
             return match discovered.iter().find(|d| d.name == wanted) {
                 Some(found) => {
-                    self.identity_link_complete(&found.auth_address, Some(&found.name), Some(xite_address))
-                        .await
+                    self.identity_link_complete(
+                        &found.auth_address,
+                        Some(&found.name),
+                        Some(xite_address),
+                        asker,
+                    )
+                    .await
                 }
                 None => Ok(json!({
                     "error": format!("xID name '{wanted}.epix' is not linked to any of your addresses")
@@ -15519,7 +16001,11 @@ impl AppState {
         // The xite's own derived key: links made before the identity series
         // existed were bound to it.
         let own_auth = self.user.write().await.xite_data(xite_address)?.auth_address.clone();
-        self.push_inject_script(xite_address, "$('#button-identity').text('Checking...')");
+        self.push_dialog_script(
+            xite_address,
+            asker,
+            "$('#button-identity').text('Checking...')",
+        );
         // The discovery asks the chain once per address. With the name
         // registry unreachable that used to hang the picker on "Checking..."
         // for an RPC timeout per address per endpoint; a xite's first screen
@@ -15542,7 +16028,7 @@ impl AppState {
                 Vec::new()
             }
         };
-        self.push_inject_script(xite_address, "$('#button-identity').text('Change')");
+        self.push_dialog_script(xite_address, asker, "$('#button-identity').text('Change')");
 
         let linked_on_chain: std::collections::HashSet<String> =
             discovered.iter().map(|d| d.auth_address.clone()).collect();
@@ -15555,8 +16041,9 @@ impl AppState {
         let body = Self::xid_picker_body(xite_address, &rows, &unheld, &new_addr);
 
         // Ask, then act on the clicked option's title.
-        let choice = self.notification_ask(xite_address, &body).await;
-        self.apply_xid_choice(xite_address, choice.as_deref()).await
+        let choice = self.notification_ask(xite_address, asker, &body).await;
+        self.apply_xid_choice(xite_address, choice.as_deref(), asker)
+            .await
     }
 
     /// The account-picker dialog markup (EpixNet's classes/titles). Rows:
@@ -15615,8 +16102,10 @@ impl AppState {
         };
         let new_link = Self::xid_link_url(new_addr, xite_address);
         body.push_str(&format!(
-            "<a href='{new_link}' target='_top' class='select'>\
-             <b>New</b> {short} <small>Register &raquo;</small></a>"
+            "<a href='{}' target='_top' class='select'>\
+             <b>New</b> {} <small>Register &raquo;</small></a>",
+            html_escape(&new_link),
+            html_escape(&short)
         ));
         body
     }
@@ -15626,6 +16115,7 @@ impl AppState {
         &self,
         xite_address: &str,
         choice: Option<&str>,
+        asker: Option<u64>,
     ) -> Result<Value, String> {
         match choice {
             // "New" is a plain navigation link (no `.cert` class), so it never
@@ -15651,7 +16141,7 @@ impl AppState {
                     return Err("Invalid link choice".to_string());
                 }
                 let result = self
-                    .identity_link_complete(parts[2], Some(parts[1]), Some(xite_address))
+                    .identity_link_complete(parts[2], Some(parts[1]), Some(xite_address), asker)
                     .await?;
                 Ok(if result.get("xid").is_some() { Value::from("ok") } else { result })
             }
@@ -15664,32 +16154,60 @@ impl AppState {
     /// (EpixNet's cert dialog: a `notification` plus an `injectScript` that
     /// binds `.select.cert` clicks to `epixframe.response`). `None` on
     /// timeout, dismissal, or a non-`.cert` link (e.g. "New" navigates away).
-    async fn notification_ask(&self, address: &str, body: &str) -> Option<String> {
+    /// Shown on `asker`'s tab alone when given ([`Self::dialog_conn`]), else on
+    /// every tab of `address`.
+    async fn notification_ask(
+        &self,
+        address: &str,
+        asker: Option<u64>,
+        body: &str,
+    ) -> Option<String> {
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.callbacks.lock().unwrap().insert(id, tx);
         let payload =
             json!({ "cmd": "notification", "params": ["ask", body], "id": id }).to_string();
-        let _ = self.events.send(UiEvent {
+        self.send_event(UiEvent {
             channel: None,
-            target: Some(address.to_string()),
+            target: asker.is_none().then(|| address.to_string()),
             payload,
             exclude: None,
-            only: None,
+            only: asker,
         });
         // Bind the dialog's `.select.cert` options to answer with their title.
-        // The wrapper renders a `notification` under `.notification-ws-<id>`.
+        // The wrapper renders this `notification` as the toast
+        // `notification-ws-<id>`, of class `.notification-notification-ws-<id>`.
         let script = format!(
             "$('.notification .select.cert').off('click.certxid').on('click.certxid', function() {{ \
                $('.notification .select').removeClass('active'); \
                epixframe.response({id}, $(this).attr('title') || ''); \
                return false; }})"
         );
-        self.push_inject_script(address, &script);
-        match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        self.push_dialog_script(address, asker, &script);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(180), rx).await;
+        // The wrapper closes the toast only when one of its options is
+        // clicked: after a timeout, or a choice made on another copy of it,
+        // "Select the xID account" stayed on screen for good. Close it with
+        // its own close control however the wait ended, and retire the
+        // callback a timeout leaves behind.
+        self.callbacks.lock().unwrap().remove(&id);
+        let close = format!("$('.notification-notification-ws-{id} .close').trigger('click')");
+        self.push_dialog_script(address, asker, &close);
+        match answer {
             Ok(Ok(Value::String(s))) => Some(s),
             Ok(Ok(v)) if !v.is_null() => Some(v.to_string()),
             _ => None,
+        }
+    }
+
+    /// An `injectScript` for a request's dialog: into `asker`'s wrapper alone
+    /// when given ([`Self::dialog_conn`]), else into every tab of `address`.
+    fn push_dialog_script(&self, address: &str, asker: Option<u64>, script: &str) {
+        match asker {
+            Some(conn) => {
+                self.push_event_routed("injectScript", json!(script), None, None, None, Some(conn))
+            }
+            None => self.push_inject_script(address, script),
         }
     }
 
@@ -16879,7 +17397,7 @@ impl AppState {
             }
         }
         const PIECE_SIZE: usize = 1024 * 1024;
-        let inner_path = inner_path.trim_start_matches('/').to_string();
+        let inner_path = crate::page_path::canonical(inner_path.trim_start_matches('/'))?;
         let piecemap_inner_path = format!("{inner_path}.piecemap.msgpack");
         let file_relative_path =
             inner_path.rsplit('/').next().unwrap_or(&inner_path).to_string();
@@ -18500,13 +19018,30 @@ impl AppState {
         // and replaces the previous.
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let payload = json!({ "cmd": cmd, "params": params, "id": id }).to_string();
-        let _ = self.events.send(UiEvent {
+        self.send_event(UiEvent {
             channel: channel.map(str::to_string),
             target,
             payload,
             exclude,
             only,
         });
+    }
+
+    /// Send a pushed event. One for a single connection (`only`) goes where
+    /// [`PageRoutes::route`] says: that connection, or, once it has closed,
+    /// its page's newest connection, or held for the page's next one.
+    fn send_event(&self, mut event: UiEvent) {
+        if let Some(conn) = event.only {
+            let mut routes = self.page_routes.lock().unwrap();
+            match routes.route(conn) {
+                ReplyRoute::Conn(to) => event.only = Some(to),
+                ReplyRoute::Hold(page) => {
+                    routes.hold(page, event.payload, tokio::time::Instant::now());
+                    return;
+                }
+            }
+        }
+        let _ = self.events.send(event);
     }
 
     /// Push the latest `siteInfo` for a xite (`setSiteInfo`) on the `siteChanged`
@@ -18746,6 +19281,88 @@ impl AppState {
     /// Whether an on-demand clone is currently downloading this xite's files.
     pub fn is_cloning(&self, address: &str) -> bool {
         self.clones_in_flight.lock().unwrap().contains(address)
+    }
+
+    /// How long a removal waits for the clone attempts of the registration it
+    /// ended to finish. They meet the "deleting" phase at the resolver and
+    /// give up at once, so this only bounds a stuck one.
+    const CLONE_ATTEMPT_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// How many registrations of `key` a removal ended this run.
+    fn clone_generation(&self, key: &str) -> u64 {
+        let generations = self.clone_generations.lock().unwrap();
+        generations.get(key).copied().unwrap_or(0)
+    }
+
+    /// Start a clone attempt for `key`, for its current registration.
+    fn begin_clone_attempt(&self, key: &str) -> CloneAttempt {
+        let generation = self.clone_generation(key);
+        let mut attempts = self.clone_attempts.lock().unwrap();
+        attempts
+            .entry(key.to_string())
+            .or_default()
+            .push(generation);
+        CloneAttempt {
+            state: self.self_weak.get().cloned().unwrap_or_default(),
+            key: key.to_string(),
+            generation,
+        }
+    }
+
+    fn end_clone_attempt(&self, key: &str, generation: u64) {
+        {
+            let mut attempts = self.clone_attempts.lock().unwrap();
+            if let Some(list) = attempts.get_mut(key) {
+                if let Some(at) = list.iter().position(|g| *g == generation) {
+                    list.swap_remove(at);
+                }
+                if list.is_empty() {
+                    attempts.remove(key);
+                }
+            }
+        }
+        self.clone_attempt_ended.notify_waiters();
+    }
+
+    /// A removal took `address` off the node: end that registration and wait,
+    /// bounded, for the clone attempts still running for it. Called while
+    /// the xite still reads as "deleting", so the resolver turns those
+    /// attempts away; one that starts later carries the ended generation and
+    /// stops before the resolver. Without this, a retry spawned just before
+    /// the delete ran after it, found the address unregistered and cloned it
+    /// again, so the deleted xite came back with its stuck download. A later
+    /// deliberate add starts a fresh attempt and is unaffected.
+    async fn retire_clone_attempts(&self, address: &str) {
+        if self.has_xite(address).await {
+            return; // the removal did not take it off: its attempts stand
+        }
+        let generation = {
+            let mut generations = self.clone_generations.lock().unwrap();
+            let generation = generations.entry(address.to_string()).or_default();
+            *generation += 1;
+            *generation
+        };
+        let deadline = tokio::time::Instant::now() + Self::CLONE_ATTEMPT_DRAIN;
+        loop {
+            let ended = self.clone_attempt_ended.notified();
+            let running = {
+                let attempts = self.clone_attempts.lock().unwrap();
+                attempts
+                    .get(address)
+                    .is_some_and(|list| list.iter().any(|g| *g < generation))
+            };
+            if !running {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, ended).await.is_err() {
+                self.log(
+                    "WARN",
+                    format!("A clone attempt of removed xite {address} is still running"),
+                )
+                .await;
+                return;
+            }
+        }
     }
 
     /// Advance a xite's `settings.modified` (the dashboard's "last updated")
@@ -19498,21 +20115,49 @@ impl AppState {
         self.push_event("redirect", json!(url), None, Some(address.to_string()));
     }
 
+    /// Ask one connection's wrapper to navigate (`redirect <url>`), EpixNet's
+    /// `self.cmd("redirect", url)`: only the tab whose page asked.
+    pub fn push_redirect_to(&self, only: u64, url: &str) {
+        self.push_event_routed("redirect", json!(url), None, None, None, Some(only));
+    }
+
     /// Inject a script into the wrapper (`injectScript <script>`).
     pub fn push_inject_script(&self, address: &str, script: &str) {
         self.push_event("injectScript", json!(script), None, Some(address.to_string()),
         );
     }
 
-    /// Push a `{cmd, params, to}` event that expects a reply, and return a
-    /// receiver for the wrapper's answer (delivered as `{cmd:"response", to}`).
-    /// Used by `confirm`/`prompt`.
+    /// How long a pushed confirm/prompt keeps waiting once no UI connection is
+    /// bound to its xite. A wrapper whose socket dropped binds again well
+    /// within it (it reconnects after 10 s, or at once when its tab is shown
+    /// again), as does a page still loading or reloading, so a dialog on its
+    /// screen, or buffered for it, stays answerable. A dialog whose page was
+    /// closed frees its caller this long after the page went away.
+    const PUSHED_DIALOG_UNBOUND_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The longest a pushed confirm/prompt waits for an answer, even while its
+    /// page stays open: long enough for a user who stepped away to come back
+    /// and answer, short enough that a dialog nobody can answer any more (one
+    /// a reload or a newer dialog took off the screen) frees its caller.
+    const PUSHED_DIALOG_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// How often a waiting confirm/prompt checks whether its xite still has a
+    /// bound connection: one map lookup, and the resolution the grace above
+    /// is measured at.
+    const PUSHED_DIALOG_BINDING_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Push a `{cmd, params, id}` event that expects a reply (delivered as
+    /// `{cmd:"response", to: id}`), returning what
+    /// [`Self::await_pushed_answer`] waits on. Used by `confirm`/`prompt`.
+    /// With `only` it is shown on that connection alone; otherwise on the
+    /// `target` xite's tabs.
     fn push_cmd_await(
         &self,
         cmd: &str,
         params: Value,
         target: Option<String>,
-    ) -> tokio::sync::oneshot::Receiver<Value> {
+        only: Option<u64>,
+    ) -> PushedDialog {
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.callbacks.lock().unwrap().insert(id, tx);
@@ -19522,6 +20167,25 @@ impl AppState {
         // reply comes back without an id and the waiting future times out
         // silently: an "Add N new xite?" dialog whose Add button does nothing.
         let payload = json!({ "cmd": cmd, "params": params, "id": id }).to_string();
+        // A request's own dialog, asked on the connection that made it (see
+        // `dialog_conn`), or its page's next one ([`PageRoutes`]). Never
+        // buffered for another page: no other page asked.
+        if let Some(conn) = only {
+            let audience = self.asker_audience(conn);
+            self.send_event(UiEvent {
+                channel: None,
+                target: None,
+                payload: payload.clone(),
+                exclude: None,
+                only: Some(conn),
+            });
+            return PushedDialog {
+                id,
+                payload,
+                answer: rx,
+                audience,
+            };
+        }
         // If a connection for this xite is bound, broadcast reaches it. If
         // NONE is bound (the page is still loading its websocket, or a media
         // request raced ahead of it), the broadcast is dropped - so buffer it
@@ -19535,27 +20199,173 @@ impl AppState {
             let _ = self.events.send(UiEvent {
                 channel: None,
                 target,
-                payload,
+                payload: payload.clone(),
                 exclude: None,
                 only: None,
             });
         } else if let Some(addr) = target {
             let mut pending = self.pending_prompts.lock().unwrap();
             let queue = pending.entry(addr).or_default();
-            queue.push(payload);
+            queue.push(payload.clone());
             // Cap so an unwatched xite that keeps prompting can't grow forever.
             if queue.len() > 16 {
                 let drop = queue.len() - 16;
                 queue.drain(0..drop);
             }
         }
-        rx
+        PushedDialog {
+            id,
+            payload,
+            answer: rx,
+            audience: DialogAudience::Xite,
+        }
+    }
+
+    /// Wait for the wrapper's answer to a pushed confirm/prompt for as long as
+    /// a page can still give it: until it arrives, until nobody who can answer
+    /// it ([`DialogAudience`]: a tab of `address`, or the asking tab's page)
+    /// has been connected for [`Self::PUSHED_DIALOG_UNBOUND_GRACE`], or
+    /// until [`Self::PUSHED_DIALOG_MAX_WAIT`] has passed. A fixed 120 s
+    /// timeout used to give up on dialogs still on screen, so a late "Add"
+    /// went to a dropped receiver and nothing happened. A wait that ends
+    /// unanswered retires the dialog, its callback and any buffered copy, and
+    /// returns `None`.
+    async fn await_pushed_answer(
+        &self,
+        cmd: &str,
+        address: &str,
+        dialog: PushedDialog,
+    ) -> Option<Value> {
+        let PushedDialog {
+            id,
+            payload,
+            mut answer,
+            audience,
+        } = dialog;
+        let started = tokio::time::Instant::now();
+        let mut unbound_since: Option<tokio::time::Instant> = None;
+        let gave_up = loop {
+            let now = tokio::time::Instant::now();
+            if self.dialog_answerable(address, &audience) {
+                unbound_since = None;
+            } else if now.duration_since(*unbound_since.get_or_insert(now))
+                >= Self::PUSHED_DIALOG_UNBOUND_GRACE
+            {
+                break audience.gone();
+            }
+            if now.duration_since(started) >= Self::PUSHED_DIALOG_MAX_WAIT {
+                break "unanswered at the hard cap";
+            }
+            tokio::select! {
+                result = &mut answer => return result.ok(),
+                _ = tokio::time::sleep(Self::PUSHED_DIALOG_BINDING_CHECK) => {}
+            }
+        };
+        let unanswered = self.callbacks.lock().unwrap().remove(&id).is_some();
+        {
+            let mut pending = self.pending_prompts.lock().unwrap();
+            if let Some(queue) = pending.get_mut(address) {
+                queue.retain(|p| *p != payload);
+                if queue.is_empty() {
+                    pending.remove(address);
+                }
+            }
+        }
+        self.page_routes.lock().unwrap().forget(&payload);
+        if !unanswered {
+            // The answer won the race: `resolve_callback` took the sender just
+            // before the removal above, so the reply is already on its way.
+            return answer.await.ok();
+        }
+        self.log("INFO", format!("Pushed {cmd} {id} for {address} expired: {gave_up}")).await;
+        None
     }
 
     /// Whether any live UI connection is bound to `address` (so a pushed
     /// confirm/prompt would actually reach a viewer).
     pub fn has_bound_conn(&self, address: &str) -> bool {
         self.bound_conns.lock().unwrap().get(address).is_some_and(|s| !s.is_empty())
+    }
+
+    /// Where a dialog raised by connection `conn`'s request is asked (a
+    /// confirm, the xID picker): `conn` itself when it is a live UI
+    /// connection, which is a tab's wrapper socket, the one that also carries
+    /// its page's commands (EpixNet's `self.cmd`). Asked on the xite
+    /// instead, the dialog showed on every tab of the xite and, through
+    /// merger routing, on every tab of its mergers, and an answer in any of
+    /// them resolved it. `None` for a caller with no screen of its own (the
+    /// operator socket): its dialogs keep the xite-wide route, the only place
+    /// they can be answered.
+    pub fn dialog_conn(&self, conn: u64) -> Option<u64> {
+        let bound = self.bound_conns.lock().unwrap();
+        bound
+            .values()
+            .any(|conns| conns.contains(&conn))
+            .then_some(conn)
+    }
+
+    /// The xite a live UI connection is bound to.
+    pub fn conn_xite(&self, conn: u64) -> Option<String> {
+        let bound = self.bound_conns.lock().unwrap();
+        bound
+            .iter()
+            .find(|(_, conns)| conns.contains(&conn))
+            .map(|(xite, _)| xite.clone())
+    }
+
+    /// Record the page load wrapper connection `conn_id` belongs to (the
+    /// `page` id in its socket URL), before it binds, and hand it the
+    /// replies held for that page while it had no connection
+    /// ([`PageRoutes`]). Its binding's end closes it
+    /// ([`Self::unregister_bound_conn`]).
+    pub fn set_conn_page(&self, conn_id: u64, page: &str) {
+        let mut routes = self.page_routes.lock().unwrap();
+        // Sent while the routes are locked, so a reply pushed meanwhile
+        // comes after these.
+        for payload in routes.open(conn_id, page, tokio::time::Instant::now()) {
+            let _ = self.events.send(UiEvent {
+                channel: None,
+                target: None,
+                payload,
+                exclude: None,
+                only: Some(conn_id),
+            });
+        }
+    }
+
+    /// Whether a connection of page load `page` is bound right now.
+    pub fn page_connected(&self, page: &str) -> bool {
+        self.page_routes.lock().unwrap().connected(page)
+    }
+
+    /// Who can answer a dialog asked on connection `conn` alone: the page
+    /// its wrapper named (also once that connection has closed: the dialog
+    /// goes to the page's next one), else the xite it is bound to.
+    fn asker_audience(&self, conn: u64) -> DialogAudience {
+        let page = self
+            .page_routes
+            .lock()
+            .unwrap()
+            .page_of(conn)
+            .map(str::to_string);
+        if let Some(page) = page {
+            return DialogAudience::Page(page);
+        }
+        match self.conn_xite(conn) {
+            Some(xite) => DialogAudience::BoundTo(xite),
+            None => DialogAudience::Nobody,
+        }
+    }
+
+    /// Whether someone who can answer a dialog pushed for `address` is still
+    /// connected.
+    fn dialog_answerable(&self, address: &str, audience: &DialogAudience) -> bool {
+        match audience {
+            DialogAudience::Xite => self.has_bound_conn(address),
+            DialogAudience::Page(page) => self.page_connected(page),
+            DialogAudience::BoundTo(xite) => self.has_bound_conn(xite),
+            DialogAudience::Nobody => false,
+        }
     }
 
     /// Register a UI connection as bound to `address` and return any prompts
@@ -19590,6 +20400,10 @@ impl AppState {
 
     /// Drop a UI connection's binding (on disconnect).
     pub fn unregister_bound_conn(&self, address: &str, conn_id: u64) {
+        self.page_routes
+            .lock()
+            .unwrap()
+            .close(conn_id, tokio::time::Instant::now());
         let mut map = self.bound_conns.lock().unwrap();
         if let Some(set) = map.get_mut(address) {
             set.remove(&conn_id);
@@ -19602,7 +20416,7 @@ impl AppState {
     /// Deliver a buffered payload (a confirm/prompt built earlier) to one
     /// connection - the flush half of the pending-prompt buffer.
     pub fn deliver_payload_to(&self, conn_id: u64, payload: String) {
-        let _ = self.events.send(UiEvent {
+        self.send_event(UiEvent {
             channel: None,
             target: None,
             payload,
@@ -19615,35 +20429,53 @@ impl AppState {
     /// if a callback was waiting on `to`.
     pub fn resolve_callback(&self, to: i64, result: Value) -> bool {
         if let Some(tx) = self.callbacks.lock().unwrap().remove(&to) {
-            let _ = tx.send(result);
-            true
+            tx.send(result).is_ok()
         } else {
             false
         }
     }
 
     /// Ask the wrapper to confirm (`confirm [body, button_title]`); resolves to
-    /// the user's choice. Times out to `false` if no wrapper answers.
+    /// the user's choice. Resolves `false` when the user dismisses the dialog
+    /// or the wait is given up ([`Self::await_pushed_answer`]).
     pub async fn confirm(&self, address: &str, body: &str, button_title: &str) -> bool {
-        let rx = self.push_cmd_await(
+        self.confirm_to(None, address, body, button_title).await
+    }
+
+    /// [`Self::confirm`] for the dialog of a request: asked on the connection
+    /// `asker` alone when it is given ([`Self::dialog_conn`]), else on every
+    /// tab of `address`.
+    pub async fn confirm_to(
+        &self,
+        asker: Option<u64>,
+        address: &str,
+        body: &str,
+        button_title: &str,
+    ) -> bool {
+        let dialog = self.push_cmd_await(
             "confirm",
             json!([body, button_title]),
             Some(address.to_string()),
+            asker,
         );
-        match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
-            Ok(Ok(v)) => v.as_bool().unwrap_or(!v.is_null()),
-            _ => false,
+        match self.await_pushed_answer("confirm", address, dialog).await {
+            Some(v) => v.as_bool().unwrap_or(!v.is_null()),
+            None => false,
         }
     }
 
     /// Ask the wrapper to prompt for input (`prompt [body, type]`); resolves to
-    /// the entered string, or None on timeout/cancel.
+    /// the entered string, or None when the user dismisses the prompt or the
+    /// wait is given up ([`Self::await_pushed_answer`]).
     pub async fn prompt(&self, address: &str, body: &str, input_type: &str) -> Option<String> {
-        let rx =
-            self.push_cmd_await("prompt", json!([body, input_type]), Some(address.to_string()),
+        let dialog = self.push_cmd_await(
+            "prompt",
+            json!([body, input_type]),
+            Some(address.to_string()),
+            None,
         );
-        match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
-            Ok(Ok(Value::String(s))) => Some(s),
+        match self.await_pushed_answer("prompt", address, dialog).await {
+            Some(Value::String(s)) => Some(s),
             _ => None,
         }
     }
@@ -19785,7 +20617,11 @@ impl AppState {
 
         let mut ret = serde_json::Map::new();
         for (addr, merged_type) in matches {
-            let value = if query_xite_info { self.xite_info(&addr).await } else { json!(merged_type) };
+            let value = if query_xite_info {
+                self.merged_xite_info(&addr, address).await
+            } else {
+                json!(merged_type)
+            };
             ret.insert(addr, value);
         }
         Ok(Value::Object(ret))
@@ -20842,6 +21678,9 @@ impl AppState {
         section: VerifiedDeclarationSection,
         recheck_declaration: impl Fn(&Value, &str) -> Result<(), String>,
     ) -> Result<(String, XiteStorage, MaterializePermit), String> {
+        if let Some(what) = epix_content::verify::vcs_control_refusal(inner_path) {
+            return Err(format!("refused {what}: {inner_path}"));
+        }
         let (storage, canonical, has_committed_content) = {
             let xites = self.xites.read().await;
             let entry = self.resolve_xite(&xites, address).ok_or("unknown xite")?;
@@ -21805,6 +22644,14 @@ impl AppState {
             canonical_contents.retain(|path, _| !revoked.contains(path));
             canonical_contents.insert(governing.to_string(), content.clone());
         }
+        if !revoked.is_empty() {
+            // The dropped descendants were verified under the old `governing`;
+            // only a walk can admit again the ones its new rules still allow.
+            self.descendants_revoked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(canonical.to_string());
+        }
         let mut paths = self.edx_paths.write().expect("edx_paths");
         for entries in paths.values_mut() {
             entries.retain(|entry| {
@@ -22063,7 +22910,24 @@ impl AppState {
         // file_done, and the pool-rule/RLN-roster refresh all read the
         // already-ADOPTED content and are independent of the database.
         // Only the merger propagation depends on a fresh db.
-        let db_rebuilt = !governing_changed || self.rebuild_xite_db(address).await;
+        //
+        // A manifest commit that dropped descendants from the verified index
+        // (a hub's include, such as a repository's mute list, changed) leaves
+        // them to a walk under the new rules. Rebuilding from the index that
+        // lacks them emptied every user row of the xite on a receiving node
+        // until the incomplete-index sweep, minutes later.
+        let reverify = governing_changed
+            && self
+                .descendants_revoked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&canonical);
+        let db_rebuilt = !governing_changed
+            || if reverify {
+                self.rebuild_xite_db_reverify(address).await
+            } else {
+                self.rebuild_xite_db(address).await
+            };
         if db_rebuilt && merged && !governing_changed {
             let incremental = match delta {
                 Some(delta) => self.update_merger_input(delta).await,
@@ -22127,22 +22991,55 @@ impl AppState {
     /// now served. Used by the browser proxy path so typing any `talk.epix`
     /// clones and opens it live.
     pub async fn ensure_xite(&self, host: &str) -> bool {
-        self.ensure_xite_inner(host, false).await
+        self.ensure_xite_inner(host, false, None).await
     }
 
     /// Operator variant (the trusted admin socket): clone `host` even when
     /// NoNewSites locks the xite set, so `siteDownload` works server-side.
     pub async fn ensure_xite_admin(&self, host: &str) -> bool {
-        self.ensure_xite_inner(host, true).await
+        self.ensure_xite_inner(host, true, None).await
     }
 
-    async fn ensure_xite_inner(&self, host: &str, force: bool) -> bool {
+    /// Resume the interrupted download of a registered xite, for the
+    /// registration `attempt` was taken for while it was registered. A
+    /// removal in between ends that registration, and the resume then stops
+    /// instead of cloning the deleted xite again.
+    async fn resume_xite(&self, host: &str, attempt: CloneAttempt) -> bool {
+        self.ensure_xite_inner(host, false, Some(attempt)).await
+    }
+
+    async fn ensure_xite_inner(
+        &self,
+        host: &str,
+        force: bool,
+        resume: Option<CloneAttempt>,
+    ) -> bool {
         // Served AND complete (or ours): done. A registered xite whose core
         // files are missing (an interrupted clone) still goes to the resolver
         // so its download resumes - the periodic resync only fetches files
         // when a newer content.json shows up, so it never heals one. Owned
         // xites never re-download: local edits stay.
         let key0 = self.canonical_key(host).await;
+        // The attempt stays registered until this returns, so a removal of
+        // the xite waits for it (`retire_clone_attempts`). One started for a
+        // registration a removal has ended since (a retry spawned before the
+        // delete) stops here: past this point the resolver would find the
+        // address unregistered and clone it again.
+        let attempt = match resume {
+            Some(attempt) => attempt,
+            None => self.begin_clone_attempt(&key0),
+        };
+        if attempt.generation != self.clone_generation(&attempt.key) {
+            self.log(
+                "INFO",
+                format!(
+                    "Not cloning {}: it was deleted after this attempt began",
+                    attempt.key
+                ),
+            )
+            .await;
+            return false;
+        }
         if self.has_xite(&key0).await
             && (self.xite_owned(&key0).await || self.xite_core_complete(&key0).await)
         {
@@ -22276,15 +23173,29 @@ impl AppState {
     /// root content.json that's the xite's own address (or its declared
     /// `signers`); for a user content, the user's auth address. `fileRules`.
     pub async fn file_rules(&self, address: &str, inner_path: &str) -> Value {
+        self.file_rules_for(address, inner_path, address).await
+    }
+
+    /// [`Self::file_rules`] as a page of `identity_xite` sees them (see
+    /// [`Self::write_file_as`]): the user signer is that page's identity.
+    pub async fn file_rules_for(
+        &self,
+        address: &str,
+        inner_path: &str,
+        identity_xite: &str,
+    ) -> Value {
         if inner_path.starts_with("data/users/") && inner_path.ends_with("content.json") {
-            if let Some(rules) = self.user_content_rules(address, inner_path).await {
+            if let Some(rules) = self
+                .user_content_rules(address, inner_path, identity_xite)
+                .await
+            {
                 return rules;
             }
         }
         let content = self.content(address).await;
         let signers = if inner_path.starts_with("data/users/") {
             // Anonymous browsing signs nothing: an empty signer list.
-            match self.user.read().await.auth_address(address) {
+            match self.user.read().await.auth_address(identity_xite) {
                 Ok(auth) => vec![Value::from(auth)],
                 Err(_) => Vec::new(),
             }
@@ -22314,7 +23225,12 @@ impl AppState {
     /// Resolve the governing rules for a user content.json and stamp on its
     /// `current_size`. Returns `None` if no parent `user_contents` governs it
     /// (the caller falls back to the generic rules).
-    async fn user_content_rules(&self, address: &str, inner_path: &str) -> Option<Value> {
+    async fn user_content_rules(
+        &self,
+        address: &str,
+        inner_path: &str,
+        identity_xite: &str,
+    ) -> Option<Value> {
         let authority = self
             .verified_child_authority(address, inner_path, None)
             .await
@@ -22329,7 +23245,7 @@ impl AppState {
             None => {
                 let mut c = serde_json::Map::new();
                 let user = self.user.read().await;
-                if let Some(identity) = user.identity_for(address) {
+                if let Some(identity) = user.identity_for(identity_xite) {
                     c.insert("cert_user_id".into(), json!(identity.cert_user_id()));
                     c.insert("cert_auth_type".into(), json!(identity.cert_auth_type()));
                     c.insert("cert_sign".into(), json!(identity.cert_sign));
@@ -22848,6 +23764,11 @@ impl AppState {
     /// good pass clears the mark by itself - no separate invalidation to
     /// forget.
     fn record_index_completeness(&self, canonical: &str, index: &VerifiedXiteIndex) {
+        // A walked index re-verified every stored descendant.
+        self.descendants_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(canonical);
         if let Ok(mut pending) = self.xid_deferred_xites.lock() {
             if index.deferred.is_empty() && !index.stale {
                 pending.remove(canonical);
@@ -25429,7 +26350,23 @@ impl AppState {
     /// the xite must have an identity selected (posting needs an xID).
     pub async fn write_file(&self, address: &str, inner_path: &str, bytes: &[u8],
     ) -> Result<(), String> {
-        self.write_file_with(address, inner_path, bytes, true).await
+        self.write_file_with(address, inner_path, bytes, Some(address))
+            .await
+    }
+
+    /// [`Self::write_file`] for a page of `identity_xite` writing into
+    /// `address`. A merger page writing into one of its merged xites acts as
+    /// the identity the merger's siteInfo shows, so the identity checked here
+    /// (and signed with later) is the page's, not the merged xite's own.
+    pub async fn write_file_as(
+        &self,
+        address: &str,
+        inner_path: &str,
+        bytes: &[u8],
+        identity_xite: &str,
+    ) -> Result<(), String> {
+        self.write_file_with(address, inner_path, bytes, Some(identity_xite))
+            .await
     }
 
     /// [`Self::write_file`] for the node's own background writers - the
@@ -25442,7 +26379,7 @@ impl AppState {
         inner_path: &str,
         bytes: &[u8],
     ) -> Result<(), String> {
-        self.write_file_with(address, inner_path, bytes, false).await
+        self.write_file_with(address, inner_path, bytes, None).await
     }
 
     async fn write_file_with(
@@ -25450,19 +26387,26 @@ impl AppState {
         address: &str,
         inner_path: &str,
         bytes: &[u8],
-        enforce_identity: bool,
+        identity_xite: Option<&str>,
     ) -> Result<(), String> {
         let state = self.owned_state();
         let address = address.to_string();
         let inner_path = inner_path.to_string();
         let bytes = bytes.to_vec();
+        let identity_xite = identity_xite.map(str::to_string);
         tokio::spawn(async move {
             state
-                .write_file_owned(&address, &inner_path, &bytes, enforce_identity)
+                .write_file_owned(&address, &inner_path, &bytes, identity_xite.as_deref())
                 .await
         })
         .await
         .map_err(|error| format!("File write completion failed: {error}"))?
+    }
+
+    /// Whether a local write of `inner_path` keeps a `<file>-old` publish
+    /// snapshot (JSON data files, never a manifest).
+    fn has_publish_snapshot(inner_path: &str) -> bool {
+        inner_path.ends_with(".json") && !inner_path.ends_with("content.json")
     }
 
     async fn write_file_owned(
@@ -25470,8 +26414,15 @@ impl AppState {
         address: &str,
         inner_path: &str,
         bytes: &[u8],
-        enforce_identity: bool,
+        identity_xite: Option<&str>,
     ) -> Result<(), String> {
+        // Every check below and the write itself use this one spelling.
+        let inner_path = crate::page_path::canonical(inner_path)?;
+        let inner_path = inner_path.as_str();
+        if let Some(identity_xite) = identity_xite {
+            self.require_identity_for(address, identity_xite, inner_path)
+                .await?;
+        }
         let _activation = self.activation_read_fresh().await;
         let (storage, canonical) = {
             let xites = self.xites.read().await;
@@ -25481,9 +26432,6 @@ impl AppState {
                 canonical_address(xite.content.as_ref(), address),
             )
         };
-        if enforce_identity {
-            self.require_identity_for(address, inner_path).await?;
-        }
         let governing = self.content_inner_path(address, inner_path).await;
         let manifest_guard = self.acquire_manifest_mutex(&canonical, &governing).await?;
         let tree = self.tree_mutation_lock(&canonical).lock_owned().await;
@@ -25539,15 +26487,15 @@ impl AppState {
             // the next publish diffs old vs new so peers patch their copies instead
             // of fetching the file back - which they often can't, when the
             // publisher is unreachable from outside (NAT, port taken).
-            if inner_path.ends_with(".json")
-                && !inner_path.ends_with("content.json")
-                && storage.exists(inner_path)
-                && !storage.exists(&format!("{inner_path}-old"))
-            {
-                if let Ok(old) = storage.read(inner_path) {
-                    let _ = storage.write(&format!("{inner_path}-old"), &old);
-                }
-            }
+            let snapshot =
+                Self::has_publish_snapshot(inner_path).then(|| format!("{inner_path}-old"));
+            let snapshot_taken = snapshot.as_ref().is_some_and(|old_path| {
+                storage.exists(inner_path)
+                    && !storage.exists(old_path)
+                    && storage
+                        .read(inner_path)
+                        .is_ok_and(|old| storage.write(old_path, &old).is_ok())
+            });
             let result = if inner_path == "content.json" {
                 storage.write_atomic_durable(inner_path, bytes)
             } else {
@@ -25556,6 +26504,17 @@ impl AppState {
             .map_err(|e| e.to_string());
             if result.is_ok() && inner_path == "content.json" {
                 written_root = serde_json::from_slice::<Value>(bytes).ok();
+            }
+            // The snapshot is the version peers were last sent. A write that
+            // failed, or one that put exactly that version back (a page
+            // rolling back a write the node refused to sign), leaves nothing
+            // to diff: drop it instead of leaving `<file>-old` behind.
+            if let Some(old_path) = &snapshot {
+                let back_to_snapshot =
+                    result.is_ok() && storage.read(old_path).is_ok_and(|old| old == bytes);
+                if back_to_snapshot || (result.is_err() && snapshot_taken) {
+                    let _ = storage.delete(old_path);
+                }
             }
             result
         };
@@ -25617,6 +26576,24 @@ impl AppState {
         inner_path: &str,
         origin: Option<u64>,
     ) -> Result<(), String> {
+        self.delete_file_as(address, inner_path, origin, address)
+            .await
+    }
+
+    /// [`Self::delete_file`] for a page of `identity_xite` (see
+    /// [`Self::write_file_as`]).
+    pub async fn delete_file_as(
+        &self,
+        address: &str,
+        inner_path: &str,
+        origin: Option<u64>,
+        identity_xite: &str,
+    ) -> Result<(), String> {
+        // Every check below and the delete itself use this one spelling.
+        let inner_path = crate::page_path::canonical(inner_path)?;
+        let inner_path = inner_path.as_str();
+        self.require_identity_for(address, identity_xite, inner_path)
+            .await?;
         let _activation = self.activation_read_fresh().await;
         let (storage, canonical) = {
             let x = self.xites.read().await;
@@ -25626,7 +26603,6 @@ impl AppState {
                 canonical_address(e.content.as_ref(), address),
             )
         };
-        self.require_identity_for(address, inner_path).await?;
         let governing = self.content_inner_path(address, inner_path).await;
         let manifest_guard = self.acquire_manifest_mutex(&canonical, &governing).await?;
         let tree = self.tree_mutation_lock(&canonical).lock_owned().await;
@@ -25718,6 +26694,11 @@ impl AppState {
             Ok(())
         })();
         if result.is_ok() {
+            // No publish ever diffs a deleted file: its snapshot would stay
+            // behind in the directory for good.
+            if Self::has_publish_snapshot(inner_path) {
+                let _ = storage.delete(&format!("{inner_path}-old"));
+            }
             if merge_file {
                 self.bump_feed_source_epoch(&canonical);
             } else {
@@ -27960,8 +28941,24 @@ impl AppState {
         privatekey: Option<String>,
         origin: Option<u64>,
     ) -> Result<(), String> {
+        self.sign_user_content_for(address, content_inner_path, privatekey, origin, address)
+            .await
+    }
+
+    /// [`Self::sign_user_content`] for a page of `identity_xite` (see
+    /// [`Self::write_file_as`]): with no `privatekey`, the identity selected
+    /// for `identity_xite` signs, whatever `address` itself selected.
+    pub async fn sign_user_content_for(
+        &self,
+        address: &str,
+        content_inner_path: &str,
+        privatekey: Option<String>,
+        origin: Option<u64>,
+        identity_xite: &str,
+    ) -> Result<(), String> {
         let signer = privatekey.map(UserContentSigner::raw_key);
-        self.sign_user_content_with(address, content_inner_path, signer, origin).await
+        self.sign_user_content_with(address, content_inner_path, signer, origin, identity_xite)
+            .await
     }
 
     /// Sign a user content.json as a specific signer - an identity other than
@@ -27974,7 +28971,8 @@ impl AppState {
         signer: UserContentSigner,
         origin: Option<u64>,
     ) -> Result<(), String> {
-        self.sign_user_content_with(address, content_inner_path, Some(signer), origin).await
+        self.sign_user_content_with(address, content_inner_path, Some(signer), origin, address)
+            .await
     }
 
     /// Replace an existing required child file and its verified signature in
@@ -27989,6 +28987,25 @@ impl AppState {
         privatekey: Option<String>,
         origin: Option<u64>,
     ) -> Result<(), String> {
+        self.write_file_signed_as(
+            address, inner_path, bytes, expected, privatekey, origin, address,
+        )
+        .await
+    }
+
+    /// [`Self::write_file_signed`] for a page of `identity_xite` (see
+    /// [`Self::write_file_as`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_file_signed_as(
+        &self,
+        address: &str,
+        inner_path: &str,
+        bytes: &[u8],
+        expected: &[u8],
+        privatekey: Option<String>,
+        origin: Option<u64>,
+        identity_xite: &str,
+    ) -> Result<(), String> {
         if !epix_content::verify::is_valid_relative_path(inner_path)
             || inner_path == "content.json"
             || inner_path.ends_with("/content.json")
@@ -27997,21 +29014,32 @@ impl AppState {
         }
         let state = self.owned_state();
         let address = address.to_string();
+        let identity_xite = identity_xite.to_string();
         let replacement = SignedFileWrite {
             inner_path: inner_path.to_string(),
             bytes: bytes.to_vec(),
             expected: expected.to_vec(),
         };
         tokio::spawn(async move {
-            state.require_identity_for(&address, &replacement.inner_path).await?;
-            let governing = state.content_inner_path(&address, &replacement.inner_path).await;
+            state
+                .require_identity_for(&address, &identity_xite, &replacement.inner_path)
+                .await?;
+            let governing = state
+                .content_inner_path(&address, &replacement.inner_path)
+                .await;
             if governing == "content.json" || !governing.ends_with("/content.json") {
                 return Err("signed writes require a child content.json".into());
             }
-            state.sign_user_content_owned(
-                &address, &governing, privatekey.map(UserContentSigner::raw_key),
-                origin, Some(replacement),
-            ).await
+            state
+                .sign_user_content_owned(
+                    &address,
+                    &governing,
+                    privatekey.map(UserContentSigner::raw_key),
+                    origin,
+                    Some(replacement),
+                    &identity_xite,
+                )
+                .await
         })
         .await
         .map_err(|error| format!("Signed file write completion failed: {error}"))?
@@ -28023,10 +29051,12 @@ impl AppState {
         content_inner_path: &str,
         signer: Option<UserContentSigner>,
         origin: Option<u64>,
+        identity_xite: &str,
     ) -> Result<(), String> {
         let state = self.owned_state();
         let address = address.to_string();
         let content_inner_path = content_inner_path.to_string();
+        let identity_xite = identity_xite.to_string();
         tokio::spawn(async move {
             state
                 .sign_user_content_owned(
@@ -28035,6 +29065,7 @@ impl AppState {
                     signer,
                     origin,
                     None,
+                    &identity_xite,
                 )
                 .await
         })
@@ -28069,6 +29100,7 @@ impl AppState {
         signer: Option<UserContentSigner>,
         origin: Option<u64>,
         replacement: Option<SignedFileWrite>,
+        identity_xite: &str,
     ) -> Result<(), String> {
         let activation = self.xite_activation_gate.clone().read_owned().await;
         let (storage, canonical, managed_content) = {
@@ -28080,13 +29112,14 @@ impl AppState {
                 xite.content.clone(),
             )
         };
-        // No explicit signer: the xite's identity signs, and it must have one.
+        // No explicit signer: the identity of the page that asked signs (the
+        // xite's own, or a merger's for its merged xite), and it must have one.
         let signer = match signer {
             Some(signer) => signer,
             None => {
                 let user = self.user.read().await;
                 let identity = user
-                    .identity_for(address)
+                    .identity_for(identity_xite)
                     .ok_or_else(|| epix_user::XID_REQUIRED.to_string())?;
                 UserContentSigner::for_identity(identity)
             }
@@ -30638,6 +31671,47 @@ impl AppState {
         self.merger_adds_in_flight.lock().unwrap().remove(target);
     }
 
+    /// Record that `merger` is bringing `target` onto the node, which did not
+    /// have it (the add [`Self::begin_merger_add`] gave to this call). Set
+    /// before the download registers it, so the first registry write already
+    /// carries it (see `merger_added`).
+    pub async fn record_merger_add(&self, target: &str, merger: &str) {
+        let key = self.canonical_key(target).await;
+        let mut added = self.merger_added.lock().unwrap();
+        added.insert(key, merger.to_string());
+    }
+
+    /// Whether `merger`'s record of bringing `target` in still stands: false
+    /// once the xite was removed again, or never registered.
+    pub async fn merger_add_recorded(&self, target: &str, merger: &str) -> bool {
+        let key = self.canonical_key(target).await;
+        let added = self.merger_added.lock().unwrap();
+        added.get(&key).is_some_and(|m| m == merger)
+    }
+
+    /// Drop the record of a merger bringing `target` in.
+    pub async fn forget_merger_add(&self, target: &str) {
+        let key = self.canonical_key(target).await;
+        self.merger_added.lock().unwrap().remove(&key);
+    }
+
+    /// Whether `merger` may remove `target` although it declares no merged
+    /// type: `merger` itself brought it onto the node, which did not have it
+    /// before ([`Self::record_merger_add`]), and no content.json has arrived,
+    /// neither loaded nor on disk. Anything with a content.json, a xite of any
+    /// other origin, and another merger's add stay out of reach.
+    pub async fn merger_may_discard(&self, merger: &str, target: &str) -> bool {
+        let key = self.canonical_key(target).await;
+        let recorded = self.merger_added.lock().unwrap().get(&key).cloned();
+        if recorded.as_deref() != Some(merger) {
+            return false;
+        }
+        let xites = self.xites.read().await;
+        xites
+            .get(&key)
+            .is_some_and(|xite| xite.content.is_none() && !xite.storage.exists("content.json"))
+    }
+
     /// How long a legacy user-content file that no peer served stays out of
     /// the hint-driven passes. The slow resync tick still retries it.
     pub const LEGACY_RETRY_SECS: i64 = 600;
@@ -30926,23 +32000,42 @@ impl AppState {
     /// ONCE per xite per session through the wrapper confirm (the opt-in
     /// prompt EpixNet's Python client had). Accepting turns
     /// `download_optional` on and fetches the file that prompted the question;
-    /// declining stays quiet until the next session (or toggle flip).
-    pub fn prompt_optional_download(self: &Arc<Self>, address: &str, inner_path: &str, size: i64) {
+    /// declining stays quiet until the next session (or toggle flip). Asked on
+    /// `asker`'s tab alone when a page's request raised it
+    /// ([`Self::dialog_conn`]); an asset request has no connection and asks
+    /// every tab of the xite.
+    pub fn prompt_optional_download(
+        self: &Arc<Self>,
+        address: &str,
+        inner_path: &str,
+        size: i64,
+        asker: Option<u64>,
+    ) {
         if !self.optional_prompts.lock().unwrap().insert(address.to_string()) {
             return;
         }
+        let other_xite = self.asked_from_another_xite(address, asker);
         let state = self.clone();
         let address = address.to_string();
         let inner_path = inner_path.to_string();
         tokio::spawn(async move {
             let name = inner_path.rsplit('/').next().unwrap_or(&inner_path);
             let name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            let body = format!(
-                "This xite wants to download an optional file: <b>{name}</b> \
-                 ({:.1} MB).<br>Enable optional file downloads for this xite?",
-                size as f64 / (1024.0 * 1024.0)
-            );
-            if state.confirm(&address, &body, "Download").await {
+            let megabytes = size as f64 / (1024.0 * 1024.0);
+            let body = if other_xite {
+                let target = html_escape(&state.title_or_address(&address).await);
+                format!(
+                    "This page wants to download an optional file of <b>{target}</b>: \
+                     <b>{name}</b> ({megabytes:.1} MB).<br>Enable optional file downloads \
+                     for <b>{target}</b>?"
+                )
+            } else {
+                format!(
+                    "This xite wants to download an optional file: <b>{name}</b> \
+                     ({megabytes:.1} MB).<br>Enable optional file downloads for this xite?"
+                )
+            };
+            if state.confirm_to(asker, &address, &body, "Download").await {
                 // The prompt was raised by ONE file; enable the toggle but fetch
                 // just that file here (trigger_download = false), not the whole
                 // optional set.
@@ -30951,6 +32044,41 @@ impl AppState {
                 state.push_xite_info(&address).await;
             }
         });
+    }
+
+    /// Whether an optional file of `address` was asked for on a tab of
+    /// another xite (a merger's page reading a file of a xite it merges, such
+    /// as a Git Epix repository). There, "this xite" reads as the asking one,
+    /// so the consent text and the refusal name `address` instead.
+    fn asked_from_another_xite(&self, address: &str, asker: Option<u64>) -> bool {
+        asker
+            .and_then(|conn| self.conn_xite(conn))
+            .is_some_and(|xite| xite != address)
+    }
+
+    /// The error a page gets for an optional file of `address` while its
+    /// optional downloads are off. Asked from another xite's tab, it names
+    /// the xite by title or address, escaped: pages may show an error as
+    /// markup.
+    pub(crate) async fn optional_downloads_off(&self, address: &str, asker: Option<u64>) -> String {
+        if self.asked_from_another_xite(address, asker) {
+            let target = html_escape(&self.title_or_address(address).await);
+            format!("Optional file downloads are disabled for {target}")
+        } else {
+            "Optional file downloads are disabled for this xite".to_string()
+        }
+    }
+
+    /// A xite's title for a dialog, else its address.
+    async fn title_or_address(&self, address: &str) -> String {
+        let xites = self.xites.read().await;
+        self.resolve_xite(&xites, address)
+            .and_then(|xite| xite.content.as_ref())
+            .and_then(|content| content.get("title"))
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(address)
+            .to_string()
     }
 
     /// The retention pass hit the consent gate: ask ONCE per xite per session
@@ -31685,13 +32813,21 @@ impl AppState {
         // dead xite cheap while catching a peer that just came up.
         let delay = (20i64 * (1i64 << fails.min(3))).min(90);
         schedule.insert(key, (fails + 1, now_secs() + delay));
+        // Taken while the xite is registered: a delete before the spawned
+        // resume runs ends this registration, and the resume then stops
+        // instead of bringing the deleted xite back.
+        let attempt = self.begin_clone_attempt(&self.canonical_key(addr).await);
+        if !self.has_xite(addr).await {
+            return;
+        }
         let state = self.clone();
         let addr = addr.to_string();
         tokio::spawn(async move {
-            if state.ensure_xite(&addr).await && state.xite_core_complete(&addr).await {
+            if state.resume_xite(&addr, attempt).await && state.xite_core_complete(&addr).await {
                 state.set_clone_status(&addr, "complete", None, None);
                 state.mark_downloaded(&addr).await;
-                state.push_notification("done", &format!("Downloaded xite {addr}."), 12000);
+                let message = format!("Downloaded xite {}.", html_escape(&addr));
+                state.push_notification("done", &message, 12000);
                 // Its optional files may be wanted next (the toggles
                 // default on): check without delay.
                 state.mark_optional_dirty(&addr);
@@ -33092,7 +34228,7 @@ impl AppState {
         let excluded = std::collections::HashSet::from([canonical.to_string()]);
         let registry = {
             let xites = self.xites.read().await;
-            match Self::xite_registry_bytes(&xites, &excluded) {
+            match self.xite_registry_bytes(&xites, &excluded) {
                 Ok(bytes) => bytes,
                 Err(_) => return false,
             }
@@ -33221,6 +34357,13 @@ impl AppState {
         self.xite_activation_gate.clone().read_owned().await
     }
 
+    /// Test helper: hold the activation gate the way a committing download
+    /// does.
+    #[cfg(test)]
+    pub(crate) async fn test_activation_read(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.xite_activation_gate.clone().read_owned().await
+    }
+
     pub async fn remove_xite(&self, address: &str) -> bool {
         self.try_remove_xite(address).await.unwrap_or(false)
     }
@@ -33229,7 +34372,7 @@ impl AppState {
     /// `Ok(false)` means no membership or pending receipt exists. `Ok(true)`
     /// retains the existing accepted-removal contract: cleanup may be pending.
     pub async fn try_remove_xite(&self, address: &str) -> Result<bool, String> {
-        self.try_remove_xite_inner(address, None).await
+        self.try_remove_xite_inner(address, None, false).await
     }
 
     pub(crate) async fn try_remove_xite_from(
@@ -33237,16 +34380,64 @@ impl AppState {
         address: &str,
         origin: u64,
     ) -> Result<bool, String> {
-        self.try_remove_xite_inner(address, Some(origin)).await
+        self.try_remove_xite_inner(address, Some(origin), false)
+            .await
     }
 
+    /// `merger` takes back its own add of `address`, which never got a
+    /// content.json ([`Self::merger_may_discard`]): removed like any xite,
+    /// with no deletion progress. The person never knowingly added it, and
+    /// the page says in its own words that it stopped looking: "Deleting
+    /// site epix1...: All files deleted successfully" over that read as if
+    /// something of theirs had been deleted. The node log keeps the record.
+    /// When its content arrives while the take-back waits for the removal
+    /// locks, the xite is kept and this answers an error ending in
+    /// [`TAKE_BACK_KEPT`]: the page reads a refused take-back as kept.
+    pub(crate) async fn take_back_merger_add(
+        &self,
+        address: &str,
+        merger: &str,
+    ) -> Result<bool, String> {
+        let removed = self.try_remove_xite_inner(address, None, true).await;
+        match &removed {
+            Ok(true) => {
+                self.log(
+                    "INFO",
+                    format!("Took back {address}: {merger} added it and no peer sent its content"),
+                )
+                .await
+            }
+            Ok(false) => {
+                self.log("INFO", format!("Took back {address}: it was already gone"))
+                    .await
+            }
+            Err(error) if error.ends_with(TAKE_BACK_KEPT) => self.log("INFO", error.clone()).await,
+            Err(error) => {
+                self.log(
+                    "WARNING",
+                    format!("Taking back {address} for {merger} failed: {error}"),
+                )
+                .await
+            }
+        }
+        removed
+    }
+
+    /// `take_back`: a merger's take-back ([`Self::take_back_merger_add`]),
+    /// which shows no progress and keeps a xite whose content arrived.
     async fn try_remove_xite_inner(
         &self,
         address: &str,
         origin: Option<u64>,
+        take_back: bool,
     ) -> Result<bool, String> {
         let canonical = self.canonical_key(address).await;
         let address = canonical.as_str();
+        // A merger's add of this xite is over once it is being removed: a
+        // `mergerSiteAdd` still waiting on its download reads this as the
+        // add taken back, not as a failure (and a later re-add of the same
+        // address by anyone else carries no right for that merger).
+        self.merger_added.lock().unwrap().remove(address);
         let title = {
             let xites = self.xites.read().await;
             self.resolve_xite(&xites, address)
@@ -33258,6 +34449,11 @@ impl AppState {
                 .to_string()
         };
         let progress = XiteRemovalProgress::new(self.owned_state(), address, &title, origin);
+        let progress = if take_back {
+            progress.quiet()
+        } else {
+            progress
+        };
         progress.report("Preparing to delete files...", 0);
         // Removal takes visible time (locks, durable intent, directory
         // deletion, Store ownership handover) and can only be reported while
@@ -33276,10 +34472,14 @@ impl AppState {
         let task_progress = progress.clone();
         match tokio::spawn(async move {
             let removed = state
-                .remove_xite_owned(&owned_address, &task_progress)
+                .remove_xite_owned(&owned_address, &task_progress, take_back)
                 .await;
+            state.retire_clone_attempts(&owned_address).await;
             state.end_xite_update(&owned_address);
-            if matches!(&removed, Ok(XiteRemovalOutcome::Unknown) | Err(_)) {
+            if matches!(
+                &removed,
+                Ok(XiteRemovalOutcome::Unknown | XiteRemovalOutcome::Kept) | Err(_)
+            ) {
                 state
                     .push_update_result(&owned_address, UpdateOutcome::NoChange)
                     .await;
@@ -33287,7 +34487,13 @@ impl AppState {
             // The detached task owns completion, even if the requesting
             // socket closes while the filesystem worker is running.
             task_progress.finish(&removed);
-            removed.map(|outcome| !matches!(outcome, XiteRemovalOutcome::Unknown))
+            match removed? {
+                XiteRemovalOutcome::Kept => {
+                    state.finish_kept_download(&owned_address);
+                    Err(format!("Kept {owned_address}: {TAKE_BACK_KEPT}"))
+                }
+                outcome => Ok(!matches!(outcome, XiteRemovalOutcome::Unknown)),
+            }
         })
         .await
         {
@@ -33300,6 +34506,33 @@ impl AppState {
                 Err(format!("Xite removal completion failed: {error}"))
             }
         }
+    }
+
+    /// A take-back kept `address` because its content arrived, but the
+    /// take-back's cancel may have stopped the download right after that
+    /// content committed, before the download's own ending ran. Finish it the
+    /// way that ending does: a core still missing files resumes; a complete
+    /// one is loaded, its database and its mergers' are rebuilt, and its user
+    /// content is fetched.
+    fn finish_kept_download(self: &Arc<Self>, address: &str) {
+        let state = self.clone();
+        let address = address.to_string();
+        tokio::spawn(async move {
+            if !state.xite_core_complete(&address).await {
+                state.ensure_xite(&address).await;
+                return;
+            }
+            state.load_content_from_disk(&address).await;
+            state.set_clone_status(&address, "complete", None, None);
+            state.mark_downloaded(&address).await;
+            state.rebuild_xite_db(&address).await;
+            if state.xite_merged_type(&address).await.is_some() {
+                state.rebuild_merger_dbs().await;
+            }
+            state.push_xite_info(&address).await;
+            state.sync_user_content(&address).await;
+            state.resync_merge_files_for(&address).await;
+        });
     }
 
     /// Drop the per-xite user data (derived auth keys, cert binding, feed
@@ -33402,6 +34635,87 @@ impl AppState {
         self.user_path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
     }
 
+    /// `siteInfo`'s identity fields for a page of `identity_xite`, null
+    /// everywhere when it is browsed anonymously. The full identity list rides
+    /// along so pickers render without a round trip; `identity_scope` says
+    /// whether the xite inherits the default.
+    async fn site_info_identity(&self, identity_xite: &str) -> [(&'static str, Value); 5] {
+        let user = self.user.read().await;
+        let identity = user.identity_for(identity_xite);
+        [
+            (
+                "auth_address",
+                identity
+                    .map(|i| Value::from(i.auth_address.clone()))
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "cert_user_id",
+                identity
+                    .map(|i| Value::from(i.cert_user_id()))
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "xid_directory",
+                identity
+                    .map(|i| Value::from(i.xid()))
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "identities",
+                Value::Array(user.identity_list(identity_xite)),
+            ),
+            (
+                "identity_scope",
+                Value::from(user.identity_scope(identity_xite).as_str()),
+            ),
+        ]
+    }
+
+    /// A merged xite's `siteInfo` as a page of its `merger` sees it: the
+    /// identity fields are the merger's, because a write the merger's page
+    /// makes in the merged xite signs as the merger's identity
+    /// ([`Self::write_file_as`]). The merged xite's own pages are unaffected.
+    pub async fn merged_xite_info(&self, merged: &str, merger: &str) -> Value {
+        let mut info = self.xite_info(merged).await;
+        self.merger_identity_view(&mut info, merger).await;
+        info
+    }
+
+    /// Replace the identity fields a `siteInfo` carries with `merger`'s
+    /// (fields it does not carry stay absent, as in a progress-only event).
+    async fn merger_identity_view(&self, info: &mut Value, merger: &str) {
+        let identity = self.site_info_identity(merger).await;
+        let Value::Object(fields) = info else { return };
+        for (key, value) in identity {
+            if fields.contains_key(key) {
+                fields.insert(key.to_string(), value);
+            }
+        }
+        let cert_user_id = fields.get("cert_user_id").cloned();
+        if let Some(Value::Array(event)) = fields.get_mut("event") {
+            if event.first().and_then(Value::as_str) == Some("cert_changed") && event.len() > 1 {
+                event[1] = cert_user_id.unwrap_or(Value::Null);
+            }
+        }
+    }
+
+    /// A pushed event for a merged xite, as delivered to a page of `merger`:
+    /// a `setSiteInfo` gets the merger's identity fields
+    /// ([`Self::merged_xite_info`]). `None` leaves any other payload as is.
+    pub async fn merger_view_of_event(&self, payload: &str, merger: &str) -> Option<String> {
+        if !payload.contains("\"setSiteInfo\"") {
+            return None;
+        }
+        let mut message: Value = serde_json::from_str(payload).ok()?;
+        if message.get("cmd").and_then(Value::as_str) != Some("setSiteInfo") {
+            return None;
+        }
+        self.merger_identity_view(message.get_mut("params")?, merger)
+            .await;
+        Some(message.to_string())
+    }
+
     /// Build the `siteInfo` response for a xite - EpixNet's `formatSiteInfo`.
     /// Returns `Null` if the xite isn't served here.
     ///
@@ -33472,20 +34786,8 @@ impl AppState {
             )
         };
 
-        // Identity: null everywhere when the xite is browsed anonymously. The
-        // full identity list rides along so pickers render without a round
-        // trip; `identity_scope` says whether the xite inherits the default.
-        let (auth_address, cert_user_id, xid_directory, identities, identity_scope) = {
-            let user = self.user.read().await;
-            let identity = user.identity_for(address);
-            (
-                identity.map(|i| Value::from(i.auth_address.clone())).unwrap_or(Value::Null),
-                identity.map(|i| Value::from(i.cert_user_id())).unwrap_or(Value::Null),
-                identity.map(|i| Value::from(i.xid())).unwrap_or(Value::Null),
-                Value::Array(user.identity_list(address)),
-                user.identity_scope(address).as_str(),
-            )
-        };
+        let [(_, auth_address), (_, cert_user_id), (_, xid_directory), (_, identities), (_, identity_scope)] =
+            self.site_info_identity(address).await;
         // Whether users.json holds this xite's own private key (a bool, never
         // the key itself) - EpixNet's formatSiteInfo parity. The wrapper
         // infopanel and the sidebar sign/publish buttons key off this: true ->
@@ -34831,6 +36133,20 @@ mod tests {
 
     include!("state/merger_index_tests.rs");
     include!("state/merger_cache_tests.rs");
+
+    /// A child manifest's required files leave out what the node never
+    /// stores, judged by the whole path: a child in `repo/.hg/` names its
+    /// hgrc without the folder.
+    #[test]
+    fn a_childs_required_files_leave_out_what_is_never_stored() {
+        let page = json!({ "size": 4, "sha512": XiteStorage::hash_bytes(b"page") });
+        let child = json!({ "files": { "requires": page, "hgrc": page, ".git/config": page } });
+        let paths: Vec<_> = AppState::required_child_files("repo/.hg/content.json", &child)
+            .into_iter()
+            .map(|file| file.inner_path)
+            .collect();
+        assert_eq!(paths, vec!["repo/.hg/requires".to_string()]);
+    }
 
     /// Mint an identity address, link it as `name` offline (the chain stand-in
     /// lists it as active) and return its address. The first link becomes the
@@ -39879,6 +41195,161 @@ mod tests {
         assert_eq!(on_disk, data_v2);
     }
 
+    /// A hub owner's mute list is the hub's `data/users/content.json`. When a
+    /// RECEIVING node commits a new version, every user manifest verified
+    /// under the old one leaves the verified index; the follow-up rebuild used
+    /// that index as it was and emptied every user row of the xite until the
+    /// incomplete-index sweep, minutes later. The signer re-walked through its
+    /// Store check and looked fine. Now the commit's ingest re-walks: only the
+    /// muted user's rows go, and unmuting brings them back.
+    #[tokio::test]
+    async fn a_received_mute_list_hides_only_the_muted_user_until_unmuted() {
+        let xite_pk = epix_crypt::new_seed();
+        let xite_addr = epix_crypt::privatekey_to_address(&xite_pk).unwrap();
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        storage
+            .write(
+                "dbschema.json",
+                br#"{ "db_name":"Hub","db_file":"data/users/hub.db","version":2,
+                     "maps": { ".+/data.json": { "to_table": [{"node":"posts","table":"post"}] } },
+                     "tables": { "post": { "cols": [["post_id","INTEGER"],["title","TEXT"],["json_id","INTEGER"]] } } }"#,
+            )
+            .unwrap();
+        let dbschema = storage.read("dbschema.json").unwrap();
+        let users_content = |modified: f64, permissions: Value| {
+            let mut parent = json!({
+                "address": xite_addr,
+                "inner_path": "data/users/content.json",
+                "modified": modified,
+                "files": {},
+                "user_contents": {
+                    "cert_signers": {},
+                    "permissions": permissions,
+                    "permission_rules": { ".*": { "max_size": 100000 } },
+                },
+            });
+            epix_content::sign(&mut parent, &xite_pk).unwrap();
+            serde_json::to_vec(&parent).unwrap()
+        };
+        storage
+            .write("data/users/content.json", &users_content(2.0, json!({})))
+            .unwrap();
+        let mut users = Vec::new();
+        for (post_id, title) in [(1, "Alice post"), (2, "Bob post")] {
+            let key = epix_crypt::new_seed();
+            let address = epix_crypt::privatekey_to_address(&key).unwrap();
+            let data = format!(r#"{{ "posts": [ {{"post_id":{post_id},"title":"{title}"}} ] }}"#);
+            storage
+                .write(&format!("data/users/{address}/data.json"), data.as_bytes())
+                .unwrap();
+            let mut child = json!({
+                "address": xite_addr,
+                "inner_path": format!("data/users/{address}/content.json"),
+                "modified": 1000,
+                "files": { "data.json": { "size": data.len(), "sha512": XiteStorage::hash_bytes(data.as_bytes()) } },
+            });
+            epix_content::sign(&mut child, &key).unwrap();
+            storage
+                .write(
+                    &format!("data/users/{address}/content.json"),
+                    &serde_json::to_vec(&child).unwrap(),
+                )
+                .unwrap();
+            users.push(address);
+        }
+        let bob = users[1].clone();
+        let mut root = json!({
+            "address": xite_addr,
+            "modified": 1.0,
+            "files": {
+                "dbschema.json": { "size": dbschema.len(), "sha512": XiteStorage::hash_bytes(&dbschema) }
+            },
+            "includes": { "data/users/content.json": {} },
+        });
+        epix_content::sign(&mut root, &xite_pk).unwrap();
+        storage
+            .write("content.json", &serde_json::to_vec(&root).unwrap())
+            .unwrap();
+        let state = AppState::new("test");
+        state
+            .add_xite(
+                &xite_addr,
+                XiteEntry {
+                    storage: XiteStorage::new(dir.path()),
+                    content: Some(root),
+                },
+            )
+            .await;
+
+        let titles = || async {
+            state
+                .db_query(
+                    &xite_addr,
+                    "SELECT title FROM post ORDER BY post_id",
+                    &Value::Null,
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row["title"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        let settle_on = |want: Vec<&'static str>, what: &'static str| {
+            let titles = &titles;
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let rows = titles().await;
+                    if rows == want {
+                        return;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{what}: rows {rows:?}, want {want:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        settle_on(vec!["Alice post", "Bob post"], "before the mute").await;
+
+        // The owner mutes bob on another node; this node receives it.
+        let receive = |bytes: Vec<u8>| {
+            let state = &state;
+            let xite_addr = &xite_addr;
+            async move {
+                state
+                    .apply_inbound_update(
+                        xite_addr,
+                        "data/users/content.json",
+                        Some(bytes),
+                        None,
+                        None,
+                        None,
+                        Default::default(),
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            receive(users_content(3.0, json!({ bob.clone(): false }))).await,
+            InboundUpdate::Applied
+        );
+        settle_on(vec!["Alice post"], "after the mute").await;
+        // ... and it stays that way: nothing is left for a later sweep.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(titles().await, vec!["Alice post"]);
+
+        assert_eq!(
+            receive(users_content(4.0, json!({}))).await,
+            InboundUpdate::Applied
+        );
+        settle_on(vec!["Alice post", "Bob post"], "after the unmute").await;
+    }
+
     /// The two-toggle model: on-demand optional fetches are opt-in
     /// (`download_optional`), help-distribute implies them, disabling re-arms
     /// the one-per-session prompt, and the sidebar's Downloaded counter
@@ -39891,7 +41362,12 @@ mod tests {
 
         // No connection bound: a confirm buffers instead of vanishing.
         assert!(!state.has_bound_conn(addr));
-        let rx = state.push_cmd_await("confirm", json!(["Download?", "Yes"]), Some(addr.into()));
+        let dialog = state.push_cmd_await(
+            "confirm",
+            json!(["Download?", "Yes"]),
+            Some(addr.into()),
+            None,
+        );
         assert_eq!(state.pending_prompts.lock().unwrap().get(addr).map(|v| v.len()), Some(1));
 
         // A connection binds: it drains the buffer and gets the payload (the
@@ -39904,15 +41380,51 @@ mod tests {
         // The flushed payload carries the callback id; answering resolves it.
         let id = serde_json::from_str::<Value>(&flushed[0]).unwrap()["id"].as_i64().unwrap();
         assert!(state.resolve_callback(id, json!(true)));
-        assert_eq!(rx.await.unwrap(), json!(true));
+        assert_eq!(dialog.answer.await.unwrap(), json!(true));
 
         // With a connection bound, a further confirm broadcasts (not buffered).
-        let _rx2 = state.push_cmd_await("confirm", json!(["Again?", "Yes"]), Some(addr.into()));
+        let _rx2 =
+            state.push_cmd_await("confirm", json!(["Again?", "Yes"]), Some(addr.into()), None);
         assert!(state.pending_prompts.lock().unwrap().get(addr).is_none());
 
         // Unbinding the last connection stops delivery again.
         state.unregister_bound_conn(addr, 42);
         assert!(!state.has_bound_conn(addr));
+    }
+
+    /// A request's dialog is asked on the connection that made it, when that
+    /// is a live UI connection, and is never buffered for another one.
+    #[tokio::test]
+    async fn a_requests_dialog_goes_to_its_live_connection_only() {
+        let state = AppState::new("test");
+        let mut events = state.subscribe_events();
+        let addr = "1DialogSite";
+        // Not a live UI connection (the operator socket): xite-wide.
+        assert_eq!(state.dialog_conn(7), None);
+        state.register_bound_conn(addr, 7);
+        assert_eq!(state.dialog_conn(7), Some(7));
+        let _rx = state.push_cmd_await(
+            "confirm",
+            json!(["Add?", "Add"]),
+            Some(addr.into()),
+            Some(7),
+        );
+        let event = events.try_recv().unwrap();
+        assert_eq!((event.only, event.target.as_deref()), (Some(7), None));
+        // Gone since: delivered to nobody else, and nothing is buffered.
+        state.unregister_bound_conn(addr, 7);
+        let _rx = state.push_cmd_await(
+            "confirm",
+            json!(["Add?", "Add"]),
+            Some(addr.into()),
+            Some(7),
+        );
+        assert_eq!(events.try_recv().unwrap().only, Some(7));
+        assert!(state.pending_prompts.lock().unwrap().get(addr).is_none());
+        assert!(
+            state.register_bound_conn(addr, 8).is_empty(),
+            "no other page is handed it"
+        );
     }
 
     /// A `retention:complete` package unit does NOT block first paint - the
@@ -45804,11 +47316,18 @@ mod tests {
         assert!(signed["files"]["data.json"]["sha512"].is_string(), "data.json hashed");
 
         // An explicit signer for another identity signs the same way (the
-        // channel plugin publishes key bundles per identity like this).
+        // channel plugin publishes key bundles per identity like this). A
+        // page acting as alice may not write bob's folder; the plugin's own
+        // background write may.
         let bob = link_test_identity(&state, "bob").await;
         let bob_dir = "data/users/bob.epix";
-        state
+        let error = state
             .write_file(&hub, &format!("{bob_dir}/data.json"), br#"{"post":[]}"#)
+            .await
+            .unwrap_err();
+        assert!(error.contains("another xID's folder"), "{error}");
+        state
+            .write_file_unchecked(&hub, &format!("{bob_dir}/data.json"), br#"{"post":[]}"#)
             .await
             .unwrap();
         let signer = {
@@ -46083,6 +47602,79 @@ mod tests {
         // The snapshot is consumed with the publish.
         assert!(!storage.exists(&format!("{data_path}-old")));
         assert!(state.take_diffs(&xite, &content_path).await.is_empty());
+    }
+
+    /// A write the node refuses to sign is rolled back by the page: it writes
+    /// the previous bytes again, or deletes a file it had just created. The
+    /// `-old` snapshot the first write kept then stayed in the user's
+    /// directory for good (no publish diffs a file that is back to the
+    /// version peers have, or gone).
+    #[tokio::test]
+    async fn rolling_back_a_refused_write_leaves_no_snapshot_behind() {
+        let root = tempdir().unwrap();
+        let xite_key = epix_crypt::new_seed();
+        let xite = epix_crypt::privatekey_to_address(&xite_key).unwrap();
+        let state = AppState::with_data_dir("test", root.path());
+        let storage = XiteStorage::new(root.path().join("data").join(&xite));
+        let (_, signed_root) = write_signed_user_governor(&storage, &xite_key);
+        state
+            .add_xite(
+                &xite,
+                XiteEntry {
+                    storage: storage.clone(),
+                    content: Some(signed_root),
+                },
+            )
+            .await;
+        let _auth = link_test_identity(&state, "oldsnap").await;
+        let data_path = "data/users/oldsnap.epix/data.json";
+        let old_path = format!("{data_path}-old");
+        let content_path = "data/users/oldsnap.epix/content.json";
+        let v1 = br#"{"comment":[]}"#.to_vec();
+        let v2 = br#"{"comment":[{"comment_id":1,"body":"hi"}]}"#.to_vec();
+        state.write_file(&xite, data_path, &v1).await.unwrap();
+        state
+            .sign_user_content(&xite, content_path, None, None)
+            .await
+            .unwrap();
+        assert!(state.take_diffs(&xite, content_path).await.is_empty());
+
+        // The comment is written, signing it is refused, the page puts the
+        // signed version back.
+        state.write_file(&xite, data_path, &v2).await.unwrap();
+        assert!(
+            storage.exists(&old_path),
+            "the first write keeps the snapshot"
+        );
+        state.write_file(&xite, data_path, &v1).await.unwrap();
+        assert_eq!(storage.read(data_path).unwrap(), v1);
+        assert!(
+            !storage.exists(&old_path),
+            "back to the snapshot: nothing left to diff"
+        );
+
+        // A write that is signed keeps its snapshot for the publish diff.
+        state.write_file(&xite, data_path, &v2).await.unwrap();
+        state
+            .sign_user_content(&xite, content_path, None, None)
+            .await
+            .unwrap();
+        assert!(storage.exists(&old_path));
+        let diffs = state.take_diffs(&xite, content_path).await;
+        assert_eq!(epix_content::patch(&v1, &diffs["data.json"]).unwrap(), v2);
+
+        // A new file written and then deleted again leaves nothing either,
+        // and neither does deleting a file that had a snapshot.
+        let other = "data/users/oldsnap.epix/extra.json";
+        state.write_file(&xite, other, b"{}").await.unwrap();
+        state.write_file(&xite, other, br#"{"a":1}"#).await.unwrap();
+        assert!(storage.exists(&format!("{other}-old")));
+        state.delete_file(&xite, other, None).await.unwrap();
+        assert!(!storage.exists(other));
+        assert!(
+            !storage.exists(&format!("{other}-old")),
+            "a deleted file keeps no snapshot"
+        );
     }
 
     #[tokio::test]
@@ -47448,6 +49040,204 @@ mod tests {
         }
     }
 
+    /// Right after a sign a merger's projection is withdrawn and re-issued;
+    /// a query in that gap answered "xite has no current database" at once
+    /// and the page showed "The issues could not be loaded". It now waits
+    /// for the new receipt. The gap here is the boot re-index gate, which
+    /// withholds every merger receipt the same way.
+    #[tokio::test]
+    async fn db_query_waits_for_a_merger_receipt_being_reissued() {
+        let (_dir, state, merger) = merger_with_one_post().await;
+        state.set_boot_restore_pending(true);
+        assert!(state.current_receipt_for(&merger).await.is_none());
+        let query = {
+            let state = state.clone();
+            let merger = merger.clone();
+            tokio::spawn(async move {
+                state
+                    .db_query(&merger, "SELECT title FROM post", &Value::Null)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        if query.is_finished() {
+            panic!(
+                "the query did not wait for the new receipt: {:?}",
+                query.await.unwrap()
+            );
+        }
+        state.set_boot_restore_pending(false);
+        state.rebuild_merger_dbs().await;
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(10), query)
+            .await
+            .expect("the query answers once the receipt is back")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "hello");
+    }
+
+    /// The wait is bounded, and a xite without a database still answers at
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn db_query_receipt_wait_is_bounded() {
+        let (_dir, state, merger) = merger_with_one_post().await;
+        state.set_boot_restore_pending(true);
+        let started = tokio::time::Instant::now();
+        let error = state
+            .db_query(&merger, "SELECT title FROM post", &Value::Null)
+            .await
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert_eq!(error, "xite has no current database");
+        assert!(
+            waited >= std::time::Duration::from_secs(5)
+                && waited < std::time::Duration::from_secs(8),
+            "waited {waited:?}"
+        );
+
+        let plain = "1NoDatabase";
+        state
+            .add_xite(
+                plain,
+                XiteEntry {
+                    storage: XiteStorage::new(_dir.path().join("plain")),
+                    content: Some(json!({ "address": plain, "files": {} })),
+                },
+            )
+            .await;
+        let started = tokio::time::Instant::now();
+        let error = state
+            .db_query(plain, "SELECT 1", &Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "xite has no current database");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A dbschema.json the node never builds a database from (here a foreign
+    /// xite's leftover file its root does not declare) is no database between
+    /// receipts: its queries answer at once, as they did before the wait.
+    #[tokio::test(start_paused = true)]
+    async fn db_query_answers_at_once_for_a_schema_the_node_never_built() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let storage = XiteStorage::new(dir.path().join("data").join(&address));
+        storage
+            .write(
+                "dbschema.json",
+                br#"{"db_name":"Leftover","version":2,"maps":{},"tables":{}}"#,
+            )
+            .unwrap();
+        let mut root = json!({ "address": address, "modified": 1.0, "files": {} });
+        epix_content::sign(&mut root, &key).unwrap();
+        storage
+            .write(
+                "content.json",
+                epix_content::dumps_content(&root).as_bytes(),
+            )
+            .unwrap();
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage,
+                    content: Some(root),
+                },
+            )
+            .await;
+        assert!(!state.xite_owned(&address).await);
+        let started = tokio::time::Instant::now();
+        for _ in 0..3 {
+            let error = state
+                .db_query(&address, "SELECT 1 AS one", &Value::Null)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "xite has no current database");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "three queries took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.db_receipt_nudge_count.load(Ordering::SeqCst), 0);
+    }
+
+    /// The wait's own rebuild request brings a stale receipt back when nothing
+    /// else rebuilds: the merger's inputs moved on (its epoch), the rebuild
+    /// before the wait could not run yet, and no write follows. Real time:
+    /// the rebuild runs SQL on blocking threads.
+    #[tokio::test]
+    async fn the_waits_own_rebuild_brings_a_stale_receipt_back() {
+        let (_dir, state, merger) = merger_with_one_post().await;
+        state.set_boot_restore_pending(true);
+        state.db_merger_epoch.fetch_add(1, Ordering::AcqRel);
+        let query = {
+            let state = state.clone();
+            let merger = merger.clone();
+            tokio::spawn(async move {
+                state
+                    .db_query(&merger, "SELECT title FROM post", &Value::Null)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!query.is_finished(), "the query waits for a new receipt");
+        state.set_boot_restore_pending(false);
+        assert!(state.current_receipt_for(&merger).await.is_none());
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(4), query)
+            .await
+            .expect("the wait's rebuild brought the receipt back")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "hello");
+        assert!(state.db_receipt_nudge_count.load(Ordering::SeqCst) >= 1);
+    }
+
+    /// Queries waiting together for a merger's receipt ask for one rebuild a
+    /// second between them, not one each.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_queries_ask_for_one_rebuild_at_a_time() {
+        let (_dir, state, merger) = merger_with_one_post().await;
+        state.set_boot_restore_pending(true);
+        let started = tokio::time::Instant::now();
+        let queries: Vec<_> = (0..20)
+            .map(|_| {
+                let state = state.clone();
+                let merger = merger.clone();
+                tokio::spawn(async move {
+                    state
+                        .db_query(&merger, "SELECT title FROM post", &Value::Null)
+                        .await
+                })
+            })
+            .collect();
+        for query in queries {
+            assert_eq!(
+                query.await.unwrap().unwrap_err(),
+                "xite has no current database"
+            );
+        }
+        let waited = started.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_secs(5)
+                && waited < std::time::Duration::from_secs(8),
+            "waited {waited:?}"
+        );
+        let nudges = state.db_receipt_nudge_count.load(Ordering::SeqCst);
+        assert!(
+            (1..=6).contains(&nudges),
+            "20 queries waiting 5 s asked for {nudges} rebuilds"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn db_query_retries_an_ordinary_receipt_change() {
         let (_dir, state, merger) = merger_with_one_post().await;
@@ -47950,8 +49740,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let xite_key = epix_crypt::new_seed();
         let xite = epix_crypt::privatekey_to_address(&xite_key).unwrap();
-        let author_key = epix_crypt::new_seed();
-        let author = epix_crypt::privatekey_to_address(&author_key).unwrap();
+        let state = AppState::new("test");
+        // Writes under data/users/ need an identity on the node, and its page
+        // writes only its own folder: the author is that identity.
+        let author = link_test_identity(&state, "fixture").await;
+        let author_key = state.identity_auth_privatekey(&author).await.unwrap();
         let child = format!("data/users/{author}/content.json");
         let posts = format!("data/users/{author}/posts.json");
         let storage = XiteStorage::new(dir.path().join("xite"));
@@ -48013,9 +49806,6 @@ mod tests {
             )
             .unwrap();
 
-        let state = AppState::new("test");
-        // Writes under data/users/ need an identity on the node.
-        link_test_identity(&state, "fixture").await;
         state
             .add_xite(
                 xite.clone(),
@@ -50824,6 +52614,638 @@ mod tests {
         assert!(!s.resolve_callback(999999, json!(true)));
     }
 
+    /// The callback id of the next `cmd` dialog pushed on `events`.
+    async fn next_pushed_dialog(
+        events: &mut tokio::sync::broadcast::Receiver<UiEvent>,
+        cmd: &str,
+    ) -> i64 {
+        loop {
+            let ev = events.recv().await.unwrap();
+            let payload: Value = serde_json::from_str(&ev.payload).unwrap();
+            if payload["cmd"] == cmd {
+                return payload["id"].as_i64().unwrap();
+            }
+        }
+    }
+
+    /// A pushed confirm stays answerable while its page is open. The old fixed
+    /// 120 s timeout dropped the answer to a dialog still on screen, so Git
+    /// Epix's "Add 2 new xite?" accepted after two minutes added nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_confirm_answered_after_two_minutes_still_resolves() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.register_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let handle =
+            tokio::spawn(async move { s2.confirm("git.epix", "Add <b>2</b> new xite?", "Add").await });
+        let to = next_pushed_dialog(&mut events, "confirm").await;
+
+        tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+        assert!(!handle.is_finished(), "still waiting while the page is bound");
+        // The wrapper answers with the clicked button's data-value.
+        assert!(s.resolve_callback(to, json!(1)));
+        assert!(handle.await.unwrap(), "the late Add is honoured");
+    }
+
+    /// A wrapper whose socket dropped binds again within the grace, and the
+    /// dialog still on its screen stays answerable across the gap.
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_confirm_survives_a_rebind_within_the_grace() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.register_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let handle =
+            tokio::spawn(async move { s2.confirm("git.epix", "Add <b>2</b> new xite?", "Add").await });
+        let to = next_pushed_dialog(&mut events, "confirm").await;
+
+        s.unregister_bound_conn("git.epix", 1);
+        tokio::time::sleep(AppState::PUSHED_DIALOG_UNBOUND_GRACE - std::time::Duration::from_secs(10))
+            .await;
+        s.register_bound_conn("git.epix", 2);
+        // Bound again, the grace starts over: the user may take their time.
+        tokio::time::sleep(AppState::PUSHED_DIALOG_UNBOUND_GRACE * 2).await;
+        assert!(!handle.is_finished(), "the reconnect kept the dialog alive");
+        assert!(s.resolve_callback(to, json!(1)));
+        assert!(handle.await.unwrap());
+    }
+
+    /// With no page bound, a pushed confirm is given up after the grace and
+    /// retired: no callback is left behind and the buffered copy is gone, so
+    /// a page that binds later is never handed a dialog nobody waits for.
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_confirm_with_no_page_is_retired_after_the_grace() {
+        let s = AppState::new("test");
+        let addr = "git.epix";
+        let s2 = s.clone();
+        let handle =
+            tokio::spawn(async move { s2.confirm(addr, "Add <b>2</b> new xite?", "Add").await });
+        // Nothing is bound, so the dialog is buffered for the next connection.
+        let payload = loop {
+            let queued =
+                s.pending_prompts.lock().unwrap().get(addr).and_then(|q| q.first().cloned());
+            if let Some(payload) = queued {
+                break payload;
+            }
+            tokio::task::yield_now().await;
+        };
+        let id = serde_json::from_str::<Value>(&payload).unwrap()["id"].as_i64().unwrap();
+        assert!(s.callbacks.lock().unwrap().contains_key(&id));
+
+        tokio::time::sleep(AppState::PUSHED_DIALOG_UNBOUND_GRACE - std::time::Duration::from_secs(2))
+            .await;
+        assert!(!handle.is_finished(), "still inside the grace");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("given up once the grace ran out")
+            .unwrap();
+        assert!(!answer, "an expired confirm reads as declined");
+        assert!(!s.callbacks.lock().unwrap().contains_key(&id), "no callback left behind");
+        assert!(s.pending_prompts.lock().unwrap().get(addr).is_none(), "buffered copy purged");
+        assert!(s.register_bound_conn(addr, 7).is_empty(), "a later page gets no dead dialog");
+        assert!(!s.resolve_callback(id, json!(1)), "a late answer resolves nothing");
+    }
+
+    /// The hard cap ends a wait even while a page stays bound: a dialog that
+    /// left the screen unanswered (a reload, or a newer dialog in its place)
+    /// must not hold its caller forever.
+    #[tokio::test(start_paused = true)]
+    async fn the_hard_cap_ends_a_pushed_wait_even_with_a_page_bound() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.register_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let handle =
+            tokio::spawn(async move { s2.confirm("git.epix", "Add <b>2</b> new xite?", "Add").await });
+        let to = next_pushed_dialog(&mut events, "confirm").await;
+
+        tokio::time::sleep(AppState::PUSHED_DIALOG_MAX_WAIT - std::time::Duration::from_secs(2)).await;
+        assert!(!handle.is_finished(), "still inside the cap");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("given up at the cap")
+            .unwrap();
+        assert!(!answer);
+        assert!(s.has_bound_conn("git.epix"), "the page never left");
+        assert!(!s.callbacks.lock().unwrap().contains_key(&to), "no callback left behind");
+        assert!(!s.resolve_callback(to, json!(1)));
+    }
+
+    /// `prompt` waits the same way: the typed answer arrives however late, the
+    /// wrapper's dismissal (null) reads as no answer, and with no page bound
+    /// the wait is retired after the grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_pushed_prompt_waits_like_a_confirm() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.register_bound_conn("1Page", 1);
+        let s2 = s.clone();
+        let typed = tokio::spawn(async move { s2.prompt("1Page", "Name?", "text").await });
+        let to = next_pushed_dialog(&mut events, "prompt").await;
+        tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+        assert!(s.resolve_callback(to, json!("alice")));
+        assert_eq!(typed.await.unwrap().as_deref(), Some("alice"));
+
+        let s2 = s.clone();
+        let dismissed = tokio::spawn(async move { s2.prompt("1Page", "Name?", "text").await });
+        let to = next_pushed_dialog(&mut events, "prompt").await;
+        assert!(s.resolve_callback(to, Value::Null));
+        assert_eq!(dismissed.await.unwrap(), None);
+
+        s.unregister_bound_conn("1Page", 1);
+        assert_eq!(s.prompt("1Page", "Name?", "text").await, None);
+        assert!(s.pending_prompts.lock().unwrap().get("1Page").is_none());
+        assert!(s.callbacks.lock().unwrap().is_empty());
+    }
+
+    /// The callback id of the next `cmd` dialog pushed on `events`, and the
+    /// one connection it was asked on.
+    async fn next_asked_dialog(
+        events: &mut tokio::sync::broadcast::Receiver<UiEvent>,
+        cmd: &str,
+    ) -> (i64, Option<u64>) {
+        loop {
+            let event = events.recv().await.unwrap();
+            let payload: Value = serde_json::from_str(&event.payload).unwrap();
+            if payload["cmd"] == cmd {
+                return (payload["id"].as_i64().unwrap(), event.only);
+            }
+        }
+    }
+
+    /// A dialog of a command run through `as` (the Dashboard acting for
+    /// another xite) is asked on the caller's tab, which is bound to the
+    /// Dashboard, not to the target. Waiting on the target's tabs gave it up
+    /// after the grace while it was still on the Dashboard's screen, and a
+    /// late answer went nowhere. It lives while the asking tab does: its page
+    /// when its wrapper names one, else the xite it is bound to.
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_asked_through_as_lives_while_the_callers_tab_is_open() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        for (conn, page) in [(1, Some("dashboard-page-1")), (2, None)] {
+            if let Some(page) = page {
+                s.set_conn_page(conn, page);
+            }
+            s.register_bound_conn(DASHBOARD_XITE_ADDRESS, conn);
+            let asker = s.dialog_conn(conn);
+            let s2 = s.clone();
+            let handle = tokio::spawn(async move {
+                s2.confirm_to(asker, "epix1target", "Grant?", "Grant").await
+            });
+            let (to, only) = next_asked_dialog(&mut events, "confirm").await;
+            assert_eq!(only, Some(conn), "asked on the caller's tab");
+            assert!(!s.has_bound_conn("epix1target"), "no tab of the target");
+
+            tokio::time::sleep(std::time::Duration::from_secs(121)).await;
+            assert!(
+                !handle.is_finished(),
+                "page {page:?}: alive while the tab is"
+            );
+            assert!(s.resolve_callback(to, json!(1)));
+            assert!(
+                handle.await.unwrap(),
+                "page {page:?}: the late answer counts"
+            );
+            s.unregister_bound_conn(DASHBOARD_XITE_ADDRESS, conn);
+        }
+    }
+
+    /// A wrapper whose socket drops reconnects with a new connection id but
+    /// the same page, and the dialog is still on its screen: it stays
+    /// answerable, by its callback id, from the new socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_asked_on_a_tab_survives_its_wrappers_reconnect() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let asker = s.dialog_conn(1);
+        let handle = tokio::spawn(async move {
+            s2.confirm_to(asker, "git.epix", "Add <b>2</b>?", "Add")
+                .await
+        });
+        let (to, only) = next_asked_dialog(&mut events, "confirm").await;
+        assert_eq!(only, Some(1));
+
+        s.unregister_bound_conn("git.epix", 1);
+        assert!(!s.page_connected("gitepix-page-a"));
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        s.set_conn_page(2, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 2);
+        tokio::time::sleep(AppState::PUSHED_DIALOG_UNBOUND_GRACE * 4).await;
+        assert!(!handle.is_finished(), "the reconnected page still shows it");
+        assert!(s.resolve_callback(to, json!(1)));
+        assert!(handle.await.unwrap());
+    }
+
+    /// A reload takes the dialog off the asking tab's screen, and the new
+    /// page, a new page load, never sees it. Other tabs of the xite never had
+    /// it either. So the wait ends once the asking page has been gone for the
+    /// grace, not at the 30 minute cap, and its callback goes with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_of_the_asking_tab_frees_its_dialog_after_the_grace() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        // Another tab of the same xite stays open throughout.
+        s.set_conn_page(3, "gitepix-page-c");
+        s.register_bound_conn("git.epix", 3);
+        let s2 = s.clone();
+        let asker = s.dialog_conn(1);
+        let handle = tokio::spawn(async move {
+            s2.confirm_to(asker, "git.epix", "Add <b>2</b>?", "Add")
+                .await
+        });
+        let (to, _) = next_asked_dialog(&mut events, "confirm").await;
+
+        // The reload: the old socket closes, the reloaded page binds anew.
+        s.unregister_bound_conn("git.epix", 1);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        s.set_conn_page(2, "gitepix-page-b");
+        s.register_bound_conn("git.epix", 2);
+        tokio::time::sleep(
+            AppState::PUSHED_DIALOG_UNBOUND_GRACE - std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(!handle.is_finished(), "still inside the grace");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("freed once the asking page had been gone for the grace")
+            .unwrap();
+        assert!(!answer, "a dialog nobody can answer reads as declined");
+        assert!(s.has_bound_conn("git.epix"), "tabs of the xite stayed open");
+        assert!(
+            !s.callbacks.lock().unwrap().contains_key(&to),
+            "no callback left behind"
+        );
+        assert!(
+            !s.resolve_callback(to, json!(1)),
+            "a late answer resolves nothing"
+        );
+    }
+
+    /// A connection that names no page (no wrapper of this node opened it)
+    /// keeps the dialog alive while the xite it was bound to has a tab bound:
+    /// a reload cannot be told from a reconnect there, so the hard cap is
+    /// what bounds the wait.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_page_id_a_reload_waits_out_the_cap() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.register_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let asker = s.dialog_conn(1);
+        let handle = tokio::spawn(async move {
+            s2.confirm_to(asker, "git.epix", "Add <b>2</b>?", "Add")
+                .await
+        });
+        let (to, _) = next_asked_dialog(&mut events, "confirm").await;
+        s.unregister_bound_conn("git.epix", 1);
+        s.register_bound_conn("git.epix", 2);
+
+        tokio::time::sleep(AppState::PUSHED_DIALOG_MAX_WAIT - std::time::Duration::from_secs(5))
+            .await;
+        assert!(!handle.is_finished(), "indistinguishable from a reconnect");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("given up at the cap")
+            .unwrap();
+        assert!(!answer);
+        assert!(!s.resolve_callback(to, json!(1)));
+    }
+
+    /// A dialog asked on a connection that closed before it went out reached
+    /// nobody, and nothing buffers it for another page: given up after the
+    /// grace, like a dialog whose page went away.
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_asked_on_a_connection_already_gone_expires_after_the_grace() {
+        let s = AppState::new("test");
+        s.register_bound_conn("git.epix", 1);
+        let asker = s.dialog_conn(1);
+        s.unregister_bound_conn("git.epix", 1);
+        s.register_bound_conn("git.epix", 2);
+        let s2 = s.clone();
+        let handle = tokio::spawn(async move {
+            s2.confirm_to(asker, "git.epix", "Add <b>2</b>?", "Add")
+                .await
+        });
+        tokio::time::sleep(
+            AppState::PUSHED_DIALOG_UNBOUND_GRACE - std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(!handle.is_finished());
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
+            .await
+            .expect("given up after the grace")
+            .unwrap();
+        assert!(!answer);
+        assert!(s.callbacks.lock().unwrap().is_empty());
+    }
+
+    /// Every event pushed so far, parsed.
+    fn drain_pushed(
+        events: &mut tokio::sync::broadcast::Receiver<UiEvent>,
+    ) -> Vec<(UiEvent, Value)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| {
+                let payload = serde_json::from_str(&event.payload).unwrap();
+                (event, payload)
+            })
+            .collect()
+    }
+
+    /// The wrapper closes the xID picker's toast only when one of its options
+    /// is clicked. When the wait gave up after 180 s, or the choice came from
+    /// another copy of the picker, "Select the xID account" stayed on screen
+    /// for good. The node closes it through the toast's own close control.
+    #[tokio::test(start_paused = true)]
+    async fn the_xid_picker_toast_is_closed_when_its_wait_ends() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        let close =
+            |id: i64| format!("$('.notification-notification-ws-{id} .close').trigger('click')");
+        let closes = |pushed: &[(UiEvent, Value)], id: i64| {
+            pushed
+                .iter()
+                .filter(|(_, p)| p["cmd"] == "injectScript" && p["params"] == close(id))
+                .map(|(event, _)| (event.only, event.target.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        // Nobody chooses: the wait times out, the toast is closed on the tab
+        // that showed it and its callback retired, so a late click resolves
+        // nothing.
+        s.register_bound_conn("1Picker", 5);
+        let s2 = s.clone();
+        let ask = tokio::spawn(async move {
+            s2.notification_ask("1Picker", Some(5), "Select the xID account")
+                .await
+        });
+        let id = loop {
+            let payload: Value =
+                serde_json::from_str(&events.recv().await.unwrap().payload).unwrap();
+            if payload["cmd"] == "notification" {
+                break payload["id"].as_i64().unwrap();
+            }
+        };
+        assert_eq!(
+            ask.await.unwrap(),
+            None,
+            "a picker nobody answers reads as no choice"
+        );
+        assert_eq!(
+            closes(&drain_pushed(&mut events), id),
+            vec![(Some(5), None)]
+        );
+        assert!(
+            !s.resolve_callback(id, json!("")),
+            "no callback is left behind"
+        );
+
+        // Shown on every tab of the xite (the operator socket asked) and
+        // answered on one of them: every copy is closed.
+        let s2 = s.clone();
+        let ask = tokio::spawn(async move {
+            s2.notification_ask("1Picker", None, "Select the xID account")
+                .await
+        });
+        let id = loop {
+            let payload: Value =
+                serde_json::from_str(&events.recv().await.unwrap().payload).unwrap();
+            if payload["cmd"] == "notification" {
+                break payload["id"].as_i64().unwrap();
+            }
+        };
+        assert!(s.resolve_callback(id, json!("select:epix1someone")));
+        assert_eq!(ask.await.unwrap().as_deref(), Some("select:epix1someone"));
+        assert_eq!(
+            closes(&drain_pushed(&mut events), id),
+            vec![(None, Some("1Picker".to_string()))]
+        );
+    }
+
+    /// Every value in the xID picker is text, wherever it came from: names
+    /// and addresses from the chain or users.json, and the xite it is asked
+    /// for, which the "New" link carries in its href.
+    #[test]
+    fn the_xid_picker_shows_names_and_addresses_as_text() {
+        let markup = "<img src=x onerror=alert(1)>";
+        let rows = vec![json!({
+            "xid": format!("{markup}.epix"),
+            "auth_address": "epix1a'><b>held",
+            "selected": true,
+            "default": true,
+        })];
+        let found = DiscoveredIdentity {
+            name: markup.to_string(),
+            tld: "<i>epix</i>".to_string(),
+            auth_address: "epix1b\"><b>found".to_string(),
+            active: true,
+            held_locally: false,
+        };
+        let body = AppState::xid_picker_body(
+            "epix1page'><img src=x onerror=alert(2)>",
+            &rows,
+            &[&found],
+            "epix1new'><img src=x onerror=alert(3)>",
+        );
+        assert!(!body.contains("<img"), "{body}");
+        assert!(!body.contains("<i>"), "{body}");
+        // No value closes the attribute it sits in.
+        for raw in ["epix1page'", "epix1new'", "epix1a'", "epix1b\""] {
+            assert!(!body.contains(raw), "{raw} left an attribute: {body}");
+        }
+        assert!(
+            body.contains("returnTo=/epix1page&#39;&gt;&lt;img src=x onerror=alert(2)&gt;'"),
+            "{body}"
+        );
+        // The picker's own markup stays.
+        assert!(
+            body.contains("<b>None</b>") && body.contains("<b>New</b>"),
+            "{body}"
+        );
+    }
+
+    // ---- replies to a connection that closed go to its page -----------------
+
+    /// A request's reply goes to the connection that sent it. A wrapper that
+    /// reconnected in between is the same tab, the same screen, on a new
+    /// connection: the reply went to the closed one, nobody, and the tab
+    /// never heard that its add worked.
+    #[tokio::test]
+    async fn a_reply_to_a_closed_connection_reaches_its_pages_new_connection() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        // Another tab of the xite, another page load.
+        s.set_conn_page(3, "gitepix-page-c");
+        s.register_bound_conn("git.epix", 3);
+        s.unregister_bound_conn("git.epix", 1);
+        s.set_conn_page(2, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 2);
+        let _ = drain_pushed(&mut events);
+        s.push_notification_to(1, "done", "Added <b>2</b> new xite", 5000);
+        let pushed = drain_pushed(&mut events);
+        let shown: Vec<_> = pushed
+            .iter()
+            .filter(|(_, p)| p["cmd"] == "notification")
+            .map(|(event, _)| event.only)
+            .collect();
+        assert_eq!(shown, vec![Some(2)], "the reconnected tab, alone");
+    }
+
+    /// Pushed while the wrapper was between connections, replies wait for
+    /// its page's next connection, in order, and reach it once.
+    #[tokio::test]
+    async fn a_reply_while_its_page_reconnects_waits_for_the_new_connection() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        s.unregister_bound_conn("git.epix", 1);
+        let _ = drain_pushed(&mut events);
+        s.push_notification_to(1, "error", "Adding <b>epix1x</b> failed", 0);
+        s.push_event_routed(
+            "progress",
+            json!(["publish", "Publishing changes to the network...", 50]),
+            None,
+            Some("git.epix".to_string()),
+            None,
+            Some(1),
+        );
+        assert!(
+            drain_pushed(&mut events).is_empty(),
+            "nobody can show it yet"
+        );
+        s.set_conn_page(2, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 2);
+        let delivered: Vec<_> = drain_pushed(&mut events)
+            .into_iter()
+            .map(|(event, p)| (event.only, p["cmd"].clone()))
+            .collect();
+        assert_eq!(
+            delivered,
+            vec![
+                (Some(2), json!("notification")),
+                (Some(2), json!("progress"))
+            ]
+        );
+        s.unregister_bound_conn("git.epix", 2);
+        s.set_conn_page(4, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 4);
+        assert!(drain_pushed(&mut events).is_empty(), "delivered once");
+    }
+
+    /// A reload is a new page load that never asked anything: the old page's
+    /// replies are not shown there, and they are not kept for long. A socket
+    /// that names no page keeps its connection's routing.
+    #[tokio::test(start_paused = true)]
+    async fn replies_never_reach_another_page_and_are_not_held_for_long() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        s.unregister_bound_conn("git.epix", 1);
+        s.set_conn_page(2, "gitepix-page-b");
+        s.register_bound_conn("git.epix", 2);
+        let _ = drain_pushed(&mut events);
+        s.push_notification_to(1, "done", "Added <b>1</b> new xite", 5000);
+        assert!(
+            drain_pushed(&mut events)
+                .iter()
+                .all(|(event, _)| event.only != Some(2)),
+            "the reloaded page never asked"
+        );
+        // Page a comes back much later: its old reply is gone.
+        tokio::time::sleep(std::time::Duration::from_secs(60 * 60)).await;
+        s.set_conn_page(3, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 3);
+        assert!(
+            drain_pushed(&mut events)
+                .iter()
+                .all(|(event, _)| event.only != Some(3)),
+            "stale replies are dropped"
+        );
+
+        s.register_bound_conn("git.epix", 5);
+        s.unregister_bound_conn("git.epix", 5);
+        s.push_notification_to(5, "done", "Changes published.", 5000);
+        let pushed = drain_pushed(&mut events);
+        assert_eq!(
+            pushed
+                .iter()
+                .map(|(event, _)| event.only)
+                .collect::<Vec<_>>(),
+            vec![Some(5)],
+            "no page named: the connection as before"
+        );
+    }
+
+    /// A dialog asked by a tab whose wrapper reconnected before the dialog
+    /// went out reaches the tab's new connection and is answered there. It
+    /// went to the closed connection, where nobody could ever answer it.
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_asked_while_its_tab_reconnects_reaches_the_new_connection() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        let asker = s.dialog_conn(1);
+        s.unregister_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let handle = tokio::spawn(async move {
+            s2.confirm_to(asker, "git.epix", "Add <b>2</b> new xite?", "Add")
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        s.set_conn_page(2, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 2);
+        let (to, only) = next_asked_dialog(&mut events, "confirm").await;
+        assert_eq!(only, Some(2), "shown on the tab's new connection");
+        assert!(s.resolve_callback(to, json!(1)));
+        assert!(handle.await.unwrap(), "and answered there");
+    }
+
+    /// A dialog held for a page that never comes back ends with its wait,
+    /// and is not handed to that page id later.
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_held_for_a_page_that_never_returns_ends_with_its_wait() {
+        let s = AppState::new("test");
+        let mut events = s.subscribe_events();
+        s.set_conn_page(1, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 1);
+        let asker = s.dialog_conn(1);
+        s.unregister_bound_conn("git.epix", 1);
+        let s2 = s.clone();
+        let handle = tokio::spawn(async move {
+            s2.confirm_to(asker, "git.epix", "Add <b>2</b>?", "Add")
+                .await
+        });
+        let answer = tokio::time::timeout(
+            AppState::PUSHED_DIALOG_UNBOUND_GRACE + std::time::Duration::from_secs(10),
+            handle,
+        )
+        .await
+        .expect("given up after the grace")
+        .unwrap();
+        assert!(!answer);
+        assert!(s.callbacks.lock().unwrap().is_empty());
+        let _ = drain_pushed(&mut events);
+        s.set_conn_page(2, "gitepix-page-a");
+        s.register_bound_conn("git.epix", 2);
+        assert!(
+            drain_pushed(&mut events)
+                .iter()
+                .all(|(_, p)| p["cmd"] != "confirm"),
+            "no dead dialog"
+        );
+    }
+
     #[tokio::test]
     async fn user_content_advances_the_dashboard_modified_clock() {
         let dir = tempfile::tempdir().unwrap();
@@ -51017,6 +53439,175 @@ mod tests {
         state.optional_retry_tick(&mut schedule).await;
         tokio::task::yield_now().await;
         assert!(attempts.try_recv().is_err(), "closing a loader ends further lookup rounds");
+    }
+
+    /// The node's on-demand cloner with its steps in the test's hands. Like
+    /// the node's, it turns away an address that is being deleted on entry
+    /// and again when it claims the clone, and registers an address it does
+    /// not have (empty: no peer ever serves it). Every entry is reported;
+    /// while `gated`, it stops between those checks until the test opens
+    /// the gate.
+    struct OrderedCloner {
+        state: std::sync::Weak<AppState>,
+        root: PathBuf,
+        gated: std::sync::atomic::AtomicBool,
+        gate: tokio::sync::Semaphore,
+        entered: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl OnDemandResolver for OrderedCloner {
+        async fn ensure(&self, host: &str) -> Result<(), String> {
+            let state = self.state.upgrade().unwrap();
+            if state.xite_update_phase(host) == Some(UPDATE_PHASE_DELETING) {
+                return Err("xite is being deleted".into());
+            }
+            let _ = self.entered.send(host.to_string());
+            if self.gated.load(std::sync::atomic::Ordering::SeqCst) {
+                self.gate.acquire().await.unwrap().forget();
+            }
+            if state.xite_update_phase(host) == Some(UPDATE_PHASE_DELETING) {
+                return Err("xite is being deleted".into());
+            }
+            if !state.has_xite(host).await {
+                let dir = self.root.join(host);
+                std::fs::create_dir_all(&dir).unwrap();
+                state
+                    .add_xite(
+                        host,
+                        XiteEntry {
+                            storage: XiteStorage::new(dir),
+                            content: None,
+                        },
+                    )
+                    .await;
+            }
+            Err("no peers found".into())
+        }
+
+        async fn resolve(&self, _: &str) -> Option<ResolvedHost> {
+            None
+        }
+    }
+
+    /// A node holding one registered xite whose download never completes.
+    async fn ordered_clone_fixture() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        Arc<OrderedCloner>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let xite_dir = dir.path().join(&address);
+        std::fs::create_dir_all(&xite_dir).unwrap();
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: XiteStorage::new(&xite_dir),
+                    content: None,
+                },
+            )
+            .await;
+        let (tx, entered) = tokio::sync::mpsc::unbounded_channel();
+        let cloner = Arc::new(OrderedCloner {
+            state: Arc::downgrade(&state),
+            root: dir.path().to_path_buf(),
+            gated: std::sync::atomic::AtomicBool::new(false),
+            gate: tokio::sync::Semaphore::new(0),
+            entered: tx,
+        });
+        state.set_on_demand(cloner.clone()).await;
+        (dir, state, cloner, entered, address)
+    }
+
+    /// A resume the retry loop started just before a delete is still on its
+    /// way through the resolver when the delete runs. The delete now waits
+    /// for it, still reading as "deleting", so the resolver turns it away.
+    /// Before, the delete finished first and the resume, finding the address
+    /// unregistered, cloned it again: the deleted xite came back with its
+    /// download (Git Epix's give-up take-back, and siteDelete alike).
+    #[tokio::test]
+    async fn a_resume_inside_the_resolver_when_its_xite_is_deleted_does_not_bring_it_back() {
+        let (_dir, state, cloner, mut entered, address) = ordered_clone_fixture().await;
+        cloner
+            .gated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut schedule = HashMap::new();
+        state.retry_clone_candidate(&address, &mut schedule).await;
+        assert_eq!(
+            entered.recv().await.as_deref(),
+            Some(address.as_str()),
+            "resume started"
+        );
+
+        let (remover, removed) = (state.clone(), address.clone());
+        let removal = tokio::spawn(async move { remover.try_remove_xite(&removed).await });
+        // Let the delete run as far as it goes, then let the resume go on.
+        while state.has_xite(&address).await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        cloner.gate.add_permits(1);
+        assert!(removal.await.unwrap().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !state.has_xite(&address).await,
+            "the deleted xite came back"
+        );
+        assert_eq!(state.xite_update_phase(&address), None);
+        assert!(entered.try_recv().is_err(), "no further attempt");
+    }
+
+    /// A resume the retry loop scheduled before a delete but that only runs
+    /// once the delete has taken the xite off stops before the resolver: it
+    /// was for the registration the delete ended. A deliberate add of the
+    /// address afterwards is a new attempt and clones it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_scheduled_before_a_delete_stops_before_the_resolver() {
+        let (_dir, state, _cloner, mut entered, address) = ordered_clone_fixture().await;
+        for release_after_the_delete in [false, true] {
+            // What `retry_clone_candidate` takes before it spawns the resume.
+            let attempt = state.begin_clone_attempt(&address);
+            let (go, wait) = tokio::sync::oneshot::channel::<()>();
+            let (resumer, resumed) = (state.clone(), address.clone());
+            let resume = tokio::spawn(async move {
+                wait.await.unwrap();
+                resumer.resume_xite(&resumed, attempt).await
+            });
+            let (remover, removed) = (state.clone(), address.clone());
+            let removal = tokio::spawn(async move { remover.try_remove_xite(&removed).await });
+            if release_after_the_delete {
+                // The delete gives up waiting for it and finishes first.
+                assert!(removal.await.unwrap().unwrap());
+                assert_eq!(state.xite_update_phase(&address), None);
+                go.send(()).unwrap();
+                assert!(
+                    !resume.await.unwrap(),
+                    "a resume for the ended registration"
+                );
+            } else {
+                while state.clone_generation(&address) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                go.send(()).unwrap();
+                assert!(
+                    !resume.await.unwrap(),
+                    "a resume for the ended registration"
+                );
+                assert!(removal.await.unwrap().unwrap());
+            }
+            assert!(entered.try_recv().is_err(), "it never reached the resolver");
+            assert!(!state.has_xite(&address).await);
+
+            // Deliberately added again: cloned, and registered anew.
+            assert!(state.ensure_xite(&address).await);
+            assert_eq!(entered.try_recv().ok().as_deref(), Some(address.as_str()));
+            assert!(state.has_xite(&address).await);
+        }
     }
 
     #[tokio::test]

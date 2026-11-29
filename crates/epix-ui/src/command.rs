@@ -197,6 +197,43 @@ const WRITE_COMMANDS: &[&str] = &[
     "identityRemove",
 ];
 
+/// The commands that change or sign a xite's files and take a path. None of
+/// them accepts a `cors-<address>/` path: the Cors permission only lets a
+/// xite read another's files (see [`CommandRegistry::dispatch`]).
+const CORS_REFUSED_COMMANDS: &[&str] = &[
+    "fileWrite",
+    "fileWriteSign",
+    "fileDelete",
+    "siteSign",
+    "sitePublish",
+    "optionalFileDelete",
+];
+
+/// The xite a `cors-<address>/<path>` route names, when `inner_path` is one
+/// (the shape [`WsSession::cors_target`] routes).
+fn cors_route(inner_path: &str) -> Option<&str> {
+    inner_path
+        .strip_prefix("cors-")?
+        .split_once('/')
+        .map(|(address, _)| address)
+}
+
+/// A `cors-` route among a command's top-level string arguments: callers
+/// pass the path bare, positionally or as `inner_path`. The other string
+/// arguments of [`CORS_REFUSED_COMMANDS`] (base64 content, keys, addresses)
+/// never start with `cors-`.
+fn cors_route_in(params: &Value) -> Option<&str> {
+    match params {
+        Value::String(path) => cors_route(path),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).find_map(cors_route),
+        Value::Object(fields) => fields
+            .values()
+            .filter_map(Value::as_str)
+            .find_map(cors_route),
+        _ => None,
+    }
+}
+
 /// ADMIN commands that are read-only and expose nothing sensitive, so a
 /// restricted (public gateway) node still answers them - the read-only
 /// dashboard a visitor sees needs the xite list, network stats, peer info, and
@@ -225,7 +262,8 @@ pub struct WsSession {
     /// Unique id of this connection, for per-connection event routing: events
     /// caused by this connection's own commands are not echoed back to it
     /// (EpixNet's `ws != self`), and progress/notification replies to a
-    /// command go only to it (EpixNet's `self.cmd`).
+    /// command go only to it (EpixNet's `self.cmd`). A session rebound
+    /// through `as` keeps its caller's id.
     pub id: u64,
     /// The xite address this WebSocket connection is bound to (if any).
     pub xite: Option<String>,
@@ -309,7 +347,8 @@ impl WsSession {
     /// Resolve a possibly cross-origin `inner_path` to `(address, inner_path)`.
     /// A `cors-<address>/<path>` prefix routes to `<address>` when the bound xite
     /// holds the `Cors:<address>` permission (the Cors plugin); otherwise the
-    /// bound xite + path is returned unchanged.
+    /// bound xite + path is returned unchanged. Reads only: the dispatcher
+    /// refuses such a path for every command that changes or signs files.
     pub async fn cors_target(&self, inner_path: &str) -> Result<(String, String), String> {
         let bound = self.address()?.to_string();
         if let Some(rest) = inner_path.strip_prefix("cors-") {
@@ -335,6 +374,28 @@ impl WsSession {
         match self.state.resolve_merged(&address, &inner).await? {
             Some(target) => Ok(target),
             None => Ok((address, inner)),
+        }
+    }
+
+    /// [`Self::resolve_target`] for a command that writes or signs, plus the
+    /// xite whose identity selection the write acts as. A merger page writing
+    /// into one of its merged xites acts as the identity its own siteInfo
+    /// shows (Switch xID on the merger picks it for this page), whatever the
+    /// merged xite selected for its own pages. Everything else acts as its
+    /// target, as before. The path is spelled once, the way the storage
+    /// resolves it ([`crate::page_path::canonical`]), before any routing, so
+    /// the checks after this read the folder the write reaches.
+    pub async fn resolve_write_target(
+        &self,
+        inner_path: &str,
+    ) -> Result<(String, String, String), String> {
+        let bound = self.address()?.to_string();
+        let inner_path = crate::page_path::canonical(inner_path)?;
+        let (address, inner) = self.cors_target(&inner_path).await?;
+        match self.state.resolve_merged(&address, &inner).await? {
+            Some((target, inner)) if address == bound => Ok((target, inner, bound)),
+            Some((target, inner)) => Ok((target.clone(), inner, target)),
+            None => Ok((address.clone(), inner, address)),
         }
     }
 
@@ -551,8 +612,24 @@ impl CommandRegistry {
             };
             if !owns {
                 let msg = "This node is a read-only gateway; changes are disabled here";
-                session.state.push_notification("error", msg, 0);
+                // Told to the visitor who tried, not to every visitor online.
+                session
+                    .state
+                    .push_notification_to(session.id, "error", msg, 0);
                 return Err(msg.into());
+            }
+        }
+        // The Cors permission is read access to another xite's files: the
+        // user grants a xite permission "to read files from" it, and
+        // EpixNet's Cors plugin routed only read commands. The node serves a
+        // xite's local files as they are, so a write, delete or sign routed
+        // through `cors-<address>/` would put code on that xite's origin, or
+        // sign content as the identity selected for it.
+        if CORS_REFUSED_COMMANDS.contains(&cmd) {
+            if let Some(address) = cors_route_in(params) {
+                return Err(format!(
+                    "The Cors permission lets this xite read the files of xite {address}, not change them"
+                ));
             }
         }
         // UiConfig / UiPluginManager: turning the plugin off removes the feature
@@ -581,8 +658,11 @@ impl CommandRegistry {
         {
             let msg = "Adding new xites is disabled on this node";
             // Also push a toast: the dashboard fires these without a callback,
-            // so the plain error response alone is invisible to the user.
-            session.state.push_notification("error", msg, 0);
+            // so the plain error response alone is invisible to the user. It
+            // answers this request, so only the connection that sent it.
+            session
+                .state
+                .push_notification_to(session.id, "error", msg, 0);
             return Err(msg.into());
         }
         if !session.trusted
@@ -590,7 +670,9 @@ impl CommandRegistry {
             && session.state.no_new_xites().await
         {
             let msg = "Deleting xites is disabled on this node";
-            session.state.push_notification("error", msg, 0);
+            session
+                .state
+                .push_notification_to(session.id, "error", msg, 0);
             return Err(msg.into());
         }
         // `as`: run another command in the context of a different xite
@@ -647,6 +729,16 @@ impl CommandRegistry {
             // page's id; a page-level caller stays one.
             let mut rebound = WsSession::build(session.state.clone(), Some(target), false, wrapper_authority);
             rebound.admin = caller_admin;
+            // Still the caller's connection, as EpixNet's actionAs ran the
+            // command on `copy.copy(self)`: whatever answers this request
+            // alone (publish progress and "Changes published.", deletion
+            // progress, a console stream, siteClone's redirect, a toast or a
+            // dialog) goes to the socket it came in on, where a fresh id
+            // reached no socket at all. The echo rule follows the request as
+            // well: like a direct write, a write run through `as` is not
+            // echoed back to the connection that sent it, and every other
+            // connection still hears of it.
+            rebound.id = session.id;
             let inner_id = if wrapper_authority { req_id.max(WRAPPER_ID_BASE) } else { req_id };
             return Box::pin(self.dispatch(&rebound, &inner_cmd, &inner_params, inner_id)).await;
         }
@@ -1289,6 +1381,8 @@ impl WsCommand for ConfigSet {
         if key == "data_dir" {
             let dir = value.as_str().unwrap_or_default();
             let message = s.state.set_data_dir(dir).await?;
+            // It names the folder: text, in a toast rendered as markup.
+            let message = crate::state::html_escape(&message);
             s.state.push_notification("done", &message, 15000);
             return Ok(Value::from("ok"));
         }
@@ -1424,8 +1518,9 @@ impl WsCommand for XiteAdd {
     }
 }
 
-/// `siteClone(address, root_inner_path?, target_address?)` - copy a xite's
-/// template into a new xite we own (EpixNet's Site.clone).
+/// `siteClone(address, root_inner_path?, target_address?, redirect?)` - copy a
+/// xite's template into a new xite we own (EpixNet's Site.clone). A new clone
+/// navigates the asking tab to it unless `redirect` is `false`.
 struct XiteClone;
 #[async_trait]
 impl WsCommand for XiteClone {
@@ -1455,20 +1550,31 @@ impl WsCommand for XiteClone {
             .or_else(|| p.as_array().and_then(|a| a.get(2)))
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // `redirect: false` (EpixNet's fourth parameter) creates the clone
+        // without navigating: the page goes on with the address it gets back.
+        let redirect = p
+            .get("redirect")
+            .or_else(|| p.as_array().and_then(|a| a.get(3)))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         // A `target_address` is a source-code upgrade of an existing xite, not a
         // brand-new one; only the new-xite path navigates the browser (matching
         // EpixNet's `cbSiteClone`, which redirects only when target is unset).
         let is_new = target.is_none();
         let address = s.state.clone_xite(&source, &root, target).await?;
         if is_new {
-            // Forward the wrapper to the freshly created xite, like EpixNet's
-            // `self.cmd("redirect", "/<new_address>")`. The redirect is routed to
-            // the source xite so it reaches that xite's wrapper connection (the
-            // one that handles wrapper commands), not just the app WS that issued
-            // this command.
-            s.state.push_redirect(&source, &format!("/{address}/"));
+            if redirect {
+                // Forward the asking tab to the freshly created xite, like
+                // EpixNet's `self.cmd("redirect", "/<new_address>")`. A page's
+                // commands ride its own tab's wrapper socket, so this connection
+                // is that tab's wrapper, and it alone navigates. Routed to the
+                // source xite, the redirect reached every tab open on the source
+                // and, through merger routing, every tab of every merger of it.
+                s.state.push_redirect_to(s.id, &format!("/{address}/"));
+            }
         } else {
-            s.state.push_notification("done", "Xite source code upgraded!", 8000);
+            s.state
+                .push_notification_to(s.id, "done", "Xite source code upgraded!", 8000);
         }
         Ok(json!({ "address": address }))
     }
@@ -2081,10 +2187,12 @@ impl WsCommand for FileWrite {
             .and_then(|v| v.as_str())
             .ok_or("fileWrite: content_base64 required")?;
         let bytes = b64_decode(b64).ok_or("fileWrite: invalid base64")?;
-        // Route merged-/cors- prefixed paths to their real xite (a merger page
+        // Route a merged- prefixed path to its real xite (a merger page
         // writes into its merged xites, e.g. starring a repo in the index).
-        let (target, inner) = s.resolve_target(inner_path).await?;
-        s.state.write_file(&target, &inner, &bytes).await?;
+        let (target, inner, identity_xite) = s.resolve_write_target(inner_path).await?;
+        s.state
+            .write_file_as(&target, &inner, &bytes, &identity_xite)
+            .await?;
         // Offer written data files to the xite's database ingest (like
         // EpixNet's storage.onUpdated). Indexing is gated on accepted input:
         // on a xite with an accepted (signed) db authority a file is indexed
@@ -2117,14 +2225,24 @@ impl WsCommand for FileWriteSign {
             .ok_or("fileWriteSign: expected_base64 required")?;
         let bytes = b64_decode(encoded).ok_or("fileWriteSign: invalid content_base64")?;
         let expected = b64_decode(expected).ok_or("fileWriteSign: invalid expected_base64")?;
-        let (target, inner) = s.resolve_target(inner_path).await?;
+        let (target, inner, identity_xite) = s.resolve_write_target(inner_path).await?;
         // The dispatcher checks the bound xite. Cross-xite routing must also
         // check the resolved target, even when the caller owns its own xite.
         if s.state.ui_restrict().await && !s.trusted && !s.state.xite_owned(&target).await {
             return Err("This node is a read-only gateway; changes are disabled here".into());
         }
         let privatekey = resolve_signing_privatekey(s, &target, sign_privatekey(p)).await?;
-        s.state.write_file_signed(&target, &inner, &bytes, &expected, privatekey, Some(s.id)).await?;
+        s.state
+            .write_file_signed_as(
+                &target,
+                &inner,
+                &bytes,
+                &expected,
+                privatekey,
+                Some(s.id),
+                &identity_xite,
+            )
+            .await?;
         s.state.push_xite_info(&target).await;
         Ok(Value::from("ok"))
     }
@@ -2144,8 +2262,10 @@ impl WsCommand for FileDelete {
             .or_else(|| p.get("inner_path").and_then(|v| v.as_str()))
             .or_else(|| p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()))
             .ok_or("fileDelete: inner_path required")?;
-        let (address, inner_path) = s.resolve_target(inner_path).await?;
-        s.state.delete_file(&address, &inner_path, Some(s.id)).await?;
+        let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
+        s.state
+            .delete_file_as(&address, &inner_path, Some(s.id), &identity_xite)
+            .await?;
         Ok(Value::from("ok"))
     }
 }
@@ -2181,9 +2301,12 @@ impl WsCommand for FileRules {
             .as_str()
             .or_else(|| p.get("inner_path").and_then(|v| v.as_str()))
             .or_else(|| p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()))
+            .filter(|path| !path.is_empty())
             .unwrap_or("content.json");
-        let (address, inner_path) = s.resolve_target(inner_path).await?;
-        Ok(s.state.file_rules(&address, &inner_path).await)
+        let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
+        Ok(s.state
+            .file_rules_for(&address, &inner_path, &identity_xite)
+            .await)
     }
 }
 
@@ -2232,8 +2355,12 @@ impl WsCommand for CorsPermission {
             // operator socket skips the dialog; a timeout or dismissal grants
             // nothing.
             if !s.trusted {
-                let body = format!("This xite requests permission to read files from xite {addr}");
-                if !s.state.confirm(&xite, &body, "Grant").await {
+                let body = format!(
+                    "This xite requests permission to read files from xite {}",
+                    crate::state::html_escape(&addr)
+                );
+                let asker = s.state.dialog_conn(s.id);
+                if !s.state.confirm_to(asker, &xite, &body, "Grant").await {
                     return Err(format!("corsPermission: access to {addr} was not granted"));
                 }
             }
@@ -2395,10 +2522,19 @@ impl WsCommand for XiteSign {
             .get("inner_path")
             .or_else(|| p.as_array().and_then(|a| a.get(1)))
             .and_then(|v| v.as_str())
+            .filter(|path| !path.is_empty())
             .unwrap_or("content.json");
         // Merger xites sign into their merged xite (`merged-…/` paths).
-        let (address, inner_path) = s.resolve_target(inner_path).await?;
-        sign_for(s, &address, &inner_path, sign_privatekey(p), sign_opts(p)).await?;
+        let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
+        sign_for(
+            s,
+            &address,
+            &inner_path,
+            sign_privatekey(p),
+            sign_opts(p),
+            &identity_xite,
+        )
+        .await?;
         // Push fresh siteInfo so the page re-renders with the new signed state -
         // EpixNet's `updateWebsocket(file_done=…)` after actionSiteSign. Without
         // it the sidebar keeps showing the pre-sign modified-files/sign panel.
@@ -2420,8 +2556,9 @@ impl WsCommand for XitePublish {
             .get("inner_path")
             .or_else(|| p.as_array().and_then(|a| a.get(1)))
             .and_then(|v| v.as_str())
+            .filter(|path| !path.is_empty())
             .unwrap_or("content.json");
-        let (address, inner_path) = s.resolve_target(inner_path).await?;
+        let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
         let sign = p.get("sign").and_then(|v| v.as_bool()).unwrap_or(true);
         let inner_path = s.state.content_inner_path(&address, &inner_path).await;
         if sign {
@@ -2464,7 +2601,13 @@ impl WsCommand for XitePublish {
                     }
                 } else {
                     s.state
-                        .sign_user_content(&address, &inner_path, privatekey, Some(s.id))
+                        .sign_user_content_for(
+                            &address,
+                            &inner_path,
+                            privatekey,
+                            Some(s.id),
+                            &identity_xite,
+                        )
                         .await?;
                 }
                 Ok(())
@@ -2509,13 +2652,15 @@ impl WsCommand for XitePublish {
 
 /// Sign the content.json governing `inner_path` and return its path: the root
 /// content.json needs the xite's own key (explicit or stored); any other one
-/// is user/include content signed as the current user.
+/// is user/include content signed as the current user, the identity selected
+/// for `identity_xite` (see [`WsSession::resolve_write_target`]).
 async fn sign_for(
     s: &WsSession,
     address: &str,
     inner_path: &str,
     privatekey: Option<String>,
     opts: epix_xite::SignOpts,
+    identity_xite: &str,
 ) -> Result<String, String> {
     let privatekey = resolve_signing_privatekey(s, address, privatekey).await?;
     let content_path = s.state.content_inner_path(address, inner_path).await;
@@ -2530,7 +2675,15 @@ async fn sign_for(
         };
         s.state.sign_xite_with(address, &key, opts).await?;
     } else {
-        s.state.sign_user_content(address, &content_path, privatekey, Some(s.id)).await?;
+        s.state
+            .sign_user_content_for(
+                address,
+                &content_path,
+                privatekey,
+                Some(s.id),
+                identity_xite,
+            )
+            .await?;
     }
     Ok(content_path)
 }
@@ -3364,8 +3517,10 @@ impl WsCommand for FileNeed {
             if !s.state.optional_fetch_allowed(&address).await
                 && !s.state.xite_file_exists(&address, &inner_path).await
             {
-                s.state.prompt_optional_download(&address, &inner_path, info.size);
-                return Err("Optional file downloads are disabled for this xite".into());
+                let asker = s.state.dialog_conn(s.id);
+                s.state
+                    .prompt_optional_download(&address, &inner_path, info.size, asker);
+                return Err(s.state.optional_downloads_off(&address, asker).await);
             }
         }
         s.state.file_need(&address, &inner_path).await?;
@@ -3526,12 +3681,13 @@ impl WsCommand for OptionalFileDelete {
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("optionalFileDelete: inner_path required")?;
+        let inner_path = crate::page_path::canonical(inner_path)?;
         let (address, inner_path) = match arg_str(p, "address", 1) {
             Some(a) => {
                 require_xite_permission(s, a).await?;
-                (a.to_string(), inner_path.to_string())
+                (a.to_string(), inner_path)
             }
-            None => s.resolve_target(inner_path).await?,
+            None => s.resolve_target(&inner_path).await?,
         };
         s.state.optional_file_delete(&address, &inner_path).await
     }
@@ -3749,7 +3905,10 @@ fn arg_addresses(p: &Value) -> Vec<String> {
 /// link them into this merger's database (EpixNet's actionMergerSiteAdd,
 /// which needs each address via SiteManager). One address adds without
 /// asking; several ask the user first. Responds "ok" right away and clones
-/// in the background, like EpixNet.
+/// in the background, like EpixNet. Its toasts and its confirm answer this
+/// request, so they go to the connection that sent it (EpixNet's
+/// `self.cmd`); pushed to every connection, "Adding X failed" and "Added N
+/// new xite" reached every tab of every xite on the node.
 struct MergerXiteAdd;
 #[async_trait]
 impl WsCommand for MergerXiteAdd {
@@ -3770,10 +3929,12 @@ impl WsCommand for MergerXiteAdd {
         }
         let state = s.state.clone();
         let merger = address.clone();
+        let origin = s.id;
+        let asker = s.state.dialog_conn(s.id);
         tokio::spawn(async move {
             if targets.len() > 1 {
                 let body = format!("Add <b>{}</b> new xite?", targets.len());
-                if !state.confirm(&merger, &body, "Add").await {
+                if !state.confirm_to(asker, &merger, &body, "Add").await {
                     return;
                 }
             }
@@ -3784,25 +3945,43 @@ impl WsCommand for MergerXiteAdd {
                 // hub's clone is still running, and each answer used to pop
                 // "Added 1 new xite" again (see `begin_merger_add`).
                 let owns_add = state.begin_merger_add(target).await;
+                if owns_add {
+                    // New to this node: until a content.json arrives, this
+                    // merger may take the add back (`mergerSiteDelete`).
+                    state.record_merger_add(target, &merger).await;
+                }
                 let ok = state.ensure_xite(target).await;
+                // Removed while it was being added (the page gave up on an
+                // address nobody serves, or the user deleted it): taken back,
+                // which is neither a failure nor an addition to announce.
+                let withdrawn = owns_add && !state.merger_add_recorded(target, &merger).await;
                 if owns_add {
                     state.end_merger_add(target);
+                    if !ok {
+                        // Nothing was registered: nothing to take back either.
+                        state.forget_merger_add(target).await;
+                    }
+                }
+                if withdrawn {
+                    continue;
                 }
                 if ok {
                     if owns_add {
                         added += 1;
                     }
                 } else {
-                    state.push_notification(
+                    state.push_notification_to(
+                        origin,
                         "error",
-                        &format!("Adding <b>{target}</b> failed"),
+                        &format!("Adding <b>{}</b> failed", crate::state::html_escape(target)),
                         0,
                     );
                 }
             }
             if added > 0 {
                 state.rebuild_merger_dbs().await;
-                state.push_notification(
+                state.push_notification_to(
+                    origin,
                     "done",
                     &format!("Added <b>{added}</b> new xite"),
                     5000,
@@ -3831,7 +4010,13 @@ impl WsCommand for MergerXiteAdd {
 /// `mergerSiteDelete(address)` - remove a merged xite from the node. Only a
 /// xite whose content.json declares a `merged_type` this merger holds a
 /// `Merger:<type>` permission for may be removed (EpixNet's
-/// actionMergerSiteDelete check); any other xite needs `siteDelete`.
+/// actionMergerSiteDelete check); any other xite needs `siteDelete`. The one
+/// exception is this merger's own add of an address the node did not have
+/// that never received a content.json (nobody serves it, or it is
+/// mistyped): the page may take that back, which also stops its download
+/// and its retries. Without it the empty folder stayed and the node retried
+/// it forever. A take-back shows no deletion progress
+/// ([`AppState::take_back_merger_add`]).
 struct MergerXiteDelete;
 #[async_trait]
 impl WsCommand for MergerXiteDelete {
@@ -3851,16 +4036,25 @@ impl WsCommand for MergerXiteDelete {
             let target = require_address(&target)?;
             let key = s.state.canonical_key(&target).await;
             let merged_type = s.state.xite_merged_type(&key).await;
-            if !merged_type.as_ref().is_some_and(|t| merger_types.contains(t)) {
+            let merged = merged_type
+                .as_ref()
+                .is_some_and(|t| merger_types.contains(t));
+            let take_back = !merged && s.state.merger_may_discard(&address, &key).await;
+            if !merged && !take_back {
                 return Err(format!(
                     "Merged type ({}) of {target} not in {merger_types:?}",
                     merged_type.as_deref().unwrap_or("none")
                 ));
             }
-            targets.push(key);
+            targets.push((key, take_back));
         }
-        for target in targets {
-            s.state.try_remove_xite_from(&target, s.id).await?;
+        for (target, take_back) in targets {
+            if take_back {
+                // Its own add that never got content: no deletion toasts.
+                s.state.take_back_merger_add(&target, &address).await?;
+            } else {
+                s.state.try_remove_xite_from(&target, s.id).await?;
+            }
         }
         s.state.rebuild_merger_dbs().await;
         Ok(Value::from("ok"))
@@ -4041,11 +4235,17 @@ impl WsCommand for OptionalHelp {
             .optional_help_add(&address, &directory, &title)
             .await
             .ok_or("Unknown xite")?;
-        s.state.push_notification(
-            "done",
-            &format!("You started to help distribute {title}. Directory: {directory}"),
-            10000,
+        // It answers this request, so the tab that sent it; a caller with no
+        // screen (the operator socket) keeps the node-wide toast.
+        let message = format!(
+            "You started to help distribute {}. Directory: {}",
+            crate::state::html_escape(title),
+            crate::state::html_escape(directory)
         );
+        match s.state.dialog_conn(s.id) {
+            Some(conn) => s.state.push_notification_to(conn, "done", &message, 10000),
+            None => s.state.push_notification("done", &message, 10000),
+        }
         Ok(json!({ "num": num, "size": size }))
     }
 }
@@ -4474,7 +4674,10 @@ impl WsCommand for IdentityLinkComplete {
             .ok_or("identityLinkComplete: auth_address required")?;
         // A bare string is the auth_address alone, never also the name.
         let name = arg_str(p, "name", 1).filter(|n| !n.is_empty());
-        s.state.identity_link_complete(auth_address, name, Some(&address)).await
+        let asker = s.state.dialog_conn(s.id);
+        s.state
+            .identity_link_complete(auth_address, name, Some(&address), asker)
+            .await
     }
 }
 
@@ -4554,7 +4757,8 @@ impl WsCommand for CertSelect {
             .unwrap_or_default();
         let accept_any = p.get("accept_any").and_then(|v| v.as_bool()).unwrap_or(accepted.is_empty());
         if accept_any || accepted.iter().any(|d| d == epix_user::XID_CERT_DOMAIN) {
-            let _ = s.state.cert_xid(&address, None).await?;
+            let asker = s.state.dialog_conn(s.id);
+            let _ = s.state.cert_xid(&address, None, asker).await?;
         }
         Ok(json!(legacy_cert_rows(&s.state, &address).await))
     }
@@ -4592,7 +4796,8 @@ impl WsCommand for CertXid {
         let address = s.address()?.to_string();
         // Optional direct name: positional `[name]` or `{xid_name}`.
         let xid_name = arg_str(p, "xid_name", 0).filter(|n| !n.is_empty());
-        s.state.cert_xid(&address, xid_name).await
+        let asker = s.state.dialog_conn(s.id);
+        s.state.cert_xid(&address, xid_name, asker).await
     }
 }
 
@@ -4767,7 +4972,8 @@ async fn confirm_mute_change(s: &WsSession, body: &str, button: &str) -> Result<
         return Ok(());
     }
     let xite = s.address()?;
-    if s.state.confirm(xite, body, button).await {
+    let asker = s.state.dialog_conn(s.id);
+    if s.state.confirm_to(asker, xite, body, button).await {
         Ok(())
     } else {
         Err("The mute list was not changed".into())
@@ -5460,6 +5666,99 @@ mod tests {
             session.cors_target("cors-1B/data.json").await.unwrap(),
             ("1B".to_string(), "data.json".to_string())
         );
+    }
+
+    /// The user grants Cors to "read files from" another xite, and that is
+    /// all it does: every command that changes or signs files refuses a
+    /// `cors-` path, in each of the shapes pages send it, also through `as`.
+    /// The node serves local files as they are, so a write there would have
+    /// put code on the other xite's origin.
+    #[tokio::test]
+    async fn a_cors_grant_reads_the_other_xite_but_never_changes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        for xite in ["1A", "1B"] {
+            let storage = XiteStorage::new(dir.path().join("data").join(xite));
+            storage.write("js/app.js", b"original();").unwrap();
+            state
+                .add_xite(
+                    xite,
+                    XiteEntry {
+                        storage,
+                        content: Some(json!({ "address": xite, "files": {} })),
+                    },
+                )
+                .await;
+        }
+        let operator = WsSession::new_trusted(state.clone(), Some("1A".into()));
+        CorsPermission
+            .handle(&operator, &json!("1B"))
+            .await
+            .unwrap();
+        let page = WsSession::new(state.clone(), Some("1A".into()));
+        let registry = CommandRegistry::with_defaults();
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        let read = registry
+            .dispatch(&page, "fileGet", &json!(["cors-1B/js/app.js", false]), 1)
+            .await
+            .unwrap();
+        assert_eq!(read, "original();");
+        let rules = registry
+            .dispatch(&page, "fileRules", &json!(["cors-1B/content.json"]), 2)
+            .await;
+        assert!(rules.is_ok(), "{rules:?}");
+
+        let planted = b64(b"planted();");
+        for (id, cmd, params) in [
+            (3, "fileWrite", json!(["cors-1B/js/new.js", planted])),
+            (
+                4,
+                "fileWrite",
+                json!({ "inner_path": "cors-1B/js/app.js", "content_base64": planted }),
+            ),
+            (
+                5,
+                "fileWriteSign",
+                json!({ "inner_path": "cors-1B/js/app.js", "content_base64": planted, "expected_base64": b64(b"original();") }),
+            ),
+            (6, "fileDelete", json!("cors-1B/js/app.js")),
+            (7, "fileDelete", json!(["cors-1B/js/app.js"])),
+            (
+                8,
+                "siteSign",
+                json!({ "privatekey": "stored", "inner_path": "cors-1B/content.json" }),
+            ),
+            (9, "siteSign", json!([null, "cors-1B/content.json"])),
+            (
+                10,
+                "sitePublish",
+                json!({ "inner_path": "cors-1B/content.json", "sign": false }),
+            ),
+            (11, "optionalFileDelete", json!(["cors-1B/js/app.js"])),
+            (
+                12,
+                "as",
+                json!(["1A", "fileWrite", ["cors-1B/js/new.js", planted]]),
+            ),
+        ] {
+            let error = registry
+                .dispatch(&page, cmd, &params, id)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("read the files of xite 1B, not change them"),
+                "{cmd} {params}: {error}"
+            );
+        }
+        let target = XiteStorage::new(dir.path().join("data").join("1B"));
+        assert_eq!(target.read("js/app.js").unwrap(), b"original();");
+        assert!(!target.exists("js/new.js"));
+        // The page's own files are not cors- routes.
+        registry
+            .dispatch(&page, "fileWrite", &json!(["js/app.js", planted]), 13)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -6585,3 +6884,11 @@ mod sidebar_maintenance_tests;
 #[cfg(test)]
 #[path = "command/tests/bare_params.rs"]
 mod bare_params_tests;
+
+#[cfg(test)]
+#[path = "command/tests/merger_requests.rs"]
+mod merger_requests_tests;
+
+#[cfg(test)]
+#[path = "command/tests/merged_identity.rs"]
+mod merged_identity_tests;

@@ -34,7 +34,7 @@ impl AppState {
         // when the current accepted user-content authority actually grants it.
         let quota = match auth {
             Some(auth) => self
-                .user_content_rules(address, &format!("data/users/{auth}/content.json"))
+                .user_content_rules(address, &format!("data/users/{auth}/content.json"), address)
                 .await
                 .filter(|rules| rules["max_size"].as_u64().is_some())
                 .map(|rules| json!({"used": rules["current_size"], "limit": rules["max_size"]})),

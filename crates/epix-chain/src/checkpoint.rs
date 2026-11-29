@@ -57,6 +57,17 @@ struct CheckpointState {
     checkpoint: Option<FinalityCheckpoint>,
 }
 
+/// Which checkpoint a pin may be configured against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Binding {
+    /// A missing checkpoint gets a floor for the pin, and a newer pin
+    /// supersedes an older one (a first install, a light-client advance).
+    NewOrNewer,
+    /// Only a checkpoint already bound to exactly this pin: nothing is
+    /// written, nothing superseded.
+    Existing,
+}
+
 impl CheckpointState {
     const fn empty() -> Self {
         Self {
@@ -70,6 +81,15 @@ impl CheckpointState {
         &mut self,
         path: PathBuf,
         pinned: &PinnedSet,
+    ) -> Result<Option<FinalityCheckpoint>, String> {
+        self.configure_as(path, pinned, Binding::NewOrNewer)
+    }
+
+    fn configure_as(
+        &mut self,
+        path: PathBuf,
+        pinned: &PinnedSet,
+        binding: Binding,
     ) -> Result<Option<FinalityCheckpoint>, String> {
         let path = canonical_checkpoint_path(path)?;
         if let Some(current) = &self.path {
@@ -86,6 +106,12 @@ impl CheckpointState {
         let _process_lock = lock_checkpoint_file(&path)?;
         let checkpoint = match read_checkpoint(&path)? {
             Some(checkpoint) if checkpoint_matches_pin(&checkpoint, &pin) => checkpoint,
+            Some(checkpoint) if binding == Binding::Existing => {
+                return Err(format!(
+                    "xID finality checkpoint is bound to trust root {}, not to pin {}",
+                    checkpoint.pin_fingerprint, pin.fingerprint
+                ));
+            }
             Some(checkpoint) if pin_supersedes_checkpoint(&pin, &checkpoint) => {
                 let floor = floor_checkpoint(&pin);
                 write_checkpoint(&path, &floor)?;
@@ -95,6 +121,13 @@ impl CheckpointState {
                 return Err(format!(
                     "xID finality checkpoint trust root {} does not match installed pin {}",
                     checkpoint.pin_fingerprint, pin.fingerprint
+                ));
+            }
+            None if binding == Binding::Existing => {
+                return Err(format!(
+                    "xID finality checkpoint {} does not exist, so nothing is bound to pin {}",
+                    path.display(),
+                    pin.fingerprint
                 ));
             }
             None => {
@@ -251,6 +284,16 @@ pub(crate) fn configure(
     pinned: &PinnedSet,
 ) -> Result<Option<FinalityCheckpoint>, String> {
     lock()?.configure(path.into(), pinned)
+}
+
+/// [`configure`] only against a checkpoint that is already bound to exactly
+/// `pinned`. A missing checkpoint, or one bound to any other pin (older or
+/// newer), is an error and the file is left as it is.
+pub(crate) fn resume(
+    path: impl Into<PathBuf>,
+    pinned: &PinnedSet,
+) -> Result<Option<FinalityCheckpoint>, String> {
+    lock()?.configure_as(path.into(), pinned, Binding::Existing)
 }
 
 /// Rebind the already-configured checkpoint to a NEWER pin at the same path
@@ -1040,5 +1083,54 @@ mod tests {
         assert!(CheckpointState::empty()
             .configure(noncanonical, &trusted)
             .is_err());
+    }
+
+    /// Resuming from a pin never creates or supersedes a checkpoint: only one
+    /// already bound to exactly that pin is accepted, and otherwise the file
+    /// stays as it was. A plain configure would let any newer pin of the same
+    /// chain supersede it (LAB-3's forged light-client pin).
+    #[test]
+    fn resume_accepts_only_a_checkpoint_bound_to_exactly_the_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xid-finality.json");
+        let operator = pin_at(3, 100, 1);
+        let advanced = pin_at(900, 200, 2);
+        let forged = pin_at(1_900, 300, 3);
+
+        // Nothing to resume: nothing is written.
+        assert!(CheckpointState::empty()
+            .configure_as(path.clone(), &advanced, Binding::Existing)
+            .is_err());
+        assert!(!path.exists());
+
+        // The light client's flow: installed from the operator pin, rebound
+        // to the newer pin it verified, then advanced under it.
+        let mut node = CheckpointState::empty();
+        node.configure(path.clone(), &operator).unwrap();
+        node.configure(path.clone(), &advanced).unwrap();
+        node.record_verified(950, D1).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+
+        // A newer pin it would supersede is refused, and so is an older one.
+        for pin in [&forged, &operator] {
+            let error = CheckpointState::empty()
+                .configure_as(path.clone(), pin, Binding::Existing)
+                .unwrap_err();
+            assert!(error.contains("is bound to trust root"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        }
+        // The pin it is bound to resumes with its verified height.
+        let restored = CheckpointState::empty()
+            .configure_as(path.clone(), &advanced, Binding::Existing)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.height, 950);
+        assert_eq!(restored.digest_hex, D1);
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        // What a plain configure would have done with the forged pin.
+        CheckpointState::empty()
+            .configure(path.clone(), &forged)
+            .unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), on_disk);
     }
 }

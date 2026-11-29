@@ -109,6 +109,8 @@ impl Fixture {
             storage.write(path, &bytes).unwrap();
             expected.insert(path.to_string(), bytes);
         }
+        // On disk the way the owner's own tools leave them: the node itself
+        // never writes a `.git` folder into a xite.
         for path in [
             "private/signing-key.json",
             "draft.txt",
@@ -116,7 +118,9 @@ impl Fixture {
             ".git/config",
             ".staging/secret",
         ] {
-            storage.write(path, PRIVATE).unwrap();
+            let file = storage.root().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, PRIVATE).unwrap();
         }
         std::fs::create_dir_all(directory.path().join("private")).unwrap();
         for path in [

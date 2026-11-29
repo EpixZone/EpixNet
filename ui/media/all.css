@@ -277,6 +277,13 @@ a {
 	right: calc(75px * var(--fixbutton-scale, 1) - 40px);
 	top: calc(15px * var(--fixbutton-scale, 1));
 	width: 40px;
+	/* Only the visible circle takes taps. Sized by its content, this box ran
+	   16px below the logo and took taps meant for the page under it. A round
+	   40px box sits inside the logo, and the logo (.fixbutton-bg) covers the
+	   rest of the circle. The logo inherits pointer-events from this box, so
+	   a host that turns them off here (the Android shell's fade) still can. */
+	height: 40px;
+	border-radius: 50%;
 	transform: scale(var(--fixbutton-scale, 1));
 	transform-origin: 0 0;
 	z-index: 999;

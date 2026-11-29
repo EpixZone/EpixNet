@@ -128,10 +128,14 @@ async fn file_write_sign_gateway_checks_bound_and_routed_target_even_with_admin_
     let caller = "1OwnedCaller";
     state.add_xite(caller, XiteEntry {storage: XiteStorage::new(storage.root().parent().unwrap().join(caller)), content: None}).await;
     state.set_owned(caller, true).await;
-    state.add_permission(caller, &format!("Cors:{address}")).await;
+    state.add_permission(caller, "Merger:Talk").await;
     let routed = WsSession::new(state.clone(), Some(caller.into()));
-    let error = registry.dispatch(&routed, "fileWriteSign", &params(&format!("cors-{address}/{INNER}")), WRAPPER_ID_BASE).await.unwrap_err();
+    let error = registry.dispatch(&routed, "fileWriteSign", &params(&format!("merged-Talk/{address}/{INNER}")), WRAPPER_ID_BASE).await.unwrap_err();
     assert!(error.contains("read-only gateway"), "{error}");
+    // A cors- route never writes, gateway or not.
+    state.add_permission(caller, &format!("Cors:{address}")).await;
+    let error = registry.dispatch(&routed, "fileWriteSign", &params(&format!("cors-{address}/{INNER}")), WRAPPER_ID_BASE).await.unwrap_err();
+    assert!(error.contains("not change them"), "{error}");
     assert_eq!(storage.read(INNER).unwrap(), BEFORE);
     // The operator socket remains the explicit trusted route on a gateway.
     let trusted = WsSession::new_trusted(state, Some(address));

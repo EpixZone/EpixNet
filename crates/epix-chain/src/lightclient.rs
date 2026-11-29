@@ -166,6 +166,11 @@ struct TrustedStateFile {
     chain_id: String,
     signed_header: SignedHeader,
     next_validators: Vec<TmValidatorInfo>,
+    /// The operator pin this trust was first spliced from
+    /// ([`crate::finality_pin_anchor`]); absent for a network bootstrap or a
+    /// state an older build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
 }
 
 const TRUSTED_STATE_VERSION: u32 = 1;
@@ -474,7 +479,9 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
     // the error and the next retry time.
     lc_status::mark_attempt();
     lc_status::set_phase("verifying");
-    let anchor = match read_trusted_state(&cfg.state_path)? {
+    // `lineage`: the operator pin this trust descends from (see
+    // `crate::finality_pin_anchor`), carried into the state and pin below.
+    let (anchor, lineage) = match read_trusted_state(&cfg.state_path)? {
         Some(state) => {
             // A trusted header older than the trusting period cannot anchor
             // skipping verification — re-anchor instead of going dark.
@@ -482,7 +489,7 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
             let age = crate::now_unix().saturating_sub(trusted_unix);
             if age > cfg.trusting_period_secs as i64 {
                 match fresh_anchor(cfg).await {
-                    Ok(anchor) => anchor,
+                    Ok((sh, vals, lineage)) => ((sh, vals), lineage),
                     Err(e) if cfg.bootstrap_sources.is_empty() => {
                         // An Ok outcome, but not a working one: nothing will
                         // re-anchor trust, so say so where the UI looks.
@@ -493,10 +500,13 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
                     Err(e) => return Err(e),
                 }
             } else {
-                (state.signed_header, state.next_validators)
+                ((state.signed_header, state.next_validators), state.anchor)
             }
         }
-        None => fresh_anchor(cfg).await?,
+        None => {
+            let (sh, vals, lineage) = fresh_anchor(cfg).await?;
+            ((sh, vals), lineage)
+        }
     };
     let (trusted_sh, trusted_next_vals) = anchor;
     // A network bootstrap moves the phase through probing/bootstrapping on
@@ -540,9 +550,10 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
             chain_id,
             signed_header: new_sh,
             next_validators: new_next_vals,
+            anchor: lineage.clone(),
         },
     )?;
-    publish_pin(cfg, new_pin)?;
+    publish_pin(cfg, new_pin, lineage)?;
     mark_anchored();
     Ok(Advance::Advanced { height, validators })
 }
@@ -557,13 +568,21 @@ fn mark_anchored() {
 /// installed this is the monotonic [`crate::advance_finality_pin`] path; on a
 /// node that booted with NO pin (pure network bootstrap) it installs the first
 /// one and configures the durable checkpoint beside it.
-fn publish_pin(cfg: &LightClientConfig, new_pin: PinnedSet) -> Result<(), String> {
+fn publish_pin(
+    cfg: &LightClientConfig,
+    new_pin: PinnedSet,
+    lineage: Option<String>,
+) -> Result<(), String> {
     // Serialized before publishing consumes the pin; written only AFTER the
     // publish is accepted, so a rejected (non-monotonic, cross-chain) set can
     // never become the next boot's trust anchor.
-    let pin_json = cfg.auto_pin_path.as_ref().map(|_| crate::finality_pin_json(&new_pin));
+    let pin_json = cfg
+        .auto_pin_path
+        .as_ref()
+        .map(|_| crate::finality_pin_json_anchored(&new_pin, lineage.as_deref()));
     if crate::pinned_validators().is_some() {
         crate::advance_finality_pin(new_pin)?;
+        crate::set_finality_pin_anchor(lineage);
         persist_auto_pin(cfg, pin_json);
         return Ok(());
     }
@@ -577,6 +596,7 @@ fn publish_pin(cfg: &LightClientConfig, new_pin: PinnedSet) -> Result<(), String
             format!("light client: checkpoint configure after bootstrap: {e}")
         })?;
     }
+    crate::set_finality_pin_anchor(lineage);
     persist_auto_pin(cfg, pin_json);
     Ok(())
 }
@@ -600,13 +620,14 @@ fn persist_auto_pin(cfg: &LightClientConfig, pin_json: Option<Vec<u8>>) {
 /// Establish a fresh trust anchor. The installed pin is preferred (the trust
 /// splice is exact-set equality against a signed header); when there is no
 /// pin, or the splice cannot be completed, fall back to the network-quorum
-/// bootstrap.
+/// bootstrap. Also returns the operator pin the anchor descends from: the
+/// installed pin's, for a splice onto it; none for a network bootstrap.
 async fn fresh_anchor(
     cfg: &LightClientConfig,
-) -> Result<(SignedHeader, Vec<TmValidatorInfo>), String> {
+) -> Result<(SignedHeader, Vec<TmValidatorInfo>, Option<String>), String> {
     let pin_err = match crate::pinned_validators() {
         Some(_) => match bootstrap_from_pin(cfg).await {
-            Ok(anchor) => return Ok(anchor),
+            Ok((sh, vals)) => return Ok((sh, vals, crate::finality_pin_anchor())),
             Err(e) => e,
         },
         None => "no local pin".to_string(),
@@ -619,6 +640,7 @@ async fn fresh_anchor(
     }
     bootstrap_from_network(cfg)
         .await
+        .map(|(sh, vals)| (sh, vals, None))
         .map_err(|e| format!("light client: pin splice failed ({pin_err}); {e}"))
 }
 
