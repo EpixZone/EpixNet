@@ -4,6 +4,16 @@
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # RUSTSEC-2026-0620: wrong scalar multiplication in the AVX-512 backend.
+    # curve25519-dalek 5.1.0 fixes it, and both lockfiles use 5.1.0. The
+    # ignore covers the remaining 4.1.3, which has no patched release. snow
+    # 0.10, Arti 0.47's tor-llcrypto and the vendored Reticulum all need 4.x.
+    # 4.x selects the AVX-512 backend only when built with nightly Rust, and
+    # every shipping build uses stable. Remove after moving those crates to
+    # curve25519-dalek 5.
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3 only uses the AVX-512 backend on nightly; shipping builds use stable" },
+]
 
 [bans]
 # Warn (do not fail) on duplicate crate versions. The tor/arti stack pulls in
