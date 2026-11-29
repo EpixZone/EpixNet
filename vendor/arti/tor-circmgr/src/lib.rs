@@ -762,7 +762,14 @@ impl<B: AbstractTunnelBuilder<R> + 'static, R: Runtime> CircMgrInner<B, R> {
                 } else {
                     // wait for the provider to announce some event, which will probably be
                     // NewConsensus; this is therefore a decent yardstick for rechecking
-                    let _ = dm.events().next().await;
+                    //
+                    // EpixNet: wait without holding the managers. Only the
+                    // directory manager sends these events, so holding it here
+                    // kept it, its cache and its lock file alive forever once
+                    // a client was dropped before its first directory.
+                    let mut events = dm.events();
+                    drop((cm, dm));
+                    let _ = events.next().await;
                     sched.fire();
                 }
             } else {
@@ -922,7 +929,14 @@ impl<B: AbstractTunnelBuilder<R> + 'static, R: Runtime> CircMgrInner<B, R> {
                 } else {
                     // wait for the provider to announce some event, which will probably be
                     // NewConsensus; this is therefore a decent yardstick for rechecking
-                    let _ = dm.events().next().await;
+                    //
+                    // EpixNet: wait without holding the managers. Only the
+                    // directory manager sends these events, so holding it here
+                    // kept it, its cache and its lock file alive forever once
+                    // a client was dropped before its first directory.
+                    let mut events = dm.events();
+                    drop((cm, dm));
+                    let _ = events.next().await;
                     sched.fire();
                 }
             } else {

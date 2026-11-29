@@ -2768,6 +2768,7 @@ version = "0.1.0"
 dependencies = [
  "epix-content",
  "epix-core",
+ "epix-fs",
  "r2d2",
  "r2d2_sqlite",
  "regex",
@@ -2910,6 +2911,7 @@ name = "epix-fs"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
@@ -3216,8 +3218,10 @@ dependencies = [
  "curve25519-dalek 5.0.0",
  "ed25519-dalek 3.0.0",
  "epix-core",
+ "epix-db",
  "epix-transport",
  "fs-mistrust",
+ "fslock-guard",
  "futures",
  "iptproxy-sys",
  "liblzma-sys",
@@ -3823,8 +3827,6 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 [[package]]
 name = "fslock-guard"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8082ded4af6b2e8e75d0ff71848ad7649d1ddff369a718e8e1db918795967bce"
 dependencies = [
  "libc",
  "thiserror 2.0.21",

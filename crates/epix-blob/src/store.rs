@@ -4964,6 +4964,24 @@ fn remove_regular_beneath(
     rustix::fs::unlinkat(&directory, &name, AtFlags::empty()).map_err(io::Error::from)
 }
 
+/// Create `parent` (relative) under the xite root. cap-std builds folders from
+/// the root's path, which fails with ERROR_PATH_NOT_FOUND under a network
+/// share (`\\?\UNC\...`), although its handle-relative file opens work there.
+/// On a share, create the folders by path, then check again that no component
+/// is a link, as before the copy.
+#[cfg(windows)]
+fn create_parent_directories(
+    directory: &cap_std::fs::Dir,
+    root: &std::path::Path,
+    parent: &std::path::Path,
+) -> io::Result<()> {
+    if !epix_fs::is_remote_path(root) {
+        return directory.create_dir_all(parent);
+    }
+    fs::create_dir_all(root.join(parent))?;
+    validate_no_symlink_components(root, parent)
+}
+
 #[cfg(windows)]
 fn windows_root_directory(root: &std::path::Path) -> io::Result<cap_std::fs::Dir> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -5247,7 +5265,7 @@ fn copy_regular_file_beneath(
     let directory = windows_root_directory(root)?;
     let parent = relative.parent().unwrap_or_else(|| std::path::Path::new(""));
     if !parent.as_os_str().is_empty() {
-        directory.create_dir_all(parent)?;
+        create_parent_directories(&directory, root, parent)?;
     }
     let sequence = STORE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(
@@ -5940,6 +5958,34 @@ fn u8_to_ns(v: u8) -> Ns {
 mod tests {
     use super::*;
 
+    /// Set EPIX_TEST_SHARE to a writable network folder, such as
+    /// `\\server\share`, and run with `--ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs EPIX_TEST_SHARE, a writable network folder"]
+    fn materializing_on_a_network_share_creates_parent_folders() {
+        let share = std::path::PathBuf::from(std::env::var_os("EPIX_TEST_SHARE").unwrap());
+        let tree = tempfile::tempdir_in(&share).unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let data = test_data(300_000);
+        let id = ObjId::of(&data);
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("object");
+        std::fs::write(&source_path, &data).unwrap();
+        let relative = std::path::Path::new("epix1example/chartjs/chart.bundle.min.js");
+        let source = File::open(&source_path).unwrap();
+        let outboard = copy_regular_file_beneath(
+            &root,
+            relative,
+            source,
+            Some(&source_path),
+            data.len() as u64,
+            id,
+        )
+        .unwrap();
+        assert_eq!(outboard.root, id);
+        assert_eq!(std::fs::read(root.join(relative)).unwrap(), data);
+    }
 
     fn test_data(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i.wrapping_mul(31) % 251) as u8).collect()

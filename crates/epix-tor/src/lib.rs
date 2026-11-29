@@ -393,6 +393,11 @@ impl Tor {
         #[cfg(not(feature = "bridges"))]
         let _ = opts;
         install_crypto_provider();
+        // Arti's directory cache is a SQLite database with the default journal,
+        // which a network share can fail to recreate after a commit.
+        if let Err(error) = epix_db::install_share_journal_policy() {
+            tracing::warn!("tor: {error}");
+        }
         let tor_dir = data_dir.join("tor");
         let state = tor_dir.join("state");
         // `mut` is only needed under the `bridges` feature (apply_bridge below).
@@ -1074,6 +1079,42 @@ mod tests {
             Err(e) => assert!(format!("{e}").contains("Tor is disabled")),
             Ok(_) => panic!("onion dial should fail without Tor"),
         }
+    }
+
+    /// The bootstrap watchdog drops a client that has no directory yet and
+    /// builds a new one. The dropped client must release its directory cache
+    /// lock, or the new client waits forever on "Another process is
+    /// bootstrapping the directory". See vendor/arti/EPIXNET_PATCH.md.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_dropped_before_its_first_directory_frees_the_cache_lock() {
+        install_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        // The only directory cache listens on a closed local port, so every
+        // download fails and no traffic leaves the machine. A request in
+        // flight holds the directory until its timeout, so keep that short.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut fallback = arti_client::config::dir::FallbackDir::builder();
+        fallback.rsa_identity([23; 20].into()).ed_identity([99; 32].into()).orports().push(closed);
+        let mut builder = tor_config_builder(dir.path());
+        builder.tor_network().set_fallback_caches(vec![fallback]);
+        builder.circuit_timing().request_timeout(Duration::from_secs(1));
+        let config = builder.build().unwrap();
+        let client = TorClient::with_runtime(TokioRustlsRuntime::current().unwrap())
+            .config(config)
+            .create_unbootstrapped()
+            .unwrap();
+        let attempt = tokio::time::timeout(Duration::from_secs(5), client.bootstrap()).await;
+        assert!(!matches!(attempt, Ok(Ok(()))), "bootstrapped without a directory cache");
+        drop(client);
+
+        let lock = dir.path().join("tor").join("cache").join("dir.lock");
+        for _ in 0..200 {
+            if fslock_guard::LockFileGuard::try_lock(&lock).unwrap().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the dropped client still holds {}", lock.display());
     }
 
     /// Live-network test: bootstraps a real Tor client, dials a well-known

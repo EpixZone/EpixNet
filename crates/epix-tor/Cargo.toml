@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 epix-core = { path = "../epix-core" }
+# The network-share journal policy for Arti's SQLite directory cache.
+epix-db = { path = "../epix-db" }
 epix-transport = { path = "../epix-transport" }
 # rustls instead of the default native-tls: pure Rust, so the same build works
 # on desktop and Android (native-tls needs an OpenSSL for the NDK target).
@@ -63,5 +65,7 @@ bridges = ["arti-client/bridge-client", "arti-client/pt-client", "dep:iptproxy-s
 ed25519-dalek = { version = "3", default-features = false }
 # Compare Arti's storage permission settings in tests.
 fs-mistrust = "0.16"
+# Check that a dropped client releases Arti's directory cache lock.
+fslock-guard = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }

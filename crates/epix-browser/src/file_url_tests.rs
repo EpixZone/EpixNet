@@ -1,4 +1,4 @@
-use super::file_url;
+use super::{file_url, pac_url};
 use std::path::Path;
 
 #[test]
@@ -117,4 +117,52 @@ fn windows_non_file_prefixes_and_invalid_unicode_are_rejected() {
             .kind(),
         std::io::ErrorKind::InvalidInput
     );
+}
+
+const SCRIPT: &str = "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n";
+
+#[cfg(windows)]
+#[test]
+fn local_profiles_load_the_pac_file() {
+    for path in [r"C:\Users\Alice\epix.pac", r"\\?\C:\Users\Alice\epix.pac"] {
+        assert_eq!(
+            pac_url(Path::new(path), SCRIPT).unwrap(),
+            "file:///C:/Users/Alice/epix.pac"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_profiles_load_the_pac_file() {
+    assert_eq!(
+        pac_url(Path::new("/tmp/profile/epix.pac"), SCRIPT).unwrap(),
+        "file:///tmp/profile/epix.pac"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn network_share_profiles_get_the_pac_inline() {
+    use base64::Engine as _;
+    for path in [
+        r"\\server\Epix Share\Data\firefox-profile\epix.pac",
+        r"\\?\UNC\server\Epix Share\Data\firefox-profile\epix.pac",
+    ] {
+        let url = pac_url(Path::new(path), SCRIPT).unwrap();
+        let encoded = url
+            .strip_prefix("data:application/x-ns-proxy-autoconfig;base64,")
+            .unwrap_or_else(|| panic!("not an inline PAC: {url}"));
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(decoded, SCRIPT.as_bytes(), "{path}");
+        assert!(!url.contains(['"', '\\']), "safe in user.js: {url}");
+    }
+}
+
+#[test]
+fn pac_url_still_rejects_relative_paths() {
+    let error = pac_url(Path::new("epix.pac"), SCRIPT).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }

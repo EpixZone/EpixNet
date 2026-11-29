@@ -541,3 +541,87 @@ pub fn clear_readonly_attribute(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Whether `file` is on a network share. Only remote files answer
+/// `FileRemoteProtocolInfo`; local volumes fail that query.
+#[cfg(windows)]
+pub fn is_remote(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRemoteProtocolInfo, GetFileInformationByHandleEx, FILE_REMOTE_PROTOCOL_INFO,
+    };
+    // The struct itself is 4-byte aligned, but Windows fails this class with
+    // ERROR_NOACCESS unless the buffer is 8-byte aligned.
+    #[repr(C, align(8))]
+    struct Aligned(FILE_REMOTE_PROTOCOL_INFO);
+    let mut info = Aligned(FILE_REMOTE_PROTOCOL_INFO::default());
+    // SAFETY: the handle is live and the aligned buffer is writable for the
+    // passed size.
+    let answered = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileRemoteProtocolInfo,
+            (&mut info.0 as *mut FILE_REMOTE_PROTOCOL_INFO).cast(),
+            std::mem::size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+        )
+    };
+    answered != 0
+}
+
+/// Whether `file` is on a network share. Only Windows shares are detected.
+#[cfg(not(windows))]
+pub fn is_remote(_file: &std::fs::File) -> bool {
+    false
+}
+
+/// Whether `path`, or the nearest existing folder above it, is on a network
+/// share. A file that does not exist yet is judged by its folder.
+pub fn is_remote_path(path: &Path) -> bool {
+    path.ancestors()
+        .find_map(|candidate| open_for_query(candidate).ok())
+        .is_some_and(|file| is_remote(&file))
+}
+
+/// Open a file or folder only to query its attributes.
+#[cfg(windows)]
+fn open_for_query(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// Open a file or folder only to query its attributes.
+#[cfg(not(windows))]
+fn open_for_query(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn local_folders_and_new_files_are_not_remote() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!is_remote_path(temp.path()));
+        assert!(!is_remote_path(&temp.path().join("missing").join("data.db")));
+        assert!(!is_remote(&open_for_query(temp.path()).unwrap()));
+    }
+
+    /// Set EPIX_TEST_SHARE to a writable network folder, such as
+    /// `\server\share`, and run with `--ignored`.
+    #[test]
+    #[ignore = "needs EPIX_TEST_SHARE, a network folder"]
+    fn network_share_paths_are_remote() {
+        let share = std::path::PathBuf::from(std::env::var_os("EPIX_TEST_SHARE").unwrap());
+        assert!(is_remote_path(&share));
+        assert!(is_remote_path(&share.join("missing").join("data.db")));
+    }
+}
