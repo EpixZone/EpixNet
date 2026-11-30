@@ -3277,7 +3277,15 @@ impl WsCommand for FeedQuery {
 
         // Fold in generic local (never-shared) feed sources — e.g. decrypted
         // mail — computed and rendered only on this node (zero shared footprint).
-        rows.extend(s.state.local_feed_rows(limit as i64).await);
+        // They get the same day window as the followed feeds: the dashboard
+        // widens to "all time" only when a window comes back short, so rows
+        // outside it would make a quiet window look full and pin the first
+        // paint to old mail.
+        let cutoff = (day_limit > 0).then(|| now_secs() - day_limit as f64 * 86_400.0);
+        rows.extend(s.state.local_feed_rows(limit as i64).await.into_iter().filter(|row| {
+            let date = row["date_added"].as_f64().unwrap_or(0.0);
+            cutoff.is_none_or(|c| date > c)
+        }));
 
         rows.sort_by(|a, b| {
             let da = a["date_added"].as_f64().unwrap_or(0.0);
@@ -6878,6 +6886,41 @@ mod tests {
         assert_eq!(rows[1]["title"], "Old");
         assert_eq!(rows[0]["site"], xite);
         assert_eq!(rows[0]["feed_name"], "posts");
+    }
+
+    /// A local source's rows sit under the same day window as every followed
+    /// feed. When they ignored it, a mailbox of old threads filled the first
+    /// `limit` rows on its own, so the dashboard (which widens only when a
+    /// window comes back short) never widened and showed nothing but mail.
+    #[tokio::test]
+    async fn feed_query_applies_day_limit_to_local_rows() {
+        struct Mailbox;
+        #[async_trait]
+        impl crate::local_feed::LocalFeedSource for Mailbox {
+            async fn feed_rows(&self, _limit: i64) -> Vec<Value> {
+                let day = 86_400.0;
+                vec![
+                    json!({ "type": "channel", "title": "recent", "date_added": now_secs() - day }),
+                    json!({ "type": "channel", "title": "old", "date_added": now_secs() - 40.0 * day }),
+                ]
+            }
+            async fn notification_entry(&self) -> Option<Value> {
+                None
+            }
+        }
+
+        let state = AppState::new("test");
+        state.register_local_source(std::sync::Arc::new(Mailbox)).await;
+        let session = WsSession::new(state, None);
+        let titles = |out: &Value| -> Vec<String> {
+            out["rows"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap().to_string()).collect()
+        };
+
+        let windowed = FeedQuery.handle(&session, &json!({ "limit": 20, "day_limit": 3 })).await.unwrap();
+        assert_eq!(titles(&windowed), ["recent"], "3-day window drops the 40-day-old row");
+
+        let unbounded = FeedQuery.handle(&session, &json!({ "limit": 20, "day_limit": null })).await.unwrap();
+        assert_eq!(titles(&unbounded), ["recent", "old"], "no window keeps both");
     }
 }
 
