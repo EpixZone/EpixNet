@@ -2234,7 +2234,7 @@ if (window.getComputedStyle(document.body).transform) {
     // every failure answer the page and send nothing. The answer closure
     // settles once: the dialog's close cross and its buttons both route
     // through it.
-    Wrapper.prototype.actionEvxRequest = function (message) {
+    Wrapper.prototype.actionEvxRequest = function (message, chromeReply) {
       var answer, chosen, program, prompt_id, settled;
       settled = false;
       chosen = false;
@@ -2250,6 +2250,7 @@ if (window.getComputedStyle(document.body).transform) {
             return false;
           }
           settled = true;
+          if (typeof chromeReply === "function") { return chromeReply(result); }
           return _this.sendInner({
             "cmd": "response",
             "to": message.id,
@@ -2340,7 +2341,7 @@ if (window.getComputedStyle(document.body).transform) {
 
     // Only a choice in the wrapper can authorize either operation. The page
     // supplies no address, confirmation text, dialog identifier or target.
-    Wrapper.prototype.actionEvxManage = function (message) {
+    Wrapper.prototype.actionEvxManage = function (message, chromeReply) {
       var settled, chosen, prompt_id, answer, revoke;
       revoke = message.cmd === "evxRequestRevoke";
       settled = false;
@@ -2351,6 +2352,7 @@ if (window.getComputedStyle(document.body).transform) {
         return function (result) {
           if (settled) { return false; }
           settled = true;
+          if (typeof chromeReply === "function") { return chromeReply(result); }
           return _this.sendInner({"cmd": "response", "to": message.id, "result": result});
         };
       })(this);

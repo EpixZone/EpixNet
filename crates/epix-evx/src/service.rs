@@ -73,6 +73,9 @@ use crate::limits::{clamp, combine, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS,
 use crate::scheduler::{backoff, Scheduler};
 use crate::PLUGIN_NAME;
 
+#[path = "service_activity.rs"]
+mod activity;
+
 #[path = "service_recovery.rs"]
 mod recovery;
 
@@ -693,6 +696,8 @@ pub struct EvxService {
     windows_unavailable: Option<String>,
     #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
     apple: Option<Arc<crate::apple_backend::AppleBackend>>,
+    /// Operator-visible run lifetime, including time spent waiting for the xite lock.
+    activity: activity::LiveActivity,
     /// Brokers of runs in flight, by xite, so a revocation reaches the
     /// supervisor's grant check and stops the run.
     pub(crate) running: Mutex<HashMap<String, Arc<Broker>>>,
@@ -813,6 +818,7 @@ impl EvxService {
             windows_unavailable,
             #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
             apple: None,
+            activity: activity::LiveActivity::default(),
             running: Mutex::new(HashMap::new()),
             policy_lock: Mutex::new(()),
             run_locks: tokio::sync::Mutex::new(HashMap::new()),
@@ -1464,6 +1470,11 @@ impl EvxService {
     /// when they change; usage is never reset, and a run in flight gets the
     /// new values at its next broker check.
     pub async fn set_limits(&self, app: &AppState, xite: &str, limits: &Limits) -> Result<Value, String> {
+        self.set_limits_if_current(app, xite, limits, None).await
+    }
+
+    /// Apply an editor's replacement only if its grant and limits are current.
+    pub(crate) async fn set_limits_if_current(&self, app: &AppState, xite: &str, limits: &Limits, expected: Option<(u64, u64)>) -> Result<Value, String> {
         xite_id(xite)?;
         let limits = clamp(limits)?;
         #[cfg(test)]
@@ -1472,7 +1483,7 @@ impl EvxService {
         }
         let generations = {
             let _policy = self.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
-            let generations = self.state.set_xite_limits(xite, &limits)
+            let generations = self.state.set_xite_limits_if_current(xite, &limits, expected)
                 .map_err(|error| format!("EVX state: {error}"))?;
             self.refresh_running_policy(xite)?;
             generations
@@ -1674,7 +1685,9 @@ impl EvxService {
         if let Some(hook) = self.before_execution_wait.lock().unwrap().take() {
             hook();
         }
+        let operation = self.activity.queued(xite, program, &run, now_unix()?);
         let lease = Arc::new(lock.lock_owned().await);
+        operation.start(now_unix()?);
         // Set only by host policy checks that actually interrupt this run,
         // not by a worker result or an unrelated plugin notification.
         let plugin_interrupted = Arc::new(AtomicBool::new(false));

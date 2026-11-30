@@ -369,6 +369,12 @@ impl DurableState {
     /// A stale management caller must not reconstruct and restore a grant
     /// that was revoked or replaced while its request was in flight.
     pub fn set_xite_limits(&self, xite: &str, limits: &Limits) -> Result<Generations> {
+        self.set_xite_limits_if_current(xite, limits, None)
+    }
+
+    /// Compare the authority and limits generations with the values shown
+    /// by an editor inside the transaction that commits its replacement.
+    pub fn set_xite_limits_if_current(&self, xite: &str, limits: &Limits, expected: Option<(u64, u64)>) -> Result<Generations> {
         identifier(xite)?;
         limits
             .validate()
@@ -379,6 +385,9 @@ impl DurableState {
                 load_xite_grant(conn, xite)?.ok_or_else(|| Error::denied("xite grant missing"))?;
             let policy = load_grant(conn, xite)?
                 .ok_or_else(|| Error::conflict("xite grant without a policy row"))?;
+            if expected.is_some_and(|pair| pair != (policy.generation, policy.limits_generation)) {
+                return Err(Error::conflict("grant or limits changed; refresh before saving"));
+            }
             let limits_generation = policy.limits_generation + u64::from(grant.limits != *limits);
             conn.execute(
                 "UPDATE xite_grants SET limits=?1 WHERE xite=?2",
@@ -697,6 +706,25 @@ impl DurableState {
             )?;
             Ok(())
         })
+    }
+
+    /// The newest completed runs on this node, including runs whose xite was
+    /// never granted or has since been revoked. Completion order uses the row id.
+    pub fn activity_runs(&self, xite: Option<&str>) -> Result<Vec<(String, RunRecord)>> {
+        if let Some(xite) = xite {
+            identifier(xite)?;
+            return Ok(self.runs(xite)?.into_iter().map(|run| (xite.to_owned(), run)).collect());
+        }
+        let conn = crate::connect(&self.path)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS}, xite FROM runs ORDER BY id DESC LIMIT ?1"
+        ))?;
+        let mut rows = statement.query(params![MAX_RUNS])?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next()? {
+            runs.push((row.get("xite")?, run_row(row)?));
+        }
+        Ok(runs)
     }
 
     /// The xite's retained runs, newest first (by insertion order, which is

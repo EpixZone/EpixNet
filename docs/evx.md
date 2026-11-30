@@ -30,6 +30,40 @@ Compiler-free Pulley and mobile limits are described in
 [`evx-mobile.md`](evx-mobile.md). Workspace read provenance and explicit
 recovery are described in [`evx-workspace-provenance.md`](evx-workspace-provenance.md).
 
+## Operator console
+
+Pull down the fix icon, or focus it and press the down arrow. Open **EVX** and choose
+**This xite** to review its signed programs and schedules, enable EVX, pause or resume a job,
+or run it now. In **Resource limits**, compare the signed request, the current grant and the
+host ceiling. Enter a new workspace quota in MiB and select **Save limits**. **Use signed
+defaults** loads the defaults into the editor for review before saving.
+
+Choose **All xites** to inspect active, queued, scheduled and recent runs on this node.
+Selecting a completed run shows its outcome, timing, resource measurements and message.
+The **Logs** tab shows the node log. Select an entry to read or copy its original text.
+
+The local wrapper and operator socket can read `evxActivity {}` for node-wide activity or pass
+`{"xite":"<address>"}` for a single xite. Each of the four lists returns up to 50 records after
+filtering. `running` follows a request from acquiring its xite's execution lock through host-side
+effects and completion. `queued` lists requests waiting for that lock. `scheduled` lists jobs of
+enabled background grants in due order. `runs` lists retained completions newest first, including
+host status and error messages. Times are Unix seconds. The current xite's detailed job status
+also remains available through `evxStatus`.
+
+`evxWorkspaceUsage` accepts the same optional xite parameter and defaults to the bound xite.
+It reports the bytes and entries in the persistent EVX workspace, the current enabled grant's
+storage limit, and the host ceiling. A missing workspace reports zero. A missing, expired or
+revoked grant has a null limit. Usage fields are null when the workspace cannot be measured safely,
+including an assigned Apple XPC workspace whose guest files are owned by its scoped file service.
+Both commands work with EVX execution disabled. Pages and shared-gateway visitors cannot access
+them. The operator socket may select another xite. A quota editor may pass both
+`expected_generation` and `expected_limits_generation` to `evxSetLimits` to reject a save if
+another operator has replaced the grant or changed the limits since the editor loaded them.
+For persistent grants, the operator can increase the workspace quota above the publisher's request
+up to the host ceiling. Lowering it preserves stored files. A staged replacement needs room for
+both the existing file and the new bytes until commit. An allow-once token uses the program's
+signed limits, clamped to the host ceiling.
+
 ## Crates
 
 | Crate | Role | Trust |

@@ -938,3 +938,40 @@ fn unknown_fields_are_refused_when_decoding_grants_and_runs() {
     run_json["exit_code"] = json!(0);
     assert!(serde_json::from_value::<RunRecord>(run_json).is_err());
 }
+
+#[test]
+fn activity_runs_are_bounded_across_xites_and_keep_completion_order() {
+    let f = fixture();
+    for i in 0..(MAX_RUNS + 3) {
+        let xite = if i % 2 == 0 { "first" } else { "second" };
+        // A backwards wall clock must not reorder actual completions.
+        f.state.record_run(xite, &run("main", ISSUED - i)).unwrap();
+    }
+    let rows = f.state.activity_runs(None).unwrap();
+    assert_eq!(rows.len(), MAX_RUNS as usize);
+    assert_eq!(rows[0].0, "first");
+    assert_eq!(rows[0].1.started_unix, ISSUED - MAX_RUNS - 2);
+    assert_eq!(rows[1].0, "second");
+    assert_eq!(rows.last().unwrap().1.started_unix, ISSUED - 3);
+    let scoped = f.state.activity_runs(Some("second")).unwrap();
+    assert!(scoped.iter().all(|(xite, _)| xite == "second"));
+    assert_eq!(scoped.last().unwrap().1.started_unix, ISSUED - 1);
+}
+
+#[test]
+fn stale_activity_editor_cannot_overwrite_newer_limits_or_replacement_consent() {
+    let f = fixture();
+    let xite = "sample";
+    let grant = grant(xite);
+    let first = f.state.set_xite_grant(&grant).unwrap();
+    let expected = Some((first.generation, first.limits_generation));
+    let mut edited = grant.limits.clone();
+    edited.storage_bytes += 100;
+    let saved = f.state.set_xite_limits_if_current(xite, &edited, expected).unwrap();
+    assert!(f.state.set_xite_limits_if_current(xite, &grant.limits, expected).is_err());
+    assert_eq!(f.state.xite_grant(xite).unwrap().unwrap().0.limits, edited);
+    f.state.revoke_xite(xite).unwrap();
+    f.state.set_xite_grant(&grant).unwrap();
+    assert!(f.state.set_xite_limits_if_current(xite, &edited, Some((saved.generation, saved.limits_generation))).is_err());
+    assert_eq!(f.state.xite_grant(xite).unwrap().unwrap().0.limits, grant.limits);
+}

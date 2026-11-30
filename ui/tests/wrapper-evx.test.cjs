@@ -903,3 +903,18 @@ test("tracker publication sends precisely the signing identity shown for enable 
     assert.equal(commands[1].params.shown.tracker_signer, payload.tracker_signer);
   }
 });
+
+test("Console consent and revoke callbacks stay in trusted chrome", () => {
+  const { instance, dialogs, commands, replies } = wrapper({}, { evxRevoke: () => ({ revoked:true }) });
+  const results = [];
+  instance.actionEvxRequest({cmd:"evxRequest",params:{program:"presence"}}, result => results.push(result));
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+  dialogs[0].cb("once");
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect","evxGrant","evxRunOnce"]);
+  assert.equal(results[0].granted,true);
+  assert.equal(results[0].token,undefined);
+  instance.actionEvxManage({cmd:"evxRequestRevoke",params:{}}, result => results.push(result));
+  dialogs[1].cb("revoke");
+  assert.deepEqual(plain(results[1]), {revoked:true});
+  assert.deepEqual(replies, []);
+});

@@ -113,11 +113,11 @@ impl Drop for TestRoot {
 }
 
 async fn fixture(with_job: bool, scheduler: bool) -> (TestRoot, Arc<AppState>, Arc<EvxService>, String) {
-    fixture_with_program(with_job, scheduler, READY_THEN_SPIN, "game.score.get").await
+    fixture_with_program(with_job, scheduler, READY_THEN_SPIN, "game.score.get", None).await
 }
 
 async fn fixture_with_program(
-    with_job: bool, scheduler: bool, program: &str, capability: &str,
+    with_job: bool, scheduler: bool, program: &str, capability: &str, requested_storage: Option<u64>,
 ) -> (TestRoot, Arc<AppState>, Arc<EvxService>, String) {
     let worker = worker_binary();
     let dir = tempfile::tempdir().unwrap();
@@ -145,6 +145,9 @@ async fn fixture_with_program(
             "max_concurrency": 1
         } } }
     });
+    if let Some(bytes) = requested_storage {
+        content["evx"]["programs"]["calc"]["limits"]["storage_bytes"] = json!(bytes);
+    }
     if capability == "trackers.refresh" && with_job {
         install_tracker_fixture(&app, &storage, &mut content, &key);
     }
@@ -167,6 +170,44 @@ async fn fixture_with_program(
     }).await.unwrap();
 
     (TestRoot(dir), app, service, xite)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_quota_editor_changes_real_guest_write_capacity_above_and_below_request() {
+    let request = r#"{"op":"workspace.write","path":"data","text":"abcdefgh"}"#;
+    let literal: String = request.bytes().map(|byte| format!(r"\{byte:02x}")).collect();
+    let guest = format!(r#"(module
+        (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "{literal}")
+        (func (export "run") (result i32)
+            (call $call (i32.const 0) (i32.const {}) (i32.const 4096) (i32.const 4096))))"#, request.len());
+    let (_dir, app, service, xite) = fixture_with_program(false, false, &guest, "workspace.write", Some(4)).await;
+    let file = service.workspace_dir(&xite).join("data");
+    let request = || service.run_once(&app, &xite, "calc", None);
+    let check_denied = |result: &serde_json::Value| {
+        let response = &result["responses"][0];
+        assert_eq!(response["ok"], false, "{result}");
+        assert!(response["error"].as_str().is_some_and(|s| s.contains("quota")), "{result}");
+    };
+    check_denied(&request().await.unwrap());
+    assert!(!file.exists());
+    let (grant, generation) = service.durable().xite_grant(&xite).unwrap().unwrap();
+    assert_eq!(grant.limits.storage_bytes, 4);
+    let mut limits = grant.limits;
+    limits.storage_bytes = 32;
+    service.set_limits_if_current(&app, &xite, &limits, Some((generation.generation, generation.limits_generation))).await.unwrap();
+    let allowed = request().await.unwrap();
+    assert_eq!(allowed["responses"][0], json!({"ok":true,"bytes":8}), "{allowed}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"abcdefgh");
+    assert_eq!(service.workspace_usage(&xite).unwrap()["used_bytes"], 8);
+    limits.storage_bytes = 2;
+    service.set_limits(&app, &xite, &limits).await.unwrap();
+    check_denied(&request().await.unwrap());
+    let usage = service.workspace_usage(&xite).unwrap();
+    assert_eq!(usage["limit_bytes"], 2);
+    assert_eq!(usage["used_bytes"], 8);
+    assert_eq!(std::fs::read(&file).unwrap(), b"abcdefgh");
 }
 
 const TRACKER_REQUEST: &str = r#"(module
@@ -234,7 +275,7 @@ fn install_tracker_fixture(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daily_tracker_job_publishes_a_signed_user_list_without_a_browser() {
     let (dir, app, service, xite) =
-        fixture_with_program(true, true, TRACKER_REQUEST, "trackers.refresh").await;
+        fixture_with_program(true, true, TRACKER_REQUEST, "trackers.refresh", None).await;
     let auth = app.user_auth_address(&xite).await.unwrap();
     let storage = XiteStorage::new(dir.0.path().join("data").join(&xite));
     let root = storage.read("content.json").unwrap();
@@ -288,7 +329,7 @@ async fn daily_tracker_job_publishes_a_signed_user_list_without_a_browser() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
     for revoke in [true, false] {
-        let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh").await;
+        let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh", None).await;
         let state = Arc::clone(&service);
         let target = xite.clone();
         service.before_run_classification.lock().unwrap().replace(Box::new(move |_, result| {
@@ -311,7 +352,7 @@ async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tracker_grants_and_once_tokens_bind_the_selected_identity() {
-    let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh").await;
+    let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh", None).await;
     let first = service.inspect(&app, &xite).await.unwrap();
     let shown = Shown::of(&first);
     let request = || GrantRequest {
