@@ -190,10 +190,118 @@ fn directory(path: &Path, required: bool) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_channel_framework(resources: &Path) -> Result<bool, String> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+fn channel_slice_hash(slice: &[u8], arch: &object::macho::FatArch32) -> Option<String> {
+    use object::macho::{self, LinkeditDataCommand, MachHeader64, SegmentCommand64};
+    use object::read::macho::{FatArch, MachHeader, Segment};
+    use object::LittleEndian as Le;
+    use std::mem::{offset_of, size_of};
 
+    let header = MachHeader64::<Le>::parse(slice, 0).ok()?;
+    let endian = header.endian().ok()?;
+    if header.cputype(endian) != arch.cputype()
+        || header.cpusubtype(endian) != arch.cpusubtype()
+        || header.filetype(endian) != macho::MH_DYLIB
+    {
+        return None;
+    }
+
+    let mut commands = header.load_commands(endian, slice, 0).ok()?;
+    let mut linkedit = None;
+    let mut signature = None;
+    while let Some(command) = commands.next().ok()? {
+        let offset = command.offset() as usize;
+        if command.cmd() == macho::LC_CODE_SIGNATURE {
+            let data = command.data::<LinkeditDataCommand<Le>>().ok()?;
+            if command.cmdsize() as usize != size_of::<LinkeditDataCommand<Le>>()
+                || offset + command.cmdsize() as usize
+                    != size_of::<MachHeader64<Le>>() + header.sizeofcmds(endian) as usize
+            {
+                return None;
+            }
+            signature = Some((offset, data));
+        } else if let Some((segment, _)) = command.segment_64().ok()? {
+            if segment.name() == b"__LINKEDIT" {
+                if linkedit.is_some() {
+                    return None;
+                }
+                linkedit = Some((offset, segment));
+            }
+        }
+    }
+
+    let (segment_offset, segment) = linkedit?;
+    let (file_offset, file_size) = segment.file_range(endian);
+    if file_offset.checked_add(file_size)? != slice.len() as u64
+        || segment.vmsize.get(endian) < file_size
+    {
+        return None;
+    }
+
+    let mut payload = if let Some((offset, data)) = signature {
+        let start = data.dataoff.get(endian) as usize;
+        let size = data.datasize.get(endian) as usize;
+        if size == 0 || start < file_offset as usize || start.checked_add(size)? != slice.len() {
+            return None;
+        }
+        let mut payload = slice.get(..start)?.to_vec();
+        let command_size = size_of::<LinkeditDataCommand<Le>>();
+        payload.get_mut(offset..offset + command_size)?.fill(0);
+        let ncmds = offset_of!(MachHeader64<Le>, ncmds);
+        let sizeofcmds = offset_of!(MachHeader64<Le>, sizeofcmds);
+        payload[ncmds..ncmds + 4].copy_from_slice(&(header.ncmds(endian) - 1).to_le_bytes());
+        payload[sizeofcmds..sizeofcmds + 4]
+            .copy_from_slice(&(header.sizeofcmds(endian) - command_size as u32).to_le_bytes());
+        payload
+    } else {
+        slice.to_vec()
+    };
+
+    // Signing adjusts both sizes to account for the signature in __LINKEDIT.
+    // Hash the remaining load commands and data, excluding alignment padding.
+    for field in [
+        offset_of!(SegmentCommand64<Le>, vmsize),
+        offset_of!(SegmentCommand64<Le>, filesize),
+    ] {
+        let offset = segment_offset + field;
+        payload.get_mut(offset..offset + 8)?.fill(0);
+    }
+    let end = payload.iter().rposition(|&byte| byte != 0)? + 1;
+    Some(sha256(&payload[..end]))
+}
+
+#[cfg(target_os = "macos")]
+fn trusted_channel_framework(bytes: &[u8]) -> bool {
+    use object::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
+    use object::read::macho::{FatArch, MachOFatFile32};
+
+    // Reviewed Firefox ESR 153.7.0 ChannelPrefsGetChannel returns "esr" on
+    // both architectures. Update these hashes when Mozilla changes the payload.
+    const EXPECTED: [(object::macho::CpuType, &str); 2] = [
+        (
+            CPU_TYPE_X86_64,
+            "c425a0e99647734d7bd9bd34f3805fa735a6d9c91295f6662a026d379c8f2283",
+        ),
+        (
+            CPU_TYPE_ARM64,
+            "a7c6b332bbc1770108201f1dcc0d14da0375cb69c4f993a30e64146fe4d7a450",
+        ),
+    ];
+    let Ok(fat) = MachOFatFile32::parse(bytes) else {
+        return false;
+    };
+    fat.arches().len() == EXPECTED.len()
+        && EXPECTED.into_iter().all(|(cpu, hash)| {
+            fat.arches()
+                .iter()
+                .find(|arch| arch.cputype() == cpu)
+                .and_then(|arch| channel_slice_hash(arch.data(bytes).ok()?, arch))
+                .as_deref()
+                == Some(hash)
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn check_channel_framework(resources: &Path) -> Result<bool, String> {
     let frameworks = resources
         .parent()
         .ok_or("Firefox has no Contents directory.")?
@@ -212,29 +320,8 @@ fn check_channel_framework(resources: &Path) -> Result<bool, String> {
     if !metadata.is_file() {
         return Err("Firefox channel framework executable must be a regular file.".into());
     }
-    const LIMIT: u64 = 1024 * 1024;
-    let bytes = read_regular(&executable, LIMIT)?;
-    let temp = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(|_| "Could not create a private Firefox channel verification directory.")?;
-    let copy = temp.path().join("ChannelPrefs");
-    std::fs::write(&copy, bytes).map_err(|_| "Could not copy the Firefox channel framework.")?;
-    let status = Command::new("/usr/bin/codesign")
-        .arg("--remove-signature")
-        .arg(&copy)
-        .env_remove("CODESIGN_ALLOCATE")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|_| "Could not run codesign to inspect the Firefox channel framework.")?;
-    // Firefox ESR 153.7.0 universal ChannelPrefsGetChannel returns "esr" on both
-    // architectures. Review and update the unsigned hash when Mozilla changes it.
-    // The release packager re-signs Firefox, so compare only the normalized copy.
-    const ESR_FRAMEWORK_SHA256: &str =
-        "686137726452b943e51983ecc2c16ebb6c93711d8f98b450b73232374ab1c41a";
-    if !status.success() || sha256(&read_regular(&copy, LIMIT)?) != ESR_FRAMEWORK_SHA256 {
+    let bytes = read_regular(&executable, 1024 * 1024)?;
+    if !trusted_channel_framework(&bytes) {
         return Err("Unrecognized Firefox ESR channel framework.".into());
     }
     Ok(true)
@@ -460,6 +547,8 @@ mod tests {
     #[test]
     #[ignore = "requires EPIX_TEST_FIREFOX pointing to a packaged Firefox executable"]
     fn packaged_macos_esr_survives_resigning() {
+        use object::read::macho::{FatArch, MachOFatFile32};
+
         let firefox =
             PathBuf::from(std::env::var_os("EPIX_TEST_FIREFOX").expect("Set EPIX_TEST_FIREFOX"));
         let root = resources(&firefox).unwrap();
@@ -478,6 +567,8 @@ mod tests {
             assert!(std::process::Command::new("/usr/bin/codesign")
                 .args([
                     "--force",
+                    "--options",
+                    "runtime",
                     "--sign",
                     "-",
                     "--identifier",
@@ -489,17 +580,23 @@ mod tests {
                 .success());
         };
         resign();
-        let mut changed = std::fs::read(&copy).unwrap();
-        assert_ne!(changed, signed);
+        let resigned = std::fs::read(&copy).unwrap();
+        assert_ne!(resigned, signed);
         check_firefox_resources(&copy_firefox).unwrap();
-        let channel = changed
-            .windows(4)
-            .position(|s| s == b"esr\0")
-            .expect("ESR channel literal");
-        changed[channel] = b'x';
-        std::fs::write(&copy, changed).unwrap();
-        resign();
-        assert!(check_firefox_resources(&copy_firefox).is_err());
+        let fat = MachOFatFile32::parse(resigned.as_slice()).unwrap();
+        for arch in fat.arches() {
+            let channel = arch
+                .data(resigned.as_slice())
+                .unwrap()
+                .windows(4)
+                .position(|s| s == b"esr\0")
+                .expect("ESR channel literal");
+            let mut changed = resigned.clone();
+            changed[arch.offset() as usize + channel] = b'x';
+            std::fs::write(&copy, changed).unwrap();
+            resign();
+            assert!(check_firefox_resources(&copy_firefox).is_err());
+        }
         assert_eq!(std::fs::read(original).unwrap(), signed);
     }
 
