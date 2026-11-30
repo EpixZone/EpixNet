@@ -34,6 +34,8 @@ use epix_ui::state::{
 use epix_ui::AppState;
 
 mod incoming_session;
+#[cfg(test)]
+mod peer_fallback_tests;
 use incoming_session::IncomingSession;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
@@ -3876,7 +3878,7 @@ impl RuntimeEdxFetcher {
             files.into_iter().partition(|r| r.size > 0 && r.size <= cap);
         if !small.is_empty() {
             let lacking = self
-                .get_many_pass(address, store, &session.peers(), small, progress, batch, now)
+                .get_many_pass(address, store, session, small, progress, batch, now)
                 .await;
             remaining.extend(lacking);
         }
@@ -3939,8 +3941,8 @@ impl RuntimeEdxFetcher {
     /// The ids are DEALT across the links and pulled from all of them at once,
     /// so a batch downloads from the whole session in parallel rather than
     /// draining one peer end to end - and the loading screen can name how many
-    /// peers it is drawing from. Whatever the link that drew it could not serve
-    /// is swept across the others afterwards.
+    /// peers it is drawing from. Each share retries its missing objects on
+    /// other links as soon as its peer reports a miss or stops making progress.
     ///
     /// The materialize runs CONCURRENTLY with the round trips, fed by the
     /// per-object hook: a GetMany batch is a whole xite's small files, so
@@ -3953,7 +3955,7 @@ impl RuntimeEdxFetcher {
         &self,
         address: &str,
         store: &Arc<Store>,
-        session: &[SessionPeer],
+        session: &Session,
         small: Vec<Res>,
         progress: &BatchProgress,
         batch: &mut EdxBatch,
@@ -3965,8 +3967,7 @@ impl RuntimeEdxFetcher {
             // Owned by this block, so it drops when the round trips end and the
             // drain below sees the channel close.
             let tx = tx;
-            deal_get_many(session, &ids, store, address, progress, now, &tx).await;
-            sweep_get_many(session, &ids, store, address, progress, now, &tx).await;
+            fetch_many_from_session(session, &ids, store, address, progress, now, &tx).await;
         };
         let mut done: HashSet<usize> = HashSet::new();
         let drain = async {
@@ -4100,41 +4101,31 @@ impl RuntimeEdxFetcher {
         if store.is_complete(id).unwrap_or(false) {
             return true;
         }
-        let snapshot = session.peers();
-        let mut handles: Vec<PeerHandle> = Vec::new();
-        let mut node_pks: HashMap<String, Vec<u8>> = HashMap::new();
-        for p in &snapshot {
-            if let Some(reg) = &p.reg {
-                reg.note_cmd_sent("GetBitfield", None);
+        let Ok(needed) = needed_groups(store, id, size) else { return false };
+        let node_pks = Arc::new(Mutex::new(HashMap::new()));
+        let (join_tx, mut joiners) = tokio::sync::mpsc::unbounded_channel();
+        spawn_session_link_feed(session.clone(), id, size, node_pks.clone(), join_tx);
+        let first = loop {
+            let Some(peer) = joiners.recv().await else {
+                return store.is_complete(id).unwrap_or(false);
+            };
+            let advertised = peer.bits.ranges();
+            if needed.ranges().iter().any(|range| {
+                let index = advertised.partition_point(|held| held.end <= range.start);
+                advertised.get(index).is_some_and(|held| held.start < range.end)
+            }) {
+                break peer;
             }
-            if let Ok(Ok((_sz, bits))) =
-                tokio::time::timeout(EDX_FETCH_TIMEOUT, epix_edx::fetch::fetch_bitfield(&p.conn, id))
-                    .await
-            {
-                node_pks.insert(p.label.clone(), p.node_pk.clone());
-                handles.push(PeerHandle {
-                    conn: p.conn.clone(),
-                    class: p.class,
-                    bits,
-                    label: p.label.clone(),
-                });
-            }
-        }
-        if handles.is_empty() {
-            return false;
-        }
-        // Reserve only now that a session peer holds it, and drop the record
-        // again if nothing lands (see `ObjClaim`).
+        };
+        // Reserve only after a peer advertises missing groups. Re-read the
+        // store under the claim in case another transfer made progress.
         let Ok(_claim) = self.claim_object(store, id, Ns::Plain, size, now) else {
             return false;
         };
         let Ok(needed) = needed_groups(store, id, size) else { return false };
         let mut swarm =
             Swarm::new(store.clone(), id, size).with_observer(self.xfer.scope(id, address));
-        let node_pks = Arc::new(Mutex::new(node_pks));
-        let (join_tx, joiners) = tokio::sync::mpsc::unbounded_channel();
-        spawn_session_link_feed(session.clone(), snapshot.len(), id, node_pks.clone(), join_tx);
-        if let Ok(report) = swarm.fetch_growable(&needed, handles, joiners, deadline, now).await {
+        if let Ok(report) = swarm.fetch_growable(&needed, vec![first], joiners, deadline, now).await {
             for (label, _) in report.by_peer.iter().filter(|(_, groups)| **groups > 0) {
                 BatchProgress::note_peer(serving, label);
             }
@@ -4826,39 +4817,51 @@ impl Session {
     }
 }
 
-/// Turn session links that finish dialing while one file's swarm runs into
-/// joiners for it: fetch the newcomer's bitfield for this object and hand
-/// the handle to the fetch. The first `staffed` links are the fetch's entry
-/// set. Ends when the session stops growing (dialing settled) or the fetch
-/// returns (the send fails); dropping `join_tx` then tells the fetch no
-/// more are coming.
+/// Probe each session link once as it becomes available. A quiet link
+/// cannot hold up another peer's bitfield. Dropping the receiving fetch
+/// cancels pending probes, including any wait for the session to grow.
 fn spawn_session_link_feed(
     session: Session,
-    mut staffed: usize,
     id: ObjId,
+    size: u64,
     node_pks: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     join_tx: tokio::sync::mpsc::UnboundedSender<PeerHandle>,
 ) {
     tokio::spawn(async move {
-        while session.grows_past(staffed).await {
-            for p in session.peers().into_iter().skip(staffed) {
-                staffed += 1;
-                if let Some(reg) = &p.reg {
-                    reg.note_cmd_sent("GetBitfield", None);
+        let mut staffed = 0;
+        let mut dialing = true;
+        let mut probes = tokio::task::JoinSet::new();
+        while dialing || !probes.is_empty() {
+            tokio::select! {
+                _ = join_tx.closed() => return,
+                grew = session.grows_past(staffed), if dialing => {
+                    dialing = grew;
+                    for peer in session.peers().into_iter().skip(staffed) {
+                        staffed += 1;
+                        probes.spawn(async move {
+                            if let Some(reg) = &peer.reg {
+                                reg.note_cmd_sent("GetBitfield", None);
+                            }
+                            let (length, bits) = tokio::time::timeout(
+                                EDX_FETCH_TIMEOUT, epix_edx::fetch::fetch_bitfield(&peer.conn, id),
+                            ).await.ok()?.ok()?;
+                            if length != size || bits.is_empty() {
+                                return None;
+                            }
+                            let handle = PeerHandle {
+                                conn: peer.conn, class: peer.class, bits, label: peer.label,
+                            };
+                            Some((handle, peer.node_pk))
+                        });
+                    }
                 }
-                let Ok(Ok((_sz, bits))) = tokio::time::timeout(
-                    EDX_FETCH_TIMEOUT,
-                    epix_edx::fetch::fetch_bitfield(&p.conn, id),
-                )
-                .await
-                else {
-                    continue;
-                };
-                node_pks.lock().expect("node pks").insert(p.label.clone(), p.node_pk.clone());
-                let handle =
-                    PeerHandle { conn: p.conn, class: p.class, bits, label: p.label };
-                if join_tx.send(handle).is_err() {
-                    return; // the fetch is over
+                result = probes.join_next(), if !probes.is_empty() => {
+                    if let Some(Ok(Some((handle, pk)))) = result {
+                        node_pks.lock().expect("node pks").insert(handle.label.clone(), pk);
+                        if join_tx.send(handle).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -4886,30 +4889,10 @@ fn dedup_obj_ids(small: &[Res]) -> (Vec<ObjId>, HashMap<ObjId, Vec<usize>>) {
     (ids, by_id)
 }
 
-/// GetMany `ids` over one link, chunked to the wire limit. `landed` fires per
-/// object as its bytes verify into the store.
-async fn pull_many_chunks(
-    conn: &Conn,
-    store: &Arc<Store>,
-    ids: &[ObjId],
-    now: u64,
-    landed: &(dyn Fn(ObjId) + Send + Sync),
-) {
-    for chunk in ids.chunks(epix_edx::server::MAX_MANY_ITEMS) {
-        let _ = tokio::time::timeout(
-            EDX_FETCH_TIMEOUT,
-            epix_edx::fetch::fetch_many(conn, store, chunk, now, Some(landed)),
-        )
-        .await;
-    }
-}
-
-/// Round 1 of a GetMany pass: deal the ids round-robin over the links and pull
-/// them all at once. Interleaved, not sliced in blocks, so the head of the
-/// caller's order - the newest posts, the first-paint shell - goes out to every
-/// link immediately instead of queueing behind one peer's whole share.
-async fn deal_get_many(
-    session: &[SessionPeer],
+/// Start each link on its share of the batch. A slow or missing share can
+/// try other links independently of peers that are still delivering theirs.
+async fn fetch_many_from_session(
+    session: &Session,
     ids: &[ObjId],
     store: &Arc<Store>,
     address: &str,
@@ -4917,65 +4900,103 @@ async fn deal_get_many(
     now: u64,
     tx: &tokio::sync::mpsc::UnboundedSender<ObjId>,
 ) {
-    let mut round = tokio::task::JoinSet::new();
-    for (i, peer) in session.iter().enumerate() {
-        let mine: Vec<ObjId> = ids
-            .iter()
-            .skip(i)
-            .step_by(session.len())
-            .copied()
-            .filter(|id| !store.is_complete(*id).unwrap_or(false))
-            .collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let (conn, reg) = (peer.conn.clone(), peer.reg.clone());
-        let (label, serving) = (peer.label.clone(), progress.serving.clone());
-        let (store, tx) = (store.clone(), tx.clone());
-        let address = address.to_string();
-        round.spawn(async move {
-            let landed = move |id: ObjId| {
-                BatchProgress::note_peer(&serving, &label);
-                let _ = tx.send(id);
-            };
-            if let Some(reg) = &reg {
-                reg.note_cmd_sent("GetMany", Some(&address));
+    let width = session.len();
+    let mut workers = tokio::task::JoinSet::new();
+    for first in 0..width.min(ids.len()) {
+        let mine: Vec<_> = ids.iter().skip(first).step_by(width).copied().collect();
+        let (session, store, tx) = (session.clone(), store.clone(), tx.clone());
+        let serving = progress.serving.clone();
+        let address = address.to_owned();
+        workers.spawn(async move {
+            for chunk in mine.chunks(epix_edx::server::MAX_MANY_ITEMS) {
+                pull_many_with_fallback(
+                    &session, first, chunk, &store, &address, &serving, now, &tx,
+                )
+                .await;
             }
-            pull_many_chunks(&conn, &store, &mine, now, &landed).await;
         });
     }
-    while round.join_next().await.is_some() {}
+    while workers.join_next().await.is_some() {}
 }
 
-/// Round 2 of a GetMany pass: whatever the link that drew it could not serve,
-/// asked of each link in turn - a peer that was dealt none of an object may
-/// still hold it.
-async fn sweep_get_many(
-    session: &[SessionPeer],
+/// An explicit miss releases the remaining IDs to another peer immediately.
+/// A quiet request gets one overlapping alternative after this idle period.
+/// The original stays live until the verified objects arrive or it times out.
+const GET_MANY_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_many_with_fallback(
+    session: &Session,
+    first: usize,
     ids: &[ObjId],
     store: &Arc<Store>,
     address: &str,
-    progress: &BatchProgress,
+    serving: &Arc<Mutex<HashSet<String>>>,
     now: u64,
     tx: &tokio::sync::mpsc::UnboundedSender<ObjId>,
 ) {
-    for peer in session {
-        let want: Vec<ObjId> = ids
-            .iter()
-            .copied()
-            .filter(|id| !store.is_complete(*id).unwrap_or(false))
-            .collect();
-        if want.is_empty() {
-            break;
+    let mut missing: HashSet<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| !store.is_complete(*id).unwrap_or(false))
+        .collect();
+    let mut peers = std::collections::VecDeque::from(session.peers());
+    let mut known = peers.len();
+    peers.rotate_left(first);
+    let mut dialing = true;
+    let mut try_next = true;
+    let mut requests = tokio::task::JoinSet::new();
+    let (landed, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+
+    while !missing.is_empty() {
+        if try_next && requests.len() < 2 {
+            if let Some(peer) = peers.pop_front() {
+                // Keep the caller's download order, including on a partial reply.
+                let want: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| missing.contains(id))
+                    .collect();
+                let (store, landed) = (store.clone(), landed.clone());
+                if let Some(reg) = &peer.reg {
+                    reg.note_cmd_sent("GetMany", Some(address));
+                }
+                requests.spawn(async move {
+                    let record = |id| {
+                        let _ = landed.send((id, peer.label.clone()));
+                    };
+                    let _ = tokio::time::timeout(
+                        EDX_FETCH_TIMEOUT,
+                        epix_edx::fetch::fetch_many(&peer.conn, &store, &want, now, Some(&record)),
+                    )
+                    .await;
+                });
+                try_next = false;
+            } else if requests.is_empty() && !dialing {
+                break;
+            }
         }
-        let landed = |id: ObjId| {
-            BatchProgress::note_peer(&progress.serving, &peer.label);
-            let _ = tx.send(id);
-        };
-        if let Some(reg) = &peer.reg {
-            reg.note_cmd_sent("GetMany", Some(address));
+        tokio::select! {
+            // Drain verified progress before acting on the end of that reply.
+            biased;
+            Some((id, label)) = arrivals.recv() => {
+                if missing.remove(&id) {
+                    BatchProgress::note_peer(serving, &label);
+                    let _ = tx.send(id);
+                }
+            }
+            Some(_) = requests.join_next(), if !requests.is_empty() => try_next = true,
+            grew = session.grows_past(known), if try_next && peers.is_empty() && dialing => {
+                dialing = grew;
+                if grew {
+                    let links = session.peers();
+                    let previous = known;
+                    known = links.len();
+                    peers.extend(links.into_iter().skip(previous));
+                }
+            }
+            _ = tokio::time::sleep(GET_MANY_IDLE), if !try_next && requests.len() == 1 => try_next = true,
         }
-        pull_many_chunks(&peer.conn, store, &want, now, &landed).await;
     }
 }
 

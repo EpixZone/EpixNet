@@ -1142,6 +1142,8 @@ fn saturating_size_total(sizes: impl IntoIterator<Item = i64>) -> i64 {
 type CloneFileProgress = Arc<dyn Fn(&str, usize) + Send + Sync>;
 
 #[cfg(test)]
+mod child_peer_fallback_tests;
+#[cfg(test)]
 mod clone_discovery_tests;
 
 /// A discovery producer accounts for itself before spawning. Its drop guard
@@ -2842,20 +2844,14 @@ async fn sync_included_content(
     }
     let swarm = prioritize_child_peer(peers, live_peer.as_ref());
     let ordered = order_child_manifest_paths(paths, feed_order);
-    // Deterministic fast path: the live peer just answered listModified over
-    // a warm link and (as a full seeder) holds every manifest and object, so
-    // the whole pass rides that ONE link - no widen windows, no dials into
-    // junk swarm peers, no sweep across dead circuits. The variance between
-    // a 10-second and a 3-minute pass was exactly those extra dials. The
-    // full swarm is the fallback when the single peer serves nothing.
-    //
-    // Above SWARM_FANOUT_CHILDREN children the pass is bandwidth-bound, not
-    // dial-latency-bound, so the extra dials pay for themselves: spread the
-    // levels and the batch across the whole swarm instead.
+    // A warm listing peer can serve a small manifest walk on one link.
+    // Payloads may live elsewhere, even when that walk succeeds. Give those
+    // batches the whole ranked peer set so EDX can try other holders within
+    // this sync pass.
     const SWARM_FANOUT_CHILDREN: usize = 40;
     let single_live = live_peer.is_some() && ordered.len() <= SWARM_FANOUT_CHILDREN;
-    let peers = match &live_peer {
-        Some(live) if single_live => vec![live.clone()],
+    let manifest_peers = match &live_peer {
+        Some(peer) if single_live => std::slice::from_ref(peer),
         _ => {
             if live_peer.is_some() {
                 trace_clone!(
@@ -2865,7 +2861,7 @@ async fn sync_included_content(
                     swarm.len()
                 );
             }
-            swarm.clone()
+            &swarm
         }
     };
     prewarm_child_signers(&ordered, t0).await;
@@ -2877,7 +2873,7 @@ async fn sync_included_content(
         state.begin_child_sync(address).await;
     }
     let (child_files, arrived) =
-        sync_child_manifest_levels(xite, &peers, progress, address, ordered.clone(), t0).await;
+        sync_child_manifest_levels(xite, manifest_peers, progress, address, ordered.clone(), t0).await;
     let (mut child_files, arrived) = if arrived.is_empty()
         && child_files.is_empty()
         && single_live
@@ -2911,7 +2907,7 @@ async fn sync_included_content(
     if arrived.is_empty() {
         if tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            fetch_changed_child_merges(progress, address, &arrived, &peers),
+            fetch_changed_child_merges(progress, address, &arrived, &swarm),
         )
         .await
         .is_err()
@@ -2924,7 +2920,7 @@ async fn sync_included_content(
         trace_clone!(t0, "merge sweep skipped, {} fresh manifest(s)", arrived.len());
     }
     let arrived =
-        sync_declared_child_data(xite, progress, address, &peers, child_files, arrived).await;
+        sync_declared_child_data(xite, progress, address, &swarm, child_files, arrived).await;
     if let Some(state) = progress {
         state.clear_bad_files(address, &arrived).await;
         let pruned = state.prune_verified_bad_files(address).await;
@@ -2933,7 +2929,7 @@ async fn sync_included_content(
         }
     }
     trace_clone!(t0, "declared data done");
-    sync_deferred_children(xite, progress, address, &peers, t0).await;
+    sync_deferred_children(xite, progress, address, &swarm, t0).await;
     if let Some(state) = progress {
         state.end_child_sync(address).await;
     }
