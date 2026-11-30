@@ -92,6 +92,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: packaging/macos/build-app.sh
+      - name: Verify the packaged browser and Dock icon
+        env:
+          EPIX_TEST_FIREFOX: ${{ github.workspace }}/dist/EpixNet.app/Contents/Resources/firefox/Firefox.app/Contents/MacOS/firefox
+        run: |
+          cargo test --release --locked -p epix-browser packaged_macos_esr_survives_resigning -- --ignored
+          swift packaging/macos/test-firefox-icon.swift dist/EpixNet.app dist/EpixNet.app/Contents/Resources/firefox/Firefox.app
 
       - name: Check the built binaries still run on macOS 11
         run: |

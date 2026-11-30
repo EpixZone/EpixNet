@@ -43,6 +43,12 @@ jobs:
           EPIX_MAKE_DMG: "1"
           EPIX_BUNDLE_FIREFOX: ${{ github.workspace }}/packaging/firefox-esr/Firefox.app
         run: packaging/macos/build-app.sh
+      - name: Verify the packaged browser and Dock icon
+        env:
+          EPIX_TEST_FIREFOX: ${{ github.workspace }}/dist/EpixNet.app/Contents/Resources/firefox/Firefox.app/Contents/MacOS/firefox
+        run: |
+          cargo test --release --locked -p epix-browser packaged_macos_esr_survives_resigning -- --ignored
+          swift packaging/macos/test-firefox-icon.swift dist/EpixNet.app dist/EpixNet.app/Contents/Resources/firefox/Firefox.app
       - name: Check the built binaries still run on macOS 11
         run: |
           for bin in target/release/epix-browser target/release/epix-nmh; do
