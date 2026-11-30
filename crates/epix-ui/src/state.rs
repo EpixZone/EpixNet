@@ -15076,6 +15076,16 @@ impl AppState {
         });
     }
 
+    /// [`Self::nudge_db_rebuild`] for whatever kind of database `address`
+    /// declares; nothing when it has no schema (no database will appear).
+    async fn nudge_db_rebuild_for(&self, address: &str) {
+        let merger = match self.xites.read().await.get(address).and_then(|xite| xite.db_schema.as_ref()) {
+            Some(schema) => schema.version == 3,
+            None => return,
+        };
+        self.nudge_db_rebuild(address, merger).await;
+    }
+
     /// The current query receipt for `address`, if it has a database.
     async fn current_receipt_for(&self, address: &str) -> Option<DbQueryReceipt> {
         self.xites
@@ -15304,9 +15314,14 @@ impl AppState {
                     // The database can be briefly absent mid-churn (a delete
                     // and redownload swapping the xite under the session).
                     // Keep waiting for a fresh handle inside the same budget.
+                    // Ask for the rebuild too: an epoch bump with no rebuild
+                    // behind it (EDX Store activation at boot invalidates every
+                    // warmed receipt at once) leaves no one else to make that
+                    // handle. The nudge is shared, so waiters ask only once.
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    if let Some(fresh) = self.current_receipt_for(address).await {
-                        receipt = fresh;
+                    match self.current_receipt_for(address).await {
+                        Some(fresh) => receipt = fresh,
+                        None => self.nudge_db_rebuild_for(address).await,
                     }
                 }
                 _ => return self.db_query_budget_exhausted(address).await,
@@ -49268,6 +49283,32 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["title"], "hello");
+    }
+
+    /// EDX Store activation bumps every xite's verified-index epoch while
+    /// boot queries hold receipts from the warm-up. Nothing else rebuilds
+    /// then, so a query left without a current receipt has to ask for the
+    /// rebuild itself; waiting for someone else stalled every dashboard feed
+    /// to its timeout on a cold start.
+    #[tokio::test(start_paused = true)]
+    async fn db_query_rebuilds_after_its_receipt_is_invalidated() {
+        let (_dir, state, merger) = merger_with_one_post().await;
+        let receipt = state.current_receipt_for(&merger).await.unwrap();
+        state.bump_verified_index_epoch(&merger);
+        assert!(
+            state.current_receipt_for(&merger).await.is_none(),
+            "the bump must leave the xite without a current receipt"
+        );
+        let started = tokio::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(60);
+        let rows = state
+            .db_query_with_receipt(&merger, "SELECT title FROM post", &Value::Null, receipt, deadline)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "hello");
+        let waited = started.elapsed();
+        assert!(waited < std::time::Duration::from_secs(5), "waited {waited:?} for a rebuild nobody asked for");
     }
 
     #[tokio::test]
