@@ -83,7 +83,7 @@ pub(crate) fn scan(base: &Path, now_ms: u64, published_ms: impl Fn(&[u8]) -> Opt
             let path = file.path();
             let Some(id) = path
                 .file_name()
-                .and_then(|n| n.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .and_then(|n| n.strip_prefix("routerInfo-"))
                 .and_then(|n| n.strip_suffix(".dat"))
                 .map(str::to_owned)
