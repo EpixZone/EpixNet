@@ -111,7 +111,7 @@ version = "0.10"
 features = ["zeroize"]
 
 [dependencies.curve25519-dalek]
-version = "4.1"
+version = "5.1"
 
 [dependencies.der-parser]
 version = "10"
@@ -128,7 +128,7 @@ features = ["full"]
 version = "0.10.0"
 
 [dependencies.ed25519-dalek]
-version = "2.2"
+version = "3.0"
 features = [
     "batch",
     "hazmat",
@@ -178,11 +178,16 @@ version = "0.10.0"
 [dependencies.sha2]
 version = "0.10.0"
 
+[dependencies.sha2_011]
+version = "0.11.1"
+package = "sha2"
+
 [dependencies.sha3]
 version = "0.10.6"
 
 [dependencies.signature]
 version = "2"
+features = ["std"]
 
 [dependencies.subtle]
 version = "2"
@@ -206,7 +211,7 @@ optional = true
 version = "0.1.0"
 
 [dependencies.x25519-dalek]
-version = "2.0.0"
+version = "3.0.0"
 features = ["static_secrets"]
 
 [dependencies.zeroize]

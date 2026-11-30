@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/BeechatNetworkSystemsLtd/Reticulum-rs",
   "revision": "dc4e03bb08a2069d03ba038bcc63eb9358201dd5",
-  "patch_sha256": "3a9895935e67cd626573b15e406653cfed06a42b7f91c0708debafb49cdf67c2",
+  "patch_sha256": "bd6fe40474a445bb375170fd1dc017cf473d1cf1335fdb60fbb63f07f800f586",
   "files": {
     "LICENSE": {
       "upstream_sha256": "3815a3099d9af387e0e0fa90de91e48b446d6da927596b9ffa86fbb87ba1018c",
@@ -37,7 +37,7 @@
     },
     "src/destination/link.rs": {
       "upstream_sha256": "d28ef8da0d57e0960e3dbb51cd1efeeaac58d8cc1d89d2471b95c6cdf3d630e2",
-      "vendored_sha256": "d28ef8da0d57e0960e3dbb51cd1efeeaac58d8cc1d89d2471b95c6cdf3d630e2"
+      "vendored_sha256": "65c6e60af169483831c1aeb1434442b838adf60a9e8e080e3cff009976b108e4"
     },
     "src/destination/link_map.rs": {
       "upstream_sha256": "dafa96fb3c676524c9f8e97475ccd58a3f17788b40e7e075afd019cdfe190766",
@@ -45,7 +45,7 @@
     },
     "src/destination.rs": {
       "upstream_sha256": "5d2f6b74b66a6c3da18096d756ed62538889a2e3a375ae5a1f177e8f358c147a",
-      "vendored_sha256": "5d2f6b74b66a6c3da18096d756ed62538889a2e3a375ae5a1f177e8f358c147a"
+      "vendored_sha256": "19afbc1b4cc6624f1cfac01fc3e60dbb8787fb073ac2e044dd54c948e1d8c485"
     },
     "src/error.rs": {
       "upstream_sha256": "be49ef6996568753d0d681b7e9dada70fe9541863015b5c1217438e5f11e2683",
@@ -57,7 +57,7 @@
     },
     "src/identity.rs": {
       "upstream_sha256": "7ff6ac56bb58d4484714902fffa27175de9007770832e2d3b729cdd6c504a18e",
-      "vendored_sha256": "294718edcf0e2aeb589d0bfb497182282d2b2ac6901c331dc6463439af0a9a32"
+      "vendored_sha256": "5cbd726096c639757e060f3f026c66223b7ae3a48207f6d8cf4da6c01eb17e9c"
     },
     "src/iface/hdlc.rs": {
       "upstream_sha256": "4685b345f18431584fb971357f990dad035d3bd49f3bc4f1550beac184487502",
@@ -73,11 +73,11 @@
     },
     "src/iface/tcp_client.rs": {
       "upstream_sha256": "e4a38f66ae49cd4dcd47886d95a5ad5d1c864789d4c8a5e934533da1dc4332b9",
-      "vendored_sha256": "e4a38f66ae49cd4dcd47886d95a5ad5d1c864789d4c8a5e934533da1dc4332b9"
+      "vendored_sha256": "94175b09835d29c0e095928998222a88bb1a44b5bd535edf10962df457711054"
     },
     "src/iface/tcp_server.rs": {
       "upstream_sha256": "6f69b8b4eb2303ff4f2f17ac07ad28a84519d0bb78653f624bfc3af63e2631fd",
-      "vendored_sha256": "6f69b8b4eb2303ff4f2f17ac07ad28a84519d0bb78653f624bfc3af63e2631fd"
+      "vendored_sha256": "66819e9d2395e3467ab53af1c0e53734feccba802975cca384f2fc8069226b76"
     },
     "src/iface/udp.rs": {
       "upstream_sha256": "44c70438fab66f5f576bd9ca3620005dbe20a3ab670ef27cabce8bc41f2c700d",
@@ -85,7 +85,7 @@
     },
     "src/iface.rs": {
       "upstream_sha256": "b708d9bd6ff10133d3ab1414e424ef490695959d5e7d5b79b096ee8f1d978ef8",
-      "vendored_sha256": "b708d9bd6ff10133d3ab1414e424ef490695959d5e7d5b79b096ee8f1d978ef8"
+      "vendored_sha256": "f1c6d97b527e5b9da694731a55a172faad8de3fc4deea805314da1f431ebae37"
     },
     "src/lib.rs": {
       "upstream_sha256": "d6fa4a39fe7dfd5f94d2c3a121c1c2ee6aad477ca6c9811c5df5458812227a00",
@@ -97,35 +97,38 @@
     },
     "src/serde.rs": {
       "upstream_sha256": "183f6c92a101b163e34df92679749a64dc9ca1b571f43f4b74fbb5160cc227dd",
-      "vendored_sha256": "183f6c92a101b163e34df92679749a64dc9ca1b571f43f4b74fbb5160cc227dd"
+      "vendored_sha256": "7ed70aed0602cbf7332e1433de1900e7afe3ced767f408c0cfd43dc2555d16e1"
     },
     "src/transport/announce_limits.rs": {
       "upstream_sha256": "04ad9e145af8a6877ad78f260a5328977ec5786b68ee01d9f38bf057361af8f3",
-      "vendored_sha256": "04ad9e145af8a6877ad78f260a5328977ec5786b68ee01d9f38bf057361af8f3"
+      "vendored_sha256": "ce83f3153ab2a86fac12ab508c4d230e62771018105e4706b42581b594b1061f"
     },
     "src/transport/announce_table.rs": {
       "upstream_sha256": "92cb1083a629624ed72abf7741a01c19be56e6d5b3c128f6c327574f9acaaa5a",
-      "vendored_sha256": "92cb1083a629624ed72abf7741a01c19be56e6d5b3c128f6c327574f9acaaa5a"
+      "vendored_sha256": "81e635464305fd68fadbec75819427b6705abf132d7582b079237c08bd74552c"
+    },
+    "src/transport/bounds_tests.rs": {
+      "vendored_sha256": "e293ca5842528f8ca0e42ccdc49315ab097be5a6eb01e7b7cbc80e7dc9c47857"
     },
     "src/transport/link_table.rs": {
       "upstream_sha256": "40d97efe6cc0ac804445bfc5135f843a4aab73d36f9e5349963b07e2c698910d",
-      "vendored_sha256": "40d97efe6cc0ac804445bfc5135f843a4aab73d36f9e5349963b07e2c698910d"
+      "vendored_sha256": "7f0cc2605f67c15e61665fb50b93214465224c57c87c1a6bddc95a631fb710fd"
     },
     "src/transport/packet_cache.rs": {
       "upstream_sha256": "9db11de4b420083c1635ba1d8f99865db57ccc401a4c78b0fd1db1e76b3546a2",
-      "vendored_sha256": "9db11de4b420083c1635ba1d8f99865db57ccc401a4c78b0fd1db1e76b3546a2"
+      "vendored_sha256": "3b2648b1e95636106f3988acb4e3c16e016c0b3bf561c2e818719bc43e4fc39c"
     },
     "src/transport/path_requests.rs": {
       "upstream_sha256": "75c0ad252448e9853310f283d57bd70d33e9090fb8f7646595acd9a9441e2574",
-      "vendored_sha256": "75c0ad252448e9853310f283d57bd70d33e9090fb8f7646595acd9a9441e2574"
+      "vendored_sha256": "0fcbc4c041a5b060b7be76d45bcd12d0cb25b9d140619f5f639d386bf18a3474"
     },
     "src/transport/path_table.rs": {
       "upstream_sha256": "6e1aeb55ee268ed4b5692995c1d26939ad91a66e9549ee066f21bd3d2a392062",
-      "vendored_sha256": "6e1aeb55ee268ed4b5692995c1d26939ad91a66e9549ee066f21bd3d2a392062"
+      "vendored_sha256": "0579136ac403d43b88137db1ca0a18c714dee9a271fb1478a3b5862a0fa907d1"
     },
     "src/transport.rs": {
       "upstream_sha256": "4c45e4a1a4359342d7abad071910391f3f5806ae95853d9e2e53d14100b3eef7",
-      "vendored_sha256": "96a30137ba2dfca76c60ab5dbdfa970f636085ef1ad968510e1c2d90975ac732"
+      "vendored_sha256": "dae7a0fc22ccb9b8e45de05ae9fb75c822ec47c2097eda6eb89a5a8fa64a924b"
     },
     "src/utils.rs": {
       "upstream_sha256": "d5ff9f79dbc856ec5434bab9c2b9040491e32a37b89a5716d9cf3f37bb6283db",

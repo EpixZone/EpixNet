@@ -477,6 +477,78 @@ index 2b68107..e6d1e18 100644
 +        );
 +    }
  }
+diff --git a/src/destination.rs b/src/destination.rs
+index 46a0f0d..ddee224 100644
+--- a/src/destination.rs
++++ b/src/destination.rs
+@@ -167,10 +167,11 @@ impl DestinationAnnounce {
+ 
+         identity.verify(signed_data.as_slice(), &signature)?;
+ 
+-        Ok((
+-            SingleOutputDestination::new(identity, DestinationName::new_from_hash_slice(name_hash)),
+-            app_data,
+-        ))
++        let output = SingleOutputDestination::new(identity, DestinationName::new_from_hash_slice(name_hash));
++        if output.desc.address_hash != packet.destination {
++            return Err(RnsError::IncorrectHash);
++        }
++        Ok((output, app_data))
+     }
+ }
+ 
+@@ -458,6 +459,13 @@ mod tests {
+             .announce(OsRng, None)
+             .expect("valid announce packet");
+ 
+-        DestinationAnnounce::validate(&announce).expect("valid announce");
++        let (accepted, _) = DestinationAnnounce::validate(&announce).expect("valid announce");
++        // Reticulum derives a destination from the first 10 name-hash bytes
++        // and the first 16 SHA-256 bytes of the complete public identity.
++        use sha2::{Digest, Sha256};
++        let public = [destination.desc.identity.public_key_bytes().as_slice(), destination.desc.identity.verifying_key_bytes().as_slice()].concat();
++        let identity_hash = Sha256::digest(&public);
++        let expected = Sha256::digest([destination.desc.name.as_name_hash_slice(), &identity_hash[..16]].concat());
++        assert_eq!(accepted.desc.address_hash.as_slice(), &expected[..16]);
+     }
+ }
+diff --git a/src/destination/link.rs b/src/destination/link.rs
+index 0b1c6b0..c3da3d5 100644
+--- a/src/destination/link.rs
++++ b/src/destination/link.rs
+@@ -12,7 +12,9 @@ use crate::{
+     buffer::OutputBuffer,
+     error::RnsError,
+     hash::{AddressHash, Hash, ADDRESS_HASH_SIZE, HASH_SIZE},
+-    identity::{DecryptIdentity, DerivedKey, EncryptIdentity, Identity, PrivateIdentity},
++    identity::{
++        DalekRng, DecryptIdentity, DerivedKey, EncryptIdentity, Identity, PrivateIdentity,
++    },
+     packet::{
+         DestinationType, Header, Packet, PacketContext, PacketDataBuffer, PacketType, PACKET_MDU,
+     },
+@@ -208,7 +210,7 @@ impl Link {
+         let mut link = Self {
+             id: link_id,
+             destination,
+-            priv_identity: PrivateIdentity::new(StaticSecret::random_from_rng(OsRng), signing_key),
++            priv_identity: PrivateIdentity::new(StaticSecret::random_from_rng(&mut DalekRng(OsRng)), signing_key),
+             peer_identity,
+             derived_key: DerivedKey::new_empty(),
+             status: LinkStatus::Pending,
+@@ -326,7 +328,11 @@ impl Link {
+                 let mut buffer = [0u8; PACKET_MDU];
+                 if let Ok(plain_text) = self.decrypt(packet.data.as_slice(), &mut buffer[..]) {
+                     if let Ok(rtt) = rmp::decode::read_f64(&mut &plain_text[..]) {
+-                        self.rtt = Duration::from_secs_f64(rtt);
++                        if let Ok(rtt) = Duration::try_from_secs_f64(rtt) {
++                            self.rtt = rtt;
++                        } else {
++                            log::warn!("link({}): ignoring invalid rtt", self.id);
++                        }
+                     } else {
+                         log::error!("link({}): failed to decode rtt", self.id);
+                     }
 diff --git a/src/hash.rs b/src/hash.rs
 index f0a6ede..f77c5c8 100644
 --- a/src/hash.rs
@@ -491,10 +563,49 @@ index f0a6ede..f77c5c8 100644
  }
  
 diff --git a/src/identity.rs b/src/identity.rs
-index 2f9914c..6b3219a 100644
+index 2f9914c..1ab44a7 100644
 --- a/src/identity.rs
 +++ b/src/identity.rs
-@@ -178,10 +178,10 @@ impl EncryptIdentity for Identity {
+@@ -14,6 +14,29 @@ use crate::{
+ 
+ pub const PUBLIC_KEY_LENGTH: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
+ 
++/// EpixNet: lets the dalek 5 crates, which take rand_core 0.10, draw from the
++/// rand_core 0.6 generators in this crate's API. Bytes pass through unchanged.
++pub(crate) struct DalekRng<R>(pub(crate) R);
++
++impl<R: CryptoRngCore> rand_core_010::TryRng for DalekRng<R> {
++    type Error = core::convert::Infallible;
++
++    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
++        Ok(self.0.next_u32())
++    }
++
++    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
++        Ok(self.0.next_u64())
++    }
++
++    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
++        self.0.fill_bytes(dst);
++        Ok(())
++    }
++}
++
++impl<R: CryptoRngCore> rand_core_010::TryCryptoRng for DalekRng<R> {}
++
+ #[cfg(feature = "fernet-aes128")]
+ pub const DERIVED_KEY_LENGTH: usize = 256 / 8;
+ 
+@@ -164,7 +187,7 @@ impl EncryptIdentity for Identity {
+         out_buf: &'a mut [u8],
+     ) -> Result<&'a [u8], RnsError> {
+         let mut out_offset = 0;
+-        let ephemeral_key = EphemeralSecret::random_from_rng(rng);
++        let ephemeral_key = EphemeralSecret::random_from_rng(&mut DalekRng(rng));
+         {
+             let ephemeral_public = PublicKey::from(&ephemeral_key);
+             let ephemeral_public_bytes = ephemeral_public.as_bytes();
+@@ -178,10 +201,10 @@ impl EncryptIdentity for Identity {
          }
  
          let token = Fernet::new_from_slices(
@@ -508,7 +619,20 @@ index 2f9914c..6b3219a 100644
          .encrypt(PlainText::from(text), &mut out_buf[out_offset..])?;
  
          out_offset += token.as_bytes().len();
-@@ -357,7 +357,7 @@ impl EncryptIdentity for PrivateIdentity {
+@@ -250,9 +273,10 @@ impl PrivateIdentity {
+         }
+     }
+ 
+-    pub fn new_from_rand<R: CryptoRngCore>(mut rng: R) -> Self {
++    pub fn new_from_rand<R: CryptoRngCore>(rng: R) -> Self {
++        let mut rng = DalekRng(rng);
+         let sign_key = SigningKey::generate(&mut rng);
+-        let private_key = StaticSecret::random_from_rng(rng);
++        let private_key = StaticSecret::random_from_rng(&mut rng);
+ 
+         Self::new(private_key, sign_key)
+     }
+@@ -357,7 +381,7 @@ impl EncryptIdentity for PrivateIdentity {
              &derived_key.as_bytes()[..DERIVED_KEY_LENGTH / 2],
              &derived_key.as_bytes()[DERIVED_KEY_LENGTH / 2..],
              rng,
@@ -517,7 +641,7 @@ index 2f9914c..6b3219a 100644
          .encrypt(PlainText::from(text), &mut out_buf[out_offset..])?;
  
          out_offset += token.len();
-@@ -382,7 +382,7 @@ impl DecryptIdentity for PrivateIdentity {
+@@ -382,7 +406,7 @@ impl DecryptIdentity for PrivateIdentity {
              &derived_key.as_bytes()[..DERIVED_KEY_LENGTH / 2],
              &derived_key.as_bytes()[DERIVED_KEY_LENGTH / 2..],
              rng,
@@ -526,7 +650,16 @@ index 2f9914c..6b3219a 100644
  
          let token = Token::from(data);
  
-@@ -446,7 +446,33 @@ impl DerivedKey {
+@@ -428,7 +452,7 @@ impl DerivedKey {
+         pub_key: &PublicKey,
+         salt: Option<&[u8]>,
+     ) -> Self {
+-        let secret = EphemeralSecret::random_from_rng(rng);
++        let secret = EphemeralSecret::random_from_rng(&mut DalekRng(rng));
+         let shared_key = secret.diffie_hellman(pub_key);
+         Self::new(&shared_key, salt)
+     }
+@@ -446,7 +470,33 @@ impl DerivedKey {
  mod tests {
      use rand_core::OsRng;
  
@@ -561,11 +694,245 @@ index 2f9914c..6b3219a 100644
  
      #[test]
      fn private_identity_hex_string() {
+diff --git a/src/iface.rs b/src/iface.rs
+index f9ff3f2..e948a54 100644
+--- a/src/iface.rs
++++ b/src/iface.rs
+@@ -105,6 +105,10 @@ pub struct InterfaceManager {
+ 
+ impl InterfaceManager {
+     pub fn new(rx_cap: usize) -> Self {
++        Self::with_cancellation(rx_cap, CancellationToken::new())
++    }
++
++    pub(crate) fn with_cancellation(rx_cap: usize, cancel: CancellationToken) -> Self {
+         let (rx_send, rx_recv) = InterfaceChannel::make_rx_channel(rx_cap);
+         let rx_recv = Arc::new(tokio::sync::Mutex::new(rx_recv));
+ 
+@@ -112,7 +116,7 @@ impl InterfaceManager {
+             counter: 0,
+             rx_recv,
+             rx_send,
+-            cancel: CancellationToken::new(),
++            cancel,
+             ifaces: Vec::new(),
+         }
+     }
+@@ -127,7 +131,7 @@ impl InterfaceManager {
+ 
+         log::debug!("iface: create channel {}", address);
+ 
+-        let stop = CancellationToken::new();
++        let stop = self.cancel.child_token();
+ 
+         self.ifaces.push(LocalInterface {
+             address,
+@@ -177,6 +181,17 @@ impl InterfaceManager {
+         self.ifaces.retain(|iface| !iface.stop.is_cancelled());
+     }
+ 
++    pub(crate) fn is_active(&self, address: &AddressHash) -> bool {
++        self.ifaces.iter().any(|iface| iface.address == *address && !iface.stop.is_cancelled())
++    }
++
++    /// Stop listeners, accepted sockets, and pending connections immediately,
++    /// even when streams still retain this generation's manager.
++    pub fn shutdown(&self) {
++        self.cancel.cancel();
++        for iface in &self.ifaces { iface.stop.cancel(); }
++    }
++
+     pub async fn send(&self, message: TxMessage) {
+         for iface in &self.ifaces {
+             let should_send = match message.tx_type {
+diff --git a/src/iface/tcp_client.rs b/src/iface/tcp_client.rs
+index b5df501..a4392be 100644
+--- a/src/iface/tcp_client.rs
++++ b/src/iface/tcp_client.rs
+@@ -153,7 +153,11 @@ impl TcpClient {
+                                                             if PACKET_TRACE {
+                                                                 log::trace!("tcp_client: rx << ({}) {}", iface_address, packet);
+                                                             }
+-                                                            let _ = rx_channel.send(RxMessage { address: iface_address, packet }).await;
++                                                            tokio::select! {
++                                                                _ = cancel.cancelled() => return,
++                                                                _ = stop.cancelled() => return,
++                                                                _ = rx_channel.send(RxMessage { address: iface_address, packet }) => {},
++                                                            }
+                                                         } else {
+                                                             log::warn!("tcp_client: couldn't decode packet");
+                                                         }
+@@ -215,8 +219,14 @@ impl TcpClient {
+                                     let mut hdlc_output = OutputBuffer::new(&mut hdlc_tx_buffer[..]);
+ 
+                                     if Hdlc::encode(output.as_slice(), &mut hdlc_output).is_ok() {
+-                                        let _ = stream.write_all(hdlc_output.as_slice()).await;
+-                                        let _ = stream.flush().await;
++                                        tokio::select! {
++                                            _ = cancel.cancelled() => return,
++                                            _ = stop.cancelled() => return,
++                                            _ = async {
++                                                stream.write_all(hdlc_output.as_slice()).await?;
++                                                stream.flush().await
++                                            } => {},
++                                        }
+                                     }
+                                 }
+                             }
+diff --git a/src/iface/tcp_server.rs b/src/iface/tcp_server.rs
+index a1ddf0a..6801cf4 100644
+--- a/src/iface/tcp_server.rs
++++ b/src/iface/tcp_server.rs
+@@ -43,7 +43,10 @@ impl TcpServer {
+ 
+             if listener.is_err() {
+                 log::warn!("tcp_server: couldn't bind to <{}>", addr);
+-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
++                tokio::select! {
++                    _ = context.cancel.cancelled() => break,
++                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
++                }
+                 continue;
+             }
+ 
+diff --git a/src/serde.rs b/src/serde.rs
+index 348fae2..d6ac207 100644
+--- a/src/serde.rs
++++ b/src/serde.rs
+@@ -91,7 +91,11 @@ impl Packet {
+             data: StaticBuffer::new(),
+         };
+ 
+-        buffer.read(packet.data.accuire_buf(buffer.bytes_left()))?;
++        let payload_size = buffer.bytes_left();
++        if payload_size > crate::packet::PACKET_MDU {
++            return Err(RnsError::OutOfMemory);
++        }
++        buffer.read(packet.data.accuire_buf(payload_size))?;
+ 
+         Ok(packet)
+     }
+@@ -176,3 +180,32 @@ mod tests {
+         assert_eq!(packet.data.as_slice(), new_packet.data.as_slice());
+     }
+ }
++
++#[cfg(test)]
++mod receive_bounds_tests {
++    use super::*;
++    use crate::{iface::hdlc::Hdlc, packet::PACKET_MDU};
++
++    #[test]
++    fn oversized_hdlc_payload_is_rejected_and_valid_limit_remains_readable() {
++        for size in [PACKET_MDU + 1, PACKET_MDU] {
++            let packet = Packet::default();
++            let mut raw = vec![0; 19 + size];
++            let mut out = OutputBuffer::new(&mut raw);
++            packet.serialize(&mut out).unwrap();
++            out.write(&vec![0x42; size]).unwrap();
++            let mut encoded = vec![0; raw.len() * 2 + 2];
++            let mut framed = OutputBuffer::new(&mut encoded);
++            Hdlc::encode(&raw, &mut framed).unwrap();
++            let mut decoded = vec![0; raw.len()];
++            let mut decoded_out = OutputBuffer::new(&mut decoded);
++            Hdlc::decode(framed.as_slice(), &mut decoded_out).unwrap();
++            let result = Packet::deserialize(&mut InputBuffer::new(decoded_out.as_slice()));
++            if size > PACKET_MDU {
++                assert_eq!(result, Err(RnsError::OutOfMemory));
++            } else {
++                assert_eq!(result.unwrap().data.as_slice(), vec![0x42; size]);
++            }
++        }
++    }
++}
 diff --git a/src/transport.rs b/src/transport.rs
-index aee7bb1..6e8177c 100644
+index aee7bb1..15979d0 100644
 --- a/src/transport.rs
 +++ b/src/transport.rs
-@@ -439,7 +439,13 @@ impl Transport {
+@@ -8,7 +8,7 @@ use path_requests::PathRequests;
+ use path_requests::TagBytes;
+ use path_table::PathTable;
+ use rand_core::OsRng;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::time::Duration;
+ use tokio::time;
+ use tokio_util::sync::CancellationToken;
+@@ -54,6 +54,9 @@ mod packet_cache;
+ mod path_requests;
+ mod path_table;
+ 
++#[cfg(test)]
++mod bounds_tests;
++
+ // TODO: Configure via features
+ const PACKET_TRACE: bool = false;
+ pub const PATHFINDER_M: usize = 128; // Max hops
+@@ -61,6 +64,11 @@ pub const PATHFINDER_M: usize = 128; // Max hops
+ // Other constants
+ const KEEP_ALIVE_REQUEST: u8 = 0xFF;
+ const KEEP_ALIVE_RESPONSE: u8 = 0xFE;
++// Remote discovery and logical links share physical bearers; bounding only
++// sockets does not bound their memory. These limits leave live links intact.
++const MAX_REMOTE_DESTINATIONS: usize = 1024;
++const MAX_LOGICAL_LINKS: usize = 1024;
++const REMOTE_DESTINATION_TTL: Duration = Duration::from_secs(3600);
+ 
+ #[derive(Clone)]
+ pub struct ReceivedData {
+@@ -143,6 +151,7 @@ pub(crate) struct TransportHandler {
+     link_table: LinkTable,
+     single_in_destinations: HashMap<AddressHash, Arc<Mutex<SingleInputDestination>>>,
+     single_out_destinations: HashMap<AddressHash, Arc<Mutex<SingleOutputDestination>>>,
++    remote_announces: HashMap<AddressHash, time::Instant>,
+ 
+     announce_limits: AnnounceLimits,
+ 
+@@ -244,7 +253,8 @@ impl Transport {
+         let (received_data_tx, _) = tokio::sync::broadcast::channel(16);
+         let (iface_messages_tx, _) = tokio::sync::broadcast::channel(16);
+ 
+-        let iface_manager = InterfaceManager::new(16);
++        let cancel = CancellationToken::new();
++        let iface_manager = InterfaceManager::with_cancellation(16, cancel.clone());
+ 
+         let rx_receiver = iface_manager.receiver();
+ 
+@@ -259,7 +269,6 @@ impl Transport {
+ 
+         let path_request_dest = create_path_request_destination().desc.address_hash;
+ 
+-        let cancel = CancellationToken::new();
+         let name = config.name.clone();
+         let reroute_eager = config.reroute_eager;
+         let handler = Arc::new(Mutex::new(TransportHandler {
+@@ -270,6 +279,7 @@ impl Transport {
+             path_table: PathTable::new(reroute_eager),
+             single_in_destinations: HashMap::new(),
+             single_out_destinations: HashMap::new(),
++            remote_announces: HashMap::new(),
+             announce_limits: AnnounceLimits::new(),
+             out_links: HashMap::new(),
+             in_links: HashMap::new(),
+@@ -318,6 +328,17 @@ impl Transport {
+         self.iface_manager.clone()
+     }
+ 
++    /// Explicit lifecycle boundary for embedders that retain in-flight streams.
++    pub fn shutdown(&self) {
++        self.cancel.cancel();
++    }
++
++    /// A retained lifecycle signal can revoke a generation without waiting
++    /// for a transport lock held by an in-flight peer operation.
++    pub fn shutdown_token(&self) -> CancellationToken {
++        self.cancel.clone()
++    }
++
+     pub fn iface_rx(&self) -> broadcast::Receiver<RxMessage> {
+         self.iface_messages_tx.subscribe()
+     }
+@@ -439,7 +460,13 @@ impl Transport {
      }
  
      pub async fn find_out_link(&self, link_id: &AddressHash) -> Option<Arc<Mutex<Link>>> {
@@ -580,9 +947,71 @@ index aee7bb1..6e8177c 100644
      }
  
      pub async fn find_in_link(&self, link_id: &AddressHash) -> Option<Arc<Mutex<Link>>> {
-@@ -608,8 +614,23 @@ impl Drop for Transport {
+@@ -607,9 +634,85 @@ impl Drop for Transport {
+ }
  
  impl TransportHandler {
++    fn forget_remote_destination(&mut self, address: &AddressHash) {
++        self.remote_announces.remove(address);
++        self.single_out_destinations.remove(address);
++        self.path_table.remove(address);
++        self.announce_limits.remove(address);
++        self.announce_table.remove_destination(address);
++    }
++
++    async fn prune_remote_destinations(&mut self, now: time::Instant) -> HashSet<AddressHash> {
++        self.link_table.remove_stale();
++        let mut protected: HashSet<_> = self.link_table.protected_destinations().collect();
++        for link in self.out_links.values() {
++            let link = link.lock().await;
++            if link.status() != LinkStatus::Closed {
++                protected.insert(link.destination().address_hash);
++            }
++        }
++        let expired: Vec<_> = self.remote_announces.iter()
++            .filter(|(address, seen)| now.duration_since(**seen) >= REMOTE_DESTINATION_TTL && !protected.contains(*address))
++            .map(|(address, _)| *address).collect();
++        for address in expired { self.forget_remote_destination(&address); }
++        protected
++    }
++
++    async fn admit_remote_destination(&mut self, address: AddressHash, now: time::Instant) -> bool {
++        if let Some(seen) = self.remote_announces.get_mut(&address) {
++            *seen = now;
++            return true;
++        }
++        let protected = self.prune_remote_destinations(now).await;
++        if self.remote_announces.len() >= MAX_REMOTE_DESTINATIONS {
++            let oldest = self.remote_announces.iter()
++                .filter(|(address, _)| !protected.contains(*address))
++                .min_by_key(|(_, seen)| *seen).map(|(address, _)| *address);
++            let Some(oldest) = oldest else { return false; };
++            self.forget_remote_destination(&oldest);
++        }
++        self.remote_announces.insert(address, now);
++        true
++    }
++
++    async fn admit_incoming_link(&mut self, id: &LinkId) -> bool {
++        if self.in_links.contains_key(id) || self.in_links.len() < MAX_LOGICAL_LINKS { return true; }
++        let mut expired = Vec::new();
++        let mut teardowns = Vec::new();
++        for (id, link) in &self.in_links {
++            let mut link = link.lock().await;
++            let stale = link.status() == LinkStatus::Stale
++                && link.elapsed() > self.config.timer_config.in_link_stale + self.config.timer_config.in_link_close;
++            if link.status() == LinkStatus::Closed || stale {
++                if stale {
++                    if let Ok(Some(packet)) = link.teardown() { teardowns.push(packet); }
++                }
++                expired.push(*id);
++            }
++        }
++        for id in expired { self.in_links.remove(&id); }
++        for packet in teardowns { self.send_packet(packet).await; }
++        self.in_links.len() < MAX_LOGICAL_LINKS
++    }
++
      async fn send_packet(&self, packet: Packet) {
 +        let (packet, iface) = if packet.header.packet_type == PacketType::LinkRequest {
 +            match self.path_table.get(&packet.destination) {
@@ -605,7 +1034,7 @@ index aee7bb1..6e8177c 100644
              packet,
          };
  
-@@ -640,7 +661,7 @@ impl TransportHandler {
+@@ -640,7 +743,7 @@ impl TransportHandler {
                  allow_duplicate = true;
              }
              PacketType::Data => {
@@ -614,7 +1043,143 @@ index aee7bb1..6e8177c 100644
              }
              PacketType::Proof => {
                  if packet.context == PacketContext::LinkRequestProof {
-@@ -1497,4 +1518,17 @@ mod tests {
+@@ -726,10 +829,10 @@ async fn send_to_next_hop<'a>(
+ 
+ async fn handle_keepalive_response<'a>(
+     packet: &Packet,
+-    handler: &MutexGuard<'a, TransportHandler>,
++    handler: &mut MutexGuard<'a, TransportHandler>,
+ ) -> bool {
+     if packet.context == PacketContext::KeepAlive
+-        && packet.data.as_slice()[0] == KEEP_ALIVE_RESPONSE
++        && packet.data.as_slice().first() == Some(&KEEP_ALIVE_RESPONSE)
+     {
+         let lookup = handler.link_table.handle_keepalive(packet);
+ 
+@@ -747,7 +850,7 @@ async fn handle_keepalive_response<'a>(
+     false
+ }
+ 
+-async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandler>) {
++async fn handle_data<'a>(packet: &Packet, mut handler: MutexGuard<'a, TransportHandler>) {
+     let mut data_handled = false;
+ 
+     if packet.header.destination_type == DestinationType::Link {
+@@ -782,7 +885,7 @@ async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandl
+             }
+         }
+ 
+-        if !local_out_link_handled && handle_keepalive_response(packet, &handler).await {
++        if !local_out_link_handled && handle_keepalive_response(packet, &mut handler).await {
+             return;
+         }
+ 
+@@ -843,6 +946,11 @@ async fn handle_announce<'a>(
+         return;
+     }
+ 
++    // Invalid signatures must not allocate even rate-limit metadata. The
++    // peer's radio handshake is not an authentication or admission decision.
++    let Ok((destination, app_data)) = DestinationAnnounce::validate(packet) else { return; };
++    if !handler.admit_remote_destination(packet.destination, time::Instant::now()).await { return; }
++
+     if let Some(blocked_until) = handler.announce_limits.check(&packet.destination) {
+         log::info!(
+             "tp({}): too many announces from {}, blocked for {} seconds",
+@@ -853,9 +961,7 @@ async fn handle_announce<'a>(
+         return;
+     }
+ 
+-    if let Ok(result) = DestinationAnnounce::validate(packet) {
+-        let destination = result.0;
+-        let app_data = result.1;
++    {
+         let dest_hash = destination.identity.address_hash;
+         let destination = Arc::new(Mutex::new(destination));
+ 
+@@ -876,6 +982,13 @@ async fn handle_announce<'a>(
+ 
+         handler.announce_table.add(packet, dest_hash, iface);
+ 
++        // A reconnect gets a new interface address. Keep equal-hop preference
++        // for live routes, but never pin a verified announce to a closed socket.
++        if let Some(previous) = handler.path_table.get(&packet.destination) {
++            let active = handler.iface_manager.lock().await.is_active(&previous.iface);
++            if !active { handler.path_table.remove(&packet.destination); }
++        }
++
+         handler
+             .path_table
+             .handle_announce(packet, packet.transport, iface);
+@@ -955,15 +1068,17 @@ async fn handle_path_request<'a>(
+             }
+         }
+ 
+-        if let Some(packet) =
++        if packet.header.hops as usize >= PATHFINDER_M { return; }
++        if let Some(mut forwarded) =
+             handler
+                 .path_requests
+-                .generate_recursive(&request.destination, Some(iface), None)
++                .generate_recursive(&request.destination, Some(iface), Some(request.tag_bytes))
+         {
++            forwarded.header.hops = packet.header.hops + 1;
+             handler
+                 .send(TxMessage {
+                     tx_type: TxMessageType::Broadcast(Some(iface)),
+-                    packet,
++                    packet: forwarded,
+                 })
+                 .await;
+         }
+@@ -988,6 +1103,7 @@ async fn handle_link_request_as_destination<'a>(
+     packet: &Packet,
+     mut handler: MutexGuard<'a, TransportHandler>,
+ ) {
++    if !handler.admit_incoming_link(&LinkId::from(packet)).await { return; }
+     let mut destination = destination.lock().await;
+     match destination.handle_packet(packet) {
+         DestinationHandleStatus::LinkProof => {
+@@ -1032,12 +1148,12 @@ async fn handle_link_request_as_intermediate<'a>(
+     packet: &Packet,
+     mut handler: MutexGuard<'a, TransportHandler>,
+ ) {
+-    handler.link_table.add(
++    if !handler.link_table.add(
+         packet,
+         packet.destination,
+         received_from,
+         next_hop,
+-    );
++    ) { return; }
+ 
+     send_to_next_hop(packet, &handler, None).await;
+ }
+@@ -1165,8 +1281,9 @@ async fn handle_keep_links<'a>(handler: MutexGuard<'a, TransportHandler>) {
+     }
+ }
+ 
+-async fn handle_cleanup<'a>(handler: MutexGuard<'a, TransportHandler>) {
++async fn handle_cleanup<'a>(mut handler: MutexGuard<'a, TransportHandler>) {
+     handler.iface_manager.lock().await.cleanup();
++    handler.prune_remote_destinations(time::Instant::now()).await;
+ }
+ 
+ async fn retransmit_announces<'a>(
+@@ -1230,6 +1347,12 @@ async fn manage_transport(
+ 
+                         let packet = message.packet;
+ 
++                        // Hops are mutable routing metadata, not covered by an
++                        // announce signature. Reject before any table adds one.
++                        if usize::from(packet.header.hops) >= PATHFINDER_M {
++                            continue;
++                        }
++
+                         let mut handler = handler.lock().await;
+ 
+                         if PACKET_TRACE {
+@@ -1497,4 +1620,17 @@ mod tests {
                  .await
          );
      }
@@ -632,3 +1197,724 @@ index aee7bb1..6e8177c 100644
 +    }
 +
  }
+diff --git a/src/transport/announce_limits.rs b/src/transport/announce_limits.rs
+index dff699d..1115aff 100644
+--- a/src/transport/announce_limits.rs
++++ b/src/transport/announce_limits.rs
+@@ -77,6 +77,11 @@ pub struct AnnounceLimits {
+ }
+ 
+ impl AnnounceLimits {
++    pub(super) fn remove(&mut self, address: &AddressHash) { self.limits.remove(address); }
++
++    #[cfg(test)]
++    pub(super) fn len(&self) -> usize { self.limits.len() }
++
+     pub fn new() -> Self {
+         Self { limits: BTreeMap::new() }
+     }
+diff --git a/src/transport/announce_table.rs b/src/transport/announce_table.rs
+index 2eb9537..6969399 100644
+--- a/src/transport/announce_table.rs
++++ b/src/transport/announce_table.rs
+@@ -117,10 +117,29 @@ impl AnnounceTable {
+         Self {
+             map: BTreeMap::new(),
+             responses: BTreeMap::new(),
+-            cache: AnnounceCache::new(100000), // TODO make capacity configurable
++            cache: AnnounceCache::new(super::MAX_REMOTE_DESTINATIONS),
+         }
+     }
+ 
++    pub(super) fn remove_destination(&mut self, address: &AddressHash) {
++        self.map.retain(|_, entry| entry.packet.destination != *address);
++        self.responses.retain(|_, entry| entry.packet.destination != *address);
++        if let Some(cache) = self.cache.newer.as_mut() {
++            cache.retain(|_, entry| entry.packet.destination != *address);
++        }
++        if let Some(cache) = self.cache.older.as_mut() {
++            cache.retain(|_, entry| entry.packet.destination != *address);
++        }
++    }
++
++    #[cfg(test)]
++    pub(super) fn contains_destination(&self, address: &AddressHash) -> bool {
++        self.map.values().chain(self.responses.values())
++            .chain(self.cache.newer.iter().flat_map(|cache| cache.values()))
++            .chain(self.cache.older.iter().flat_map(|cache| cache.values()))
++            .any(|entry| entry.packet.destination == *address)
++    }
++
+     pub fn add(
+         &mut self,
+         announce: &Packet,
+diff --git a/src/transport/bounds_tests.rs b/src/transport/bounds_tests.rs
+new file mode 100644
+index 0000000..253298c
+--- /dev/null
++++ b/src/transport/bounds_tests.rs
+@@ -0,0 +1,275 @@
++use super::*;
++
++fn active_pair(destination: &SingleInputDestination) -> (Link, Link) {
++    let (events, _) = broadcast::channel(16);
++    let mut caller = Link::new(destination.desc, events.clone());
++    let request = caller.request();
++    let mut receiver = Link::new_from_request(
++        &request,
++        destination.sign_key().clone(),
++        destination.desc,
++        events,
++    )
++    .unwrap();
++    assert!(matches!(
++        caller.handle_packet(&receiver.prove(), true),
++        LinkHandleResult::Activated
++    ));
++    (caller, receiver)
++}
++
++#[tokio::test]
++async fn forged_announces_do_not_allocate_remote_state() {
++    let transport = TransportConfig::default().build();
++    let handler = transport.get_handler();
++    for index in 0u64..2048 {
++        let mut packet = Packet::default();
++        packet.header.packet_type = PacketType::Announce;
++        let mut hash = [0; 16];
++        hash[..8].copy_from_slice(&index.to_be_bytes());
++        packet.destination = AddressHash::new(hash);
++        handle_announce(&packet, handler.lock().await, AddressHash::new([1; 16])).await;
++    }
++    let handler = handler.lock().await;
++    assert_eq!(
++        handler.announce_limits.len(),
++        0,
++        "forged identities must not allocate rate-limit entries"
++    );
++    assert!(handler.single_out_destinations.is_empty());
++    assert_eq!(handler.path_table.len(), 0);
++}
++
++#[tokio::test]
++async fn signed_announces_have_bounded_remote_metadata() {
++    let transport = TransportConfig::default().build();
++    let handler = transport.get_handler();
++    let identity = PrivateIdentity::new_from_rand(OsRng);
++    let protected =
++        SingleInputDestination::new(identity.clone(), DestinationName::new("epix", "protected"));
++    let packet = protected.announce(OsRng, None).unwrap();
++    handle_announce(&packet, handler.lock().await, AddressHash::new([1; 16])).await;
++    let (caller, receiver) = active_pair(&protected);
++    let retained = Arc::new(Mutex::new(caller));
++    handler
++        .lock()
++        .await
++        .out_links
++        .insert(protected.desc.address_hash, retained.clone());
++    for index in 0..1050 {
++        let destination = SingleInputDestination::new(
++            identity.clone(),
++            DestinationName::new("epix", &format!("bounded-{index}")),
++        );
++        let packet = destination.announce(OsRng, None).unwrap();
++        handle_announce(&packet, handler.lock().await, AddressHash::new([1; 16])).await;
++    }
++    let mut handler = handler.lock().await;
++    assert!(
++        handler.single_out_destinations.len() <= 1024,
++        "remote descriptors cannot grow with each new signed identity"
++    );
++    assert!(handler.announce_limits.len() <= 1024);
++    assert!(handler.path_table.len() <= 1024);
++    assert!(handler
++        .single_out_destinations
++        .contains_key(&protected.desc.address_hash));
++    assert!(handler
++        .path_table
++        .get(&protected.desc.address_hash)
++        .is_some());
++    let packet = retained
++        .lock()
++        .await
++        .data_packet(b"active link survives cache pressure")
++        .unwrap();
++    let mut plaintext = [0; crate::packet::PACKET_MDU];
++    assert_eq!(
++        receiver
++            .decrypt(packet.data.as_slice(), &mut plaintext)
++            .unwrap(),
++        b"active link survives cache pressure"
++    );
++    let expired = time::Instant::now() + REMOTE_DESTINATION_TTL + Duration::from_secs(1);
++    handler.prune_remote_destinations(expired).await;
++    assert_eq!(
++        handler.single_out_destinations.len(),
++        1,
++        "live destination stays pinned past TTL"
++    );
++    handler.out_links.clear();
++    handler.prune_remote_destinations(expired).await;
++    assert!(handler.single_out_destinations.is_empty());
++    assert_eq!(handler.path_table.len(), 0);
++    assert_eq!(handler.announce_limits.len(), 0);
++    assert!(!handler
++        .announce_table
++        .contains_destination(&protected.desc.address_hash));
++}
++
++#[tokio::test]
++async fn incoming_link_admission_reclaims_closed_slots_without_evicting_active_links() {
++    let transport = TransportConfig::default().build();
++    let destination = SingleInputDestination::new(
++        PrivateIdentity::new_from_rand(OsRng),
++        DestinationName::new("epix", "bounded-link"),
++    );
++    let (active, receiver) = active_pair(&destination);
++    let id = *active.id();
++    let active = Arc::new(Mutex::new(active));
++    let handler = transport.get_handler();
++    let mut handler = handler.lock().await;
++    handler.in_links.insert(id, active.clone());
++    let (events, _) = broadcast::channel(16);
++    let mut closed_id = None;
++    for index in 0..MAX_LOGICAL_LINKS - 1 {
++        let mut bytes = [0; 16];
++        bytes[..8].copy_from_slice(&(index as u64).to_be_bytes());
++        let key = AddressHash::new(bytes);
++        handler.in_links.insert(
++            key,
++            Arc::new(Mutex::new(Link::new(destination.desc, events.clone()))),
++        );
++        closed_id = Some(key);
++    }
++    let new_id = AddressHash::new([255; 16]);
++    assert!(!handler.admit_incoming_link(&new_id).await);
++    assert!(
++        handler.admit_incoming_link(&id).await,
++        "existing link is never evicted"
++    );
++    handler.in_links[&closed_id.unwrap()].lock().await.close();
++    assert!(handler.admit_incoming_link(&new_id).await);
++    assert_eq!(handler.in_links.len(), MAX_LOGICAL_LINKS - 1);
++    assert!(Arc::ptr_eq(&handler.in_links[&id], &active));
++    let packet = active
++        .lock()
++        .await
++        .data_packet(b"retained authenticated link")
++        .unwrap();
++    assert_eq!(
++        receiver
++            .decrypt(packet.data.as_slice(), &mut [0; crate::packet::PACKET_MDU])
++            .unwrap(),
++        b"retained authenticated link"
++    );
++}
++
++#[tokio::test]
++async fn empty_keepalive_on_unknown_link_is_ignored_without_panicking() {
++    let transport = TransportConfig::default().build();
++    let handler = transport.get_handler();
++    let mut packet = Packet::default();
++    packet.header.destination_type = DestinationType::Link;
++    packet.context = PacketContext::KeepAlive;
++    handle_data(&packet, handler.lock().await).await;
++    assert!(handler.lock().await.in_links.is_empty());
++}
++
++#[tokio::test]
++async fn invalid_encrypted_rtt_does_not_panic_or_change_link_timing() {
++    let destination = SingleInputDestination::new(
++        PrivateIdentity::new_from_rand(OsRng),
++        DestinationName::new("epix", "rtt"),
++    );
++    let (caller, mut receiver) = active_pair(&destination);
++    for rtt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
++        let mut data = Vec::new();
++        rmp::encode::write_f64(&mut data, rtt).unwrap();
++        let mut packet = caller.data_packet(&data).unwrap();
++        packet.context = PacketContext::LinkRTT;
++        let previous = *receiver.rtt();
++        receiver.handle_packet(&packet, false);
++        assert_eq!(*receiver.rtt(), previous);
++    }
++    let mut data = Vec::new();
++    rmp::encode::write_f64(&mut data, 0.125).unwrap();
++    let mut packet = caller.data_packet(&data).unwrap();
++    packet.context = PacketContext::LinkRTT;
++    receiver.handle_packet(&packet, false);
++    assert_eq!(*receiver.rtt(), Duration::from_millis(125));
++    assert_eq!(receiver.status(), LinkStatus::Active);
++}
++
++#[tokio::test]
++async fn signed_announcement_cannot_claim_another_destination() {
++    let destination = SingleInputDestination::new(
++        PrivateIdentity::new_from_rand(OsRng),
++        DestinationName::new("epix", "address-binding"),
++    );
++    let mut packet = destination.announce(OsRng, Some(b"fixture")).unwrap();
++    let (validated, app) = DestinationAnnounce::validate(&packet).unwrap();
++    assert_eq!(validated.desc.address_hash, destination.desc.address_hash);
++    assert_eq!(app, b"fixture");
++    // Sign the substituted address with the attacker's real key. This is not
++    // merely an invalid signature: identity/name must bind the claimed address.
++    packet.destination = AddressHash::new([99; 16]);
++    let signature_offset = 2 * crate::identity::PUBLIC_KEY_LENGTH
++        + crate::destination::NAME_HASH_LENGTH
++        + crate::destination::RAND_HASH_LENGTH;
++    let data = packet.data.as_slice();
++    let mut signed = packet.destination.as_slice().to_vec();
++    signed.extend_from_slice(&data[..signature_offset]);
++    signed.extend_from_slice(&data[signature_offset + 64..]);
++    let signature = destination.identity.sign(&signed).to_bytes();
++    let mut forged = data.to_vec();
++    forged[signature_offset..signature_offset + 64].copy_from_slice(&signature);
++    packet.data = PacketDataBuffer::new_from_slice(&forged);
++    assert!(DestinationAnnounce::validate(&packet).is_err());
++    let transport = TransportConfig::default().build();
++    let handler = transport.get_handler();
++    handle_announce(&packet, handler.lock().await, AddressHash::new([1; 16])).await;
++    let handler = handler.lock().await;
++    assert_eq!(handler.announce_limits.len(), 0);
++    assert!(handler.single_out_destinations.is_empty());
++    assert_eq!(handler.path_table.len(), 0);
++}
++
++#[tokio::test]
++async fn cyclic_path_request_keeps_tag_and_stops_after_one_visit_per_node() {
++    let mut nodes = Vec::new();
++    let mut outputs = Vec::new();
++    for _ in 0..3 {
++        let transport = TransportConfig::default().build();
++        let output = transport.iface_manager().lock().await.new_channel(16);
++        nodes.push(transport);
++        outputs.push(output);
++    }
++    let mut requests = PathRequests::new("origin", None);
++    let tag = vec![42; 16];
++    let mut packet = requests.generate(&AddressHash::new([7; 16]), Some(tag.clone()));
++    for visit in 0..3 {
++        let handler = nodes[visit].get_handler();
++        handle_path_request(
++            &packet,
++            &mut handler.lock().await,
++            AddressHash::new([255; 16]),
++        )
++        .await;
++        packet = outputs[visit]
++            .tx_channel
++            .try_recv()
++            .expect("one relay per new request")
++            .packet;
++        let mut observer = PathRequests::new("observer", None);
++        assert_eq!(
++            observer.decode(packet.data.as_slice()).unwrap().tag_bytes,
++            tag
++        );
++        assert_eq!(packet.header.hops, (visit + 1) as u8);
++    }
++    let handler = nodes[0].get_handler();
++    handle_path_request(
++        &packet,
++        &mut handler.lock().await,
++        AddressHash::new([255; 16]),
++    )
++    .await;
++    assert!(
++        outputs[0].tx_channel.try_recv().is_err(),
++        "cycle must terminate at the previously visited node"
++    );
++    for node in nodes {
++        node.shutdown();
++    }
++}
+diff --git a/src/transport/link_table.rs b/src/transport/link_table.rs
+index db67c58..b06ada1 100644
+--- a/src/transport/link_table.rs
++++ b/src/transport/link_table.rs
+@@ -7,6 +7,7 @@ use crate::packet::{Header, HeaderType, IfacFlag, Packet};
+ 
+ pub struct LinkEntry {
+     pub proof_timeout: Instant,
++    pub last_activity: Instant,
+     pub next_hop: AddressHash,
+     pub received_from: AddressHash,
+     pub original_destination: AddressHash,
+@@ -14,13 +15,84 @@ pub struct LinkEntry {
+     pub validated: bool,
+ }
+ 
++const ACTIVE_LINK_IDLE: Duration = Duration::from_secs(3600);
++
++#[cfg(test)]
++mod bounds_tests {
++    use super::*;
++
++    fn request(index: u64) -> Packet {
++        let mut packet = Packet::default();
++        packet.data.write(&index.to_be_bytes()).unwrap();
++        packet
++    }
++
++    #[test]
++    fn bounded_admission_preserves_validated_links_and_reuses_expired_slots() {
++        let mut table = LinkTable::new();
++        let destination = AddressHash::new([1; 16]);
++        let iface = AddressHash::new([2; 16]);
++        for index in 0..crate::transport::MAX_LOGICAL_LINKS as u64 {
++            assert!(table.add(&request(index), destination, iface, iface));
++        }
++        let keep = LinkId::from(&request(0));
++        table.0.get_mut(&keep).unwrap().validated = true;
++        let extra = request(crate::transport::MAX_LOGICAL_LINKS as u64);
++        assert!(!table.add(&extra, destination, iface, iface));
++        assert!(table.add(&request(0), destination, iface, iface));
++        assert_eq!(table.0.len(), crate::transport::MAX_LOGICAL_LINKS);
++        for entry in table.0.values_mut() {
++            entry.proof_timeout = Instant::now() - Duration::from_secs(1);
++        }
++        assert!(table.add(&extra, destination, iface, iface));
++        assert_eq!(table.0.len(), 2);
++        assert!(table.0[&keep].validated);
++    }
++
++    #[test]
++    fn idle_validated_relays_expire_while_recent_traffic_preserves_active_routes() {
++        let mut table = LinkTable::new();
++        let destination = AddressHash::new([1; 16]);
++        let iface = AddressHash::new([2; 16]);
++        for index in 0..crate::transport::MAX_LOGICAL_LINKS as u64 {
++            assert!(table.add(&request(index), destination, iface, iface));
++        }
++        for entry in table.0.values_mut() {
++            entry.validated = true;
++            entry.last_activity = Instant::now() - ACTIVE_LINK_IDLE - Duration::from_secs(1);
++        }
++        let recent = [
++            LinkId::from(&request(0)),
++            LinkId::from(&request(1)),
++            LinkId::from(&request(2)),
++        ];
++        assert_eq!(table.original_destination(&recent[0]), Some(destination));
++        let mut keepalive = Packet::default();
++        keepalive.destination = recent[1];
++        assert!(table.handle_keepalive(&keepalive).is_some());
++        let mut proof = Packet::default();
++        proof.destination = recent[2];
++        assert!(table.handle_proof(&proof).is_some());
++        assert!(table.add(
++            &request(crate::transport::MAX_LOGICAL_LINKS as u64),
++            destination,
++            iface,
++            iface
++        ));
++        assert_eq!(table.0.len(), 4, "idle completed relays reclaim capacity");
++        for id in recent {
++            assert!(table.0[&id].validated);
++        }
++    }
++}
++
+ fn send_backwards(packet: &Packet, entry: &LinkEntry) -> (Packet, AddressHash) {
+     let propagated = Packet {
+         header: Header {
+             ifac_flag: IfacFlag::Open,
+             header_type: HeaderType::Type2,
+             hops: packet.header.hops + 1,
+-            .. packet.header
++            ..packet.header
+         },
+         ifac: None,
+         destination: packet.destination,
+@@ -45,33 +117,52 @@ impl LinkTable {
+         destination: AddressHash,
+         received_from: AddressHash,
+         next_hop: AddressHash,
+-    ) {
++    ) -> bool {
+         let link_id = LinkId::from(link_request);
+ 
+         if self.0.contains_key(&link_id) {
+-            return;
++            return true;
++        }
++        self.remove_stale();
++        if self.0.len() >= super::MAX_LOGICAL_LINKS {
++            return false;
+         }
+ 
+         let now = Instant::now();
+ 
+         let entry = LinkEntry {
+             proof_timeout: now + Duration::from_secs(600), // TODO
++            last_activity: now,
+             next_hop,
+             received_from,
+             original_destination: destination,
+             remaining_hops: 0,
+-            validated: false
++            validated: false,
+         };
+ 
+         self.0.insert(link_id, entry);
++        true
++    }
++
++    pub(super) fn protected_destinations(&self) -> impl Iterator<Item = AddressHash> + '_ {
++        self.0.values().map(|entry| entry.original_destination)
+     }
+ 
+-    pub fn original_destination(&self, link_id: &LinkId) -> Option<AddressHash> {
+-        self.0.get(link_id).filter(|e| e.validated).map(|e| e.original_destination)
++    pub fn original_destination(&mut self, link_id: &LinkId) -> Option<AddressHash> {
++        self.0
++            .get_mut(link_id)
++            .filter(|e| e.validated)
++            .map(|entry| {
++                entry.last_activity = Instant::now();
++                entry.original_destination
++            })
+     }
+ 
+-    pub fn handle_keepalive(&self, packet: &Packet) -> Option<(Packet, AddressHash)> {
+-        self.0.get(&packet.destination).map(|entry| send_backwards(packet, entry))
++    pub fn handle_keepalive(&mut self, packet: &Packet) -> Option<(Packet, AddressHash)> {
++        self.0.get_mut(&packet.destination).map(|entry| {
++            entry.last_activity = Instant::now();
++            send_backwards(packet, entry)
++        })
+     }
+ 
+     pub fn handle_proof(&mut self, proof: &Packet) -> Option<(Packet, AddressHash)> {
+@@ -79,10 +170,11 @@ impl LinkTable {
+             Some(entry) => {
+                 entry.remaining_hops = proof.header.hops;
+                 entry.validated = true;
++                entry.last_activity = Instant::now();
+ 
+                 Some(send_backwards(proof, entry))
+-            },
+-            None => None
++            }
++            None => None,
+         }
+     }
+ 
+@@ -91,9 +183,12 @@ impl LinkTable {
+         let now = Instant::now();
+ 
+         for (link_id, entry) in &self.0 {
+-            if entry.validated {
+-                // TODO remove active timed out links
+-            } else if entry.proof_timeout <= now {
++            let expired = if entry.validated {
++                now.duration_since(entry.last_activity) >= ACTIVE_LINK_IDLE
++            } else {
++                entry.proof_timeout <= now
++            };
++            if expired {
+                 stale.push(*link_id);
+             }
+         }
+diff --git a/src/transport/packet_cache.rs b/src/transport/packet_cache.rs
+index 7dab87c..bbef02c 100644
+--- a/src/transport/packet_cache.rs
++++ b/src/transport/packet_cache.rs
+@@ -1,6 +1,6 @@
+ use std::{
+     cmp::min,
+-    collections::HashMap,
++    collections::{BTreeSet, HashMap},
+     time::{Duration, Instant},
+ };
+ 
+@@ -13,29 +13,27 @@ pub struct PacketTrack {
+ 
+ pub struct PacketCache {
+     map: HashMap<Hash, PacketTrack>,
+-    remove_cache: Vec<Hash>,
++    oldest: BTreeSet<(Instant, Hash)>,
+ }
+ 
++const MAX_CACHED_PACKETS: usize = 4096;
++
+ impl PacketCache {
+     pub fn new() -> Self {
+         Self {
+             map: HashMap::new(),
+-            remove_cache: Vec::new(),
++            oldest: BTreeSet::new(),
+         }
+     }
+ 
+     pub fn release(&mut self, duration: Duration) {
+-        for entry in &self.map {
+-            if entry.1.time.elapsed() > duration {
+-                self.remove_cache.push(*entry.0);
+-            }
+-        }
+-
+-        for hash in &self.remove_cache {
+-            self.map.remove(hash);
++        while self.oldest.first().is_some_and(|(time, _)| time.elapsed() > duration) {
++            self.remove_oldest();
+         }
++    }
+ 
+-        self.remove_cache.clear();
++    fn remove_oldest(&mut self) {
++        if let Some((_, hash)) = self.oldest.pop_first() { self.map.remove(&hash); }
+     }
+ 
+     pub fn update(&mut self, packet: &Packet) -> bool {
+@@ -45,15 +43,20 @@ impl PacketCache {
+ 
+         let track = self.map.get_mut(&hash);
+         if let Some(track) = track {
++            self.oldest.remove(&(track.time, hash));
+             track.time = Instant::now();
+             track.min_hops = min(packet.header.hops, track.min_hops);
++            self.oldest.insert((track.time, hash));
+         } else {
+             is_new_packet = true;
++            if self.map.len() >= MAX_CACHED_PACKETS { self.remove_oldest(); }
++            let now = Instant::now();
++            self.oldest.insert((now, hash));
+ 
+             self.map.insert(
+                 hash,
+                 PacketTrack {
+-                    time: Instant::now(),
++                    time: now,
+                     min_hops: packet.header.hops,
+                 },
+             );
+@@ -62,3 +65,26 @@ impl PacketCache {
+         is_new_packet
+     }
+ }
++
++#[cfg(test)]
++mod bounds_tests {
++    use super::*;
++
++    #[test]
++    fn packet_flood_is_bounded_and_recent_duplicates_still_match() {
++        let mut cache = PacketCache::new();
++        let mut recent = Packet::default();
++        for index in 0..MAX_CACHED_PACKETS + 100 {
++            let mut packet = Packet::default();
++            packet.data.write(&(index as u64).to_be_bytes()).unwrap();
++            assert!(cache.update(&packet));
++            recent = packet;
++        }
++        assert_eq!(cache.map.len(), MAX_CACHED_PACKETS);
++        assert_eq!(cache.oldest.len(), MAX_CACHED_PACKETS);
++        assert!(!cache.update(&recent));
++        assert_eq!(cache.oldest.len(), MAX_CACHED_PACKETS);
++        cache.release(Duration::from_secs(3600));
++        assert_eq!(cache.map.len(), MAX_CACHED_PACKETS);
++    }
++}
+diff --git a/src/transport/path_requests.rs b/src/transport/path_requests.rs
+index 25eb406..76ddb58 100644
+--- a/src/transport/path_requests.rs
++++ b/src/transport/path_requests.rs
+@@ -1,4 +1,4 @@
+-use alloc::collections::{BTreeSet, BTreeMap};
++use alloc::collections::{BTreeSet, BTreeMap, VecDeque};
+ 
+ use rand_core::OsRng;
+ 
+@@ -78,16 +78,20 @@ impl PathRequest {
+ 
+ pub struct PathRequests {
+     cache: BTreeSet<(AddressHash, TagBytes)>,
++    oldest: VecDeque<(AddressHash, TagBytes)>,
+     name: String,
+     transport_id: Option<AddressHash>,
+     controlled_destination: PlainInputDestination,
+     discovery: BTreeMap<AddressHash, Instant>,
+ }
+ 
++const MAX_CACHED_REQUESTS: usize = 4096;
++
+ impl PathRequests {
+     pub fn new(name: &str, transport_id: Option<AddressHash>) -> Self {
+         Self {
+             cache: BTreeSet::new(),
++            oldest: VecDeque::new(),
+             name: name.into(),
+             transport_id,
+             controlled_destination: create_path_request_destination(),
+@@ -99,9 +103,8 @@ impl PathRequests {
+         let path_request = PathRequest::decode(data, &self.name);
+ 
+         if let Some(ref request) = path_request {
+-            let is_new = self.cache.insert(
+-                (request.destination, request.tag_bytes.clone())
+-            );
++            let key = (request.destination, request.tag_bytes.clone());
++            let is_new = self.cache.insert(key.clone());
+ 
+             if !is_new {
+                 log::info!(
+@@ -111,6 +114,10 @@ impl PathRequests {
+                 );
+                 return None;
+             }
++            self.oldest.push_back(key);
++            if self.oldest.len() > MAX_CACHED_REQUESTS {
++                if let Some(oldest) = self.oldest.pop_front() { self.cache.remove(&oldest); }
++            }
+         }
+ 
+         path_request
+@@ -208,4 +215,21 @@ mod tests {
+ 
+         assert_eq!(decoded.destination, dest);
+     }
++
++    #[test]
++    fn bounded_request_cache_preserves_recent_duplicate_filtering() {
++        let mut requests = PathRequests::new("bounded", None);
++        let destination = AddressHash::new([1; 16]);
++        let first = requests.generate(&destination, Some(0u64.to_be_bytes().to_vec()));
++        for index in 0..=MAX_CACHED_REQUESTS {
++            let packet = requests.generate(&destination, Some((index as u64).to_be_bytes().to_vec()));
++            assert!(requests.decode(packet.data.as_slice()).is_some());
++        }
++        assert_eq!(requests.cache.len(), MAX_CACHED_REQUESTS);
++        assert_eq!(requests.oldest.len(), MAX_CACHED_REQUESTS);
++        let recent = requests.generate(&destination, Some((MAX_CACHED_REQUESTS as u64).to_be_bytes().to_vec()));
++        assert!(requests.decode(recent.data.as_slice()).is_none());
++        assert!(requests.decode(first.data.as_slice()).is_some(), "oldest request was evicted");
++        assert_eq!(requests.cache.len(), MAX_CACHED_REQUESTS);
++    }
+ }
+diff --git a/src/transport/path_table.rs b/src/transport/path_table.rs
+index 629f29b..59d8949 100644
+--- a/src/transport/path_table.rs
++++ b/src/transport/path_table.rs
+@@ -17,6 +17,9 @@ pub struct PathTable {
+ }
+ 
+ impl PathTable {
++    #[cfg(test)]
++    pub(super) fn len(&self) -> usize { self.map.len() }
++
+     pub fn new(reroute_eager: bool) -> Self {
+         Self {
+             map: HashMap::new(),
+@@ -28,6 +31,10 @@ impl PathTable {
+         self.map.get(destination)
+     }
+ 
++    pub fn remove(&mut self, destination: &AddressHash) {
++        self.map.remove(destination);
++    }
++
+     pub fn next_hop_full(&self, destination: &AddressHash) -> Option<(AddressHash, AddressHash)> {
+         self.map.get(destination).map(|entry| (entry.received_from, entry.iface))
+     }
