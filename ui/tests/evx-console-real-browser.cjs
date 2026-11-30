@@ -102,14 +102,14 @@ async function test() {
     const activity = page.locator(".evx-console-activity");
     await activity.getByRole("link", {name: first, exact: true}).first().waitFor(timeout);
     await activity.getByRole("link", {name: second, exact: true}).first().waitFor(timeout);
-    await page.locator(".evx-console").evaluate(el => el.scrollTop = 0);
+    await page.locator(".console-evx").evaluate(el => el.scrollTop = 0);
     await snapshot(page, "all-xites");
     await activity.getByRole("link", {name: first, exact: true}).first().click();
     await storage.waitFor(timeout);
     assert.equal(await storage.inputValue(), "2");
     await page.setViewportSize({width: 390, height: 844});
     await page.locator(".controls-narrow .console-evx").waitFor(timeout);
-    await page.locator(".console").evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished.catch(() => {}))));
+    await page.locator(".console-container > .console").evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished.catch(() => {}))));
     await snapshot(page, "mobile-evx");
     assert.ok(await page.locator(".console-evx").evaluate(el => el.scrollWidth <= el.clientWidth + 1),
       "tables scroll inside the pane at narrow widths");
