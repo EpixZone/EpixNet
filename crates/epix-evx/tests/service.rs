@@ -533,6 +533,8 @@ async fn the_evx_plugin_registers_its_commands_under_its_name() {
         [
             "evxInspect",
             "evxStatus",
+            "evxActivity",
+            "evxWorkspaceUsage",
             "evxRequest",
             "evxGrant",
             "evxRevoke",

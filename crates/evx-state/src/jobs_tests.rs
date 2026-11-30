@@ -45,6 +45,7 @@ fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         xite: xite.to_owned(),
         tracker_signer: None,
+        tracker_urls: None,
         publisher: "1PublisherAddressXXXXXXXXXXXXXXXXX".to_owned(),
         enabled: true,
         capabilities: BTreeSet::from([Capability::WorkspaceRead]),
@@ -2480,4 +2481,23 @@ fn management_revision_exhaustion_rolls_back_control_changes() {
     assert!(f.state.resume_job_at_revision("game-a", "sync", crate::MAX_LIMIT).is_err());
     assert_eq!(f.state.jobs("game-a").unwrap(), before);
     assert_eq!(f.state.job_management_revision("game-a").unwrap(), crate::MAX_LIMIT);
+}
+
+#[test]
+fn activity_jobs_include_due_and_future_and_exclude_expired_or_paused() {
+    let f = fixture();
+    for xite in ["due", "future", "paused", "expiring", "revoked"] {
+        let mut policy = grant(xite);
+        if xite == "expiring" { policy.expires_unix = Some(NOW + 1); }
+        f.state.set_xite_grant(&policy).unwrap();
+        f.state.set_jobs(xite, DIGEST_A, &[spec("sync", PERIOD, Missed::Coalesce)], NOW).unwrap();
+    }
+    f.state.set_job_paused("paused", "sync", Some("user")).unwrap();
+    f.state.revoke_xite("revoked").unwrap();
+    f.state.set_job_next_due("due", "sync", Some(NOW - 1)).unwrap();
+    f.state.set_job_next_due("future", "sync", Some(NOW + 10)).unwrap();
+    f.state.set_job_next_due("expiring", "sync", Some(NOW + 10)).unwrap();
+    let listed = f.state.activity_jobs(None, NOW).unwrap();
+    let names: Vec<_> = listed.iter().map(|job| job.xite.as_str()).collect();
+    assert_eq!(names, ["due", "future"]);
 }

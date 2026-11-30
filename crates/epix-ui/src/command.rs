@@ -164,6 +164,8 @@ pub fn is_admin_command(cmd: &str) -> bool {
 /// id it picks. The list is checked here rather than inside each handler so
 /// a handler can never be reached by a page id, even through `as`.
 pub const EVX_WRAPPER_COMMANDS: &[&str] = &[
+    "evxActivity",
+    "evxWorkspaceUsage",
     "evxGrant",
     "evxRevoke",
     "evxSetLimits",
@@ -742,9 +744,11 @@ impl CommandRegistry {
             let inner_id = if wrapper_authority { req_id.max(WRAPPER_ID_BASE) } else { req_id };
             return Box::pin(self.dispatch(&rebound, &inner_cmd, &inner_params, inner_id)).await;
         }
-        // A command from a disabled plugin behaves as if unregistered.
+        // The operator may still inspect retained EVX runs and disk usage
+        // after disabling execution. The wrapper/gateway gate above applies.
         if let Some(plugin) = self.command_plugin.get(cmd) {
-            if !session.state.plugin_enabled(plugin).await {
+            let evx_accounting = plugin == "Evx" && matches!(cmd, "evxActivity" | "evxWorkspaceUsage");
+            if !evx_accounting && !session.state.plugin_enabled(plugin).await {
                 return Ok(Value::Null);
             }
         }

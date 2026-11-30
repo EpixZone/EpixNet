@@ -100,7 +100,7 @@ ALTER TABLE runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'once';
 
 const XITE_GRANT_COLUMNS: &str = "xite, publisher, enabled, capabilities, runtime_profiles, \
                                   limits, allow_run_once, allow_background, created_unix, \
-                                  expires_unix, label, tracker_signer";
+                                  expires_unix, label, tracker_signer, tracker_urls";
 const RUN_COLUMNS: &str = "started_unix, finished_unix, program, declaration_digest, \
                            artifact_sha256, input_digest, status, message, cpu_seconds, peak_rss, \
                            occurrence, trigger";
@@ -126,6 +126,10 @@ pub struct XiteGrant {
     /// User signing address bound at consent for the tracker refresh capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker_signer: Option<String>,
+    /// Canonical exact HTTPS URLs shown for tracker updates. NULL on legacy
+    /// rows and grants without tracker authority; neither permits a fetch.
+    #[serde(default)]
+    pub tracker_urls: Option<BTreeSet<String>>,
     /// Whether the xite may activate and run at all.
     pub enabled: bool,
     /// Capabilities the xite's programs may hold.
@@ -224,6 +228,14 @@ fn validate_grant(grant: &XiteGrant) -> Result<()> {
     if let Some(signer) = &grant.tracker_signer {
         identifier(signer).map_err(|_| Error::invalid("invalid tracker signer"))?;
     }
+    if let Some(urls) = &grant.tracker_urls {
+        if grant.tracker_signer.is_none() || !grant.capabilities.contains(&Capability::TrackersRefresh)
+            || urls.is_empty() || urls.len() > 80
+            || urls.iter().any(|url| url.len() > 2048 || !url.is_ascii() || !url.starts_with("https://"))
+        {
+            return Err(Error::invalid("invalid tracker URL scope"));
+        }
+    }
     identifier(&grant.publisher).map_err(|_| Error::invalid("invalid publisher"))?;
     if grant.runtime_profiles.len() > MAX_RUNTIME_PROFILES {
         return Err(Error::invalid("too many runtime profiles"));
@@ -289,6 +301,7 @@ fn xite_grant_row(row: &rusqlite::Row<'_>) -> Result<XiteGrant> {
         expires_unix: row.get(9)?,
         label: row.get(10)?,
         tracker_signer: row.get(11)?,
+        tracker_urls: row.get::<_, Option<String>>(12)?.as_deref().map(decode).transpose()?,
     })
 }
 
@@ -369,6 +382,12 @@ impl DurableState {
     /// A stale management caller must not reconstruct and restore a grant
     /// that was revoked or replaced while its request was in flight.
     pub fn set_xite_limits(&self, xite: &str, limits: &Limits) -> Result<Generations> {
+        self.set_xite_limits_if_current(xite, limits, None)
+    }
+
+    /// Compare the authority and limits generations with the values shown
+    /// by an editor inside the transaction that commits its replacement.
+    pub fn set_xite_limits_if_current(&self, xite: &str, limits: &Limits, expected: Option<(u64, u64)>) -> Result<Generations> {
         identifier(xite)?;
         limits
             .validate()
@@ -379,6 +398,9 @@ impl DurableState {
                 load_xite_grant(conn, xite)?.ok_or_else(|| Error::denied("xite grant missing"))?;
             let policy = load_grant(conn, xite)?
                 .ok_or_else(|| Error::conflict("xite grant without a policy row"))?;
+            if expected.is_some_and(|pair| pair != (policy.generation, policy.limits_generation)) {
+                return Err(Error::conflict("grant or limits changed; refresh before saving"));
+            }
             let limits_generation = policy.limits_generation + u64::from(grant.limits != *limits);
             conn.execute(
                 "UPDATE xite_grants SET limits=?1 WHERE xite=?2",
@@ -401,7 +423,8 @@ impl DurableState {
     ///
     /// The authority generation advances when the row is new, when a policy
     /// row existed without a xite grant, or when `enabled`, `capabilities`,
-    /// `runtime_profiles`, `publisher` or `tracker_signer` change; the limits generation only
+    /// `runtime_profiles`, `publisher`, `tracker_signer` or approved tracker URLs change.
+    /// The limits generation advances only
     /// when `limits` change. `allow_run_once`, `allow_background`,
     /// `expires_unix`, `created_unix` and `label` never move a generation:
     /// none of them widens what a running invocation may do. Existing usage,
@@ -426,7 +449,8 @@ impl DurableState {
                                     || prev.capabilities != grant.capabilities
                                     || prev.runtime_profiles != grant.runtime_profiles
                                     || prev.publisher != grant.publisher
-                                    || prev.tracker_signer != grant.tracker_signer,
+                                    || prev.tracker_signer != grant.tracker_signer
+                                    || prev.tracker_urls != grant.tracker_urls,
                                 prev.limits != grant.limits,
                             ),
                         };
@@ -465,14 +489,14 @@ impl DurableState {
             conn.execute(
                 &format!(
                     "INSERT INTO xite_grants ({XITE_GRANT_COLUMNS}) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
                      ON CONFLICT(xite) DO UPDATE SET publisher=excluded.publisher, \
                      enabled=excluded.enabled, capabilities=excluded.capabilities, \
                      runtime_profiles=excluded.runtime_profiles, limits=excluded.limits, \
                      allow_run_once=excluded.allow_run_once, \
                      allow_background=excluded.allow_background, \
                      created_unix=excluded.created_unix, expires_unix=excluded.expires_unix, \
-                     label=excluded.label, tracker_signer=excluded.tracker_signer"
+                     label=excluded.label, tracker_signer=excluded.tracker_signer, tracker_urls=excluded.tracker_urls"
                 ),
                 params![
                     grant.xite,
@@ -487,6 +511,7 @@ impl DurableState {
                     grant.expires_unix,
                     grant.label,
                     grant.tracker_signer,
+                    grant.tracker_urls.as_ref().map(encode).transpose()?,
                 ],
             )?;
             Ok(Generations {
@@ -697,6 +722,25 @@ impl DurableState {
             )?;
             Ok(())
         })
+    }
+
+    /// The newest completed runs on this node, including runs whose xite was
+    /// never granted or has since been revoked. Completion order uses the row id.
+    pub fn activity_runs(&self, xite: Option<&str>) -> Result<Vec<(String, RunRecord)>> {
+        if let Some(xite) = xite {
+            identifier(xite)?;
+            return Ok(self.runs(xite)?.into_iter().map(|run| (xite.to_owned(), run)).collect());
+        }
+        let conn = crate::connect(&self.path)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS}, xite FROM runs ORDER BY id DESC LIMIT ?1"
+        ))?;
+        let mut rows = statement.query(params![MAX_RUNS])?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next()? {
+            runs.push((row.get("xite")?, run_row(row)?));
+        }
+        Ok(runs)
     }
 
     /// The xite's retained runs, newest first (by insertion order, which is

@@ -14,6 +14,8 @@
 //! | `evxInspect` | the bound xite's page, the wrapper | registers the jobs of a granted xite |
 //! | `evxStatus` | the bound xite's page, the wrapper | none |
 //! | `evxRequest` | the bound xite's page | records the ask |
+//! | `evxActivity` | local wrapper / operator only | reads recent, running, queued and scheduled activity |
+//! | `evxWorkspaceUsage` | local wrapper / operator only | counts the xite’s private workspace bytes and entries |
 //! | `evxGrant` | wrapper / operator only | stores consent or mints a token |
 //! | `evxRevoke` | wrapper / operator only | disables the grant |
 //! | `evxSetLimits` | wrapper / operator only | adjusts limits |

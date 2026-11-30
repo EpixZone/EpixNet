@@ -55,309 +55,411 @@
 
 }).call(this);
 
-/* ---- Console.coffee ---- */
-
+/* ---- Pull-down console ---- */
 
 (function() {
-  var Console,
-    bind = function(fn, me){ return function(){ return fn.apply(me, arguments); }; },
-    extend = function(child, parent) { for (var key in parent) { if (hasProp.call(parent, key)) child[key] = parent[key]; } function ctor() { this.constructor = child; } ctor.prototype = parent.prototype; child.prototype = new ctor(); child.__super__ = parent.prototype; return child; },
-    hasProp = {}.hasOwnProperty;
+  const filters = {All: "", Info: "INFO", Warning: "WARNING", Error: "ERROR"};
+  const limit = 300; // Matches the node's recent-log capacity.
 
-  Console = (function(superClass) {
-    extend(Console, superClass);
+  function parseLine(raw) {
+    const match = /^\[([^\]]+)\]\s+(\S+)\s+(\S+)\s+([\s\S]*)$/.exec(raw);
+    return match ? {time: match[1], level: match[2], source: match[3], message: match[4], raw}
+                 : {time: "", level: "", source: "", message: raw, raw};
+  }
 
-    function Console(sidebar) {
-      var handleMessageWebsocket_original;
+  function matchesLevel(level, choice) {
+    return !choice || level === choice || (level === "CRITICAL" && choice === "ERROR") ||
+           (level === "WARN" && choice === "WARNING");
+  }
+
+  function span(className, text) {
+    const node = document.createElement("span");
+    node.className = className;
+    node.textContent = text;
+    return node;
+  }
+
+  class Console extends Class {
+    constructor(sidebar) {
+      super();
       this.sidebar = sidebar;
-      this.handleTabClick = bind(this.handleTabClick, this);
-      this.changeFilter = bind(this.changeFilter, this);
-      this.stopDragY = bind(this.stopDragY, this);
-      this.cleanup = bind(this.cleanup, this);
-      this.onClosed = bind(this.onClosed, this);
-      this.onOpened = bind(this.onOpened, this);
-      this.open = bind(this.open, this);
-      this.close = bind(this.close, this);
-      this.loadConsoleText = bind(this.loadConsoleText, this);
-      this.addLines = bind(this.addLines, this);
-      this.formatLine = bind(this.formatLine, this);
-      this.checkTextIsBottom = bind(this.checkTextIsBottom, this);
-      this.tag = null;
+      this.wrapper = sidebar.wrapper;
+      this.container = this.tag = null;
       this.opened = false;
-      this.filter = null;
-      this.tab_types = [
-        {
-          title: "All",
-          filter: ""
-        }, {
-          title: "Info",
-          filter: "INFO"
-        }, {
-          title: "Warning",
-          filter: "WARNING"
-        }, {
-          title: "Error",
-          filter: "ERROR"
+      this.view = "logs";
+      this.filter = "All";
+      this.paused = false;
+      this.lines = [];
+      this.revision = 0;
+      this.streamId = null;
+      const previous = this.wrapper.handleMessageWebsocket.bind(this.wrapper);
+      this.wrapper.handleMessageWebsocket = message => {
+        if (message.cmd === "logLineAdd") {
+          // A delayed event from a retired stream also belongs only to this console.
+          if (this.streamId != null && message.params.stream_id === this.streamId) this.append(message.params.lines);
+          return;
         }
-      ];
-      this.read_size = 32 * 1024;
-      this.tab_active = "";
-      handleMessageWebsocket_original = this.sidebar.wrapper.handleMessageWebsocket;
-      this.sidebar.wrapper.handleMessageWebsocket = (function(_this) {
-        return function(message) {
-          if (message.cmd === "logLineAdd" && message.params.stream_id === _this.stream_id) {
-            return _this.addLines(message.params.lines);
-          } else {
-            return handleMessageWebsocket_original(message);
+        return previous(message);
+      };
+      const socket = this.wrapper.ws;
+      const opened = socket.onOpen, closed = socket.onClose;
+      socket.onOpen = event => {
+        if (opened) opened.call(socket, event);
+        if (this.container && this.view === "logs" && !this.paused && !this.loading) this.startStream();
+      };
+      socket.onClose = event => {
+        if (closed) closed.call(socket, event);
+        this.streamId = null; // The server releases the stream with its connection.
+        this.stopStream();
+        if (this.container) this.updateToolbar();
+      };
+      this.wrapper.event_xite_info?.done(() => {
+        if (this.container && this.view === "evx") this.select("evx", this.filter);
+      });
+      const navigate = () => {
+        if (/^#EpixNet:Console(?:$|:)/.test(window.location.hash)) {
+          if (this.opened) this.selectFromHash();
+          else this.open();
+        }
+      };
+      window.addEventListener("hashchange", navigate);
+      if (window.location.hash.startsWith("#EpixNet:Console")) setTimeout(navigate, 10);
+    }
+
+    createHtmltag() {
+      if (this.container) {
+        clearTimeout(this.cleanupTimer);
+        this.selectFromHash();
+        return;
+      }
+      this.container = $('<div class="console-container"><section class="console" aria-label="Node console">' +
+        '<div class="console-top"><header class="console-bar"><div class="console-brand"><img src="/uimedia/img/logo.svg" alt="">EpixNet</div>' +
+        '<span class="console-bar-title">Node console</span><button type="button" class="console-close" aria-label="Close console">' +
+        '<span aria-hidden="true">×</span> Close</button></header><div class="console-workspace">' +
+        '<div class="console-head"><div><h1>Node console</h1><p class="console-context"></p></div>' +
+        '<nav class="console-tabs" aria-label="Console views"><a href="#EpixNet:Console:All" data-view="logs">Logs</a>' +
+        '<a href="#EpixNet:Console:EVX" data-view="evx">EVX</a></nav></div>' +
+        '<section class="console-logs" aria-label="Node logs"><div class="console-log-list"><div class="console-tools">' +
+        '<div class="console-tool-title"><h2>Log entries</h2><span class="console-live"></span></div>' +
+        '<div class="console-searchbar"><input class="console-search" type="search" aria-label="Filter log text" placeholder="Filter log text">' +
+        '<button class="console-pause" type="button" aria-pressed="false">Pause</button></div>' +
+        '<div class="console-filters" role="group" aria-label="Log severity"></div></div>' +
+        '<div class="console-text" aria-label="Recent log entries"></div><p class="console-empty" role="status"></p>' +
+        '<p class="console-count"></p></div><aside class="console-log-detail" aria-label="Log entry details"></aside></section>' +
+        '<section class="console-evx" aria-label="EVX" hidden></section></div></div></section></div>');
+      this.container.appendTo(this.wrapper.chrome.element);
+      this.tag = this.container.find(".console");
+      this.text = this.container.find(".console-text")[0];
+      this.empty = this.container.find(".console-empty")[0];
+      this.detail = this.container.find(".console-log-detail")[0];
+      this.query = "";
+      this.container.on("input", ".console-search", event => {
+        this.query = event.currentTarget.value.trim().toLowerCase();
+        this.renderRows();
+      }).on("click", ".console-row", event => this.selectEntry(event.currentTarget, true))
+        .on("keydown", ".console-row", event => {
+          const row = event.currentTarget;
+          const next = {ArrowDown:row.nextElementSibling, ArrowUp:row.previousElementSibling,
+            Home:this.text.firstElementChild, End:this.text.lastElementChild}[event.key];
+          if (next) {
+            event.preventDefault();
+            next.focus();
+            this.selectEntry(next, false);
           }
-        };
-      })(this);
-      $(window).on("hashchange", (function(_this) {
-        return function() {
-          if (window.top.location.hash.startsWith("#EpixNet:Console")) {
-            return _this.open();
+        });
+      for (const name of Object.keys(filters)) {
+        $("<button>", {type:"button", "data-filter":name}).text(name).appendTo(this.container.find(".console-filters"));
+      }
+      this.container.on("click", "[data-view]", event => {
+        event.preventDefault();
+        const view = event.currentTarget.dataset.view;
+        this.select(view, this.filter);
+        this.setHash(view === "evx" ? "EVX" : this.filter);
+      }).on("click", "[data-filter]", event => {
+        this.select("logs", event.currentTarget.dataset.filter);
+        this.setHash(this.filter);
+      }).on("click", ".console-pause", () => {
+        this.paused = !this.paused;
+        if (this.paused) this.stopStream();
+        else this.startStream();
+        this.updateToolbar();
+      }).on("click", ".console-close", () => this.close())
+        .on("keydown", event => {
+          if (event.key === "Escape" && !event.isDefaultPrevented()) {
+            event.preventDefault();
+            if (this.container.hasClass("console-show-detail") && this.detail.querySelector(".console-back")?.offsetWidth) this.showList();
+            else this.close();
           }
-        };
-      })(this));
-      if (window.top.location.hash.startsWith("#EpixNet:Console")) {
-        setTimeout(((function(_this) {
-          return function() {
-            return _this.open();
-          };
-        })(this)), 10);
+        }).on("click", event => { if (event.target === this.container[0]) this.close(); });
+      this.selectFromHash();
+    }
+
+    setHash(suffix) {
+      const hash = "#EpixNet:Console:" + suffix;
+      if (window.location.hash !== hash) window.history.replaceState(window.history.state, "", hash);
+    }
+
+    selectFromHash() {
+      const name = window.location.hash.split(":")[2];
+      this.select(name === "EVX" ? "evx" : "logs", Object.hasOwn(filters, name) ? name : this.filter);
+    }
+
+    select(view, filter) {
+      const changed = this.view !== view;
+      const filterChanged = this.filter !== filter;
+      this.view = view;
+      this.filter = filter;
+      this.container.find("[data-view]").each((_, el) => {
+        if (el.dataset.view === view) el.setAttribute("aria-current", "page");
+        else el.removeAttribute("aria-current");
+      });
+      this.container.find(".console-logs").prop("hidden", view !== "logs");
+      this.container.find(".console-evx").prop("hidden", view !== "evx");
+      const info = this.wrapper.xite_info;
+      this.container.find(".console-context").text(view === "logs" ? "Local node · Times in UTC" : (info?.content?.title || info?.address || "Current xite"));
+      if (view === "evx") {
+        if (changed) this.stopStream();
+        if (!this.evx) this.evx = new window.EvxConsoleView(this.wrapper, this.container.find(".console-evx")[0]);
+        this.evx.show();
+      } else {
+        if (this.evx) this.evx.hide();
+        this.updateToolbar();
+        if (changed || filterChanged || !this.text.childElementCount) this.renderRows();
+        if (!this.paused && this.streamId == null && !this.loading) this.startStream();
       }
     }
 
-    Console.prototype.createHtmltag = function() {
-      var j, len, ref, tab, tab_type;
-      if (!this.container) {
-        this.container = $("<div class=\"console-container\">\n	<div class=\"console\">\n		<div class=\"console-top\">\n			<div class=\"console-tabs\"></div>\n			<div class=\"console-text\">Loading...</div>\n		</div>\n		<div class=\"console-middle\">\n			<div class=\"mynode\"></div>\n			<div class=\"peers\">\n				<div class=\"peer\"><div class=\"line\"></div><a href=\"#\" class=\"icon\">\u25BD</div></div>\n			</div>\n		</div>\n	</div>\n</div>");
-        this.text = this.container.find(".console-text");
-        this.text_elem = this.text[0];
-        this.tabs = this.container.find(".console-tabs");
-        this.text.on("mousewheel", (function(_this) {
-          return function(e) {
-            if (e.originalEvent.deltaY < 0) {
-              _this.text.stop();
-            }
-            return RateLimit(300, _this.checkTextIsBottom);
-          };
-        })(this));
-        this.text.is_bottom = true;
-        this.container.appendTo(this.sidebar.wrapper.chrome.element);
-        this.tag = this.container.find(".console");
-        ref = this.tab_types;
-        for (j = 0, len = ref.length; j < len; j++) {
-          tab_type = ref[j];
-          tab = $("<a></a>", {
-            href: "#",
-            "data-filter": tab_type.filter,
-            "data-title": tab_type.title
-          }).text(tab_type.title);
-          if (tab_type.filter === this.tab_active) {
-            tab.addClass("active");
-          }
-          tab.on("click", this.handleTabClick);
-          if (window.top.location.hash.endsWith(tab_type.title)) {
-            this.log("Triggering click on", tab);
-            tab.trigger("click");
-          }
-          this.tabs.append(tab);
+    updateToolbar() {
+      this.container.find("[data-filter]").each((_, el) => el.setAttribute("aria-pressed", String(el.dataset.filter === this.filter)));
+      this.container.find(".console-pause").text(this.paused ? "Resume" : "Pause")
+        .attr("aria-pressed", String(this.paused));
+      const status = this.paused ? "Paused" : !this.wrapper.ws.connected ? "Disconnected" :
+        this.streamId != null ? "Live view" : this.loading ? "Connecting…" : "Offline";
+      this.container.find(".console-live").text(status).toggleClass("is-paused", status !== "Live view");
+    }
+
+    stopStream() {
+      ++this.revision;
+      this.loading = false;
+      if (this.streamId != null) this.wrapper.ws.cmd("consoleLogStreamRemove", {stream_id:this.streamId});
+      this.streamId = null;
+    }
+
+    startStream() {
+      this.stopStream();
+      if (!this.wrapper.ws.connected) return;
+      const generation = this.revision;
+      this.loading = true;
+      this.updateToolbar();
+      const ws = this.wrapper.ws;
+      ws.cmd("consoleLogRead", {filter:"", read_size:32768}, snapshot => {
+        if (generation !== this.revision) return;
+        if (!snapshot || !Array.isArray(snapshot.lines)) {
+          this.loading = false;
+          this.empty.textContent = "Could not read the node log.";
+          this.updateToolbar();
+          return;
         }
-        this.container.on("mousedown touchend touchcancel", (function(_this) {
-          return function(e) {
-            if (e.target !== e.currentTarget) {
-              return true;
-            }
-            _this.log("closing");
-            if ($(document.body).hasClass("body-console")) {
-              _this.close();
-              return true;
-            }
-          };
-        })(this));
-        return this.loadConsoleText();
-      }
-    };
-
-    Console.prototype.checkTextIsBottom = function() {
-      return this.text.is_bottom = Math.round(this.text_elem.scrollTop + this.text_elem.clientHeight) >= this.text_elem.scrollHeight - 15;
-    };
-
-    Console.prototype.toColor = function(text, saturation, lightness) {
-      var hash, i, j, ref;
-      if (saturation == null) {
-        saturation = 60;
-      }
-      if (lightness == null) {
-        lightness = 70;
-      }
-      hash = 0;
-      for (i = j = 0, ref = text.length - 1; 0 <= ref ? j <= ref : j >= ref; i = 0 <= ref ? ++j : --j) {
-        hash += text.charCodeAt(i) * i;
-        hash = hash % 1777;
-      }
-      return "hsl(" + (hash % 360) + ("," + saturation + "%," + lightness + "%)");
-    };
-
-    Console.prototype.formatLine = function(line) {
-      var added, level, match, module, ref, text;
-      match = line.match(/(\[.*?\])[ ]+(.*?)[ ]+(.*?)[ ]+(.*)/);
-      if (!match) {
-        return line.replace(/\</g, "&lt;").replace(/\>/g, "&gt;");
-      }
-      ref = line.match(/(\[.*?\])[ ]+(.*?)[ ]+(.*?)[ ]+(.*)/), line = ref[0], added = ref[1], level = ref[2], module = ref[3], text = ref[4];
-      added = "<span style='color: #dfd0fa'>" + added + "</span>";
-      level = "<span style='color: " + (this.toColor(level, 100)) + ";'>" + level + "</span>";
-      module = "<span style='color: " + (this.toColor(module, 60)) + "; font-weight: bold;'>" + module + "</span>";
-      text = text.replace(/(Xite:[A-Za-z0-9\.]+)/g, "<span style='color: #AAAAFF'>$1</span>");
-      text = text.replace(/\</g, "&lt;").replace(/\>/g, "&gt;");
-      return added + " " + level + " " + module + " " + text;
-    };
-
-    Console.prototype.addLines = function(lines, animate) {
-      var html_lines, j, len, line;
-      if (animate == null) {
-        animate = true;
-      }
-      html_lines = [];
-      this.logStart("formatting");
-      for (j = 0, len = lines.length; j < len; j++) {
-        line = lines[j];
-        html_lines.push(this.formatLine(line));
-      }
-      this.logEnd("formatting");
-      this.logStart("adding");
-      this.text.append(html_lines.join("<br>") + "<br>");
-      this.logEnd("adding");
-      if (this.text.is_bottom && animate) {
-        return this.text.stop().animate({
-          scrollTop: this.text_elem.scrollHeight - this.text_elem.clientHeight + 1
-        }, 600, 'easeInOutCubic');
-      }
-    };
-
-    Console.prototype.loadConsoleText = function() {
-      this.sidebar.wrapper.ws.cmd("consoleLogRead", {
-        filter: this.filter,
-        read_size: this.read_size
-      }, (function(_this) {
-        return function(res) {
-          var pos_diff, size_read, size_total;
-          _this.text.html("");
-          pos_diff = res["pos_end"] - res["pos_start"];
-          size_read = Math.round(pos_diff / 1024);
-          size_total = Math.round(res['pos_end'] / 1024);
-          _this.text.append("<br><br>");
-          _this.text.append("Displaying " + res.lines.length + " of " + res.num_found + " lines found in the last " + size_read + "kB of the log file. (" + size_total + "kB total)<br>");
-          _this.addLines(res.lines, false);
-          return _this.text_elem.scrollTop = _this.text_elem.scrollHeight;
-        };
-      })(this));
-      if (this.stream_id) {
-        this.sidebar.wrapper.ws.cmd("consoleLogStreamRemove", {
-          stream_id: this.stream_id
+        const selected = this.selectedRow;
+        this.lines = snapshot.lines.slice(-limit).map(parseLine);
+        this.selectedRow = selected && (this.lines.find(row => row.raw === selected.raw) || selected);
+        this.renderRows();
+        ws.cmd("consoleLogStream", {filter:""}, stream => {
+          if (generation !== this.revision) {
+            if (stream?.stream_id != null) ws.cmd("consoleLogStreamRemove", {stream_id:stream.stream_id});
+            return;
+          }
+          this.loading = false;
+          this.streamId = stream?.stream_id ?? null;
+          this.updateToolbar();
+          this.updateList();
         });
+      });
+    }
+
+    matches(row) {
+      return matchesLevel(row.level, filters[this.filter]) && (!this.query || row.raw.toLowerCase().includes(this.query));
+    }
+
+    append(lines) {
+      if (this.view !== "logs" || this.paused || !this.container || !Array.isArray(lines)) return;
+      const wasAtTop = this.text.scrollTop < 4;
+      const batch = document.createDocumentFragment();
+      for (const raw of lines) {
+        const row = parseLine(raw);
+        this.lines.push(row);
+        if (this.matches(row)) batch.prepend(this.rowElement(row));
       }
-      return this.sidebar.wrapper.ws.cmd("consoleLogStream", {
-        filter: this.filter
-      }, (function(_this) {
-        return function(res) {
-          return _this.stream_id = res.stream_id;
-        };
-      })(this));
-    };
+      this.text.prepend(batch);
+      for (const row of this.lines.splice(0, Math.max(0, this.lines.length - limit))) {
+        if (this.matches(row)) this.text.lastElementChild?.remove();
+      }
+      if (wasAtTop) this.text.scrollTop = 0;
+      this.updateList();
+    }
 
-    Console.prototype.close = function() {
-      window.top.location.hash = "";
-      this.sidebar.move_lock = "y";
-      this.sidebar.startDrag();
-      return this.sidebar.stopDrag();
-    };
+    renderRows() {
+      const selected = this.selectedRow;
+      const rows = this.lines.filter(row => this.matches(row)).reverse();
+      this.text.replaceChildren(...rows.map(row => this.rowElement(row)));
+      if (selected && !this.matches(selected)) this.clearDetail();
+      this.updateList();
+    }
 
-    Console.prototype.open = function() {
+    updateList() {
+      const count = this.text.childElementCount;
+      this.container.find(".console-count").text(count + (count === 1 ? " entry" : " entries") + " shown. Times in UTC.");
+      this.empty.textContent = count ? "" : this.loading ? "Loading logs…" :
+        this.query || this.filter !== "All" ? "No matching log entries." : "No log entries yet.";
+      if (!count && !this.selectedRow) this.clearDetail();
+      if (!count) return;
+      const current = this.text.querySelector('[aria-current="true"]');
+      if (current) current.tabIndex = 0;
+      else if (!this.selectedRow) this.selectEntry(this.text.firstElementChild, false);
+      else this.text.firstElementChild.tabIndex = 0;
+    }
+
+    rowElement(row) {
+      const element = document.createElement("button");
+      element.type = "button";
+      element.className = "console-row";
+      element.logEntry = row;
+      element.dataset.level = row.level.toUpperCase();
+      element.tabIndex = -1;
+      if (this.selectedRow === row) element.setAttribute("aria-current", "true");
+      element.append(span("console-row-level", this.levelLabel(row)), span("console-row-time", row.time),
+        span("console-row-message", row.message));
+      return element;
+    }
+
+    levelLabel(row) {
+      return row.level ? row.level[0].toUpperCase() + row.level.slice(1).toLowerCase() : "Log";
+    }
+
+    selectEntry(element, userSelected) {
+      const row = element.logEntry;
+      const previous = this.text.querySelector('[aria-current="true"]');
+      if (previous) { previous.removeAttribute("aria-current"); previous.tabIndex = -1; }
+      element.setAttribute("aria-current", "true");
+      element.tabIndex = 0;
+      this.selectedRow = row;
+      const header = document.createElement("div");
+      header.className = "console-detail-head";
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "console-back";
+      back.textContent = "‹ Back";
+      back.addEventListener("click", () => this.showList());
+      const title = document.createElement("h2");
+      title.textContent = "Log details";
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "console-copy";
+      copy.textContent = "Copy entry";
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(row.raw);
+          copy.textContent = "Copied";
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(original);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          copy.textContent = "Text selected";
+        }
+      });
+      header.append(back, title, copy);
+      const level = span("console-detail-level", this.levelLabel(row));
+      level.dataset.level = row.level.toUpperCase();
+      const message = document.createElement("h3");
+      message.textContent = row.message;
+      const fields = document.createElement("dl");
+      for (const [label, value] of [["Time (UTC)", row.time], ["Source", row.source]]) {
+        if (!value) continue;
+        const group = document.createElement("div"), key = document.createElement("dt"), item = document.createElement("dd");
+        key.textContent = label;
+        item.textContent = value;
+        group.append(key, item);
+        fields.append(group);
+      }
+      const originalTitle = document.createElement("h4");
+      originalTitle.textContent = "Original entry";
+      const original = document.createElement("pre");
+      original.textContent = row.raw;
+      this.detail.replaceChildren(header, level, message, fields, originalTitle, original);
+      if (userSelected) {
+        this.container.addClass("console-show-detail");
+        if (back.offsetWidth) back.focus({preventScroll:true});
+      }
+    }
+
+    showList() {
+      this.container.removeClass("console-show-detail");
+      const target = this.text.querySelector('[aria-current="true"]') || this.text.firstElementChild || this.container.find(".console-search")[0];
+      target.focus({preventScroll:true});
+    }
+
+    clearDetail() {
+      this.selectedRow = null;
+      this.container.removeClass("console-show-detail");
+      this.detail.replaceChildren(span("console-detail-empty", "Select a log entry to see its details."));
+    }
+
+    open() {
+      if (this.opened) return;
       this.sidebar.startDrag();
       this.sidebar.moved("y");
       this.sidebar.fixbutton_targety = this.sidebar.page_height - this.sidebar.fixbutton_inity - this.sidebar.fixbutton_bottom;
-      return this.sidebar.stopDrag();
-    };
+      this.sidebar.stopDrag();
+    }
 
-    Console.prototype.onOpened = function() {
+    close() {
+      if (!this.opened) return;
+      if (location.hash.startsWith("#EpixNet:Console")) history.replaceState(history.state, "", location.pathname + location.search);
+      this.sidebar.move_lock = "y";
+      this.sidebar.startDrag();
+      this.sidebar.stopDrag();
+    }
+
+    onOpened() {
       this.sidebar.onClosed();
-      return this.log("onOpened");
-    };
+      this.container.find('[data-view][aria-current="page"]')[0].focus({preventScroll:true});
+    }
 
-    Console.prototype.onClosed = function() {
+    onClosed() {
       $(document.body).removeClass("body-console");
-      if (this.stream_id) {
-        return this.sidebar.wrapper.ws.cmd("consoleLogStreamRemove", {
-          stream_id: this.stream_id
-        });
+      this.stopStream();
+      if (this.evx) this.evx.hide();
+      if (this.container && this.container[0].contains(document.activeElement)) {
+        this.sidebar.fixbutton.find(".fixbutton-bg")[0].focus({preventScroll:true});
       }
-    };
+    }
 
-    Console.prototype.cleanup = function() {
-      if (this.container) {
-        this.container.remove();
-        return this.container = null;
-      }
-    };
+    cleanup() {
+      if (this.evx) this.evx.destroy();
+      this.evx = null;
+      if (this.container) this.container.remove();
+      this.container = this.tag = null;
+      this.lines = [];
+      this.selectedRow = null;
+      this.paused = false;
+    }
 
-    Console.prototype.stopDragY = function() {
-      var targety;
-      if (this.sidebar.fixbutton_targety === this.sidebar.fixbutton_inity) {
-        targety = 0;
-        this.opened = false;
-      } else {
-        targety = this.sidebar.fixbutton_targety - this.sidebar.fixbutton_inity;
-        this.onOpened();
-        this.opened = true;
-      }
-      if (this.tag) {
-        this.tag.css("transition", "0.5s ease-out");
-        this.tag.css("transform", "translateY(" + targety + "px)").one(transitionEnd, (function(_this) {
-          return function() {
-            _this.tag.css("transition", "");
-            if (!_this.opened) {
-              return _this.cleanup();
-            }
-          };
-        })(this));
-      }
-      this.log("stopDragY", "opened:", this.opened, targety);
-      if (!this.opened) {
-        return this.onClosed();
-      }
-    };
-
-    Console.prototype.changeFilter = function(filter) {
-      this.filter = filter;
-      if (this.filter === "") {
-        this.read_size = 32 * 1024;
-      } else {
-        this.read_size = 5 * 1024 * 1024;
-      }
-      return this.loadConsoleText();
-    };
-
-    Console.prototype.handleTabClick = function(e) {
-      var elem;
-      elem = $(e.currentTarget);
-      this.tab_active = elem.data("filter");
-      $("a", this.tabs).removeClass("active");
-      elem.addClass("active");
-      this.changeFilter(this.tab_active);
-      window.top.location.hash = "#EpixNet:Console:" + elem.data("title");
-      return false;
-    };
-
-    return Console;
-
-  })(Class);
-
+    stopDragY() {
+      if (!this.tag) return;
+      const opened = this.sidebar.fixbutton_targety !== this.sidebar.fixbutton_inity;
+      const y = opened ? this.sidebar.fixbutton_targety - this.sidebar.fixbutton_inity : 0;
+      this.opened = opened;
+      if (opened) this.onOpened();
+      else this.onClosed();
+      this.tag.css({transition:"transform 0.3s ease-out", transform:"translateY(" + y + "px)"});
+      clearTimeout(this.cleanupTimer);
+      if (!opened) this.cleanupTimer = setTimeout(() => { if (!this.opened) this.cleanup(); }, 315);
+    }
+  }
   window.Console = Console;
-
-}).call(this);
+})();
 
 /* ---- Menu.coffee ---- */
 
@@ -663,6 +765,12 @@ window.initScrollable = function (chrome) {
     }
 
     Sidebar.prototype.initFixbutton = function() {
+      this.fixbutton.find(".fixbutton-bg").attr("aria-keyshortcuts", "ArrowDown").on("keydown", event => {
+        if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+          event.preventDefault();
+          this.console.open();
+        }
+      });
       this.fixbutton.on("mousedown touchstart", (function(_this) {
         return function(e) {
           if (e.button > 0) {

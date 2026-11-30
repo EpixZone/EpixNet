@@ -106,6 +106,9 @@ pub fn redact_for_gateway(mut payload: Value) -> Value {
             "grant".into(),
             enabled.map(|enabled| json!({ "enabled": enabled })).unwrap_or(Value::Null),
         );
+        if let Some(effective) = object.get_mut("effective").and_then(Value::as_object_mut) {
+            effective.remove("retains_tracker_limits");
+        }
         if let Some(jobs) = object.get("jobs").and_then(Value::as_array) {
             let jobs: Vec<Value> = jobs
                 .iter()
@@ -131,7 +134,7 @@ pub fn redact_for_gateway(mut payload: Value) -> Value {
                 .collect();
             object.insert("reasons".into(), Value::Array(kept));
         }
-        for key in ["generations", "runs", "run_count", "asked_unix"] {
+        for key in ["generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
             object.remove(key);
         }
     }
@@ -176,6 +179,45 @@ impl WsCommand for EvxStatus {
         let xite = target_xite(s, params.xite.as_deref())?;
         let payload = service(&s.state)?.status(&s.state, &xite).await?;
         Ok(if gateway_visitor(s).await { redact_for_gateway(payload) } else { payload })
+    }
+}
+
+async fn require_local_management(s: &WsSession, cmd: &str) -> Result<(), String> {
+    require_wrapper_or_operator(s, cmd)?;
+    if gateway_visitor(s).await {
+        return Err(format!("{cmd} is unavailable to gateway visitors"));
+    }
+    Ok(())
+}
+
+/// Node-wide activity is private to the local operator.
+pub struct EvxActivity;
+#[async_trait]
+impl WsCommand for EvxActivity {
+    fn name(&self) -> &'static str { "evxActivity" }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        require_local_management(s, self.name()).await?;
+        let params: XiteParams = object_params(p)?;
+        let xite = params.xite.as_deref().map(|xite| target_xite(s, Some(xite))).transpose()?;
+        service(&s.state)?.activity(&s.state, xite.as_deref()).await
+    }
+}
+
+/// Inspect the bound xite's private workspace without executing code or
+/// giving a page access to sizes from another xite.
+pub struct EvxWorkspaceUsage;
+#[async_trait]
+impl WsCommand for EvxWorkspaceUsage {
+    fn name(&self) -> &'static str { "evxWorkspaceUsage" }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        require_local_management(s, self.name()).await?;
+        let params: XiteParams = object_params(p)?;
+        let xite = target_xite(s, params.xite.as_deref())?;
+        let service = service(&s.state)?;
+        tokio::task::spawn_blocking(move || service.workspace_usage(&xite))
+            .await.map_err(|error| format!("EVX workspace inspection failed: {error}"))?
     }
 }
 
@@ -235,6 +277,8 @@ struct SetLimitsParams {
     #[serde(default)]
     xite: Option<String>,
     limits: Limits,
+    expected_generation: Option<u64>,
+    expected_limits_generation: Option<u64>,
 }
 
 /// `evxSetLimits {xite?, limits}`.
@@ -248,7 +292,12 @@ impl WsCommand for EvxSetLimits {
         require_wrapper_or_operator(s, self.name())?;
         let params: SetLimitsParams = object_params(p)?;
         let xite = target_xite(s, params.xite.as_deref())?;
-        service(&s.state)?.set_limits(&s.state, &xite, &params.limits).await
+        let expected = match (params.expected_generation, params.expected_limits_generation) {
+            (None, None) => None,
+            (Some(authority), Some(limits)) => Some((authority, limits)),
+            _ => return Err("expected_generation and expected_limits_generation must be supplied together".into()),
+        };
+        service(&s.state)?.set_limits_if_current(&s.state, &xite, &params.limits, expected).await
     }
 }
 
@@ -353,6 +402,8 @@ pub fn all() -> Vec<Arc<dyn WsCommand>> {
     vec![
         Arc::new(EvxInspect),
         Arc::new(EvxStatus),
+        Arc::new(EvxActivity),
+        Arc::new(EvxWorkspaceUsage),
         Arc::new(EvxRequest),
         Arc::new(EvxGrant),
         Arc::new(EvxRevoke),
@@ -368,6 +419,39 @@ pub fn all() -> Vec<Arc<dyn WsCommand>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn activity_accounting_keeps_operator_scope_and_gateway_privacy_with_evx_off() {
+        use epix_ui::command::WRAPPER_ID_BASE;
+        use epix_ui::CommandRegistry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let app = AppState::new("test");
+        let service = Arc::new(EvxService::open(temp.path().join("evx"), None).unwrap());
+        app.install_capability(CAPABILITY_KEY, service);
+        app.set_plugin_enabled(crate::PLUGIN_NAME, false).await;
+        let mut registry = CommandRegistry::empty();
+        registry.register_for_plugin(crate::PLUGIN_NAME, Arc::new(EvxActivity));
+        registry.register_for_plugin(crate::PLUGIN_NAME, Arc::new(EvxWorkspaceUsage));
+        let wrapper = WsSession::new_wrapper(app.clone(), Some("site".into()));
+        let page = WsSession::new(app.clone(), Some("site".into()));
+        let operator = WsSession::new_trusted(app.clone(), None);
+        let elevated = WRAPPER_ID_BASE + 1;
+        for cmd in ["evxActivity", "evxWorkspaceUsage"] {
+            assert!(registry.dispatch(&page, cmd, &json!({}), elevated).await.is_err());
+            assert!(registry.dispatch(&wrapper, cmd, &json!({}), 1).await.is_err());
+            assert!(registry.dispatch(&wrapper, cmd, &json!({"xite":"other"}), elevated).await.is_err());
+            assert!(registry.dispatch(&wrapper, cmd, &json!({"secret":1}), elevated).await.is_err());
+            let payload = registry.dispatch(&wrapper, cmd, &json!({}), elevated).await.unwrap();
+            assert!(payload.is_object(), "{cmd} must remain available with execution disabled");
+        }
+        app.config_set("ui_restrict", json!(true)).await;
+        for cmd in ["evxActivity", "evxWorkspaceUsage"] {
+            assert!(registry.dispatch(&wrapper, cmd, &json!({}), elevated).await.is_err());
+            let payload = registry.dispatch(&operator, cmd, &json!({"xite":"other"}), 1).await.unwrap();
+            assert!(payload.is_object());
+        }
+    }
 
     #[test]
     fn a_gateway_visitor_sees_no_status_reason_drawn_from_the_grant_record() {
@@ -428,7 +512,10 @@ mod tests {
     fn a_gateway_visitor_learns_only_whether_execution_is_enabled() {
         let status = json!({
             "xite": "1A",
-            "grant": { "enabled": true, "label": "laptop", "limits": { "fuel": 1 }, "created_unix": 7, "generation": 3 },
+            "grant": { "enabled": true, "label": "laptop", "limits": { "fuel": 1 }, "created_unix": 7, "generation": 3, "tracker_urls": ["https://feed.example/old"] },
+            "tracker_signer": "local-user",
+            "effective": { "retains_tracker_limits": true },
+            "tracker_feeds": [{"url":"https://feed.example/current","mirrors":[]}],
             "generations": { "generation": 3 },
             "runs": [{ "status": "ok" }],
             "run_count": 1,
@@ -443,14 +530,15 @@ mod tests {
         assert_eq!(redacted["grant"], json!({ "enabled": true }));
         assert_eq!(redacted["xite"], "1A");
         assert_eq!(redacted["running"], false);
+        assert_eq!(redacted["tracker_feeds"][0]["url"], "https://feed.example/current");
         assert_eq!(redacted["host"]["execution"], true);
         assert_eq!(redacted["jobs"], json!([{ "job": "sync", "enabled": true }]));
         assert_eq!(redacted["scheduler"], json!({ "enabled": true }));
-        for gone in ["generations", "runs", "run_count", "asked_unix"] {
+        for gone in ["generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
             assert!(redacted.get(gone).is_none(), "{gone} survived");
         }
         let text = redacted.to_string();
-        for secret in ["laptop", "created_unix", "limits", "generation", "next_due", "waiting_reason", "failures", "busy_workers", "next_wake", "macos"] {
+        for secret in ["laptop", "local-user", "feed.example/old", "retains_tracker_limits", "created_unix", "limits", "generation", "next_due", "waiting_reason", "failures", "busy_workers", "next_wake", "macos"] {
             assert!(!text.contains(secret), "gateway response contains a private field");
         }
         // No grant stays no grant; a non-object payload is left alone.

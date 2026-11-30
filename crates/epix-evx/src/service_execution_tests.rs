@@ -95,10 +95,10 @@ async fn wait_for(what: &str, check: impl Fn() -> bool) {
 
 /// The fixture's data root; dropping it deletes the AppContainer profiles
 /// its workspaces created on Windows (production profiles are retained).
-struct TestRoot(tempfile::TempDir);
+struct TestRoot { dir: tempfile::TempDir, owner: String }
 impl Drop for TestRoot {
     fn drop(&mut self) {
-        let workspaces = self.0.path().join("private/evx/workspaces");
+        let workspaces = self.dir.path().join("private/evx/workspaces");
         #[cfg(windows)]
         if let Ok(entries) = std::fs::read_dir(&workspaces) {
             for entry in entries.flatten() {
@@ -113,11 +113,11 @@ impl Drop for TestRoot {
 }
 
 async fn fixture(with_job: bool, scheduler: bool) -> (TestRoot, Arc<AppState>, Arc<EvxService>, String) {
-    fixture_with_program(with_job, scheduler, READY_THEN_SPIN, "game.score.get").await
+    fixture_with_program(with_job, scheduler, READY_THEN_SPIN, "game.score.get", None).await
 }
 
 async fn fixture_with_program(
-    with_job: bool, scheduler: bool, program: &str, capability: &str,
+    with_job: bool, scheduler: bool, program: &str, capability: &str, requested_storage: Option<u64>,
 ) -> (TestRoot, Arc<AppState>, Arc<EvxService>, String) {
     let worker = worker_binary();
     let dir = tempfile::tempdir().unwrap();
@@ -145,7 +145,10 @@ async fn fixture_with_program(
             "max_concurrency": 1
         } } }
     });
-    if capability == "trackers.refresh" && with_job {
+    if let Some(bytes) = requested_storage {
+        content["evx"]["programs"]["calc"]["limits"]["storage_bytes"] = json!(bytes);
+    }
+    if capability == "trackers.refresh" {
         install_tracker_fixture(&app, &storage, &mut content, &key);
     }
     if !with_job {
@@ -166,7 +169,45 @@ async fn fixture_with_program(
         program: None, limits: None, label: None, shown: Some(Shown::of(&inspection)),
     }).await.unwrap();
 
-    (TestRoot(dir), app, service, xite)
+    (TestRoot { dir, owner: key }, app, service, xite)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activity_quota_editor_changes_real_guest_write_capacity_above_and_below_request() {
+    let request = r#"{"op":"workspace.write","path":"data","text":"abcdefgh"}"#;
+    let literal: String = request.bytes().map(|byte| format!(r"\{byte:02x}")).collect();
+    let guest = format!(r#"(module
+        (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "{literal}")
+        (func (export "run") (result i32)
+            (call $call (i32.const 0) (i32.const {}) (i32.const 4096) (i32.const 4096))))"#, request.len());
+    let (_dir, app, service, xite) = fixture_with_program(false, false, &guest, "workspace.write", Some(4)).await;
+    let file = service.workspace_dir(&xite).join("data");
+    let request = || service.run_once(&app, &xite, "calc", None);
+    let check_denied = |result: &serde_json::Value| {
+        let response = &result["responses"][0];
+        assert_eq!(response["ok"], false, "{result}");
+        assert!(response["error"].as_str().is_some_and(|s| s.contains("quota")), "{result}");
+    };
+    check_denied(&request().await.unwrap());
+    assert!(!file.exists());
+    let (grant, generation) = service.durable().xite_grant(&xite).unwrap().unwrap();
+    assert_eq!(grant.limits.storage_bytes, 4);
+    let mut limits = grant.limits;
+    limits.storage_bytes = 32;
+    service.set_limits_if_current(&app, &xite, &limits, Some((generation.generation, generation.limits_generation))).await.unwrap();
+    let allowed = request().await.unwrap();
+    assert_eq!(allowed["responses"][0], json!({"ok":true,"bytes":8}), "{allowed}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"abcdefgh");
+    assert_eq!(service.workspace_usage(&xite).unwrap()["used_bytes"], 8);
+    limits.storage_bytes = 2;
+    service.set_limits(&app, &xite, &limits).await.unwrap();
+    check_denied(&request().await.unwrap());
+    let usage = service.workspace_usage(&xite).unwrap();
+    assert_eq!(usage["limit_bytes"], 2);
+    assert_eq!(usage["used_bytes"], 8);
+    assert_eq!(std::fs::read(&file).unwrap(), b"abcdefgh");
 }
 
 const TRACKER_REQUEST: &str = r#"(module
@@ -234,9 +275,9 @@ fn install_tracker_fixture(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daily_tracker_job_publishes_a_signed_user_list_without_a_browser() {
     let (dir, app, service, xite) =
-        fixture_with_program(true, true, TRACKER_REQUEST, "trackers.refresh").await;
+        fixture_with_program(true, true, TRACKER_REQUEST, "trackers.refresh", None).await;
     let auth = app.user_auth_address(&xite).await.unwrap();
-    let storage = XiteStorage::new(dir.0.path().join("data").join(&xite));
+    let storage = XiteStorage::new(dir.dir.path().join("data").join(&xite));
     let root = storage.read("content.json").unwrap();
     let governor = storage.read("data/users/content.json").unwrap();
     assert!(!app.xite_owned(&xite).await);
@@ -283,12 +324,178 @@ async fn daily_tracker_job_publishes_a_signed_user_list_without_a_browser() {
     service.shutdown();
 }
 
+fn edit_tracker_root(
+    storage: &XiteStorage, owner: &str, edit: impl FnOnce(&mut serde_json::Value),
+) {
+    let mut root: serde_json::Value = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+    edit(&mut root);
+    epix_content::sign(&mut root, owner).unwrap();
+    storage.write("content.json", epix_content::dumps_content(&root).as_bytes()).unwrap();
+}
+
+fn replace_tracker_feeds(storage: &XiteStorage, owner: &str, sources: serde_json::Value) {
+    let bytes = serde_json::to_vec(&json!({ "sources": sources })).unwrap();
+    storage.write("sources.json", &bytes).unwrap();
+    edit_tracker_root(storage, owner, |root| {
+        root["files"]["sources.json"] = json!({"size":bytes.len(),"sha512":XiteStorage::hash_bytes(&bytes)});
+    });
+}
+
+fn tracker_consent(inspection: &crate::service::Inspection, mode: GrantMode) -> GrantRequest {
+    let once = matches!(mode, GrantMode::Once);
+    GrantRequest {
+        xite: inspection.xite.clone(), declaration_digest: inspection.digest.clone(), mode,
+        program: once.then(|| "calc".into()), limits: None, label: None,
+        shown: Some(Shown::of(inspection)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_scope_handles_stale_dialogs_tokens_and_unrelated_scheduled_programs() {
+    const A: &str = "https://newtrackon.com/api/stable";
+    const B: &str = "https://ngosang.github.io/trackerslist/trackers_best.txt";
+    const C: &str = "https://cf.trackerslist.com/best.txt";
+    const D: &str = "https://cf.trackerslist.com/changed.txt";
+    let (root, app, service, xite) = fixture_with_program(true, false, TRACKER_REQUEST, "trackers.refresh", None).await;
+    let storage = XiteStorage::new(root.dir.path().join("data").join(&xite));
+    // Two programs on the same xite, only one of which calls the network.
+    let local = evx_runtime::text_to_binary(r#"(module (memory (export "memory") 1) (func (export "run") (result i32) i32.const 0))"#).unwrap();
+    storage.write("evx/local.wasm", &local).unwrap();
+    edit_tracker_root(&storage, &root.owner, |manifest| {
+        manifest["files"]["evx/local.wasm"] = json!({"size":local.len(),"sha512":XiteStorage::hash_bytes(&local)});
+        let mut program = manifest["evx"]["programs"]["calc"].clone();
+        program["entry"] = json!("evx/local.wasm");
+        program["capabilities"] = json!([]);
+        manifest["evx"]["programs"]["local"] = program;
+        let mut job = manifest["evx"]["jobs"]["sync"].clone();
+        job["program"] = json!("local");
+        manifest["evx"]["jobs"]["local-job"] = job;
+    });
+    let inspect = || service.inspect(&app, &xite);
+    let first = inspect().await.unwrap();
+    let enabled = service.grant(&app, tracker_consent(&first, GrantMode::Enable)).await.unwrap();
+    let sorted = json!([C, A, B]);
+    assert_eq!(enabled["grant"]["tracker_urls"], sorted);
+    let token = service.grant(&app, tracker_consent(&first, GrantMode::Once)).await.unwrap();
+
+    // Move a mirror into a primary slot and remove an approved path.
+    replace_tracker_feeds(&storage, &root.owner, json!([B, A]));
+    let reduced = inspect().await.unwrap();
+    assert_eq!(first.digest, reduced.digest);
+    let now = crate::service::now_unix().unwrap();
+    assert!(reduced.covers_declaration(now));
+    assert!(service.durable().jobs(&xite).unwrap().iter().all(|row| row.paused_reason.is_none()));
+    assert!(service.run_once(&app, &xite, "calc", token["token"].as_str()).await.unwrap_err().contains("token refused"));
+    for mode in [GrantMode::Enable, GrantMode::Once] {
+        assert_eq!(service.grant(&app, tracker_consent(&first, mode)).await.unwrap_err(), crate::service::SHOWN_CHANGED);
+    }
+    // Same allowlisted host, different path, used only as fallback.
+    replace_tracker_feeds(&storage, &root.owner, json!([{"url": A, "mirrors": [B, D]}]));
+    let expanded = inspect().await.unwrap();
+    assert_eq!(expanded.digest, first.digest);
+    let view = expanded.to_json(now, Ok(()));
+    assert_eq!(view["tracker_feeds"], json!([{"url":A,"mirrors":[B,D]}]));
+    assert_eq!(view["grant"]["tracker_urls"], sorted);
+    assert_eq!(view["grant"]["covers_declaration"], false);
+    for row in service.durable().jobs(&xite).unwrap() {
+        let expected = (row.job == "sync").then_some("declaration_outgrew_grant");
+        assert_eq!(row.paused_reason.as_deref(), expected, "{}", row.job);
+    }
+    assert!(service.run_once(&app, &xite, "calc", None).await.unwrap_err().contains("fresh consent"));
+    assert_eq!(service.run_once(&app, &xite, "local", None).await.unwrap()["status"], "ok");
+    let granted = service.grant(&app, tracker_consent(&expanded, GrantMode::Enable)).await.unwrap();
+    assert_eq!(granted["grant"]["tracker_urls"], json!([D, A, B]));
+    assert!(service.durable().jobs(&xite).unwrap().iter().all(|row| row.paused_reason.is_none()));
+
+    // A migrated row retains its signer and its other permissions, but has
+    // no record of approved destinations. Its first refresh needs a prompt.
+    let (mut legacy, _) = service.durable().xite_grant(&xite).unwrap().unwrap();
+    legacy.tracker_urls = None;
+    service.durable().set_xite_grant(&legacy).unwrap();
+    assert!(!inspect().await.unwrap().covers_declaration(now));
+    assert!(service.run_once(&app, &xite, "calc", None).await.unwrap_err().contains("fresh consent"));
+    assert_eq!(service.run_once(&app, &xite, "local", None).await.unwrap()["status"], "ok");
+
+    // A malformed tracker configuration doesn't prevent unrelated consent.
+    replace_tracker_feeds(&storage, &root.owner, json!(["http://newtrackon.com/invalid"]));
+    let invalid = inspect().await.unwrap();
+    let view = invalid.to_json(now, Ok(()));
+    assert!(view["tracker_feeds"].is_null());
+    assert!(view["tracker_feeds_error"].is_string());
+    assert_eq!(view["requested"]["programs"], json!(["local"]));
+    let local_request = GrantRequest { program: Some("local".into()), shown: None,
+        ..tracker_consent(&invalid, GrantMode::Once) };
+    assert!(service.grant(&app, local_request).await.unwrap()["token"].is_string());
+    let reenabled = service.grant(&app, tracker_consent(&invalid, GrantMode::Enable)).await.unwrap();
+    assert!(reenabled["grant"]["tracker_urls"].is_null());
+    replace_tracker_feeds(&storage, &root.owner, json!([A]));
+    let recovered = inspect().await.unwrap();
+    assert!(recovered.covers_program(now, "local"));
+    assert!(!recovered.covers_program(now, "calc"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_url_reapproval_preserves_concurrent_quota_edits_unless_an_explicit_limit_is_supplied() {
+    let (root, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh", None).await;
+    let storage = XiteStorage::new(root.dir.path().join("data").join(&xite));
+    replace_tracker_feeds(&storage, &root.owner, json!(["https://newtrackon.com/updated"]));
+    let inspection = service.inspect(&app, &xite).await.unwrap();
+    let allow = tracker_consent(&inspection, GrantMode::Enable);
+    let (current, _) = service.durable().xite_grant(&xite).unwrap().unwrap();
+    let mut custom = current.limits;
+    assert_eq!(custom.storage_bytes, 0);
+    custom.storage_bytes = 4096;
+    service.set_limits(&app, &xite, &custom).await.unwrap();
+    let fresh = service.inspect_json(&app, &xite).await.unwrap();
+    assert_eq!(fresh["effective"]["retains_tracker_limits"], true);
+    assert_eq!(fresh["effective"]["limits"]["storage_bytes"], 0);
+    assert_eq!(fresh["grant"]["limits"]["storage_bytes"], 4096);
+    let result = service.grant(&app, allow).await.unwrap();
+    assert_eq!(result["grant"]["limits"]["storage_bytes"], 4096);
+
+    custom.storage_bytes = 128;
+    let mut explicit = tracker_consent(&inspection, GrantMode::Enable);
+    explicit.limits = Some(custom);
+    let result = service.grant(&app, explicit).await.unwrap();
+    assert_eq!(result["grant"]["limits"]["storage_bytes"], 128);
+
+    service.revoke(&app, &xite).await.unwrap();
+    let fresh = service.inspect_json(&app, &xite).await.unwrap();
+    assert_eq!(fresh["effective"]["retains_tracker_limits"], false);
+    let result = service.grant(&app, tracker_consent(&inspection, GrantMode::Enable)).await.unwrap();
+    assert_eq!(result["grant"]["limits"]["storage_bytes"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracker_scope_is_rechecked_after_the_guest_exits() {
+    for once in [true, false] {
+        let (root, app, service, xite) =
+            fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh", None).await;
+        let storage = XiteStorage::new(root.dir.path().join("data").join(&xite));
+        let signer = app.user_auth_address(&xite).await.unwrap();
+        let token = if once {
+            let inspection = service.inspect(&app, &xite).await.unwrap();
+            Some(service.grant(&app, tracker_consent(&inspection, GrantMode::Once)).await.unwrap())
+        } else { None };
+        let signer_key = root.owner.clone();
+        let hook_storage = storage.clone();
+        service.before_run_classification.lock().unwrap().replace(Box::new(move |_, result| {
+            assert!(result.tracker_refresh_requested);
+            let url = if once { "https://cf.trackerslist.com/best.txt" } else { "https://cf.trackerslist.com/changed.txt" };
+            replace_tracker_feeds(&hook_storage, &signer_key, json!([url]));
+        }));
+        let result = service.run_once(&app, &xite, "calc", token.as_ref().and_then(|v| v["token"].as_str())).await.unwrap();
+        assert_eq!(result["status"], "denied", "{result}");
+        assert!(!storage.exists(&format!("data/users/{signer}/trackers.txt")));
+    }
+}
+
 // The worker finishes with a real, authorized intent. A concurrent revocation
 // or limits change between that request and the node effect must still win.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
     for revoke in [true, false] {
-        let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh").await;
+        let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh", None).await;
         let state = Arc::clone(&service);
         let target = xite.clone();
         service.before_run_classification.lock().unwrap().replace(Box::new(move |_, result| {
@@ -297,7 +504,7 @@ async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
                 state.durable().revoke_xite(&target).unwrap();
             } else {
                 let (grant, _) = state.durable().xite_grant(&target).unwrap().unwrap();
-                let limits = evx_api::Limits { host_calls: grant.limits.host_calls - 1, ..grant.limits };
+                let limits = evx_api::Limits { fuel: grant.limits.fuel - 1, ..grant.limits };
                 state.durable().set_xite_limits(&target, &limits).unwrap();
             }
         }));
@@ -311,7 +518,7 @@ async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tracker_grants_and_once_tokens_bind_the_selected_identity() {
-    let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh").await;
+    let (_dir, app, service, xite) = fixture_with_program(false, false, TRACKER_REQUEST, "trackers.refresh", None).await;
     let first = service.inspect(&app, &xite).await.unwrap();
     let shown = Shown::of(&first);
     let request = || GrantRequest {
@@ -507,3 +714,6 @@ async fn a_queued_request_cannot_miss_plugin_disable_and_reenable() {
         assert_eq!(result["worker_started"], false, "queued request missed the disabled epoch: {result}");
     }
 }
+
+#[path = "tracker_url_browser_tests.rs"]
+mod tracker_url_browser_tests;

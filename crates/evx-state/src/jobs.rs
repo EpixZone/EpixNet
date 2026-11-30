@@ -826,6 +826,31 @@ impl DurableState {
         })
     }
 
+    /// The first scheduled jobs in due order across enabled background
+    /// grants. An expired grant and a job scheduled past its grant's expiry
+    /// cannot run. Bound the SQLite result before bringing it into memory.
+    pub fn activity_jobs(&self, xite: Option<&str>, now: u64) -> Result<Vec<JobRow>> {
+        if let Some(xite) = xite {
+            identifier(xite)?;
+        }
+        timestamp(now, "now")?;
+        let conn = crate::connect(&self.path)?;
+        let mut query = conn.prepare(&format!(
+            "SELECT {JOINED_JOB_COLUMNS} FROM jobs AS j JOIN xite_grants AS g ON g.xite=j.xite
+             WHERE j.enabled=1 AND j.paused_reason IS NULL AND j.next_due_unix IS NOT NULL
+             AND g.enabled=1 AND g.allow_background=1
+             AND (g.expires_unix IS NULL OR g.expires_unix>MAX(?1,j.next_due_unix))
+             AND (?3 IS NULL OR j.xite=?3)
+             ORDER BY j.next_due_unix, j.xite, j.job LIMIT ?2"
+        ))?;
+        let mut rows = query.query(params![now, crate::MAX_RUNS, xite])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            jobs.push(job_row(row)?);
+        }
+        Ok(jobs)
+    }
+
     /// Every job due at `now`: enabled, not paused, with a `next_due_unix`
     /// at or before `now`, whose xite holds a xite grant that is enabled,
     /// allows background work and has not expired. Ordered by due time, so

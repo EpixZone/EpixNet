@@ -48,6 +48,16 @@ impl AppleBackend {
 
     pub(crate) fn binding(&self) -> &str { &self.binding }
 
+    /// An unassigned xite has no workspace. For an assigned slot the
+    /// file service owns the guest data; its host control directory cannot
+    /// be used to infer usage. Lookup does not allocate or open a session.
+    pub(crate) fn workspace_usage(&self, xite: &str) -> Option<(u64, usize)> {
+        match self.registry.lookup(xite) {
+            Ok(None) => Some((0, 0)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn prepare(&self, xite: &str, grant: evx_api::Grant, limits: evx_api::Limits,
         allocate: bool) -> Result<Option<(Arc<Broker>, Config)>, String> {
         let mut workspaces = self.workspaces.lock().map_err(|_| "Apple workspace sessions unavailable")?;

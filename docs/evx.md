@@ -30,6 +30,40 @@ Compiler-free Pulley and mobile limits are described in
 [`evx-mobile.md`](evx-mobile.md). Workspace read provenance and explicit
 recovery are described in [`evx-workspace-provenance.md`](evx-workspace-provenance.md).
 
+## Operator console
+
+Pull down the fix icon, or focus it and press the down arrow. Open **EVX** and choose
+**This xite** to review its signed programs and schedules, enable EVX, pause or resume a job,
+or run it now. In **Resource limits**, compare the signed request, the current grant and the
+host ceiling. Enter a new workspace quota in MiB and select **Save limits**. **Use signed
+defaults** loads the defaults into the editor for review before saving.
+
+Choose **All xites** to inspect active, queued, scheduled and recent runs on this node.
+Selecting a completed run shows its outcome, timing, resource measurements and message.
+The **Logs** tab shows the node log. Select an entry to read or copy its original text.
+
+The local wrapper and operator socket can read `evxActivity {}` for node-wide activity or pass
+`{"xite":"<address>"}` for a single xite. Each of the four lists returns up to 50 records after
+filtering. `running` follows a request from acquiring its xite's execution lock through host-side
+effects and completion. `queued` lists requests waiting for that lock. `scheduled` lists jobs of
+enabled background grants in due order. `runs` lists retained completions newest first, including
+host status and error messages. Times are Unix seconds. The current xite's detailed job status
+also remains available through `evxStatus`.
+
+`evxWorkspaceUsage` accepts the same optional xite parameter and defaults to the bound xite.
+It reports the bytes and entries in the persistent EVX workspace, the current enabled grant's
+storage limit, and the host ceiling. A missing workspace reports zero. A missing, expired or
+revoked grant has a null limit. Usage fields are null when the workspace cannot be measured safely,
+including an assigned Apple XPC workspace whose guest files are owned by its scoped file service.
+Both commands work with EVX execution disabled. Pages and shared-gateway visitors cannot access
+them. The operator socket may select another xite. A quota editor may pass both
+`expected_generation` and `expected_limits_generation` to `evxSetLimits` to reject a save if
+another operator has replaced the grant or changed the limits since the editor loaded them.
+For persistent grants, the operator can increase the workspace quota above the publisher's request
+up to the host ceiling. Lowering it preserves stored files. A staged replacement needs room for
+both the existing file and the new bytes until commit. An allow-once token uses the program's
+signed limits, clamped to the host ceiling.
+
 ## Crates
 
 | Crate | Role | Trust |
@@ -223,9 +257,10 @@ minute. An existing overdue job can catch up when the node returns.
 
 Publishing starts disabled on every installation. The user selects an xID
 and approves the xite's EVX request. A successful guest invocation that asks
-for a refresh lets the node fetch the root-signed `sources.json`, write and
-sign that user's `data/users/<auth address>/trackers.txt`, and announce the
-child manifest. Closing the browser leaves the job running in the desktop
+for a refresh lets the node download the feeds listed in the root-signed
+`sources.json`. The node writes and signs that user's
+`data/users/<auth address>/trackers.txt` and announces the child manifest.
+Closing the browser leaves the job running in the desktop
 node. Revoking the grant stops future contributions. A successful local
 signature can precede delivery when no peers are online.
 
@@ -236,13 +271,29 @@ publication share the remaining invocation wall time, up to 30 seconds. The
 run history reports whether the node signed the contribution locally and
 whether any peer acknowledged it.
 
-Approval binds the selected xID signing address to the grant or allow-once
-token. Selecting another identity requires its own approval. A page can
-request the wrapper's opt-out confirmation with `evxRequestRevoke`.
+Before **Enable** or **Run once**, the trusted wrapper shows the full HTTPS URL
+of each feed and its fallbacks in order. EpixNet obtains these URLs from the
+verified xite and stores the approved destinations with a persistent grant.
+The node checks every destination before fetching any feed, including fallbacks
+that a successful primary might never need. The HTTPS host restrictions and
+redirect blocking still apply.
 
-EVX state schema 10 adds an optional tracker signer to existing grant rows.
-Older node versions refuse this database after migration. Keep a copy of
-the pre-upgrade EVX state if you plan to run the older version again.
+A publisher can update the data at an approved URL. Removing or reordering URLs
+within a persistent grant also allows the schedule to continue. Adding a new
+path or fallback requires approval, even on a previously approved host. The
+affected scheduled job waits until the user approves the revised list.
+Reviewing new URLs keeps the resource limits saved for that tracker grant.
+An allow-once token binds the exact set of destinations at approval. A changed
+set requires a new token.
+
+Approval also binds the selected xID signing address. Selecting another identity
+requires its own approval. A page can request the wrapper's opt-out confirmation
+with `evxRequestRevoke`.
+
+EVX state schema 11 adds the approved tracker URLs to the signing identity
+introduced in schema 10. Existing tracker grants require one new approval
+before they can fetch again. Other capabilities keep their existing grants.
+Older node versions refuse a newer EVX database.
 
 ### Choosing which list the node reads
 

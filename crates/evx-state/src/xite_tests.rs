@@ -41,6 +41,7 @@ fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         xite: xite.to_owned(),
         tracker_signer: None,
+        tracker_urls: None,
         publisher: "1PublisherAddressXXXXXXXXXXXXXXXXX".to_owned(),
         enabled: true,
         capabilities: BTreeSet::from([Capability::WorkspaceRead, Capability::WorkspaceWrite]),
@@ -701,6 +702,44 @@ fn reopening_keeps_xite_grant_tokens_and_runs() {
 }
 
 #[test]
+fn tracker_url_scope_survives_restarts_and_changes_authority_generation() {
+    let f = fixture();
+    let mut scoped = grant("tracker");
+    scoped.capabilities.insert(Capability::TrackersRefresh);
+    scoped.tracker_signer = Some("signer".into());
+    scoped.tracker_urls = Some(["https://feed.example/a".into()].into());
+    f.state.set_xite_grant(&scoped).unwrap();
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    assert_eq!(reopened.xite_grant("tracker").unwrap().unwrap().0, scoped);
+    scoped.tracker_urls.as_mut().unwrap().insert("https://feed.example/b".into());
+    reopened.set_xite_grant(&scoped).unwrap();
+    assert_eq!(generations(&reopened, "tracker"), (2, 1));
+    reopened.set_xite_grant(&scoped).unwrap();
+    assert_eq!(generations(&reopened, "tracker"), (2, 1));
+    scoped.capabilities.remove(&Capability::TrackersRefresh);
+    assert_err!(reopened.set_xite_grant(&scoped), Error::Invalid(_));
+}
+
+#[test]
+fn tracker_v10_migration_keeps_the_signer_and_history_without_inventing_a_scope() {
+    let f = fixture();
+    let mut legacy = grant("tracker");
+    legacy.capabilities.insert(Capability::TrackersRefresh);
+    legacy.tracker_signer = Some("signer".into());
+    f.state.set_xite_grant(&legacy).unwrap();
+    f.state.record_run("tracker", &run("refresh", ISSUED)).unwrap();
+    {
+        let conn = connect(&f.db_path).unwrap();
+        conn.execute_batch("ALTER TABLE xite_grants DROP COLUMN tracker_urls; PRAGMA user_version=10;").unwrap();
+    }
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(reopened.xite_grant("tracker").unwrap().unwrap().0, legacy);
+    assert_eq!(reopened.runs("tracker").unwrap().len(), 1);
+    assert_eq!(generations(&reopened, "tracker"), (1, 1));
+}
+
+#[test]
 fn database_written_by_the_milestone_one_schema_migrates_in_place() {
     let temp = tempfile::Builder::new()
         .prefix("evx-xite-migrate-")
@@ -937,4 +976,41 @@ fn unknown_fields_are_refused_when_decoding_grants_and_runs() {
     );
     run_json["exit_code"] = json!(0);
     assert!(serde_json::from_value::<RunRecord>(run_json).is_err());
+}
+
+#[test]
+fn activity_runs_are_bounded_across_xites_and_keep_completion_order() {
+    let f = fixture();
+    for i in 0..(MAX_RUNS + 3) {
+        let xite = if i % 2 == 0 { "first" } else { "second" };
+        // A backwards wall clock must not reorder actual completions.
+        f.state.record_run(xite, &run("main", ISSUED - i)).unwrap();
+    }
+    let rows = f.state.activity_runs(None).unwrap();
+    assert_eq!(rows.len(), MAX_RUNS as usize);
+    assert_eq!(rows[0].0, "first");
+    assert_eq!(rows[0].1.started_unix, ISSUED - MAX_RUNS - 2);
+    assert_eq!(rows[1].0, "second");
+    assert_eq!(rows.last().unwrap().1.started_unix, ISSUED - 3);
+    let scoped = f.state.activity_runs(Some("second")).unwrap();
+    assert!(scoped.iter().all(|(xite, _)| xite == "second"));
+    assert_eq!(scoped.last().unwrap().1.started_unix, ISSUED - 1);
+}
+
+#[test]
+fn stale_activity_editor_cannot_overwrite_newer_limits_or_replacement_consent() {
+    let f = fixture();
+    let xite = "sample";
+    let grant = grant(xite);
+    let first = f.state.set_xite_grant(&grant).unwrap();
+    let expected = Some((first.generation, first.limits_generation));
+    let mut edited = grant.limits.clone();
+    edited.storage_bytes += 100;
+    let saved = f.state.set_xite_limits_if_current(xite, &edited, expected).unwrap();
+    assert!(f.state.set_xite_limits_if_current(xite, &grant.limits, expected).is_err());
+    assert_eq!(f.state.xite_grant(xite).unwrap().unwrap().0.limits, edited);
+    f.state.revoke_xite(xite).unwrap();
+    f.state.set_xite_grant(&grant).unwrap();
+    assert!(f.state.set_xite_limits_if_current(xite, &edited, Some((saved.generation, saved.limits_generation))).is_err());
+    assert_eq!(f.state.xite_grant(xite).unwrap().unwrap().0.limits, grant.limits);
 }
