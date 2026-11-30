@@ -298,9 +298,15 @@ impl Fixture {
         // loaded, freshly imaged runner (Defender's first-run scan, parallel
         // test launches) has taken over 800 ms before its commit. Tests of
         // the deadline itself set their own budgets.
+        //
+        // The same slow start can use the whole default 2 s wall budget
+        // before the guest runs: CI has returned "supervisor wall deadline"
+        // for a trivial guest with 0.0 s of worker CPU and no broker calls.
+        // Every test that expects a timeout sets its own wall deadline.
         #[cfg(windows)]
         {
             limits.host_call_seconds = 1.5;
+            limits.wall_seconds = 10.0;
         }
         let broker = Broker::new(&workspace, Grant::new("game-a", true).unwrap(), limits).unwrap();
         Fixture {
