@@ -1423,11 +1423,33 @@ impl ChannelFeedSource {
             .unwrap_or_default()
     }
 
-    fn title_for(&self, xid: &str, several: bool) -> String {
+    fn title_for(&self, label: &str, several: bool) -> String {
         if several && self.per_identity {
-            format!("Messages ({xid})")
+            format!("Messages ({label})")
         } else {
             "Messages".to_string()
+        }
+    }
+
+    /// An identity's display label. One xID linked from several computers is
+    /// several identities, each with its own inbox; the xID alone would name
+    /// them all the same, so a shared xID gets a short form of the address.
+    fn identity_label(id: &epix_channel::IdentityRow, all: &[epix_channel::IdentityRow]) -> String {
+        let shared = all.iter().filter(|other| other.xid == id.xid).count() > 1;
+        let auth = &id.auth_address;
+        if !shared || auth.len() < 14 || !auth.is_ascii() {
+            return id.xid.clone();
+        }
+        format!("{} {}\u{2026}{}", id.xid, &auth[..9], &auth[auth.len() - 4..])
+    }
+
+    /// The badge key for an identity: its xID, or the xID plus the full
+    /// address when the xID is shared (keys must be unique per badge).
+    fn identity_badge_name(id: &epix_channel::IdentityRow, all: &[epix_channel::IdentityRow]) -> String {
+        if all.iter().filter(|other| other.xid == id.xid).count() > 1 {
+            format!("channel:{}:{}", id.xid, id.auth_address)
+        } else {
+            format!("channel:{}", id.xid)
         }
     }
 
@@ -1450,9 +1472,9 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         let identities = self.enabled_identities();
         let several = identities.len() > 1;
         let app_sites = self.app_sites().await;
-        for id in identities {
+        for id in &identities {
             let Ok(threads) = self.db.threads(id.identity_id, "all", 0, limit) else { continue };
-            let title = self.title_for(&id.xid, several);
+            let title = self.title_for(&Self::identity_label(id, &identities), several);
             for t in threads {
                 let peer = t.get("peer_xid").and_then(|v| v.as_str()).unwrap_or("someone");
                 let subject = t.get("subject").and_then(|v| v.as_str()).unwrap_or("");
@@ -1526,8 +1548,8 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                 for id in &identities {
                     out.push(json!({
                         "site": self.client_xite,
-                        "title": format!("Messages ({})", id.xid),
-                        "name": format!("channel:{}", id.xid),
+                        "title": format!("Messages ({})", Self::identity_label(id, &identities)),
+                        "name": Self::identity_badge_name(id, &identities),
                         "count": self.db.unread_count_outside_apps(id.identity_id, &claimed).unwrap_or(0),
                         "last_seen": 0,
                     }));
@@ -4099,6 +4121,50 @@ mod feed_row_tests {
         assert_eq!(rows[0]["site"], EPIX_MAIL_XITE);
         assert_eq!(rows[0]["url"], "?Thread/cv1");
         assert_eq!(rows[0]["body"], "New message from b.epix");
+    }
+
+    /// One xID linked from two computers is two identities, each with its own
+    /// inbox. Their badges and feed rows must not share a title (the user
+    /// cannot tell which inbox holds the unread) or a badge `name` (the
+    /// dashboard keys badges by it). A unique xID keeps its plain label.
+    #[tokio::test]
+    async fn identities_sharing_an_xid_get_distinct_badges_and_feed_titles() {
+        let db = Arc::new(ChannelDb::memory().unwrap());
+        let first = db.upsert_identity("a.epix", "epix1qp8ur7eqqj9ynh9ng2c5d8ng8mdtu3x763xp33", 0, None).unwrap();
+        let second = db.upsert_identity("a.epix", "epix1gmkfpz8wwqakjeh5laharzuvm2np5w8h084vhd", 1, None).unwrap();
+        let other = db.upsert_identity("b.epix", "epix1zr9ql6lt0qkft6mgjcuu5s3tfr8hxq7e0n4sw2", 2, None).unwrap();
+        for (idn, conv) in [(first, "cv1"), (second, "cv2"), (other, "cv3")] {
+            db.insert_sent(idn, conv, Some("c.epix"), &[], "x.epix", "hi", "body", 10).unwrap();
+        }
+        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(FakeEngine), "epix1hub".into()));
+        let source = ChannelFeedSource {
+            db: db.clone(),
+            ms,
+            client_xite: EPIX_MAIL_XITE.to_string(),
+            snippets: false,
+            per_identity: true,
+        };
+
+        let badges = source.notification_entries().await;
+        let field = |key: &str| -> Vec<String> {
+            badges.iter().filter(|b| b["site"] == EPIX_MAIL_XITE).map(|b| b[key].as_str().unwrap().to_string()).collect()
+        };
+        let mut titles = field("title");
+        titles.sort();
+        assert_eq!(
+            titles,
+            ["Messages (a.epix epix1gmkf\u{2026}4vhd)", "Messages (a.epix epix1qp8u\u{2026}xp33)", "Messages (b.epix)"]
+        );
+        let mut names = field("name");
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 3, "badge names must be unique: {names:?}");
+        assert!(names.contains(&"channel:b.epix".to_string()), "a unique xID keeps its name: {names:?}");
+
+        let mut row_titles: Vec<String> =
+            source.feed_rows(10).await.iter().map(|r| r["title"].as_str().unwrap().to_string()).collect();
+        row_titles.sort();
+        assert_eq!(row_titles, titles, "feed rows use the same labels as the badges");
     }
 }
 
