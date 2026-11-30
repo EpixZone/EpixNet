@@ -274,8 +274,8 @@ fn trusted_channel_framework(bytes: &[u8]) -> bool {
     use object::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
     use object::read::macho::{FatArch, MachOFatFile32};
 
-    // Reviewed Firefox ESR 153.7.0 ChannelPrefsGetChannel returns "esr" on
-    // both architectures. Update these hashes when Mozilla changes the payload.
+    // ChannelPrefsGetChannel returns "esr" on both architectures in Firefox ESR
+    // 153.7.0 and 153.8.0. Update these hashes after reviewing a changed payload.
     const EXPECTED: [(object::macho::CpuType, &str); 2] = [
         (
             CPU_TYPE_X86_64,
@@ -504,7 +504,7 @@ mod tests {
         let id = "a".repeat(64);
         assert!(preflight(&firefox, &profile, &id).is_ok());
         let root = resources(&firefox).unwrap();
-        std::fs::write(root.join("application.ini"), "Version=153.7.0\n").unwrap();
+        std::fs::write(root.join("application.ini"), "Version=153.8.0\n").unwrap();
         assert!(preflight(&firefox, &profile, &id).is_ok());
         std::fs::write(root.join("application.ini"), "Version=154.0\n").unwrap();
         assert!(preflight(&firefox, &profile, &id).is_err());
