@@ -41,6 +41,7 @@ fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         xite: xite.to_owned(),
         tracker_signer: None,
+        tracker_urls: None,
         publisher: "1PublisherAddressXXXXXXXXXXXXXXXXX".to_owned(),
         enabled: true,
         capabilities: BTreeSet::from([Capability::WorkspaceRead, Capability::WorkspaceWrite]),
@@ -698,6 +699,44 @@ fn reopening_keeps_xite_grant_tokens_and_runs() {
         .unwrap());
     assert_eq!(reopened.runs("game-a").unwrap().len(), 1);
     assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
+}
+
+#[test]
+fn tracker_url_scope_survives_restarts_and_changes_authority_generation() {
+    let f = fixture();
+    let mut scoped = grant("tracker");
+    scoped.capabilities.insert(Capability::TrackersRefresh);
+    scoped.tracker_signer = Some("signer".into());
+    scoped.tracker_urls = Some(["https://feed.example/a".into()].into());
+    f.state.set_xite_grant(&scoped).unwrap();
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    assert_eq!(reopened.xite_grant("tracker").unwrap().unwrap().0, scoped);
+    scoped.tracker_urls.as_mut().unwrap().insert("https://feed.example/b".into());
+    reopened.set_xite_grant(&scoped).unwrap();
+    assert_eq!(generations(&reopened, "tracker"), (2, 1));
+    reopened.set_xite_grant(&scoped).unwrap();
+    assert_eq!(generations(&reopened, "tracker"), (2, 1));
+    scoped.capabilities.remove(&Capability::TrackersRefresh);
+    assert_err!(reopened.set_xite_grant(&scoped), Error::Invalid(_));
+}
+
+#[test]
+fn tracker_v10_migration_keeps_the_signer_and_history_without_inventing_a_scope() {
+    let f = fixture();
+    let mut legacy = grant("tracker");
+    legacy.capabilities.insert(Capability::TrackersRefresh);
+    legacy.tracker_signer = Some("signer".into());
+    f.state.set_xite_grant(&legacy).unwrap();
+    f.state.record_run("tracker", &run("refresh", ISSUED)).unwrap();
+    {
+        let conn = connect(&f.db_path).unwrap();
+        conn.execute_batch("ALTER TABLE xite_grants DROP COLUMN tracker_urls; PRAGMA user_version=10;").unwrap();
+    }
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(reopened.xite_grant("tracker").unwrap().unwrap().0, legacy);
+    assert_eq!(reopened.runs("tracker").unwrap().len(), 1);
+    assert_eq!(generations(&reopened, "tracker"), (1, 1));
 }
 
 #[test]

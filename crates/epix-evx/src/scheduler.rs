@@ -449,7 +449,7 @@ async fn sleep_until(deadline: Option<Instant>) {
 
 /// The facts of one xite a tick gathers once for all of its due jobs.
 struct XiteFacts {
-    covers: bool,
+    covered_programs: HashSet<String>,
     daily_runs: u32,
     busy: bool,
     rows: Vec<JobRow>,
@@ -532,7 +532,7 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
         candidates.push(Candidate {
             xite: row.xite.clone(),
             job: row.job.clone(),
-            covers: xite.covers,
+            covers: xite.covered_programs.contains(&row.program),
             daily_runs: xite.daily_runs,
             xite_busy: xite.busy,
         });
@@ -597,7 +597,9 @@ async fn xite_facts(
         Ok(inspection) if inspection.integrity == Integrity::Verified => {
             return match (service.state.daily_runs(xite, now), service.state.jobs(xite)) {
                 (Ok(daily_runs), Ok(rows)) => Some(XiteFacts {
-                    covers: inspection.covers_declaration(now),
+                    covered_programs: inspection.bound.keys()
+                        .filter(|program| inspection.covers_program(now, program))
+                        .cloned().collect(),
                     daily_runs,
                     busy: held || service.scheduler.active(xite) || !service.run_lock_free(xite).await,
                     rows,
@@ -1125,6 +1127,7 @@ mod tests {
         let grant = XiteGrant {
             xite: xite.into(),
             tracker_signer: None,
+            tracker_urls: None,
             publisher: xite.into(),
             enabled: true,
             capabilities: BTreeSet::new(),

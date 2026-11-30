@@ -106,6 +106,9 @@ pub fn redact_for_gateway(mut payload: Value) -> Value {
             "grant".into(),
             enabled.map(|enabled| json!({ "enabled": enabled })).unwrap_or(Value::Null),
         );
+        if let Some(effective) = object.get_mut("effective").and_then(Value::as_object_mut) {
+            effective.remove("retains_tracker_limits");
+        }
         if let Some(jobs) = object.get("jobs").and_then(Value::as_array) {
             let jobs: Vec<Value> = jobs
                 .iter()
@@ -131,7 +134,7 @@ pub fn redact_for_gateway(mut payload: Value) -> Value {
                 .collect();
             object.insert("reasons".into(), Value::Array(kept));
         }
-        for key in ["generations", "runs", "run_count", "asked_unix"] {
+        for key in ["generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
             object.remove(key);
         }
     }
@@ -509,7 +512,10 @@ mod tests {
     fn a_gateway_visitor_learns_only_whether_execution_is_enabled() {
         let status = json!({
             "xite": "1A",
-            "grant": { "enabled": true, "label": "laptop", "limits": { "fuel": 1 }, "created_unix": 7, "generation": 3 },
+            "grant": { "enabled": true, "label": "laptop", "limits": { "fuel": 1 }, "created_unix": 7, "generation": 3, "tracker_urls": ["https://feed.example/old"] },
+            "tracker_signer": "local-user",
+            "effective": { "retains_tracker_limits": true },
+            "tracker_feeds": [{"url":"https://feed.example/current","mirrors":[]}],
             "generations": { "generation": 3 },
             "runs": [{ "status": "ok" }],
             "run_count": 1,
@@ -524,14 +530,15 @@ mod tests {
         assert_eq!(redacted["grant"], json!({ "enabled": true }));
         assert_eq!(redacted["xite"], "1A");
         assert_eq!(redacted["running"], false);
+        assert_eq!(redacted["tracker_feeds"][0]["url"], "https://feed.example/current");
         assert_eq!(redacted["host"]["execution"], true);
         assert_eq!(redacted["jobs"], json!([{ "job": "sync", "enabled": true }]));
         assert_eq!(redacted["scheduler"], json!({ "enabled": true }));
-        for gone in ["generations", "runs", "run_count", "asked_unix"] {
+        for gone in ["generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
             assert!(redacted.get(gone).is_none(), "{gone} survived");
         }
         let text = redacted.to_string();
-        for secret in ["laptop", "created_unix", "limits", "generation", "next_due", "waiting_reason", "failures", "busy_workers", "next_wake", "macos"] {
+        for secret in ["laptop", "local-user", "feed.example/old", "retains_tracker_limits", "created_unix", "limits", "generation", "next_due", "waiting_reason", "failures", "busy_workers", "next_wake", "macos"] {
             assert!(!text.contains(secret), "gateway response contains a private field");
         }
         // No grant stays no grant; a non-object payload is left alone.

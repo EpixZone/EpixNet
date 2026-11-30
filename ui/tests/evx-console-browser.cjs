@@ -9,16 +9,19 @@ const m = 1048576;
 const limits = {memory_bytes:4*m,storage_bytes:2*m,process_rss_bytes:64*m,wall_seconds:10,process_cpu_seconds:3,host_call_seconds:1,host_calls:100,fuel:500000};
 const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,wall_seconds:20,process_cpu_seconds:10,host_call_seconds:5,host_calls:256,fuel:1000000};
 
-// Use the shipped wrapper link resolver in both routing modes.
+// Use the shipped wrapper link and consent renderers in both routing modes.
 const wrapperSource = fs.readFileSync(path.resolve(__dirname,"../media/all.js"),"utf8");
-const methodStart = wrapperSource.indexOf("Wrapper.prototype.canonicalXiteLink = function");
-const methodEnd = wrapperSource.indexOf("\n    };",methodStart);
-assert.ok(methodStart>0 && methodEnd>methodStart);
-const linkMethod = "window.Wrapper=function(){};"+wrapperSource.slice(methodStart,methodEnd+"\n    };".length);
+const methods = ["canonicalXiteLink","evxDeclaration","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice"].map(name => {
+  const start = wrapperSource.indexOf("Wrapper.prototype."+name+" = function");
+  const end = wrapperSource.indexOf("\n    };",start);
+  assert.ok(start>0 && end>start);
+  return wrapperSource.slice(start,end+"\n    };".length);
+});
+const wrapperMethods = "window.Wrapper=function(){};"+methods.join("\n");
 async function openFixture(page,url) {
   await page.route(url,route => route.fulfill({contentType:"text/html",body:"<main></main>"}));
   await page.goto(url);
-  await page.addScriptTag({content:linkMethod});
+  await page.addScriptTag({content:wrapperMethods});
   await page.addScriptTag({path:path.resolve(__dirname,"../media/evx-console.js")});
 }
 
@@ -40,7 +43,7 @@ async function main() {
       const hostile = "<img src=x onerror=alert(1)>";
       f.runs = [run, {...run,program:"audit",status:"trap",message:hostile,job:"audit-job",trigger:"manual_job",started_unix:1790000000}];
       Object.defineProperty(navigator,"clipboard",{value:{writeText: async text=>{f.copied=text;}}});
-      f.wrapper = {xite_info:{address}, canonicalXiteLink:Wrapper.prototype.canonicalXiteLink, ws:{cmd(cmd,params,cb) {
+      f.wrapper = {xite_info:{address}, ...Wrapper.prototype, ws:{cmd(cmd,params,cb) {
         f.calls.push([cmd,structuredClone(params)]);
         const activity = {running:[{xite:address,program:"pull",started_unix:1800000000,trigger:"job"}],queued:[{xite:address,program:"next",started_unix:1800000001,trigger:"job"}],scheduled:jobs.map(j=>({...j,xite:address})),runs:f.runs};
         if (cmd==="evxActivity" && !params.xite && f.deferGlobal) {f.late=()=>cb({running:[{program:"late global result"}]});return;}
@@ -138,6 +141,63 @@ async function main() {
     await page.evaluate(()=>{fixture.data.declaration.programs.pull.allow_run_once=true;fixture.view.show();});
     await click("Review and enable EVX");assert.deepEqual(await page.evaluate(()=>fixture.consent),{cmd:"evxRequest",params:{}});
     await click("Review and run once");assert.deepEqual(await page.evaluate(()=>fixture.consent),{cmd:"evxRequest",params:{program:"pull"}});
+    const primary = "https://newtrackon.com/api/stable";
+    const fallback = "https://cdn.jsdelivr.net/gh/project/" + "full-path".repeat(48) + "/list&more.txt";
+    const second = "https://raw.githubusercontent.com/project/main/list.txt";
+    const destinations = [primary,fallback,second];
+    const network = [];
+    page.on("request",request=>{ if (destinations.some(url=>new URL(url).host===new URL(request.url()).host)) network.push(request.url()); });
+    await page.evaluate(({primary,fallback,second,limits})=>{
+      fixture.data.tracker_signer="epix1local";
+      fixture.data.tracker_feeds=[{url:primary,mirrors:[fallback]},{url:second,mirrors:[]}];
+      fixture.data.declaration.programs.pull.capabilities=["trackers.refresh"];
+      fixture.data.grant={enabled:true,allow_run_once:true,allow_background:true,covers_declaration:false,capabilities:["trackers.refresh"],tracker_urls:[primary,second],limits};
+      fixture.view.show();
+    },{primary,fallback,second,limits});
+    const feeds=page.locator(".evx-console-site .evx-feed-consent");
+    assert.deepEqual(await feeds.locator(".evx-feed-url").allTextContents(),destinations);
+    assert.deepEqual(await feeds.locator(".evx-feed-label").allTextContents(),["Primary feed 1","Fallback 1 New URL","Primary feed 2"]);
+    assert.equal(await feeds.locator("a,img,iframe,script").count(),0);
+    await click("Review changes"); assert.deepEqual(await page.evaluate(()=>fixture.consent),{cmd:"evxRequest",params:{}});
+    await click("Review and run once"); assert.deepEqual(await page.evaluate(()=>fixture.consent),{cmd:"evxRequest",params:{program:"pull"}});
+    assert.equal(await page.getByRole("button",{name:"Run now",exact:true}).count(),0);
+    await page.addStyleTag({path:path.resolve(__dirname,"../media/all.css")});
+    await page.addScriptTag({path:path.resolve(__dirname,"../media/lib/00-jquery.min.js")});
+    await page.setViewportSize({width:320,height:700});
+    await page.evaluate(()=>{
+      // Mount the production choice dialog into the wrapper's notification card.
+      const notifications=$('<div class="notifications"></div>').appendTo(document.body);
+      fixture.wrapper.notifications={elem:notifications,add(id,type,body){
+        const card=$('<div class="notification notification-ask"><span class="notification-icon">?</span><span class="body"></span><a class="close" href="#Close">×</a></div>').appendTo(notifications);
+        card.find(".body").append(body);
+        return card;
+      }};
+      const prompt=fixture.wrapper.evxPromptBody(fixture.data,"pull",true);
+      fixture.wrapper.displayChoice("evx-prompt-test",prompt,[{caption:"Enable",value:"enable"},{caption:"Deny",value:"deny",safe:true}],()=>{});
+    });
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Deny","keyboard default stays safe");
+    assert.ok(await page.locator(".notifications").evaluate(node=>node.scrollHeight>node.clientHeight && node.scrollTop<32),"the long permission prompt opens at the top");
+    for (const width of [320,1280]) {
+      await page.setViewportSize({width,height:800});
+      const urls=page.locator(".notifications .evx-feed-url");
+      assert.deepEqual(await urls.allTextContents(),destinations);
+      assert.equal(await urls.evaluateAll(nodes=>nodes.every(node=>{
+        const rect=node.getBoundingClientRect();
+        return rect.width>0 && rect.left>=0 && rect.right<=innerWidth && node.scrollWidth<=node.clientWidth+1;
+      })),true,"every complete URL fits the consent card at "+width+"px");
+      assert.ok(await urls.nth(1).evaluate(node=>node.clientHeight>parseFloat(getComputedStyle(node).fontSize)*2),"long path wraps onto multiple lines");
+    }
+    assert.deepEqual(network,[],"the Console and consent card never request a displayed endpoint");
+    await page.evaluate(()=>{
+      document.querySelector(".notifications").remove();
+      fixture.data.tracker_feeds=null;
+      fixture.data.tracker_feeds_error="Signed feeds unavailable <script>";
+      fixture.view.show();
+    });
+    assert.match(await feeds.textContent(),/Signed feeds unavailable <script>/);
+    assert.equal(await feeds.locator("script").count(),0);
+    assert.equal(await page.getByRole("button",{name:"Review and run once"}).count(),0);
+    assert.equal(await page.getByRole("button",{name:"Review changes"}).count(),0);
     await page.evaluate(()=>{fixture.uiState="absent";fixture.view.show();});
     assert.match(await page.locator("main").innerText(),/no EVX declaration/);
     assert.equal(await page.getByRole("button",{name:"Review and enable EVX"}).count(),0);
@@ -149,7 +209,7 @@ async function main() {
     const desktop = await browser.newPage();
     await openFixture(desktop,"https://dashboard.epix/");
     await desktop.evaluate(address=>{
-      const view=EvxConsoleView({xite_info:{address},canonicalXiteLink:Wrapper.prototype.canonicalXiteLink,ws:{cmd(command,params,cb){
+      const view=EvxConsoleView({xite_info:{address},...Wrapper.prototype,ws:{cmd(command,params,cb){
         cb(command==="evxActivity" ? {running:[{xite:address,program:"pull",trigger:"job"}]} : {error:"content.json declares no evx section"});
       }}},document.querySelector("main"));view.show();
     },address);

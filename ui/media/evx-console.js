@@ -374,19 +374,28 @@
       const verified = inspect.integrity === "verified" && !!inspect.declaration_digest;
       const absent = /no evx section/i.test(inspect.error || "");
       const available = !inspect.error;
-      paint(summary.contents, [xite,inspect.error,inspect.integrity,inspect.declaration_digest,inspect.tracker_signer,grant,status.running,status.reasons,status.error,status.host], () => {
+      const tracker = wrapper.evxTrackerConsent(inspect);
+      const needsReview = on && (grant.covers_declaration === false || (tracker && tracker.review));
+      paint(summary.contents, [xite,inspect.error,inspect.integrity,inspect.declaration_digest,tracker && tracker.canEnable,inspect.tracker_signer,inspect.tracker_feeds,inspect.tracker_feeds_error,grant,status.running,status.reasons,status.error,status.host], () => {
         const addr = el("p", xite, "address");
         const lines = [addr];
         if (inspect.error) lines.push(el("p", absent ? "This xite has no EVX declaration." : inspect.error, absent ? "empty" : "error"));
         if (status.error && status.error !== inspect.error) lines.push(el("p", status.error, "error"));
         if (available || grant) {
-          const state = grant && grant.expired ? "Grant expired" : on ? (grant.covers_declaration === false ? "Enabled · review the changed declaration" : "Enabled") : "EVX is off";
+          const state = grant && grant.expired ? "Grant expired" : on ? (needsReview ? "Enabled · review changes" : "Enabled") : "EVX is off";
           lines.push(el("p", state + (status.running ? " · Running" : ""), "state"));
+          if (tracker) {
+            // This renderer inserts URL text only after HTML escaping. Share it
+            // with the prompt so the Console presents the same signed groups.
+            const template = document.createElement("template");
+            template.innerHTML = wrapper.evxTrackerFeedHtml(tracker);
+            lines.push(template.content);
+          }
           if (inspect.tracker_signer) lines.push(el("p", "Tracker signer: " + inspect.tracker_signer, "detail"));
           if (inspect.integrity && !verified) lines.push(el("p", "Declaration integrity: " + words(inspect.integrity), "error"));
           if (status.host && status.host.execution === false) lines.push(el("p", status.host.reason || "This host cannot run EVX programs.", "detail"));
           const actions = el("div", null, "actions");
-          if (verified && (!on || grant.covers_declaration === false)) actions.append(consent(on ? "Review changes" : "Review and enable EVX", xite, "evxRequest"));
+          if (verified && (!tracker || tracker.canEnable) && (!on || needsReview)) actions.append(consent(on ? "Review changes" : "Review and enable EVX", xite, "evxRequest"));
           if (on) actions.append(consent("Turn off EVX", xite, "evxRequestRevoke"));
           if (rows(status.jobs).some(job => /uncertain|recovery|interrupted|reconcil|quarant/.test(job.paused_reason || "")) || rows(status.runs).some(run => run.status === "effect_unknown")) {
             actions.append(consent("Recover workspace", xite, "evxRecoverWorkspace"));
@@ -400,7 +409,7 @@
       programs.node.hidden = !available; jobs.node.hidden = !available && !rows(status.jobs).length;
       quota.node.hidden = !available; history.node.hidden = !available && !rows(status.runs).length;
       if (available) {
-        paint(programs.contents, [decl.programs, grant, status.host, inspect.integrity], () => {
+        paint(programs.contents, [decl.programs, grant, status.host, inspect.integrity, tracker && tracker.ready, needsReview], () => {
           const entries = Object.entries(decl.programs || {});
           if (!entries.length) return [el("p", "No programs declared.", "empty")];
           return entries.map(([id,p]) => {
@@ -423,15 +432,18 @@
               limits.append(el("p", "An allow-once token uses the program request within the host ceiling. Runs and jobs under an enabled xite use its current grant.", "detail"));
               article.append(limits);
             }
-            if (verified && p.allow_run_once && (!status.host || status.host.execution !== false)) {
-              article.append(on && grant.allow_run_once && grant.covers_declaration !== false ? commandButton("Run once",xite,"evxRunOnce",{program:id},"Run completed.") : consent("Review and run once",xite,"evxRequest",id));
+            const trackerProgram = rows(p.capabilities).includes("trackers.refresh");
+            if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {
+              const programCovered = !trackerProgram && rows(p.capabilities).every(cap => rows(grant && grant.capabilities).includes(cap)) && rows(grant && grant.runtime_profiles).includes(p.runtime_profile);
+              article.append(on && grant.allow_run_once && (!needsReview || programCovered) ? commandButton("Run once",xite,"evxRunOnce",{program:id},"Run completed.") : consent("Review and run once",xite,"evxRequest",id));
             }
             return article;
           });
         });
         renderQuota(xite,inspect,usage);
       }
-      paint(jobs.contents, [decl.jobs,status.jobs,grant], () => {
+      const requestedCaps = inspect.requested && inspect.requested.capabilities;
+      paint(jobs.contents, [decl.jobs,decl.programs,status.jobs,grant,verified,tracker && tracker.ready,needsReview,requestedCaps], () => {
         const live = rows(status.jobs), declared = Object.entries(decl.jobs || {});
         const ids = new Set([...declared.map(([id]) => id), ...live.map(job => job.job)]);
         if (!ids.size) return [el("p", "No jobs declared.", "empty")];
@@ -441,7 +453,13 @@
           if (job && on && d.usable !== false) {
             const paused = !!job.paused_reason || !job.enabled;
             actions.append(commandButton(paused ? "Resume" : "Pause",xite,paused ? "evxJobResume" : "evxJobPause",{job:id},paused ? "Job resumed." : "Job paused."));
-            if (!paused && verified && grant.allow_background && grant.covers_declaration !== false) actions.append(commandButton("Run now",xite,"evxRunJob",{job:id},"Job completed."));
+            const program = (decl.programs || {})[d.program || job.program];
+            const needsTracker = program && rows(program.capabilities).includes("trackers.refresh");
+            const otherJobCovered = program && !needsTracker && Array.isArray(requestedCaps) &&
+              requestedCaps.every(cap => cap === "trackers.refresh" || rows(grant.capabilities).includes(cap)) && rows(grant.runtime_profiles).includes(program.runtime_profile);
+            if (!paused && verified && grant.allow_background && (!needsReview || otherJobCovered) && (!needsTracker || (tracker && tracker.ready))) {
+              actions.append(commandButton("Run now",xite,"evxRunJob",{job:id},"Job completed."));
+            }
           }
           return [id + (d.program || (job && job.program) ? " · " + (d.program || job.program) : ""), schedule(d.schedule || (job && job.schedule)), job ? utc(job.next_due_unix) : "Unscheduled",
             d.usable === false ? rows(d.reasons).join(" · ") : job ? words(job.paused_reason || job.waiting_reason) || "Ready" : "Awaiting grant", actions];

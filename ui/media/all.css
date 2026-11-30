@@ -521,6 +521,26 @@ a {
 	font-size: 12px;
 }
 
+/* Signed destination strings are selectable text, including long encoded paths. */
+.evx-feed-consent, .evx-feed-note, .evx-feed-list, .evx-feed-group,
+.evx-feed-endpoint, .evx-feed-label, .evx-feed-url {
+	display: block;
+	min-width: 0;
+}
+.evx-feed-consent { margin: 0.75em 0; }
+.evx-feed-note { margin: 0.3em 0; }
+.evx-feed-group { margin-top: 0.6em; }
+.evx-feed-endpoint + .evx-feed-endpoint { margin: 0.3em 0 0 1em; }
+.evx-feed-label { font-size: 0.9em; }
+.evx-feed-new { margin-left: 0.4em; color: var(--epix-accent); }
+.evx-feed-url {
+	max-width: 100%;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	user-select: text;
+	unicode-bidi: isolate;
+}
+
 .notification .buttons {
 	display: flex;
 	flex-wrap: wrap;
