@@ -2760,6 +2760,38 @@ impl ChannelDb {
         Ok(rows.first().and_then(|r| r.get("n")).and_then(Value::as_i64).unwrap_or(0))
     }
 
+    /// Unread conversations of one account held as several identities (an
+    /// xID linked from more than one key on this node, each key with its own
+    /// copy of a conversation). A conversation counts once, and only while
+    /// every copy is unread and not archived: reading it under any key reads
+    /// it. `app` limits the count to one app; otherwise `except_apps` are
+    /// left out.
+    pub fn unread_conversations(
+        &self,
+        identity_ids: &[i64],
+        app: Option<&str>,
+        except_apps: &[String],
+    ) -> Result<i64> {
+        if identity_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut sql = format!(
+            "SELECT COUNT(*) AS n FROM (SELECT conv_id FROM thread WHERE identity_id IN ({})",
+            vec!["?"; identity_ids.len()].join(",")
+        );
+        let mut params: Vec<Value> = identity_ids.iter().map(|id| Value::from(*id)).collect();
+        if let Some(app) = app {
+            sql.push_str(" AND app=?");
+            params.push(Value::from(app));
+        } else if !except_apps.is_empty() {
+            sql.push_str(&format!(" AND app NOT IN ({})", vec!["?"; except_apps.len()].join(",")));
+            params.extend(except_apps.iter().map(|a| Value::from(a.as_str())));
+        }
+        sql.push_str(" GROUP BY conv_id HAVING MIN(unread>0 AND archived=0)=1)");
+        let rows = self.db.query(&sql, &params)?;
+        Ok(rows.first().and_then(|r| r.get("n")).and_then(Value::as_i64).unwrap_or(0))
+    }
+
     /// The client app a conversation belongs to, if this identity has the thread.
     pub fn thread_app(&self, identity_id: i64, conv_id: &str) -> Result<Option<String>> {
         let conn = self.db.conn()?;
