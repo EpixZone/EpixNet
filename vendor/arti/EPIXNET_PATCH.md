@@ -16,6 +16,13 @@ The root application and fuzz workspaces provide their dependency locks.
 * Onion-service request queue tests draw a fresh random nonce per request. Their mock verifier checks the solution bytes.
 * Serde derives for public onion-service discovery keys use their existing string
   representation. The Arti consumers select only the `serde_with` macros they use.
+* Two `tor-circmgr` background tasks wait for a directory event without holding
+  the circuit and directory managers. Upstream, they held both while waiting.
+  Only the directory manager sends those events, so a client dropped before its
+  first directory never released its directory cache or `dir.lock`. Every later
+  client in the process then waited on "Another process is bootstrapping the
+  directory". The `epix-tor` test
+  `a_client_dropped_before_its_first_directory_frees_the_cache_lock` covers it.
 * `tor-key-forge` and `tor-keymgr` are already under `vendor/` with the RSA migration.
   The remaining published packages in the table are under `vendor/arti/`.
 

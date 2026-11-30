@@ -1503,8 +1503,8 @@ fn write_profile(
          \x20 {clearnet}\n\
          }}\n"
     );
-    std::fs::write(&pac_path, pac)?;
-    let pac_url = file_url(&pac_path)?;
+    std::fs::write(&pac_path, &pac)?;
+    let pac_url = pac_url(&pac_path, &pac)?;
 
     // failover_direct=false: when a proxy connection hiccups, necko's default
     // is to silently retry DIRECT - for a `.epix` host that means a clearnet
@@ -1623,6 +1623,20 @@ fn file_url(path: &Path) -> std::io::Result<String> {
                 ),
             )
         })
+}
+
+/// The PAC URL for Firefox. Firefox never finishes loading a PAC from a
+/// network file URL (`file://server/share/...`), so with a profile on a network
+/// share every proxy lookup came back empty and no page loaded. There the same
+/// script goes inline as a `data:` URL. Local profiles keep the file URL.
+fn pac_url(path: &Path, script: &str) -> std::io::Result<String> {
+    use base64::Engine as _;
+    let url = file_url(path)?;
+    if url::Url::parse(&url).is_ok_and(|parsed| parsed.host_str().is_some()) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+        return Ok(format!("data:application/x-ns-proxy-autoconfig;base64,{encoded}"));
+    }
+    Ok(url)
 }
 
 #[cfg(test)]

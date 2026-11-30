@@ -21,8 +21,9 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, GetVolumeInformationByHandleW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    CreateDirectoryW, GetVolumeInformationByHandleW, DELETE, FILE_ALL_ACCESS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, FILE_PERSISTENT_ACLS, SID_MAX_SUB_AUTHORITIES, SID_REVISION,
@@ -247,10 +248,68 @@ fn verify_private_acl(file: &File, expected_sid: &str, directory: bool) -> io::R
     Ok(())
 }
 
+/// The account a volume records for this process, and whether the volume is a
+/// network share.
+struct VolumeUser {
+    sid: String,
+    remote: bool,
+}
+
+/// The owner recorded for `file`.
+fn owner_sid(file: &File) -> io::Result<String> {
+    let mut owner = null_mut();
+    let mut security: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: handle is live and output pointers are writable. Only the returned
+    // descriptor owns memory; owner points inside it.
+    let result = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut security,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let security = NonNull::new(security)
+        .ok_or_else(|| denied("Private storage has no security descriptor"))?;
+    let _security = LocalAllocation(security.as_ptr());
+    let owner = NonNull::new(owner).ok_or_else(|| denied("Private storage has no owner"))?;
+    sid_string(owner.as_ptr())
+}
+
+/// Who owns what this process creates in `directory` at `path`. A local
+/// volume records the process token's user. A network server maps the
+/// connection to an account of its own, unknown to this PC, so ask the server:
+/// create a file there, read its owner, and let it be deleted on close.
+fn volume_user(directory: &File, path: &Path) -> io::Result<VolumeUser> {
+    if !epix_fs::is_remote(directory) {
+        return Ok(VolumeUser {
+            sid: current_user_sid()?,
+            remote: false,
+        });
+    }
+    let probe = File::options()
+        .write(true)
+        .access_mode(READ_CONTROL | DELETE)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path.join(super::random_name(".epix-owner-")?))?;
+    Ok(VolumeUser {
+        sid: owner_sid(&probe)?,
+        remote: true,
+    })
+}
+
 /// Return the verified handle without delete sharing so the caller can retain
 /// it without a path-reopen gap. Existing paths and unsupported ACL storage fail.
-pub(super) fn verify_private_directory(file: &File) -> io::Result<()> {
-    verify_private_acl(file, &current_user_sid()?, true)
+pub(super) fn verify_private_directory(file: &File, path: &Path) -> io::Result<()> {
+    verify_private_acl(file, &volume_user(file, path)?.sid, true)
 }
 
 /// Refuse a drive whose file system cannot store the owner-only permissions
@@ -306,11 +365,22 @@ fn no_private_acls(file_system: &str) -> io::Error {
 
 pub(super) fn create_private_directory(path: &Path, parent: &File) -> io::Result<File> {
     require_private_acls(parent)?;
-    let sid = current_user_sid()?;
-    create_with_descriptor(path, &format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))?;
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| super::invalid("Private storage needs a parent folder"))?;
+    let user = volume_user(parent, parent_path)?;
+    let sid = &user.sid;
+    // A network server makes its own account for us the owner, so name the
+    // owner only on a local volume. verify_private_acl checks it either way.
+    let owner = if user.remote {
+        String::new()
+    } else {
+        format!("O:{sid}")
+    };
+    create_with_descriptor(path, &format!("{owner}D:P(A;OICI;FA;;;{sid})"))?;
     let directory = open_directory(path)?;
     super::regular_metadata(&directory.metadata()?, true)?;
-    verify_private_acl(&directory, &sid, true)?;
+    verify_private_acl(&directory, sid, true)?;
     Ok(directory)
 }
 
@@ -390,6 +460,50 @@ mod tests {
     fn ntfs_folders_pass_the_private_permission_check() {
         let temp = tempfile::tempdir().unwrap();
         require_private_acls(&open_directory(temp.path()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn local_folders_belong_to_the_token_user() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = open_directory(temp.path()).unwrap();
+        assert!(!epix_fs::is_remote(&directory));
+        let user = volume_user(&directory, temp.path()).unwrap();
+        assert!(!user.remote);
+        assert_eq!(user.sid, current_user_sid().unwrap());
+        assert_eq!(
+            std::fs::read_dir(temp.path()).unwrap().count(),
+            0,
+            "a local volume needs no probe file"
+        );
+    }
+
+    /// Set EPIX_TEST_SHARE to a writable network folder, such as
+    /// `\\server\share`, and run with `--ignored`.
+    #[test]
+    #[ignore = "needs EPIX_TEST_SHARE, a writable network folder"]
+    fn private_folders_on_a_network_share_belong_to_the_server_account() {
+        let share = std::path::PathBuf::from(std::env::var_os("EPIX_TEST_SHARE").unwrap());
+        let root = share.join(super::super::random_name("epix-share-test-").unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let parent = open_directory(&root).unwrap();
+            assert!(epix_fs::is_remote(&parent));
+            let private_path = root.join("private");
+            let private = create_private_directory(&private_path, &parent).unwrap();
+            let user = volume_user(&private, &private_path).unwrap();
+            assert!(user.remote);
+            assert_eq!(owner_sid(&private).unwrap(), user.sid);
+            verify_private_directory(&private, &private_path).unwrap();
+            std::fs::write(private_path.join("keys.json"), b"fixture").unwrap();
+            assert_eq!(std::fs::read(private_path.join("keys.json")).unwrap(), b"fixture");
+            assert_eq!(
+                std::fs::read_dir(&private_path).unwrap().count(),
+                1,
+                "owner probes are deleted on close"
+            );
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
     }
 
     #[test]

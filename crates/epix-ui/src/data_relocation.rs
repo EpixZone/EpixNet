@@ -705,7 +705,7 @@ impl ProtectedDirectory {
             }
         }
         #[cfg(windows)]
-        windows_permissions::verify_private_directory(&child.file)?;
+        windows_permissions::verify_private_directory(&child.file, &child.path)?;
         parent.assert_bound()?;
         child.assert_bound()?;
         Ok(Self(child))

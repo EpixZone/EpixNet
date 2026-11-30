@@ -97,6 +97,60 @@ pub(crate) fn atomic<T>(
     Ok(result)
 }
 
+/// SQLite's journal mode for the database at `path`. WAL needs shared memory
+/// that a network file system cannot provide, and SQLite fails there with
+/// "locking protocol". A database on a network share keeps a rollback journal
+/// that each commit empties instead of deleting. Right after a delete, the
+/// Windows SMB client can report the journal's name as a directory for a
+/// second or more, and SQLite then refuses to create the next journal
+/// ("unable to open database file", code 526).
+fn journal_mode(path: &std::path::Path) -> &'static str {
+    if epix_fs::is_remote_path(path) {
+        "TRUNCATE"
+    } else {
+        "WAL"
+    }
+}
+
+/// Use the network-share journal of [`Database`] for SQLite databases that
+/// other libraries open in this process, such as Arti's directory cache. It
+/// applies to every connection opened after the first call. Local databases
+/// keep the mode their opener chose.
+pub fn install_share_journal_policy() -> Result<()> {
+    static INSTALLED: std::sync::OnceLock<std::result::Result<(), String>> =
+        std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            // SAFETY: the extension opens and closes no database and leaves
+            // the extension list alone.
+            unsafe { rusqlite::auto_extension::register_auto_extension(share_journal_extension) }
+                .map_err(|error| format!("network-share journal policy: {error}"))
+        })
+        .clone()
+        .map_err(Error::Db)
+}
+
+unsafe extern "C" fn share_journal_extension(
+    db: *mut rusqlite::ffi::sqlite3,
+    error: *mut *mut std::ffi::c_char,
+    _api: *const rusqlite::ffi::sqlite3_api_routines,
+) -> std::ffi::c_int {
+    // SAFETY: SQLite passes the connection it is opening and its error slot.
+    unsafe { rusqlite::auto_extension::init_auto_extension(db, error, truncate_share_journal) }
+}
+
+fn truncate_share_journal(connection: rusqlite::Connection) -> rusqlite::Result<()> {
+    let Some(path) = connection.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    if journal_mode(std::path::Path::new(path)) == "TRUNCATE" {
+        // On failure SQLite keeps its default journal, which still works,
+        // so the open goes ahead either way.
+        let _ = connection.pragma_update(None, "journal_mode", "TRUNCATE");
+    }
+    Ok(())
+}
+
 /// A connection pool over a single SQLite database.
 #[derive(Clone)]
 pub struct Database {
@@ -107,35 +161,44 @@ pub struct Database {
 impl Database {
     /// Open (creating if needed) a file-backed database.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let mgr = SqliteConnectionManager::file(path.as_ref());
-        Self::from_manager(mgr, 8, None)
+        let path = path.as_ref();
+        let mgr = SqliteConnectionManager::file(path);
+        Self::from_manager(mgr, 8, None, journal_mode(path))
     }
 
     /// A private in-memory database (pool size 1 so the single connection - and
     /// thus the data - is shared across all `conn()` calls). For tests.
     pub fn open_in_memory() -> Result<Self> {
-        Self::from_manager(SqliteConnectionManager::memory(), 1, None)
+        Self::from_manager(SqliteConnectionManager::memory(), 1, None, "WAL")
     }
 
     pub(crate) fn open_derived(lease: Arc<cache::CacheLease>) -> Result<Self> {
-        Self::from_manager(SqliteConnectionManager::file(lease.path()), 8, Some(lease))
+        let journal = journal_mode(lease.path());
+        Self::from_manager(
+            SqliteConnectionManager::file(lease.path()),
+            8,
+            Some(lease),
+            journal,
+        )
     }
 
     fn from_manager(
         mgr: SqliteConnectionManager,
         max_size: u32,
         lease: Option<Arc<cache::CacheLease>>,
+        journal: &'static str,
     ) -> Result<Self> {
-        // WAL + foreign keys on every checked-out connection. A busy_timeout is
-        // essential: with multiple pooled connections (and background indexers
-        // writing concurrently with the WS command path) SQLite serializes
-        // writers, and without a timeout the loser fails instantly with
-        // "database is locked" instead of briefly waiting for the writer to
-        // finish. 5s comfortably covers any single write transaction here.
-        let mgr = mgr.with_init(|c| {
-            c.execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-            )
+        // The journal mode + foreign keys on every checked-out connection. A
+        // busy_timeout is essential: with multiple pooled connections (and
+        // background indexers writing concurrently with the WS command path)
+        // SQLite serializes writers, and without a timeout the loser fails
+        // instantly with "database is locked" instead of briefly waiting for
+        // the writer to finish. 5s comfortably covers any single write
+        // transaction here.
+        let mgr = mgr.with_init(move |c| {
+            c.execute_batch(&format!(
+                "PRAGMA journal_mode={journal}; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"
+            ))
         });
         let mgr = ConnectionManager {
             inner: mgr,
@@ -405,6 +468,76 @@ impl Drop for AuthorizerReset<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_databases_keep_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xite.db");
+        assert_eq!(journal_mode(&path), "WAL");
+        let db = Database::open(&path).unwrap();
+        let mode: String = db
+            .conn()
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    fn journal_of(conn: &rusqlite::Connection) -> String {
+        conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_share_journal_policy_leaves_local_databases_alone() {
+        install_share_journal_policy().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let plain = rusqlite::Connection::open(dir.path().join("other.sqlite3")).unwrap();
+        assert_eq!(journal_of(&plain), "delete");
+        let db = Database::open(dir.path().join("xite.db")).unwrap();
+        assert_eq!(journal_of(&db.conn().unwrap()), "wal");
+        let memory = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(journal_of(&memory), "memory");
+    }
+
+    /// Commit to `conn` and check that the journal stays behind, emptied.
+    fn assert_commit_keeps_an_empty_journal(conn: &rusqlite::Connection, path: &std::path::Path) {
+        assert_eq!(journal_of(conn), "truncate", "{}", path.display());
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS t (n INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let journal = std::path::PathBuf::from(format!("{}-journal", path.display()));
+        let kept = std::fs::metadata(&journal)
+            .unwrap_or_else(|error| panic!("{}: {error}", journal.display()));
+        assert_eq!(kept.len(), 0, "{}", journal.display());
+    }
+
+    /// Set EPIX_TEST_SHARE to a writable network folder, such as
+    /// `\\server\share`, and run with `--ignored`.
+    #[test]
+    #[ignore = "needs EPIX_TEST_SHARE, a writable network folder"]
+    fn databases_on_a_network_share_keep_an_emptied_rollback_journal() {
+        let share = std::path::PathBuf::from(std::env::var_os("EPIX_TEST_SHARE").unwrap());
+        let dir = tempfile::tempdir_in(&share).unwrap();
+        // The node opens its data root in canonical `\\?\UNC\` form.
+        for folder in [dir.path().to_path_buf(), dir.path().canonicalize().unwrap()] {
+            let path = folder.join("xite.db");
+            let db = Database::open(&path).unwrap();
+            assert_commit_keeps_an_empty_journal(&db.conn().unwrap(), &path);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs EPIX_TEST_SHARE, a writable network folder"]
+    fn the_share_journal_policy_covers_databases_other_libraries_open() {
+        install_share_journal_policy().unwrap();
+        let share = std::path::PathBuf::from(std::env::var_os("EPIX_TEST_SHARE").unwrap());
+        let dir = tempfile::tempdir_in(&share).unwrap();
+        for folder in [dir.path().to_path_buf(), dir.path().canonicalize().unwrap()] {
+            let path = folder.join("dir.sqlite3");
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            assert_commit_keeps_an_empty_journal(&conn, &path);
+        }
+    }
 
     #[test]
     fn atomic_updates_preserve_an_enclosing_transaction() {
