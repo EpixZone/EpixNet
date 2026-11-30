@@ -18,7 +18,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.security.SecureRandom
 
-/** Pinned GeckoView155 profile layout. Unsupported layouts stop before Gecko activation. */
+/** Pinned GeckoView profile layout. Unsupported layouts stop before Gecko activation. */
 internal class AddonProfile private constructor(val directory: File, val profileId: String) {
     data class Receipt(val addonId: String, val version: String, val sha256: String)
     data class Ledger(val confirmed: List<Receipt>, val pending: Receipt?)

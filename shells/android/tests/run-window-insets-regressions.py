@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile the production window-insets router with Android and Gecko doubles.
 
-The doubles model GeckoView 155's Activity-root listener replacement. Real IME,
+The doubles model GeckoView's Activity-root listener replacement. Real IME,
 window normalization and compositor behavior require the emulator checks.
 """
 import argparse
@@ -95,7 +95,7 @@ open class GeckoView(private val context: Context) : View() {
             currentSession?.keyboard?.add(insets.keyboard)
             insets
         }
-        // This is GeckoView 155's problematic Activity-root ownership.
+        // GeckoView registers its listener on the Activity root.
         ViewCompat.setOnApplyWindowInsetsListener(context.activityRoot) { root, insets ->
             var result = WindowInsetsCompat.toWindowInsetsCompat(root.onApplyWindowInsets(insets.toWindowInsets()!!))
             upstreamListeners.values.forEach { result = it!!.onApplyWindowInsets(root, result) }

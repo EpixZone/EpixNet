@@ -7,7 +7,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
-/** Read-only checks for the pinned GeckoView155 extension database/startup cache. */
+/** Read-only checks for the pinned GeckoView extension database and startup cache. */
 internal object AddonEngineFiles {
     fun check(profile: File, receipts: AddonProfile.Ledger) {
         val managed = receipts.confirmed.map { it.addonId }.toSet() + listOfNotNull(receipts.pending?.addonId)

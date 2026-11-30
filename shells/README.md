@@ -190,6 +190,7 @@ cargo run -p epix-ffi --features cli --bin uniffi-bindgen -- generate \
 
 # 3. Build the APK (Android Studio, or the Gradle wrapper directly). The JDK is
 #    the one bundled with Android Studio; local.properties points at the SDK.
+#    Install SDK Platform 37.2 (platforms;android-37.2) for GeckoView 161.
 cd shells/android
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties
 JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
