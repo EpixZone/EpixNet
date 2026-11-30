@@ -97,10 +97,8 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Audit shipping and fuzz dependencies
-        # RUSTSEC-2026-0620 is accepted for curve25519-dalek 4.1.3 only. See
-        # deny.toml. The fuzz lockfile stays unfiltered.
         run: |
-          cargo audit --deny warnings --ignore RUSTSEC-2026-0620
+          cargo audit --deny warnings
           cargo audit --deny warnings --file fuzz/Cargo.lock
 
   cargo-deny:
@@ -131,8 +129,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/workspace:ro" --workdir /workspace \
             --entrypoint /root/osv-scanner \
             ghcr.io/google/osv-scanner-action:v2.7.0@sha256:d54770fe0b09493894e76a02aaed9f51a0513fa57c5186452a755d257b0068a6 \
-            scan source --config=osv-scanner.toml \
-            --lockfile=Cargo.lock --lockfile=fuzz/Cargo.lock \
+            scan source --lockfile=Cargo.lock --lockfile=fuzz/Cargo.lock \
             --allow-no-lockfiles=false
 
   semgrep:

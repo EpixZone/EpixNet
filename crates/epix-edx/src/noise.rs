@@ -138,11 +138,17 @@ async fn write_record(inner: &mut PeerStream, bytes: &[u8]) -> io::Result<()> {
     inner.flush().await
 }
 
+/// A handshake builder for [`PATTERN`] on this crate's primitives.
+fn builder<'a>() -> snow::Builder<'a> {
+    snow::Builder::with_resolver(
+        PATTERN.parse().expect("static pattern"),
+        Box::new(crate::noise_crypto::Resolver),
+    )
+}
+
 async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
-    let builder = snow::Builder::new(PATTERN.parse().expect("static pattern"));
-    let keypair = builder.generate_keypair().map_err(noise_err)?;
-    let builder = snow::Builder::new(PATTERN.parse().expect("static pattern"));
-    let builder = builder.local_private_key(&keypair.private).map_err(noise_err)?;
+    let keypair = builder().generate_keypair().map_err(noise_err)?;
+    let builder = builder().local_private_key(&keypair.private).map_err(noise_err)?;
     let mut hs = if initiator {
         builder.build_initiator().map_err(noise_err)?
     } else {
@@ -452,5 +458,127 @@ mod tests {
             !verify_binding(&b.handshake_hash, &node_pk, &ack_sig, Role::Initiator),
             "a responder's signature must not pass as an initiator's"
         );
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The handshake must produce the bytes of the published Cacophony vector
+    /// for this pattern. A change in the X25519, ChaCha20-Poly1305 or BLAKE2s
+    /// code in `noise_crypto` would break peers on other builds, and fails
+    /// here.
+    #[test]
+    fn handshake_matches_the_published_noise_vector() {
+        let prologue = unhex("4a6f686e2047616c74");
+        let init_static = unhex("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1");
+        let init_ephemeral =
+            unhex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a");
+        let resp_static = unhex("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893");
+        let resp_ephemeral =
+            unhex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b");
+        // Payload and expected ciphertext, in the order the two sides send them.
+        let messages = [
+            ("4c756477696720766f6e204d69736573", "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"),
+            ("4d757272617920526f746862617264", "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93"),
+            ("462e20412e20486179656b", "46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51"),
+            ("4361726c204d656e676572", "d5e83adfaac5dc324a68f1862df54549e56d209fba707205f328b2"),
+            ("4a65616e2d426170746973746520536179", "d102c9029b1f55c788f561ba7737afbccef9c9f1bf2f238167fd40ba9c1c134867"),
+        ];
+
+        fn fixed<'a>(
+            secret: &'a [u8],
+            ephemeral: &'a [u8],
+            prologue: &'a [u8],
+        ) -> snow::Builder<'a> {
+            builder()
+                .local_private_key(secret)
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(ephemeral)
+                .prologue(prologue)
+                .unwrap()
+        }
+        let mut initiator =
+            fixed(&init_static, &init_ephemeral, &prologue).build_initiator().unwrap();
+        let mut responder =
+            fixed(&resp_static, &resp_ephemeral, &prologue).build_responder().unwrap();
+
+        let mut wire = [0u8; 256];
+        let mut plain = [0u8; 256];
+        for (turn, (payload, ciphertext)) in messages[..3].iter().enumerate() {
+            let (sender, receiver) = if turn % 2 == 0 {
+                (&mut initiator, &mut responder)
+            } else {
+                (&mut responder, &mut initiator)
+            };
+            let sent = sender.write_message(&unhex(payload), &mut wire).unwrap();
+            assert_eq!(wire[..sent], unhex(ciphertext)[..], "handshake message {turn}");
+            let read = receiver.read_message(&wire[..sent], &mut plain).unwrap();
+            assert_eq!(plain[..read], unhex(payload)[..]);
+        }
+
+        let hash = unhex("6c4c56cf71612f72d05ceb96c0155e6f4ea54a26b504c93de632a2db4a49d200");
+        assert_eq!(initiator.get_handshake_hash(), &hash[..]);
+        assert_eq!(responder.get_handshake_hash(), &hash[..]);
+
+        let mut initiator = initiator.into_transport_mode().unwrap();
+        let mut responder = responder.into_transport_mode().unwrap();
+        for (turn, (payload, ciphertext)) in messages[3..].iter().enumerate() {
+            let (sender, receiver) = if turn % 2 == 0 {
+                (&mut responder, &mut initiator)
+            } else {
+                (&mut initiator, &mut responder)
+            };
+            let sent = sender.write_message(&unhex(payload), &mut wire).unwrap();
+            assert_eq!(wire[..sent], unhex(ciphertext)[..], "transport message {turn}");
+            let read = receiver.read_message(&wire[..sent], &mut plain).unwrap();
+            assert_eq!(plain[..read], unhex(payload)[..]);
+        }
+    }
+
+    /// A changed ciphertext, tag or truncated record must fail to decrypt.
+    #[test]
+    fn transport_rejects_tampered_records() {
+        let initiator_keys = builder().generate_keypair().unwrap();
+        let responder_keys = builder().generate_keypair().unwrap();
+        let mut initiator = builder()
+            .local_private_key(&initiator_keys.private)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut responder = builder()
+            .local_private_key(&responder_keys.private)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let mut wire = [0u8; 256];
+        let mut plain = [0u8; 256];
+        for turn in 0..3 {
+            let (sender, receiver) = if turn % 2 == 0 {
+                (&mut initiator, &mut responder)
+            } else {
+                (&mut responder, &mut initiator)
+            };
+            let sent = sender.write_message(&[], &mut wire).unwrap();
+            receiver.read_message(&wire[..sent], &mut plain).unwrap();
+        }
+        let initiator = initiator.into_stateless_transport_mode().unwrap();
+        let responder = responder.into_stateless_transport_mode().unwrap();
+
+        let sent = initiator.write_message(7, b"payload", &mut wire).unwrap();
+        assert_eq!(responder.read_message(7, &wire[..sent], &mut plain).unwrap(), 7);
+        assert_eq!(&plain[..7], b"payload");
+
+        for flipped in [0, sent - 1] {
+            let mut bad = wire;
+            bad[flipped] ^= 1;
+            assert!(responder.read_message(7, &bad[..sent], &mut plain).is_err());
+        }
+        assert!(responder.read_message(8, &wire[..sent], &mut plain).is_err(), "wrong nonce");
+        assert!(responder.read_message(7, &wire[..sent - 1], &mut plain).is_err(), "short tag");
+        assert!(responder.read_message(7, &wire[..3], &mut plain).is_err(), "shorter than a tag");
     }
 }

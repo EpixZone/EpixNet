@@ -16,6 +16,9 @@ pub struct RngCompat<R>(R);
 impl<R> RngCompat<R> {
     /// Create a ne RngCompat to wrap `rng`
     #[cfg_attr(feature = "rng-compat", visibility::make(pub))]
+    // EpixNet: the dalek 5 crates take rand_core 0.10, so only callers that
+    // turn on `rng-compat` still use this.
+    #[cfg_attr(not(feature = "rng-compat"), allow(dead_code))]
     pub(crate) fn new(rng: R) -> Self {
         Self(rng)
     }

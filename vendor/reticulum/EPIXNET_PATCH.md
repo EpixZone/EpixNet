@@ -43,6 +43,19 @@ Channel streams. Existing `epix.node` destinations retain the legacy raw
 protocol; a client upgrades only after receiving a valid v2 announcement with
 both public identity keys matching the legacy destination.
 
+The manifest requires `x25519-dalek` 3.0 and `ed25519-dalek` 3.0, which build on
+`curve25519-dalek` 5. Upstream requires the 2.x releases on `curve25519-dalek`
+4.x, which
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+covers and which has no fixed release. The dalek 3 crates take `rand_core`
+0.10 generators. This crate's API still takes `rand_core` 0.6 generators, so
+callers do not change. `DalekRng` in `src/identity.rs` passes the bytes
+through at the three places keys are generated. Hashing, HKDF, HMAC and AES
+stay on their existing releases. Keys, signatures and shared secrets are
+unchanged: the `epix-reticulum` test
+`identity_keys_match_the_rfc_known_answers` checks them against RFC 7748 and
+RFC 8032.
+
 The lab reproduced failure through the official Python Reticulum 1.6.0
 router, an oversized-packet failure on a real configured 500-byte interface,
 and failures under dropped/reordered frames. The corrected adapter transfers

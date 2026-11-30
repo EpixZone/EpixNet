@@ -22,6 +22,7 @@ pub mod frame;
 pub mod link;
 pub mod msg;
 pub mod noise;
+mod noise_crypto;
 pub mod pace;
 pub mod sched;
 pub mod server;

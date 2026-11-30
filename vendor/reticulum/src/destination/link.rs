@@ -12,7 +12,9 @@ use crate::{
     buffer::OutputBuffer,
     error::RnsError,
     hash::{AddressHash, Hash, ADDRESS_HASH_SIZE, HASH_SIZE},
-    identity::{DecryptIdentity, DerivedKey, EncryptIdentity, Identity, PrivateIdentity},
+    identity::{
+        DalekRng, DecryptIdentity, DerivedKey, EncryptIdentity, Identity, PrivateIdentity,
+    },
     packet::{
         DestinationType, Header, Packet, PacketContext, PacketDataBuffer, PacketType, PACKET_MDU,
     },
@@ -208,7 +210,7 @@ impl Link {
         let mut link = Self {
             id: link_id,
             destination,
-            priv_identity: PrivateIdentity::new(StaticSecret::random_from_rng(OsRng), signing_key),
+            priv_identity: PrivateIdentity::new(StaticSecret::random_from_rng(&mut DalekRng(OsRng)), signing_key),
             peer_identity,
             derived_key: DerivedKey::new_empty(),
             status: LinkStatus::Pending,

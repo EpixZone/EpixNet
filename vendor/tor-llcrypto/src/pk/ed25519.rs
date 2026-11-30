@@ -22,13 +22,17 @@ use tor_memquota_cost::derive_deftly_template_HasMemoryCost;
 use ed25519_dalek::hazmat::ExpandedSecretKey;
 use ed25519_dalek::{Signer as _, Verifier as _};
 
-use crate::util::{
-    ct::{
-        CtByteArray, derive_deftly_template_ConstantTimeEq,
-        derive_deftly_template_PartialEqFromCtEq,
-    },
-    rng::RngCompat,
+use crate::util::ct::{
+    CtByteArray, derive_deftly_template_ConstantTimeEq, derive_deftly_template_PartialEqFromCtEq,
 };
+
+/// Return the `signature` 2 error that the rest of Arti 0.47 expects.
+///
+/// EpixNet: `ed25519-dalek` 3 reports `signature` 3 errors. The original
+/// error is kept as the source.
+fn compat_error(error: ed25519_dalek::SignatureError) -> signature::Error {
+    signature::Error::from_source(error)
+}
 
 /// An Ed25519 signature.
 ///
@@ -67,7 +71,9 @@ impl ConstantTimeEq for PublicKey {
 impl PublicKey {
     /// Construct a public key from its byte representation.
     pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, signature::Error> {
-        Ok(PublicKey(ed25519_dalek::VerifyingKey::from_bytes(bytes)?))
+        ed25519_dalek::VerifyingKey::from_bytes(bytes)
+            .map(PublicKey)
+            .map_err(compat_error)
     }
 
     /// Return a reference to the byte representation of this public key.
@@ -82,15 +88,13 @@ impl PublicKey {
     ///
     /// See [`ed25519_dalek::VerifyingKey::verify`] for more information.
     pub fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), signature::Error> {
-        self.0.verify(message, &signature.0)
+        self.0.verify(message, &signature.0).map_err(compat_error)
     }
 }
 impl Keypair {
     /// Generate a new random ed25519 keypair.
     pub fn generate<R: rand_core::Rng + rand_core::CryptoRng>(csprng: &mut R) -> Self {
-        Self(ed25519_dalek::SigningKey::generate(&mut RngCompat::new(
-            csprng,
-        )))
+        Self(ed25519_dalek::SigningKey::generate(csprng))
     }
     /// Construct an ed25519 keypair from the byte representation of its secret key.
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
@@ -110,7 +114,7 @@ impl Keypair {
     }
     /// Verify a signature generated with this keypair.
     pub fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), signature::Error> {
-        self.0.verify(message, &signature.0)
+        self.0.verify(message, &signature.0).map_err(compat_error)
     }
     /// Sign a message using this keypair.
     pub fn sign(&self, message: &[u8]) -> Signature {
@@ -131,7 +135,9 @@ impl<'a> TryFrom<&'a [u8]> for PublicKey {
     type Error = signature::Error;
 
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
-        Ok(Self(ed25519_dalek::VerifyingKey::try_from(value)?))
+        ed25519_dalek::VerifyingKey::try_from(value)
+            .map(Self)
+            .map_err(compat_error)
     }
 }
 impl<'a> From<&'a [u8; 32]> for Keypair {
@@ -190,7 +196,7 @@ impl ExpandedKeypair {
 
     /// Compute a signature over a message using this keypair.
     pub fn sign(&self, message: &[u8]) -> Signature {
-        use sha2::Sha512;
+        use sha2_011::Sha512;
         // See notes on ExpandedKeypair about why this hazmat is okay to use.
         Signature(ed25519_dalek::hazmat::raw_sign::<Sha512>(
             &self.secret,
@@ -338,14 +344,14 @@ impl From<&PublicKey> for Ed25519Identity {
 }
 
 impl TryFrom<&Ed25519Identity> for PublicKey {
-    type Error = ed25519_dalek::SignatureError;
+    type Error = signature::Error;
     fn try_from(id: &Ed25519Identity) -> Result<PublicKey, Self::Error> {
         PublicKey::from_bytes(id.id.as_ref())
     }
 }
 
 impl TryFrom<Ed25519Identity> for PublicKey {
-    type Error = ed25519_dalek::SignatureError;
+    type Error = signature::Error;
     fn try_from(id: Ed25519Identity) -> Result<PublicKey, Self::Error> {
         (&id).try_into()
     }

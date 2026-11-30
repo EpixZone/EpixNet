@@ -14,6 +14,29 @@ use crate::{
 
 pub const PUBLIC_KEY_LENGTH: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
 
+/// EpixNet: lets the dalek 5 crates, which take rand_core 0.10, draw from the
+/// rand_core 0.6 generators in this crate's API. Bytes pass through unchanged.
+pub(crate) struct DalekRng<R>(pub(crate) R);
+
+impl<R: CryptoRngCore> rand_core_010::TryRng for DalekRng<R> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl<R: CryptoRngCore> rand_core_010::TryCryptoRng for DalekRng<R> {}
+
 #[cfg(feature = "fernet-aes128")]
 pub const DERIVED_KEY_LENGTH: usize = 256 / 8;
 
@@ -164,7 +187,7 @@ impl EncryptIdentity for Identity {
         out_buf: &'a mut [u8],
     ) -> Result<&'a [u8], RnsError> {
         let mut out_offset = 0;
-        let ephemeral_key = EphemeralSecret::random_from_rng(rng);
+        let ephemeral_key = EphemeralSecret::random_from_rng(&mut DalekRng(rng));
         {
             let ephemeral_public = PublicKey::from(&ephemeral_key);
             let ephemeral_public_bytes = ephemeral_public.as_bytes();
@@ -250,9 +273,10 @@ impl PrivateIdentity {
         }
     }
 
-    pub fn new_from_rand<R: CryptoRngCore>(mut rng: R) -> Self {
+    pub fn new_from_rand<R: CryptoRngCore>(rng: R) -> Self {
+        let mut rng = DalekRng(rng);
         let sign_key = SigningKey::generate(&mut rng);
-        let private_key = StaticSecret::random_from_rng(rng);
+        let private_key = StaticSecret::random_from_rng(&mut rng);
 
         Self::new(private_key, sign_key)
     }
@@ -428,7 +452,7 @@ impl DerivedKey {
         pub_key: &PublicKey,
         salt: Option<&[u8]>,
     ) -> Self {
-        let secret = EphemeralSecret::random_from_rng(rng);
+        let secret = EphemeralSecret::random_from_rng(&mut DalekRng(rng));
         let shared_key = secret.diffie_hellman(pub_key);
         Self::new(&shared_key, salt)
     }
