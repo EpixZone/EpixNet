@@ -144,10 +144,10 @@ What works now (all verified on macOS):
 **Packaging (self-contained install).** The shipping app bundles Firefox, so
 the user does not need Firefox installed:
 
-`packaging/fetch-firefox-esr.sh` pins Firefox ESR 153.7.0 for all desktop
+`packaging/fetch-firefox-esr.sh` pins Firefox ESR 153.8.0 for all desktop
 platforms. Mozilla's generic ESR download can still select the retiring series
 during the overlap period. Update the pin when adopting an ESR security release;
-use `EPIX_FF_VERSION=153.7.0esr` to select an explicit release for a test build.
+use `EPIX_FF_VERSION=153.8.0esr` to select an explicit release for a test build.
 
 ```
 packaging/macos/build-app.sh          # -> dist/Epix.app (bundles Firefox)
@@ -190,6 +190,7 @@ cargo run -p epix-ffi --features cli --bin uniffi-bindgen -- generate \
 
 # 3. Build the APK (Android Studio, or the Gradle wrapper directly). The JDK is
 #    the one bundled with Android Studio; local.properties points at the SDK.
+#    Install SDK Platform 37.2 (platforms;android-37.2) for GeckoView 161.
 cd shells/android
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties
 JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \

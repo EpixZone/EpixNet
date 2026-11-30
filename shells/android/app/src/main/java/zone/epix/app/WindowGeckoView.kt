@@ -32,7 +32,7 @@ internal class GeckoViewInsets {
     }
 
     private fun restoreDispatchers() {
-        // GeckoView 155 attaches and clears its listener on the Activity root,
+        // GeckoView attaches and clears its listener on the Activity root,
         // even for a dialog. Repair every owned window after either operation.
         val currentRoots = roots.keys.toList()
         currentRoots.forEach { root ->

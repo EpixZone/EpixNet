@@ -63,7 +63,7 @@ libc = "0.2"
 
 # Native startup-panel widgets share Tao's existing platform UI stack.
 [target.'cfg(target_os = "macos")'.dependencies]
-tempfile = "3"
+object = { version = "0.40", default-features = false, features = ["read_core", "macho"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSGeometry", "NSString", "NSValue"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [

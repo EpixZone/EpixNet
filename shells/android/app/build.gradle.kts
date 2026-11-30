@@ -49,7 +49,11 @@ val validatePlaySigning by tasks.registering {
 
 android {
     namespace = "zone.epix.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     buildFeatures {
         buildConfig = true
@@ -231,7 +235,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // The browser surface (Firefox engine as a library).
-    implementation("org.mozilla.geckoview:geckoview:155.0.20260903215306")
+    implementation("org.mozilla.geckoview:geckoview:161.0.20261118180411")
     // The UniFFI-generated Kotlin bindings load the core through JNA.
     implementation("net.java.dev.jna:jna:5.19.1@aar")
 }
