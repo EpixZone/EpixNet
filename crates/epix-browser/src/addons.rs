@@ -189,6 +189,57 @@ fn directory(path: &Path, required: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn check_channel_framework(resources: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let frameworks = resources
+        .parent()
+        .ok_or("Firefox has no Contents directory.")?
+        .join("Frameworks");
+    let framework = frameworks.join("ChannelPrefs.framework");
+    for dir in [&frameworks, &framework] {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return Err("Invalid Firefox channel framework directory.".into()),
+        }
+    }
+    let executable = framework.join("ChannelPrefs");
+    let metadata = std::fs::symlink_metadata(&executable)
+        .map_err(|_| "Firefox channel framework executable is missing.")?;
+    if !metadata.is_file() {
+        return Err("Firefox channel framework executable must be a regular file.".into());
+    }
+    const LIMIT: u64 = 1024 * 1024;
+    let bytes = read_regular(&executable, LIMIT)?;
+    let temp = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|_| "Could not create a private Firefox channel verification directory.")?;
+    let copy = temp.path().join("ChannelPrefs");
+    std::fs::write(&copy, bytes).map_err(|_| "Could not copy the Firefox channel framework.")?;
+    let status = Command::new("/usr/bin/codesign")
+        .arg("--remove-signature")
+        .arg(&copy)
+        .env_remove("CODESIGN_ALLOCATE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| "Could not run codesign to inspect the Firefox channel framework.")?;
+    // Firefox ESR 153.7.0 universal ChannelPrefsGetChannel returns "esr" on both
+    // architectures. Review and update the unsigned hash when Mozilla changes it.
+    // The release packager re-signs Firefox, so compare only the normalized copy.
+    const ESR_FRAMEWORK_SHA256: &str =
+        "686137726452b943e51983ecc2c16ebb6c93711d8f98b450b73232374ab1c41a";
+    if !status.success() || sha256(&read_regular(&copy, LIMIT)?) != ESR_FRAMEWORK_SHA256 {
+        return Err("Unrecognized Firefox ESR channel framework.".into());
+    }
+    Ok(true)
+}
+
 fn check_firefox_resources(firefox: &Path) -> Result<(), String> {
     let root = resources(firefox)?;
     for (relative, expected) in MODULES {
@@ -210,6 +261,11 @@ fn check_firefox_resources(firefox: &Path) -> Result<(), String> {
             .is_none_or(|minor| minor < 4)
     {
         return Err("This Firefox version is not supported by the trusted extension manager. Install the current EpixNet release.".into());
+    }
+    // Modern macOS Firefox takes the locked update channel from the framework.
+    #[cfg(target_os = "macos")]
+    if check_channel_framework(&root)? {
+        return Ok(());
     }
     let channel = String::from_utf8(read_regular(
         &root.join("defaults/pref/channel-prefs.js"),
@@ -370,9 +426,91 @@ mod tests {
             .unwrap();
         assert!(preflight(&firefox, &profile, &id).is_err());
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn present_channel_framework_must_verify_even_with_legacy_esr_prefs() {
+        let (temp, firefox, _) = fixture();
+        let root = resources(&firefox).unwrap();
+        let frameworks = root.parent().unwrap().join("Frameworks");
+        let framework = frameworks.join("ChannelPrefs.framework");
+        let executable = framework.join("ChannelPrefs");
+        assert!(check_firefox_resources(&firefox).is_ok());
+
+        std::fs::create_dir_all(&framework).unwrap();
+        assert!(check_firefox_resources(&firefox).is_err());
+        std::fs::write(&executable, b"esr").unwrap();
+        assert!(check_firefox_resources(&firefox).is_err());
+        std::fs::remove_file(&executable).unwrap();
+        let target = temp.path().join("target");
+        std::fs::write(&target, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&target, &executable).unwrap();
+        assert!(check_firefox_resources(&firefox)
+            .unwrap_err()
+            .contains("regular file"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
+        std::fs::remove_file(&executable).unwrap();
+        std::fs::remove_dir(&framework).unwrap();
+        std::os::unix::fs::symlink(temp.path(), &framework).unwrap();
+        assert!(check_firefox_resources(&firefox)
+            .unwrap_err()
+            .contains("framework directory"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires EPIX_TEST_FIREFOX pointing to a packaged Firefox executable"]
+    fn packaged_macos_esr_survives_resigning() {
+        let firefox =
+            PathBuf::from(std::env::var_os("EPIX_TEST_FIREFOX").expect("Set EPIX_TEST_FIREFOX"));
+        let root = resources(&firefox).unwrap();
+        let relative = "Frameworks/ChannelPrefs.framework/ChannelPrefs";
+        let original = root.parent().unwrap().join(relative);
+        let signed = read_regular(&original, 1024 * 1024).unwrap();
+        check_firefox_resources(&firefox).unwrap();
+
+        let (_temp, copy_firefox, _) = fixture();
+        let copy_root = resources(&copy_firefox).unwrap();
+        let copy = copy_root.parent().unwrap().join(relative);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, &signed).unwrap();
+        std::fs::remove_file(copy_root.join("defaults/pref/channel-prefs.js")).unwrap();
+        let resign = || {
+            assert!(std::process::Command::new("/usr/bin/codesign")
+                .args([
+                    "--force",
+                    "--sign",
+                    "-",
+                    "--identifier",
+                    "org.mozilla.channelprefs.preflight-test"
+                ])
+                .arg(&copy)
+                .status()
+                .unwrap()
+                .success());
+        };
+        resign();
+        let mut changed = std::fs::read(&copy).unwrap();
+        assert_ne!(changed, signed);
+        check_firefox_resources(&copy_firefox).unwrap();
+        let channel = changed
+            .windows(4)
+            .position(|s| s == b"esr\0")
+            .expect("ESR channel literal");
+        changed[channel] = b'x';
+        std::fs::write(&copy, changed).unwrap();
+        resign();
+        assert!(check_firefox_resources(&copy_firefox).is_err());
+        assert_eq!(std::fs::read(original).unwrap(), signed);
+    }
+
     #[test]
     fn packaged_branding_resources_must_match_the_launcher() {
-        for name in ["theme.sys.mjs", "theme/manifest.json", "welcome.sys.mjs", "welcome.png"] {
+        for name in [
+            "theme.sys.mjs",
+            "theme/manifest.json",
+            "welcome.sys.mjs",
+            "welcome.png",
+        ] {
             let (_temp, firefox, profile) = fixture();
             let id = "a".repeat(64);
             let path = resources(&firefox)
