@@ -1409,7 +1409,7 @@ struct ChannelFeedSource {
     /// The mail CLIENT xite the rows deep-link to (never the hub).
     client_xite: String,
     snippets: bool,
-    /// Badge each identity separately when the node holds more than one.
+    /// Badge each account (xID) separately when the node holds more than one.
     /// Off collapses them into one "Messages" badge so the dashboard does not
     /// show which personas this node holds.
     per_identity: bool,
@@ -1431,26 +1431,18 @@ impl ChannelFeedSource {
         }
     }
 
-    /// An identity's display label. One xID linked from several computers is
-    /// several identities, each with its own inbox; the xID alone would name
-    /// them all the same, so a shared xID gets a short form of the address.
-    fn identity_label(id: &epix_channel::IdentityRow, all: &[epix_channel::IdentityRow]) -> String {
-        let shared = all.iter().filter(|other| other.xid == id.xid).count() > 1;
-        let auth = &id.auth_address;
-        if !shared || auth.len() < 14 || !auth.is_ascii() {
-            return id.xid.clone();
+    /// The enabled identities grouped by xID, in first-seen order. One xID
+    /// linked from several keys is several identities, each holding its own
+    /// copy of every conversation, but it is one account to the user.
+    fn accounts(&self) -> Vec<(String, Vec<i64>)> {
+        let mut accounts: Vec<(String, Vec<i64>)> = Vec::new();
+        for id in self.enabled_identities() {
+            match accounts.iter_mut().find(|(xid, _)| *xid == id.xid) {
+                Some((_, ids)) => ids.push(id.identity_id),
+                None => accounts.push((id.xid, vec![id.identity_id])),
+            }
         }
-        format!("{} {}\u{2026}{}", id.xid, &auth[..9], &auth[auth.len() - 4..])
-    }
-
-    /// The badge key for an identity: its xID, or the xID plus the full
-    /// address when the xID is shared (keys must be unique per badge).
-    fn identity_badge_name(id: &epix_channel::IdentityRow, all: &[epix_channel::IdentityRow]) -> String {
-        if all.iter().filter(|other| other.xid == id.xid).count() > 1 {
-            format!("channel:{}:{}", id.xid, id.auth_address)
-        } else {
-            format!("channel:{}", id.xid)
-        }
+        accounts
     }
 
     /// app -> the client xite subscribed for it (scoped grants only).
@@ -1469,12 +1461,22 @@ impl ChannelFeedSource {
 impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
     async fn feed_rows(&self, limit: i64) -> Vec<Value> {
         let mut rows = Vec::new();
-        let identities = self.enabled_identities();
-        let several = identities.len() > 1;
+        let accounts = self.accounts();
+        let several = accounts.len() > 1;
         let app_sites = self.app_sites().await;
-        for id in &identities {
-            let Ok(threads) = self.db.threads(id.identity_id, "all", 0, limit) else { continue };
-            let title = self.title_for(&Self::identity_label(id, &identities), several);
+        for (xid, ids) in &accounts {
+            // Each key of the account holds its own copy of a conversation;
+            // list it once, from the copy with the latest activity.
+            let mut threads: Vec<Value> = ids
+                .iter()
+                .filter_map(|id| self.db.threads(*id, "all", 0, limit).ok())
+                .flatten()
+                .collect();
+            threads.sort_by_key(|t| std::cmp::Reverse(t.get("last_ms").and_then(Value::as_i64).unwrap_or(0)));
+            let mut seen = std::collections::HashSet::new();
+            threads.retain(|t| seen.insert(t.get("conv_id").and_then(Value::as_str).unwrap_or("").to_string()));
+            threads.truncate(limit.max(0) as usize);
+            let title = self.title_for(xid, several);
             for t in threads {
                 let peer = t.get("peer_xid").and_then(|v| v.as_str()).unwrap_or("someone");
                 let subject = t.get("subject").and_then(|v| v.as_str()).unwrap_or("");
@@ -1521,8 +1523,8 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         let app_sites = self.app_sites().await;
         let claimed: Vec<String> = app_sites.keys().cloned().collect();
         let mut total = 0i64;
-        for id in self.enabled_identities() {
-            total += self.db.unread_count_outside_apps(id.identity_id, &claimed).unwrap_or(0);
+        for (_, ids) in self.accounts() {
+            total += self.db.unread_conversations(&ids, None, &claimed).unwrap_or(0);
         }
         Some(json!({
             "site": self.client_xite,
@@ -1533,24 +1535,24 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         }))
     }
 
-    /// The mail badge (one per identity when the node holds several and
+    /// The mail badge (one per xID when the node holds several and
     /// `channel_feed_per_identity` is on) counts every app without a client of
     /// its own; each subscribed app xite gets its own badge.
     async fn notification_entries(&self) -> Vec<Value> {
-        let identities = self.enabled_identities();
+        let accounts = self.accounts();
         let app_sites = self.app_sites().await;
         let claimed: Vec<String> = app_sites.keys().cloned().collect();
         let mut out: Vec<Value> = Vec::new();
         if !self.client_xite.is_empty() {
-            if !self.per_identity || identities.len() < 2 {
+            if !self.per_identity || accounts.len() < 2 {
                 out.extend(self.notification_entry().await);
             } else {
-                for id in &identities {
+                for (xid, ids) in &accounts {
                     out.push(json!({
                         "site": self.client_xite,
-                        "title": format!("Messages ({})", Self::identity_label(id, &identities)),
-                        "name": Self::identity_badge_name(id, &identities),
-                        "count": self.db.unread_count_outside_apps(id.identity_id, &claimed).unwrap_or(0),
+                        "title": format!("Messages ({xid})"),
+                        "name": format!("channel:{xid}"),
+                        "count": self.db.unread_conversations(ids, None, &claimed).unwrap_or(0),
                         "last_seen": 0,
                     }));
                 }
@@ -1560,8 +1562,8 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         apps.sort();
         for (app, site) in apps {
             let mut count = 0i64;
-            for id in &identities {
-                count += self.db.unread_count_in_app(id.identity_id, Some(app)).unwrap_or(0);
+            for (_, ids) in &accounts {
+                count += self.db.unread_conversations(ids, Some(app), &[]).unwrap_or(0);
             }
             out.push(json!({
                 "site": site,
@@ -4123,19 +4125,29 @@ mod feed_row_tests {
         assert_eq!(rows[0]["body"], "New message from b.epix");
     }
 
-    /// One xID linked from two computers is two identities, each with its own
-    /// inbox. Their badges and feed rows must not share a title (the user
-    /// cannot tell which inbox holds the unread) or a badge `name` (the
-    /// dashboard keys badges by it). A unique xID keeps its plain label.
+    /// One xID linked from two computers is two identities on this node, and
+    /// a message to the xID lands in both inboxes. The dashboard treats them
+    /// as the one account the user sees: one badge and one feed row per
+    /// conversation, labelled by the xID alone, and a conversation read
+    /// under either key is read.
     #[tokio::test]
-    async fn identities_sharing_an_xid_get_distinct_badges_and_feed_titles() {
+    async fn identities_sharing_an_xid_badge_and_list_as_one_account() {
         let db = Arc::new(ChannelDb::memory().unwrap());
-        let first = db.upsert_identity("a.epix", "epix1qp8ur7eqqj9ynh9ng2c5d8ng8mdtu3x763xp33", 0, None).unwrap();
-        let second = db.upsert_identity("a.epix", "epix1gmkfpz8wwqakjeh5laharzuvm2np5w8h084vhd", 1, None).unwrap();
-        let other = db.upsert_identity("b.epix", "epix1zr9ql6lt0qkft6mgjcuu5s3tfr8hxq7e0n4sw2", 2, None).unwrap();
-        for (idn, conv) in [(first, "cv1"), (second, "cv2"), (other, "cv3")] {
-            db.insert_sent(idn, conv, Some("c.epix"), &[], "x.epix", "hi", "body", 10).unwrap();
-        }
+        let first = db.upsert_identity("a.epix", "epix1first", 0, None).unwrap();
+        let second = db.upsert_identity("a.epix", "epix1second", 1, None).unwrap();
+        let other = db.upsert_identity("b.epix", "epix1other", 2, None).unwrap();
+        let unread = |idn: i64, conv: &str, ms: i64| {
+            db.insert_sent(idn, conv, Some("c.epix"), &[], "c.epix", "hi", "body", ms).unwrap();
+            db.mark_read(idn, conv, false).unwrap();
+        };
+        // cv1 reached both of a.epix's keys and was read under the first.
+        unread(first, "cv1", 10);
+        unread(second, "cv1", 10);
+        db.mark_read(first, "cv1", true).unwrap();
+        // cv2 reached both keys and is unread under both.
+        unread(first, "cv2", 20);
+        unread(second, "cv2", 20);
+        unread(other, "cv3", 30);
         let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(FakeEngine), "epix1hub".into()));
         let source = ChannelFeedSource {
             db: db.clone(),
@@ -4145,26 +4157,40 @@ mod feed_row_tests {
             per_identity: true,
         };
 
-        let badges = source.notification_entries().await;
-        let field = |key: &str| -> Vec<String> {
-            badges.iter().filter(|b| b["site"] == EPIX_MAIL_XITE).map(|b| b[key].as_str().unwrap().to_string()).collect()
-        };
-        let mut titles = field("title");
-        titles.sort();
+        let mut badges: Vec<(String, String, i64)> = source
+            .notification_entries()
+            .await
+            .iter()
+            .filter(|b| b["site"] == EPIX_MAIL_XITE)
+            .map(|b| {
+                (b["title"].as_str().unwrap().into(), b["name"].as_str().unwrap().into(), b["count"].as_i64().unwrap())
+            })
+            .collect();
+        badges.sort();
         assert_eq!(
-            titles,
-            ["Messages (a.epix epix1gmkf\u{2026}4vhd)", "Messages (a.epix epix1qp8u\u{2026}xp33)", "Messages (b.epix)"]
+            badges,
+            [
+                ("Messages (a.epix)".to_string(), "channel:a.epix".to_string(), 1),
+                ("Messages (b.epix)".to_string(), "channel:b.epix".to_string(), 1),
+            ]
         );
-        let mut names = field("name");
-        names.sort();
-        names.dedup();
-        assert_eq!(names.len(), 3, "badge names must be unique: {names:?}");
-        assert!(names.contains(&"channel:b.epix".to_string()), "a unique xID keeps its name: {names:?}");
+        assert_eq!(source.notification_entry().await.unwrap()["count"], 2, "the single badge counts the same way");
 
-        let mut row_titles: Vec<String> =
-            source.feed_rows(10).await.iter().map(|r| r["title"].as_str().unwrap().to_string()).collect();
-        row_titles.sort();
-        assert_eq!(row_titles, titles, "feed rows use the same labels as the badges");
+        let mut rows: Vec<(String, String)> = source
+            .feed_rows(10)
+            .await
+            .iter()
+            .map(|r| (r["title"].as_str().unwrap().into(), r["url"].as_str().unwrap().into()))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("Messages (a.epix)".to_string(), "?Thread/cv1".to_string()),
+                ("Messages (a.epix)".to_string(), "?Thread/cv2".to_string()),
+                ("Messages (b.epix)".to_string(), "?Thread/cv3".to_string()),
+            ]
+        );
     }
 }
 
