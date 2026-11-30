@@ -2271,7 +2271,7 @@ if (window.getComputedStyle(document.body).transform) {
           var xite;
           xite = _this.xite_info.address;
           return _this.ws.cmd("evxInspect", {"xite": xite}, function (payload) {
-            var choices, digest, once;
+            var choices, digest, enable, once, onceTracker, shown, tracker;
             if (!payload || typeof payload !== "object" || typeof payload.declaration_digest !== "string" || !payload.declaration_digest) {
               // Without the digest nothing can be granted at all, so there
               // is no dialog to show: the page learns why and that is all.
@@ -2279,8 +2279,18 @@ if (window.getComputedStyle(document.body).transform) {
               return answer({"error": payload && typeof payload.error === "string" ? payload.error : "EVX inspection returned no declaration digest"});
             }
             digest = payload.declaration_digest;
+            tracker = _this.evxTrackerConsent(payload);
+            enable = !tracker || tracker.canEnable;
             once = program !== null && _this.evxRunnableOnce(payload, program);
-            choices = [{"caption": "Enable EVX for this xite", "value": "enable"}];
+            if (once) {
+              var caps = _this.evxDeclaration(payload).programs[program].capabilities;
+              onceTracker = Array.isArray(caps) && caps.indexOf("trackers.refresh") !== -1;
+              once = !onceTracker || (tracker && tracker.ready);
+            }
+            // Capture what this prompt shows before the decision. A subsequent
+            // inspection or page message cannot substitute another destination.
+            shown = _this.evxShown(payload, tracker);
+            choices = enable ? [{"caption": "Enable EVX for this xite", "value": "enable"}] : [];
             if (once) {
               // Allow once is offered only when it could do something: a
               // named program that is usable and declared run-once. A button
@@ -2290,7 +2300,7 @@ if (window.getComputedStyle(document.body).transform) {
             // Deny is the only button that may take keyboard focus: a
             // keystroke the user is already typing can at worst deny.
             choices.push({"caption": "Deny", "value": "deny", "safe": true});
-            return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once), choices, function (choice) {
+            return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker), choices, function (choice) {
               if (settled || chosen) {
                 // One choice per request: a dialog that fires again (or a
                 // caller that does), even while the first grant is still in
@@ -2298,16 +2308,13 @@ if (window.getComputedStyle(document.body).transform) {
                 return false;
               }
               chosen = true;
-              if (choice === "enable") {
-                return _this.ws.cmd("evxGrant", {"xite": xite, "declaration_digest": digest, "mode": "enable", "shown": _this.evxShown(payload)}, function (res) {
+              if (choice === "enable" && enable) {
+                return _this.ws.cmd("evxGrant", {"xite": xite, "declaration_digest": digest, "mode": "enable", "shown": shown}, function (res) {
                   return answer(_this.evxGrantOutcome(res, "enable"));
                 });
-              } else if (choice === "once") {
+              } else if (choice === "once" && once) {
                 var params = {"xite": xite, "declaration_digest": digest, "mode": "once", "program": program};
-                var entry = _this.evxDeclaration(payload).programs[program];
-                if (Array.isArray(entry.capabilities) && entry.capabilities.indexOf("trackers.refresh") !== -1) {
-                  params.shown = _this.evxShown(payload);
-                }
+                if (onceTracker) params.shown = shown;
                 return _this.ws.cmd("evxGrant", params, function (res) {
                   var outcome;
                   outcome = _this.evxGrantOutcome(res, "once");
@@ -2392,7 +2399,7 @@ if (window.getComputedStyle(document.body).transform) {
     // open. Taken from the very payload the dialog was rendered from, in
     // the node's own words: `requested.programs` and `requested.jobs` (the
     // usable ones) and the two `effective` bits, exactly `true` or not.
-    Wrapper.prototype.evxShown = function (payload) {
+    Wrapper.prototype.evxShown = function (payload, tracker) {
       var effective, ids, requested;
       requested = payload && typeof payload.requested === "object" && payload.requested ? payload.requested : {};
       effective = payload && typeof payload.effective === "object" && payload.effective ? payload.effective : {};
@@ -2415,6 +2422,8 @@ if (window.getComputedStyle(document.body).transform) {
         "allow_background": effective.allow_background === true
       };
       if (typeof payload.tracker_signer === "string") { shown.tracker_signer = payload.tracker_signer; }
+      if (tracker === void 0) tracker = this.evxTrackerConsent(payload);
+      if (tracker && tracker.feeds) shown.tracker_feeds = tracker.feeds;
       return shown;
     };
 
@@ -2427,6 +2436,67 @@ if (window.getComputedStyle(document.body).transform) {
     Wrapper.prototype.evxDeclaration = function (payload) {
       var decl = payload && typeof payload.declaration === "object" && payload.declaration ? payload.declaration : payload;
       return decl && typeof decl === "object" ? decl : {};
+    };
+
+    // Only an inspected, signed configuration can name download destinations.
+    // Keep the exact normalized strings and fallback order the node returned.
+    Wrapper.prototype.evxTrackerConsent = function (payload) {
+      var declared = this.evxDeclaration(payload).programs || {};
+      var requested = payload.requested && payload.requested.capabilities;
+      var usable = Object.values(declared).filter(function (program) { return program && program.usable === true; });
+      var asks = Array.isArray(requested) ? requested.indexOf("trackers.refresh") !== -1 : usable.some(function (program) {
+        return Array.isArray(program.capabilities) && program.capabilities.indexOf("trackers.refresh") !== -1;
+      });
+      if (!asks && !Object.prototype.hasOwnProperty.call(payload, "tracker_feeds") && !payload.tracker_signer) return null;
+      var groups = payload.tracker_feeds;
+      function isUrl(text) { return typeof text === "string" && text.startsWith("https://") && !/[\s\u0000-\u001f\u007f]/.test(text); }
+      var valid = Array.isArray(groups) && groups.length > 0 && groups.every(function (group) {
+        return group && isUrl(group.url) && Array.isArray(group.mirrors) && group.mirrors.every(isUrl);
+      });
+      var feeds = valid ? groups.map(function (group) { return {url:group.url, mirrors:group.mirrors.slice()}; }) : null;
+      var grant = payload.grant;
+      var previous = grant && grant.enabled === true && !grant.expired ? grant : null;
+      var approved = previous ? new Set(Array.isArray(previous.tracker_urls) ? previous.tracker_urls : []) : null;
+      var legacy = !!previous && !Array.isArray(previous.tracker_urls) && Array.isArray(previous.capabilities) && previous.capabilities.indexOf("trackers.refresh") !== -1;
+      var review = !!approved && !!feeds && feeds.some(function (group) {
+        return !approved.has(group.url) || group.mirrors.some(function (url) { return !approved.has(url); });
+      });
+      var signer = typeof payload.tracker_signer === "string" && !!payload.tracker_signer;
+      var error = !valid ? payload.tracker_feeds_error || "The node could not verify the signed feed URLs." :
+        !signer ? "Select a linked signing identity to approve tracker updates." : null;
+      // Unusable tracker programs are excluded from the effective grant. A
+      // separate program in the same declaration can still be enabled.
+      var ready = valid && signer;
+      return {feeds:feeds, approved:approved, legacy:legacy, review:review, ready:ready,
+        canEnable:asks ? ready : usable.length > 0, error:error};
+    };
+
+    // Shared by the trusted consent dialog and Console. Dynamic text is never
+    // placed into an attribute, link, or resource URL, and feed paths stay whole.
+    Wrapper.prototype.evxTrackerFeedHtml = function (tracker) {
+      if (!tracker) return "";
+      function text(value) {
+        return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      }
+      var html = "<span class='evx-feed-consent'><b>Tracker feed URLs</b>";
+      if (tracker.legacy) html += "<span class='evx-feed-note'>Your previous grant did not record feed URLs. Review these destinations to resume tracker updates.</span>";
+      else if (tracker.review) html += "<span class='evx-feed-note'>Tracker updates need approval for the new URLs below.</span>";
+      if (tracker.error) html += "<span class='evx-feed-note'>" + text(tracker.error) + "</span>";
+      function endpoint(label, url) {
+        var fresh = tracker.approved && !tracker.approved.has(url) && !tracker.legacy;
+        return "<span class='evx-feed-endpoint'><span class='evx-feed-label'>" + label +
+          (fresh ? " <strong class='evx-feed-new'>New URL</strong>" : "") + "</span><code class='evx-feed-url' dir='ltr'>" + text(url) + "</code></span>";
+      }
+      if (tracker.feeds) {
+        html += "<span role='list' class='evx-feed-list'>";
+        tracker.feeds.forEach(function (group, i) {
+          html += "<span role='listitem' class='evx-feed-group'>" + endpoint("Primary feed " + (i + 1), group.url);
+          group.mirrors.forEach(function (url, j) { html += endpoint("Fallback " + (j + 1), url); });
+          html += "</span>";
+        });
+        html += "</span><span class='evx-feed-note'>Adding a feed or fallback URL requires your approval.</span>";
+      }
+      return html + "</span>";
     };
 
     Wrapper.prototype.evxRunnableOnce = function (payload, program) {
@@ -2471,7 +2541,7 @@ if (window.getComputedStyle(document.body).transform) {
     // mode "enable" confers for such a declaration, so the user must read
     // it before granting; a declaration without a usable job confers none
     // and the paragraph is absent, not empty.
-    Wrapper.prototype.evxPromptBody = function (payload, program, once) {
+    Wrapper.prototype.evxPromptBody = function (payload, program, once, tracker) {
       var background, body, cadence, decl, effective, entry, esc, file, grant, i, id, ids, j, job, len, limits, lines, list, max, schedule;
       max = 200;
       esc = function (value) {
@@ -2537,13 +2607,41 @@ if (window.getComputedStyle(document.body).transform) {
       body = "This xite asks to run EVX programs on this node.";
       body += "<br><small>Xite: <b>" + esc(payload.xite) + "</b> &middot; Publisher: " + esc(payload.publisher) + "</small>";
       body += "<br><small>Integrity: " + esc(payload.integrity) + " &middot; Declaration: " + esc(String(payload.declaration_digest).slice(0, 16)) + "\u2026</small>";
-      if (typeof payload.tracker_signer === "string") {
-        body += "<br><small>Tracker refresh downloads this xite’s configured feeds and signs and shares trackers.txt in your own user directory with peers.</small>";
-        body += "<br><small>Tracker signing identity: " + esc(payload.tracker_signer) + "</small>";
+      if (tracker === void 0) tracker = this.evxTrackerConsent(payload);
+      if (tracker) {
+        body += this.evxTrackerFeedHtml(tracker);
+        if (typeof payload.tracker_signer === "string" && payload.tracker_signer) {
+          body += "<br><small>Tracker signing identity: " + esc(payload.tracker_signer) + "</small>";
+          body += "<br><small>The node signs <code>data/users/" + esc(payload.tracker_signer) + "/trackers.txt</code> and shares it with peers.</small>";
+        }
       }
       grant = payload.grant;
       if (grant && typeof grant === "object") {
         body += "<br><small>Current grant: " + (grant.expired === true ? "expired" : grant.enabled === true ? "enabled" : "disabled") + " (generation " + esc(grant.generation) + ")</small>";
+      }
+      var keepLimits = payload.effective && payload.effective.retains_tracker_limits === true;
+      if (keepLimits) {
+        body += "<br><br><b>Current resource limits</b><br><small>Choosing Enable EVX keeps the limits saved on this node.</small>";
+        var saved = grant && grant.limits || {};
+        [
+          ["memory_bytes", "Wasm memory", "bytes"],
+          ["storage_bytes", "Workspace storage", "bytes"],
+          ["process_rss_bytes", "Process memory", "bytes"],
+          ["wall_seconds", "Run time", "s"],
+          ["process_cpu_seconds", "CPU time", "s"],
+          ["host_call_seconds", "Host call time", "s"],
+          ["fuel", "Instruction fuel", ""],
+          ["host_calls", "Host calls", ""]
+        ].forEach(function (field) {
+          var value = saved[field[0]], unit = field[2];
+          if (typeof value !== "number" || !Number.isFinite(value)) return;
+          if (unit === "bytes" && value % 1048576 === 0) {
+            value /= 1048576;
+            unit = "MiB";
+          }
+          body += "<br><small>" + field[1] + ": " + esc(value) + (unit ? " " + unit : "") + "</small>";
+        });
+        if (once) body += "<br><small>Allow once uses the selected program's signed limits within the host ceiling.</small>";
       }
       decl = this.evxDeclaration(payload);
       body += "<br><br><b>Programs</b>";
@@ -2611,7 +2709,7 @@ if (window.getComputedStyle(document.body).transform) {
         }
       }
       effective = payload.effective && typeof payload.effective === "object" ? payload.effective.limits : payload.effective_limits;
-      if (effective && typeof effective === "object") {
+      if (!keepLimits && effective && typeof effective === "object") {
         body += "<br><br><small>Effective limits on this node: " + limits(effective) + "</small>";
       }
       // The paragraph follows the node's word, not this listing: the node
@@ -2632,7 +2730,7 @@ if (window.getComputedStyle(document.body).transform) {
       if (program !== null) {
         if (once) {
           body += "<br><small>Allow once runs <b>" + esc(program) + "</b> one time now and grants nothing further.</small>";
-        } else {
+        } else if (!this.evxRunnableOnce(payload, program)) {
           body += "<br><small>The page asked to run <b>" + esc(program) + "</b> once, which this declaration does not allow on this node.</small>";
         }
       }
@@ -2761,7 +2859,14 @@ if (window.getComputedStyle(document.body).transform) {
         return settle(null);
       });
       if (safe) {
-        safe.focus();
+        if (elem[0] && elem[0].querySelector(".evx-feed-consent")) {
+          // Keep Deny as the keyboard default while opening a long list at
+          // its beginning, where the operator can read each destination.
+          safe[0].focus({preventScroll:true});
+          this.notifications.elem.scrollTop(elem[0].offsetTop);
+        } else {
+          safe.focus();
+        }
       }
       return $(".notification").scrollLeft(0);
     };

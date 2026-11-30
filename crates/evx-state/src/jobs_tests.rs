@@ -45,6 +45,7 @@ fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         xite: xite.to_owned(),
         tracker_signer: None,
+        tracker_urls: None,
         publisher: "1PublisherAddressXXXXXXXXXXXXXXXXX".to_owned(),
         enabled: true,
         capabilities: BTreeSet::from([Capability::WorkspaceRead]),

@@ -1,7 +1,7 @@
 //! A typed node effect. The guest cannot specify URLs, an identity, or a write
 //! destination. Only the root-signed sources of its own xite are consulted.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,7 +52,8 @@ fn feed_url(s: &str) -> Option<Url> {
         return None;
     }
     let url = Url::parse(s).ok()?;
-    (url.scheme() == "https"
+    (url.as_str().len() <= 2048
+        && url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
@@ -88,6 +89,47 @@ fn sources(bytes: &[u8]) -> Result<Vec<Vec<Url>>, String> {
                 .collect()
         })
         .collect()
+}
+
+/// Read the same signed bytes for the consent dialog and the eventual network effect.
+async fn verified_sources(
+    app: &AppState,
+    xite: &str,
+    content: &Value,
+) -> Result<Vec<Vec<Url>>, String> {
+    if content["address"] != xite || !epix_content::verify_signer(content, xite) {
+        return Err("Tracker sources require a verified root for this xite".into());
+    }
+    let raw = app
+        .read_xite_file_bounded(xite, "sources.json", 32 * 1024)
+        .await?;
+    let entry = &content["files"]["sources.json"];
+    if entry["size"].as_u64() != Some(raw.len() as u64)
+        || entry["sha512"] != XiteStorage::hash_bytes(&raw)
+    {
+        return Err("sources.json does not match the signed root".into());
+    }
+    sources(&raw)
+}
+
+/// Serialize the canonical request URLs in their signed primary/fallback order.
+pub(crate) async fn signed_feeds(
+    app: &AppState,
+    xite: &str,
+    content: &Value,
+) -> Result<Vec<crate::service::TrackerFeed>, String> {
+    let groups = verified_sources(app, xite, content).await?;
+    Ok(groups
+        .into_iter()
+        .map(|group| {
+            let mut urls = group.into_iter().map(String::from);
+            crate::service::TrackerFeed {
+                // Every group created by sources() starts with its primary URL.
+                url: urls.next().expect("tracker source has a primary URL"),
+                mirrors: urls.collect(),
+            }
+        })
+        .collect())
 }
 
 fn tracker_line(line: &str) -> bool {
@@ -143,7 +185,7 @@ impl TrackerList {
     }
 }
 
-async fn fetch(url: Url, deadline: Instant) -> Result<String, String> {
+async fn fetch(url: Url, deadline: Instant, #[cfg(test)] app: &AppState) -> Result<String, String> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or("Tracker refresh timed out")?;
@@ -153,6 +195,16 @@ async fn fetch(url: Url, deadline: Instant) -> Result<String, String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(remaining.min(Duration::from_secs(8)))
         .connect_timeout(Duration::from_secs(4));
+    #[cfg(test)]
+    if let Some(route) = app.capability::<TestFeedRoute>("evx-test-tracker-tls-route") {
+        if url.host_str() != Some(route.host) || !route.endpoint.ip().is_loopback() {
+            return Err("Feed outside local TLS fixture".into());
+        }
+        client = client
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(route.ca.clone())
+            .resolve(route.host, route.endpoint);
+    }
     // The node's route snapshot fails closed if Tor-always has no usable
     // proxy yet. socks5h also keeps the feed hostname out of local DNS.
     if let Some(proxy) = epix_chain::node_https_proxy().map_err(|e| e.to_string())? {
@@ -186,6 +238,8 @@ async fn fetch(url: Url, deadline: Instant) -> Result<String, String> {
 /// must leave room for its mirrors, later sources, and the final signature.
 async fn collect_feeds<F, Fut>(
     groups: Vec<Vec<Url>>,
+    approved_urls: &BTreeSet<String>,
+    require_exact_scope: bool,
     deadline: Instant,
     mut get: F,
 ) -> Result<TrackerList, RefreshError>
@@ -193,6 +247,15 @@ where
     F: FnMut(Url, Instant) -> Fut,
     Fut: std::future::Future<Output = Result<Option<String>, RefreshError>>,
 {
+    // Check all destinations up front, even mirrors that a healthy primary might skip.
+    let requested: BTreeSet<&str> = groups.iter().flatten().map(Url::as_str).collect();
+    if (require_exact_scope && requested.len() != approved_urls.len())
+        || requested.iter().any(|url| !approved_urls.contains(*url))
+    {
+        return Err(RefreshError::Denied(
+            "Tracker feed URLs need approval".into(),
+        ));
+    }
     let mut list = TrackerList::default();
     let start = Instant::now();
     let available = deadline.saturating_duration_since(start);
@@ -225,6 +288,13 @@ where
 }
 
 #[cfg(test)]
+pub(crate) struct TestFeedRoute {
+    pub host: &'static str,
+    pub endpoint: std::net::SocketAddr,
+    pub ca: reqwest::Certificate,
+}
+
+#[cfg(test)]
 pub(crate) fn set_test_feeds(app: &AppState, feeds: std::collections::BTreeMap<String, String>) {
     app.install_capability("evx-test-tracker-feeds", Arc::new(feeds));
 }
@@ -234,6 +304,8 @@ pub(crate) async fn refresh(
     xite: &str,
     auth_address: &str,
     declaration_digest: &str,
+    approved_urls: &BTreeSet<String>,
+    require_exact_scope: bool,
     deadline: Instant,
     authorized: impl Fn() -> Result<(), String> + Send + Sync,
 ) -> Result<String, RefreshError> {
@@ -259,50 +331,52 @@ pub(crate) async fn refresh(
     }
     let content: Value =
         serde_json::from_slice(&root).map_err(|_| Failed("Invalid xite root".into()))?;
-    if content["address"] != xite || !epix_content::verify_signer(&content, xite) {
-        return Err(Denied(
-            "Tracker sources require a verified root for this xite".into(),
-        ));
-    }
-    let raw = app
-        .read_xite_file_bounded(xite, "sources.json", 32 * 1024)
+    let groups = verified_sources(app, xite, &content)
         .await
-        .map_err(Failed)?;
-    let entry = &content["files"]["sources.json"];
-    if entry["size"].as_u64() != Some(raw.len() as u64)
-        || entry["sha512"] != XiteStorage::hash_bytes(&raw)
-    {
-        return Err(Denied("sources.json does not match the signed root".into()));
-    }
-
-    let groups = sources(&raw).map_err(Failed)?;
+        .map_err(Denied)?;
     let root_ref = &root;
     let check_ref = &check;
-    let list = collect_feeds(groups, deadline, |url, attempt_end| async move {
-        if app.user_auth_address(xite).await.as_deref() != Ok(auth_address) {
-            return Err(Denied(
-                "Select the identity that granted the tracker refresh".into(),
-            ));
-        }
-        if app
-            .read_xite_file_bounded(xite, "content.json", root_ref.len() as u64)
+    let list = collect_feeds(
+        groups,
+        approved_urls,
+        require_exact_scope,
+        deadline,
+        |url, attempt_end| async move {
+            if app.user_auth_address(xite).await.as_deref() != Ok(auth_address) {
+                return Err(Denied(
+                    "Select the identity that granted the tracker refresh".into(),
+                ));
+            }
+            if app
+                .read_xite_file_bounded(xite, "content.json", root_ref.len() as u64)
+                .await
+                .as_ref()
+                != Ok(root_ref)
+            {
+                return Err(Denied(
+                    "Tracker configuration changed during refresh".into(),
+                ));
+            }
+            check_ref().map_err(Denied)?;
+            if !approved_urls.contains(url.as_str()) {
+                return Err(Denied("Tracker feed URL needs approval".into()));
+            }
+            #[cfg(test)]
+            if let Some(feeds) = app
+                .capability::<std::collections::BTreeMap<String, String>>("evx-test-tracker-feeds")
+            {
+                return Ok(feeds.get(url.as_str()).cloned());
+            }
+            Ok(fetch(
+                url,
+                attempt_end,
+                #[cfg(test)]
+                app,
+            )
             .await
-            .as_ref()
-            != Ok(root_ref)
-        {
-            return Err(Denied(
-                "Tracker configuration changed during refresh".into(),
-            ));
-        }
-        check_ref().map_err(Denied)?;
-        #[cfg(test)]
-        if let Some(feeds) =
-            app.capability::<std::collections::BTreeMap<String, String>>("evx-test-tracker-feeds")
-        {
-            return Ok(feeds.get(url.as_str()).cloned());
-        }
-        Ok(fetch(url, attempt_end).await.ok())
-    })
+            .ok())
+        },
+    )
     .await?;
     let receipt = app
         .commit_tracker_contribution(xite, auth_address, &root, list.data.as_bytes(), &check)
@@ -357,15 +431,24 @@ mod tests {
         ] {
             assert!(feed_url(invalid).is_none());
         }
+        let expands_past_limit = format!("https://newtrackon.com/{}", "<".repeat(700));
+        assert!(feed_url(&expands_past_limit).is_none());
     }
 
     #[tokio::test]
     async fn failing_feeds_try_mirrors_and_preserve_the_previous_list_if_all_fail() {
         let groups = sources(br#"{"sources":[{"url":"https://newtrackon.com/dead","mirrors":["https://newtrackon.com/mirror"]},"https://cf.trackerslist.com/next"]}"#).unwrap();
         let mut attempted = Vec::new();
+        let approved: BTreeSet<String> = groups
+            .iter()
+            .flatten()
+            .map(|url| url.as_str().to_owned())
+            .collect();
         let candidates = groups.clone();
         let list = collect_feeds(
             groups,
+            &approved,
+            false,
             Instant::now() + Duration::from_secs(10),
             |url, _| {
                 attempted.push(url.path().to_string());
@@ -386,11 +469,66 @@ mod tests {
         );
         let failed = collect_feeds(
             candidates,
+            &approved,
+            false,
             Instant::now() + Duration::from_secs(10),
             |_, _| std::future::ready(Ok(None)),
         )
         .await;
         assert!(matches!(failed, Err(RefreshError::Failed(_))));
+    }
+
+    #[tokio::test]
+    async fn a_new_fallback_blocks_the_whole_refresh_before_any_get() {
+        let groups = sources(br#"{"sources":["https://newtrackon.com/first",{"url":"https://newtrackon.com/old","mirrors":["https://newtrackon.com/new"]}]}"#).unwrap();
+        let approved = BTreeSet::from([
+            "https://newtrackon.com/first".to_owned(),
+            "https://newtrackon.com/old".to_owned(),
+        ]);
+        let mut requests = 0;
+        let result = collect_feeds(
+            groups,
+            &approved,
+            false,
+            Instant::now() + Duration::from_secs(5),
+            |_, _| {
+                requests += 1;
+                std::future::ready(Ok(None))
+            },
+        )
+        .await;
+        assert_eq!(requests, 0);
+        assert!(matches!(result, Err(RefreshError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn persistent_grant_allows_a_removed_feed_but_one_time_approval_checks_the_exact_set() {
+        let reduced = sources(br#"{"sources":["https://newtrackon.com/old"]}"#).unwrap();
+        let approved = BTreeSet::from([
+            "https://newtrackon.com/old".into(),
+            "https://newtrackon.com/removed".into(),
+        ]);
+        for exact in [true, false] {
+            let mut requested = Vec::new();
+            let result = collect_feeds(
+                reduced.clone(),
+                &approved,
+                exact,
+                Instant::now() + Duration::from_secs(2),
+                |url, _| {
+                    requested.push(url);
+                    std::future::ready(Ok(Some("https://tracker.example/announce".into())))
+                },
+            )
+            .await;
+            if exact {
+                assert!(matches!(result, Err(RefreshError::Denied(_))));
+                assert!(requested.is_empty());
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(requested, reduced[0]);
+            }
+        }
     }
 
     #[test]

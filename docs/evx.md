@@ -257,9 +257,10 @@ minute. An existing overdue job can catch up when the node returns.
 
 Publishing starts disabled on every installation. The user selects an xID
 and approves the xite's EVX request. A successful guest invocation that asks
-for a refresh lets the node fetch the root-signed `sources.json`, write and
-sign that user's `data/users/<auth address>/trackers.txt`, and announce the
-child manifest. Closing the browser leaves the job running in the desktop
+for a refresh lets the node download the feeds listed in the root-signed
+`sources.json`. The node writes and signs that user's
+`data/users/<auth address>/trackers.txt` and announces the child manifest.
+Closing the browser leaves the job running in the desktop
 node. Revoking the grant stops future contributions. A successful local
 signature can precede delivery when no peers are online.
 
@@ -270,13 +271,29 @@ publication share the remaining invocation wall time, up to 30 seconds. The
 run history reports whether the node signed the contribution locally and
 whether any peer acknowledged it.
 
-Approval binds the selected xID signing address to the grant or allow-once
-token. Selecting another identity requires its own approval. A page can
-request the wrapper's opt-out confirmation with `evxRequestRevoke`.
+Before **Enable** or **Run once**, the trusted wrapper shows the full HTTPS URL
+of each feed and its fallbacks in order. EpixNet obtains these URLs from the
+verified xite and stores the approved destinations with a persistent grant.
+The node checks every destination before fetching any feed, including fallbacks
+that a successful primary might never need. The HTTPS host restrictions and
+redirect blocking still apply.
 
-EVX state schema 10 adds an optional tracker signer to existing grant rows.
-Older node versions refuse this database after migration. Keep a copy of
-the pre-upgrade EVX state if you plan to run the older version again.
+A publisher can update the data at an approved URL. Removing or reordering URLs
+within a persistent grant also allows the schedule to continue. Adding a new
+path or fallback requires approval, even on a previously approved host. The
+affected scheduled job waits until the user approves the revised list.
+Reviewing new URLs keeps the resource limits saved for that tracker grant.
+An allow-once token binds the exact set of destinations at approval. A changed
+set requires a new token.
+
+Approval also binds the selected xID signing address. Selecting another identity
+requires its own approval. A page can request the wrapper's opt-out confirmation
+with `evxRequestRevoke`.
+
+EVX state schema 11 adds the approved tracker URLs to the signing identity
+introduced in schema 10. Existing tracker grants require one new approval
+before they can fetch again. Other capabilities keep their existing grants.
+Older node versions refuse a newer EVX database.
 
 ### Choosing which list the node reads
 

@@ -86,6 +86,8 @@ function wrapper(windowOverrides, results) {
     ${method("actionEvxRequest")}
     ${method("actionEvxManage")}
     ${method("evxDeclaration")}
+    ${method("evxTrackerConsent")}
+    ${method("evxTrackerFeedHtml")}
     ${method("evxRunnableOnce")}
     ${method("evxGrantOutcome")}
     ${method("evxShown")}
@@ -660,6 +662,7 @@ function fakeDom() {
     append(child) { this.children.push(child); return this; }
     text(value) { this.content = value; return this; }
     html() { return this; }
+    querySelector(selector) { return this.parts[selector] || null; }
     on(event, handler) { (this.handlers[event] = this.handlers[event] || []).push(handler); return this; }
     first() { return this.children[0] || new Elem("empty"); }
     focus() { focused.push(this); return this; }
@@ -704,6 +707,8 @@ function dialogWrapper(results) {
     ${method("handleMessage")}
     ${method("actionEvxRequest")}
     ${method("evxDeclaration")}
+    ${method("evxTrackerConsent")}
+    ${method("evxTrackerFeedHtml")}
     ${method("evxRunnableOnce")}
     ${method("evxGrantOutcome")}
     ${method("evxShown")}
@@ -894,7 +899,7 @@ test("a page can request revocation only for the bound xite after wrapper confir
 
 test("tracker publication sends precisely the signing identity shown for enable and allow once", () => {
   for (const choice of ["enable", "once"]) {
-    const payload = inspectPayload({ tracker_signer: "epix1localidentity" });
+    const payload = inspectPayload({ tracker_signer: "epix1localidentity", tracker_feeds: [{url:"https://newtrackon.com/api/stable",mirrors:[]}] });
     payload.programs.presence.capabilities = ["trackers.refresh"];
     const { instance, commands, dialogs } = wrapper({}, { evxInspect: () => payload });
     instance.handleMessage({ cmd: "evxRequest", params: { program: "presence", tracker_signer: "other" }, id: 8 });
@@ -917,4 +922,117 @@ test("Console consent and revoke callbacks stay in trusted chrome", () => {
   dialogs[1].cb("revoke");
   assert.deepEqual(plain(results[1]), {revoked:true});
   assert.deepEqual(replies, []);
+});
+
+const trackerFeeds = [
+  {url:"https://newtrackon.com/api/stable", mirrors:[]},
+  {url:"https://raw.githubusercontent.com/owner/" + "long-path-".repeat(35) + "/best.txt", mirrors:[
+    "https://ngosang.github.io/trackerslist/fallback-A&B.txt", "https://cdn.jsdelivr.net/gh/example/list.txt"
+  ]}
+];
+function trackerPayload(extra) {
+  const payload = inspectPayload({tracker_signer:"epix1tracker",tracker_feeds:structuredClone(trackerFeeds),...extra});
+  payload.programs.presence.capabilities = ["trackers.refresh"];
+  return payload;
+}
+
+test("trusted URL consent shows complete grouped destinations and echoes the exact snapshot for either approval", () => {
+  for (const mode of ["enable","once"]) {
+    const payload = trackerPayload({grant:{enabled:true,tracker_urls:[trackerFeeds[0].url,trackerFeeds[1].url]}});
+    const {instance,dialogs,commands} = wrapper({}, {evxInspect:()=>payload});
+    instance.handleMessage({cmd:"evxRequest",params:{program:"presence",tracker_feeds:[{url:"https://other.example/",mirrors:[]}]},id:42});
+    const body=dialogs[0].body;
+    assert.ok(body.includes(trackerFeeds[1].url), "the long path appears in full");
+    assert.ok(body.includes("fallback-A&amp;B.txt"));
+    assert.ok(body.indexOf("Primary feed 2")<body.indexOf("Fallback 1") && body.indexOf("Fallback 1")<body.indexOf("Fallback 2"));
+    assert.equal((body.match(/>New URL</g)||[]).length,2, "only newly requested fallback URLs are marked");
+    assert.ok(!body.includes("other.example"));
+    assert.doesNotMatch(body,/<(?:a|img|iframe|script)\b/i);
+    assert.deepEqual(commands.map(c=>c.command),["evxInspect"]);
+    payload.tracker_feeds[1].mirrors.reverse();
+    dialogs[0].cb(mode);
+    assert.deepEqual(plain(commands[1].params.shown.tracker_feeds),trackerFeeds, "the receipt preserves the order presented at consent");
+  }
+});
+
+test("a stale feed receipt is refused in both modes without spending an allow-once token", () => {
+  for (const mode of ["enable","once"]) {
+    let current=structuredClone(trackerFeeds);
+    const {instance,dialogs,commands,replies}=wrapper({}, {
+      evxInspect:()=>trackerPayload(),
+      evxGrant:params=>JSON.stringify(params.shown.tracker_feeds)===JSON.stringify(current)?{granted:true}:{error:"signed tracker feeds changed; inspect again"}
+    });
+    instance.handleMessage({cmd:"evxRequest",params:{program:"presence"},id:43});
+    current=[{url:"https://newtrackon.com/api/changed",mirrors:[]}];
+    dialogs[0].cb(mode);
+    assert.match(replies[0].result.error,/signed tracker feeds changed/);
+    assert.deepEqual(commands.map(c=>c.command),["evxInspect","evxGrant"]);
+  }
+});
+
+test("legacy grants disclose the missing URL approval; URL text and verification errors cannot install markup", () => {
+  const raw="https://newtrackon.com/<iframe>";
+  const {instance,dialogs}=wrapper({}, {evxInspect:()=>trackerPayload({tracker_feeds:[{url:raw,mirrors:[]}],grant:{enabled:true,tracker_urls:null,capabilities:["trackers.refresh"]}})});
+  instance.handleMessage({cmd:"evxRequest",params:{},id:44});
+  assert.match(dialogs[0].body,/previous grant did not record feed URLs/);
+  assert.match(dialogs[0].body,/&lt;iframe&gt;/);assert.doesNotMatch(dialogs[0].body,/<iframe>/);
+  for (const details of [{tracker_feeds:null,tracker_feeds_error:"bad <script> metadata"},{tracker_feeds:[{url:"https://newtrackon.com/api",mirrors:[null]}]},{tracker_signer:null}]) {
+    const {instance,dialogs,commands}=wrapper({}, {evxInspect:()=>trackerPayload(details)});
+    instance.handleMessage({cmd:"evxRequest",params:{program:"presence"},id:45});
+    assert.deepEqual(captions(dialogs[0]),["Deny"]);
+    assert.doesNotMatch(dialogs[0].body,/<script>/);
+    if (details.tracker_signer===null) assert.ok(dialogs[0].body.includes(trackerFeeds[1].url),"the verified endpoints are visible before selecting the signer");
+    dialogs[0].cb("enable"); assert.deepEqual(commands.map(c=>c.command),["evxInspect"]);
+  }
+});
+
+test("an unrelated run-once program remains usable when a tracker configuration needs repair", () => {
+  const payload=trackerPayload({tracker_feeds:null,tracker_feeds_error:"signed feed configuration unavailable"});
+  payload.programs.calculate={usable:true,allow_run_once:true,capabilities:[]};
+  const {instance,dialogs,commands}=wrapper({}, {evxInspect:()=>payload});
+  instance.handleMessage({cmd:"evxRequest",params:{program:"calculate"},id:46});
+  assert.deepEqual(captions(dialogs[0]),["Allow once","Deny"]);
+  dialogs[0].cb("once");assert.equal(commands[1].params.shown,undefined);
+  assert.deepEqual(commands.map(c=>c.command),["evxInspect","evxGrant","evxRunOnce"]);
+});
+
+test("a mixed declaration can persist its usable non-tracker programs while signed feeds are unavailable", () => {
+  const payload=trackerPayload({tracker_signer:null,tracker_feeds:null,tracker_feeds_error:"signed feed unavailable"});
+  payload.programs.presence.usable=false;
+  payload.programs.calculate={usable:true,allow_run_once:true,capabilities:["workspace.read"]};
+  payload.requested={capabilities:["workspace.read"],programs:["calculate"],jobs:[]};
+  const {instance,dialogs,commands}=wrapper({}, {evxInspect:()=>payload});
+  instance.handleMessage({cmd:"evxRequest",params:{program:"calculate"},id:47});
+  assert.deepEqual(captions(dialogs[0]),["Enable EVX for this xite","Allow once","Deny"]);
+  dialogs[0].cb("enable");
+  assert.deepEqual(plain(commands[1].params.shown.programs),["calculate"]);
+  assert.equal(commands[1].params.shown.tracker_feeds,undefined);
+});
+
+test("tracker URL reapproval displays saved quotas and leaves the persistent limit update to the operator", () => {
+  const saved = {memory_bytes:6291456,storage_bytes:3145728,process_rss_bytes:33554432,wall_seconds:5.5,
+    process_cpu_seconds:0.25,host_call_seconds:0.125,fuel:72385,host_calls:19};
+  for (const previous of [null, [trackerFeeds[0].url]]) {
+    const payload=trackerPayload({grant:{enabled:true,capabilities:["trackers.refresh"],tracker_urls:previous,limits:saved}});
+    payload.effective.retains_tracker_limits=true;
+    const {instance,dialogs,commands}=wrapper({}, {evxInspect:()=>payload});
+    instance.handleMessage({cmd:"evxRequest",params:{program:"presence",limits:{storage_bytes:0}},id:48});
+    const body=dialogs[0].body;
+    assert.match(body,/Choosing Enable EVX keeps the limits saved on this node/);
+    for (const amount of ["Wasm memory: 6 MiB","Workspace storage: 3 MiB","Process memory: 32 MiB","Run time: 5.5 s",
+      "CPU time: 0.25 s","Host call time: 0.125 s","Instruction fuel: 72385","Host calls: 19"]) assert.ok(body.includes(amount),amount);
+    assert.match(body,/Allow once uses the selected program's signed limits within the host ceiling/);
+    assert.doesNotMatch(body,/Effective limits on this node:/);
+    payload.grant.limits={...saved,storage_bytes:4096}; // Another console edited the quota while the prompt was open.
+    dialogs[0].cb("enable");
+    assert.equal(commands[1].params.mode,"enable");
+    assert.equal(commands[1].params.limits,undefined);
+    assert.equal(commands[1].params.shown.limits,undefined);
+  }
+  const fresh=trackerPayload();
+  fresh.effective.retains_tracker_limits=false;
+  const {instance,dialogs}=wrapper({}, {evxInspect:()=>fresh});
+  instance.handleMessage({cmd:"evxRequest",params:{program:"presence"},id:49});
+  assert.doesNotMatch(dialogs[0].body,/Current resource limits|keeps the limits saved on this node/);
+  assert.match(dialogs[0].body,/Effective limits on this node:/);
 });

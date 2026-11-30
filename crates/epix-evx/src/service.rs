@@ -64,7 +64,7 @@ use evx_state::{
     ALLOW_ONCE_TTL, MAX_MESSAGE,
 };
 use evx_supervisor::{Broker, Config, RunOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -295,6 +295,16 @@ impl WaitReason {
     }
 }
 
+/// A signed feed and its ordered fallback candidates, as shown for consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackerFeed {
+    /// Canonical HTTPS URL the node tries first.
+    pub url: String,
+    /// Canonical alternatives in the order the node tries them.
+    pub mirrors: Vec<String>,
+}
+
 /// Everything `evxInspect` reports and every effectful command re-derives
 /// before acting: the parsed declaration, its digest, the programs bound to
 /// the signed manifest, the integrity status and the stored grant. Built
@@ -322,6 +332,9 @@ pub struct Inspection {
     pub grant: Option<(XiteGrant, Generations)>,
     /// Local signing identity for tracker publication shown at consent.
     pub tracker_signer: Option<String>,
+    /// Absent for unrelated declarations; an invalid signed list carries
+    /// its error only for tracker programs.
+    pub tracker_feeds: Option<Result<Vec<TrackerFeed>, String>>,
 }
 
 impl Inspection {
@@ -377,17 +390,53 @@ impl Inspection {
         Some((grant, generations))
     }
 
-    /// Whether the live grant covers what the bound programs ask for: every
-    /// requested capability and the runtime profile. An authenticated update
-    /// within this runs without a new prompt; one beyond it waits for one.
-    pub fn covers_declaration(&self, now: u64) -> bool {
+    fn tracker_urls(&self) -> Result<BTreeSet<String>, String> {
+        let groups = self.tracker_feeds.as_ref()
+            .ok_or("Missing signed tracker feeds")?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(groups.iter()
+            .flat_map(|group| std::iter::once(&group.url).chain(&group.mirrors))
+            .cloned()
+            .collect())
+    }
+
+    fn tracker_consent_covers(&self, grant: &XiteGrant) -> bool {
+        let (Some(Ok(groups)), Some(approved)) = (&self.tracker_feeds, &grant.tracker_urls) else {
+            return false;
+        };
+        grant.capabilities.contains(&Capability::TrackersRefresh)
+            && self.tracker_signer.is_some()
+            && self.tracker_signer == grant.tracker_signer
+            && groups.iter().all(|group| {
+                approved.contains(&group.url) && group.mirrors.iter().all(|url| approved.contains(url))
+            })
+    }
+
+    /// Keep existing capability and runtime-profile admission rules. A
+    /// tracker's feed and signing identity consent applies to its own jobs.
+    fn capabilities_covered(&self, now: u64) -> bool {
         self.live_grant(now).is_some_and(|(grant, _)| {
-            let requested = self.requested_capabilities();
-            requested.is_subset(&grant.capabilities)
-                && grant.runtime_profiles.contains(RUNTIME_PROFILE)
-                && (!requested.contains(&Capability::TrackersRefresh)
-                    || self.tracker_signer.is_some() && self.tracker_signer == grant.tracker_signer)
+            grant.runtime_profiles.contains(RUNTIME_PROFILE)
+                && self.requested_capabilities().iter().all(|capability| {
+                    *capability == Capability::TrackersRefresh || grant.capabilities.contains(capability)
+                })
         })
+    }
+
+    pub(crate) fn covers_program(&self, now: u64, program: &str) -> bool {
+        self.bound.contains_key(program) && self.capabilities_covered(now)
+            && self.declaration.programs.get(program).is_some_and(|declared| {
+                !declared.capabilities.contains(&Capability::TrackersRefresh)
+                    || self.live_grant(now).is_some_and(|(grant, _)| self.tracker_consent_covers(grant))
+            })
+    }
+
+    /// Whether every bound program has the local consent it needs.
+    pub fn covers_declaration(&self, now: u64) -> bool {
+        !self.bound.is_empty() && self.capabilities_covered(now)
+            && (!self.requested_capabilities().contains(&Capability::TrackersRefresh)
+                || self.live_grant(now).is_some_and(|(grant, _)| self.tracker_consent_covers(grant)))
     }
 
     /// The inert inspect payload. Nothing in it is executable; the file
@@ -459,12 +508,15 @@ impl Inspection {
         }
         let requested_capabilities = self.requested_capabilities();
         let requested_limits = self.requested_limits();
+        let retained = retained_tracker_limits(
+            self.grant.as_ref().map(|(grant, _)| grant), &requested_capabilities, now,
+        );
         let effective_limits = requested_limits.as_ref().and_then(|limits| clamp(limits).ok());
         let grant = self
             .grant
             .as_ref()
             .map(|(grant, generations)| grant_json(grant, generations, now, Some(self.covers_declaration(now))));
-        json!({
+        let mut payload = json!({
             "xite": self.xite,
             "publisher": self.xite,
             "integrity": self.integrity.name(),
@@ -481,6 +533,7 @@ impl Inspection {
             "effective": {
                 "capabilities": capability_names(&requested_capabilities),
                 "limits": limits_json(effective_limits.as_ref()),
+                "retains_tracker_limits": retained.is_some(),
                 "runtime_profiles": [RUNTIME_PROFILE],
                 "allow_run_once": self.requests_run_once(),
                 // Exactly what an `enable` grant will record: consent to
@@ -491,7 +544,14 @@ impl Inspection {
             "unsupported": unsupported,
             "grant": grant,
             "host": host_json(execution),
-        })
+        });
+        if let Some(feeds) = &self.tracker_feeds {
+            payload["tracker_feeds"] = json!(feeds.as_ref().ok());
+            if let Err(reason) = feeds {
+                payload["tracker_feeds_error"] = json!(reason);
+            }
+        }
+        payload
     }
 }
 
@@ -520,7 +580,8 @@ pub struct GrantRequest {
     /// What the dialog showed of the bound closure, for an `enable` grant
     /// (also required for a user-signed tracker program in `once` mode): the inspect payload's
     /// `requested.programs`, `requested.jobs`, `effective.allow_run_once`
-    /// and `effective.allow_background`. The digest covers the `evx` object
+    /// and `effective.allow_background`, plus the selected signing identity
+    /// and exact grouped URLs for tracker programs. The digest covers the `evx` object
     /// only, and which programs bind (and so which jobs are usable, whether
     /// any run-once is requested, and whether background work is granted)
     /// also depends on the signed `files` manifest, which a re-sign can
@@ -547,6 +608,9 @@ pub struct Shown {
     /// Signing address shown for this xite when it requests tracker updates.
     #[serde(default)]
     pub tracker_signer: Option<String>,
+    /// The exact grouped URL list the trusted prompt rendered.
+    #[serde(default)]
+    pub tracker_feeds: Option<Vec<TrackerFeed>>,
 }
 
 impl Shown {
@@ -559,6 +623,8 @@ impl Shown {
             allow_run_once: inspection.requests_run_once(),
             allow_background: !usable_jobs.is_empty(),
             tracker_signer: inspection.tracker_signer.clone(),
+            tracker_feeds: inspection.tracker_feeds.as_ref()
+                .and_then(|feeds| feeds.as_ref().ok()).cloned(),
         }
     }
 
@@ -1010,10 +1076,29 @@ impl EvxService {
             .state
             .xite_grant(xite)
             .map_err(|error| format!("EVX state: {error}"))?;
-        let wants_tracker = bound.keys().any(|name| declaration.programs[name].capabilities.contains(&Capability::TrackersRefresh));
-        let tracker_signer = if wants_tracker { app.user_auth_address(xite).await.ok() } else { None };
+        let needs_tracker = |id: &String| declaration.programs[id].capabilities.contains(&Capability::TrackersRefresh);
+        let tracker_feeds = if bound.keys().any(needs_tracker) {
+            Some(crate::trackers::signed_feeds(app, xite, &content).await)
+        } else {
+            None
+        };
+        let tracker_signer = match &tracker_feeds {
+            Some(Ok(_)) => app.user_auth_address(xite).await.ok(),
+            Some(Err(reason)) => {
+                bound.retain(|id, _| {
+                    if needs_tracker(id) {
+                        unbound.insert(id.clone(), reason.clone());
+                        return false;
+                    }
+                    true
+                });
+                None
+            }
+            None => None,
+        };
         let inspection = Inspection {
             tracker_signer,
+            tracker_feeds,
             xite: xite.to_string(),
             integrity,
             content,
@@ -1041,8 +1126,9 @@ impl EvxService {
     /// digest (a vanished one is removed by `set_jobs`), then paused or
     /// resumed by what registration owns: a job whose program the manifest
     /// could not pin is paused `program_unsupported`, and when the grant no
-    /// longer covers the declaration every job is paused
-    /// `declaration_outgrew_grant` until a new grant does. A pause a person
+    /// longer covers the required capabilities every job is paused
+    /// `declaration_outgrew_grant` until a new grant does. Missing tracker URL
+    /// or identity consent only pauses jobs that request tracker refresh. A pause a person
     /// set, or one a run set (`reconcile_required`), is left for a person
     /// to lift; text this build does not know is left alone.
     fn register_jobs(&self, inspection: &Inspection, now: u64) -> Result<(), String> {
@@ -1050,7 +1136,6 @@ impl EvxService {
             return Ok(());
         }
         let xite = inspection.xite.as_str();
-        let covers = inspection.covers_declaration(now);
         let specs: Vec<JobSpec> = inspection
             .declaration
             .jobs
@@ -1081,7 +1166,7 @@ impl EvxService {
             let Some(job) = inspection.declaration.jobs.get(&row.job) else { continue };
             let wanted = if !inspection.bound.contains_key(&job.program) {
                 Some(PauseReason::ProgramUnsupported)
-            } else if !covers {
+            } else if !inspection.covers_program(now, &job.program) {
                 Some(PauseReason::DeclarationOutgrewGrant)
             } else {
                 None
@@ -1322,9 +1407,11 @@ impl EvxService {
                 let usable_jobs: Vec<&str> = inspection.usable_jobs().keys().copied().collect();
                 let capabilities = inspection.requested_capabilities();
                 let tracker_signer = tracker_signer_for(&capabilities, &inspection)?;
-                let grant = XiteGrant {
+                let tracker_urls = tracker_signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
+                let mut grant = XiteGrant {
                     xite: xite.to_string(),
                     tracker_signer,
+                    tracker_urls,
                     publisher: xite.to_string(),
                     enabled: true,
                     capabilities,
@@ -1343,6 +1430,17 @@ impl EvxService {
                 };
                 let generations = {
                     let _policy = self.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
+                    // Read under the same lock as the quota editor. A tracker
+                    // reapproval must preserve even a limit edited after inspect.
+                    if request.limits.is_none() && grant.tracker_urls.is_some() {
+                        let current = self.state.xite_grant(xite)
+                            .map_err(|error| format!("EVX state: {error}"))?;
+                        if let Some(saved) = retained_tracker_limits(
+                            current.as_ref().map(|(grant, _)| grant), &grant.capabilities, now_unix()?,
+                        ) {
+                            grant.limits = saved.clone();
+                        }
+                    }
                     let generations = self.state.set_xite_grant(&grant)
                         .map_err(|error| format!("EVX state: {error}"))?;
                     self.refresh_running_policy(xite)?;
@@ -1351,7 +1449,7 @@ impl EvxService {
                 // Register the jobs under the grant just stored, then wake
                 // the scheduler so the first occurrence is not left to the
                 // next timer.
-                self.inspect(app, xite).await?;
+                let registered = self.inspect(app, xite).await?;
                 self.wake();
                 app.log(
                     "INFO",
@@ -1369,13 +1467,13 @@ impl EvxService {
                     "mode": GrantMode::Enable.name(),
                     "xite": xite,
                     "declaration_digest": inspection.digest,
-                    "grant": grant_json(&grant, &generations, now, Some(true)),
+                    "grant": grant_json(&grant, &generations, now, Some(registered.covers_declaration(now))),
                     "jobs": usable_jobs,
                 }))
             }
             GrantMode::Once => {
                 if request.limits.is_some() || request.label.is_some() {
-                    return Err("limits, label and shown apply to mode enable only".into());
+                    return Err("limits and label apply to mode enable only".into());
                 }
                 let program = request
                     .program
@@ -1393,7 +1491,8 @@ impl EvxService {
                 } else if request.shown.is_some() {
                     return Err("shown applies to mode enable only for this program".into());
                 }
-                let binding = token_binding(&inspection.digest, signer.as_deref());
+                let scope = signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
+                let binding = token_binding(&inspection.digest, signer.as_deref().zip(scope.as_ref()));
                 let token = self
                     .state
                     .allow_once(xite, &binding, program)
@@ -1819,21 +1918,21 @@ impl EvxService {
         // from here on is seen by the re-check in the blocking run.
         let revocations = self.revocations_of(xite);
         let tracker_signer = tracker_signer_for(&declared.capabilities, &inspection)?;
-        let (capabilities, limits, generation, authority) = match (trigger, token) {
+        let requested_urls = tracker_signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
+        let (capabilities, limits, generation, authority, approved_urls) = match (trigger, token) {
             (Trigger::Once, Some(token)) => {
-                let spent = self
-                    .state
-                    .consume_allow_once(xite, token, &token_binding(&inspection.digest, tracker_signer.as_deref()), program)
+                let binding = token_binding(&inspection.digest, tracker_signer.as_deref().zip(requested_urls.as_ref()));
+                let spent = self.state.consume_allow_once(xite, token, &binding, program)
                     .map_err(|error| format!("EVX state: {error}"))?;
                 if !spent {
-                    return Err("allow-once token refused: unknown, spent, expired or for another program".into());
+                    return Err("allow-once token refused: inspect again if the program, tracker identity or feed URLs changed".into());
                 }
                 let generation = inspection
                     .grant
                     .as_ref()
                     .map(|(_, generations)| generations.generation)
                     .unwrap_or(1);
-                (declared.capabilities.clone(), clamp(&declared.limits)?, generation, Authority::Once)
+                (declared.capabilities.clone(), clamp(&declared.limits)?, generation, Authority::Once, requested_urls)
             }
             (trigger, _) => {
                 let (grant, generations) = inspection
@@ -1856,13 +1955,18 @@ impl EvxService {
                 if tracker_signer.is_some() && tracker_signer != grant.tracker_signer {
                     return Err("select the identity that granted tracker updates or grant again".into());
                 }
+                if let Some(requested) = &requested_urls {
+                    if !grant.tracker_urls.as_ref().is_some_and(|approved| requested.is_subset(approved)) {
+                        return Err("Tracker feed URLs need fresh consent".into());
+                    }
+                }
                 if !declared.capabilities.is_subset(&grant.capabilities) {
                     return Err(format!("program {program} asks for capabilities beyond the grant"));
                 }
                 if !grant.runtime_profiles.contains(&declared.runtime_profile) {
                     return Err(format!("program {program} asks for a runtime profile beyond the grant"));
                 }
-                (grant.capabilities.clone(), grant.limits.clone(), generations.generation, authority)
+                (grant.capabilities.clone(), grant.limits.clone(), generations.generation, authority, grant.tracker_urls.clone())
             }
         };
 
@@ -1890,6 +1994,8 @@ impl EvxService {
         let mut tracker_message = None;
         if outcome.result.tracker_refresh_requested {
             let signer = tracker_signer.as_deref().ok_or("tracker refresh without a signing identity")?;
+            let urls = approved_urls.as_ref().ok_or("tracker refresh without approved URLs")?;
+            let require_exact_scope = admitted.authority == Authority::Once;
             let service = Arc::clone(self);
             let target = xite.to_owned();
             let limits_generation = inspection.grant.as_ref().map(|(_, g)| g.limits_generation);
@@ -1921,7 +2027,9 @@ impl EvxService {
                 Ok(())
             };
             let refreshed = match authorized() {
-                Ok(()) => crate::trackers::refresh(app, xite, signer, &digest, deadline, authorized).await,
+                Ok(()) => crate::trackers::refresh(
+                    app, xite, signer, &digest, urls, require_exact_scope, deadline, authorized,
+                ).await,
                 Err(error) => Err(crate::trackers::RefreshError::Denied(error)),
             };
             match refreshed {
@@ -2469,6 +2577,19 @@ fn generations_json(generations: &Generations) -> Value {
     })
 }
 
+/// Reapproving tracker access does not reset the operator's resource
+/// choices. Fresh consent and an explicitly supplied limit retain their
+/// ordinary grant behavior.
+fn retained_tracker_limits<'a>(
+    current: Option<&'a XiteGrant>, requested: &BTreeSet<Capability>, now: u64,
+) -> Option<&'a Limits> {
+    let grant = current?;
+    let live = grant.enabled && grant.expires_unix.is_none_or(|expires| expires > now);
+    let reapproving = grant.capabilities.contains(&Capability::TrackersRefresh)
+        && requested.contains(&Capability::TrackersRefresh);
+    (live && reapproving).then_some(&grant.limits)
+}
+
 fn tracker_signer_for(capabilities: &BTreeSet<Capability>, inspection: &Inspection) -> Result<Option<String>, String> {
     if capabilities.contains(&Capability::TrackersRefresh) {
         inspection.tracker_signer.clone().map(Some)
@@ -2478,11 +2599,17 @@ fn tracker_signer_for(capabilities: &BTreeSet<Capability>, inspection: &Inspecti
     }
 }
 
-fn token_binding(digest: &str, signer: Option<&str>) -> String {
-    match signer {
-        Some(signer) => hex::encode(Sha256::digest(format!("evx-trackers-v1/{digest}/{signer}").as_bytes())),
-        None => digest.to_owned(),
+fn token_binding(digest: &str, tracker: Option<(&str, &BTreeSet<String>)>) -> String {
+    let Some((signer, urls)) = tracker else { return digest.to_owned() };
+    // A sorted, length-delimited scope binds exact canonical destinations
+    // independent of source order and never matches a legacy tracker token.
+    let mut hash = Sha256::new();
+    hash.update(b"evx-trackers-v2");
+    for part in [digest, signer].into_iter().chain(urls.iter().map(String::as_str)) {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
     }
+    hex::encode(hash.finalize())
 }
 
 /// The stored grant for status views. `covers` is whether it covers the
@@ -2492,6 +2619,7 @@ fn grant_json(grant: &XiteGrant, generations: &Generations, now: u64, covers: Op
         "xite": grant.xite,
         "publisher": grant.publisher,
         "tracker_signer": grant.tracker_signer,
+        "tracker_urls": grant.tracker_urls,
         "enabled": grant.enabled,
         "expired": grant.expires_unix.is_some_and(|at| now >= at),
         "generation": generations.generation,
@@ -2643,6 +2771,7 @@ mod tests {
         let grant = XiteGrant {
             xite: xite.into(),
             tracker_signer: None,
+            tracker_urls: None,
             publisher: xite.into(),
             enabled: true,
             capabilities: BTreeSet::new(),
