@@ -100,53 +100,31 @@ cp "$NMH" "$APP/Contents/MacOS/epix-nmh"
 cp "$EVX_WORKER" "$APP/Contents/MacOS/evx-worker"
 # Copy the whole Firefox.app under Resources/firefox, keeping its name so the
 # launcher's edition detection (ESR/Developer) still works.
-cp -R "$FIREFOX_APP" "$APP/Contents/Resources/firefox/"
+BUNDLED_FF="$APP/Contents/Resources/firefox/$(basename "$FIREFOX_APP")"
+cp -R "$FIREFOX_APP" "$BUNDLED_FF"
 
 # Icon: generate an .icns from a rendered PNG.
 "$REPO_ROOT/packaging/macos/make-icon.sh" "$APP/Contents/Resources/AppIcon.icns"
 
-# Rebrand the bundled Firefox so the Dock shows EpixNet while browsing: our
-# icon over firefox.icns, and the display name. The .app folder name and the
-# firefox binary stay as-is (the launcher's edition detection and Mozilla's
-# internal paths depend on them). Re-signed below, so the edits don't leave a
-# broken signature. Best-effort: a Firefox layout change must not fail the build.
-BUNDLED_FF="$(find "$APP/Contents/Resources/firefox" -maxdepth 1 -name "*.app" | head -1)"
-if [ -n "$BUNDLED_FF" ]; then
-  echo "· rebranding the bundled Firefox as EpixNet"
-  FF_ICNS="$BUNDLED_FF/Contents/Resources/firefox.icns"
-  [ -f "$FF_ICNS" ] && cp "$APP/Contents/Resources/AppIcon.icns" "$FF_ICNS"
-  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName EpixNet" \
-    "$BUNDLED_FF/Contents/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Set :CFBundleName EpixNet" \
-    "$BUNDLED_FF/Contents/Info.plist" 2>/dev/null || true
+# The inner browser owns the foreground Dock tile. Brand the copied bundle
+# before signing, without changing the filename used for edition detection.
+echo "· rebranding the bundled Firefox as EpixNet"
+python3 "$REPO_ROOT/packaging/macos/brand-firefox.py" "$BUNDLED_FF" "$APP/Contents/Resources/AppIcon.icns"
 
-  # Give the bundled Firefox its own bundle identifier. Firefox ESR ships as
-  # org.mozilla.firefox - the same id a user's installed Firefox uses - so macOS
-  # sees two apps claiming one identifier and, at launch, pops "Open existing
-  # Firefox application?" defaulting to the user's plain Firefox. That copy has
-  # none of our profile policy (the CA trust that makes https://*.epix valid),
-  # extension, or prefs, so a cert error and missing customizations follow. A
-  # unique id makes our copy the sole owner of its identifier, so it always
-  # launches itself and the prompt never appears. (find_firefox locates it by
-  # path and edition detection reads application.ini, so neither depends on this
-  # id.)
-  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier zone.epix.firefox" \
-    "$BUNDLED_FF/Contents/Info.plist" 2>/dev/null || true
-
-  # Firefox enterprise policy: trust the launcher's local CA so https://*.epix
-  # is a secure context on machines without NSS certutil. Must be baked in
-  # here, before signing - the launcher never edits the sealed .app at runtime.
-  # It writes the CA itself to ~/Library/Application Support/Mozilla/
-  # Certificates/epix-ca.pem at each run.
-  # SearchEngines (default DuckDuckGo) is ESR-only; the bundle is ESR.
-  # DisableAppUpdate: this Firefox lives inside our code-signed .app and can't
-  # rewrite itself in place (it would break both its own and the outer app's
-  # signature), so its updater only ever nags "couldn't update automatically".
-  # Turn it off; EpixNet controls the ESR version and ships a newer one by
-  # publishing a new build (see the header - we patch on our cadence). Windows
-  # keeps updates on: there Firefox installs to a writable dir and self-patches.
-  mkdir -p "$BUNDLED_FF/Contents/Resources/distribution"
-  cat > "$BUNDLED_FF/Contents/Resources/distribution/policies.json" <<'POLICIES'
+# Firefox enterprise policy: trust the launcher's local CA so https://*.epix
+# is a secure context on machines without NSS certutil. Must be baked in
+# here, before signing - the launcher never edits the sealed .app at runtime.
+# It writes the CA itself to ~/Library/Application Support/Mozilla/
+# Certificates/epix-ca.pem at each run.
+# SearchEngines (default DuckDuckGo) is ESR-only; the bundle is ESR.
+# DisableAppUpdate: this Firefox lives inside our code-signed .app and can't
+# rewrite itself in place (it would break both its own and the outer app's
+# signature), so its updater only ever nags "couldn't update automatically".
+# Turn it off; EpixNet controls the ESR version and ships a newer one by
+# publishing a new build (see the header - we patch on our cadence). Windows
+# keeps updates on: there Firefox installs to a writable dir and self-patches.
+mkdir -p "$BUNDLED_FF/Contents/Resources/distribution"
+cat > "$BUNDLED_FF/Contents/Resources/distribution/policies.json" <<'POLICIES'
 {
   "policies": {
     "DisableAppUpdate": true,
@@ -159,8 +137,7 @@ if [ -n "$BUNDLED_FF" ]; then
   }
 }
 POLICIES
-  python3 "$REPO_ROOT/packaging/firefox-addons/install.py" "$BUNDLED_FF/Contents/Resources"
-fi
+python3 "$REPO_ROOT/packaging/firefox-addons/install.py" "$BUNDLED_FF/Contents/Resources"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
