@@ -31,6 +31,8 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use yosemite::{style::Stream, DestinationKind, RouterApi, Session, SessionOptions};
 
 mod eepsite;
+#[cfg(feature = "embedded")]
+mod netdb_prune;
 mod router;
 
 pub use eepsite::EepsiteDialer;

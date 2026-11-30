@@ -37,14 +37,16 @@ mod stub {
 
 #[cfg(feature = "embedded")]
 mod imp {
-    use crate::SharedStatus;
+    use crate::{netdb_prune, SharedStatus};
+    use emissary_core::primitives::RouterInfo;
     use emissary_core::{events::Event, router::Router, Config, Ntcp2Config, SamConfig, Ssu2Config};
     use emissary_util::{reseeder::Reseeder, runtime::tokio::Runtime, storage::Storage};
     use epix_core::{Error, Result};
     use std::sync::Arc;
 
-    /// Reseed once the known-router set drops below this (emissary's default).
-    const RESEED_THRESHOLD: usize = 25;
+    /// Below this many cached routers a reseed is just a cold start, not a
+    /// stale cache, so it isn't worth a warning.
+    const MIN_CACHE_FOR_STALE_WARNING: usize = 25;
 
     /// A running embedded emissary router. Dropping it stops the router task.
     pub struct EmbeddedRouter {
@@ -74,6 +76,53 @@ mod imp {
             // reseed). SSU2/SAM/NTCP2 still bind OS-assigned ports (port 0) so
             // several nodes on one host don't collide - each has its own data dir
             // and thus its own persisted keys.
+            //
+            // A warm cache is only useful if its routers are still around, so
+            // first sort it by age. Too few fresh routers means a reseed; stale
+            // records are dropped once we know there is something better (see
+            // `netdb_prune`). This runs before `load` so the router never sees
+            // the dead entries.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let scan_base = base.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                netdb_prune::scan(&scan_base, now_ms, |bytes| {
+                    RouterInfo::parse::<Runtime>(bytes).ok().map(|info| *info.published.date())
+                })
+            })
+            .await
+            .unwrap_or_default();
+
+            let mut reseeded = Vec::new();
+            let mut drop_stale = !scan.needs_reseed();
+            if scan.needs_reseed() {
+                if scan.total() >= MIN_CACHE_FOR_STALE_WARNING {
+                    tracing::warn!(
+                        target: "epix::i2p",
+                        "i2p: only {} of {} cached routers were seen in the last week, reseeding",
+                        scan.fresh,
+                        scan.total(),
+                    );
+                }
+                match Reseeder::reseed::<Runtime>(None, true).await {
+                    Ok(routers) => {
+                        reseeded = routers;
+                        drop_stale = true;
+                    }
+                    Err(e) if scan.total() == 0 => {
+                        return Err(Error::Protocol(format!("i2p reseed failed: {e}")));
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "epix::i2p", "i2p reseed failed, using cached netdb: {e}");
+                    }
+                }
+            }
+            if drop_stale && !scan.stale.is_empty() {
+                let removed = tokio::task::spawn_blocking(move || scan.remove_stale()).await.unwrap_or(0);
+                tracing::info!(target: "epix::i2p", "i2p: dropped {removed} router(s) not seen in the last week");
+            }
+
             let bundle = storage.load().await;
 
             let mut config = Config {
@@ -126,30 +175,16 @@ mod imp {
                 ..Default::default()
             };
 
-            // Reseed over HTTPS if the netdb is thin, so the router can build
-            // tunnels on a fresh install (emissary-cli does the same).
-            if config.routers.len() < RESEED_THRESHOLD {
-                match Reseeder::reseed::<Runtime>(None, true).await {
-                    Ok(routers) => {
-                        for info in routers {
-                            let _ = storage
-                                .store_router_info(info.name, info.router_info.clone())
-                                .await;
-                            config.routers.push(info.router_info);
-                        }
-                        status.write().await.reseed_routers = config.routers.len();
-                        tracing::info!(target: "epix::i2p", "i2p reseeded: {} routers", config.routers.len());
-                    }
-                    Err(e) if config.routers.is_empty() => {
-                        return Err(Error::Protocol(format!("i2p reseed failed: {e}")));
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "epix::i2p", "i2p reseed failed, using cached netdb: {e}");
-                    }
+            // Add the reseeded routers, and save them so the next start finds
+            // a fresh cache.
+            if !reseeded.is_empty() {
+                for info in reseeded {
+                    let _ = storage.store_router_info(info.name, info.router_info.clone()).await;
+                    config.routers.push(info.router_info);
                 }
-            } else {
-                status.write().await.reseed_routers = config.routers.len();
+                tracing::info!(target: "epix::i2p", "i2p reseeded: {} routers", config.routers.len());
             }
+            status.write().await.reseed_routers = config.routers.len();
 
             let (router, events, _local_info) =
                 Router::<Runtime>::new(config, None, Some(Arc::new(storage)))
