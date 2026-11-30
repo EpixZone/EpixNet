@@ -138,11 +138,17 @@ async fn write_record(inner: &mut PeerStream, bytes: &[u8]) -> io::Result<()> {
     inner.flush().await
 }
 
+/// A handshake builder for [`PATTERN`] on this crate's primitives.
+fn builder<'a>() -> snow::Builder<'a> {
+    snow::Builder::with_resolver(
+        PATTERN.parse().expect("static pattern"),
+        Box::new(crate::noise_crypto::Resolver),
+    )
+}
+
 async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
-    let builder = snow::Builder::new(PATTERN.parse().expect("static pattern"));
-    let keypair = builder.generate_keypair().map_err(noise_err)?;
-    let builder = snow::Builder::new(PATTERN.parse().expect("static pattern"));
-    let builder = builder.local_private_key(&keypair.private).map_err(noise_err)?;
+    let keypair = builder().generate_keypair().map_err(noise_err)?;
+    let builder = builder().local_private_key(&keypair.private).map_err(noise_err)?;
     let mut hs = if initiator {
         builder.build_initiator().map_err(noise_err)?
     } else {
@@ -463,8 +469,8 @@ mod tests {
 
     /// The handshake must produce the bytes of the published Cacophony vector
     /// for this pattern. A change in the X25519, ChaCha20-Poly1305 or BLAKE2s
-    /// code under snow would break peers on older builds, and fails here.
-    /// vendor/snow/EPIXNET_PATCH.md explains why snow's X25519 is patched.
+    /// code in `noise_crypto` would break peers on other builds, and fails
+    /// here.
     #[test]
     fn handshake_matches_the_published_noise_vector() {
         let prologue = unhex("4a6f686e2047616c74");
@@ -483,12 +489,12 @@ mod tests {
             ("4a65616e2d426170746973746520536179", "d102c9029b1f55c788f561ba7737afbccef9c9f1bf2f238167fd40ba9c1c134867"),
         ];
 
-        fn builder<'a>(
+        fn fixed<'a>(
             secret: &'a [u8],
             ephemeral: &'a [u8],
             prologue: &'a [u8],
         ) -> snow::Builder<'a> {
-            snow::Builder::new(PATTERN.parse().unwrap())
+            builder()
                 .local_private_key(secret)
                 .unwrap()
                 .fixed_ephemeral_key_for_testing_only(ephemeral)
@@ -496,9 +502,9 @@ mod tests {
                 .unwrap()
         }
         let mut initiator =
-            builder(&init_static, &init_ephemeral, &prologue).build_initiator().unwrap();
+            fixed(&init_static, &init_ephemeral, &prologue).build_initiator().unwrap();
         let mut responder =
-            builder(&resp_static, &resp_ephemeral, &prologue).build_responder().unwrap();
+            fixed(&resp_static, &resp_ephemeral, &prologue).build_responder().unwrap();
 
         let mut wire = [0u8; 256];
         let mut plain = [0u8; 256];
@@ -531,5 +537,48 @@ mod tests {
             let read = receiver.read_message(&wire[..sent], &mut plain).unwrap();
             assert_eq!(plain[..read], unhex(payload)[..]);
         }
+    }
+
+    /// A changed ciphertext, tag or truncated record must fail to decrypt.
+    #[test]
+    fn transport_rejects_tampered_records() {
+        let initiator_keys = builder().generate_keypair().unwrap();
+        let responder_keys = builder().generate_keypair().unwrap();
+        let mut initiator = builder()
+            .local_private_key(&initiator_keys.private)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut responder = builder()
+            .local_private_key(&responder_keys.private)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let mut wire = [0u8; 256];
+        let mut plain = [0u8; 256];
+        for turn in 0..3 {
+            let (sender, receiver) = if turn % 2 == 0 {
+                (&mut initiator, &mut responder)
+            } else {
+                (&mut responder, &mut initiator)
+            };
+            let sent = sender.write_message(&[], &mut wire).unwrap();
+            receiver.read_message(&wire[..sent], &mut plain).unwrap();
+        }
+        let initiator = initiator.into_stateless_transport_mode().unwrap();
+        let responder = responder.into_stateless_transport_mode().unwrap();
+
+        let sent = initiator.write_message(7, b"payload", &mut wire).unwrap();
+        assert_eq!(responder.read_message(7, &wire[..sent], &mut plain).unwrap(), 7);
+        assert_eq!(&plain[..7], b"payload");
+
+        for flipped in [0, sent - 1] {
+            let mut bad = wire;
+            bad[flipped] ^= 1;
+            assert!(responder.read_message(7, &bad[..sent], &mut plain).is_err());
+        }
+        assert!(responder.read_message(8, &wire[..sent], &mut plain).is_err(), "wrong nonce");
+        assert!(responder.read_message(7, &wire[..sent - 1], &mut plain).is_err(), "short tag");
+        assert!(responder.read_message(7, &wire[..3], &mut plain).is_err(), "shorter than a tag");
     }
 }
