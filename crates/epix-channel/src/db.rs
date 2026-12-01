@@ -2476,7 +2476,8 @@ impl ChannelDb {
 
     // --- reads ------------------------------------------------------------
 
-    /// Threads for an identity/folder, newest first.
+    /// Threads for an identity/folder, newest first. `last_dir` is the
+    /// direction (`in` / `out`) of the conversation's latest message.
     pub fn threads(
         &self,
         identity_id: i64,
@@ -2526,7 +2527,10 @@ impl ChannelDb {
         let app_filter = Self::app_clause(app, "app");
         let sql = format!(
             "SELECT thread_id, conv_id, peer_xid, members, subject, snippet, last_ms, msg_count,
-                    unread, starred, archived, enc, app
+                    unread, starred, archived, enc, app,
+                    (SELECT dir FROM msg m WHERE m.identity_id=thread.identity_id
+                        AND m.conv_id=thread.conv_id
+                     ORDER BY m.sent_ms DESC, m.msg_id DESC LIMIT 1) AS last_dir
              FROM thread WHERE identity_id=? AND {filter}{app_filter}
              ORDER BY last_ms DESC LIMIT ? OFFSET ?"
         );

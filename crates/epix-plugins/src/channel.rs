@@ -1399,6 +1399,23 @@ async fn open_db(state: &Arc<AppState>) -> Option<Arc<ChannelDb>> {
     db.map(Arc::new)
 }
 
+/// Who a conversation went to, for a feed row: its members other than
+/// `own_xid`, else its peer, else "someone".
+fn recipients_of(thread: &Value, own_xid: &str) -> String {
+    let others: Vec<String> = thread
+        .get("members")
+        .and_then(|v| v.as_str())
+        .and_then(|m| serde_json::from_str::<Vec<String>>(m).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|xid| xid != own_xid)
+        .collect();
+    if !others.is_empty() {
+        return others.join(", ");
+    }
+    thread.get("peer_xid").and_then(|v| v.as_str()).unwrap_or("someone").to_string()
+}
+
 /// A dashboard feed + badge source backed by the PRIVATE channel index. Nothing it
 /// returns is ever shared — it is computed and rendered only on this node.
 struct ChannelFeedSource {
@@ -1496,7 +1513,16 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                 } else {
                     String::new()
                 };
-                let body = if self.snippets {
+                // When the latest message is the user's own, say who it went
+                // to rather than announcing a new message from "someone".
+                let body = if t.get("last_dir").and_then(|v| v.as_str()) == Some("out") {
+                    let to = recipients_of(&t, xid);
+                    if self.snippets {
+                        format!("You to {to}: {subject}")
+                    } else {
+                        format!("You wrote to {to}")
+                    }
+                } else if self.snippets {
                     format!("{peer}: {subject}")
                 } else {
                     format!("New message from {peer}")
@@ -4122,7 +4148,32 @@ mod feed_row_tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["site"], EPIX_MAIL_XITE);
         assert_eq!(rows[0]["url"], "?Thread/cv1");
-        assert_eq!(rows[0]["body"], "New message from b.epix");
+        assert_eq!(rows[0]["body"], "You wrote to b.epix");
+    }
+
+    /// A conversation whose latest message is the user's own is not a "new
+    /// message from someone": the row says who the user wrote to. A reply
+    /// turns it back into a new message from the peer.
+    #[tokio::test]
+    async fn feed_rows_name_the_direction_of_the_latest_message() {
+        let db = Arc::new(ChannelDb::memory().unwrap());
+        let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        let members = ["a.epix".to_string(), "b.epix".to_string(), "c.epix".to_string()];
+        db.insert_sent(idn, "cv1", None, &members, "a.epix", "hi", "body", 10).unwrap();
+        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(FakeEngine), "epix1hub".into()));
+        let source = |snippets| ChannelFeedSource {
+            db: db.clone(),
+            ms: ms.clone(),
+            client_xite: EPIX_MAIL_XITE.to_string(),
+            snippets,
+            per_identity: true,
+        };
+        let body = |rows: Vec<serde_json::Value>| rows[0]["body"].as_str().unwrap().to_string();
+        assert_eq!(body(source(false).feed_rows(10).await), "You wrote to b.epix, c.epix");
+        assert_eq!(body(source(true).feed_rows(10).await), "You to b.epix, c.epix: hi");
+
+        db.import_legacy(idn, "cv1", "b.epix", false, &members, "re: hi", "reply", 20, &[7u8; 16]).unwrap();
+        assert_eq!(body(source(false).feed_rows(10).await), "New message from b.epix");
     }
 
     /// One xID linked from two computers is two identities on this node, and
