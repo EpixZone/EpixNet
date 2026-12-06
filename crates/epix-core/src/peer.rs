@@ -55,6 +55,29 @@ pub fn route_all_via_overlay() -> bool {
     ROUTE_ALL_VIA_OVERLAY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether our own address `own` may be offered over a link to `peer`
+///. A self-address is only ever claimed where it adds no
+/// linkage: an onion peer learns our onion, an i2p peer our i2p destination,
+/// a mesh peer our rns hash, and a clearnet peer, which sees our real IP
+/// anyway, only our clearnet address. In Tor-always mode a clearnet peer sees
+/// a Tor exit as our source, so the onion is the only address offered there.
+/// The rule `epix_protocol::advert` documents for the Hello, applied
+/// everywhere the node advertises itself (Hello, PEX, update pushes,
+/// tracker lists, DHT claims).
+pub fn self_addr_fits_link(own: &PeerAddr, peer: &PeerAddr) -> bool {
+    let clearnet = |t: IpType| matches!(t, IpType::Ipv4 | IpType::Ipv6);
+    let (own_type, peer_type) = (own.ip_type(), peer.ip_type());
+    if clearnet(peer_type) {
+        if route_all_via_overlay() {
+            own_type == IpType::Onion
+        } else {
+            clearnet(own_type)
+        }
+    } else {
+        own_type == peer_type
+    }
+}
+
 /// A peer endpoint. The `Rns` variant is what makes mesh a first-class
 /// transport: trackers/PEX can carry Reticulum destination hashes alongside
 /// IP and onion endpoints.

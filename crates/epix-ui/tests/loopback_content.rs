@@ -2034,6 +2034,108 @@ async fn raw_xite_files_never_execute_on_the_loopback_node_origin() {
     );
 }
 
+/// The tokens of a response-level `Content-Security-Policy: sandbox`, when
+/// the response carries one. A document served with it (and without
+/// `allow-same-origin`) is an opaque origin however it was loaded: top-level,
+/// in a popup, or in a frame some other page created.
+fn response_sandbox(response: &Response) -> Option<Vec<String>> {
+    response
+        .headers()
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|directive| {
+            let mut tokens = directive.split_whitespace();
+            (tokens.next() == Some("sandbox")).then(|| tokens.map(str::to_string).collect())
+        })
+}
+
+/// Without a content host to redirect to (a LAN bind, a forwarded port, an
+/// alias of the loopback address) the wrapper's iframe sandbox is the only
+/// thing that keeps a xite page opaque, and a page can leave that iframe: its
+/// sandbox allows top navigation. A raw xite document that reaches the node
+/// origin unsandboxed can read its wrapper's key and open the wrapper socket.
+#[tokio::test]
+async fn raw_xite_html_never_runs_as_the_node_origin_without_a_content_host() {
+    let fixture = Fixture::new().await;
+    // The default for a loopback bind. Navigations pass it either way.
+    fixture.state.config_set("ui_check_cors", json!(true)).await;
+    let mut exposed = Vec::new();
+    for (loopback, host) in [
+        (true, "[::ffff:7f00:1]:42222"),
+        (true, "[::ffff:127.0.0.1]:42222"),
+        (true, "0.0.0.0:42222"),
+        (true, "127.0.0.1:8080"),
+        (true, "192.168.1.2:42222"),
+        (false, NODE),
+        (false, "192.168.1.2:42222"),
+    ] {
+        fixture.state.set_ui_loopback(loopback).await;
+        for (headers, query) in [
+            (NAVIGATE, "?wrapper_nonce=forged"),
+            (IFRAME, "?wrapper_nonce=forged"),
+            (IFRAME, ""),
+            (&[][..], "?wrapper_nonce=forged"),
+        ] {
+            let response = fixture
+                .request(host, &format!("/{}/index.html{query}", fixture.a), headers)
+                .await;
+            let status = response.status();
+            let html = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/html"));
+            let opaque = response_sandbox(&response)
+                .is_some_and(|tokens| !tokens.iter().any(|token| token == "allow-same-origin"));
+            let body = text(response).await;
+            if status == StatusCode::OK && html && body.contains("Alpha fixture") && !opaque {
+                exposed.push(format!(
+                    "loopback bind {loopback}, Host {host}, index.html{query} {headers:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        exposed.is_empty(),
+        "raw xite HTML was served as an unsandboxed document on the node origin:\n{}",
+        exposed.join("\n")
+    );
+
+    // A top-level navigation gets the wrapper whatever nonce its URL carries,
+    // and the wrapper keeps the page opaque.
+    fixture.state.set_ui_loopback(false).await;
+    let html = fixture
+        .wrapper(NODE, &format!("/{}/index.html?wrapper_nonce=forged", fixture.a))
+        .await;
+    assert_eq!(wrapper_value(&html, "address"), fixture.a);
+    assert!(!sandbox(&html)
+        .split_whitespace()
+        .any(|token| token == "allow-same-origin"));
+
+    // The wrapper's own iframe load still gets the page, with the scripts and
+    // forms its iframe sandbox already allows.
+    let query = format!("?wrapper_nonce={}", fixture.state.issue_wrapper_nonce());
+    let response = fixture
+        .request(NODE, &format!("/{}/index.html{query}", fixture.a), IFRAME)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tokens = response_sandbox(&response).expect("shared-origin response sandbox");
+    for token in ["allow-scripts", "allow-forms", "allow-top-navigation", "allow-popups"] {
+        assert!(tokens.iter().any(|t| t == token), "{token}");
+    }
+    assert_eq!(text(response).await, A_HTML);
+
+    // NOSANDBOX is the user's explicit grant of the node origin to this xite.
+    fixture.state.add_permission(&fixture.a, "NOSANDBOX").await;
+    let response = fixture
+        .request(NODE, &format!("/{}/index.html", fixture.a), IFRAME)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response_sandbox(&response).is_none());
+}
+
 #[cfg(feature = "ui-password")]
 #[tokio::test]
 async fn raw_node_redirect_preserves_password_admission_and_content_bootstrap() {
@@ -2150,4 +2252,151 @@ async fn raw_node_redirect_preserves_password_admission_and_content_bootstrap() 
             assert_eq!(replay.status(), StatusCode::FORBIDDEN);
         }
     }
+}
+
+/// Records every on-demand clone the node starts.
+#[derive(Default)]
+struct HardeningCloneRecorder(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl epix_ui::OnDemandResolver for HardeningCloneRecorder {
+    async fn ensure(&self, host: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(host.to_string());
+        Err("recorder: no peers".into())
+    }
+
+    async fn resolve(&self, host: &str) -> Option<epix_ui::ResolvedHost> {
+        Some(epix_ui::ResolvedHost { address: host.into(), verified: true })
+    }
+}
+
+impl HardeningCloneRecorder {
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+async fn hardening_recorder(fixture: &Fixture) -> Arc<HardeningCloneRecorder> {
+    let recorder = Arc::new(HardeningCloneRecorder::default());
+    fixture.state.set_on_demand(recorder.clone()).await;
+    recorder
+}
+
+fn hardening_unknown_address() -> String {
+    epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap()
+}
+
+async fn hardening_prompt(fixture: &Fixture, host: &str, path: &str, headers: &[(&str, &str)]) -> Response {
+    tokio::time::timeout(std::time::Duration::from_secs(5), fixture.request(host, path, headers))
+        .await
+        .unwrap_or_else(|_| panic!("{host}{path} must answer promptly"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_loads_never_add_an_unknown_xite() {
+    let fixture = Fixture::new().await;
+    let recorder = hardening_recorder(&fixture).await;
+    let passive = [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "image"),
+        ("referer", "https://evil.example/"),
+    ];
+    // An <img> naming an unknown xite's own content host.
+    let on_content_host = hardening_unknown_address();
+    let response = hardening_prompt(
+        &fixture, &format!("epix-{on_content_host}.localhost:{PORT}"), "/a.png", &passive,
+    ).await;
+    assert!(!response.status().is_success(), "{}", response.status());
+    // An <img> naming the wrapper route on the node origin.
+    let on_node = hardening_unknown_address();
+    let response = hardening_prompt(
+        &fixture, NODE, &format!("/{on_node}/"),
+        &[("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")],
+    ).await;
+    assert!(!response.status().is_success(), "{}", response.status());
+    // The path form a xite page uses for another xite, redirect followed.
+    let by_path = hardening_unknown_address();
+    let same_origin = [
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "no-cors"),
+        ("sec-fetch-dest", "image"),
+    ];
+    let response = hardening_prompt(
+        &fixture, &fixture.content_host(), &format!("/{by_path}/x.png"), &same_origin,
+    ).await;
+    if response.status().is_redirection() {
+        let location = response.headers()["location"].to_str().unwrap().to_string();
+        let rest = location.strip_prefix("http://").expect("absolute content-host redirect");
+        let (host, path) = rest.split_at(rest.find('/').unwrap());
+        let response = hardening_prompt(&fixture, host, path, &passive).await;
+        assert!(!response.status().is_success(), "{}", response.status());
+    } else {
+        assert!(!response.status().is_success(), "{}", response.status());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for address in [&on_content_host, &on_node, &by_path] {
+        assert!(!fixture.state.has_xite(address).await, "{address} was registered");
+    }
+    assert!(
+        recorder.calls().is_empty(),
+        "passive loads started on-demand clones: {:?}",
+        recorder.calls()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn navigation_still_adds_a_xite() {
+    let fixture = Fixture::new().await;
+    let recorder = hardening_recorder(&fixture).await;
+    let wanted = hardening_unknown_address();
+    let response = hardening_prompt(&fixture, NODE, &format!("/{wanted}/"), NAVIGATE).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(recorder.calls(), vec![wanted]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_address_is_never_registered_or_cloned() {
+    let fixture = Fixture::new().await;
+    let recorder = hardening_recorder(&fixture).await;
+    let blocked = hardening_unknown_address();
+    fixture.state.siteblock_add(&blocked, "hardening").await;
+    for path in [format!("/{blocked}/"), format!("/{blocked}/?epixnet_peers=127.0.0.1:9")] {
+        let response = hardening_prompt(&fixture, NODE, &path, NAVIGATE).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    let response = hardening_prompt(
+        &fixture, &format!("epix-{blocked}.localhost:{PORT}"), "/a.png",
+        &[("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")],
+    ).await;
+    assert!(!response.status().is_success(), "{}", response.status());
+    // Every other caller (merger add, channel hub, beacon) goes through here.
+    assert!(!fixture.state.ensure_xite(&blocked).await);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!fixture.state.has_xite(&blocked).await, "a blocked address was registered");
+    assert!(
+        recorder.calls().is_empty(),
+        "a blocked address was cloned: {:?}",
+        recorder.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_blocked_xite_is_not_served() {
+    let fixture = Fixture::new().await;
+    let b_host = format!("epix-{}.localhost:{PORT}", fixture.b);
+    let image = [("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
+    let response = fixture.request(&b_host, "/data.txt", &image).await;
+    assert_eq!(response.status(), StatusCode::OK, "fixture serves before the block");
+    fixture.state.siteblock_add(&fixture.b, "hardening").await;
+    let response = fixture.request(&b_host, "/data.txt", &image).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!text(response).await.contains("beta-private-fixture"));
+    let response = fixture.request(&b_host, "/index.html", IFRAME).await;
+    assert_ne!(response.status(), StatusCode::OK);
+    assert!(!text(response).await.contains("Beta fixture"));
+    // Unblocked xites are unaffected.
+    let response = fixture.request(&fixture.content_host(), "/data.txt", &image).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }

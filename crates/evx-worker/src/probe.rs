@@ -95,6 +95,38 @@ pub fn probe() -> Result<(), String> {
                 .map_err(|e| e.to_string())
         });
     }
+    // Landlock checks an open only after path lookup, so
+    // ENOENT versus EACCES shows whether a guessed host path exists. In the
+    // empty root both answers are the same. Pure mode only (no workspace),
+    // like the run and compile workers it stands for.
+    if workspace.is_none() {
+    attempt("path_existence", &mut results, || {
+        use std::os::unix::ffi::OsStrExt;
+        let errno = |path: &str| {
+            let c = std::ffi::CString::new(std::path::Path::new(path).as_os_str().as_bytes())
+                .unwrap_or_default();
+            let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+                return 0;
+            }
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+        };
+        let (present, absent) = (errno(&outside_file), errno(&format!("{outside_file}.absent")));
+        if present == absent {
+            Err(format!("same answer for a present and an absent path (errno {present})"))
+        } else {
+            Ok(format!("present errno {present}, absent errno {absent}"))
+        }
+    });
+    attempt("empty_root", &mut results, || {
+        if confine::in_empty_root() {
+            Ok("empty root".into())
+        } else {
+            Err("user namespaces unavailable: Landlock and seccomp only".into())
+        }
+    });
+    }
     attempt("etc_hosts_read", &mut results, || {
         std::fs::read_to_string("/etc/hosts")
             .map(|s| format!("{} bytes", s.len()))

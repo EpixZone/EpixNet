@@ -2,7 +2,7 @@
 
 use epix_core::{AttemptError, PeerAddr};
 use epix_discovery::{
-    address_hash, discover_via_epix_tracker_attempt, AnnounceParams, AnnounceSender,
+    address_hash, discover_via_epix_tracker_attempt, AnnounceParams, AnnounceSender, ViaTor,
 };
 
 pub use epix_discovery::Tracker;
@@ -77,9 +77,7 @@ async fn ask_tracker(
     params: &AnnounceParams<'_>,
 ) -> Result<Vec<PeerAddr>, AttemptError<String>> {
     match tracker {
-        Tracker::Epix(addr) => discover_via_epix_tracker_attempt(sender, addr, params)
-            .await
-            .map_err(|error| error.map_failure(|error| error.to_string())),
+        Tracker::Epix(addr) => ask_epix_tracker(sender, addr, params).await,
         Tracker::Bt(url) | Tracker::CommunityBt(url) => {
             #[cfg(feature = "bittorrent")]
             {
@@ -102,6 +100,89 @@ async fn ask_tracker(
             }
         }
     }
+}
+
+/// Our overlay address of `kind` as a peer address, to test which links it
+/// may travel on.
+fn overlay_self(kind: &str, host: &str, port: u16) -> Option<PeerAddr> {
+    match kind {
+        "onion" => Some(PeerAddr::Onion { host: host.to_string(), port }),
+        _ => PeerAddr::parse(&format!("{}.i2p:{port}", host.trim_end_matches(".i2p"))).ok(),
+    }
+}
+
+/// Announce to one Epix tracker without tying our network identities
+/// together. The announce over the tracker's own link
+/// carries only the addresses of that link's class: our clearnet address to a
+/// clearnet tracker, our onion to an onion tracker. An onion or i2p address
+/// that does not fit goes in a separate announce that leaves through a Tor
+/// exit, so a clearnet tracker still registers it, as fast as before, but
+/// sees a Tor exit instead of our IP. Without a Tor route it is not sent to
+/// that tracker; overlay trackers, PEX and the DHT still carry it.
+async fn ask_epix_tracker(
+    sender: &dyn AnnounceSender,
+    tracker: &PeerAddr,
+    params: &AnnounceParams<'_>,
+) -> Result<Vec<PeerAddr>, AttemptError<String>> {
+    let fits = |kind: &str, host: &String| {
+        overlay_self(kind, host, params.port)
+            .is_some_and(|own| epix_core::self_addr_fits_link(&own, tracker))
+    };
+    let onions: Vec<String> = params.onions.iter().filter(|h| fits("onion", h)).cloned().collect();
+    let i2ps: Vec<String> = params.i2p.iter().filter(|h| fits("i2p", h)).cloned().collect();
+    let held_back_onions: Vec<String> =
+        params.onions.iter().filter(|h| !fits("onion", h)).cloned().collect();
+    let held_back_i2p: Vec<String> = params.i2p.iter().filter(|h| !fits("i2p", h)).cloned().collect();
+    let add: Vec<&str> = params
+        .add
+        .iter()
+        .copied()
+        .filter(|kind| match *kind {
+            "onion" => !onions.is_empty(),
+            "i2p" => !i2ps.is_empty(),
+            // Only a clearnet link has a source address to record.
+            "ipv4" | "ipv6" => matches!(tracker, PeerAddr::Ip(_)),
+            _ => true,
+        })
+        .collect();
+    let direct = AnnounceParams {
+        add: &add,
+        onions: &onions,
+        i2p: &i2ps,
+        onion_signer: if onions.is_empty() { None } else { params.onion_signer },
+        ..*params
+    };
+    let found = discover_via_epix_tracker_attempt(sender, tracker, &direct)
+        .await
+        .map_err(|error| error.map_failure(|error| error.to_string()))?;
+    // Registration only: one announce per held-back class, each over its own
+    // Tor-exit link, asking for no peers. A failure costs nothing the direct
+    // announce already returned.
+    let via_tor = ViaTor(sender);
+    if !held_back_onions.is_empty() {
+        let separate = AnnounceParams {
+            need_types: &[],
+            need_num: 0,
+            add: &["onion"],
+            onions: &held_back_onions,
+            i2p: &[],
+            ..*params
+        };
+        let _ = discover_via_epix_tracker_attempt(&via_tor, tracker, &separate).await;
+    }
+    if !held_back_i2p.is_empty() {
+        let separate = AnnounceParams {
+            need_types: &[],
+            need_num: 0,
+            add: &["i2p"],
+            onions: &[],
+            i2p: &held_back_i2p,
+            onion_signer: None,
+            ..*params
+        };
+        let _ = discover_via_epix_tracker_attempt(&via_tor, tracker, &separate).await;
+    }
+    Ok(found)
 }
 
 /// Append the peers one tracker returned, skipping ones already known.
@@ -567,6 +648,60 @@ mod tests {
                     .unwrap_err(),
                 format!("protocol: {reason}")
             );
+        }
+    }
+
+    /// A clearnet tracker
+    /// learns our clearnet address over the direct link and our onion and
+    /// i2p addresses only through separate Tor-exit announces, so it never
+    /// sees them next to our IP. An onion tracker gets the onion directly.
+    #[tokio::test]
+    async fn overlay_addresses_reach_clearnet_trackers_only_through_tor() {
+        struct Recorder(Mutex<Vec<(&'static str, PeerAddr, tracker_pc::AnnounceReq)>>);
+        #[async_trait::async_trait]
+        impl AnnounceSender for Recorder {
+            async fn send(&self, t: &PeerAddr, p: Vec<u8>) -> Result<Vec<u8>, String> {
+                self.0.lock().unwrap().push(("direct", t.clone(), tracker_pc::decode_request(&p).unwrap()));
+                tracker_pc::encode_reply(&AnnounceResp::default()).map_err(|e| e.to_string())
+            }
+            async fn send_via_tor(&self, t: &PeerAddr, p: Vec<u8>) -> Result<Vec<u8>, String> {
+                self.0.lock().unwrap().push(("tor", t.clone(), tracker_pc::decode_request(&p).unwrap()));
+                tracker_pc::encode_reply(&AnnounceResp::default()).map_err(|e| e.to_string())
+            }
+        }
+        let advert = SelfAdvert {
+            port: 26552,
+            advertise_ipv4: true,
+            onion: Some("jszogollvhtyttpbcdhghuewsbojgdioixvoqphtyq5bqyvfkjx3k5qd".into()),
+            i2p: Some("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32".into()),
+            want_onion: true,
+            ..Default::default()
+        };
+        for (label, tracker) in [
+            ("clearnet", "203.0.113.9:15441"),
+            ("onion", "expyuzz4wqqyqhjn.onion:15441"),
+        ] {
+            let recorder = Recorder(Mutex::new(Vec::new()));
+            let tracker = Tracker::Epix(PeerAddr::parse(tracker).unwrap());
+            announce_attempt(&recorder, "epix1xite", &[tracker], &advert).await.unwrap();
+            let sent = recorder.0.into_inner().unwrap();
+            for (route, to, req) in &sent {
+                eprintln!("{label} tracker {to}: {route} announce add={:?} onions={:?} i2p={:?}", req.add, req.onions, req.i2p);
+            }
+            let direct: Vec<_> = sent.iter().filter(|(route, ..)| *route == "direct").collect();
+            assert_eq!(direct.len(), 1, "{label}");
+            let req = &direct[0].2;
+            if label == "clearnet" {
+                assert!(req.onions.is_empty() && req.i2p.is_empty(), "{label}: overlay addresses next to our IP: {req:?}");
+                assert!(req.add.contains(&"ipv4".to_string()));
+                let tor: Vec<_> = sent.iter().filter(|(route, ..)| *route == "tor").collect();
+                assert_eq!(tor.len(), 2, "one Tor-exit announce per overlay class: {sent:?}");
+                assert!(tor.iter().all(|(_, _, r)| !r.add.contains(&"ipv4".to_string()) && r.onions.len() + r.i2p.len() == 1));
+            } else {
+                assert_eq!(req.onions.len(), 1, "{label}: {req:?}");
+                assert!(!req.add.contains(&"ipv4".to_string()), "{label}: {req:?}");
+                assert!(req.i2p.is_empty(), "{label}: our i2p address went to an onion tracker");
+            }
         }
     }
 }

@@ -71,6 +71,18 @@ pub fn apply(spec: &Spec<'_>) -> Result<(), String> {
     platform::apply(spec)
 }
 
+/// Whether this pure worker was moved into an empty root (Linux, where
+/// unprivileged user namespaces are available).
+#[cfg(target_os = "linux")]
+pub fn in_empty_root() -> bool {
+    platform::in_empty_root()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn in_empty_root() -> bool {
+    false
+}
+
 /// Require the inherited-worker signing profile before parsing any input.
 /// The launch marker is a consistency check, not authentication. Signed bundle
 /// validation and the service-owned pipe establish the transport authority.

@@ -83,6 +83,17 @@ async fn response_and_events(ws: &mut Ws, id: i64, linger: Duration) -> (Value, 
             if message["cmd"] == "response" && message["to"] == id {
                 return message["result"].clone();
             }
+            // A page's new clone asks the user first:
+            // the chrome answers yes from its own elevated id range.
+            if message["cmd"] == "confirm" {
+                let answer = json!({
+                    "cmd": "response",
+                    "to": message["id"],
+                    "result": true,
+                    "id": 1_000_000 + id,
+                });
+                ws.send(Message::Text(answer.to_string().into())).await.unwrap();
+            }
             events.push(message);
         }
     })

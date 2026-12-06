@@ -384,6 +384,160 @@ async fn configuration_navigation_uses_node_origin_and_preserves_valid_posts() {
     assert_eq!(response.status(), 403, "Public gateways cannot expose node configuration");
 }
 
+async fn body(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// In host mode a xite page runs on its own content host (`name.content.epix`)
+/// with a real origin, so whatever the node serves on that host is same-origin
+/// to xite script: readable by fetch, and by DOM access to a frame or popup.
+/// Node control pages and their CSRF tokens belong to the node origin only.
+#[tokio::test]
+async fn content_host_cannot_reach_node_control_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("sec-test", dir.path());
+    let xite_dir = tempfile::tempdir().unwrap();
+    let storage = XiteStorage::new(xite_dir.path());
+    storage.write("data.json", b"{}").unwrap();
+    state
+        .add_xite("1Source", XiteEntry { storage, content: Some(json!({ "address": "1Source" })) })
+        .await;
+    state.set_ui_port(45678).await;
+    // The loopback default. The page's own requests are same-origin anyway.
+    state.config_set("ui_check_cors", json!(true)).await;
+    let router = UiServer::new(state.clone()).router();
+    let send = |request: axum::extract::Request| {
+        let router = router.clone();
+        async move { router.oneshot(epix_ui::rewrite_proxy_host(request)).await.unwrap() }
+    };
+    let post = |uri: &str, headers: &[(&str, &str)], body: String| {
+        let mut request = axum::extract::Request::builder().uri(uri).method("POST");
+        for (key, value) in headers {
+            request = request.header(*key, *value);
+        }
+        request
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    };
+
+    // The operator's own page on the node origin, for the real backup token.
+    let node = ("host", "127.0.0.1:45678");
+    let navigate = ("sec-fetch-mode", "navigate");
+    let page = send(get("/Backup", &[node, navigate, ("sec-fetch-dest", "document")])).await;
+    assert_eq!(page.status(), 200);
+    let page = body(page).await;
+    let backup_token = page
+        .split("name='csrf' value='")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .expect("backup form token")
+        .to_string();
+    assert_eq!(backup_token.len(), 64);
+
+    let host = ("host", "untrusted.content.epix");
+    let origin = ("origin", "https://untrusted.content.epix");
+    let same_origin = ("sec-fetch-site", "same-origin");
+    // fetch() from the xite page.
+    let fetch = [
+        host,
+        ("referer", "https://untrusted.content.epix/index.html"),
+        same_origin,
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-dest", "empty"),
+    ];
+    // A frame the xite page creates and reads through contentDocument.
+    let frame = [host, same_origin, navigate, ("sec-fetch-dest", "iframe")];
+
+    let response = send(get("/Plugins", &fetch)).await;
+    assert_ne!(response.status(), 200, "A xite page must not read the plugin manager");
+    assert!(
+        !body(response).await.contains(state.ui_csrf_token()),
+        "A xite page must not receive the node CSRF token"
+    );
+
+    assert!(state.plugin_enabled("ContentFilter").await);
+    let response = send(post(
+        "/Plugins",
+        &[host, origin, same_origin, ("sec-fetch-mode", "cors")],
+        format!("csrf={}&toggle=ContentFilter", state.ui_csrf_token()),
+    ))
+    .await;
+    assert_eq!(response.status(), 403, "Even a leaked token must not let a xite page toggle plugins");
+    assert!(state.plugin_enabled("ContentFilter").await, "ContentFilter was switched off by a xite page");
+
+    for headers in [&frame[..], &fetch[..]] {
+        let response = send(get("/Backup", headers)).await;
+        assert_ne!(response.status(), 200, "A xite page must not load the backup wizard");
+        assert!(
+            !body(response).await.contains(&backup_token),
+            "A xite page must not receive the backup form token"
+        );
+    }
+
+    let backup_form = [host, origin, same_origin, navigate, ("sec-fetch-dest", "iframe")];
+    let response = send(post(
+        "/Backup",
+        &backup_form,
+        format!("csrf={backup_token}&action=create&comp_keys=on"),
+    ))
+    .await;
+    assert_eq!(response.status(), 403, "A xite page must not drive the backup wizard");
+    let archives = std::fs::read_dir(dir.path().join("backups"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(archives, 0, "A xite page created a backup archive");
+    for uri in [format!("/Backup/Upload?csrf={backup_token}"), "/Backup/Download".to_string()] {
+        let response = send(post(&uri, &backup_form, format!("csrf={backup_token}"))).await;
+        assert_eq!(response.status(), 403, "{uri}");
+    }
+
+    for uri in ["/Stats", "/StatsJson", "/list/1Source/", "/EpixNet-Internal/Status"] {
+        let response = send(get(uri, &fetch)).await;
+        assert_ne!(response.status(), 200, "A xite page must not read {uri}");
+        let response = send(get(uri, &frame)).await;
+        assert_ne!(response.status(), 200, "A xite page must not frame {uri}");
+    }
+
+    // The logout form carries the node CSRF token too, and its route is
+    // mounted outside the security gate.
+    #[cfg(feature = "ui-password")]
+    {
+        let response = send(get("/Logout", &fetch)).await;
+        assert_eq!(response.status(), 403, "A xite page must not read the logout form");
+        assert!(!body(response).await.contains(state.ui_csrf_token()));
+    }
+
+    // The dashboard page links to these as top-level navigations: they move
+    // to the node origin, where the xite page cannot read them.
+    for uri in ["/Plugins", "/Stats", "/Backup"] {
+        let response = send(get(uri, &[host, navigate, ("sec-fetch-dest", "document")])).await;
+        assert_eq!(response.status(), 307, "{uri}");
+        assert_eq!(response.headers()["location"], format!("http://127.0.0.1:45678{uri}").as_str());
+    }
+    // The xite export stays with its own check of the page against the xite
+    // it names (the dashboard's "Save as .zip"): the gate lets it through.
+    let response = send(get("/EpixNet-Internal/Zip?address=1Source", &fetch)).await;
+    assert_eq!(response.status(), 404, "an unknown address, answered by the export handler");
+    // Static UI media carries no node state and stays loadable.
+    let response = send(get("/uimedia/all.js", &[host, same_origin, ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "script")])).await;
+    assert_eq!(response.status(), 200);
+
+    // The node origin itself is unchanged.
+    let response = send(get("/Plugins", &[node, navigate, ("sec-fetch-dest", "document")])).await;
+    assert_eq!(response.status(), 200);
+    assert!(body(response).await.contains(state.ui_csrf_token()));
+    let response = send(post(
+        "/Plugins",
+        &[node, ("origin", "http://127.0.0.1:45678"), ("referer", "http://127.0.0.1:45678/Plugins"), same_origin],
+        format!("csrf={}&toggle=ContentFilter", state.ui_csrf_token()),
+    ))
+    .await;
+    assert_eq!(response.status(), 303);
+    assert!(!state.plugin_enabled("ContentFilter").await);
+}
+
 #[tokio::test]
 async fn gecko_null_origin_subresources_load_without_a_cors_read_grant() {
     let (state, router) = test_server().await;

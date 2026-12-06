@@ -123,6 +123,12 @@ pub fn verify_bundle(bundle: &Value) -> bool {
 pub fn bundle_keys(bundle: &Value) -> Option<([u8; 32], [u8; 32], u32)> {
     let ik = bundle.get("ik").and_then(|v| v.as_str()).and_then(b64_32)?;
     let spk = bundle.get("spk").and_then(|v| v.as_str()).and_then(b64_32)?;
+    // A small-order key (e.g. all zero) makes every DH with it a public
+    // constant: as `ik` it would authenticate a sender with no private key,
+    // and sealing to either would be readable by anyone. Not a usable bundle.
+    if !curve::is_contributory(&ik) || !curve::is_contributory(&spk) {
+        return None;
+    }
     let idx = bundle.get("spk_idx").and_then(|v| v.as_u64())? as u32;
     Some((ik, spk, idx))
 }

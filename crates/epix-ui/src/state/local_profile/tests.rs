@@ -122,6 +122,64 @@ fn private_envelope_tamper_and_bounded_decryption_fail_closed() {
         .is_err());
 }
 
+/// A participant signs, with their own key, a private
+/// envelope whose one box carries hostile ECIES length fields. Every reader
+/// trial-decrypts it; the reader must skip it and still list everything else.
+#[test]
+fn hostile_private_box_does_not_break_the_reader() {
+    let a = xite();
+    let alice = key(1, &a);
+    let pa = alice.profile("Alice", None).unwrap();
+    let hello = alice.public_post(&pa, "lobby", "hello").unwrap();
+    let mut alice_doc = Document::default();
+    alice_doc.append(pa).unwrap();
+    alice_doc.append(hello).unwrap();
+
+    // The attacker is an ordinary participant with a self-generated key.
+    let sign_key = epix_crypt::new_seed();
+    let author = epix_crypt::privatekey_to_address(&sign_key).unwrap();
+    let encryption_key =
+        hex::encode(epix_crypt::private_to_compressed_pubkey(&epix_crypt::new_seed()).unwrap());
+    let signed = |mut record: Value| {
+        let payload = format!(
+            "epix/local-profile/record/v1\0{}",
+            epix_content::record_signed_data(&record)
+        );
+        record["sign"] = json!(epix_crypt::sign(&payload, &sign_key).unwrap());
+        record
+    };
+    let profile = signed(json!({"protocol": protocol::PROTOCOL, "kind": "profile", "xite": a,
+        "author": author, "encryption_key": encryption_key, "display_name": "Mallory",
+        "created_at": 1, "xid": null}));
+    protocol::verify_profile(&profile, &a).unwrap();
+    let mut hostile = vec![0u8; 128];
+    hostile[16..20].copy_from_slice(&[0x02, 0xCA, 0xFF, 0xFF]);
+    let envelope = signed(json!({"protocol": protocol::PROTOCOL, "kind": "private", "xite": a,
+        "author": author, "id": "ab".repeat(32), "sent_at": 1,
+        "boxes": [base64::engine::general_purpose::STANDARD.encode(&hostile)]}));
+    protocol::verify_envelope(&envelope, &a).unwrap();
+    let mut mallory_doc = Document::default();
+    mallory_doc.append(profile).unwrap();
+    mallory_doc.append(envelope).unwrap();
+
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        View::build(
+            &alice,
+            Documents {
+                docs: vec![(author.clone(), mallory_doc), (alice.author.clone(), alice_doc)],
+                truncated: false,
+                rejected: 0,
+            },
+        )
+    }));
+    let view = built
+        .expect("the reader panicked on a hostile private box")
+        .unwrap();
+    assert_eq!(view.profiles.len(), 2);
+    assert_eq!(view.public_messages.len(), 1);
+    assert!(view.private_messages.is_empty());
+}
+
 #[test]
 fn list_deduplicates_signed_messages_and_rejects_author_swapping() {
     let a = xite();
@@ -247,7 +305,7 @@ impl Fixture {
             .add_permission(&self.address, "LOCAL_PROFILE")
             .await;
     }
-    async fn write_root_draft(&self, root: &Value) {
+    async fn write_root_draft(&self, root: &Value) -> Result<Value, String> {
         let encoded = base64::engine::general_purpose::STANDARD
             .encode(epix_content::dumps_content(root).as_bytes());
         self.call(
@@ -256,7 +314,6 @@ impl Fixture {
             json!(["content.json", encoded]),
         )
         .await
-        .unwrap();
     }
     async fn call(&self, session: &WsSession, cmd: &str, params: Value) -> Result<Value, String> {
         CommandRegistry::with_defaults()
@@ -774,10 +831,12 @@ async fn draft_root_address_cannot_rebind_first_use_profile_decryption() {
 
     let mut draft = f.root.clone();
     draft["address"] = json!(foreign);
-    f.write_root_draft(&draft).await;
+    // A page can no longer put a draft root with another address in place
+    //; the profile checks below stay as a second line.
+    assert!(f.write_root_draft(&draft).await.is_err());
     assert_eq!(
         f.state.content(&f.address).await.unwrap()["address"],
-        foreign
+        f.address
     );
 
     // This fresh socket has never initialized its local-profile scope guard.
@@ -798,7 +857,8 @@ async fn draft_root_cannot_redirect_persisted_profile_revocation() {
     let foreign = epix_crypt::privatekey_to_address(&hex::encode([29; 32])).unwrap();
     let mut draft = f.root.clone();
     draft["address"] = json!(foreign);
-    f.write_root_draft(&draft).await;
+    // Refused; the revocation must hold either way.
+    assert!(f.write_root_draft(&draft).await.is_err());
     f.state.remove_permission(&f.address, "LOCAL_PROFILE").await;
     assert!(f.state.xite_permissions(&f.address).await.is_empty());
     assert!(

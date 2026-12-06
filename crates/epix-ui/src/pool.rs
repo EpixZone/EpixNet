@@ -403,6 +403,10 @@ struct InboundPoolMerge<'a> {
     evicted: &'a [PoolRecordId],
     offer_well_formed: bool,
     offered_ids: &'a BTreeSet<PoolRecordId>,
+    /// The shard's week has closed (older than last week). Its mail has
+    /// been sent; an inbound push may add to it but never evict what this
+    /// node holds.
+    closed_week: bool,
 }
 
 fn outbound_pool_route(
@@ -544,6 +548,13 @@ fn merge_inbound_pool_shard(
     );
     let survived = pool_record_ids(&merged);
     if !pool_record_ids(merge.incoming).is_subset(&survived) {
+        return Ok(PoolWriteOutcome::CapacityRejected);
+    }
+    // A closed week keeps every record already held here: a flood of
+    // higher-work records must not displace undelivered mail that nobody
+    // will re-send. Backfill still lands while the
+    // shard has room.
+    if merge.closed_week && !pool_record_ids(&existing).is_subset(&survived) {
         return Ok(PoolWriteOutcome::CapacityRejected);
     }
     let snapshot = serde_json::to_vec(&merged).map_err(|error| error.to_string())?;
@@ -1849,6 +1860,7 @@ impl AppState {
             evicted: &evicted,
             offer_well_formed,
             offered_ids: &offered_ids,
+            closed_week: week < current_week - 1,
         };
         let (delta, accepted) = match self.commit_inbound_pool_shard(address, &merge).await {
             Ok(PoolWriteOutcome::Committed {

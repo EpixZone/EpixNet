@@ -1,14 +1,43 @@
-# VRF beacon verification: what is missing (design note)
+# VRF beacon verification
 
-Status: NEEDS DECISION. Nothing is implemented. Today the VRF commands
-(`vrfGetBeacon`, `vrfLatestBeacon`, `vrfMultiBlockBeacon` in
-`crates/epix-ui/src/command.rs`, backed by `crates/epix-chain/src/vrf.rs`)
-return whatever the configured chain REST endpoint answers for
-`/vrf/v1/beacon/{h}`. A hostile or compromised endpoint can hand a xite any
-"randomness" it likes. `vrfLatestBeacon` reads the unverified REST head and
-returns the beacon at `head - 1`. (`vrfDeriveRandom` is pure: it hashes a
-caller-supplied beacon and fetches nothing, so it is only as trustworthy as
-the beacon the xite passes in.)
+Status: IMPLEMENTED with the chain's attested beacons (option (b) below).
+The chain upgrade that adds `vrf_beacon` / `vrf_beacon_height` to
+`AttestationVoteExtension` makes every validator sign, in its vote extension
+at height `h + 1`, the beacon the chain produced at `h`. The proposer of block
+`h + 2` injects all those extensions as tx[0] (`abci.ExtendedCommitInfo`).
+
+`crates/epix-chain/src/beacon_attest.rs` decodes that tx[0] and verifies each
+extension signature against the pinned consensus validator set, the same set
+and the same more-than-2/3 rule the xID digest uses (`finality.rs`). With
+finality verification on (the default once a pin is installed):
+
+- `vrfGetBeacon(h)`: the REST beacon must equal the value more than 2/3 of
+  the pinned power signed for `h` in block `h + 2`, or the command returns
+  `{error}`. The result carries `verified: true`.
+- `vrfLatestBeacon()`: the head comes from the CometBFT endpoint, so the
+  signed block time of the attesting extensions must also be within the
+  finality clock skew (`XID_SKEW_SECS`, 120 s) of now. An endpoint can only
+  choose among the beacons of that window; a xite that needs fairness should
+  commit to a future height and use `vrfGetBeacon`.
+- `vrfMultiBlockBeacon(end, n)`: every beacon is verified;
+  `verified` is true only when all were.
+- A height whose signed extensions carry no beacon (before the upgrade):
+  `verified: false` with the REST value. After the upgrade an endpoint cannot
+  fake this case: it would need more than 2/3 of the power to have signed
+  beacon-less extensions at that height.
+- The CometBFT endpoints are the light client's candidates
+  (`epix_chain::set_cmt_rpc_urls`); the signatures, not the endpoint, carry
+  the trust. Validator churn: a beacon whose signers no longer hold more than
+  2/3 of the current pinned power fails closed.
+
+Proven in a network-isolated devnet lab: a REST endpoint serving a chosen
+beacon is refused ("differs from the one the validators signed"), and a
+CometBFT endpoint replaying another block's signed extensions counts 0 power.
+
+With verification off (`xid_verify_finality` off), the commands behave as
+before: input hygiene only (`height` must match, 64 hex characters).
+
+The original design note follows.
 
 ## Why the xID machinery cannot verify a beacon as is
 

@@ -318,3 +318,78 @@ fn relative_trusted_roots_match_absolute_paths_without_creating_missing_director
     );
     assert!(!expected.exists());
 }
+
+// ---- The control port authenticates nobody ----
+
+/// What another local account can compute without reading anything private:
+/// sha256 of the victim's (predictable) data-root path.
+fn scope_from_path_alone(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap();
+    Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+#[ignore = "open: the control port needs a per-user control channel"]
+fn quit_requires_more_than_reaching_the_port() {
+    let root = tempfile::tempdir().unwrap();
+    let (address, requests, server) = one_connection(ready_scope(root.path()));
+    let mut stream = control_stream(address).unwrap();
+    writeln!(stream, "{QUIT}").unwrap();
+    let _ = read_request(&mut BufReader::new(stream));
+    server.join().unwrap();
+    assert!(
+        requests.try_recv().is_err(),
+        "a bare EPIX-QUIT from any local process shut the node down"
+    );
+}
+
+#[test]
+#[ignore = "open: the control port needs a per-user control channel"]
+fn navigation_requires_more_than_the_predictable_root_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let (address, requests, server) = one_connection(ready_scope(root.path()));
+    let mut stream = control_stream(address).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    writeln!(stream, "{ROOT_PREFIX}{}", scope_from_path_alone(root.path())).unwrap();
+    let _ = read_request(&mut reader);
+    let _ = writeln!(stream, "{OPEN_PREFIX}https://evil.example/login");
+    let _ = read_request(&mut reader);
+    server.join().unwrap();
+    // The tray turns the forwarded target into `<scheme>://evil.example/login`.
+    assert_eq!(epix_node::parse_target("https://evil.example/login"), "evil.example");
+    assert!(
+        requests.try_recv().is_err(),
+        "a process that only knows the data-root path opened a URL in the victim's browser"
+    );
+}
+
+#[test]
+#[ignore = "open: the control port needs a per-user control channel"]
+fn launcher_does_not_trust_a_port_squatter() {
+    let root = tempfile::tempdir().unwrap();
+    let requested = root_scope(root.path()).unwrap();
+    let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = squatter.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = squatter.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut seen = Vec::new();
+        while let Ok(line) = read_request(&mut reader) {
+            seen.push(line);
+            if writeln!(writer, "{ACK}").is_err() {
+                break;
+            }
+        }
+        seen
+    });
+    let role = init_at(address, "private.epix/secret-page", true, &requested, ready_scope(root.path()));
+    let seen = server.join().unwrap();
+    assert!(
+        !matches!(role, Ok(Role::Secondary)),
+        "the launcher handed its target to whoever owned the port and exited; squatter saw {seen:?}"
+    );
+}

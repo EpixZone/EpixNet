@@ -192,6 +192,9 @@ impl Peer {
                 limits_generation: 0,
             });
         }
+        // Only a file helper works in the workspace. A guest or compiler gets
+        // "/", so its working directory cannot reveal the host data path.
+        let cwd = if role == Role::File { cwd } else { Path::new("/") };
         let mut command = Command::new(&config.worker_binary);
         command
             .args(&config.worker_args)
@@ -294,6 +297,12 @@ impl Peer {
     /// The event loop calls `flush_input` on every watchdog tick.
     pub fn send(&mut self, encoded: &[u8]) -> Result<(), Denied> {
         self.input.send(encoded, MAX_FRAME)
+    }
+
+    /// Close the input pipe of a reaped child. A finished peer that stays
+    /// owned until the run ends must not keep a host descriptor open.
+    pub(crate) fn release_input(&mut self) {
+        self.input.close();
     }
 
     /// Only a guest's first input may carry the larger serialized artifact.

@@ -19,6 +19,22 @@ pub fn dh(secret: &[u8; 32], peer_public: &[u8; 32]) -> [u8; 32] {
     MontgomeryPoint(*peer_public).mul_clamped(*secret).to_bytes()
 }
 
+/// [`dh`] that refuses a non-contributory result. The clamped scalar is a
+/// multiple of the cofactor, so the output is all zero exactly when
+/// `peer_public` is a small-order point (for example u = 0, which the
+/// all-zero Elligator representative decodes to). An honest peer never sends
+/// one, and accepting it turns every key derived from this DH into a public
+/// constant. Returns `None` then.
+pub fn dh_checked(secret: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+    let out = dh(secret, peer_public);
+    (out.iter().fold(0u8, |acc, b| acc | b) != 0).then_some(out)
+}
+
+/// Whether `public` can serve as a peer key: not a small-order point.
+pub fn is_contributory(public: &[u8; 32]) -> bool {
+    dh_checked(&[0x5a; 32], public).is_some()
+}
+
 /// Try to encode the public key of `secret` as a uniform Elligator2
 /// representative. `tweak` randomizes the unused high bits; returns `None` when
 /// this key is not representable (~50% — the caller retries with a fresh key).

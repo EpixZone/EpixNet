@@ -52,10 +52,11 @@ pub const DEFAULT_CHAIN_ID: &str = "epix_1916-1";
 
 /// Independent CometBFT RPC endpoints for the network-quorum cold bootstrap,
 /// run by DIFFERENT validator operators (from the cosmos/chain-registry).
-/// Forging a bootstrap requires simultaneously controlling a quorum of these
-/// AND holding >2/3 of some historical validator set's consensus keys — the
-/// chain, observed from several vantage points, stays the only source of
-/// truth. Overridable per-node (`xid_bootstrap_rpcs`).
+/// Forging a bootstrap requires simultaneously controlling the quorum of
+/// these AND a strict majority of the ones that answer (see
+/// [`bootstrap_from_network`]); the chain, observed from several vantage
+/// points, stays the only source of truth. Overridable per-node
+/// (`xid_bootstrap_rpcs`).
 pub const DEFAULT_BOOTSTRAP_SOURCES: &[&str] = &[
     "https://rpc.epix.zone",
     "https://rpc-epix.onenov.xyz",
@@ -65,7 +66,8 @@ pub const DEFAULT_BOOTSTRAP_SOURCES: &[&str] = &[
 
 /// How many bootstrap sources must agree EXACTLY (same chain id, same header
 /// hash, same validator-set hashes at a common height) before their answer is
-/// adopted as a fresh trust anchor.
+/// adopted as a fresh trust anchor. This is a floor: the agreeing group must
+/// also be a strict majority of the sources that answered.
 pub const DEFAULT_BOOTSTRAP_QUORUM: usize = 2;
 
 /// A bootstrap header must be recent: every quorum source would have to
@@ -618,10 +620,11 @@ fn persist_auto_pin(cfg: &LightClientConfig, pin_json: Option<Vec<u8>>) {
 }
 
 /// Establish a fresh trust anchor. The installed pin is preferred (the trust
-/// splice is exact-set equality against a signed header); when there is no
-/// pin, or the splice cannot be completed, fall back to the network-quorum
-/// bootstrap. Also returns the operator pin the anchor descends from: the
-/// installed pin's, for a splice onto it; none for a network bootstrap.
+/// splice is exact-set equality against a header that set signed); when there
+/// is no pin, the pin is older than the trusting period, or the splice cannot
+/// be completed, fall back to the network-quorum bootstrap. Also returns the
+/// operator pin the anchor descends from: the installed pin's, for a splice
+/// onto it; none for a network bootstrap.
 async fn fresh_anchor(
     cfg: &LightClientConfig,
 ) -> Result<(SignedHeader, Vec<TmValidatorInfo>, Option<String>), String> {
@@ -648,17 +651,21 @@ async fn fresh_anchor(
 /// independent vantage points — is the source of truth.
 ///
 /// Fetch the current signed header from every configured source at a common
-/// recent height and require at least `bootstrap_quorum` of them to agree
-/// EXACTLY (chain id, header hash, validator-set hashes), with no rival group
-/// also reaching quorum. The validator sets are then fetched and hash-bound to
-/// the agreed header, so nothing about the set itself is taken on faith from
-/// any single endpoint.
+/// recent height and require at least `bootstrap_quorum` of them, and a
+/// strict majority of the sources that answered, to agree EXACTLY (chain id,
+/// header hash, validator-set hashes). The validator sets are then fetched
+/// and hash-bound to the agreed header, so nothing about the set itself is
+/// taken on faith from any single endpoint.
 ///
-/// Trust statement (honest): this is agreement-of-observers, not proof.
-/// Forging it requires controlling a quorum of the listed operators
-/// simultaneously AND holding >2/3 of a historical validator set's consensus
-/// keys to fabricate a plausible chain. Disagreement, staleness, or ambiguity
-/// fails closed and is retried later.
+/// Trust statement (honest): this is agreement-of-observers, not proof. No
+/// signature is checked here, because a node with no pin has no validator set
+/// to check one against: the agreeing sources alone decide the anchor.
+/// Forging it requires controlling the quorum of the listed operators AND a
+/// majority of the ones that answer. The comparison height is the highest
+/// one that enough sources to agree have reached, so no smaller group can
+/// steer it, and a source that cannot serve that height counts against
+/// agreement. Disagreement, staleness, or ambiguity fails closed and is
+/// retried later.
 async fn bootstrap_from_network(
     cfg: &LightClientConfig,
 ) -> Result<(SignedHeader, Vec<TmValidatorInfo>), String> {
@@ -693,18 +700,30 @@ async fn bootstrap_from_network(
     }
     lc_status::set_phase("bootstrapping");
 
-    // 2. A settled common height every reachable source has.
-    let common = reachable
-        .iter()
-        .map(|(_, height)| *height)
-        .min()
+    // 2. How many sources must agree: the configured quorum, and never less
+    // than a strict majority of the sources that answered. A source that
+    // answered the probe but cannot (or will not) serve the comparison height
+    // therefore counts AGAINST agreement instead of dropping out of the
+    // count, so a minority cannot win by steering the height to one the
+    // others have pruned or not reached.
+    let needed = cfg.bootstrap_quorum.max(reachable.len() / 2 + 1);
+
+    // 3. A settled height that enough sources to agree have reached: the
+    // `needed`-th highest reported head. A single source reporting a tiny
+    // head, a stale one or an absurdly high one cannot move it; that source
+    // simply fails to serve the height and is outvoted.
+    let mut heads: Vec<u64> = reachable.iter().map(|(_, height)| *height).collect();
+    heads.sort_unstable_by_key(|height| std::cmp::Reverse(*height));
+    let common = heads
+        .get(needed.saturating_sub(1))
+        .copied()
         .unwrap_or(0)
         .saturating_sub(3);
     if common == 0 {
         return Err("network bootstrap: no common height".to_string());
     }
 
-    // 3. Group the sources by what they claim that height IS. Fetched from
+    // 4. Group the sources by what they claim that height IS. Fetched from
     // every reachable source at once, like the probes.
     let answers = join_all(reachable.iter().map(|(source, _)| async move {
         (
@@ -720,10 +739,10 @@ async fn bootstrap_from_network(
             Err(e) => failures.push(e),
         }
     }
-    let agreed = agree_on_header(&claims, cfg.bootstrap_quorum, &cfg.chain_id)?;
+    let agreed = agree_on_header(&claims, needed, &cfg.chain_id)?;
     let (agreed_source, agreed_sh) = agreed;
 
-    // 4. Freshness: every quorum source would have to collude to replay an old
+    // 5. Freshness: every quorum source would have to collude to replay an old
     // snapshot; reject one anyway.
     let age = crate::now_unix().saturating_sub(header_time_unix(&agreed_sh));
     if age.saturating_abs() > BOOTSTRAP_MAX_HEADER_AGE_SECS {
@@ -733,7 +752,7 @@ async fn bootstrap_from_network(
         ));
     }
 
-    // 5. Bind the validator sets to the agreed header by hash — after this,
+    // 6. Bind the validator sets to the agreed header by hash: after this,
     // no single endpoint is trusted for the set contents.
     let vals = fetch_validators(&agreed_source, common).await?;
     let set = TmValidatorSet::without_proposer(vals.clone());
@@ -804,15 +823,39 @@ fn agree_on_header(
 
 /// First run: splice light-client trust onto the shipped pin. The header at
 /// the pin height must carry a validator set EQUAL to the pinned one (same
-/// valcons, pubkeys, powers) and hash-match its `validators_hash`; that header
-/// then becomes the initial trusted state.
+/// valcons, pubkeys, powers) and hash-match its `validators_hash`, and more
+/// than 2/3 of that set's voting power must have SIGNED it; that header then
+/// becomes the initial trusted state.
+///
+/// The signature check is what makes this a splice. The pinned set and its
+/// hash are public, so set equality alone proves nothing about the header: a
+/// single RPC could return a header that names the pinned set and hands over
+/// to a validator set of its own choosing at the next height.
 async fn bootstrap_from_pin(
     cfg: &LightClientConfig,
 ) -> Result<(SignedHeader, Vec<TmValidatorInfo>), String> {
     let pin = crate::pinned_validators()
         .ok_or_else(|| "light client: no finality pin installed to bootstrap from".to_string())?;
+    // Signatures from the pinned set only bind while its validators are still
+    // bonded and slashable. Past the trusting period their keys cost nothing
+    // to misuse, so a pin that old anchors nothing: the caller falls back to
+    // the network bootstrap. The age comes from the pin itself, never from
+    // the header the RPC serves.
+    let pin_age = crate::now_unix().saturating_sub(pin.pinned_at_unix);
+    if pin_age > cfg.trusting_period_secs as i64 {
+        return Err(format!(
+            "light client: the installed pin is {pin_age}s old, past the trusting period; \
+             refusing to splice onto it"
+        ));
+    }
     let height = pin.pinned_at_height;
     let sh = fetch_signed_header(&cfg.rpc_url, height).await?;
+    if sh.header.height.value() != height {
+        return Err(format!(
+            "light client: asked for the header at pin height {height}, got height {}",
+            sh.header.height
+        ));
+    }
     if sh.header.chain_id.as_str() != pin.chain_id {
         return Err(format!(
             "light client: pin chain_id {} != header chain_id {}",
@@ -837,6 +880,25 @@ async fn bootstrap_from_pin(
     if next_set.hash() != sh.header.next_validators_hash {
         return Err(format!(
             "light client: bootstrap next-set at {height} does not hash to the header"
+        ));
+    }
+    // `set` equals the pin, so this proves the PINNED validators committed
+    // this exact header (the commit names its hash), and with it the next
+    // validator set and the time the light client goes on to trust.
+    let untrusted = UntrustedBlockState {
+        signed_header: &sh,
+        validators: &set,
+        next_validators: Some(&next_set),
+    };
+    let verifier = ProdVerifier::default();
+    let signed = match verifier.verify_validator_sets(&untrusted) {
+        Verdict::Success => verifier.verify_commit(&untrusted),
+        other => other,
+    };
+    if signed != Verdict::Success {
+        return Err(format!(
+            "light client: the header at pin height {height} is not signed by more than 2/3 of \
+             the pinned set ({signed:?}); refusing to bootstrap from an unverifiable anchor"
         ));
     }
     Ok((sh, next_vals))
@@ -1006,5 +1068,703 @@ mod tests {
             let err = rt.block_on(fresh_anchor(&cfg)).unwrap_err();
             assert!(err.contains("network bootstrapping is disabled"), "{err}");
         }
+    }
+
+    // ---- Pin splice and network bootstrap. Each test runs the real fetch and verification code against
+    // local CometBFT RPC stand-ins that serve chains signed with test keys.
+
+    use ed25519_dalek::Signer as _;
+    use serde_json::json;
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const TEST_CHAIN: &str = "epix_1916-1";
+
+    /// A validator whose consensus key the test holds, so it can sign commits.
+    #[derive(Clone)]
+    struct KeyedValidator {
+        key: ed25519_dalek::SigningKey,
+        info: TmValidatorInfo,
+    }
+
+    fn keyed(seed: u8, power: u64) -> KeyedValidator {
+        let info = tm_validator(seed, power);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        assert_eq!(
+            key.verifying_key().as_bytes(),
+            info.pub_key.ed25519().unwrap().as_bytes(),
+            "both libraries derive the same key from the seed"
+        );
+        KeyedValidator { key, info }
+    }
+
+    fn infos(set: &[KeyedValidator]) -> Vec<TmValidatorInfo> {
+        set.iter().map(|validator| validator.info.clone()).collect()
+    }
+
+    /// A header for `height` naming `vals` and `next_vals`. Its commit carries
+    /// a precommit signature made with the key of each entry of `signers`, in
+    /// the slot of the validator whose address that entry names, and an
+    /// absent vote for every other validator.
+    fn signed_header(
+        height: u64,
+        time_unix: i64,
+        vals: &[KeyedValidator],
+        next_vals: &[KeyedValidator],
+        signers: &[KeyedValidator],
+    ) -> SignedHeader {
+        let set = TmValidatorSet::without_proposer(infos(vals));
+        let next_set = TmValidatorSet::without_proposer(infos(next_vals));
+        let time = tendermint::Time::from_unix_timestamp(time_unix, 0).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(REAL_SIGNED_HEADER).unwrap();
+        v["header"]["chain_id"] = json!(TEST_CHAIN);
+        v["header"]["height"] = json!(height.to_string());
+        v["header"]["time"] = json!(time.to_rfc3339());
+        v["header"]["validators_hash"] = json!(set.hash().to_string());
+        v["header"]["next_validators_hash"] = json!(next_set.hash().to_string());
+        v["header"]["proposer_address"] = json!(set.validators()[0].address.to_string());
+        let header: tendermint::block::Header =
+            serde_json::from_value(v["header"].clone()).unwrap();
+        v["commit"]["height"] = json!(height.to_string());
+        v["commit"]["block_id"]["hash"] = json!(header.hash().to_string());
+        v["commit"]["signatures"] = json!([]);
+        let mut commit: tendermint::block::Commit =
+            serde_json::from_value(v["commit"].clone()).unwrap();
+        let signatures = set
+            .validators()
+            .iter()
+            .enumerate()
+            .map(|(index, info)| {
+                let Some(signer) = signers.iter().find(|s| s.info.address == info.address) else {
+                    return tendermint::block::CommitSig::BlockIdFlagAbsent;
+                };
+                let vote = tendermint::vote::Vote {
+                    vote_type: tendermint::vote::Type::Precommit,
+                    height: commit.height,
+                    round: commit.round,
+                    block_id: Some(commit.block_id),
+                    timestamp: Some(time),
+                    validator_address: info.address,
+                    validator_index: tendermint::vote::ValidatorIndex::try_from(index).unwrap(),
+                    signature: None,
+                    extension: Vec::new(),
+                    extension_signature: None,
+                };
+                let sign_bytes = vote.into_signable_vec(header.chain_id.clone());
+                let signature = signer.key.sign(&sign_bytes).to_bytes();
+                tendermint::block::CommitSig::BlockIdFlagCommit {
+                    validator_address: info.address,
+                    timestamp: time,
+                    signature: Some(tendermint::Signature::try_from(&signature[..]).unwrap()),
+                }
+            })
+            .collect();
+        commit.signatures = signatures;
+        SignedHeader::new(header, commit).unwrap()
+    }
+
+    /// A local CometBFT RPC stand-in. `handler` maps a request path to the
+    /// JSON body; `None` answers with a JSON-RPC error, as a node does for a
+    /// height it cannot serve. Runs until dropped.
+    struct RpcMock {
+        url: String,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RpcMock {
+        fn spawn(handler: impl Fn(&str) -> Option<serde_json::Value> + Send + 'static) -> Self {
+            let listener =
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let worker = std::thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = match handler(path) {
+                        Some(body) => ("200 OK", body),
+                        None => (
+                            "500 Internal Server Error",
+                            json!({"jsonrpc": "2.0", "id": -1, "error": {
+                                "code": -32603,
+                                "message": "Internal error",
+                                "data": "height is not available"
+                            }}),
+                        ),
+                    };
+                    let body = serde_json::to_vec(&body).unwrap();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                }
+            });
+            Self {
+                url,
+                stop,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for RpcMock {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// One chain as an RPC source tells it: the head it reports, the heights
+    /// it serves, and the validator set in force from each listed height on.
+    /// Every block is signed by the full set of its height unless `overrides`
+    /// replaces its signed header. Blocks are one second apart.
+    #[derive(Clone)]
+    struct FakeChain {
+        head: u64,
+        head_time: i64,
+        /// Lowest height served (a pruned node); lower requests fail.
+        earliest: u64,
+        /// Serve any requested height, whatever head `/status` reports.
+        serve_any_height: bool,
+        sets: Vec<(u64, Vec<KeyedValidator>)>,
+        overrides: HashMap<u64, SignedHeader>,
+    }
+
+    impl FakeChain {
+        fn new(head: u64, head_time: i64, sets: Vec<(u64, Vec<KeyedValidator>)>) -> Self {
+            Self {
+                head,
+                head_time,
+                earliest: 1,
+                serve_any_height: false,
+                sets,
+                overrides: HashMap::new(),
+            }
+        }
+
+        fn set_at(&self, height: u64) -> &[KeyedValidator] {
+            let (_, set) = self
+                .sets
+                .iter()
+                .rev()
+                .find(|(from, _)| *from <= height)
+                .expect("a validator set for the height");
+            set
+        }
+
+        fn header_at(&self, height: u64) -> SignedHeader {
+            if let Some(sh) = self.overrides.get(&height) {
+                return sh.clone();
+            }
+            let time = self.head_time - (self.head as i64 - height as i64);
+            let set = self.set_at(height);
+            signed_header(height, time, set, self.set_at(height + 1), set)
+        }
+
+        fn answer(&self, path: &str) -> Option<serde_json::Value> {
+            if path == "/status" {
+                return Some(json!({"result": {"sync_info": {
+                    "latest_block_height": self.head.to_string()
+                }}}));
+            }
+            let height: u64 = path
+                .split_once("height=")?
+                .1
+                .split('&')
+                .next()?
+                .parse()
+                .ok()?;
+            if height < self.earliest {
+                return None;
+            }
+            if path.starts_with("/commit?") {
+                if height > self.head && !self.serve_any_height {
+                    return None;
+                }
+                return Some(json!({"result": {
+                    "signed_header": self.header_at(height),
+                    "canonical": true
+                }}));
+            }
+            if path.starts_with("/validators?") {
+                if height > self.head + 1 && !self.serve_any_height {
+                    return None;
+                }
+                let validators = infos(self.set_at(height));
+                return Some(json!({"result": {
+                    "block_height": height.to_string(),
+                    "count": validators.len().to_string(),
+                    "total": validators.len().to_string(),
+                    "validators": validators
+                }}));
+            }
+            None
+        }
+
+        fn serve(&self) -> RpcMock {
+            let chain = self.clone();
+            RpcMock::spawn(move |path| chain.answer(path))
+        }
+    }
+
+    /// The process-global trust state for one light-client test: serialized
+    /// against every other test that moves it (the light client also writes
+    /// the status cell `lc_status_tests` asserts on), and restored after.
+    struct LcTestGlobals {
+        verify: bool,
+        pinned: Option<PinnedSet>,
+        anchor: Option<String>,
+        _route: tokio::sync::MutexGuard<'static, ()>,
+        _finality: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    async fn lc_test_globals(pin: Option<PinnedSet>) -> LcTestGlobals {
+        let finality = crate::finality_state_test_guard().await;
+        let route = crate::chain_route_test_guard().await;
+        crate::set_chain_route(None, false);
+        let saved = LcTestGlobals {
+            verify: crate::verify_finality_enabled(),
+            pinned: crate::pinned_validators(),
+            anchor: crate::finality_pin_anchor(),
+            _route: route,
+            _finality: finality,
+        };
+        crate::set_verify_finality(false);
+        crate::checkpoint::reset_for_test();
+        crate::set_pinned_validators(pin);
+        crate::set_finality_pin_anchor(None);
+        crate::set_verify_finality(true);
+        saved
+    }
+
+    impl Drop for LcTestGlobals {
+        fn drop(&mut self) {
+            crate::set_verify_finality(false);
+            crate::checkpoint::reset_for_test();
+            crate::set_pinned_validators(self.pinned.take());
+            crate::set_finality_pin_anchor(self.anchor.take());
+            crate::set_verify_finality(self.verify);
+        }
+    }
+
+    fn test_cfg(dir: &Path, rpc_url: &str, bootstrap_sources: &[&RpcMock]) -> LightClientConfig {
+        let mut cfg = LightClientConfig::new(dir.join("xid_lc_state.json"));
+        cfg.rpc_url = rpc_url.to_string();
+        cfg.chain_id = TEST_CHAIN.to_string();
+        cfg.bootstrap_sources = bootstrap_sources
+            .iter()
+            .map(|source| source.url.clone())
+            .collect();
+        cfg.bootstrap_quorum = DEFAULT_BOOTSTRAP_QUORUM;
+        cfg.checkpoint_path = Some(dir.join("xid_finality_checkpoint.json"));
+        cfg.auto_pin_path = Some(dir.join("xid_lc_pin.json"));
+        cfg
+    }
+
+    fn pinned_validators_set() -> [KeyedValidator; 3] {
+        [keyed(1, 10), keyed(2, 10), keyed(3, 10)]
+    }
+
+    fn attacker_set() -> [KeyedValidator; 3] {
+        [keyed(11, 10), keyed(12, 10), keyed(13, 10)]
+    }
+
+    /// The pinned validators' commit slots, filled with signatures made by
+    /// the attacker's keys: all a party without a pinned key can produce.
+    fn impostors(pinned: &[KeyedValidator], attacker: &[KeyedValidator]) -> Vec<KeyedValidator> {
+        pinned
+            .iter()
+            .zip(attacker)
+            .map(|(pinned, attacker)| KeyedValidator {
+                key: attacker.key.clone(),
+                info: pinned.info.clone(),
+            })
+            .collect()
+    }
+
+    /// One hostile RPC answers the pin-height request with a header that
+    /// names the pinned set but that no pinned key signed, hands over to its
+    /// own validator set at the next height, and serves a chain signed by
+    /// that set. The trusted set must not move.
+    #[tokio::test]
+    async fn hostile_rpc_cannot_replace_pinned_set_via_splice() {
+        let now = crate::now_unix();
+        let pinned = pinned_validators_set();
+        let attacker = attacker_set();
+        let pin = pinned_set_from(&infos(&pinned), TEST_CHAIN, now - 600, 100).unwrap();
+        let _globals = lc_test_globals(Some(pin.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        crate::configure_finality_checkpoint(dir.path().join("xid_finality_checkpoint.json"))
+            .unwrap();
+
+        let mut chain = FakeChain::new(
+            202,
+            now - 60,
+            vec![(1, pinned.to_vec()), (101, attacker.to_vec())],
+        );
+        chain.overrides.insert(
+            100,
+            signed_header(
+                100,
+                now - 600,
+                &pinned,
+                &attacker,
+                &impostors(&pinned, &attacker),
+            ),
+        );
+        let rpc = chain.serve();
+        let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+
+        let outcome = advance_trusted_set(&cfg).await;
+        let active = crate::pinned_validators().expect("a pin stays installed");
+        assert!(
+            outcome.is_err(),
+            "a header no pinned validator signed was adopted as the trust anchor: {outcome:?}; \
+             the active pin is now at height {} with the attacker's keys: {}",
+            active.pinned_at_height,
+            crate::finality_pin_fingerprint(&active)
+                == crate::finality_pin_fingerprint(
+                    &pinned_set_from(
+                        &infos(&attacker),
+                        TEST_CHAIN,
+                        active.pinned_at_unix,
+                        active.pinned_at_height
+                    )
+                    .unwrap()
+                ),
+        );
+        assert_eq!(
+            crate::finality_pin_fingerprint(&active),
+            crate::finality_pin_fingerprint(&pin),
+            "the operator pin must still be the trust root"
+        );
+        assert!(!cfg.state_path.exists(), "no trusted state may be written");
+        assert!(
+            !cfg.auto_pin_path.as_ref().unwrap().exists(),
+            "no pin may be persisted for the next boot"
+        );
+    }
+
+    /// Positive control: a pin-height header that the pinned set really
+    /// signed still splices, and the light client follows a validator
+    /// rotation from it.
+    #[tokio::test]
+    async fn header_signed_by_the_pinned_set_still_splices() {
+        let now = crate::now_unix();
+        let pinned = pinned_validators_set();
+        let rotated = [pinned[0].clone(), pinned[1].clone(), keyed(4, 10)];
+        let pin = pinned_set_from(&infos(&pinned), TEST_CHAIN, now - 600, 100).unwrap();
+        let _globals = lc_test_globals(Some(pin)).await;
+        let dir = tempfile::tempdir().unwrap();
+        crate::configure_finality_checkpoint(dir.path().join("xid_finality_checkpoint.json"))
+            .unwrap();
+
+        let chain = FakeChain::new(
+            202,
+            now - 60,
+            vec![(1, pinned.to_vec()), (150, rotated.to_vec())],
+        );
+        let rpc = chain.serve();
+        let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(
+            outcome,
+            Ok(Advance::Advanced {
+                height: 200,
+                validators: 3
+            })
+        );
+        let active = crate::pinned_validators().expect("pin");
+        assert_eq!(active.pinned_at_height, 200);
+        assert!(set_matches_pin(&infos(&rotated), &active).unwrap());
+        assert!(cfg.state_path.exists());
+    }
+
+    /// The splice needs MORE than two thirds of the pinned voting power
+    /// behind the pin-height header; one validator, or exactly two thirds,
+    /// is not enough.
+    #[tokio::test]
+    async fn splice_needs_more_than_two_thirds_of_the_pinned_set() {
+        let now = crate::now_unix();
+        let pinned = pinned_validators_set();
+        let attacker = attacker_set();
+        let pin = pinned_set_from(&infos(&pinned), TEST_CHAIN, now - 600, 100).unwrap();
+        let _globals = lc_test_globals(Some(pin)).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        for signers in [&pinned[..1], &pinned[..2]] {
+            let mut chain = FakeChain::new(
+                202,
+                now - 60,
+                vec![(1, pinned.to_vec()), (101, attacker.to_vec())],
+            );
+            chain.overrides.insert(
+                100,
+                signed_header(100, now - 600, &pinned, &attacker, signers),
+            );
+            let rpc = chain.serve();
+            let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+            let spliced = bootstrap_from_pin(&cfg).await;
+            assert!(
+                spliced.is_err(),
+                "{} of 3 equal validators signed, yet the header was adopted",
+                signers.len()
+            );
+        }
+    }
+
+    /// The header must be the one AT the pin height. A real, fully
+    /// signed header of another height does not describe the pinned block.
+    #[tokio::test]
+    async fn splice_header_must_be_at_the_pin_height() {
+        let now = crate::now_unix();
+        let pinned = pinned_validators_set();
+        let pin = pinned_set_from(&infos(&pinned), TEST_CHAIN, now - 600, 100).unwrap();
+        let _globals = lc_test_globals(Some(pin)).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut chain = FakeChain::new(202, now - 60, vec![(1, pinned.to_vec())]);
+        let other = chain.header_at(90);
+        chain.overrides.insert(100, other);
+        let rpc = chain.serve();
+        let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+        let spliced = bootstrap_from_pin(&cfg).await;
+        assert!(
+            spliced.is_err(),
+            "a header of height 90 was adopted as the anchor for a pin at height 100"
+        );
+    }
+
+    /// Signatures only bind while the signers are still accountable. A
+    /// pin older than the trusting period must not be spliced at all, even
+    /// onto a header every pinned key signed (keys of long-unbonded
+    /// validators cost nothing to misuse); the caller falls back to the
+    /// network bootstrap instead.
+    #[tokio::test]
+    async fn pin_older_than_the_trusting_period_is_not_spliced() {
+        let now = crate::now_unix();
+        let pinned = pinned_validators_set();
+        let attacker = attacker_set();
+        let stale = now - DEFAULT_TRUSTING_PERIOD_SECS as i64 - 3600;
+        let pin = pinned_set_from(&infos(&pinned), TEST_CHAIN, stale, 100).unwrap();
+        let _globals = lc_test_globals(Some(pin)).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut chain = FakeChain::new(
+            202,
+            now - 60,
+            vec![(1, pinned.to_vec()), (101, attacker.to_vec())],
+        );
+        // Signed by every pinned key, and claiming to be ten minutes old.
+        chain.overrides.insert(
+            100,
+            signed_header(100, now - 600, &pinned, &attacker, &pinned),
+        );
+        let rpc = chain.serve();
+        let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+        let spliced = bootstrap_from_pin(&cfg).await;
+        assert!(
+            spliced.is_err(),
+            "a pin older than the trusting period was spliced onto a fresh-looking header"
+        );
+    }
+
+    fn honest_set() -> [KeyedValidator; 4] {
+        [keyed(21, 10), keyed(22, 10), keyed(23, 10), keyed(24, 10)]
+    }
+
+    /// One source that reports a tiny height, or a height the others
+    /// have pruned, must not keep the honest sources from agreeing.
+    #[tokio::test]
+    async fn one_low_source_cannot_block_bootstrap() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        honest.earliest = 900;
+        let honest_sources = [honest.serve(), honest.serve(), honest.serve()];
+
+        let mut blocked = Vec::new();
+        for low_head in [3u64, 500] {
+            let low = FakeChain::new(low_head, now - 5, vec![(1, attacker_set().to_vec())]);
+            let low_source = low.serve();
+            let cfg = test_cfg(
+                dir.path(),
+                &honest_sources[0].url,
+                &[
+                    &honest_sources[0],
+                    &honest_sources[1],
+                    &honest_sources[2],
+                    &low_source,
+                ],
+            );
+            match bootstrap_from_network(&cfg).await {
+                Ok((sh, next_vals)) => {
+                    let height = sh.header.height.value();
+                    assert_eq!(sh.header.hash(), honest.header_at(height).header.hash());
+                    assert_eq!(next_vals, infos(&honest_set()));
+                }
+                Err(e) => blocked.push(format!("a source reporting height {low_head}: {e}")),
+            }
+        }
+        assert!(
+            blocked.is_empty(),
+            "one source blocked 3 agreeing sources: {blocked:#?}"
+        );
+    }
+
+    /// The forged chain two colluding sources serve: their own validator set,
+    /// every block signed, at whatever height they are asked for.
+    fn colluding_chain(reported_head: u64, now: i64) -> FakeChain {
+        let mut chain = FakeChain::new(
+            reported_head,
+            now - 600,
+            vec![(1, attacker_set().to_vec())],
+        );
+        chain.serve_any_height = true;
+        chain
+    }
+
+    /// A pruned honest node near the real mainnet head.
+    fn pruned_honest_chain(now: i64) -> FakeChain {
+        let mut chain = FakeChain::new(6_786_879, now - 5, vec![(1, honest_set().to_vec())]);
+        chain.earliest = 6_599_001;
+        chain
+    }
+
+    /// Two of four sources report a low head, so the comparison height
+    /// is one the honest (pruned) sources cannot serve, and only the two
+    /// forged answers are left to "agree". Their set must not become the
+    /// node's first pin.
+    #[tokio::test]
+    async fn two_colluding_sources_cannot_choose_the_height() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = pruned_honest_chain(now);
+        let forged = colluding_chain(5, now);
+        let (honest_a, honest_b) = (honest.serve(), honest.serve());
+        let (evil_a, evil_b) = (forged.serve(), forged.serve());
+        let cfg = test_cfg(
+            dir.path(),
+            &evil_a.url,
+            &[&evil_a, &honest_a, &evil_b, &honest_b],
+        );
+
+        let outcome = advance_trusted_set(&cfg).await;
+        let installed = crate::pinned_validators();
+        assert!(
+            outcome.is_err() && installed.is_none(),
+            "2 of 4 sources chose the height and their forged chain was adopted: {outcome:?}; \
+             the attacker's set is now the pin: {}",
+            installed
+                .as_ref()
+                .is_some_and(|pin| set_matches_pin(&infos(&attacker_set()), pin).unwrap()),
+        );
+        assert!(!cfg.state_path.exists(), "no trusted state may be written");
+    }
+
+    /// Guard for the height rule itself: reporting a head far ABOVE the
+    /// honest sources must not let two sources pick the height either.
+    #[tokio::test]
+    async fn two_colluding_sources_cannot_choose_a_future_height() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = pruned_honest_chain(now);
+        let forged = colluding_chain(9_000_000, now);
+        let (honest_a, honest_b) = (honest.serve(), honest.serve());
+        let (evil_a, evil_b) = (forged.serve(), forged.serve());
+        let cfg = test_cfg(
+            dir.path(),
+            &evil_a.url,
+            &[&evil_a, &honest_a, &evil_b, &honest_b],
+        );
+        let anchor = bootstrap_from_network(&cfg).await;
+        assert!(
+            anchor.is_err(),
+            "2 of 4 sources reported a future head and their forged header was adopted"
+        );
+    }
+
+    /// RESIDUAL, not fixed: with one honest source unreachable, two
+    /// colluding sources are a majority of the three that answer, and their
+    /// forged anchor is adopted. Closing this needs agreement from a majority
+    /// of the CONFIGURED sources, which with today's defaults lets a single
+    /// lagging source block every cold bootstrap; that trade-off is the
+    /// owner's call. Ignored so the gap stays written down and re-checkable.
+    #[tokio::test]
+    #[ignore = "accepted residual at the default quorum of 2; a quorum of 3 closes it, see the next test"]
+    async fn residual_two_colluders_with_one_honest_source_down() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = pruned_honest_chain(now);
+        let forged = colluding_chain(5, now);
+        let honest_a = honest.serve();
+        let (evil_a, evil_b) = (forged.serve(), forged.serve());
+        let mut cfg = test_cfg(dir.path(), &evil_a.url, &[&evil_a, &honest_a, &evil_b]);
+        // The fourth configured source refuses connections.
+        let dead = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        cfg.bootstrap_sources
+            .push(format!("http://{}", dead.local_addr().unwrap()));
+        drop(dead);
+        let anchor = bootstrap_from_network(&cfg).await;
+        assert!(
+            anchor.is_err(),
+            "2 colluding sources out of 3 reachable (4 configured) had their forged header adopted"
+        );
+    }
+
+    /// The default quorum stays 2 (the residual above),
+    /// and an operator who picks 3 on the Config page closes it: two
+    /// colluders out of three reachable sources no longer suffice.
+    #[tokio::test]
+    async fn a_quorum_of_three_refuses_two_colluders_with_one_source_down() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = pruned_honest_chain(now);
+        let forged = colluding_chain(5, now);
+        let honest_a = honest.serve();
+        let (evil_a, evil_b) = (forged.serve(), forged.serve());
+        let mut cfg = test_cfg(dir.path(), &evil_a.url, &[&evil_a, &honest_a, &evil_b]);
+        let dead = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        cfg.bootstrap_sources
+            .push(format!("http://{}", dead.local_addr().unwrap()));
+        drop(dead);
+        cfg.bootstrap_quorum = 3;
+        let anchor = bootstrap_from_network(&cfg).await;
+        eprintln!("quorum 3, two colluders + one honest + one down: {:?}", anchor.as_ref().map(|_| "adopted"));
+        assert!(anchor.is_err(), "a quorum of 3 adopted the colluders' header");
     }
 }

@@ -93,6 +93,8 @@ Talk, encrypted comments, ...) over the same pool, identities and hub:
   prompt (`wrapperPermissionAdd`); `<app>` is a short lowercase token such as
   `talk`. `CHANNELS` grants the whole inbox (every app) and is what a mail-type
   client holds; Epix Mail has it implicitly. `permissionDetails` explains both.
+  `Channels:mail` is refused: `mail` is the app of every Mail thread, so it
+  would be the whole inbox under an app-scope prompt (a stored one is ignored).
   Only the wrapper's prompt can grant: the node refuses a `permissionAdd` that
   a page sends itself, and an app name is a shared namespace, so the prompt
   says that every xite granted the same name shares the channel.

@@ -76,13 +76,26 @@ async fn announce_then_lookup_finds_the_host() {
     assert!(found.contains(&host), "lookup returned {found:?}");
 }
 
+/// A contact of each transport class in turn: clearnet, onion, i2p, mesh.
+fn mixed_contact(i: usize) -> Contact {
+    let addr = match i % 4 {
+        0 => format!("10.0.{}.{}:{}", i / 250, i % 250 + 1, 20000 + i),
+        1 => format!("{:a>16}.onion:{}", format!("{i}").replace('0', "b").replace('1', "c").replace('8', "d").replace('9', "e"), 20000 + i),
+        2 => format!("{}{:a>12}.b32.i2p:{}", "shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e", format!("{i}").replace('0', "b").replace('1', "c").replace('8', "d").replace('9', "e"), 20000 + i),
+        _ => format!("rns:{:032x}", i),
+    };
+    Contact::new(NodeId::hash(format!("node-{i}").as_bytes()), PeerAddr::parse(&addr).unwrap())
+}
+
 /// Phase 4: a node with clearnet + onion + i2p + rns self-addresses announces
 /// them all with one call; a different node's lookup returns every variant,
-/// so an overlay-only publisher is discoverable through the DHT.
+/// so an overlay-only publisher is discoverable through the DHT. Each claim
+/// travels only to contacts of its own transport class,
+/// so the network here has contacts of every class.
 #[tokio::test]
 async fn announce_all_makes_every_self_address_discoverable() {
     const N: usize = 30;
-    let contacts: Vec<Contact> = (0..N).map(contact).collect();
+    let contacts: Vec<Contact> = (0..N).map(mixed_contact).collect();
     let mut nodes = HashMap::new();
     for c in &contacts {
         nodes.insert(c.id, Arc::new(Node::new(c.id)));
@@ -132,4 +145,38 @@ async fn lookup_of_unknown_xite_returns_nothing() {
     }
     let peers = a.get_peers(xite_key("epix1nobody"), &Empty).await;
     assert!(peers.is_empty());
+}
+
+/// A DHT contact learns only our address of the
+/// transport class it is reached over, never two of our identities together.
+#[tokio::test]
+async fn announce_all_sends_each_claim_only_to_its_transport_class() {
+    use std::sync::Mutex;
+    struct Recorder(Mutex<Vec<(PeerAddr, PeerAddr)>>);
+    #[async_trait]
+    impl RpcClient for Recorder {
+        async fn send(&self, to: &Contact, req: Request) -> Result<Response, String> {
+            if let Request::Announce(_, claim) = req {
+                self.0.lock().unwrap().push((to.addr.clone(), claim));
+            }
+            Err("offline".into())
+        }
+    }
+    let me = Node::new(NodeId::hash(b"announcer"));
+    for i in 0..16 {
+        me.add_contact(mixed_contact(i));
+    }
+    let claims = vec![
+        PeerAddr::parse("0.0.0.0:48333").unwrap(),
+        PeerAddr::parse("expyuzz4wqqyqhjn.onion:48333").unwrap(),
+        PeerAddr::parse("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p:48333").unwrap(),
+        PeerAddr::parse("rns:00112233445566778899aabbccddeeff").unwrap(),
+    ];
+    let recorder = Recorder(Mutex::new(Vec::new()));
+    me.announce_all(xite_key("epix1somexite"), &claims, &recorder).await;
+    let sent = recorder.0.into_inner().unwrap();
+    assert!(!sent.is_empty());
+    for (to, claim) in &sent {
+        assert_eq!(to.ip_type(), claim.ip_type(), "{claim} was sent to {to}");
+    }
 }

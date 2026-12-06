@@ -1,6 +1,32 @@
 #!/bin/sh
 set -eu
 APPDIR="$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+# The AppImage runtime mounts the image under $TMPDIR, /tmp by default, where
+# any local user can create a look-alike path. Run once more from the per-user
+# runtime folder instead, so the browser sandbox permission can name a folder
+# only this user can write. The children get the
+# original TMPDIR back below.
+if [ -n "${APPIMAGE:-}" ] && [ -z "${EPIX_APPIMAGE_RELAUNCHED:-}" ] \
+    && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ]; then
+    case "$APPDIR" in
+        "$XDG_RUNTIME_DIR"/*) ;;
+        *)
+            EPIX_APPIMAGE_RELAUNCHED=1
+            EPIX_APPIMAGE_TMPDIR="${TMPDIR-}"
+            export EPIX_APPIMAGE_RELAUNCHED EPIX_APPIMAGE_TMPDIR
+            TMPDIR="$XDG_RUNTIME_DIR" exec "$APPIMAGE" "$@"
+            ;;
+    esac
+fi
+if [ -n "${EPIX_APPIMAGE_RELAUNCHED:-}" ]; then
+    if [ -n "${EPIX_APPIMAGE_TMPDIR:-}" ]; then
+        TMPDIR="$EPIX_APPIMAGE_TMPDIR"
+        export TMPDIR
+    else
+        unset TMPDIR
+    fi
+    unset EPIX_APPIMAGE_TMPDIR
+fi
 export APPDIR
 EPIX_FIREFOX="${EPIX_FIREFOX:-$APPDIR/usr/bin/firefox/appimage-firefox}"
 export EPIX_FIREFOX

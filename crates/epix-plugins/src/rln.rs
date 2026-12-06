@@ -164,6 +164,9 @@ struct AdmissionParts {
 /// the send-side usage rail.
 pub struct RlnAdmission {
     pools: Mutex<HashMap<String, Pool>>,
+    /// Per pool address, the last chain xID roster that verified (sorted hex
+    /// commitments), for pools whose descriptor names the xID roster.
+    xid_rosters: Mutex<HashMap<String, Vec<String>>>,
     transactions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     usage: Arc<UsageLedger>,
     poison: PoisonLedger,
@@ -254,6 +257,7 @@ impl RlnAdmission {
             .map(|path| path.with_file_name("rln_roots.json"));
         Arc::new(Self {
             pools: Mutex::new(HashMap::new()),
+            xid_rosters: Mutex::new(HashMap::new()),
             transactions: Mutex::new(HashMap::new()),
             usage: Arc::new(UsageLedger::load(ledger_path)),
             poison: PoisonLedger::load(poison_path),
@@ -378,6 +382,63 @@ impl RlnAdmission {
     /// startup and whenever the xite's content changes; drops the gate if the
     /// pool no longer requires RLN.
     pub async fn refresh(self: &Arc<Self>, state: &Arc<AppState>, address: &str) {
+        if let Err(e) = self.load_xid_roster(state, address).await {
+            state
+                .log("ERROR", format!("RLN: xID roster for {address}: {e}"))
+                .await;
+        }
+        self.rebuild_gate(state, address).await;
+    }
+
+    /// Fetch the chain's xID RLN roster for `address` when its descriptor
+    /// names it, verify every entry against its name's proven leaf, and keep
+    /// it. Returns whether the verified roster changed. Keeps the previous
+    /// roster on any failure (fail closed: nothing unverified is added).
+    pub async fn load_xid_roster(
+        &self,
+        state: &Arc<AppState>,
+        address: &str,
+    ) -> Result<bool, String> {
+        let Some(content) = state.content(address).await else {
+            return Ok(false);
+        };
+        if !uses_xid_roster(&content) {
+            self.xid_rosters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(address);
+            return Ok(false);
+        }
+        let (roster, refused) = epix_chain::shared_resolver()
+            .rln_roster_verified()
+            .await
+            .map_err(|e| e.to_string())?;
+        // Every listed commitment must parse, or the gate build would fail.
+        let roster: Vec<String> = roster
+            .into_iter()
+            .filter(|c| commitment_from_hex(c).is_some())
+            .collect();
+        if refused > 0 {
+            state
+                .log(
+                    "WARN",
+                    format!(
+                        "RLN: {refused} xID roster entr{} for {address} did not match the proven chain state and {} left out",
+                        if refused == 1 { "y" } else { "ies" },
+                        if refused == 1 { "was" } else { "were" },
+                    ),
+                )
+                .await;
+        }
+        let mut rosters = self.xid_rosters.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = rosters.get(address) != Some(&roster);
+        rosters.insert(address.to_string(), roster);
+        Ok(changed)
+    }
+
+    /// Rebuild the gate for `address` from its descriptor and the loaded
+    /// roster.
+    pub async fn rebuild_gate(self: &Arc<Self>, state: &Arc<AppState>, address: &str) {
         let mut refreshed = state.refresh_pool_admission(address, self.clone()).await;
         if !refreshed.evict.is_empty() {
             if let Err(e) = state.remove_pool_records(address, &refreshed.evict).await {
@@ -429,7 +490,25 @@ impl RlnAdmission {
             Ok(Some(None)) | Ok(None) => return self.disable_pool(address),
             Err(error) => return self.failed_refresh(address, error),
         };
-        let (limit, smallest_bucket, roster) = descriptor;
+        let (limit, smallest_bucket, source) = descriptor;
+        let roster = match source {
+            RosterSource::Listed(roster) => roster,
+            RosterSource::Xid => match self
+                .xid_rosters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(address)
+                .cloned()
+            {
+                Some(roster) => roster,
+                None => {
+                    return self.failed_refresh(
+                        address,
+                        "the xID RLN roster has not been loaded from the chain yet".into(),
+                    )
+                }
+            },
+        };
         let commitments = match parse_roster_commitments(&roster) {
             Ok(commitments) => commitments,
             Err(error) => return self.failed_refresh(address, error),
@@ -749,6 +828,14 @@ impl RlnAdmission {
         Some((self.usage.spent(address, epoch), pool.limit))
     }
 
+    /// Whether a gate is loaded for `address`.
+    pub fn has_gate(&self, address: &str) -> bool {
+        self.pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(address)
+    }
+
     /// Whether `identity` is enrolled in `address`'s roster.
     pub fn is_member(&self, address: &str, identity: &RlnIdentity) -> bool {
         self.pools.lock().unwrap_or_else(PoisonError::into_inner).get(address).map(|p| p.gate.is_member(identity)).unwrap_or(false)
@@ -889,10 +976,62 @@ impl PoolAdmission for RlnAdmission {
     }
 }
 
+/// How often a node re-reads the chain's xID RLN roster (config
+/// `rln_xid_roster_refresh_secs`, at least 30).
+const XID_ROSTER_REFRESH_SECS: u64 = 300;
+
+/// Keep an xID-roster pool's gate in step with the chain: re-read the roster
+/// periodically and rebuild the gate when the verified roster changed.
+pub async fn monitor_xid_roster(state: Arc<AppState>, admission: Arc<RlnAdmission>, address: String) {
+    loop {
+        let secs = state
+            .config_get("rln_xid_roster_refresh_secs")
+            .await
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .filter(|&s| s >= 30)
+            .unwrap_or(XID_ROSTER_REFRESH_SECS);
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        if !state.content(&address).await.is_some_and(|c| uses_xid_roster(&c)) {
+            continue;
+        }
+        let loaded = admission.has_gate(&address);
+        match admission.load_xid_roster(&state, &address).await {
+            Ok(changed) if changed || !loaded => admission.rebuild_gate(&state, &address).await,
+            Ok(_) => {}
+            Err(e) => {
+                state
+                    .log("WARN", format!("RLN: xID roster for {address}: {e}"))
+                    .await
+            }
+        }
+    }
+}
+
+/// Descriptor key naming where a pool's roster comes from. Absent: the
+/// owner-signed `rln_roster` list. [`XID_ROSTER_SOURCE`]: the chain's xID RLN
+/// roster, every entry proven against the attested xID state digest.
+pub const RLN_ROSTER_SOURCE_KEY: &str = "rln_roster_source";
+pub const XID_ROSTER_SOURCE: &str = "xid";
+
+/// Where a pool's member commitments come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RosterSource {
+    /// The owner-signed hex list in the descriptor.
+    Listed(Vec<String>),
+    /// The chain's xID RLN roster.
+    Xid,
+}
+
+/// Whether `content` declares an RLN pool whose roster is the chain's xID
+/// roster.
+pub fn uses_xid_roster(content: &Value) -> bool {
+    matches!(parse_rln_descriptor(content), Ok(Some((_, _, RosterSource::Xid))))
+}
+
 /// The one RLN pool descriptor's `(rln_limit, smallest padding bucket, roster
-/// hex list)`. Admission is keyed by xite address, so multiple RLN rules are
+/// source)`. Admission is keyed by xite address, so multiple RLN rules are
 /// rejected until the cross-layer key includes the rule directory.
-fn parse_rln_descriptor(content: &Value) -> Result<Option<(u32, usize, Vec<String>)>, String> {
+fn parse_rln_descriptor(content: &Value) -> Result<Option<(u32, usize, RosterSource)>, String> {
     let Some(pools) = content.get("pool").and_then(Value::as_object) else {
         return Ok(None);
     };
@@ -908,11 +1047,16 @@ fn parse_rln_descriptor(content: &Value) -> Result<Option<(u32, usize, Vec<Strin
             .and_then(|v| v.as_array())
             .and_then(|a| a.iter().filter_map(|b| b.as_u64()).min())
             .unwrap_or(1) as usize;
-        let roster = obj
-            .get("rln_roster")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-            .unwrap_or_default();
+        let roster = match obj.get(RLN_ROSTER_SOURCE_KEY).and_then(Value::as_str) {
+            Some(XID_ROSTER_SOURCE) => RosterSource::Xid,
+            Some(other) => return Err(format!("unknown RLN roster source {other:?}")),
+            None => RosterSource::Listed(
+                obj.get("rln_roster")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+            ),
+        };
         if found.is_some() {
             return Err(
                 "multiple rln_required pool rules need distinct admission keys; refusing shared gate"
@@ -2323,6 +2467,51 @@ mod tests {
             leftovers.is_empty(),
             "atomic temp files leaked: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn xid_roster_source_fails_closed_until_the_chain_roster_is_loaded() {
+        let admission = RlnAdmission::new(None);
+        let alice = RlnIdentity::from_seed(b"xid-roster-alice");
+        let bob = RlnIdentity::from_seed(b"xid-roster-bob");
+        let content = serde_json::json!({
+            "pool": { "channels": {
+                "rln_required": true,
+                "rln_limit": 2,
+                "pad_buckets": [64],
+                RLN_ROSTER_SOURCE_KEY: XID_ROSTER_SOURCE,
+                // Ignored: the roster comes from the chain.
+                "rln_roster": [commitment_to_hex(&bob.commitment())],
+            }}
+        });
+        assert!(uses_xid_roster(&content));
+        let refreshed = admission.refresh_from_records("pool", Some(&content), &[]);
+        assert!(refreshed.error.is_some(), "no gate before the chain roster loads");
+        assert!(!admission.has_gate("pool"));
+        assert!(!admission.is_member("pool", &alice));
+
+        admission
+            .xid_rosters
+            .lock()
+            .unwrap()
+            .insert("pool".into(), vec![commitment_to_hex(&alice.commitment())]);
+        let refreshed = admission.refresh_from_records("pool", Some(&content), &[]);
+        assert!(refreshed.error.is_none(), "{:?}", refreshed.error);
+        assert_eq!(refreshed.loaded_members, Some(1));
+        assert!(admission.is_member("pool", &alice));
+        assert!(!admission.is_member("pool", &bob), "the descriptor's own list is not used");
+    }
+
+    #[test]
+    fn an_unknown_roster_source_is_refused() {
+        let content = serde_json::json!({
+            "pool": { "channels": {
+                "rln_required": true,
+                RLN_ROSTER_SOURCE_KEY: "somewhere",
+            }}
+        });
+        assert!(parse_rln_descriptor(&content).is_err());
+        assert!(!uses_xid_roster(&content));
     }
 
     #[test]

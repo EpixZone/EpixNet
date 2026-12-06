@@ -69,4 +69,8 @@ pub struct Identity {
     /// Unix time the identity was revoked at (0 = not revoked).
     #[serde(default)]
     pub revoked_at_time: u64,
+    /// The identity's RLN membership commitment (64 lowercase hex), empty if
+    /// none is set on chain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rln_commitment: String,
 }

@@ -89,12 +89,25 @@ impl ConnEntry {
 
     fn note_cmd(&self, slot: &Mutex<String>, cmd: &str, xite: Option<&str>) {
         cmd.clone_into(&mut slot.lock().unwrap());
-        if let Some(x) = xite.filter(|x| !x.is_empty()) {
-            self.xites.lock().unwrap().insert(x.to_string());
+        if let Some(x) = xite.filter(|x| !x.is_empty() && x.len() <= MAX_XITE_NAME_LEN) {
+            let mut xites = self.xites.lock().unwrap();
+            if xites.len() < MAX_CONN_XITES && !xites.contains(x) {
+                xites.insert(x.to_string());
+            }
         }
         self.touch();
     }
 }
+
+/// Most xite names one connection's row keeps, and the longest name it keeps
+/// (longer than any real address). The list is fed by the PEER: every inbound
+/// request names a `xite` string of its choosing, up to a whole frame, and
+/// nothing checks that it is an address or a xite this node serves. Unbounded,
+/// one connection made the node retain every distinct name it was sent for as
+/// long as the link stayed open. This is display-only state for the Stats
+/// page, so the overflow is simply not listed.
+const MAX_CONN_XITES: usize = 64;
+const MAX_XITE_NAME_LEN: usize = 128;
 
 /// One row of [`snapshot`]: plain data, safe to render or serialize.
 #[derive(Debug, Clone)]
@@ -334,5 +347,43 @@ impl AsyncWrite for CountingStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.inner.as_mut().poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-connection xite list is fed by the peer
+    /// (every request names a `xite` string of its choosing, up to a full
+    /// frame), so it must stay small no matter how many distinct names, or
+    /// how long, a peer sends. It is display-only state for the Stats page.
+    #[test]
+    fn conn_xite_set_is_bounded() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let handle = ConnHandle::new(Direction::In, peer.clone());
+        handle.activate();
+        let real = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        handle.note_cmd_recv("GetSigned", Some(real));
+        // What one frame can carry: a ~60 KB name, 500 distinct ones (30 MB).
+        for i in 0..500 {
+            handle.note_cmd_recv("HasXite", Some(&format!("{i:08}{}", "A".repeat(60_000))));
+        }
+        // And many short distinct names.
+        for i in 0..50_000 {
+            handle.note_cmd_recv("HasXite", Some(&format!("x{i}")));
+        }
+        let row = snapshot().into_iter().find(|s| s.addr == peer).expect("listed");
+        let bytes: usize = row.xites.iter().map(String::len).sum();
+        let longest = row.xites.iter().map(String::len).max().unwrap_or(0);
+        assert!(
+            row.xites.len() <= 64 && longest <= 128,
+            "a peer grew one connection's xite list to {} entries / {} bytes (longest {})",
+            row.xites.len(),
+            bytes,
+            longest
+        );
+        assert!(row.xites.iter().any(|x| x == real), "a real address is still listed");
+        assert_eq!(row.last_cmd_recv, "HasXite", "the last command is still tracked");
     }
 }

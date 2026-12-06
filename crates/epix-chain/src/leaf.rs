@@ -76,6 +76,11 @@ fn parse_leaf_entry(name: &str, tld: &str, v: &Value) -> DomainSnapshot {
                         active: id.get("active").and_then(|x| x.as_bool()).unwrap_or(false),
                         revoked_at: as_u64(id.get("revoked_at")),
                         revoked_at_time: as_u64(id.get("revoked_at_time")),
+                        rln_commitment: id
+                            .get("rln_commitment")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                     })
                 })
                 .collect()

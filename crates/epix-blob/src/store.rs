@@ -3225,23 +3225,41 @@ impl Store {
             let writers = self.sparse_writers.lock().expect("sparse_writers");
             let writer_active = writers.contains_key(&id);
             if rec.size != size || rec.ns != requested_ns {
-                if !claimed.is_empty() || writer_active {
+                if writer_active {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
+                        io::ErrorKind::WouldBlock,
                         format!(
-                            "sparse object {id} has size/namespace {}/{}, requested {size}/{requested_ns}",
+                            "sparse object {id} has size/namespace {}/{}, requested {size}/{requested_ns}, while it is being written",
                             rec.size, rec.ns,
                         ),
                     ));
                 }
-                self.prepare_empty_sparse_backing(id, size)?;
-                self.update_record(id, |current| {
-                    current.size = size;
-                    current.ns = requested_ns;
-                    current.present.clear();
-                    current.last_access = current.last_access.max(now);
-                })?;
-                return Ok(());
+                // An unfinished record's size and namespace came from whichever
+                // manifest reserved it first, possibly another xite's hostile
+                // one. Until the root verifies they prove nothing, so they must
+                // not lock out a different reservation of the same object.
+                if !claimed.is_empty() && rec.size == size {
+                    // Same size, so the verified groups stay valid. The
+                    // namespace is accounting, and a Plain reader takes
+                    // precedence; the backing checks below still run.
+                    if ns == Ns::Plain {
+                        self.update_record(id, |current| current.ns = requested_ns)?;
+                    }
+                } else {
+                    if !claimed.is_empty() {
+                        // Another size is another tree. Drop the groups first,
+                        // so a crash in between leaves an empty row to repair.
+                        self.update_record(id, |current| current.present.clear())?;
+                    }
+                    self.prepare_empty_sparse_backing(id, size)?;
+                    self.update_record(id, |current| {
+                        current.size = size;
+                        current.ns = requested_ns;
+                        current.present.clear();
+                        current.last_access = current.last_access.max(now);
+                    })?;
+                    return Ok(());
+                }
             }
             let backing_exact = backing_length(&self.sparse_path(id))? == Some(size)
                 && backing_length(&self.obao_path(id))? == Some(outboard_size(size));
@@ -6930,6 +6948,58 @@ mod tests {
             .write_slice(id, &[0..data.len() as u64], &slice[..], 3)
             .unwrap();
         assert_eq!(store.read_bytes(id, 4).unwrap(), data);
+    }
+
+    /// One ObjId has one record for every xite. A
+    /// partially filled reservation made under a wrong size or namespace
+    /// (an attacker's manifest naming another xite's object) must not stop
+    /// the real reservation from filling that object, now or after a restart.
+    #[test]
+    fn partial_shard_record_does_not_block_the_plain_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = test_data(48 * 1024 + 100); // 4 groups
+        let (id, size, group0) = slice_for(&data, &[0..GROUP_BYTES]);
+        let (_, _, full) = slice_for(&data, &[0..data.len() as u64]);
+
+        // Namespace variant: reserved as a shard chunk, one real group lands.
+        {
+            let store = Store::open(dir.path()).unwrap();
+            store.ensure_sparse(id, Ns::Shard, size, 1).unwrap();
+            store.write_slice_partial(id, &[0..GROUP_BYTES], &group0[..], 1).unwrap();
+            assert!(!store.present_bits(id).unwrap().is_empty());
+            store
+                .ensure_sparse(id, Ns::Plain, size, 2)
+                .expect("a partial Shard reservation blocked the Plain one");
+            store.write_slice(id, &[0..size], &full[..], 3).unwrap();
+            assert_eq!(store.read_bytes(id, 4).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn partial_wrong_size_record_does_not_block_the_real_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = test_data(48 * 1024 + 100); // 4 groups
+        let (id, size, group0) = slice_for(&data, &[0..GROUP_BYTES]);
+        let (_, _, full) = slice_for(&data, &[0..data.len() as u64]);
+
+        // Size variant: reserved one byte short. Every group but the last has
+        // the same tree under both sizes, so the real group 0 verifies.
+        {
+            let store = Store::open(dir.path()).unwrap();
+            store.ensure_sparse(id, Ns::Plain, size - 1, 1).unwrap();
+            let _ = store.write_slice_partial(id, &[0..GROUP_BYTES], &group0[..], 1);
+            assert!(
+                !store.present_bits(id).unwrap().is_empty(),
+                "premise: a group of the real object landed under the wrong size"
+            );
+        }
+        // Reopened: the record is persistent, so this is the after-restart case.
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .ensure_sparse(id, Ns::Plain, size, 5)
+            .expect("a partial wrong-size reservation blocked the real one");
+        store.write_slice(id, &[0..size], &full[..], 6).unwrap();
+        assert_eq!(store.read_bytes(id, 7).unwrap(), data);
     }
 
     #[test]

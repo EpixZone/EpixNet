@@ -411,6 +411,12 @@ impl Peer {
         self.input.send(encoded, MAX_FRAME)
     }
 
+    /// Close the input pipe of a reaped child. A finished peer that stays
+    /// owned until the run ends must not keep a host handle open.
+    pub(crate) fn release_input(&mut self) {
+        self.input.close();
+    }
+
     /// Only a guest's first input may carry the larger serialized artifact.
     pub(crate) fn send_artifact_init(&mut self, encoded: &[u8]) -> Result<(), Denied> {
         self.input.send_artifact_init(self.role, encoded)

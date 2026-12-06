@@ -473,7 +473,19 @@ where
         match linked_device_status(engine, secret, my_xid, peer_active(my_xid, &peer_ik), peer_active) {
             Some(true) => {}
             Some(false) => return Ok(None),
-            None => return Ok(Some(ProcessOutcome::DeferredSentCopy)),
+            // Deferral re-arms a full-pool retry until the record is accepted,
+            // so only a sibling that already published this identity key may
+            // earn it (its chain confirmation is what is pending). A key no
+            // published bundle of ours carries is anyone's throwaway key: treat
+            // it like any unverified first contact and leave it unprocessed for
+            // the next ordinary rescan.
+            None if resolve_bundle(my_xid)
+                .iter()
+                .any(|b| engine.sender_ik(b).as_ref() == Some(ik_a)) =>
+            {
+                return Ok(Some(ProcessOutcome::DeferredSentCopy))
+            }
+            None => return Ok(None),
         }
     }
     let bundles = resolve_bundle(&bp.sender_xid);

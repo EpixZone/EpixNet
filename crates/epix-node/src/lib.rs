@@ -621,6 +621,13 @@ pub async fn boot_with_data_lease(
     // A restore staged by the Backup & Restore wizard applies now, before
     // anything reads the data dir (users.json, sites.json, config).
     epix_ui::backup::apply_pending_restore(&opts.data_root);
+    // Archives written by older builds sit in a umask-mode backups/ folder.
+    epix_ui::backup::secure_backups_dir(&opts.data_root);
+    // An older build or a hand-made folder may have left the root itself
+    // readable by other local users.
+    if let Some(note) = epix_ui::backup::secure_data_root(&opts.data_root) {
+        tracing::warn!("{note}");
+    }
     report(BootStage::LoadingSettings);
     // Carry a Python client's epixnet.conf settings over into config.json before
     // anything reads config (the Tor-Always egress gate below, then AppState).
@@ -3724,6 +3731,11 @@ impl OnDemand {
             && !self.state.xite_owned(address).await
             && !self.state.xite_core_complete(address).await;
         if !was_registered || resume {
+            // ContentFilter, on the resolved address: a `.epix` name that maps
+            // to a blocked xite must not clone it either.
+            if self.state.siteblock_reason(address).await.is_some() {
+                return Err(format!("xite {address} is blocked"));
+            }
             self.clone_or_resume(host, address, &data_dir, was_registered, verified).await?;
         }
         if host != address && verified {
@@ -4411,6 +4423,8 @@ fn spawn_xid_lightclient(state: std::sync::Arc<AppState>, data_root: std::path::
                 // The rotation moved the URL that answered to the front.
                 preferred = rpc_candidates.first().cloned();
             }
+            // Beacon proofs read blocks from the same endpoints.
+            epix_chain::set_cmt_rpc_urls(rpc_candidates.clone());
             record_light_client_outcome(&outcome);
             // A xite whose user content could not be xID-verified is waiting on
             // exactly this: the trusted set going from nothing to something.
@@ -4542,12 +4556,13 @@ async fn xid_lightclient_config(
             cfg.bootstrap_sources = sources;
         }
     }
-    if let Some(quorum) = state
-        .config_get("xid_bootstrap_quorum")
-        .await
-        .and_then(|v| v.as_u64())
-    {
-        cfg.bootstrap_quorum = (quorum as usize).max(1);
+    // The Config page's dropdown stores a string; an older config a number.
+    // Never more than the configured endpoints, or no cold start could ever
+    // reach agreement.
+    if let Some(quorum) = state.config_get("xid_bootstrap_quorum").await.and_then(|v| {
+        v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    }) {
+        cfg.bootstrap_quorum = (quorum as usize).clamp(1, cfg.bootstrap_sources.len().max(1));
     }
     cfg
 }

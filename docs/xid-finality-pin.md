@@ -26,11 +26,21 @@ At boot the node reads `xid_pin.json` from its data root:
   cosmos/chain-registry: Epix, OneNov, Vinjan.Inc, dnsarz; override with
   `xid_bootstrap_rpcs`, quorum with `xid_bootstrap_quorum`, default 2) for the
   current chain head and requires EXACT agreement (chain id, header hash,
-  validator-set hashes) with no rival group also at quorum. The agreed set is
-  adopted as the trust anchor within seconds of first chain contact; the chain,
-  observed from several vantage points, is the only source of truth. Forging
-  this requires simultaneously controlling a quorum of those operators AND
-  holding >2/3 of a historical validator set's consensus keys.
+  validator-set hashes) from at least the quorum AND a strict majority of the
+  operators that answered. The comparison height is the highest one that
+  enough operators to agree have reached, so one operator reporting a low or
+  stale height cannot block the bootstrap, and an operator that cannot serve
+  that height counts against agreement. The agreed set is adopted as the trust
+  anchor within seconds of first chain contact; the chain, observed from
+  several vantage points, is the only source of truth. This is agreement of
+  observers, not proof: no signature can be checked before a validator set is
+  trusted, so forging it requires controlling the quorum of those operators
+  and a majority of the ones that answer, nothing more. At the default quorum
+  of 2 that means two colluding operators while a third is unreachable. The
+  Config page ("RPC endpoints that must agree on first start") offers 1 to 4:
+  3 or 4 removes that case but needs that many endpoints online for a cold
+  start; 1 trusts whichever single endpoint answers. The value is capped at
+  the number of configured endpoints.
 - for pre-upgrade development only, an operator can explicitly set
   `EPIX_XID_ALLOW_INSECURE_LEGACY=1` (with no pin file). This is logged as an
   insecure compatibility mode and must not be set in an official release.
@@ -70,7 +80,10 @@ vote extensions), derives each `valcons` as
 
 Why the full set and not the signers: the light client bootstraps by requiring
 the pin to EQUAL the validator set at the pin height (hash-bound to that
-header's `validators_hash`) - the trust splice. A signer-derived pin omits any
+header's `validators_hash`), and more than 2/3 of the pinned voting power to
+have signed that header - the trust splice. A pin older than the trusting
+period is not spliced at all (the node re-anchors by network quorum, below).
+A signer-derived pin omits any
 validator that missed the block or has not upgraded its vote-extension
 signing, and then never matches. A non-signing validator in the pin only
 counts toward the >2/3 denominator; capture never has to wait for a

@@ -23,6 +23,17 @@ pub async fn announce_bittorrent(
     announce_bittorrent_http(tracker_url, address, my_port).await
 }
 
+/// Plain tracker announces resolve and dial from the real IP. In Tor-always
+/// mode the node's configured route policy forbids that for the whole run,
+/// whatever the live Tor status reads (Bootstrapping, Recovering, Failed).
+fn direct_route_allowed() -> Result<(), String> {
+    if epix_core::route_all_via_overlay() {
+        Err("BitTorrent trackers require a direct route".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 /// Community lists are user-authored. Resolve once for each announce and dial only
 /// a public answer. The HTTP client retains the hostname for Host and TLS SNI.
 pub async fn announce_community_tracker(
@@ -116,6 +127,7 @@ pub async fn announce_bittorrent_http(
     address: &str,
     my_port: u16,
 ) -> Result<Vec<PeerAddr>, String> {
+    direct_route_allowed()?;
     let client = reqwest::Client::builder()
         .timeout(HTTP_ANNOUNCE_TIMEOUT)
         .build()
@@ -192,6 +204,7 @@ pub async fn announce_bittorrent_udp(
     if host_port.is_empty() {
         return Err("no host in tracker url".into());
     }
+    direct_route_allowed()?;
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| format!("bind: {e}"))?;
@@ -397,6 +410,22 @@ mod tests {
             .await;
             assert_eq!(result.unwrap_err(), reason);
         }
+    }
+
+    /// The community path that peer-gossiped
+    /// tracker hostnames are routed to re-checks the DNS answer, so a hostname
+    /// that resolves to loopback is never dialed.
+    #[tokio::test]
+    async fn community_path_refuses_hostname_resolving_to_loopback() {
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://ip6-localhost:{port}/announce");
+        assert!(crate::Tracker::community_bt(&url).is_some());
+        let result = announce_community_with_policy(&url, "test", 1, || false).await;
+        assert!(result.is_err(), "{result:?}");
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept()).await;
+        assert!(accepted.is_err(), "the loopback listener was dialed");
     }
 
     #[test]

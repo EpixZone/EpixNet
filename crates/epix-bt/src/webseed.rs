@@ -150,6 +150,7 @@ impl WebSeed {
     /// the window out of the full body).
     async fn range_get(&self, url: &str, off: u64, len: usize) -> Result<Vec<u8>, WebSeedError> {
         let end_inclusive = off + len as u64 - 1;
+        let url = http::check_url(url)?;
         let resp = self
             .client
             .get(url)
@@ -164,17 +165,15 @@ impl WebSeed {
             // that returns a different range fails the caller's length check,
             // then the piece SHA-1 - so bad bytes never reach the player.)
             let _ = resp.headers().get(CONTENT_RANGE);
-            let body = resp.bytes().await.map_err(|e| HttpError::Request(e.to_string()))?;
-            Ok(body.to_vec())
-        } else if status == reqwest::StatusCode::OK {
-            // Range ignored: we got the whole file. Slice the window.
-            let body = resp.bytes().await.map_err(|e| HttpError::Request(e.to_string()))?;
-            let start = off as usize;
-            let stop = (start + len).min(body.len());
-            if start >= body.len() {
-                return Ok(Vec::new());
+            // Never buffer more than the window: a longer body is wrong anyway.
+            match http::read_window(resp, 0, len).await? {
+                (body, false) => Ok(body),
+                (_, true) => Err(HttpError::TooLarge.into()),
             }
-            Ok(body[start..stop].to_vec())
+        } else if status == reqwest::StatusCode::OK {
+            // Range ignored: we got the whole file. Keep only the window,
+            // without buffering the bytes before or after it.
+            Ok(http::read_window(resp, off, len).await?.0)
         } else {
             Err(HttpError::Status(status.as_u16()).into())
         }

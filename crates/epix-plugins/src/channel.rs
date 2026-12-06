@@ -88,6 +88,14 @@ pub struct ChannelState {
     /// Coalesces failed index attempts into one persistent retained-shard scan
     /// worker. Notify keeps one wakeup while the worker is already retrying.
     pub index_retry: tokio::sync::Notify,
+    /// When the last full pool rescan started, and whether a coalesced one is
+    /// already scheduled: new sessions force at most one full rescan per
+    /// [`RESCAN_MIN_GAP`].
+    rescan_last: std::sync::Mutex<Option<std::time::Instant>>,
+    rescan_pending: std::sync::atomic::AtomicBool,
+    /// Full rescans run, for the rescan test.
+    #[cfg(test)]
+    full_rescans: std::sync::atomic::AtomicUsize,
 }
 
 impl ChannelState {
@@ -113,6 +121,10 @@ impl ChannelState {
             delivery_lock: tokio::sync::Mutex::new(()),
             rln_usage_ready: std::sync::atomic::AtomicBool::new(false),
             index_retry: tokio::sync::Notify::new(),
+            rescan_last: std::sync::Mutex::new(None),
+            rescan_pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            full_rescans: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -313,11 +325,21 @@ async fn channel_client_ok(s: &WsSession) -> Result<(), String> {
     let granted = s.state.xite_permissions(xite).await;
     if granted
         .iter()
-        .any(|p| p == "ADMIN" || p == "CHANNELS" || p.starts_with("Channels:"))
+        .any(|p| p == "ADMIN" || p == "CHANNELS" || scoped_grant_app(p).is_some())
     {
         return Ok(());
     }
     Err("channels: this xite has no channel permission".to_string())
+}
+
+/// The app of a scoped `Channels:<app>` grant. `Channels:mail` never counts:
+/// mail is the app of every Mail thread, so it would be the whole inbox behind
+/// a prompt that promises one app channel. The node refuses to grant it; one
+/// stored before that is ignored here.
+fn scoped_grant_app(permission: &str) -> Option<&str> {
+    permission
+        .strip_prefix("Channels:")
+        .filter(|app| *app != epix_envelope::DEFAULT_APP)
 }
 
 /// The app scope a client xite may see: `None` for a full grant (Mail, ADMIN,
@@ -336,7 +358,7 @@ pub(crate) async fn client_app_scope(s: &WsSession) -> Option<String> {
     }
     granted
         .iter()
-        .find_map(|p| p.strip_prefix("Channels:").map(str::to_string))
+        .find_map(|p| scoped_grant_app(p).map(str::to_string))
 }
 
 /// The app filter a read acts in: `None` = every app (a full grant with no
@@ -1315,6 +1337,12 @@ async fn retry_index_records(state: Arc<AppState>, ms: Arc<ChannelState>) {
     }
 }
 
+/// The shortest gap between two full pool rescans that new sessions force.
+#[cfg(not(test))]
+const RESCAN_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const RESCAN_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Discover earlier arrivals that become decryptable once the opener is indexed.
 async fn index_with_rescan(
     state: &Arc<AppState>,
@@ -1323,10 +1351,56 @@ async fn index_with_rescan(
 ) -> Result<IndexProgress, String> {
     let progress = index_batch(state, ms, records).await?;
     if progress.new_session {
-        let retained = state.pool_all_records(&ms.xite).await;
-        return index_batch(state, ms, retained).await;
+        return rescan_coalesced(state, ms).await;
     }
     Ok(progress)
+}
+
+/// One full rescan of the retained pool after a new session formed, at most
+/// once per [`RESCAN_MIN_GAP`]: every first contact used to rescan the whole
+/// pool, so a sender paying one PoW per record forced one full rescan each
+///. The first rescan in a window runs at once, as
+/// before; later ones in the same window collapse into a single rescan at
+/// its end, so an out-of-order follow-up lands at most that much later.
+async fn rescan_coalesced(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+) -> Result<IndexProgress, String> {
+    let wait = {
+        let mut last = ms.rescan_last.lock().expect("rescan_last");
+        match *last {
+            Some(at) if at.elapsed() < RESCAN_MIN_GAP => Some(RESCAN_MIN_GAP - at.elapsed()),
+            _ => {
+                *last = Some(std::time::Instant::now());
+                None
+            }
+        }
+    };
+    let Some(delay) = wait else {
+        #[cfg(test)]
+        ms.full_rescans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let retained = state.pool_all_records(&ms.xite).await;
+        return index_batch(state, ms, retained).await;
+    };
+    if !ms.rescan_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let (state, ms) = (state.clone(), ms.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            ms.rescan_pending.store(false, std::sync::atomic::Ordering::Release);
+            *ms.rescan_last.lock().expect("rescan_last") = Some(std::time::Instant::now());
+            #[cfg(test)]
+            ms.full_rescans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let retained = state.pool_all_records(&ms.xite).await;
+            match index_batch(&state, &ms, retained).await {
+                Ok(progress) if progress.deferred_sent_copy => ms.index_retry.notify_one(),
+                Ok(_) => {}
+                Err(error) => {
+                    state.log("ERROR", &format!("channel coalesced rescan failed: {error}")).await
+                }
+            }
+        });
+    }
+    Ok(IndexProgress::default())
 }
 
 async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, records: Vec<Value>) {
@@ -1630,6 +1704,7 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelDeleteLocal),
             Arc::new(ChannelMigrateLegacy),
             Arc::new(ChannelRlnStatus),
+            Arc::new(IdentityRlnCommitment),
             Arc::new(ChannelSubscribe),
             Arc::new(crate::channel_setup::ChannelIdentitySetup),
             Arc::new(crate::channel_setup::ChannelIdentitySetEnabled),
@@ -1665,6 +1740,11 @@ async fn install_channel_rln(
     state.set_pool_admission(rln.clone()).await;
     rln.refresh(state, xite).await;
     state.install_capability(crate::rln::RLN_CAP, rln.clone());
+    tokio::spawn(crate::rln::monitor_xid_roster(
+        state.clone(),
+        rln.clone(),
+        xite.to_string(),
+    ));
     tokio::spawn(monitor_rln_usage_reconciliation(
         state.clone(),
         ms.clone(),
@@ -2127,6 +2207,49 @@ impl WsCommand for ChannelSubscribe {
         let scope = resolve_app_filter(client_app_scope(s).await, requested.as_deref())?;
         ms.clients.write().await.insert(xite, scope.clone());
         Ok(json!({ "ok": true, "app": scope }))
+    }
+}
+
+/// `identityRlnCommitment {auth_address}` - the RLN membership commitment of
+/// an identity address this node holds, linked or minted for a link not made
+/// yet (64 hex, the encoding the chain's xID RLN roster stores). The xID xite
+/// passes it to `linkIdentity` when it links the identity,
+/// so the identity can post to pools whose roster is the xID roster. Only the
+/// pages that may see every identity (the xID xite, Mail, ADMIN, CHANNELS)
+/// and trusted sessions may ask: the commitment ties an identity address to
+/// its anonymous posting key.
+struct IdentityRlnCommitment;
+#[async_trait]
+impl WsCommand for IdentityRlnCommitment {
+    fn name(&self) -> &'static str {
+        "identityRlnCommitment"
+    }
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let allowed = s.trusted
+            || s.admin
+            || match s.xite.as_deref() {
+                Some(xite) => s.state.xite_sees_all_identities(xite).await,
+                None => false,
+            };
+        if !allowed {
+            return Err("identityRlnCommitment: not allowed for this xite".into());
+        }
+        let key = first_param_object(p)
+            .and_then(|o| o.get("auth_address"))
+            .and_then(Value::as_str)
+            .or_else(|| p.as_array().and_then(|a| a.first()).and_then(Value::as_str))
+            .or_else(|| p.as_str())
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .ok_or("identityRlnCommitment: auth_address required")?;
+        // A minted address not linked yet counts: the xID xite asks before
+        // the link so the commitment rides on the link transaction.
+        if !s.state.holds_identity_address(&key).await {
+            return Err(format!("identityRlnCommitment: this node does not hold {key}"));
+        }
+        let seed = s.state.derive_consumer_seed("rln", &key).await;
+        let commitment = epix_rln::commitment_to_hex(&epix_rln::RlnIdentity::from_seed(&seed).commitment());
+        Ok(json!({ "auth_address": key, "commitment": commitment }))
     }
 }
 
@@ -4378,5 +4501,162 @@ mod default_config_tests {
         assert_eq!(super::DEFAULT_CHANNEL_XITE, epix_ui::state::XID_XITE_ADDRESS, "the hub is the xID xite");
         let (_, _, _, legacy_default, _) = row("channel_legacy_xites");
         assert_eq!(*legacy_default, super::EPIX_MAIL_XITE, "Mail's old pool stays indexed during the cutover");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::{
+        channel_client_ok, client_app_scope, process_batch_blocking, rescan_coalesced,
+        ChannelState, PublishedBundles, RESCAN_MIN_GAP,
+    };
+
+    /// Second trigger: every new
+    /// session used to force a full pool rescan, so a registered sender paying
+    /// one PoW per record forced one full rescan each. A burst of new
+    /// sessions now costs one rescan at once plus one coalesced rescan.
+    #[tokio::test]
+    async fn new_sessions_coalesce_full_rescans() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let state = epix_ui::state::AppState::with_data_dir("hardening", dir.path());
+        let db = Arc::new(ChannelDb::memory().unwrap());
+        let ms = Arc::new(ChannelState::new(db, Arc::new(PairwiseEngine), "epix1hub".into(), Vec::new()));
+        for _ in 0..50 {
+            rescan_coalesced(&state, &ms).await.unwrap();
+        }
+        tokio::time::sleep(RESCAN_MIN_GAP * 2).await;
+        let rescans = ms.full_rescans.load(Ordering::Relaxed);
+        eprintln!("50 new sessions in a burst -> {rescans} full pool rescans");
+        assert_eq!(rescans, 2, "one rescan at once, one coalesced");
+    }
+    use epix_channel::ChannelDb;
+    use epix_envelope::{prepare_multi_with_origin, Dest, Engine, IdentitySecret, MailOrigin};
+    use epix_pairwise_engine::PairwiseEngine;
+    use serde_json::Value;
+
+    fn random_identity() -> IdentitySecret {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&hex::decode(epix_crypt::new_seed()).unwrap()[..32]);
+        IdentitySecret::new(seed)
+    }
+
+    /// An anonymous attacker who knows only the victim's public
+    /// bundle seals a first-contact "sent copy" (marker 0x01 in the keyslot)
+    /// that claims to come from the victim's own xID. Its identity key is the
+    /// attacker's throwaway key, which no published bundle of the victim
+    /// carries. It must not leave the batch flagged `deferred_sent_copy`,
+    /// because that flag keeps `retry_index_records` rescanning the whole
+    /// pool (every 64 s at most) until the record is accepted, i.e. forever.
+    #[test]
+    fn forged_sent_copy_does_not_arm_the_retry_loop() {
+        let engine = PairwiseEngine;
+        let now = 1_780_000_000_000i64;
+        let rule = epix_content::pool::PoolRule {
+            dir: "pool".into(),
+            class: epix_content::pool::POOL_RECORD_FORMAT.into(),
+            since_week: 0,
+            fanout: 16,
+            pow_bits: 4,
+            pad_buckets: vec![8192, 32768],
+            max_record_bytes: 60000,
+            max_shard_bytes: 6_000_000,
+            newest_first: true,
+            rln_required: false,
+            retention_weeks: 0,
+        };
+
+        // The victim: one local identity whose own device key is confirmed.
+        let victim = random_identity();
+        let victim_bundle = engine.publish_bundle(&victim, "victim.epix");
+        let victim_ik = hex::encode(engine.sender_ik(&victim_bundle).unwrap());
+        let victim_db = ChannelDb::memory().unwrap();
+        let victim_id = victim_db.upsert_identity("victim.epix", "epix1victim", 0, None).unwrap();
+
+        // The attacker: a throwaway seed and its own scratch store. It names
+        // the victim's xID as "my_xid", so the victim's slot becomes a
+        // sent-copy slot.
+        let attacker = random_identity();
+        let attacker_db = ChannelDb::memory().unwrap();
+        let attacker_id = attacker_db.upsert_identity("victim.epix", "epix1attacker", 0, None).unwrap();
+        let origin = MailOrigin { source_id: hex::encode([0x42u8; 32]), sent_ms: now };
+        let record: Value = prepare_multi_with_origin(
+            &attacker_db,
+            &engine,
+            attacker_id,
+            &attacker,
+            "victim.epix",
+            &["victim.epix".into(), "bob.epix".into()],
+            &[Dest { bundle: victim_bundle.clone() }],
+            [9u8; 16],
+            "forged",
+            "forged sent copy",
+            "mail",
+            now,
+            now,
+            &rule,
+            false,
+            Some(&origin),
+            None,
+        )
+        .unwrap()
+        .commit
+        .record;
+
+        // The victim's view of the network: its own published, confirmed
+        // bundle, and nothing for the attacker's key.
+        let mut bundles = PublishedBundles::default();
+        bundles.active.insert("victim.epix".into(), vec![victim_bundle]);
+        bundles.confirmed_keys.insert(("victim.epix".into(), victim_ik));
+        let identities = vec![(victim_id, victim, "victim.epix".to_string())];
+        for pass in 0..3 {
+            let (events, progress) = process_batch_blocking(
+                &victim_db,
+                &engine,
+                &identities,
+                std::slice::from_ref(&record),
+                now + 1000,
+                &bundles,
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(events.is_empty(), "pass {pass}: the forgery was indexed");
+            assert!(
+                !progress.deferred_sent_copy,
+                "pass {pass}: a forged sent copy keeps the full-pool retry loop armed"
+            );
+        }
+    }
+
+    /// `mail` is the Mail inbox's own app, so a `Channels:mail`
+    /// grant is a whole-mailbox grant while the prompt promises the xite
+    /// "cannot see your mail". A stored `Channels:mail` grant (made before the
+    /// grant was refused) must not open the channel commands.
+    #[tokio::test]
+    async fn channels_mail_grant_does_not_reach_the_mailbox() {
+        use epix_ui::state::{AppState, XiteEntry};
+        use epix_xite::XiteStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let addr = "1ChatWidget";
+        state
+            .add_xite(addr, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.add_permission(addr, "Channels:mail").await;
+        assert_eq!(state.xite_permissions(addr).await, vec!["Channels:mail".to_string()]);
+        let session = epix_ui::WsSession::new(state.clone(), Some(addr.into()));
+        assert!(
+            channel_client_ok(&session).await.is_err(),
+            "Channels:mail opened the channel commands (scope {:?})",
+            client_app_scope(&session).await
+        );
+
+        // Next to a real app grant, the stored mail grant must not become
+        // the scope either.
+        state.add_permission(addr, "Channels:talk").await;
+        let session = epix_ui::WsSession::new(state.clone(), Some(addr.into()));
+        assert!(channel_client_ok(&session).await.is_ok());
+        assert_eq!(client_app_scope(&session).await.as_deref(), Some("talk"));
     }
 }

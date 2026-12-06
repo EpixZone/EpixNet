@@ -14,6 +14,17 @@
 //! consecutive blocks ([`combine_beacons`]) raises the bar for manipulation to
 //! "every proposer across the whole range colludes".
 //!
+//! With client-side finality verification on (the node's default once a pin
+//! is installed), every beacon is checked against the validators' signed vote
+//! extensions ([`crate::beacon_attest`]): beacon `h` must be the value more
+//! than 2/3 of the pinned voting power signed in the extensions block `h + 2`
+//! carries, or the command fails. Heights the chain attested before it carried
+//! beacons come back with `verified: false`. [`Vrf::latest_beacon`] takes the
+//! head from the CometBFT endpoint, so it also requires the signed block time
+//! to be within the finality clock skew of now: an endpoint can pick among the
+//! beacons of that window only. With verification off, the REST answer is
+//! returned after shape checks only (docs/vrf-verification.md).
+//!
 //! [`derive_random`] and [`combine_beacons`] are pure and match the Python
 //! implementation byte-for-byte - the encoding (the beacon **hex string** is
 //! hashed as UTF-8 bytes, not decoded; the index as its decimal ASCII) is the
@@ -36,6 +47,8 @@ pub struct Beacon {
     pub beacon: String,
     pub proposer: String,
     pub timestamp: u64,
+    /// Whether validators' signed vote extensions proved `beacon`.
+    pub verified: bool,
 }
 
 /// Derive `count` deterministic 32-byte hex random values from a beacon + seed.
@@ -74,6 +87,7 @@ pub struct Vrf {
     /// [`crate::rotate_endpoints`]).
     rpc_urls: Vec<String>,
     preferred: std::sync::atomic::AtomicUsize,
+    cmt_preferred: std::sync::atomic::AtomicUsize,
     beacons: RwLock<HashMap<u64, (Beacon, Instant)>>,
     latest: RwLock<Option<(Beacon, Instant)>>,
 }
@@ -95,6 +109,7 @@ impl Vrf {
             client: RwLock::new(client),
             rpc_urls,
             preferred: std::sync::atomic::AtomicUsize::new(0),
+            cmt_preferred: std::sync::atomic::AtomicUsize::new(0),
             beacons: RwLock::new(HashMap::new()),
             latest: RwLock::new(None),
         }
@@ -130,11 +145,36 @@ impl Vrf {
             .get("beacon")
             .filter(|b| !b.is_null())
             .ok_or_else(|| ChainError::NotFound(format!("beacon {height}")))?;
+        // Input hygiene only: the answer must be the beacon asked for and
+        // shaped like one (the chain stores SHA-256 hex). This does NOT make
+        // the value verified: a hostile endpoint can still serve a
+        // well-formed beacon of its choosing (docs/vrf-verification.md).
+        if num_field(bd, "height") != Some(height) {
+            return Err(ChainError::Malformed(format!(
+                "beacon answer is not for height {height}"
+            )));
+        }
+        let value = str_or_empty(bd, "beacon");
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ChainError::Malformed(format!(
+                "beacon {height} is not a 32-byte hex digest"
+            )));
+        }
+        let verified = match self.attest(height).await? {
+            Some(attested) if attested.beacon == value => true,
+            Some(_) => {
+                return Err(ChainError::Malformed(format!(
+                    "beacon {height} differs from the one the validators signed"
+                )))
+            }
+            None => false,
+        };
         let beacon = Beacon {
-            height: num_field(bd, "height").unwrap_or(height),
-            beacon: str_or_empty(bd, "beacon"),
+            height,
+            beacon: value,
             proposer: str_or_empty(bd, "proposer"),
             timestamp: num_field(bd, "timestamp").unwrap_or(0),
+            verified,
         };
         self.beacons
             .write()
@@ -150,6 +190,11 @@ impl Vrf {
             if at.elapsed() < LATEST_TTL {
                 return Ok(b.clone());
             }
+        }
+        if crate::verify_finality_enabled() {
+            let beacon = self.latest_attested_beacon().await?;
+            *self.latest.write().await = Some((beacon.clone(), Instant::now()));
+            return Ok(beacon);
         }
         let block = self
             .get_json("/cosmos/base/tendermint/v1beta1/blocks/latest")
@@ -170,7 +215,9 @@ impl Vrf {
 
     /// A combined beacon over `blocks` consecutive blocks ending at
     /// `end_height` - every proposer in the range contributes entropy.
-    pub async fn multi_block_beacon(&self, end_height: u64, blocks: u64) -> Result<String> {
+    /// The combined beacon of `blocks` heights ending at `end_height`, and
+    /// whether every one of them was verified.
+    pub async fn multi_block_beacon(&self, end_height: u64, blocks: u64) -> Result<(String, bool)> {
         if !(1..=256).contains(&blocks) {
             return Err(ChainError::Malformed("blocks must be between 1 and 256".into()));
         }
@@ -179,18 +226,121 @@ impl Vrf {
         }
         let start = end_height - blocks + 1;
         let mut hexes = Vec::with_capacity(blocks as usize);
+        let mut verified = true;
         for height in start..=end_height {
             let b = self.beacon(height).await?;
             if b.beacon.is_empty() {
                 return Err(ChainError::NotFound(format!("beacon {height}")));
             }
+            verified &= b.verified;
             hexes.push(b.beacon);
         }
-        Ok(combine_beacons(&hexes))
+        Ok((combine_beacons(&hexes), verified))
     }
 
     /// GET `path` (endpoint-relative, starting with `/`) as JSON, rotating
     /// across the configured endpoints on failure.
+    /// In verified mode, the beacon of `height` as the validators signed it
+    /// (`Some`), or `None` when the chain did not attest beacons at that
+    /// height. Fails closed on anything else. `None` without a check when
+    /// verification is off.
+    async fn attest(&self, height: u64) -> Result<Option<crate::beacon_attest::AttestedBeacon>> {
+        if !crate::verify_finality_enabled() {
+            return Ok(None);
+        }
+        Ok(match self.attestation(height).await? {
+            crate::beacon_attest::BeaconAttestation::Attested(b) => Some(b),
+            crate::beacon_attest::BeaconAttestation::NotCarried { .. } => None,
+        })
+    }
+
+    /// Verify beacon `height` from the vote extensions block `height + 2`
+    /// carries, against the pinned validator set.
+    async fn attestation(&self, height: u64) -> Result<crate::beacon_attest::BeaconAttestation> {
+        let pinned = crate::pinned_validators().ok_or_else(|| {
+            ChainError::FinalityUnverified("no pinned validator set to verify the beacon".into())
+        })?;
+        let block_height = height
+            .checked_add(2)
+            .ok_or_else(|| ChainError::Malformed("height overflow".into()))?;
+        let block = self
+            .get_cmt_json(&format!("/block?height={block_height}"))
+            .await?;
+        let tx0 = block
+            .pointer("/result/block/data/txs/0")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ChainError::FinalityUnverified(format!(
+                    "block {block_height} is not available yet to prove beacon {height}"
+                ))
+            })?;
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(tx0.trim())
+            .map_err(|_| ChainError::Malformed(format!("block {block_height} tx[0] is not base64")))?;
+        let commit = crate::beacon_attest::parse_extended_commit(&bytes).ok_or_else(|| {
+            ChainError::Malformed(format!("block {block_height} tx[0] is not vote extensions"))
+        })?;
+        let (skew, ws_period, min_power_bps) = crate::finality_policy();
+        crate::beacon_attest::verify_beacon_attestation(
+            &commit,
+            height,
+            &pinned,
+            crate::now_unix(),
+            ws_period,
+            skew,
+            min_power_bps,
+        )
+        .map_err(|e| ChainError::FinalityUnverified(format!("beacon {height}: {e}")))
+    }
+
+    /// Verified-mode latest beacon: the head comes from the CometBFT endpoint,
+    /// so the signed block time must be within the clock skew of now.
+    async fn latest_attested_beacon(&self) -> Result<Beacon> {
+        let status = self.get_cmt_json("/status").await?;
+        let head = status
+            .pointer("/result/sync_info/latest_block_height")
+            .and_then(value_u64)
+            .ok_or_else(|| ChainError::Malformed("no latest block height".into()))?;
+        if head < 3 {
+            return Err(ChainError::NotFound("no beacon produced yet".into()));
+        }
+        let height = head - 2;
+        let (skew, _, _) = crate::finality_policy();
+        let signed_time = match self.attestation(height).await? {
+            crate::beacon_attest::BeaconAttestation::Attested(b) => b.signed_block_time,
+            crate::beacon_attest::BeaconAttestation::NotCarried { signed_block_time } => signed_block_time,
+        };
+        if crate::now_unix().saturating_sub(signed_time).saturating_abs() > skew {
+            return Err(ChainError::FinalityUnverified(format!(
+                "the latest beacon the endpoint offered (height {height}) is not recent"
+            )));
+        }
+        self.beacon(height).await
+    }
+
+    /// GET a CometBFT RPC path, rotating across [`crate::cmt_rpc_urls`].
+    async fn get_cmt_json(&self, path: &str) -> Result<Value> {
+        crate::chain_egress_ok()?;
+        let client = self.client().await?;
+        let urls = crate::cmt_rpc_urls();
+        crate::rotate_endpoints(&urls, &self.cmt_preferred, |base| {
+            let client = client.clone();
+            let url = format!("{base}{path}");
+            async move {
+                client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(crate::endpoint_request_error)?
+                    .json::<Value>()
+                    .await
+                    .map_err(crate::endpoint_request_error)
+            }
+        })
+        .await
+    }
+
     async fn get_json(&self, path: &str) -> Result<Value> {
         // Refuse to egress over clearnet before Tor is ready in Always mode.
         // Local policy, not an endpoint fault: checked once, outside rotation.
@@ -204,10 +354,10 @@ impl Vrf {
                     .get(url)
                     .send()
                     .await
-                    .map_err(|e| ChainError::Rpc(e.to_string()))?
+                    .map_err(crate::endpoint_request_error)?
                     .json::<Value>()
                     .await
-                    .map_err(|e| ChainError::Rpc(e.to_string()))
+                    .map_err(crate::endpoint_request_error)
             }
         })
         .await
@@ -252,5 +402,73 @@ mod tests {
             combine_beacons(&["aa11", "bb22", "cc33"]),
             "378d594d7bb48098fcf2c87a56e85e5f9f5b3b91b39e6898c1bbfff2b041a40d"
         );
+    }
+
+    /// A chain REST endpoint stand-in that answers one request with `body`.
+    fn endpoint(body: String) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        url
+    }
+
+    // Input hygiene: an answer that is not the beacon the node
+    // asked for, or is not a beacon at all, must be refused rather than
+    // handed to a xite as randomness.
+    #[tokio::test]
+    async fn beacon_answer_must_match_the_request() {
+        let _route_guard = crate::chain_route_test_guard().await;
+        let genuine = "5d0a6b1c2e3f405162738495a6b7c8d9eaf0b1c2d3e4f5061728394a5b6c7d8e";
+        let refused = [
+            // A different height than the one requested.
+            format!(r#"{{"beacon":{{"height":"7","beacon":"{genuine}","proposer":"x","timestamp":"1"}}}}"#),
+            // Not a 32-byte hex digest.
+            r#"{"beacon":{"height":"424242","beacon":"deadbeef","proposer":"x","timestamp":"1"}}"#.to_string(),
+            // No beacon value at all: derived randomness would be a function of the seed alone.
+            r#"{"beacon":{}}"#.to_string(),
+            // No height, so nothing binds the value to the requested block.
+            format!(r#"{{"beacon":{{"beacon":"{genuine}","proposer":"x","timestamp":"1"}}}}"#),
+        ];
+        let mut accepted = Vec::new();
+        for body in refused {
+            let vrf = Vrf::new(endpoint(body.clone()));
+            if let Ok(beacon) = vrf.beacon(424242).await {
+                accepted.push(format!("{body} -> {beacon:?}"));
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "answers accepted as beacon 424242:\n{}",
+            accepted.join("\n")
+        );
+
+        // The well-formed answer the chain really gives still works.
+        let vrf = Vrf::new(endpoint(format!(
+            r#"{{"beacon":{{"height":"424242","beacon":"{genuine}","proposer":"epixvalcons1x","timestamp":"1700000000"}}}}"#
+        )));
+        let beacon = vrf.beacon(424242).await.unwrap();
+        assert_eq!(beacon.height, 424242);
+        assert_eq!(beacon.beacon, genuine);
+        assert_eq!(beacon.proposer, "epixvalcons1x");
+        assert_eq!(beacon.timestamp, 1_700_000_000);
     }
 }

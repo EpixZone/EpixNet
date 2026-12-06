@@ -241,8 +241,29 @@ pub struct Unpacked {
     pub body_ct: Vec<u8>,
 }
 
+/// Bytes of `ct` before the shared body: the tags, the keyslots and `body_len`.
+const CT_HEADER_LEN: usize = SLOTS * TAG_LEN + SLOTS * KEYSLOT_LEN + 4;
+
+/// The AEAD tag the shared body ciphertext carries.
+const BODY_AEAD_TAG: usize = 16;
+
+/// Fill the shared body's plaintext with trailing JSON whitespace so its
+/// ciphertext exactly fills the record's pad bucket. The cleartext `body_len`
+/// then depends on the bucket alone, not on the message length, so it no
+/// longer links the chunks of one send or a re-sealed sent copy to its
+/// original. JSON decoders ignore trailing whitespace, so every node, also one
+/// that predates this, reads the same fields. Left unpadded when no bucket fits
+/// (`pack_ct` refuses that record anyway).
+fn pad_body_plain(mut plain: Vec<u8>, buckets: &[usize]) -> Vec<u8> {
+    let need = CT_HEADER_LEN + plain.len() + BODY_AEAD_TAG;
+    if let Some(bucket) = buckets.iter().copied().filter(|&b| b >= need).min() {
+        plain.resize(plain.len() + (bucket - need), b' ');
+    }
+    plain
+}
+
 fn pack_ct(tags: &[[u8; 32]], keyslots: &[Vec<u8>], body_ct: &[u8], buckets: &[usize]) -> Result<Vec<u8>> {
-    let header = SLOTS * TAG_LEN + SLOTS * KEYSLOT_LEN + 4;
+    let header = CT_HEADER_LEN;
     let need = header + body_ct.len();
     let bucket = buckets.iter().copied().filter(|&b| b >= need).min().ok_or_else(|| {
         Error::Protocol(format!("multislot ct {need}B exceeds all pad buckets"))
@@ -386,7 +407,10 @@ pub fn prepare_multi_with_origin<E: Engine + ?Sized, S: EnvelopeStore>(
         return Err(Error::Protocol("sent copies require authenticated Mail channels".into()));
     }
     let sent_ms = mail_origin.map_or(now_ms, |origin| origin.sent_ms);
-    let body_plain = encode_body_plain(my_xid, members, subject, body, sent_ms, app);
+    let body_plain = pad_body_plain(
+        encode_body_plain(my_xid, members, subject, body, sent_ms, app),
+        &rule.pad_buckets,
+    );
     let body_ct = seal_body(&k_msg, &body_plain);
     let ks_plain = keyslot_plain(&k_msg, &body_ct);
     let sibling_slot = mail_origin
@@ -1096,6 +1120,56 @@ mod tests {
         assert!(matches!(err, Error::Protocol(message) if message.contains("destination 1")));
         assert_eq!(store.session_lookups.load(Ordering::SeqCst), 0);
         assert_eq!(store.outbound_commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// The 4-byte `body_len` sits in cleartext at offset
+    /// SLOTS*32 + SLOTS*512 of the public `ct`. It must not reveal the exact
+    /// plaintext length, or the bucket padding hides nothing and records of one
+    /// send (or a re-sealed sent-history copy) link by equal lengths.
+    #[test]
+    fn body_len_does_not_reveal_message_length() {
+        let engine = crate::engine::FakeEngine;
+        let send = |body: &str| {
+            let dests = vec![Dest {
+                bundle: engine.publish_bundle(&IdentitySecret::new([2u8; 32]), "bob.epix"),
+            }];
+            send_multi(
+                &TrackingStore::default(),
+                &engine,
+                1,
+                &IdentitySecret::new([1u8; 32]),
+                "alice.epix",
+                &["alice.epix".into(), "bob.epix".into()],
+                &dests,
+                [7u8; 16],
+                "subject",
+                body,
+                1_780_000_000_000,
+                &test_rule(),
+                true,
+            )
+            .unwrap()
+            .record
+        };
+        let body_len_of = |record: &Value| {
+            let ct = b64d(record["ct"].as_str().unwrap()).unwrap();
+            let off = SLOTS * TAG_LEN + SLOTS * KEYSLOT_LEN;
+            assert_eq!(off, 4352);
+            u32::from_be_bytes(ct[off..off + 4].try_into().unwrap()) as usize
+        };
+        let (short, long) = (send("body"), send("body!"));
+        assert_eq!(
+            body_len_of(&short),
+            body_len_of(&long),
+            "the public body_len differs with the plaintext length"
+        );
+        // Whatever fills the body must still read as the same message on a
+        // node that predates the fix: trailing JSON whitespace is accepted by
+        // the unchanged decoder.
+        let mut padded = encode_body_plain("alice.epix", &[], "s", "b", 1, "mail");
+        padded.extend_from_slice(&[b' '; 100]);
+        let decoded = decode_body_plain(&padded).expect("padded body decodes");
+        assert_eq!((decoded.body.as_str(), decoded.app.as_str()), ("b", "mail"));
     }
 
     #[test]

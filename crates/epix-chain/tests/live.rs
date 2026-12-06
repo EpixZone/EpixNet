@@ -83,7 +83,7 @@ async fn vrf_beacon_and_derivation() {
     assert_ne!(a[0], derive_random(&latest.beacon, "different-seed", 1)[0]);
 
     // A multi-block beacon over a small range combines proposer entropy.
-    let combined = vrf
+    let (combined, _verified) = vrf
         .multi_block_beacon(latest.height, 3)
         .await
         .expect("multi-block beacon");

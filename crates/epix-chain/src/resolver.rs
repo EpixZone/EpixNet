@@ -244,6 +244,9 @@ impl XidResolver {
         tld: &str,
         use_snapshot_cache: bool,
     ) -> Result<(DomainSnapshot, Option<(u64, String)>)> {
+        if !lookup_name_is_valid(name, tld) {
+            return Err(ChainError::Malformed("invalid xID name".into()));
+        }
         let key = format!("{name}.{tld}");
         if let Some(cached) = self.cached_snapshot(&key, use_snapshot_cache).await {
             return Ok(cached);
@@ -485,7 +488,89 @@ impl XidResolver {
     /// and failover as forward resolves. It only names a candidate domain;
     /// callers must confirm it with a forward resolve.
     pub(crate) async fn reverse_identity_record(&self, address: &str) -> Result<Value> {
+        if !lookup_address_is_valid(address) {
+            return Err(ChainError::Malformed("invalid identity address".into()));
+        }
         self.get_json(&format!("/xid/v1/reverse_identity/{address}")).await
+    }
+
+    /// The chain's RLN roster (`/xid/v1/rln_roster`), with every entry
+    /// checked against its name's proven leaf: the entry counts only if the
+    /// leaf holds an active identity at that address carrying that exact
+    /// commitment. The endpoint can leave members out (they then cannot prove
+    /// on this node) but cannot add one. Returns the accepted commitments
+    /// sorted and deduplicated, and how many listed entries were refused.
+    /// Fails closed when a name cannot be resolved for any reason other than
+    /// not existing.
+    pub async fn rln_roster_verified(&self) -> Result<(Vec<String>, usize)> {
+        use std::collections::{BTreeMap, BTreeSet};
+        const MAX_PAGES: usize = 1_000;
+        let mut listed: Vec<(String, String, String, String)> = Vec::new();
+        let mut next_key: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let path = match &next_key {
+                Some(key) => format!(
+                    "/xid/v1/rln_roster?pagination.limit=1000&pagination.key={}",
+                    url_encode_query(key)
+                ),
+                None => "/xid/v1/rln_roster?pagination.limit=1000".to_string(),
+            };
+            let page = self.get_json(&path).await?;
+            for entry in roster_page_entries(&page)? {
+                let field = |k: &str| {
+                    entry.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+                };
+                listed.push((field("name"), field("tld"), field("address"), field("commitment")));
+            }
+            next_key = page
+                .pointer("/pagination/next_key")
+                .and_then(Value::as_str)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string);
+            if next_key.is_none() {
+                break;
+            }
+        }
+        if next_key.is_some() {
+            return Err(ChainError::Malformed("the RLN roster has too many pages".into()));
+        }
+        let mut by_name: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+        for (name, tld, address, commitment) in listed {
+            by_name.entry((name, tld)).or_default().push((address, commitment));
+        }
+        let mut accepted = BTreeSet::new();
+        let mut refused = 0usize;
+        for ((name, tld), entries) in by_name {
+            if !lookup_name_is_valid(&name, &tld) {
+                refused += entries.len();
+                continue;
+            }
+            // A name the chain does not have cannot hold a member (only a
+            // hostile endpoint lists one): refuse its entries rather than
+            // let it block every roster update. Other errors fail closed.
+            let snapshot = match self.resolve_fresh(&name, &tld).await {
+                Ok(snapshot) => snapshot,
+                Err(ChainError::NotFound(_)) => {
+                    refused += entries.len();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for (address, commitment) in entries {
+                let proven = snapshot.identities.iter().any(|identity| {
+                    identity.active
+                        && identity.address == address
+                        && !commitment.is_empty()
+                        && identity.rln_commitment == commitment
+                });
+                if proven {
+                    accepted.insert(commitment);
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        Ok((accepted.into_iter().collect(), refused))
     }
 
     /// GET `path` (endpoint-relative, starting with `/`) as JSON, rotating
@@ -504,14 +589,58 @@ impl XidResolver {
                     .get(url)
                     .send()
                     .await
-                    .map_err(|e| ChainError::Rpc(e.to_string()))?
+                    .map_err(crate::endpoint_request_error)?
                     .json::<Value>()
                     .await
-                    .map_err(|e| ChainError::Rpc(e.to_string()))
+                    .map_err(crate::endpoint_request_error)
             }
         })
         .await
     }
+}
+
+/// The entries of one `/xid/v1/rln_roster` page. A reply without an `entries`
+/// list is an error body (for example "Not Implemented" from a chain node
+/// that does not serve the roster), never an empty roster: taking it for one
+/// would replace a verified roster with nothing.
+fn roster_page_entries(page: &Value) -> Result<&[Value]> {
+    page.get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| ChainError::Malformed("the RLN roster reply lists no entries".into()))
+}
+
+/// Percent-encode a pagination key (base64 may hold `+`, `/` and `=`).
+fn url_encode_query(raw: &str) -> String {
+    raw.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Whether `name` and `tld` can be put in a request path. Checked BEFORE any
+/// I/O, because both reach here from page script (`xidResolve`): `/`, `?`,
+/// `#` or `%` would steer the request to another REST path, and a name past
+/// the URI length limit can never be sent. Deliberately looser than the
+/// chain's own rules (lowercase alphanumerics and hyphens, at most 64; a
+/// 2-16 letter TLD) so nothing the chain could hold is refused here.
+fn lookup_name_is_valid(name: &str, tld: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && (1..=16).contains(&tld.len())
+        && tld.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether an identity address can be put in a request path: bech32 and
+/// 0x-hex addresses are plain alphanumerics, well under 128 characters.
+fn lookup_address_is_valid(address: &str) -> bool {
+    (1..=128).contains(&address.len()) && address.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn snapshot_binding_current(binding: Option<&(u64, String)>, verification_enabled: bool) -> bool {
@@ -545,6 +674,11 @@ fn parse_domain(name: &str, tld: &str, domain: &Value) -> Result<DomainSnapshot>
                             .get("revoked_at_time")
                             .and_then(u64_value)
                             .unwrap_or(0),
+                        rln_commitment: id
+                            .get("rln_commitment")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                     })
                 })
                 .collect()
@@ -752,6 +886,21 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_reply_without_entries_is_not_an_empty_roster() {
+        // What a chain node answers before it serves the roster.
+        let not_implemented = serde_json::json!({"code": 12, "message": "Not Implemented", "details": []});
+        assert!(matches!(roster_page_entries(&not_implemented), Err(ChainError::Malformed(_))));
+        let wrong_type = serde_json::json!({"entries": null});
+        assert!(matches!(roster_page_entries(&wrong_type), Err(ChainError::Malformed(_))));
+
+        // A chain with no members yet answers an empty list.
+        let empty = serde_json::json!({"entries": [], "pagination": {"next_key": null, "total": "0"}});
+        assert!(roster_page_entries(&empty).unwrap().is_empty());
+        let one = serde_json::json!({"entries": [{"name": "a", "tld": "epix"}]});
+        assert_eq!(roster_page_entries(&one).unwrap().len(), 1);
+    }
+
+    #[test]
     fn legacy_snapshot_never_becomes_verified_at_height_zero() {
         assert!(snapshot_binding_current(None, false));
         assert!(!snapshot_binding_current(None, true));
@@ -803,5 +952,171 @@ mod tests {
 
         crate::set_chain_socks(None);
         crate::set_chain_require_tor(false);
+    }
+
+    /// A chain REST endpoint stand-in that answers every request with the
+    /// given status line and body and records each request line it receives.
+    fn recording_endpoint(
+        status: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                log.lock().unwrap().push(line);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    /// Puts the process-wide finality verification switch back on drop.
+    struct VerifyRestore(bool);
+
+    impl Drop for VerifyRestore {
+        fn drop(&mut self) {
+            crate::set_verify_finality(self.0);
+        }
+    }
+
+    // A lookup that can never be sent (a page-supplied name longer than
+    // the 65534-byte URI limit) must not record "every endpoint unreachable"
+    // and freeze every other xID lookup in the process for 30 s.
+    #[tokio::test]
+    async fn oversized_lookup_does_not_freeze_the_endpoints() {
+        let _route_guard = crate::chain_route_test_guard().await;
+        let (url, seen) = recording_endpoint(
+            "200 OK",
+            "application/json",
+            r#"{"name_record":null}"#,
+        );
+        let resolver = XidResolver::new(url);
+
+        let oversized = resolver.reverse_identity_record(&"a".repeat(70_000)).await;
+        assert!(oversized.is_err(), "an oversized lookup cannot succeed");
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent for it");
+
+        let probe = resolver.reverse_identity_record("epix1probe").await;
+        assert!(
+            probe.is_ok(),
+            "a normal lookup right after the oversized one was refused: {probe:?}; requests the endpoint saw: {:?}",
+            seen.lock().unwrap()
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    // The dotted-name path the xidResolve command takes (verification
+    // off, as with EPIX_XID_ALLOW_INSECURE_LEGACY or before it can matter).
+    #[tokio::test]
+    async fn oversized_name_does_not_freeze_forward_resolves() {
+        // Same lock order as the other tests: finality state, then route.
+        let _finality_guard = crate::finality_state_test_guard().await;
+        let _route_guard = crate::chain_route_test_guard().await;
+        let _restore = VerifyRestore(crate::verify_finality_enabled());
+        crate::set_verify_finality(false);
+        let (url, seen) = recording_endpoint(
+            "200 OK",
+            "application/json",
+            r#"{"name_record":null}"#,
+        );
+        let resolver = XidResolver::new(url);
+
+        assert!(resolver.resolve(&"a".repeat(70_000), "epix").await.is_err());
+        let probe = resolver.reverse_identity_record("epix1probe").await;
+        assert!(
+            probe.is_ok(),
+            "a lookup right after an oversized forward resolve was refused: {probe:?}; requests the endpoint saw: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    // The non-JSON variant: an endpoint (or the proxy in front of it)
+    // that ANSWERS with an HTML error page is up. It must not be recorded as
+    // unreachable, or one bad lookup freezes every other one for 30 s.
+    #[tokio::test]
+    async fn non_json_error_page_is_not_an_outage() {
+        let _route_guard = crate::chain_route_test_guard().await;
+        let (url, seen) = recording_endpoint(
+            "414 URI Too Long",
+            "text/html",
+            "<html><body>414 Request-URI Too Large</body></html>",
+        );
+        let resolver = XidResolver::new(url);
+
+        assert!(resolver.reverse_identity_record("epix1first").await.is_err());
+        let second = resolver.reverse_identity_record("epix1second").await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "the second lookup was not sent after the endpoint answered the first with an error page: {second:?}"
+        );
+    }
+
+    // Input hygiene: a page-supplied name or address must not be able
+    // to steer the request to another REST path or add a query string.
+    #[tokio::test]
+    async fn lookup_input_cannot_reach_another_rest_path() {
+        // Same lock order as the other tests: finality state, then route.
+        let _finality_guard = crate::finality_state_test_guard().await;
+        let _route_guard = crate::chain_route_test_guard().await;
+        let _restore = VerifyRestore(crate::verify_finality_enabled());
+        crate::set_verify_finality(false);
+        let (url, seen) = recording_endpoint(
+            "200 OK",
+            "application/json",
+            r#"{"name_record":null}"#,
+        );
+        let resolver = XidResolver::new(url);
+
+        let mut accepted = Vec::new();
+        for address in [
+            "../../../cosmos/bank/v1beta1/balances/epix1victim",
+            "epix1x?pagination.limit=1000000",
+            "epix1x#frag",
+            "epix1x%2f..",
+        ] {
+            if let Ok(answer) = resolver.reverse_identity_record(address).await {
+                accepted.push(format!("reverse {address} -> {answer}"));
+            }
+        }
+        for (name, tld) in [
+            ("../../../cosmos/bank/v1beta1/balances/epix1victim", "epix"),
+            ("alice?x=1", "epix"),
+            ("alice", "epix/../../x"),
+            ("", "epix"),
+        ] {
+            if let Ok(answer) = resolver.resolve(name, tld).await {
+                accepted.push(format!("resolve {name}.{tld} -> {answer:?}"));
+            }
+        }
+        assert!(
+            accepted.is_empty() && seen.lock().unwrap().is_empty(),
+            "lookups the page shaped were sent; answers {accepted:?}; requests the endpoint saw: {:?}",
+            seen.lock().unwrap()
+        );
     }
 }

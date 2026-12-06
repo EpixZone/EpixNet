@@ -57,7 +57,14 @@ pub enum MetaError {
     HashMismatch,
     #[error("torrent declares no files / zero length")]
     Empty,
+    #[error("piece layout does not match the content: {0}")]
+    BadLayout(&'static str),
 }
+
+/// The largest `piece length` accepted. A piece is fetched into one buffer
+/// of this size, and the value comes from whoever served the `.torrent`, so
+/// it must be bounded. Real torrents use 16 KiB to a few tens of MiB.
+const MAX_PIECE_LENGTH: u64 = 256 << 20;
 
 impl MetaInfo {
     /// Total number of pieces.
@@ -138,6 +145,9 @@ impl MetaInfo {
             .and_then(Value::as_int)
             .filter(|&n| n > 0)
             .ok_or(MetaError::Missing("piece length"))? as u64;
+        if piece_length > MAX_PIECE_LENGTH {
+            return Err(MetaError::BadLayout("piece length too large"));
+        }
 
         let pieces = info
             .get(b"pieces".as_slice())
@@ -158,12 +168,16 @@ impl MetaInfo {
         // Single-file (`length`) vs multi-file (`files`).
         let multi_file = info.get(b"length".as_slice()).and_then(Value::as_int).is_none();
         let files = if let Some(len) = info.get(b"length".as_slice()).and_then(Value::as_int) {
-            vec![FileEntry { path: vec![sanitize(&name)], length: len.max(0) as u64 }]
+            let length = u64::try_from(len).map_err(|_| MetaError::Missing("length"))?;
+            vec![FileEntry { path: vec![sanitize(&name)], length }]
         } else if let Some(list) = info.get(b"files".as_slice()).and_then(Value::as_list) {
             let mut out = Vec::new();
             for f in list {
-                let length =
-                    f.get("length").and_then(Value::as_int).ok_or(MetaError::Missing("length"))?;
+                let length = f
+                    .get("length")
+                    .and_then(Value::as_int)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or(MetaError::Missing("length"))?;
                 let path = f
                     .get("path")
                     .and_then(Value::as_list)
@@ -174,16 +188,24 @@ impl MetaInfo {
                 if path.is_empty() {
                     return Err(MetaError::Missing("path"));
                 }
-                out.push(FileEntry { path, length: length.max(0) as u64 });
+                out.push(FileEntry { path, length });
             }
             out
         } else {
             return Err(MetaError::Missing("length/files"));
         };
 
-        let total_length: u64 = files.iter().map(|f| f.length).sum();
+        let total_length = files
+            .iter()
+            .try_fold(0u64, |sum, f| sum.checked_add(f.length))
+            .ok_or(MetaError::BadLayout("file lengths overflow"))?;
         if total_length == 0 || piece_hashes.is_empty() {
             return Err(MetaError::Empty);
+        }
+        // Exactly one hash per piece of the content: piece sizes (and the
+        // buffers sized from them) then never exceed what the content holds.
+        if total_length.div_ceil(piece_length) != piece_hashes.len() as u64 {
+            return Err(MetaError::BadLayout("piece count does not match the length"));
         }
 
         Ok(MetaInfo { info_hash, name, piece_length, piece_hashes, files, total_length, multi_file })
@@ -353,5 +375,72 @@ mod tests {
         assert_eq!(mi.total_length, 30);
         assert_eq!(mi.files[1].path, vec!["_", "b.bin"]); // ".." sanitized
         assert_eq!(mi.primary_file().1.length, 20); // largest file
+    }
+
+    /// A single-file `.torrent` with the given `length`, `piece length` and
+    /// number of (dummy) piece hashes.
+    fn single_file(length: i64, piece_length: i64, hashes: usize) -> Vec<u8> {
+        let info = d(vec![
+            ("length", Value::Int(length)),
+            ("name", Value::Bytes(b"a".to_vec())),
+            ("piece length", Value::Int(piece_length)),
+            ("pieces", Value::Bytes(vec![b'A'; 20 * hashes])),
+        ]);
+        encode(&Value::Dict(BTreeMap::from([(b"info".to_vec(), info)])))
+    }
+
+    /// The engine sizes a buffer from `piece_size()`, so a
+    /// `.torrent` whose piece length has nothing to do with its content (a
+    /// 110-byte file: 1 MiB of data, two hashes, 2^62-byte pieces)
+    /// must be refused at parse time. Before the fix it parsed and the first
+    /// read asked the allocator for 4 EiB, which aborts the process.
+    #[test]
+    fn rejects_piece_geometry_that_does_not_match_the_content() {
+        let hostile = [
+            b"d4:infod6:lengthi1048576e4:name1:a12:piece lengthi4611686018427387904e6:pieces40:"
+                .as_slice(),
+            &[b'A'; 40],
+            b"ee",
+        ]
+        .concat();
+        assert_eq!(hostile, single_file(1 << 20, 1 << 62, 2));
+        let parsed = MetaInfo::parse(&hostile, None);
+        assert!(
+            parsed.is_err(),
+            "parsed, and piece 0 is {} bytes",
+            parsed.unwrap().piece_size(0)
+        );
+        // Consistent with itself but still not a buffer anyone may be made to
+        // allocate: 2^62 bytes of content in two 2^61-byte pieces.
+        assert!(MetaInfo::parse(&single_file(1 << 62, 1 << 61, 2), None).is_err());
+        // More hashes than the content has pieces, and fewer.
+        assert!(MetaInfo::parse(&single_file(6, 4, 3), None).is_err());
+        assert!(MetaInfo::parse(&single_file(6, 4, 1), None).is_err());
+        // A negative length is not zero bytes of content.
+        assert!(MetaInfo::parse(&single_file(-6, 4, 2), None).is_err());
+        // A real layout still parses: one short piece, and an exact multiple.
+        assert_eq!(MetaInfo::parse(&single_file(3, 16384, 1), None).unwrap().piece_size(0), 3);
+        assert_eq!(MetaInfo::parse(&single_file(8, 4, 2), None).unwrap().piece_size(1), 4);
+    }
+
+    /// File lengths that overflow when summed are refused
+    /// instead of wrapping (release) or panicking (debug).
+    #[test]
+    fn rejects_file_lengths_that_overflow() {
+        let file = |name: &[u8]| {
+            d(vec![
+                ("length", Value::Int(i64::MAX)),
+                ("path", Value::List(vec![Value::Bytes(name.to_vec())])),
+            ])
+        };
+        let info = d(vec![
+            ("files", Value::List(vec![file(b"a"), file(b"b"), file(b"c")])),
+            ("name", Value::Bytes(b"pack".to_vec())),
+            ("piece length", Value::Int(16384)),
+            ("pieces", Value::Bytes(vec![0u8; 40])),
+        ]);
+        let root = Value::Dict(BTreeMap::from([(b"info".to_vec(), info)]));
+        let parsed = std::panic::catch_unwind(|| MetaInfo::parse(&encode(&root), None).is_err());
+        assert_eq!(parsed.ok(), Some(true), "must be a parse error, not a panic or a wrapped sum");
     }
 }

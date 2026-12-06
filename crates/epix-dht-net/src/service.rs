@@ -97,10 +97,24 @@ fn drop_farthest(resp: &mut Response) -> bool {
 /// claimed port (the peer's listening port) but take the IP from where the
 /// request actually came from. Onion/mesh addresses pass through as claimed
 /// (there is nothing to infer).
+///
+/// Over an overlay link (onion, I2P, mesh) there is no source IP to take, so
+/// a clearnet claim cannot be checked: it keeps only its port, as the
+/// unspecified IP honest nodes claim anyway, which lookups never dial.
+/// Storing it as claimed let anyone reaching our onion service make DHT
+/// replies hand out an arbitrary third-party ip:port for any xite.
 fn rewrite_claimed_addr(claimed: PeerAddr, conn: &PeerAddr) -> PeerAddr {
     match (&claimed, conn) {
         (PeerAddr::Ip(claimed_sock), PeerAddr::Ip(conn_sock)) => {
             PeerAddr::Ip(std::net::SocketAddr::new(conn_sock.ip(), claimed_sock.port()))
+        }
+        (PeerAddr::Ip(claimed_sock), _) => {
+            let unspecified: std::net::IpAddr = if claimed_sock.is_ipv4() {
+                std::net::Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                std::net::Ipv6Addr::UNSPECIFIED.into()
+            };
+            PeerAddr::Ip(std::net::SocketAddr::new(unspecified, claimed_sock.port()))
         }
         _ => claimed,
     }
@@ -215,5 +229,94 @@ mod tests {
         let svc = DhtService::new(Arc::new(Node::new(epix_dht::NodeId::hash(b"local"))));
         let conn = PeerAddr::parse("203.0.113.9:54321").unwrap();
         assert!(svc.handle_edx(&conn, &[0xff, 0xff, 0xff]).is_err());
+    }
+
+    /// Resident set size of this process in KiB (Linux), for the report.
+    fn rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    /// A peer looping `Kad{Announce}` with a fresh key
+    /// each time must not grow the node's peer store without bound. This
+    /// drives the real wire entry point (`handle_edx`, what `Req::Kad` calls).
+    #[test]
+    fn announce_flood_of_fresh_keys_is_bounded() {
+        use epix_dht::NodeId;
+
+        let node = Arc::new(Node::new(NodeId::hash(b"local")));
+        let svc = DhtService::new(node.clone());
+        let conn = PeerAddr::parse("203.0.113.9:54321").unwrap();
+        let caller =
+            Contact::new(NodeId::hash(b"caller"), PeerAddr::parse("0.0.0.0:26552").unwrap());
+        let claim = PeerAddr::parse("0.0.0.0:26552").unwrap();
+        let before = rss_kib();
+        let mut sent = 0usize;
+        for i in 0u32..300_000 {
+            let key = NodeId::hash(format!("k{i}").as_bytes());
+            let payload = pc::encode_request(&caller, &Request::Announce(key, claim.clone()));
+            sent += payload.len();
+            svc.handle_edx(&conn, &payload).expect("answers");
+        }
+        let after = rss_kib();
+        eprintln!(
+            "sent {} announces ({} KiB of payload); store now holds {} entries; RSS {} -> {} KiB (+{} KiB)",
+            300_000,
+            sent / 1024,
+            node.stored_peers(),
+            before,
+            after,
+            after.saturating_sub(before)
+        );
+        assert!(
+            node.stored_peers() <= 65_536,
+            "a peer grew the store to {} entries with fresh-key announces",
+            node.stored_peers()
+        );
+    }
+
+    /// Over an overlay link (onion, I2P, mesh) the source
+    /// IP is unknown, so a clearnet IP claimed there cannot be checked. It
+    /// must not be stored as is: otherwise anyone reaching our onion service
+    /// can make DHT lookups hand out (and other nodes dial) an arbitrary
+    /// third-party ip:port for any xite.
+    #[test]
+    fn overlay_link_cannot_plant_a_third_party_ip() {
+        use epix_dht::NodeId;
+
+        let node = Arc::new(Node::new(NodeId::hash(b"local")));
+        let svc = DhtService::new(node.clone());
+        // What the onion accept loop passes as the peer before any Hello.
+        let onion_link = PeerAddr::Onion { host: String::new(), port: 0 };
+        let victim = PeerAddr::parse("198.51.100.7:443").unwrap();
+        let caller = Contact::new(NodeId::hash(b"attacker"), victim.clone());
+        let key = NodeId::hash(b"epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g");
+
+        let payload = pc::encode_request(&caller, &Request::Announce(key, victim.clone()));
+        let _ = svc.handle_edx(&onion_link, &payload);
+
+        // Any later GetPeers / FindNode caller (here a clearnet one).
+        let asker = PeerAddr::parse("203.0.113.9:54321").unwrap();
+        let me = Contact::new(NodeId::hash(b"asker"), PeerAddr::parse("0.0.0.0:26552").unwrap());
+        let payload = pc::encode_request(&me, &Request::GetPeers(key));
+        let reply = svc.handle_edx(&asker, &payload).expect("answers");
+        let (peers, nodes) = match pc::decode_response(&reply).expect("decodes").1 {
+            Response::Peers { peers, nodes } => (peers, nodes),
+            other => panic!("got {other:?}"),
+        };
+        assert!(
+            !peers.contains(&victim),
+            "an overlay peer registered {victim} as a host of the xite: {peers:?}"
+        );
+        assert!(
+            !nodes.iter().any(|c| c.addr == victim),
+            "an overlay peer registered {victim} as a routing contact: {nodes:?}"
+        );
     }
 }

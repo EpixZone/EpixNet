@@ -113,6 +113,12 @@ matches — can never be indexed. This is the one behavior change to the previou
 multi-device correctness and does not weaken spoof protection (a forgery is still
 never trusted).
 
+A first-contact **sent copy** (a keyslot carrying the sibling sent-copy marker)
+is the exception: it is retried on a backoff loop that rescans the whole pool,
+so it earns that only when its `ik_a` is a published bundle of the node's own
+xID that is still awaiting chain confirmation. A sent copy sealed under a key no
+own bundle carries is anyone's forgery and is left unprocessed like case (1).
+
 ## Residual / not done
 
 - **Shared-directory write convergence.** Two active devices both write into the

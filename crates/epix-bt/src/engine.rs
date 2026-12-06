@@ -35,6 +35,9 @@ const MAX_CHUNK: u64 = 4 * 1024 * 1024;
 /// to one fetch; different pieces rarely collide. Small and fixed.
 const FETCH_SHARDS: usize = 16;
 const TORRENT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The largest `.torrent` body read. Real ones are KiB to a few MiB (20 bytes
+/// per piece hash); the body comes from any URL a page names.
+const MAX_TORRENT_BYTES: usize = 16 << 20;
 const PIECE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
@@ -384,8 +387,15 @@ async fn fetch_metainfo(
     let client = http::client(TORRENT_TIMEOUT)?;
     let mut last: Option<EngineError> = None;
     for url in urls {
-        match client.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+        let target = match http::check_url(url) {
+            Ok(target) => target,
+            Err(e) => {
+                last = Some(e.into());
+                continue;
+            }
+        };
+        match client.get(target).send().await {
+            Ok(resp) if resp.status().is_success() => match read_torrent(resp).await {
                 Ok(body) => match MetaInfo::parse(&body, expected) {
                     Ok(meta) => {
                         let seeds = metainfo::webseeds_from_torrent(&body);
@@ -393,13 +403,21 @@ async fn fetch_metainfo(
                     }
                     Err(e) => last = Some(e.into()),
                 },
-                Err(e) => last = Some(HttpError::Request(e.to_string()).into()),
+                Err(e) => last = Some(e.into()),
             },
             Ok(resp) => last = Some(HttpError::Status(resp.status().as_u16()).into()),
             Err(e) => last = Some(HttpError::Request(e.to_string()).into()),
         }
     }
     Err(last.unwrap_or(EngineError::MetaFetchFailed))
+}
+
+/// A `.torrent` response body, refused past [`MAX_TORRENT_BYTES`].
+async fn read_torrent(resp: reqwest::Response) -> Result<Vec<u8>, HttpError> {
+    match http::read_window(resp, 0, MAX_TORRENT_BYTES).await? {
+        (body, false) => Ok(body),
+        (_, true) => Err(HttpError::TooLarge),
+    }
 }
 
 /// Push `s` onto `v` if not already present (small lists, order-preserving).
@@ -535,5 +553,174 @@ mod tests {
         }
         // Neither a magnet nor an http URL.
         assert!(matches!(resolve_source("ftp://nope"), Err(EngineError::UnsupportedSource)));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A throwaway HTTP/1.1 server on a loopback port. It counts the
+    /// connections it accepts and answers each request through `route`
+    /// (request path to status, extra header lines, body).
+    async fn http_server(
+        route: impl Fn(&str) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let route = Arc::new(route);
+        tokio::spawn({
+            let accepted = accepted.clone();
+            async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let route = route.clone();
+                    tokio::spawn(async move {
+                        let mut head = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut buf).await {
+                                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&head).into_owned();
+                        let path = head.split(' ').nth(1).unwrap_or("/");
+                        let (status, extra, body) = route(path);
+                        let mut out = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&body);
+                        let _ = sock.write_all(&out).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        });
+        (addr, accepted)
+    }
+
+    fn not_found() -> (u16, String, Vec<u8>) {
+        (404, String::new(), Vec::new())
+    }
+
+    /// A 110-byte `.torrent` (1 MiB of content,
+    /// two hashes, 2^62-byte pieces) handed to the engine exactly as
+    /// `/bt/stream?m=<url>` does. The request must fail with an error. Before
+    /// the fix the first read asked the allocator for 4 EiB ("memory
+    /// allocation of 4611686018427387904 bytes failed"), which aborts the
+    /// process, so this test took the whole test binary down with it.
+    #[tokio::test]
+    async fn engine_survives_a_torrent_with_an_absurd_piece_length() {
+        let torrent = [
+            b"d4:infod6:lengthi1048576e4:name1:a12:piece lengthi4611686018427387904e6:pieces40:"
+                .as_slice(),
+            &[b'A'; 40],
+            b"ee",
+        ]
+        .concat();
+        let (addr, accepted) = http_server(move |path| match path {
+            "/x.torrent" => (200, String::new(), torrent.clone()),
+            _ => not_found(),
+        })
+        .await;
+        http::allow_for_test(addr);
+        let cache = tempfile::tempdir().unwrap();
+        let engine = Engine::new(cache.path());
+        let served = engine.stream(&format!("http://{addr}/x.torrent"), None).await;
+        assert!(served.is_err(), "a torrent with 2^62-byte pieces was streamed");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "the .torrent was fetched, and nothing else");
+    }
+
+    /// A `.torrent` body is bounded. Before the fix the
+    /// engine buffered whatever the source sent, for up to a minute.
+    #[tokio::test]
+    async fn engine_refuses_an_oversized_torrent_body() {
+        let (addr, _accepted) = http_server(|_| (200, String::new(), vec![b'x'; 40 << 20])).await;
+        http::allow_for_test(addr);
+        let err = match fetch_metainfo(&[format!("http://{addr}/big.torrent")], None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a 40 MiB body parsed"),
+        };
+        // Read in full, the body fails as bencode ("unexpected byte 0x78").
+        assert!(err.contains("too large"), "a 40 MiB body was read in full before failing: {err}");
+    }
+
+    /// A page hands `/bt/stream` any URL it likes. The
+    /// node must not connect to its own loopback interface (or any other
+    /// non-public address) on that page's say-so, however the address is
+    /// spelled.
+    #[tokio::test]
+    async fn engine_does_not_fetch_a_torrent_from_loopback() {
+        let (addr, accepted) = http_server(|_| (200, String::new(), b"SECRET".to_vec())).await;
+        let port = addr.port();
+        let cache = tempfile::tempdir().unwrap();
+        let engine = Engine::new(cache.path());
+        for host in ["127.0.0.1", "localhost", "127.1", "2130706433", "0x7f.0.0.1", "[::ffff:127.0.0.1]"] {
+            let url = format!("http://{host}:{port}/secret");
+            let direct = engine.stream(&url, None).await;
+            assert!(direct.is_err(), "{url} streamed");
+            let magnet = format!(
+                "magnet:?xt=urn:btih:209c8226b299b308beaf2b9cd3fb49212dbd13ec&xs={}",
+                percent_encoding::utf8_percent_encode(&url, percent_encoding::NON_ALPHANUMERIC)
+            );
+            assert!(engine.stream(&magnet, None).await.is_err(), "{magnet} streamed");
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                0,
+                "the node connected to its own loopback service for {url}"
+            );
+        }
+    }
+
+    /// A `.torrent` the attacker serves
+    /// names an internal URL as its web seed (`url-list`), with 1-byte pieces
+    /// whose hashes are all SHA-1("S"). Before the fix the engine fetched the
+    /// internal resource and answered "yes, byte 0 is S" by serving it.
+    #[tokio::test]
+    async fn a_torrents_web_seed_cannot_point_at_loopback() {
+        use sha1::{Digest, Sha1};
+        let (internal, internal_hits) =
+            http_server(|_| (200, String::new(), b"SECRET".to_vec())).await;
+        let hash: [u8; 20] = Sha1::digest(b"S").into(); // NOSONAR - BitTorrent v1 piece hash
+        let seed = format!("http://{internal}/secret");
+        let mut torrent = b"d4:infod6:lengthi6e4:name1:a12:piece lengthi1e6:pieces120:".to_vec();
+        torrent.extend_from_slice(&hash.repeat(6));
+        torrent.extend_from_slice(format!("e8:url-list{}:{seed}e", seed.len()).as_bytes());
+        let (attacker, _) = http_server(move |path| match path {
+            "/t.torrent" => (200, String::new(), torrent.clone()),
+            _ => not_found(),
+        })
+        .await;
+        http::allow_for_test(attacker);
+        let cache = tempfile::tempdir().unwrap();
+        let engine = Engine::new(cache.path());
+        let served = engine.stream(&format!("http://{attacker}/t.torrent"), Some("bytes=0-0")).await;
+        assert!(
+            served.is_err(),
+            "the oracle answered: byte 0 of the internal resource is {:?}",
+            served.map(|s| String::from_utf8_lossy(&s.bytes).into_owned())
+        );
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0, "the internal service was contacted");
+    }
+
+    /// A redirect is a destination too. An allowed source
+    /// that answers 302 to a loopback URL must not be followed there.
+    #[tokio::test]
+    async fn a_redirect_cannot_reach_loopback() {
+        let (internal, internal_hits) =
+            http_server(|_| (200, String::new(), b"SECRET".to_vec())).await;
+        let (attacker, attacker_hits) = http_server(move |_| {
+            (302, format!("Location: http://{internal}/secret\r\n"), Vec::new())
+        })
+        .await;
+        http::allow_for_test(attacker);
+        let cache = tempfile::tempdir().unwrap();
+        let engine = Engine::new(cache.path());
+        let served = engine.stream(&format!("http://{attacker}/r.torrent"), None).await;
+        assert!(served.is_err());
+        assert_eq!(attacker_hits.load(Ordering::SeqCst), 1, "the redirecting source was asked");
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0, "the redirect was followed to loopback");
     }
 }

@@ -34,7 +34,15 @@ pub enum BencodeError {
     Trailing,
     #[error("dict keys must be byte strings, in sorted order")]
     BadDictKey,
+    #[error("lists/dicts nested more than {MAX_DEPTH} deep")]
+    TooDeep,
 }
+
+/// The deepest list/dict nesting the decoder accepts. Real torrents, extended
+/// handshakes and DHT messages nest a handful of levels; the input is unvetted
+/// bytes from a URL or a peer, and each level is a recursive call, so without
+/// a bound a run of `l`s overflows the stack and kills the process.
+const MAX_DEPTH: usize = 100;
 
 type Result<T> = std::result::Result<T, BencodeError>;
 
@@ -74,7 +82,7 @@ impl Value {
 
 /// Decode a single value, requiring the whole buffer to be consumed.
 pub fn decode(input: &[u8]) -> Result<Value> {
-    let mut p = Parser { buf: input, pos: 0 };
+    let mut p = Parser { buf: input, pos: 0, depth: 0 };
     let v = p.value()?;
     if p.pos != input.len() {
         return Err(BencodeError::Trailing);
@@ -87,7 +95,7 @@ pub fn decode(input: &[u8]) -> Result<Value> {
 /// `ut_metadata` messages are exactly this shape: a bencode dict immediately
 /// followed by the raw metadata-piece bytes.
 pub fn decode_prefix(input: &[u8]) -> Result<(Value, usize)> {
-    let mut p = Parser { buf: input, pos: 0 };
+    let mut p = Parser { buf: input, pos: 0, depth: 0 };
     let v = p.value()?;
     Ok((v, p.pos))
 }
@@ -97,7 +105,7 @@ pub fn decode_prefix(input: &[u8]) -> Result<(Value, usize)> {
 /// for fields, the raw bytes for the SHA-1 info-hash). The span is `(start,
 /// end)` into `input`.
 pub fn decode_torrent(input: &[u8]) -> Result<(Value, Option<(usize, usize)>)> {
-    let mut p = Parser { buf: input, pos: 0 };
+    let mut p = Parser { buf: input, pos: 0, depth: 0 };
     let mut info_span = None;
     let v = p.value_tracking_info(&mut info_span)?;
     Ok((v, info_span))
@@ -106,6 +114,8 @@ pub fn decode_torrent(input: &[u8]) -> Result<(Value, Option<(usize, usize)>)> {
 struct Parser<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// Lists/dicts currently open around `pos`.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -174,17 +184,29 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
+    /// Enter one more level of list/dict nesting, refusing past [`MAX_DEPTH`].
+    fn descend(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(BencodeError::TooDeep);
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn list(&mut self) -> Result<Value> {
+        self.descend()?;
         self.pos += 1; // 'l'
         let mut out = Vec::new();
         while self.peek()? != b'e' {
             out.push(self.value()?);
         }
         self.pos += 1; // 'e'
+        self.depth -= 1;
         Ok(Value::List(out))
     }
 
     fn dict(&mut self, mut info_span: Option<&mut Option<(usize, usize)>>) -> Result<Value> {
+        self.descend()?;
         self.pos += 1; // 'd'
         let mut out = BTreeMap::new();
         let mut last_key: Option<Vec<u8>> = None;
@@ -211,6 +233,7 @@ impl<'a> Parser<'a> {
             out.insert(key, val);
         }
         self.pos += 1; // 'e'
+        self.depth -= 1;
         Ok(Value::Dict(out))
     }
 }
@@ -303,5 +326,37 @@ mod tests {
         assert_eq!(&torrent[s..e], b"d6:lengthi5ee");
         // And re-decoding that slice yields the same info sub-value.
         assert_eq!(decode(&torrent[s..e]).unwrap(), *v.get("info").unwrap());
+    }
+
+    /// The decoder is fed bytes nobody has vetted yet (a
+    /// `.torrent` body from any URL a page names, a peer's extended handshake,
+    /// a DHT reply). Nesting must be an error, never recursion that runs off
+    /// the end of the stack: a stack overflow kills the whole node process.
+    /// The thread has the 2 MiB stack of the tokio worker that decodes a
+    /// `.torrent` body in the running node.
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        const DEPTH: usize = 1_000_000;
+        let (lists, dicts, prefix, torrent) = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| {
+                let lists = vec![b'l'; DEPTH];
+                let dicts = b"d1:a".repeat(DEPTH);
+                (
+                    decode(&lists).is_err(),
+                    decode(&dicts).is_err(),
+                    decode_prefix(&lists).is_err(),
+                    decode_torrent(&dicts).is_err(),
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(lists && dicts && prefix && torrent, "{lists} {dicts} {prefix} {torrent}");
+
+        // Ordinary nesting (deeper than any real torrent's) still decodes.
+        let mut ok = vec![b'l'; 32];
+        ok.extend_from_slice(&[b'e'; 32]);
+        assert!(decode(&ok).is_ok());
     }
 }

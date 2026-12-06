@@ -114,13 +114,17 @@ pub fn ecies_decrypt(blob: &[u8], privatekey: &str) -> Result<Vec<u8>, String> {
     if u16::from_be_bytes([pubkey_region[0], pubkey_region[1]]) != NID_SECP256K1 {
         return Err("wrong curve".into());
     }
+    // The X/Y lengths come from the blob itself: bounds-check every slice so a
+    // hostile blob is an error, never an out-of-range panic.
+    const MALFORMED: &str = "malformed ciphertext";
     let xlen = u16::from_be_bytes([pubkey_region[2], pubkey_region[3]]) as usize;
-    let x = &pubkey_region[4..4 + xlen];
-    let ylen = u16::from_be_bytes([pubkey_region[4 + xlen], pubkey_region[5 + xlen]]) as usize;
-    let y = &pubkey_region[6 + xlen..6 + xlen + ylen];
+    let x = pubkey_region.get(4..4 + xlen).ok_or(MALFORMED)?;
+    let ylen_bytes = pubkey_region.get(4 + xlen..6 + xlen).ok_or(MALFORMED)?;
+    let ylen = u16::from_be_bytes([ylen_bytes[0], ylen_bytes[1]]) as usize;
+    let y = pubkey_region.get(6 + xlen..6 + xlen + ylen).ok_or(MALFORMED)?;
     let pubkey_len = 6 + xlen + ylen;
 
-    let ciphertext = &blob[16 + pubkey_len..blob.len() - 32];
+    let ciphertext = blob.get(16 + pubkey_len..blob.len() - 32).ok_or(MALFORMED)?;
     let tag = &blob[blob.len() - 32..];
 
     let mut uncompressed = Vec::with_capacity(65);
@@ -161,6 +165,41 @@ mod tests {
         let mut bad = blob.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(ecies_decrypt(&bad, PRIV).is_err());
+    }
+
+    /// The embedded X/Y length fields are attacker
+    /// controlled. Every hostile layout must come back as `Err`, never as an
+    /// out-of-range slice panic.
+    #[test]
+    fn ecies_decrypt_rejects_hostile_length_fields() {
+        // xlen = 0xFFFF on a 128-byte box (the local-profile minimum).
+        let mut huge_x = vec![0u8; 128];
+        huge_x[16..20].copy_from_slice(&[0x02, 0xCA, 0xFF, 0xFF]);
+        // xlen = 32, then a Y length field that points past the end.
+        let mut y_len_past_end = vec![0u8; 54];
+        y_len_past_end[16..20].copy_from_slice(&[0x02, 0xCA, 0x00, 0x20]);
+        y_len_past_end[52..54].copy_from_slice(&[0xFF, 0xFF]);
+        // xlen = ylen = 32 with 31 bytes left: ciphertext would start after
+        // the MAC tag begins.
+        let mut start_after_end = vec![0u8; 117];
+        start_after_end[16..20].copy_from_slice(&[0x02, 0xCA, 0x00, 0x20]);
+        start_after_end[52..54].copy_from_slice(&[0x00, 0x20]);
+        // The 54-byte minimum with a huge X length.
+        let mut minimum = vec![0u8; 54];
+        minimum[16..20].copy_from_slice(&[0x02, 0xCA, 0xFF, 0xFF]);
+        let mut panicked = Vec::new();
+        for (name, blob) in [
+            ("huge_x", huge_x),
+            ("y_len_past_end", y_len_past_end),
+            ("start_after_end", start_after_end),
+            ("minimum", minimum),
+        ] {
+            match std::panic::catch_unwind(|| ecies_decrypt(&blob, PRIV)) {
+                Ok(result) => assert!(result.is_err(), "{name}: hostile blob decrypted"),
+                Err(_) => panicked.push(name),
+            }
+        }
+        assert!(panicked.is_empty(), "ecies_decrypt panicked on: {panicked:?}");
     }
 
     #[test]

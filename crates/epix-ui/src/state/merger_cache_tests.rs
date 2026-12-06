@@ -277,7 +277,7 @@ async fn merger_frontend_deletion_waits_for_its_last_cache_reader() {
 }
 
 #[tokio::test]
-async fn merger_failed_unpublished_generation_is_removed_without_retiring_published_cache() {
+async fn merger_rejected_source_row_is_left_out_of_a_published_generation() {
     let (dir, source_state, _) = merger_with_one_post().await;
     let (source, source_entry) = {
         let xites = source_state.xites.read().await;
@@ -346,21 +346,31 @@ async fn merger_failed_unpublished_generation_is_removed_without_retiring_publis
     assert_eq!(published.len(), 1);
     assert!(state.current_receipt_for(&merger).await.is_some());
 
-    // Changing permissions opens a different context generation. Its failed
-    // projection must retire without deleting the previously published cache.
+    // Changing permissions opens a different context generation. The source
+    // row this schema rejects is left out of it instead of failing the whole
+    // projection (one hub user's row used to take
+    // every merger database on the node offline), so the new generation is
+    // published, empty, and replaces the previous one.
     state.add_permission(&merger, "Merger:EpixPost").await;
-    assert!(state.current_receipt_for(&merger).await.is_none());
-    db_test_step("unpublished cache generation retired", async {
-        while merger_private_cache_files(&root) != published {
+    assert_eq!(
+        state
+            .db_query(&merger, "SELECT title FROM post", &Value::Null)
+            .await,
+        Ok(Vec::new())
+    );
+    db_test_step("superseded cache generation retired", async {
+        while merger_private_cache_files(&root).len() != 1
+            || merger_private_cache_files(&root) == published
+        {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await;
-    assert!(published[0].is_file());
+    let current = merger_private_cache_files(&root);
     drop(state);
     assert!(
-        published[0].is_file(),
-        "published cache was retired by a provisional guard"
+        current[0].is_file(),
+        "the published cache was retired by a provisional guard"
     );
 }
 

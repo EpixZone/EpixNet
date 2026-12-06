@@ -25,6 +25,17 @@ origins, described below. An opaque page:
   these no-cors loads. Its CORS-mode loads (fonts, ES modules, fetch, XHR)
   carry `Origin: null` too.
 
+The iframe attribute alone only holds inside the wrapper: the frame allows
+top navigation, and a navigation is not an iframe. Every xite file served on
+an origin the wrapper also uses therefore carries the same token list as a
+response header (`Content-Security-Policy: sandbox ...`, `serve_file`'s
+`SHARED_ORIGIN_SANDBOX`), so the document is opaque when it loads top-level,
+in a popup, or in a frame some other page created, whatever host name or
+`wrapper_nonce` the URL carries. Where the browser sends fetch metadata, a
+top-level navigation to an HTML file also renders the wrapper even when its
+URL carries a nonce. Browsers send no fetch metadata to plain-HTTP hosts
+other than loopback, so the response sandbox is the control that must hold.
+
 The `NOSANDBOX` permission is exactly `allow-same-origin`. A same-origin page
 could open the node's WebSocket as the wrapper's origin and script a wrapper
 instance through a popup, so that grant is full trust and the prompt says so.
@@ -44,9 +55,23 @@ into the wrapper page's own script block and are stripped from every
   `permissionAdd` after the user tapped Grant, and answers to server-pushed
   confirm/prompt dialogs. Page commands the wrapper forwards keep the page's
   small ids and the page's authority.
-- Any other socket (an address or name as the key, an unknown key, no key) is
-  a page-level session: it binds to the address for events and ordinary
-  commands, and an elevated id on it is just a number the client chose.
+- The id range is therefore a trust boundary, and the wrapper holds it twice.
+  From the page it takes only a command whose name is a plain string and
+  whose id is a plain integer from 0 to 999 999 (or no id at all, for what the
+  chrome answers itself): `id: null` would be restamped by the socket with the
+  chrome's next id, and a negative id is one of the chrome's own callbacks.
+  The frame it forwards is one it builds itself (`cmd`, `params`, `id`) and
+  marks `page`, and the node refuses a `page` frame whose id is in the
+  chrome's range, so a page command never gets wrapper authority from its id.
+- The key is the only way to bind a socket to a xite. An upgrade that names
+  a xite instead (an address or name as the key, an unknown key, `?xite=`)
+  is refused with 403 "Wrapper key not found": a socket bound that way would
+  act as the xite and inherit its grants, and the dashboard holds ADMIN at a
+  public address. The right key from an origin that is not the wrapper's is
+  refused too. A socket with no key (the wrapper in resolving mode) binds to
+  no xite, and an elevated id on it is just a number the client chose.
+- A browser `Origin` must be the request host, port included, or a host the
+  node served a wrapper from. Another loopback port is another origin.
 - An upgrade with `Origin: null` or a reserved xite content origin is refused
   outright. Only the trusted wrapper origin can open its privileged socket.
 - A wrapper rendered while its xite is still being added (the loading
@@ -197,6 +222,12 @@ opaque, because it can have a real origin that is still not the wrapper's:
   is a content host; the wrapper's socket comes only from the chrome host.
 - The wrapper page is unreadable from the content origin (no CORS grant),
   so the keys stay with the chrome. `content.epix` is a reserved name.
+- The content host serves the xite's files and nothing of the node's: of the
+  global routes it answers only static UI media, the Bigfile upload POST,
+  `/bt/stream` and the xite export. `/Plugins`, `/Stats` and `/Backup` redirect a GET to the
+  node origin (as `/Config` does) and every other node route is refused
+  there, so a page can neither read a node page's CSRF token nor post to it
+  (`content_host_node_route`).
 
 `crates/epix-evx/examples/wrapper_fixture.rs --host` serves host mode through
 the browser's proxy for a real-browser check.

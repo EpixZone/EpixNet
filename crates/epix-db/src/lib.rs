@@ -424,7 +424,38 @@ impl Database {
         // Cleared on every exit path (including `?`), before `conn` is returned
         // to the pool, so the next checkout starts unrestricted.
         let _restore = AuthorizerReset(&conn);
-        populate::query_value(&conn, sql, params)
+        // The authorizer limits what the SQL may do, not how long it runs or
+        // how much it returns: an endless recursive CTE would otherwise hold
+        // this connection (and its thread) forever.
+        let deadline = std::time::Instant::now() + UNTRUSTED_QUERY_BUDGET;
+        conn.progress_handler(1_000, Some(move || std::time::Instant::now() >= deadline));
+        let _progress = ProgressReset(&conn);
+        populate::query_value_bounded(&conn, sql, params, UNTRUSTED_RESULT_BYTES).map_err(|error| {
+            if std::time::Instant::now() >= deadline {
+                Error::Db(format!(
+                    "query stopped after {} s: {error}",
+                    UNTRUSTED_QUERY_BUDGET.as_secs()
+                ))
+            } else {
+                error
+            }
+        })
+    }
+}
+
+/// Wall-clock budget for one [`Database::query_untrusted`] call.
+const UNTRUSTED_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Cap on the text a [`Database::query_untrusted`] call may collect.
+const UNTRUSTED_RESULT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Removes the progress handler on drop, so the node's own work on a pooled
+/// connection is never interrupted by a page query's deadline.
+struct ProgressReset<'a>(&'a rusqlite::Connection);
+
+impl Drop for ProgressReset<'_> {
+    fn drop(&mut self) {
+        self.0.progress_handler(0, None::<fn() -> bool>);
     }
 }
 
@@ -1080,5 +1111,164 @@ mod tests {
         assert!(db
             .populate_paths_filtered(&schema, dir.path(), &paths, &[])
             .is_err());
+    }
+
+    /// Run `work` on its own thread and wait at most `seconds` for it. `None`
+    /// means it was still running (a stuck SQLite call cannot be cancelled, so
+    /// the thread is left behind until the test process exits).
+    fn finishes_within<T: Send + 'static>(
+        seconds: u64,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(seconds))
+            .ok()
+    }
+
+    fn schema(key_col: Option<&str>, import_cols: &[&str]) -> DbSchema {
+        let mut spec = serde_json::json!({"table": "t", "node": "n", "import_cols": import_cols});
+        if let Some(key_col) = key_col {
+            spec["key_col"] = serde_json::json!(key_col);
+        }
+        DbSchema::from_json(
+            &serde_json::json!({
+                "db_name": "x", "db_file": "db.db", "version": 2,
+                "maps": {"data.json": {"to_table": [spec]}},
+                "tables": {"t": {"cols": [["a", "TEXT"], ["json_id", "INTEGER"]]}}
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dbschema_column_names_cannot_inject_sql_into_the_populate_writer() {
+        use serde_json::json;
+        let leak = "a, json_id) SELECT (SELECT group_concat(name) FROM sqlite_master) || ?1, ?2 --";
+        let cases = [
+            // key_col: the dict key column is always inserted.
+            (schema(Some(leak), &[]), json!({"n": {"k": {}}})),
+            // import_cols: a row key equal to the allowed name is inserted.
+            (schema(None, &[leak]), json!({"n": [{ (leak): "k" }]})),
+        ];
+        for (schema, data) in cases {
+            let db = Database::open_in_memory().unwrap();
+            let applied = db.apply_schema(&schema);
+            let mut rows = Vec::new();
+            if applied.is_ok() {
+                let _ = db.populate_values_filtered(&schema, &[("data.json".into(), data)], &[]);
+                rows = db.query("SELECT a FROM t", &[]).unwrap();
+            }
+            assert!(
+                !rows.iter().any(|row| row["a"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("keyvalue"))),
+                "xite-supplied SQL ran in the node's unrestricted writer: {rows:?}"
+            );
+            assert!(
+                applied.is_err(),
+                "a dbschema.json column name that is not a plain identifier must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dbschema_key_col_cannot_hang_the_populate_writer() {
+        use serde_json::json;
+        let schema = schema(
+            Some("a) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*)+?1+?2 FROM c --"),
+            &[],
+        );
+        let finished = finishes_within(5, move || {
+            let db = Database::open_in_memory().unwrap();
+            if db.apply_schema(&schema).is_ok() {
+                let _ = db.populate_values_filtered(
+                    &schema,
+                    &[("data.json".into(), json!({"n": {"k": {}}}))],
+                    &[],
+                );
+            }
+        });
+        assert!(
+            finished.is_some(),
+            "building the xite database from its dbschema.json never returned"
+        );
+    }
+
+    #[test]
+    fn untrusted_query_is_interrupted() {
+        let db = Database::open_in_memory().unwrap();
+        let worker = db.clone();
+        let result = finishes_within(30, move || {
+            worker
+                .query_untrusted(
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT sum(x) AS s FROM c",
+                    &Value::Null,
+                )
+                .map(|rows| rows.len())
+        });
+        let Some(result) = result else {
+            panic!("an endless page-supplied query was still running after 30 s");
+        };
+        assert!(result.is_err(), "an endless query must end in an error");
+        // The interrupted connection goes back to the pool in a usable state.
+        let rows = db
+            .query_untrusted("SELECT 1 AS one", &Value::Null)
+            .unwrap();
+        assert_eq!(rows[0]["one"], 1);
+    }
+
+    #[test]
+    fn untrusted_query_result_size_is_bounded() {
+        let db = Database::open_in_memory().unwrap();
+        // 100 rows of 2 MB text: 200 MB collected into one result.
+        let result = db.query_untrusted(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 100) \
+             SELECT hex(zeroblob(1000000)) AS h FROM c",
+            &Value::Null,
+        );
+        let collected = result.as_ref().map(|rows| rows.len()).ok();
+        assert!(
+            result.is_err(),
+            "a page-supplied query collected an unbounded result ({collected:?} rows of 2 MB)"
+        );
+    }
+
+    #[test]
+    fn one_rejected_file_does_not_abort_population() {
+        use serde_json::json;
+        let schema = DbSchema::from_json(
+            r#"{"db_name":"x","db_file":"db.db","version":2,
+                "maps":{"data/.*/data.json":{"to_table":[{"node":"post","table":"post"}]}},
+                "tables":{"post":{"cols":[["post_id","INTEGER"],["body","TEXT NOT NULL"],["json_id","INTEGER"]]}}}"#,
+        )
+        .unwrap();
+        let db = Database::open_in_memory().unwrap();
+        db.apply_schema(&schema).unwrap();
+        let values = vec![
+            (
+                "data/mallory/data.json".to_string(),
+                json!({"post": [{"post_id": 2, "body": null}]}),
+            ),
+            (
+                "data/alice/data.json".to_string(),
+                json!({"post": [{"post_id": 1, "body": "hello"}]}),
+            ),
+        ];
+        let populated = db.populate_values_filtered(&schema, &values, &[]);
+        let rows = db.query("SELECT body FROM post", &[]).unwrap();
+        assert_eq!(
+            rows,
+            vec![json!({"body": "hello"})],
+            "one user's rejected row kept every other user's rows out of the database"
+        );
+        assert!(
+            populated.is_ok(),
+            "one user's rejected row failed the whole database build: {populated:?}"
+        );
     }
 }

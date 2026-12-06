@@ -106,6 +106,10 @@ pub struct XiteSettings {
     /// autodownloadoptional does for the whole xite.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub optional_help: Map<String, Value>,
+    /// Directories whose "help distribute" request from a page the user
+    /// declined: the node does not ask again for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_help_declined: Vec<String>,
     /// Whether the user favourited this xite (sidebar star).
     #[serde(default)]
     pub favorite: bool,
@@ -142,6 +146,7 @@ impl XiteSettings {
             autodownload_bigfile_size_limit: None,
             download_optional: false,
             optional_help: Map::new(),
+            optional_help_declined: Vec::new(),
             favorite: false,
             wrapper_key: epix_crypt::new_seed(),
             ajax_key: epix_crypt::new_seed(),

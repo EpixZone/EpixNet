@@ -65,6 +65,9 @@ pub fn prepare(
                 Some(0) => Ok(()),
                 Some(126) => Err("Setup was cancelled. Open EpixNet again and approve the browser sandbox permission.".into()),
                 Some(127) => Err("The browser sandbox needs administrator approval. Open EpixNet from a desktop session with an administrator account.".into()),
+                // The helper refuses a rule for a folder other users can
+                // write to, such as an AppImage mounted under /tmp.
+                Some(3) => Err("This copy of EpixNet runs from a folder other users can write to, so the browser sandbox cannot be enabled safely. Install the .deb or .rpm package, or run the AppImage from your own folder.".into()),
                 _ => Err("The system could not enable the browser sandbox. EpixNet has not opened the browser.".into()),
             }
         },
