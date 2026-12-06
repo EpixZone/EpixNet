@@ -37,7 +37,8 @@ fn noise<const N: usize>(label: &str, i: u32) -> [u8; N] {
 
 /// Run `f` over `0..count` on all cores and return the results in order.
 fn par_map<T: Send>(count: u32, f: impl Fn(u32) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    let threads =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) as u32;
     let per = count.div_ceil(threads).max(1);
     let f = &f;
     std::thread::scope(|s| {
