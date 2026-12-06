@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 # default-features off: snow's built-in primitives need curve25519-dalek 4,
 # which RUSTSEC-2026-0620 covers and which has no fixed release. The handshake
 # primitives come from src/noise_crypto.rs, built on the four crates below.
-snow = { version = "=0.10.0", default-features = false, features = ["std"] }
+snow = { version = "=0.10.3", default-features = false, features = ["std"] }
 blake2 = { version = "0.10", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 getrandom = "0.3"
