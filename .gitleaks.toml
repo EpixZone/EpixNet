@@ -19,3 +19,9 @@ paths = [
   # high-entropy technical wording (cipher names near the word "key").
   '''.*\.md''',
 ]
+# Cargo.lock lists the crate libcrux-secrets directly above libcrux-sha3, and
+# the generic-api-key rule reads the second crate name as the value of a
+# "secret". Only that exact value is allowed; Cargo.lock itself stays scanned.
+regexes = [
+  '''^libcrux-sha3$''',
+]
