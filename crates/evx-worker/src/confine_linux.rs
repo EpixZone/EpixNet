@@ -699,15 +699,15 @@ mod tests {
             // host path is missing; where user namespaces are disabled the
             // residual remains and is reported.
             let exists = unsafe { libc::open(secret.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            let errno_secret = std::io::Error::last_os_error().raw_os_error();
+            let errno_present = std::io::Error::last_os_error().raw_os_error();
             let missing = unsafe { libc::open(absent.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
             let errno_absent = std::io::Error::last_os_error().raw_os_error();
             eprintln!(
-                "existence oracle via openat (empty root: {}): secret={exists}/{errno_secret:?} absent={missing}/{errno_absent:?}",
+                "existence oracle via openat (empty root: {}): present={exists}/{errno_present:?} absent={missing}/{errno_absent:?}",
                 in_empty_root()
             );
             if in_empty_root() {
-                assert_eq!(errno_secret, errno_absent, "a guessed host path still shows whether it exists");
+                assert_eq!(errno_present, errno_absent, "a guessed host path still shows whether it exists");
             } else if std::env::var_os("EVX_REQUIRE_EMPTY_ROOT").is_some() {
                 panic!("the empty root was not set up");
             }

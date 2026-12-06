@@ -172,20 +172,26 @@ mod tests {
     /// out-of-range slice panic.
     #[test]
     fn ecies_decrypt_rejects_hostile_length_fields() {
+        // Every byte the cases below do not set is arbitrary.
+        let filler = |len: usize| {
+            let mut bytes = vec![0u8; len];
+            getrandom::fill(&mut bytes).expect("os rng");
+            bytes
+        };
         // xlen = 0xFFFF on a 128-byte box (the local-profile minimum).
-        let mut huge_x = vec![0u8; 128];
+        let mut huge_x = filler(128);
         huge_x[16..20].copy_from_slice(&[0x02, 0xCA, 0xFF, 0xFF]);
         // xlen = 32, then a Y length field that points past the end.
-        let mut y_len_past_end = vec![0u8; 54];
+        let mut y_len_past_end = filler(54);
         y_len_past_end[16..20].copy_from_slice(&[0x02, 0xCA, 0x00, 0x20]);
         y_len_past_end[52..54].copy_from_slice(&[0xFF, 0xFF]);
         // xlen = ylen = 32 with 31 bytes left: ciphertext would start after
         // the MAC tag begins.
-        let mut start_after_end = vec![0u8; 117];
+        let mut start_after_end = filler(117);
         start_after_end[16..20].copy_from_slice(&[0x02, 0xCA, 0x00, 0x20]);
         start_after_end[52..54].copy_from_slice(&[0x00, 0x20]);
         // The 54-byte minimum with a huge X length.
-        let mut minimum = vec![0u8; 54];
+        let mut minimum = filler(54);
         minimum[16..20].copy_from_slice(&[0x02, 0xCA, 0xFF, 0xFF]);
         let mut panicked = Vec::new();
         for (name, blob) in [

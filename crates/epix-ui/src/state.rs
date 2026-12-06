@@ -37539,7 +37539,8 @@ mod tests {
         req.onion_sign_this = format!("{nonce}x");
         attempts.push(("signature over another nonce", req));
         let mut req = announce(&host, 1);
-        sign_announce(&mut req, "0.00000000000000000000000000000000", &key);
+        let never_issued = format!("0.{}", random_hex(16));
+        sign_announce(&mut req, &never_issued, &key);
         attempts.push(("forged nonce", req));
         let mut req = announce("abcdefghij234567", 1);
         sign_announce(&mut req, &nonce, &key);

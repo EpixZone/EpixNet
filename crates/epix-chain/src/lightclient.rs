@@ -1447,7 +1447,7 @@ mod tests {
         let active = crate::pinned_validators().expect("a pin stays installed");
         assert!(
             outcome.is_err(),
-            "a header no pinned validator signed was adopted as the trust anchor: {outcome:?}; \
+            "a header no pinned validator signed was adopted as the trust anchor; \
              the active pin is now at height {} with the attacker's keys: {}",
             active.pinned_at_height,
             crate::finality_pin_fingerprint(&active)
@@ -1684,7 +1684,7 @@ mod tests {
         let installed = crate::pinned_validators();
         assert!(
             outcome.is_err() && installed.is_none(),
-            "2 of 4 sources chose the height and their forged chain was adopted: {outcome:?}; \
+            "2 of 4 sources chose the height and their forged chain was adopted; \
              the attacker's set is now the pin: {}",
             installed
                 .as_ref()
