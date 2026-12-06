@@ -14,9 +14,11 @@
 //! published test vector through this resolver.
 //!
 //! snow 0.10.1 and later require `curve25519-dalek` 5.1, so the advisory no
-//! longer forces this module. Going back to snow's resolver would make snow
-//! compile its own `blake2` 0.11, `chacha20poly1305` 0.11 and `getrandom` 0.4.
-//! That is a change of its own, and it has to pass the published vector test.
+//! longer forces this module. It is kept on purpose (decided 2026-12-06): it
+//! is small and pinned by the published vector, and going back to snow's
+//! resolver would make snow compile its own `blake2` 0.11, `chacha20poly1305`
+//! 0.11 and `getrandom` 0.4 for no security gain. Whoever goes back later has
+//! to pass the published vector test with snow's resolver.
 
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::aead::AeadInPlace;
