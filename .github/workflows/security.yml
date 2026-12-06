@@ -117,12 +117,15 @@ jobs:
 
   osv-scanner:
     name: osv-scanner (Cargo.lock CVEs)
+    # Also reads the two npm lockfiles: the wallet signing tools (npm audit
+    # checks those too) and the coverage tools (checked nowhere else). The job
+    # name is unchanged because branch rules may refer to it.
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Scan shipping and fuzz lockfiles with OSV 2.7.0
+      - name: Scan every lockfile with OSV 2.7.0
         # Run the scanner directly to propagate both findings and scan failures.
         run: |
           docker run --rm \
@@ -130,6 +133,8 @@ jobs:
             --entrypoint /root/osv-scanner \
             ghcr.io/google/osv-scanner-action:v2.7.0@sha256:d54770fe0b09493894e76a02aaed9f51a0513fa57c5186452a755d257b0068a6 \
             scan source --lockfile=Cargo.lock --lockfile=fuzz/Cargo.lock \
+            --lockfile=packaging/firefox-wallet/package-lock.json \
+            --lockfile=ui/tests/coverage-tools/package-lock.json \
             --allow-no-lockfiles=false
 
   semgrep:
