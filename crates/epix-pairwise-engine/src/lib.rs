@@ -18,7 +18,9 @@
 
 pub mod crypto;
 pub mod curve;
+pub mod kemeleon;
 pub mod keys;
+pub mod pq;
 pub mod ratchet;
 
 use epix_envelope::{Begun, Engine, EngineError, IdentitySecret, Opened, Sealed};
