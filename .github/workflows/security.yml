@@ -97,8 +97,11 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       - name: Audit shipping and fuzz dependencies
+        # RUSTSEC-2026-0173 (proc-macro-error2 is unmaintained) is accepted:
+        # the crate is locked but never compiled. See deny.toml. The fuzz
+        # lockfile stays unfiltered.
         run: |
-          cargo audit --deny warnings
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0173
           cargo audit --deny warnings --file fuzz/Cargo.lock
 
   cargo-deny:
@@ -132,7 +135,8 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/workspace:ro" --workdir /workspace \
             --entrypoint /root/osv-scanner \
             ghcr.io/google/osv-scanner-action:v2.7.0@sha256:d54770fe0b09493894e76a02aaed9f51a0513fa57c5186452a755d257b0068a6 \
-            scan source --lockfile=Cargo.lock --lockfile=fuzz/Cargo.lock \
+            scan source --config=osv-scanner.toml \
+            --lockfile=Cargo.lock --lockfile=fuzz/Cargo.lock \
             --lockfile=packaging/firefox-wallet/package-lock.json \
             --lockfile=ui/tests/coverage-tools/package-lock.json \
             --allow-no-lockfiles=false
