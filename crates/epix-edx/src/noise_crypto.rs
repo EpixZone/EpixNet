@@ -1,20 +1,22 @@
 //! The four primitives behind the Noise handshake.
 //!
-//! snow's built-in resolver needs `curve25519-dalek` 4. RUSTSEC-2026-0620
-//! covers every 4.x release and only 5.1.0 fixes it, so snow is built without
-//! its own primitives and this module supplies the ones
+//! snow is built without its own primitives and this module supplies the ones
 //! [`PATTERN`](crate::noise::PATTERN) names: X25519, ChaCha20-Poly1305, BLAKE2s
-//! and the operating system's random source.
+//! and the operating system's random source. It was written when snow's
+//! built-in resolver needed `curve25519-dalek` 4: RUSTSEC-2026-0620 covers
+//! every 4.x release and only 5.1.0 fixes it.
 //!
-//! Each one follows snow 0.10.0's `resolvers/default.rs` and uses the crate
-//! snow uses there. X25519 is the exception. It comes from `x25519-dalek` 3,
-//! which runs the same clamped Montgomery multiplication on `curve25519-dalek`
-//! 5. The bytes on the wire do not change:
+//! Each one follows the `resolvers/default.rs` of snow 0.10.0 and uses the
+//! crate snow used there. X25519 is the exception. It comes from
+//! `x25519-dalek` 3, which runs the same clamped Montgomery multiplication on
+//! `curve25519-dalek` 5. The bytes on the wire do not change:
 //! `noise::tests::handshake_matches_the_published_noise_vector` replays a
 //! published test vector through this resolver.
 //!
-//! Go back to snow's resolver once a snow release requires `curve25519-dalek`
-//! 5.1 or later.
+//! snow 0.10.1 and later require `curve25519-dalek` 5.1, so the advisory no
+//! longer forces this module. Going back to snow's resolver would make snow
+//! compile its own `blake2` 0.11, `chacha20poly1305` 0.11 and `getrandom` 0.4.
+//! That is a change of its own, and it has to pass the published vector test.
 
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::aead::AeadInPlace;
