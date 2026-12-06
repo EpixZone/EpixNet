@@ -127,24 +127,33 @@ def verify(worker, require_privileged_parent=False):
     artifact = base64.b64decode(compiled["artifact"], validate=True)
     if hashlib.sha256(artifact).hexdigest() != compiled["artifact_sha256"]:
         raise ValueError("compiler artifact digest mismatch")
-    executed = unframe(run(worker, "run", data=frame({
-        "type": "init", "artifact": compiled["artifact"],
-        "artifact_sha256": compiled["artifact_sha256"],
-        "limits": {
-            "memory_bytes": 1024 * 1024, "fuel": 100_000, "host_calls": 16,
-            "storage_bytes": 4096, "wall_seconds": 2.0, "host_call_seconds": 0.8,
-            "process_cpu_seconds": 2.0, "process_rss_bytes": 128 * 1024 * 1024,
-        },
-    }, MAX_ARTIFACT_FRAME)), MAX_FRAME)
+    def execute(engine_key):
+        return unframe(run(worker, "run", data=frame({
+            "type": "init", "artifact": compiled["artifact"],
+            "artifact_sha256": compiled["artifact_sha256"],
+            "engine_key": engine_key,
+            "limits": {
+                "memory_bytes": 1024 * 1024, "fuel": 100_000, "host_calls": 16,
+                "storage_bytes": 4096, "wall_seconds": 2.0, "host_call_seconds": 0.8,
+                "process_cpu_seconds": 2.0, "process_rss_bytes": 128 * 1024 * 1024,
+            },
+        }, MAX_ARTIFACT_FRAME)), MAX_FRAME)
+
+    executed = execute(compiled["engine_key"])
     if executed.get("type") != "result" or executed.get("status") != "ok" or executed.get("value") != 42:
         raise ValueError(f"confined computation failed: {executed}")
+    # The worker must refuse an artifact the host names for another engine.
+    foreign = execute(compiled["engine_key"] + "/other")
+    if (foreign.get("type") != "result" or foreign.get("status") != "error" or "value" in foreign
+            or foreign.get("error") != "artifact engine mismatch"):
+        raise ValueError(f"foreign engine key was not refused: {foreign}")
     return {
         "kernel": platform.release(), "architecture": platform.machine(),
         "landlock_abi": abi, "uid": os.getuid(),
         "parent_cap_sys_resource": privileged_parent,
         "worker_sha256": hashlib.sha256(worker.read_bytes()).hexdigest(),
         "artifact_bytes": len(artifact), "native_probes": len(probes),
-        "confined_computation": 42,
+        "confined_computation": 42, "foreign_engine_refused": True,
     }
 
 

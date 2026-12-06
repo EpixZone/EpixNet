@@ -71,6 +71,7 @@ mod tests {
         let init = ToWorker::Init {
             artifact: vec![0; 132_880],
             artifact_sha256: "0".repeat(64),
+            engine_key: "fixture".into(),
             limits: evx_api::Limits::default(),
         };
         let encoded = encode_worker_init(&init).unwrap();

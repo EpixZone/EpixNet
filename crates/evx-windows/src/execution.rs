@@ -198,6 +198,7 @@ impl WindowsExecutor {
         let initial = frames::encode_worker_init(&ToWorker::Init {
             artifact: artifact.bytes.clone(),
             artifact_sha256: artifact.sha256.clone(),
+            engine_key: artifact.engine.clone(),
             limits: limits.clone(),
         })
         .map_err(|e| fail(&e.to_string()))?;
@@ -290,13 +291,14 @@ pub fn worker_main() -> io::Result<()> {
             ipc::write_compiler_reply(&mut io::stdout().lock(), &response).map_err(|e| fail(&e))
         }
         Some("run") => {
-            let (artifact, artifact_sha256, limits) =
+            let (artifact, artifact_sha256, engine_key, limits) =
                 match ipc::read_worker_init(&mut io::stdin().lock()).map_err(|e| fail(&e))? {
                     ToWorker::Init {
                         artifact,
                         artifact_sha256,
+                        engine_key,
                         limits,
-                    } => (artifact, artifact_sha256, limits),
+                    } => (artifact, artifact_sha256, engine_key, limits),
                     _ => return Err(fail("artifact initialization required")),
                 };
             limits.validate().map_err(|e| fail(&e.to_string()))?;
@@ -305,10 +307,12 @@ pub fn worker_main() -> io::Result<()> {
             let report = unsafe {
                 evx_runtime::run(
                     &artifact,
+                    // The host's key for the artifact, not this worker's
+                    // own, so a replaced worker refuses an older artifact.
                     &evx_runtime::RunOptions {
                         limits,
                         artifact_sha256,
-                        engine_key: evx_runtime::engine_key(),
+                        engine_key,
                     },
                     Box::new(StdioBroker),
                 )
