@@ -9429,8 +9429,8 @@ impl AppState {
         // transport class (an onion requester learns our onion, an i2p one
         // our i2p destination), so peers can reach us over that network and
         // gossip us on. Never across classes: a clearnet requester must not
-        // learn our onion, nor an onion requester our i2p destination
-        //. Clearnet self-advertising is left to
+        // learn our onion, nor an onion requester our i2p destination.
+        // Clearnet self-advertising is left to
         // trackers (they see our source IP:port).
         let fs_port = self.fileserver_port().await;
         let mut self_addrs: Vec<PeerAddr> = Vec::new();

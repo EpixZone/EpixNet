@@ -55,8 +55,8 @@ pub fn route_all_via_overlay() -> bool {
     ROUTE_ALL_VIA_OVERLAY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether our own address `own` may be offered over a link to `peer`
-///. A self-address is only ever claimed where it adds no
+/// Whether our own address `own` may be offered over a link to `peer`.
+/// A self-address is only ever claimed where it adds no
 /// linkage: an onion peer learns our onion, an i2p peer our i2p destination,
 /// a mesh peer our rns hash, and a clearnet peer, which sees our real IP
 /// anyway, only our clearnet address. In Tor-always mode a clearnet peer sees

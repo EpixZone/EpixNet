@@ -2618,8 +2618,8 @@ async fn run_tor_generation(
     // An onion address used in mixed mode may have been seen next to our
     // clearnet IP. Tor-always mode keeps the node's onion address unless that
     // happened, and otherwise moves to its own onion identity, once, so
-    // anyone who saw both cannot identify the user after the switch
-    //. A node that has only ever run Tor-always keeps
+    // anyone who saw both cannot identify the user after the switch.
+    // A node that has only ever run Tor-always keeps
     // its address.
     let mixed_marker = data_dir.join("onion-used-in-mixed-mode");
     let onion_nickname = if route_all && mixed_marker.exists() { "epix-always" } else { "epix" };
@@ -2631,7 +2631,7 @@ async fn run_tor_generation(
                     .await;
                 state.set_onion_address(&onion_host).await;
                 if !route_all {
-                    let _ = std::fs::write(&mixed_marker, b"");
+                    let _ = tokio::fs::write(&mixed_marker, b"").await;
                 }
                 onion_probe = Some((onion_host.clone(), port));
                 // Handshakes on Tor-bound connections now offer this onion as

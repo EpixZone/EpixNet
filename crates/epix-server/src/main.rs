@@ -131,11 +131,11 @@ async fn run(args: Vec<std::ffi::OsString>) {
         let root = platform::data_root();
         // Owner-only, like a root the node prepares itself: the key store and
         // backups live under it. An existing folder keeps its mode.
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = tokio::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&root).expect("create data root");
+        builder.mode(0o700);
+        builder.create(&root).await.expect("create data root");
         let code = actions::run(action, &cli[1..], &root, env!("EPIX_VERSION")).await;
         std::process::exit(code);
     }

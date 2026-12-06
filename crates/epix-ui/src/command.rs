@@ -3071,8 +3071,8 @@ const RECORD_REFUSED_FIELDS: &[&str] = &[
     "cert_auth_type",
     "cert_sign",
     "cert_user_id",
-    // Set only by the node, from the `inner_path` the page may write to
-    //: a page-chosen ctx could name any hub.
+    // Set only by the node, from the `inner_path` the page may write to:
+    // a page-chosen ctx could name any hub.
     "ctx",
     "files_merged",
     "files_optional",

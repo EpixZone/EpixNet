@@ -2504,8 +2504,7 @@ impl RuntimeEdxFetcher {
     /// [`Self::dial`], advertising ourselves as on a link of `class`'s
     /// transport class: which self-addresses the Hello offers and which node
     /// key it presents. A clearnet peer reached through a Tor exit is dialed
-    /// as an overlay link, so it learns nothing of our clearnet identity
-    ///.
+    /// as an overlay link, so it learns nothing of our clearnet identity.
     async fn dial_as(
         &self,
         transport: &Arc<dyn Transport>,

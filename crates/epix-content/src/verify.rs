@@ -992,8 +992,7 @@ pub fn verify_content_file(
             // Epix accepts two signature schemes: the classic
             // double-SHA256 and keccak256 (chain / ethsecp256k1). User_contents
             // content is signed with keccak, so try both.
-            // Either the bare payload or the domain-separated one
-            //.
+            // Either the bare payload or the domain-separated one.
             if crate::verify_content_signature(&data, ctx.xite_address(), address, sig) {
                 valid += 1;
             }

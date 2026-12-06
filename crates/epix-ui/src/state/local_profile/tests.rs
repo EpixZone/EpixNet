@@ -831,8 +831,8 @@ async fn draft_root_address_cannot_rebind_first_use_profile_decryption() {
 
     let mut draft = f.root.clone();
     draft["address"] = json!(foreign);
-    // A page can no longer put a draft root with another address in place
-    //; the profile checks below stay as a second line.
+    // A page can no longer put a draft root with another address in place;
+    // the profile checks below stay as a second line.
     assert!(f.write_root_draft(&draft).await.is_err());
     assert_eq!(
         f.state.content(&f.address).await.unwrap()["address"],

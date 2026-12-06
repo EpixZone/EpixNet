@@ -485,7 +485,7 @@ async fn content_host_cannot_reach_node_control_pages() {
     .await;
     assert_eq!(response.status(), 403, "A xite page must not drive the backup wizard");
     let archives = std::fs::read_dir(dir.path().join("backups"))
-        .map(|entries| entries.count())
+        .map(Iterator::count)
         .unwrap_or(0);
     assert_eq!(archives, 0, "A xite page created a backup archive");
     for uri in [format!("/Backup/Upload?csrf={backup_token}"), "/Backup/Download".to_string()] {

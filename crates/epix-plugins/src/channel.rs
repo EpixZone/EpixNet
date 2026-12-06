@@ -1358,8 +1358,8 @@ async fn index_with_rescan(
 
 /// One full rescan of the retained pool after a new session formed, at most
 /// once per [`RESCAN_MIN_GAP`]: every first contact used to rescan the whole
-/// pool, so a sender paying one PoW per record forced one full rescan each
-///. The first rescan in a window runs at once, as
+/// pool, so a sender paying one PoW per record forced one full rescan each.
+/// The first rescan in a window runs at once, as
 /// before; later ones in the same window collapse into a single rescan at
 /// its end, so an out-of-order follow-up lands at most that much later.
 async fn rescan_coalesced(
