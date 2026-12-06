@@ -69,7 +69,9 @@ class PackagingTests(unittest.TestCase):
     def private_folder(self):
         # A folder only this user can write, with no world-writable folder
         # above it (the role /run/user/<uid> plays for the AppImage launcher).
-        folder = Path(tempfile.mkdtemp(dir=HERE.parents[1] / "target"))
+        base = HERE.parents[1] / "target"
+        base.mkdir(exist_ok=True)  # absent in a checkout that never built
+        folder = Path(tempfile.mkdtemp(dir=base))
         folder.chmod(0o700)
         self.addCleanup(shutil.rmtree, folder, True)
         return folder
