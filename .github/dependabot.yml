@@ -38,3 +38,51 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+
+  # The Android shell has no lockfile, so no scanner reads its dependencies.
+  # This entry makes GitHub track them and open security updates.
+  - package-ecosystem: gradle
+    directory: "/shells/android"
+    multi-ecosystem-group: dependencies
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  # Tool-only npm packages: the wallet signing tools and the coverage tools.
+  - package-ecosystem: npm
+    directory: "/packaging/firefox-wallet"
+    multi-ecosystem-group: dependencies
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: "/ui/tests/coverage-tools"
+    multi-ecosystem-group: dependencies
+    patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
