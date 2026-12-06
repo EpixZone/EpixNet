@@ -21,6 +21,12 @@ base64 = "0.23"
 hex = "0.4"
 getrandom = "0.4"
 zeroize = "1"
+# ML-KEM-1024 (FIPS 203). Pinned exactly; only src/pq.rs names this crate.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 
 [dev-dependencies]
+# Test-only cross-checks for pq.rs and the Kemeleon reference implementation.
+ml-kem = { version = "0.3", features = ["hazmat"] }
+fips203 = { version = "0.5", default-features = false, features = ["ml-kem-1024"] }
+num-bigint = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -4,6 +4,15 @@
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. It has no known
+    # vulnerability. It is in Cargo.lock only because libcrux-ml-kem lists
+    # hax-lib for `cfg(hax)`, the setting its authors use to run their proof
+    # tools. No build of ours sets that, so the crate is never compiled:
+    # `cargo tree -i proc-macro-error2` prints nothing without `--target all`.
+    # Remove when libcrux drops it or hax-lib moves off it.
+    { id = "RUSTSEC-2026-0173", reason = "unmaintained, no vulnerability; locked only through libcrux's cfg(hax) dependency and never compiled" },
+]
 
 [bans]
 # Warn (do not fail) on duplicate crate versions. The tor/arti stack pulls in
