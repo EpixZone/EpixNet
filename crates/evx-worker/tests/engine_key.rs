@@ -1,11 +1,15 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! The worker checks the engine identity the host names for an artifact.
 //!
 //! The host compares the compiler's engine key with its own before it starts
 //! a run, but the host and the worker are separate binaries. If the worker
-//! binary is replaced while the host keeps an artifact in memory, only the
-//! worker can see that the artifact was built for another engine, and it must
-//! refuse before it deserializes anything.
+//! binary is replaced between the compile and the run of one activation, only
+//! the worker can see that the artifact was built for another engine, and it
+//! must refuse before it deserializes anything.
+//!
+//! This drives the real confined worker. The Windows worker cannot be started
+//! directly (it requires the host's job and token), so Windows relies on the
+//! same `run_confined` code and on the runtime's own unit test.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -19,6 +23,11 @@ use evx_api::{strict, Limits};
 const SOURCE: &str =
     r#"(module (memory (export "memory") 1) (func (export "run") (result i32) i32.const 42))"#;
 
+/// SHA-256 of the bytes `not an artifact`.
+const NOT_AN_ARTIFACT_SHA256: &str =
+    "129fd86008ceca429954dd37d4e94e9839eec679778b4b90593883161e4b5668";
+
+#[cfg(target_os = "linux")]
 fn landlock_abi() -> libc::c_long {
     unsafe {
         libc::syscall(
@@ -40,13 +49,16 @@ fn worker(mode: &str, input: &[u8]) -> Vec<u8> {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    // A worker that refuses before it reads closes the pipe. Let the exit
+    // status below report that, with the worker's own message.
+    let _ = child.stdin.take().unwrap().write_all(input);
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{mode}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(output.stdout.len() >= 4, "{mode}: no reply frame");
     let length = u32::from_be_bytes(output.stdout[..4].try_into().unwrap()) as usize;
     assert_eq!(output.stdout.len(), length + 4, "one reply frame");
     output.stdout[4..].to_vec()
@@ -68,6 +80,7 @@ fn run(artifact: &[u8], artifact_sha256: &str, engine_key: &str) -> WorkerResult
 
 #[test]
 fn worker_refuses_an_artifact_the_host_names_for_another_engine() {
+    #[cfg(target_os = "linux")]
     if landlock_abi() < 3 {
         // As in linux_confinement.rs: native CI sets this variable so that a
         // missing security module fails instead of passing as a skip.
@@ -95,6 +108,7 @@ fn worker_refuses_an_artifact_the_host_names_for_another_engine() {
     let accepted = run(&artifact, &sha256, &engine_key);
     assert_eq!(accepted.status, WorkerStatus::Ok, "{accepted:?}");
     assert_eq!(accepted.value, Some(42));
+    assert!(accepted.fuel_used > 0, "{accepted:?}");
 
     // The same bytes under another engine's key: refused, nothing is run.
     let other = engine_key.replacen("wasmtime-", "wasmtime-0.", 1);
@@ -104,4 +118,11 @@ fn worker_refuses_an_artifact_the_host_names_for_another_engine() {
     assert_eq!(refused.value, None);
     assert_eq!(refused.error.as_deref(), Some("artifact engine mismatch"));
     assert_eq!(refused.fuel_used, 0);
+
+    // The refusal comes before the deserializer. These bytes are no artifact
+    // and their digest is right, so a check placed after `Module::deserialize`
+    // would report "artifact rejected" here.
+    let garbage = run(b"not an artifact", NOT_AN_ARTIFACT_SHA256, &other);
+    assert_eq!(garbage.status, WorkerStatus::Error, "{garbage:?}");
+    assert_eq!(garbage.error.as_deref(), Some("artifact engine mismatch"));
 }

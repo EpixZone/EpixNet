@@ -94,8 +94,9 @@ fn run_confined() -> Result<(), String> {
     };
     limits.validate().map_err(|e| e.to_string())?;
     // The key is the one the host received with the artifact, not this
-    // worker's own: `evx_runtime::run` refuses when the two differ, which is
-    // the only check that notices a worker replaced since the compile.
+    // worker's own: `evx_runtime::run` refuses when the two differ. Wasmtime
+    // itself compares only the major version, so this is the only check that
+    // notices a worker of the same major replaced since the compile.
     let options = RunOptions {
         limits,
         artifact_sha256,

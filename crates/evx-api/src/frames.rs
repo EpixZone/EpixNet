@@ -281,6 +281,31 @@ mod tests {
         assert!(decode_compiler_reply(&serde_json::to_vec(&rejected).unwrap()).is_err());
     }
 
+    /// The init frame shares the compiler reply's envelope and also carries the
+    /// limits, so an artifact that only just fits a compiler reply does not
+    /// fit an init frame. The supervisor refuses such a run before it starts
+    /// a worker ("outgoing frame limit").
+    #[test]
+    fn worker_init_envelope_exact_limit_and_one_byte_over() {
+        let mut init = ToWorker::Init {
+            artifact: vec![0; 132_880],
+            artifact_sha256: "0".repeat(64),
+            engine_key: String::new(),
+            limits: Limits::default(),
+        };
+        let padding = MAX_ARTIFACT_FRAME - serde_json::to_vec(&init).unwrap().len();
+        if let ToWorker::Init { engine_key, .. } = &mut init {
+            *engine_key = "x".repeat(padding);
+        }
+        let encoded = encode_worker_init(&init).unwrap();
+        assert_eq!(encoded.len(), MAX_ARTIFACT_FRAME + 4);
+        assert_eq!(strict::parse_typed::<ToWorker>(&encoded[4..]).unwrap(), init);
+        if let ToWorker::Init { engine_key, .. } = &mut init {
+            engine_key.push('x');
+        }
+        assert!(encode_worker_init(&init).is_err());
+    }
+
     #[test]
     fn worker_init_requires_the_engine_key() {
         let init = ToWorker::Init {
