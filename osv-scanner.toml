@@ -1,0 +1,7 @@
+# Accepted advisories for the OSV scan. Each entry expires, so the scan fails
+# again if it is not resolved in time. deny.toml has the full reasoning.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0173"
+ignoreUntil = 2027-03-31
+reason = "proc-macro-error2 is unmaintained and has no vulnerability. It is locked only through libcrux-ml-kem's cfg(hax) dependency and is never compiled."
