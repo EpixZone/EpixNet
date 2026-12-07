@@ -2729,11 +2729,13 @@ dependencies = [
  "epix-crypt",
  "epix-db",
  "epix-envelope",
+ "epix-pairwise-engine",
  "getrandom 0.4.3",
  "hex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
 ]
 

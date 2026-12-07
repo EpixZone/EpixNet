@@ -53,6 +53,66 @@ pub const DEFAULT_CHANNEL_XITE: &str = epix_ui::state::XID_XITE_ADDRESS;
 /// `channel_legacy_xites` (pools still indexed read-only).
 pub const EPIX_MAIL_XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
+/// Environment variable that names another xite as Epix Mail, for test
+/// networks. A sealed lab cannot hold the real Mail xite: its root is signed
+/// with the owner's key, which a lab does not have, so a lab's Mail is its
+/// own signed copy at another address. With this set to that address the node
+/// treats the copy as the mail client: no permission prompt, the feed and the
+/// dashboard link to it, and `channelSessionInfo` names it.
+///
+/// It grants nothing that the operator of the node cannot already grant: the
+/// `CHANNELS` permission on any xite gives a page the same access. Whoever
+/// can set the node's environment can also replace its data directory.
+pub const MAIL_XITE_ENV: &str = "EPIX_LAB_MAIL_XITE";
+
+/// The xite a value of [`MAIL_XITE_ENV`] selects: the real Epix Mail when it
+/// is unset or blank, the named xite when it is a well-formed address (in the
+/// lowercase form addresses are compared in), and an error otherwise.
+fn mail_xite_from(value: Option<&str>) -> Result<String, String> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(EPIX_MAIL_XITE.to_string());
+    };
+    if !epix_crypt::is_valid_address(value) {
+        return Err(format!("{MAIL_XITE_ENV} is not a xite address: {value:?}"));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// The outcome of reading [`MAIL_XITE_ENV`], kept for the life of the process.
+struct MailXite {
+    address: String,
+    /// Why the variable's value was not used, if it was refused.
+    refused: Option<String>,
+}
+
+/// What the node does with the variable as the process sees it. Fails
+/// closed: a value the node cannot use never moves the Mail privilege
+/// anywhere; the real address keeps it and the reason is kept for the log.
+fn mail_xite_resolve(var: Result<String, std::env::VarError>) -> MailXite {
+    let resolved = match var {
+        Ok(value) => mail_xite_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => mail_xite_from(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{MAIL_XITE_ENV} is not valid UTF-8"))
+        }
+    };
+    match resolved {
+        Ok(address) => MailXite { address, refused: None },
+        Err(reason) => MailXite { address: EPIX_MAIL_XITE.to_string(), refused: Some(reason) },
+    }
+}
+
+fn mail_xite_setting() -> &'static MailXite {
+    static SETTING: std::sync::OnceLock<MailXite> = std::sync::OnceLock::new();
+    SETTING.get_or_init(|| mail_xite_resolve(std::env::var(MAIL_XITE_ENV)))
+}
+
+/// The xite this node treats as Epix Mail: [`EPIX_MAIL_XITE`], unless a test
+/// network named its own copy through [`MAIL_XITE_ENV`]. Read once.
+pub fn mail_xite() -> &'static str {
+    &mail_xite_setting().address
+}
+
 pub struct ChannelState {
     pub db: Arc<ChannelDb>,
     pub engine: Arc<dyn Engine>,
@@ -98,7 +158,7 @@ impl ChannelState {
         legacy_xites: Vec<String>,
     ) -> Self {
         let mut clients = std::collections::HashMap::new();
-        clients.insert(EPIX_MAIL_XITE.to_string(), None);
+        clients.insert(mail_xite().to_string(), None);
         Self {
             db,
             engine,
@@ -307,7 +367,7 @@ async fn channel_client_ok(s: &WsSession) -> Result<(), String> {
         return Err("Channels are unavailable on public gateways".to_string());
     }
     let xite = s.address().map_err(|_| "channels: no xite bound".to_string())?;
-    if xite == EPIX_MAIL_XITE {
+    if xite == mail_xite() {
         return Ok(());
     }
     let granted = s.state.xite_permissions(xite).await;
@@ -327,7 +387,7 @@ pub(crate) async fn client_app_scope(s: &WsSession) -> Option<String> {
         return None;
     }
     let Ok(xite) = s.address() else { return None };
-    if xite == EPIX_MAIL_XITE {
+    if xite == mail_xite() {
         return None;
     }
     let granted = s.state.xite_permissions(xite).await;
@@ -1253,7 +1313,7 @@ fn client_xite_for_app(
             .find(|(_, scope)| scope.as_deref() == Some(app))
             .map(|(xite, _)| xite.clone())
     })
-    .unwrap_or_else(|| EPIX_MAIL_XITE.to_string())
+    .unwrap_or_else(|| mail_xite().to_string())
 }
 
 #[cfg(not(test))]
@@ -1905,6 +1965,22 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     if !state.config_bool("channel_enabled", true).await {
         return;
     }
+    let mail = mail_xite_setting();
+    if let Some(reason) = &mail.refused {
+        state
+            .log("ERROR", format!("channels: {reason}; using the real Epix Mail xite"))
+            .await;
+    } else if mail.address != EPIX_MAIL_XITE {
+        state
+            .log(
+                "WARN",
+                format!(
+                    "channels: {MAIL_XITE_ENV} is set: treating {} as Epix Mail (for test networks only)",
+                    mail.address
+                ),
+            )
+            .await;
+    }
     let xite = resolve_hub_xite(&state).await;
     let legacy_xites = configured_legacy_xites(state.config_get("channel_legacy_xites").await, &xite);
     let Some(engine) = build_engine(&state).await else { return };
@@ -1938,7 +2014,7 @@ async fn run_channel_plugin(state: Arc<AppState>) {
         .register_local_source(Arc::new(ChannelFeedSource {
             db: db.clone(),
             ms: ms.clone(),
-            client_xite: EPIX_MAIL_XITE.to_string(),
+            client_xite: mail_xite().to_string(),
             snippets,
             per_identity,
         }))
@@ -2069,7 +2145,7 @@ impl WsCommand for ChannelSessionInfo {
             "enabled": true,
             "xite": ms.xite,
             "hub_ready": ms.hub_ready.load(std::sync::atomic::Ordering::Acquire),
-            "client_xite": EPIX_MAIL_XITE,
+            "client_xite": mail_xite(),
             "identity": Value::Null,
             "identities": identities,
             // Flat legacy fields the current Mail client reads.
@@ -4242,6 +4318,60 @@ mod feed_row_tests {
                 ("Messages (b.epix)".to_string(), "?Thread/cv3".to_string()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod mail_seam_tests {
+    use super::{mail_xite_from, mail_xite_resolve, EPIX_MAIL_XITE, MAIL_XITE_ENV};
+    use std::env::VarError;
+
+    const OTHER: &str = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
+
+    /// With no setting the node knows exactly one Epix Mail: the real one.
+    #[test]
+    fn unset_or_blank_means_the_real_mail_xite() {
+        assert_eq!(mail_xite_from(None), Ok(EPIX_MAIL_XITE.to_string()));
+        assert_eq!(mail_xite_from(Some("")), Ok(EPIX_MAIL_XITE.to_string()));
+        assert_eq!(mail_xite_from(Some("  \n")), Ok(EPIX_MAIL_XITE.to_string()));
+    }
+
+    /// A test network names its own copy of Mail, in the form the node
+    /// compares xite addresses in (lowercase, no surrounding space).
+    #[test]
+    fn a_valid_address_replaces_it() {
+        assert_eq!(mail_xite_from(Some(OTHER)), Ok(OTHER.to_string()));
+        assert_eq!(mail_xite_from(Some(&format!(" {OTHER}\n"))), Ok(OTHER.to_string()));
+        assert_eq!(mail_xite_from(Some(&OTHER.to_ascii_uppercase())), Ok(OTHER.to_string()));
+    }
+
+    /// Anything that is not a xite address is refused with a reason that
+    /// names the variable, so the caller can fall back to the real address.
+    #[test]
+    fn a_malformed_value_is_refused() {
+        for bad in ["not-an-address", "epix1", "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8d", "*"] {
+            let refused = mail_xite_from(Some(bad)).expect_err(bad);
+            assert!(refused.contains(MAIL_XITE_ENV), "{refused}");
+        }
+    }
+
+    /// Whatever the process environment holds, a value the node cannot use
+    /// leaves the privilege with the real Epix Mail and keeps the reason.
+    #[test]
+    fn an_unusable_variable_fails_closed_to_the_real_mail_xite() {
+        let unset = mail_xite_resolve(Err(VarError::NotPresent));
+        assert_eq!((unset.address.as_str(), &unset.refused), (EPIX_MAIL_XITE, &None));
+
+        let named = mail_xite_resolve(Ok(OTHER.to_string()));
+        assert_eq!((named.address.as_str(), &named.refused), (OTHER, &None));
+
+        let malformed = mail_xite_resolve(Ok("not-an-address".to_string()));
+        assert_eq!(malformed.address, EPIX_MAIL_XITE);
+        assert!(malformed.refused.unwrap().contains("not a xite address"));
+
+        let not_text = mail_xite_resolve(Err(VarError::NotUnicode("\u{fffd}".into())));
+        assert_eq!(not_text.address, EPIX_MAIL_XITE);
+        assert!(not_text.refused.unwrap().contains("UTF-8"));
     }
 }
 

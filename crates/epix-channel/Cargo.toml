@@ -21,3 +21,14 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
+# The scan benchmark (examples/scan_bench) runs the real engine and models the
+# v0.7 probe from its primitives.
+epix-pairwise-engine = { path = "../epix-pairwise-engine" }
+sha2 = "0.11"
+
+# The benchmark's own tests run with `cargo test`: they are what shows that
+# its model does the work the design states.
+[[example]]
+name = "scan_bench"
+path = "examples/scan_bench/main.rs"
+test = true
