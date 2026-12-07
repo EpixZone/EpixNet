@@ -623,5 +623,13 @@ mod tests {
         bad.engine_key = "other".into();
         let report = run(&artifact.bytes, &bad, Box::new(Echo(vec![])));
         assert!(report.result.error.as_deref().unwrap().contains("engine"));
+        // The engine check comes first: bytes that are no artifact at all,
+        // with a digest that does not match them, are refused for the engine
+        // and never reach the digest check or the deserializer.
+        let report = run(b"not an artifact", &bad, Box::new(Echo(vec![])));
+        assert_eq!(
+            report.result.error.as_deref(),
+            Some("artifact engine mismatch")
+        );
     }
 }

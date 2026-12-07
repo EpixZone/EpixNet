@@ -83,19 +83,24 @@ fn run_confined() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let init = read_worker_init(&mut stdin.lock())?;
-    let (artifact, artifact_sha256, limits) = match init {
+    let (artifact, artifact_sha256, engine_key, limits) = match init {
         ToWorker::Init {
             artifact,
             artifact_sha256,
+            engine_key,
             limits,
-        } => (artifact, artifact_sha256, limits),
+        } => (artifact, artifact_sha256, engine_key, limits),
         ToWorker::Response { .. } => return Err("expected init frame".into()),
     };
     limits.validate().map_err(|e| e.to_string())?;
+    // The key is the one the host received with the artifact, not this
+    // worker's own: `evx_runtime::run` refuses when the two differ. Wasmtime
+    // itself compares only the major version, so this is the only check that
+    // notices a worker of the same major replaced since the compile.
     let options = RunOptions {
         limits,
         artifact_sha256,
-        engine_key: evx_runtime::engine_key(),
+        engine_key,
     };
     // SAFETY: this private inherited IPC channel is owned by the supervisor.
     // It forwards unchanged output from its confined EVX compiler, never a

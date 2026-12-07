@@ -246,6 +246,7 @@ fn execute(
     let init = match encode_worker_init(&ToWorker::Init {
         artifact: artifact.bytes.clone(),
         artifact_sha256: artifact.sha256.clone(),
+        engine_key: artifact.engine_key.clone(),
         limits: limits.clone(),
     }) {
         Ok(frame) => frame,

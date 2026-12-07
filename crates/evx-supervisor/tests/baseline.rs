@@ -23,6 +23,20 @@ fn decode_read(response: &Response) -> Vec<u8> {
     }
 }
 
+/// The host's own gate: an artifact whose key is not this host's engine is
+/// refused before any worker starts. The worker repeats the comparison with
+/// its own engine (`evx-worker/tests/engine_key.rs`).
+#[test]
+fn an_artifact_named_for_another_engine_is_refused_before_a_worker_starts() {
+    let f = Fixture::new();
+    let mut artifact = compile_ok(&f.config, calc());
+    artifact.engine_key.push_str("/other");
+    let denied = run_guest(&f.config, &artifact, &f.broker, RunOptions::default());
+    assert_eq!(denied.status, Status::Denied, "{denied:?}");
+    assert!(!denied.worker_started);
+    assert_eq!(denied.error.as_deref(), Some("artifact engine mismatch"));
+}
+
 #[test]
 fn no_execution_before_opt_in_and_allowed_computation() {
     let f = Fixture::new();
