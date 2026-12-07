@@ -1337,14 +1337,17 @@ X25519 are 35% of the time, the three decapsulations 20%, the Kemeleon decode
 Three limits on these numbers:
 
 - The X25519 figure needs AWS-LC in the node. The desktop node does not link
-  it today (the browser and mobile builds do, for TLS), and the kept key sits
-  behind a build feature that is off. With the engine's own X25519 the scan
-  with three generations comes to 4.2 ms per record, 7.0 minutes per 100,000
-  (computed from the per-step times, not run). Whether the scanner uses AWS-LC
-  is decided with the scanner (14.10).
-- The gains are for x86_64. On aarch64, which is what a phone has, ML-KEM
-  still runs portable code (the library's Neon backend is not wired in), and
-  nothing was measured on a phone.
+  it today (the browser and mobile builds do, for TLS), and the kept key's
+  use of it sits behind a build feature that is off. The owner ruled on
+  2026-12-07 that the scanner uses it (14.9). With the engine's own X25519 the
+  scan with three generations comes to 4.2 ms per record, 7.0 minutes per
+  100,000 (computed from the per-step times, not run). That is what a Windows
+  node gets: AWS-LC has no assembly X25519 on Windows and measured 3.6 times
+  slower there than the engine's own (196 against 54 microseconds an
+  exchange), so on Windows a kept key runs the engine's own.
+- The gains were measured on x86_64 only. On aarch64, which is what a phone
+  has, AWS-LC has an assembly X25519 and ML-KEM uses the library's Neon
+  backend, but neither has run yet: nothing was measured on a phone.
 - The model is not the scanner: it does no session tag lookups and keeps its
   marks in memory.
 
@@ -1405,7 +1408,8 @@ addressed to the node.
    decapsulations and 0 Kemeleon decodes, by counter.
 3. Deletion of the oldest generation, then the same scan. Pass: as in 2.
 
-The same three runs on one desktop core; cold scan within 5 minutes. The cold
+The same three runs on one desktop core (x86_64 Linux); cold scan within 6
+minutes (the owner's ruling of 2026-12-07; the first proposal was 5). The cold
 scan is above what one pool can present: at 3,470 small records a week (14.4),
 the 24 weeks that held generations can cover hold about 83,000. A failed run
 blocks the cutover.
@@ -1414,11 +1418,13 @@ The runs use three generations, the most a device holds on schedule. A fourth,
 held only after one made out of schedule, adds one X25519 and one
 decapsulation per slot. In the model the cold scan of run 1 took 12.3 minutes
 on one desktop core at first, and takes 5.0 minutes (300.3 seconds) after the
-probe was made cheaper (measured, above). That is the proposed limit with no
-room to spare, and only with AWS-LC's X25519; with the engine's own it is 7.0
-minutes. The real scanner also does work the model leaves out. So the
-proposal for the desktop limit is now 6 minutes if the scanner uses AWS-LC and
-8.5 minutes if it does not; the owner sets it. Run 2 was also modelled: the
+probe was made cheaper (measured, above). That is the first
+proposal of 5 minutes with no room to spare, and only with AWS-LC's X25519;
+with the engine's own it is 7.0 minutes. The real scanner also does work the
+model leaves out. So the owner set the desktop limit at 6 minutes and ruled
+that the scanner uses AWS-LC's X25519 (14.9). The desktop run is made on
+Linux. A Windows node runs the engine's own X25519 and is expected at about 7
+minutes on the same processor; it is not gated. Run 2 was also modelled: the
 same pool scanned again with the marks of run 1 took 2 seconds, with no
 Kemeleon decode and no decapsulation.
 
@@ -1532,6 +1538,20 @@ Three of these add a rule that no outside review has seen: the limit of four
 generations, the cutover progress value, and the new incarnation after a lost
 channel file.
 
+Made by the owner on 2026-12-07:
+
+- **The scanner uses AWS-LC's X25519** where AWS-LC has it in assembly (x86_64
+  and aarch64 on Linux, Android, Apple systems and the BSDs). That links
+  AWS-LC into the desktop node on those systems; the browser and mobile
+  builds have it already. On Windows the scanner keeps the engine's own
+  X25519, which is faster there. The build feature is turned on with the
+  scanner (WP9), not before: nothing in the node uses a kept key yet.
+- **The desktop limit of the scan gate is 6 minutes** (14.7).
+- **The Mail address seam stays honoured by every build** (WP3), with its
+  warning in the log.
+- **The phone test** is run by the owner on another machine before pull
+  request 833 merges. The phone limits stay open until then.
+
 Carrying out P1 to P5 and the corrections needed choices the owner has not seen
 yet:
 
@@ -1544,15 +1564,9 @@ yet:
   in 14.8.
 - The 24 hours of running time after which an unanswered deletion pass or a
   returning device's catch-up is given up (14.6).
-- The scan gate (14.7): which phone, and the limits (proposed: 20 minutes, 5%
-  of the battery, 2 seconds to stage a send; on a desktop core 6 minutes with
-  AWS-LC's X25519 in the node or 8.5 minutes without, where the model measures
-  5.0 and computes 7.0). The phone figure stays open until the benchmark has
-  run on the phone.
-- Whether the node links AWS-LC so that the scanner can use its X25519. It is
-  a second C and assembly crypto library in the desktop node (the browser and
-  mobile builds have it already), it is formally verified where it is fastest,
-  and it takes 2 minutes off a 7-minute scan.
+- The scan gate (14.7) on the phone: which phone, and the limits (proposed:
+  20 minutes, 5% of the battery, 2 seconds to stage a send). They stay open
+  until the benchmark has run on the phone.
 
 Left for later, with no wire change:
 
@@ -1604,14 +1618,15 @@ should carry.
   open review item; it is still open.
 - The three gate runs of 14.7 on the named phone, and on a desktop core with
   the real scanner (the model's numbers are in 14.7). Done so far (pull request
-  833): the Kemeleon decoder (0.318 ms to 0.069 ms), ML-KEM on AVX2, the mask
-  as a ChaCha20 keystream, and a kept X25519 key on AWS-LC behind the engine's
-  `kept-dh` feature. Still to try or to check: the Neon backend of the ML-KEM
-  library for aarch64, with a phone or an aarch64 test machine to run it on;
-  AWS-LC's X25519 on Windows, where it has no assembly and may be slower than
-  the engine's own; the Elligator2 decode (9% of the scan, 0.034 ms); whether
-  the release build keeps the decoder's correction step free of branches (the
-  source has none). The benchmark has not run on a phone yet.
+  833): the Kemeleon decoder (0.318 ms to 0.069 ms), ML-KEM on AVX2 and on
+  Neon, the mask as a ChaCha20 keystream, and a kept X25519 key that runs on
+  AWS-LC where that is faster (behind the engine's `kept-dh` feature). Checked
+  since: AWS-LC's X25519 on Windows is slower than the engine's own, so it is
+  not used there; the release build keeps the decoder's correction step free
+  of branches. Still to do: run the engine's tests and the benchmark on
+  aarch64 (the Neon path and AWS-LC's aarch64 X25519 have not run yet; the
+  owner's phone test covers both); the Elligator2 decode (9% of the scan,
+  0.034 ms) if more is needed.
 - How peers treat a name's `content.json` that was signed over stale sibling
   files (the signing side was traced, the receiving side was not).
 - The session numbers in 14.7 (4 weeks, 4 sessions), and the size and age
