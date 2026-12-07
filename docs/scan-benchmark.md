@@ -25,17 +25,18 @@ is not yours must still be tried.
 `next-model` is a model because the v0.7 handshake, record layout and scanner
 are not built yet. `model.rs` does the cryptographic work of the receiver as
 the design states it, with the real primitives. Per slot (8 per record): one
-Elligator2 decode, one X25519, a 1658-byte HKDF mask, one Kemeleon decode.
-Then per prekey generation tried: one X25519, one ML-KEM-1024 decapsulation,
-one SHA-256 over 1722 bytes, one HKDF and one AEAD attempt on the 96-byte
-header. A record for someone else is random bytes to the scanner by design, so
+Elligator2 decode, one X25519, a 1658-byte mask (one HKDF for its key, then
+a ChaCha20 keystream), one Kemeleon decode. Then per prekey generation tried:
+one X25519, one ML-KEM-1024 decapsulation, one SHA-256 over 1722 bytes, one
+HKDF and one AEAD attempt on the 96-byte header. A record for someone else is random bytes to the scanner by design, so
 random records are the honest input.
 
 Three tests tie the model to the design:
 
 - One restates the key schedule with literal labels and explicit
   concatenations (the mask, `th1`, the header key) and requires the model's
-  helpers to agree with it.
+  helpers to agree with it. The mask's keystream is also checked against the
+  test vector of RFC 8439 and against the AEAD of the same RFC.
 - One seals a real first contact (the sender's side of the same schedule) and
   requires the model to open it with the right generation and with no other,
   so the model cannot skip work and still pass.
@@ -43,6 +44,13 @@ Three tests tie the model to the design:
   generations that is 8 Elligator2 decodes, 8 Kemeleon decodes, `8 x (1 + G)`
   X25519 and `8 x G` decapsulations per record, the numbers the gate is
   stated in. Every run prints these counts.
+
+The model uses the primitives a real scanner would: the receiver's X25519
+keys are kept ready (`curve::DhSecret`), and ML-KEM runs on AVX2 where the
+processor has it. A run prints the mean time of each step, so two runs can be
+compared step by step. The Elligator2 decode and the hash did not change
+between the builds measured so far; if their times differ between two runs,
+the machine was loaded differently and the totals are not comparable.
 
 `--marks FILE` keeps the "no first contact for me" marks of 14.7: a record
 that was probed and did not open is never probed again. Scanning the same pool

@@ -25,6 +25,9 @@ tempfile = "3"
 # v0.7 probe from its primitives.
 epix-pairwise-engine = { path = "../epix-pairwise-engine" }
 sha2 = "0.11"
+# The stream cipher inside the chacha20poly1305 dependency above, for the
+# model's cell mask.
+chacha20 = "0.10"
 
 # The benchmark's own tests run with `cargo test`: they are what shows that
 # its model does the work the design states.
