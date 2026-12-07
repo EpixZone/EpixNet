@@ -194,6 +194,17 @@ disables; see [`channel-count-privacy.md`](channel-count-privacy.md)),
 `channel_feed_snippets`, and `channel_allow_insecure_engine` (DEV only — runs the
 FakeEngine, which provides no confidentiality).
 
+One environment variable, for test networks only: `EPIX_LAB_MAIL_XITE=<address>`
+names another xite as Epix Mail. A sealed test network cannot hold the real
+Mail xite, because its root is signed with the owner's key, so its Mail is its
+own signed copy at another address. With the variable set, a page of that copy
+uses channels with no permission prompt, the feed links to it, and
+`channelSessionInfo` reports it as `client_xite`. The real Mail address is then
+an ordinary xite on that node. The node logs a warning at start while the
+variable is set. A value that is not a xite address is refused: the node logs
+an error and keeps the real address. The variable gives nothing that the node's
+operator cannot already give by granting `CHANNELS` to a xite.
+
 ## Hub xite (the xID xite) contents
 
 - **content.json**: `pool.channels` descriptor (dir `pool`, class `epix-pool-1`,
