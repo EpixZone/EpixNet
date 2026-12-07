@@ -21,6 +21,9 @@ base64 = "0.23"
 hex = "0.4"
 getrandom = "0.4"
 zeroize = "1"
+# X25519 for the pool scan only (curve::DhSecret). The node already links this
+# library for TLS, with these features; nothing else in this crate uses it.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # ML-KEM-1024 (FIPS 203). Pinned exactly; only src/pq.rs names this crate.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 
