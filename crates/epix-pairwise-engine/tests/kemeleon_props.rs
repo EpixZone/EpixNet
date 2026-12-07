@@ -100,6 +100,20 @@ fn differential(count: u32) {
             assert_eq!(encode(&edge, &seed), oracle_encode(&edge, &seed));
         }
     }
+    // The smallest and the largest number a cell can hold, and cells whose
+    // number is all ones up to a limb boundary of the decoder.
+    let mut cells = vec![[0u8; CELL_LEN], [0xFF; CELL_LEN]];
+    for ones in [8usize, 16, 64, 736, 744, 1488, 1496, 1497] {
+        let mut cell = [0u8; CELL_LEN];
+        cell[..ones].fill(0xFF);
+        cells.push(cell);
+        let mut cell = [0xFFu8; CELL_LEN];
+        cell[..ones].fill(0);
+        cells.push(cell);
+    }
+    for (i, cell) in cells.iter().enumerate() {
+        assert_eq!(decode(cell), oracle_decode(cell), "edge cell {i}");
+    }
 }
 
 #[test]
