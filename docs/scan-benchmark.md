@@ -45,19 +45,24 @@ Three tests tie the model to the design:
   X25519 and `8 x G` decapsulations per record, the numbers the gate is
   stated in. Every run prints these counts.
 
-The model uses the fastest primitives the engine has: the receiver's X25519
-keys are kept ready (`curve::DhSecret`, which runs on AWS-LC), and ML-KEM runs
-on AVX2 where the processor has it. Two limits on what that shows:
+The model uses the fastest primitives the engine has, and the report names
+them under `backends`, so a result from another machine says what it measured:
 
-- `curve::DhSecret` sits behind the engine's `kept-dh` feature, which is off
-  in a node build. The desktop node does not link AWS-LC today, so a scanner
-  that uses it adds that library to the node. That is a decision for the
-  scanner's own work package; until then the X25519 times of the model are
-  what the scan could cost, not what a node build contains.
-- The gains are for x86_64 on Linux. AWS-LC has an assembly X25519 for x86_64
-  and aarch64 on Linux, Apple and BSD systems only; on Windows it has not been
-  measured and may be slower than the engine's own. On aarch64 ML-KEM still
-  runs the portable code, because the Neon backend is not wired in.
+- X25519: the receiver's keys are kept ready (`curve::DhSecret`). With the
+  engine's `kept-dh` feature, which this benchmark turns on, a kept key runs
+  on AWS-LC where AWS-LC has an assembly X25519 (x86_64 and aarch64 on Linux,
+  Android, Apple systems and the BSDs), and `backends.x25519` reads `aws-lc`.
+  On Windows AWS-LC has no assembly and measured 3.6 times slower than the
+  engine's own X25519 (196 against 54 microseconds), so there a kept key runs
+  the engine's own and the report reads `curve25519-elligator2`.
+- ML-KEM: AVX2 on x86_64 where the processor has it, Neon on aarch64,
+  portable code otherwise (`backends.ml_kem`). The Neon path compiles but has
+  not run anywhere yet; its first run is the phone test below.
+
+The `kept-dh` feature is off in a node build, and the desktop node does not
+link AWS-LC today. The scanner's work package turns it on (the owner's ruling
+of 2026-12-07); until then the X25519 times of the model are what the scan
+will cost, not what a node build contains.
 
 A run prints the mean time of each step, so two runs can be
 compared step by step. The Elligator2 decode and the hash did not change
@@ -142,23 +147,53 @@ from `/proc` and are null where there is none.
 ## On a phone
 
 The gate names a phone. The binary is a plain command-line program, so it can
-be pushed to a device and run from a shell. The steps below follow the
-repository's Android build (`docs/install/android.md`); they have not been run
-yet, because no NDK was at hand when the harness was written:
+be pushed to a device and run from a shell. The steps below use the
+repository's Android build tools (`docs/install/android.md`, steps 1 to 3:
+Rust, the NDK with `ANDROID_NDK_HOME` set, and `cargo-ndk`). **They have not
+been run yet**: the machine the harness was written on has no NDK.
+
+First run the engine's tests on an aarch64 machine, because the Neon ML-KEM
+path and AWS-LC's aarch64 X25519 have not run anywhere yet. On an Apple
+Silicon Mac that is one command:
 
 ```sh
-rustup target add aarch64-linux-android
-export ANDROID_NDK_HOME=...        # an installed NDK
-T=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
-CC_aarch64_linux_android=$T/aarch64-linux-android26-clang \
-AR_aarch64_linux_android=$T/llvm-ar \
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$T/aarch64-linux-android26-clang \
-    cargo build --release --target aarch64-linux-android \
-    -p epix-channel --example scan_bench
-adb push target/aarch64-linux-android/release/examples/scan_bench /data/local/tmp/
-adb shell /data/local/tmp/scan_bench build --kind next --dir /data/local/tmp/pool --records 100000
-adb shell /data/local/tmp/scan_bench scan --kind next-model --dir /data/local/tmp/pool --generations 3
+cargo test -p epix-pairwise-engine
 ```
+
+Without one, build the test program for the phone and run it there:
+
+```sh
+cargo ndk -t arm64-v8a test --no-run -p epix-pairwise-engine --lib
+# cargo prints the path of the test program it built; push that file
+adb push target/aarch64-linux-android/debug/deps/epix_pairwise_engine-<hash> /data/local/tmp/engine_tests
+adb shell chmod +x /data/local/tmp/engine_tests
+adb shell /data/local/tmp/engine_tests
+```
+
+Every test must pass, among them `every_backend_gives_the_same_answers`,
+`scrub_replaces_every_part_of_the_private_key` and the three
+`kept_secret_agrees_with_dh` tests.
+
+Then the benchmark. Start with 10,000 records to see that it works, then run
+the gate's 100,000 (2.76 GB on the phone):
+
+```sh
+cargo ndk -t arm64-v8a build --release -p epix-channel --example scan_bench
+adb push target/aarch64-linux-android/release/examples/scan_bench /data/local/tmp/
+adb shell chmod +x /data/local/tmp/scan_bench
+B=/data/local/tmp/scan_bench; P=/data/local/tmp/pool
+adb shell $B build --kind next --dir $P --records 100000
+adb shell $B scan --kind next-model --dir $P --generations 3 --marks $P/marks --json /data/local/tmp/cold.json
+adb shell $B scan --kind next-model --dir $P --generations 4 --marks $P/marks --json /data/local/tmp/rotation.json
+adb pull /data/local/tmp/cold.json; adb pull /data/local/tmp/rotation.json
+adb shell rm -r $P /data/local/tmp/scan_bench /data/local/tmp/engine_tests
+```
+
+What to read in `cold.json`: `scan.minutes_per_100k_records` is the gate's
+number; `backends` should read `aws-lc` and `neon`; `micros_each` gives the
+time of each step. Keep the phone plugged in, awake and cool: a phone that
+gets hot slows its processor down, and a run made that way overstates the
+cost. Note the phone model with the result.
 
 A shell run measures processor time on that phone. It does not measure the
 app under battery and screen-off limits.

@@ -7,18 +7,18 @@
 //! first-contact record's tag from the pseudorandom HMAC tags of established
 //! records.
 //!
-//! `DhSecret` (feature `kept-dh`, off by default) is the one exception to the
-//! single library: a private key kept ready for the many exchanges of a pool
-//! scan, which runs the X25519 of AWS-LC. It computes the same function as
-//! [`dh`], and the tests hold the two to each other. Where AWS-LC has an
-//! assembly X25519 (x86_64 and aarch64 on Linux, Apple and BSD systems) an
-//! exchange takes less than half the time of [`dh`]; elsewhere, Windows
-//! included, it has not been measured and may be slower. The browser and
-//! mobile builds already link AWS-LC for TLS. The desktop node does not, so
-//! turning the feature on for it adds that library to the node.
+//! [`DhSecret`] is the one exception to the single library: a private key
+//! kept ready for the many exchanges of a pool scan. It computes the same
+//! function as [`dh`], and the tests hold the two to each other. With the
+//! `kept-dh` feature (off by default) it runs the X25519 of AWS-LC on the
+//! platforms where AWS-LC has an assembly X25519: x86_64 and aarch64 on
+//! Linux, Android, Apple systems and the BSDs. There an exchange takes less
+//! than half the time of [`dh`]. Everywhere else, and without the feature, it
+//! runs [`dh`] itself: on Windows AWS-LC falls back to portable C and
+//! measured 3.6 times slower than [`dh`]. The browser and mobile builds
+//! already link AWS-LC for TLS. The desktop node does not, so turning the
+//! feature on for it adds that library to the node.
 
-#[cfg(feature = "kept-dh")]
-use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
 use curve25519_elligator2::{MapToPointVariant, MontgomeryPoint, Randomized};
 
 /// The x25519 public key for a 32-byte secret scalar.
@@ -33,44 +33,116 @@ pub fn dh(secret: &[u8; 32], peer_public: &[u8; 32]) -> [u8; 32] {
         .to_bytes()
 }
 
+/// The X25519 of AWS-LC, on the platforms where it is assembly. The condition
+/// is AWS-LC's own (`CURVE25519_S2N_BIGNUM_CAPABLE`), and the dependency in
+/// Cargo.toml is declared for the same targets: keep the three in step.
+#[cfg(all(
+    feature = "kept-dh",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )
+))]
+mod fast {
+    use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
+
+    pub const NAME: &str = "aws-lc";
+
+    /// AWS-LC holds a copy of the key and wipes it when this is dropped.
+    pub struct Key(PrivateKey);
+
+    impl Key {
+        /// Panics only when the library cannot allocate the key.
+        pub fn new(secret: &[u8; 32]) -> Self {
+            Key(PrivateKey::from_private_key(&X25519, secret)
+                .expect("every 32-byte string is an X25519 private key"))
+        }
+
+        /// `None` when the library reports an error: for a point of small
+        /// order, and when it cannot allocate.
+        pub fn dh(&self, peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+            let peer = UnparsedPublicKey::new(&X25519, peer_public);
+            agree(&self.0, &peer, (), |shared| {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(shared);
+                Ok(out)
+            })
+            .ok()
+        }
+    }
+}
+
+/// No faster X25519 on this platform or in this build: every exchange goes to
+/// [`dh`].
+#[cfg(not(all(
+    feature = "kept-dh",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )
+)))]
+mod fast {
+    pub const NAME: &str = "curve25519-elligator2";
+
+    pub struct Key;
+
+    impl Key {
+        pub fn new(_secret: &[u8; 32]) -> Self {
+            Key
+        }
+
+        pub fn dh(&self, _peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+            None
+        }
+    }
+}
+
 /// An X25519 private key kept ready for many exchanges with different peers.
 ///
 /// A pool scan does several exchanges for every slot of every record, with a
-/// handful of private keys, and they are most of its cost. AWS-LC holds one
-/// copy of the key and wipes it when this value is dropped; a second copy is
-/// kept here for the fallback in [`DhSecret::dh`] and wiped the same way.
-#[cfg(feature = "kept-dh")]
+/// handful of private keys, and they are most of its cost. Where a faster
+/// X25519 is built in (see the module text) it holds one copy of the key; a
+/// second copy is kept here for [`dh`] and wiped when this value is dropped.
 pub struct DhSecret {
-    key: PrivateKey,
+    fast: fast::Key,
     secret: zeroize::Zeroizing<[u8; 32]>,
 }
 
-#[cfg(feature = "kept-dh")]
 impl DhSecret {
     /// Keep `secret` (clamped when used, as in [`dh`]) ready for exchanges.
-    /// Panics only when the library cannot allocate the key.
     pub fn new(secret: &[u8; 32]) -> Self {
         DhSecret {
-            key: PrivateKey::from_private_key(&X25519, secret)
-                .expect("every 32-byte string is an X25519 private key"),
+            fast: fast::Key::new(secret),
             secret: zeroize::Zeroizing::new(*secret),
         }
     }
 
+    /// The X25519 implementation this build runs for a kept key: `"aws-lc"`
+    /// or `"curve25519-elligator2"`.
+    pub fn backend() -> &'static str {
+        fast::NAME
+    }
+
     /// x25519 Diffie-Hellman with `peer_public`. Equal to [`dh`] for every
-    /// input, by construction: the library reports an error for a point of
-    /// small order (where [`dh`] returns the all-zero secret) and when it
-    /// cannot allocate, and on any error this computes the answer with
-    /// [`dh`] itself. A caller sees one behaviour, and a failure inside the
-    /// library can never pass as a shared secret.
+    /// input, by construction: whenever the faster library gives no answer
+    /// (it reports a point of small order, where [`dh`] returns the all-zero
+    /// secret, as an error), this computes the answer with [`dh`] itself. A
+    /// caller sees one behaviour, and a failure inside the library can never
+    /// pass as a shared secret.
     pub fn dh(&self, peer_public: &[u8; 32]) -> [u8; 32] {
-        let peer = UnparsedPublicKey::new(&X25519, peer_public);
-        agree(&self.key, &peer, (), |shared| {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(shared);
-            Ok(out)
-        })
-        .unwrap_or_else(|()| dh(&self.secret, peer_public))
+        self.fast
+            .dh(peer_public)
+            .unwrap_or_else(|| dh(&self.secret, peer_public))
     }
 }
 
@@ -123,9 +195,24 @@ mod tests {
         assert_eq!(ab, ba, "x25519 DH agrees from both sides");
     }
 
-    /// `DhSecret` runs another X25519 implementation than `dh`. They must
+    /// Where AWS-LC has an assembly X25519 and the feature is on, `DhSecret`
+    /// runs on it. This is the case the scan benchmark measures.
+    #[cfg(all(feature = "kept-dh", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn kept_secret_runs_on_aws_lc_on_linux() {
+        assert_eq!(DhSecret::backend(), "aws-lc");
+    }
+
+    /// On Windows AWS-LC has no assembly X25519 and measured 3.6 times
+    /// slower than `dh`, so `DhSecret` must not use it there.
+    #[cfg(windows)]
+    #[test]
+    fn kept_secret_runs_on_the_engine_on_windows() {
+        assert_eq!(DhSecret::backend(), "curve25519-elligator2");
+    }
+
+    /// `DhSecret` may run another X25519 implementation than `dh`. They must
     /// never differ: one side of a handshake may use either.
-    #[cfg(feature = "kept-dh")]
     #[test]
     fn kept_secret_agrees_with_dh() {
         for _ in 0..300 {
@@ -147,7 +234,6 @@ mod tests {
     /// A public key may be written as a number at or above the field prime
     /// `p = 2^255 - 19`; both implementations must reduce it. `p + 9` is the
     /// base point, so the answer there is the public key of the secret.
-    #[cfg(feature = "kept-dh")]
     #[test]
     fn kept_secret_agrees_with_dh_on_numbers_above_the_prime() {
         for secret in [rand32(), rand32(), [0x42; 32]] {
@@ -177,7 +263,6 @@ mod tests {
     /// The points of small order, where the shared secret is all zeros
     /// whatever the secret is. `dh` returns the zeros, and so must `DhSecret`,
     /// although its library reports them as an error.
-    #[cfg(feature = "kept-dh")]
     #[test]
     fn kept_secret_agrees_with_dh_on_points_of_small_order() {
         fn from_hex(hex: &str) -> [u8; 32] {

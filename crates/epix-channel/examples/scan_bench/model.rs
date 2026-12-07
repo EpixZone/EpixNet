@@ -123,6 +123,16 @@ pub struct Scanner {
     pub timers: Timers,
 }
 
+/// The X25519 implementation the model's receiver runs.
+pub fn x25519_backend() -> &'static str {
+    curve::DhSecret::backend()
+}
+
+/// The ML-KEM implementation the model's receiver runs.
+pub fn ml_kem_backend() -> &'static str {
+    pq::backend_name()
+}
+
 fn derive(seed: &[u8; 32], label: &str, index: u32, out: &mut [u8]) {
     kdf(label, &index.to_le_bytes(), seed, out);
 }

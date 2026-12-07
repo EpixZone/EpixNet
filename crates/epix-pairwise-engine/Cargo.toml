@@ -21,16 +21,21 @@ base64 = "0.23"
 hex = "0.4"
 getrandom = "0.4"
 zeroize = "1"
-# X25519 for curve::DhSecret, behind the `kept-dh` feature. Same features as
-# the copy that rustls brings into the browser and mobile builds.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 # ML-KEM-1024 (FIPS 203). Pinned exactly; only src/pq.rs names this crate.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 
+# X25519 for curve::DhSecret, behind the `kept-dh` feature, and only for the
+# targets where AWS-LC has an assembly X25519 (the condition is repeated in
+# src/curve.rs). Same features as the copy that rustls brings into the browser
+# and mobile builds.
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))'.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+
 [features]
-# curve::DhSecret: a kept X25519 private key that runs on AWS-LC. Off by
-# default: the desktop node does not link AWS-LC, and nothing in it uses this
-# type yet. The scan benchmark in epix-channel turns it on.
+# curve::DhSecret runs on AWS-LC where that is faster. Off by default: the
+# desktop node does not link AWS-LC, and nothing in it uses DhSecret yet. The
+# scan benchmark in epix-channel turns it on. On Windows the feature changes
+# nothing.
 kept-dh = ["dep:aws-lc-rs"]
 
 [dev-dependencies]

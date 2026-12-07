@@ -7,9 +7,12 @@
 // The library builds its AVX2 backend on every x86_64 target (its build script
 // turns it on, unless LIBCRUX_DISABLE_SIMD256 is set in the environment, which
 // this file does not support), and leaves the decision to use it to the caller.
-// On aarch64 it builds a Neon backend that this file does not use yet.
+// On aarch64 it builds its Neon backend the same way (LIBCRUX_DISABLE_SIMD128
+// turns that off and is not supported here either).
 #[cfg(target_arch = "x86_64")]
 use libcrux_ml_kem::mlkem1024::avx2::unpacked as avx2;
+#[cfg(target_arch = "aarch64")]
+use libcrux_ml_kem::mlkem1024::neon::unpacked as neon;
 use libcrux_ml_kem::mlkem1024::portable::unpacked as portable;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
 
@@ -29,25 +32,53 @@ const SCRUB_SEED: [u8; SEED_LEN] = [0u8; SEED_LEN];
 /// The implementation of the library a key is expanded for. Every backend
 /// computes the same function; they differ in speed only. Decapsulation with
 /// AVX2 takes about half the time of the portable code, and a pool scan is
-/// mostly decapsulations of ciphertexts that are not for this key.
+/// mostly decapsulations of ciphertexts that are not for this key. The Neon
+/// backend has not been timed yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Portable,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
 }
 
 impl Backend {
     /// The backends the processor this is running on has the instructions
-    /// for, slowest first. Decided at run time, not by the build.
+    /// for, slowest first. AVX2 is decided at run time, not by the build.
+    /// Neon is part of every aarch64 processor, so there is nothing to check.
     fn runnable() -> Vec<Backend> {
         let mut all = vec![Backend::Portable];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             all.push(Backend::Avx2);
         }
+        #[cfg(target_arch = "aarch64")]
+        all.push(Backend::Neon);
         all
     }
+
+    fn best() -> Backend {
+        *Backend::runnable()
+            .last()
+            .expect("portable is always there")
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Backend::Portable => "portable",
+            #[cfg(target_arch = "x86_64")]
+            Backend::Avx2 => "avx2",
+            #[cfg(target_arch = "aarch64")]
+            Backend::Neon => "neon",
+        }
+    }
+}
+
+/// The ML-KEM implementation a new key uses on this machine: `"avx2"`,
+/// `"neon"` or `"portable"`.
+pub fn backend_name() -> &'static str {
+    Backend::best().name()
 }
 
 /// An expanded key, in the form of one backend.
@@ -55,6 +86,8 @@ enum Key {
     Portable(Box<portable::MlKem1024KeyPairUnpacked>),
     #[cfg(target_arch = "x86_64")]
     Avx2(Box<avx2::MlKem1024KeyPairUnpacked>),
+    #[cfg(target_arch = "aarch64")]
+    Neon(Box<neon::MlKem1024KeyPairUnpacked>),
 }
 
 impl Key {
@@ -64,6 +97,8 @@ impl Key {
             Key::Portable(key) => portable::generate_key_pair_mut(*seed, key),
             #[cfg(target_arch = "x86_64")]
             Key::Avx2(key) => avx2::generate_key_pair_mut(*seed, key),
+            #[cfg(target_arch = "aarch64")]
+            Key::Neon(key) => neon::generate_key_pair_mut(*seed, key),
         }
     }
 }
@@ -86,10 +121,7 @@ impl PqSecret {
     /// Expand a key pair from its 64-byte seed `d | z`, for the fastest
     /// backend this processor can run.
     pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
-        let best = *Backend::runnable()
-            .last()
-            .expect("portable is always there");
-        Self::from_seed_on(seed, best)
+        Self::from_seed_on(seed, Backend::best())
     }
 
     /// Expand a key pair for one backend. Panics when this processor cannot
@@ -101,6 +133,8 @@ impl PqSecret {
             Backend::Portable => Key::Portable(Box::new(portable::init_key_pair())),
             #[cfg(target_arch = "x86_64")]
             Backend::Avx2 => Key::Avx2(Box::new(avx2::init_key_pair())),
+            #[cfg(target_arch = "aarch64")]
+            Backend::Neon => Key::Neon(Box::new(neon::init_key_pair())),
         };
         key.expand(seed);
         PqSecret { key }
@@ -112,6 +146,8 @@ impl PqSecret {
             Key::Portable(_) => Backend::Portable,
             #[cfg(target_arch = "x86_64")]
             Key::Avx2(_) => Backend::Avx2,
+            #[cfg(target_arch = "aarch64")]
+            Key::Neon(_) => Backend::Neon,
         }
     }
 
@@ -122,6 +158,8 @@ impl PqSecret {
             Key::Portable(key) => portable::key_pair_serialized_public_key_mut(key, &mut pk),
             #[cfg(target_arch = "x86_64")]
             Key::Avx2(key) => avx2::key_pair_serialized_public_key_mut(key, &mut pk),
+            #[cfg(target_arch = "aarch64")]
+            Key::Neon(key) => neon::key_pair_serialized_public_key_mut(key, &mut pk),
         }
         pk.into()
     }
@@ -135,6 +173,8 @@ impl PqSecret {
             Key::Portable(key) => portable::decapsulate(key, &ct),
             #[cfg(target_arch = "x86_64")]
             Key::Avx2(key) => avx2::decapsulate(key, &ct),
+            #[cfg(target_arch = "aarch64")]
+            Key::Neon(key) => neon::decapsulate(key, &ct),
         }
     }
 
@@ -248,12 +288,24 @@ mod tests {
     #[test]
     fn a_new_key_uses_the_fastest_backend_of_this_machine() {
         let sk = PqSecret::from_seed(&[7u8; 64]);
+        // What `backend_name` reports is what a new key really uses.
+        assert_eq!(backend_name(), sk.backend().name());
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             assert_eq!(sk.backend(), Backend::Avx2);
+            assert_eq!(backend_name(), "avx2");
             return;
         }
-        assert_eq!(sk.backend(), Backend::Portable);
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(sk.backend(), Backend::Neon);
+            assert_eq!(backend_name(), "neon");
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            assert_eq!(sk.backend(), Backend::Portable);
+            assert_eq!(backend_name(), "portable");
+        }
     }
 
     #[test]

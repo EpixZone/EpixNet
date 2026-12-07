@@ -354,6 +354,9 @@ fn run(options: &Options) -> Result<Value, String> {
             if let Some(error) = scan.marks_save_error {
                 out["marks_save_error"] = json!(error);
             }
+            out["backends"] = json!({
+                "x25519": model::x25519_backend(), "ml_kem": model::ml_kem_backend(),
+            });
             out["counters"] = json!({
                 "elligator": c.elligator, "x25519": c.x25519, "mask": c.mask, "kemeleon": c.kemeleon,
                 "decaps": c.decaps, "hash": c.hash, "header_attempts": c.header_attempts,
@@ -721,6 +724,11 @@ mod tests {
         let scanned = run(&options("scan", "next-model", next.path())).unwrap();
         assert_eq!(scanned["model"], true);
         assert_eq!(scanned["scan"]["records"], 4);
+        // The report names the implementations that ran, so a result from
+        // another machine says what it measured.
+        assert_eq!(scanned["backends"]["x25519"], model::x25519_backend());
+        assert_eq!(scanned["backends"]["ml_kem"], model::ml_kem_backend());
+        assert!(["avx2", "neon", "portable"].contains(&model::ml_kem_backend()));
         assert_eq!(scanned["counters"]["elligator"], 32);
         assert_eq!(scanned["counters"]["kemeleon"], 32);
         assert_eq!(scanned["counters"]["x25519"], 128);
