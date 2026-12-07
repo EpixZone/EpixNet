@@ -86,7 +86,7 @@ impl std::fmt::Display for BeaconAttestError {
 
 // --- minimal protobuf reader -------------------------------------------------
 
-fn read_uvarint(b: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn read_uvarint(b: &[u8]) -> Option<(u64, usize)> {
     let mut x = 0u64;
     let mut s = 0u32;
     for (i, &byte) in b.iter().enumerate().take(10) {
@@ -100,7 +100,7 @@ fn read_uvarint(b: &[u8]) -> Option<(u64, usize)> {
 }
 
 /// One protobuf field: its number and either a varint or length-delimited bytes.
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Varint(u32, u64),
     Bytes(u32, &'a [u8]),
     Other,
@@ -108,7 +108,7 @@ enum Field<'a> {
 
 /// Iterate the top-level fields of a protobuf message. `None` on a malformed
 /// buffer (a length running past the end, an unknown wire type).
-fn fields(buf: &[u8]) -> Option<Vec<Field<'_>>> {
+pub(crate) fn fields(buf: &[u8]) -> Option<Vec<Field<'_>>> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < buf.len() {
@@ -201,14 +201,14 @@ fn parse_beacon_extension(ext: &[u8]) -> Option<BeaconExtension> {
 
 /// The CometBFT consensus address of an ed25519 key: the first 20 bytes of its
 /// SHA-256.
-fn consensus_address(pubkey: &[u8; 32]) -> [u8; 20] {
+pub(crate) fn consensus_address(pubkey: &[u8; 32]) -> [u8; 20] {
     let digest = Sha256::digest(pubkey);
     let mut out = [0u8; 20];
     out.copy_from_slice(&digest[..20]);
     out
 }
 
-fn supermajority(power: u64, total: u64, min_power_bps: u32) -> bool {
+pub(crate) fn supermajority(power: u64, total: u64, min_power_bps: u32) -> bool {
     total > 0
         && (power as u128) * 3 > (total as u128) * 2
         && (power as u128) * 10_000 >= (total as u128) * (min_power_bps as u128)

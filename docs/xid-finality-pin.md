@@ -25,9 +25,12 @@ At boot the node reads `xid_pin.json` from its data root:
   it asks several independent CometBFT RPC operators (from the
   cosmos/chain-registry: Epix, OneNov, Vinjan.Inc, dnsarz; override with
   `xid_bootstrap_rpcs`, quorum with `xid_bootstrap_quorum`, default 2) for the
-  current chain head and requires EXACT agreement (chain id, header hash,
-  validator-set hashes) from at least the quorum AND a strict majority of the
-  operators that answered. The comparison height is the highest one that
+  validator set of a recent height and requires EXACT agreement (the same
+  set, hashed by the node itself) from at least the quorum AND a strict
+  majority of the operators that answered. More than 2/3 of the agreed set
+  must also have signed that height's vote extensions for the expected chain
+  id, with a block time less than an hour old. The comparison height is the
+  highest one that
   enough operators to agree have reached, so one operator reporting a low or
   stale height cannot block the bootstrap, and an operator that cannot serve
   that height counts against agreement. The agreed set is adopted as the trust
@@ -78,16 +81,14 @@ vote extensions), derives each `valcons` as
 `bech32("epixvalcons", sha256(consensus_pubkey)[..20])`, and writes
 `xid_pin.json`.
 
-Why the full set and not the signers: the light client bootstraps by requiring
-the pin to EQUAL the validator set at the pin height (hash-bound to that
-header's `validators_hash`), and more than 2/3 of the pinned voting power to
-have signed that header - the trust splice. A pin older than the trusting
-period is not spliced at all (the node re-anchors by network quorum, below).
-A signer-derived pin omits any
-validator that missed the block or has not upgraded its vote-extension
-signing, and then never matches. A non-signing validator in the pin only
-counts toward the >2/3 denominator; capture never has to wait for a
-fully-signed height.
+Why the full set and not the signers: the pin is the validator set the light
+client starts from, and it moves on only when more than 2/3 of the PINNED
+voting power signed the next set (below). A signer-derived pin omits any
+validator that missed the block, so its powers and total are not the chain's.
+A non-signing validator in the pin only counts toward the >2/3 denominator;
+capture never has to wait for a fully-signed height. A pin older than the
+trusting period is not followed from at all (the node re-anchors by network
+quorum, below).
 
 The capture step is the ONE trusted operation (the pin is the root of trust):
 verify the output against a second independent RPC before shipping, and place
@@ -97,14 +98,49 @@ dir). Verify the boot log shows `resolution now requires >2/3 attestation`.
 
 ## Re-pinning is automatic: the light client
 
-The shipped pin is only the COLD-START ANCHOR. From it, the node's embedded
-CometBFT light client (`epix_chain::lightclient`, `spawn_xid_lightclient`)
-skip-verifies signed headers forward and republishes each verified validator
-set as the active pin - so the trusted set tracks the LIVE set, validator
-churn and maintenance never strand resolution, and no re-pin release is ever
-shipped. A node that connects at least once per trusting period (2/3 of the
-21-day unbonding period, ~14 days) never needs a new `xid_pin.json`; a
-year-old binary keeps working.
+The shipped pin is only the COLD-START ANCHOR. From it, the node's light
+client (`epix_chain::lightclient`, `spawn_xid_lightclient`) follows the
+validator set as it changes and republishes each verified set as the active
+pin - so the trusted set tracks the LIVE set, validator churn and maintenance
+never strand resolution, and no re-pin release is ever shipped. A node that
+connects at least once per trusting period (2/3 of the 21-day unbonding
+period, ~14 days) never needs a new `xid_pin.json`; a year-old binary keeps
+working.
+
+How one step works (`epix_chain::valset_attest`). Since EpixChain v0.7.6 every
+validator's vote extension at height `h` carries `next_validators_hash`, the
+hash of the validator set of `h + 1`, signed with its consensus key like the
+rest of the extension. The node:
+
+1. fetches block `h + 1` and reads the extensions made at `h` (its first
+   transaction);
+2. checks each signature against the set it TRUSTS and requires more than 2/3
+   of that set's voting power to have signed one hash and one block time;
+3. fetches the validator set of `h + 1` from any endpoint and requires it to
+   hash to that value (CometBFT's `ValidatorSet.Hash`, computed by the node);
+4. makes that set the pin, dated with the signed block time.
+
+No block header is verified and no CometBFT library is linked. `h` can be far
+ahead of the trusted height: the step works as long as validators holding more
+than 2/3 of the trusted power still sign there. When they do not (more than a
+third of the stake moved since the node last looked), the node tries a nearer
+height, takes the set it proves and continues from it. Each cycle is one
+`/status`, one `/block` and one `/validators` request when the set is
+unchanged.
+
+What this rests on, compared with verifying block headers:
+
+- Forging a step needs more than 2/3 of the trusted voting power to sign a
+  false set. That is the bound the xID digest and the beacon checks already
+  have, on the same signatures.
+- A validator that signs two conflicting blocks can be slashed. One that signs
+  a false vote extension cannot: CometBFT has no evidence type for it.
+- Heights before the chain upgrade name no validator set. A node whose pin is
+  from before the upgrade crosses it as long as more than 2/3 of the pinned
+  power still signs after it; otherwise it re-anchors by network quorum.
+- A chain that does not attest validator sets at all (before v0.7.6) cannot be
+  followed: the light client reports `the chain does not attest validator
+  sets yet` and the pin stays until its window ends.
 
 A node offline LONGER than the trusting period re-anchors AUTOMATICALLY the
 same way a fresh install does: network-quorum bootstrap. So "off for a year,

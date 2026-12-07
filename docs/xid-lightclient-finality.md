@@ -217,9 +217,11 @@ verifies (small N), cacheable per digest.
 - Pin `{ valcons → (ed25519 pubkey, voting_power) }` + `chain_id` in
   config/app, re-pinned on validator-set changes (governance / app release). Small,
   slowly-changing set.
-- **Optional later**: accept a pinned-set *update* only if signed by ≥2/3 of the
-  current pinned set (signed transitions), removing manual re-pin. Out of scope for
-  v1 of this feature.
+- **Signed transitions (implemented with EpixChain v0.7.6)**: the node accepts
+  a new validator set only when more than 2/3 of the voting power it trusts
+  signed its hash, which every vote extension carries as `next_validators_hash`.
+  No manual re-pin and no header verification. See "Re-pinning is automatic" in
+  `xid-finality-pin.md`.
 
 ## Config & rollout
 
@@ -246,5 +248,6 @@ verifies (small N), cacheable per digest.
   *forgery + stale replay*, not availability.
 - Weak subjectivity: a client whose pinned set is far out of date must re-pin from a
   trusted source (standard).
-- Validator-set-change handling in v1 is manual re-pin; signed transitions are a
-  later enhancement.
+- Validator-set changes are followed from signed transitions (above). A client
+  that was away while more than 2/3 of the trusted power left the set, with no
+  endpoint still serving the blocks in between, re-anchors by network quorum.
