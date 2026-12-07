@@ -238,9 +238,12 @@ pub fn verify_beacon_attestation(
         .map(|v| (consensus_address(&v.pubkey), (&v.pubkey, v.voting_power)))
         .collect();
 
+    // Power is counted per (beacon, signed block time): callers use the time
+    // for freshness, so it has to be agreed by the same supermajority as the
+    // beacon. One validator cannot choose it.
     let mut counted: HashSet<[u8; 20]> = HashSet::new();
-    let mut power_by_beacon: HashMap<String, (u64, i64)> = HashMap::new();
-    let mut power_without: (u64, i64) = (0, 0);
+    let mut power_by_beacon: HashMap<(String, i64), u64> = HashMap::new();
+    let mut power_without: HashMap<i64, u64> = HashMap::new();
     for vote in &commit.votes {
         let Ok(address) = <[u8; 20]>::try_from(vote.validator_address.as_slice()) else {
             continue;
@@ -268,18 +271,16 @@ pub fn verify_beacon_attestation(
         }
         counted.insert(address);
         if ext.vrf_beacon.is_empty() && ext.vrf_beacon_height == 0 {
-            power_without.0 = power_without.0.saturating_add(power);
-            power_without.1 = ext.block_time;
+            let entry = power_without.entry(ext.block_time).or_insert(0);
+            *entry = entry.saturating_add(power);
         } else if ext.vrf_beacon_height == beacon_height {
-            let entry = power_by_beacon.entry(ext.vrf_beacon).or_insert((0, ext.block_time));
-            entry.0 = entry.0.saturating_add(power);
+            let entry = power_by_beacon.entry((ext.vrf_beacon, ext.block_time)).or_insert(0);
+            *entry = entry.saturating_add(power);
         }
     }
 
     let total = pinned.total_power;
-    if let Some((beacon, (power, block_time))) =
-        power_by_beacon.iter().max_by_key(|(_, (power, _))| *power)
-    {
+    if let Some(((beacon, block_time), power)) = power_by_beacon.iter().max_by_key(|(_, power)| **power) {
         if supermajority(*power, total, min_power_bps) {
             if beacon.len() != 64 || !beacon.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(BeaconAttestError::Malformed(
@@ -295,15 +296,13 @@ pub fn verify_beacon_attestation(
             }));
         }
     }
-    if supermajority(power_without.0, total, min_power_bps) {
-        return Ok(BeaconAttestation::NotCarried { signed_block_time: power_without.1 });
+    let without = power_without.iter().max_by_key(|(_, power)| **power);
+    if let Some((block_time, power)) = without {
+        if supermajority(*power, total, min_power_bps) {
+            return Ok(BeaconAttestation::NotCarried { signed_block_time: *block_time });
+        }
     }
-    let got = power_by_beacon
-        .values()
-        .map(|(p, _)| *p)
-        .max()
-        .unwrap_or(0)
-        .max(power_without.0);
+    let got = power_by_beacon.values().copied().max().unwrap_or(0).max(without.map(|(_, p)| *p).unwrap_or(0));
     Err(BeaconAttestError::InsufficientPower { got, total })
 }
 
@@ -344,9 +343,13 @@ mod tests {
 
     /// An `AttestationVoteExtension` as the chain marshals it.
     fn extension(height: u64, beacon: &str, beacon_height: u64) -> Vec<u8> {
+        extension_at(height, beacon, beacon_height, NOW)
+    }
+
+    fn extension_at(height: u64, beacon: &str, beacon_height: u64, block_time: i64) -> Vec<u8> {
         let mut out = Vec::new();
         put_varint(1, height, &mut out);
-        put_varint(2, NOW as u64, &mut out);
+        put_varint(2, block_time as u64, &mut out);
         put_bytes(3, "ab".repeat(32).as_bytes(), &mut out);
         if !beacon.is_empty() {
             put_bytes(7, beacon.as_bytes(), &mut out);
@@ -407,6 +410,39 @@ mod tests {
 
     fn verify(commit: &ExtendedCommit, pin: &PinnedSet, beacon_height: u64) -> Result<BeaconAttestation, BeaconAttestError> {
         verify_beacon_attestation(&roundtrip(commit), beacon_height, pin, NOW, 7 * 86_400, 120, 6667)
+    }
+
+    // The signed time decides how fresh a beacon looks, so one validator must
+    // not be able to choose it, wherever an endpoint lists its vote.
+    #[test]
+    fn one_validator_cannot_choose_the_signed_time() {
+        let keys: Vec<_> = (1..=4).map(|i| (key(i), 10)).collect();
+        let pin = pinned(&keys);
+        let odd = vote(&keys[3].0, extension_at(101, BEACON, 100, NOW + 3600), 101, 0);
+        let honest: Vec<_> =
+            keys.iter().take(3).map(|(k, _)| vote(k, extension(101, BEACON, 100), 101, 0)).collect();
+        for votes in [
+            std::iter::once(odd.clone()).chain(honest.clone()).collect::<Vec<_>>(),
+            honest.iter().cloned().chain(std::iter::once(odd.clone())).collect(),
+        ] {
+            match verify(&ExtendedCommit { round: 0, votes }, &pin, 100).unwrap() {
+                BeaconAttestation::Attested(b) => {
+                    assert_eq!(b.signed_block_time, NOW);
+                    assert_eq!(b.signed_power, 30, "the odd vote is not counted with the others");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Without agreement on the time there is no supermajority.
+        let split: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| vote(k, extension_at(101, BEACON, 100, NOW - i as i64), 101, 0))
+            .collect();
+        assert_eq!(
+            verify(&ExtendedCommit { round: 0, votes: split }, &pin, 100),
+            Err(BeaconAttestError::InsufficientPower { got: 10, total: 40 })
+        );
     }
 
     #[test]

@@ -16,7 +16,9 @@ finality verification on (the default once a pin is installed):
   `{error}`. The result carries `verified: true`.
 - `vrfLatestBeacon()`: the head comes from the CometBFT endpoint, so the
   signed block time of the attesting extensions must also be within the
-  finality clock skew (`XID_SKEW_SECS`, 120 s) of now. An endpoint can only
+  finality clock skew (`XID_SKEW_SECS`, 120 s) of now. That time is counted
+  with the beacon: more than 2/3 must have signed the same beacon and the
+  same time, so one validator cannot choose it. An endpoint can only
   choose among the beacons of that window; a xite that needs fairness should
   commit to a future height and use `vrfGetBeacon`.
 - `vrfMultiBlockBeacon(end, n)`: every beacon is verified;
