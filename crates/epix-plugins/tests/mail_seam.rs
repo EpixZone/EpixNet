@@ -8,7 +8,9 @@
 //! would race the first for it.
 
 use epix_plugin::Plugin;
-use epix_plugins::channel::{mail_xite, ChannelPlugin, EPIX_MAIL_XITE, MAIL_XITE_ENV};
+use epix_plugins::channel::{
+    mail_xite, ChannelPlugin, ChannelState, EPIX_MAIL_XITE, MAIL_XITE_ENV,
+};
 use epix_ui::state::{AppState, XiteEntry};
 use epix_ui::{WsCommand, WsSession};
 use epix_xite::XiteStorage;
@@ -87,12 +89,27 @@ async fn pages_and_operator(lab_mail: String) {
     let threads = cmd("channelThreads");
     let operator = WsSession::new_trusted(state.clone(), Some(hub.clone()));
     ChannelPlugin.start(&state);
+    let mut started = false;
     for _ in 0..600 {
         if threads.handle(&operator, &json!([{}])).await.is_ok() {
+            started = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        started,
+        "the channel plugin did not start within 30 seconds"
+    );
+
+    // Channel events go to the named xite without a subscription, and no
+    // longer to the real Mail address.
+    let channels = state
+        .capability::<ChannelState>("channel")
+        .expect("the plugin installed its state");
+    let clients = channels.clients.read().await.clone();
+    assert_eq!(clients.get(&lab_mail), Some(&None), "{clients:?}");
+    assert!(!clients.contains_key(EPIX_MAIL_XITE), "{clients:?}");
 
     // A page of the named xite needs no grant.
     let lab_page = WsSession::new(state.clone(), Some(lab_mail.clone()));

@@ -199,11 +199,15 @@ names another xite as Epix Mail. A sealed test network cannot hold the real
 Mail xite, because its root is signed with the owner's key, so its Mail is its
 own signed copy at another address. With the variable set, a page of that copy
 uses channels with no permission prompt, the feed links to it, and
-`channelSessionInfo` reports it as `client_xite`. The real Mail address is then
-an ordinary xite on that node. The node logs a warning at start while the
+`channelSessionInfo` reports it as `client_xite`. The real Mail address then
+holds no page privilege on that node; it stays the default of
+`channel_legacy_xites` and of the legacy mail import, which name where the old
+pool and the old mailboxes were. The node logs a warning at start while the
 variable is set. A value that is not a xite address is refused: the node logs
-an error and keeps the real address. The variable gives nothing that the node's
-operator cannot already give by granting `CHANNELS` to a xite.
+an error and keeps the real address. The variable gives a page nothing that the
+node's operator cannot already give by granting `CHANNELS` to a xite, but
+unlike a grant it does not show in the permission list. Do not export it in a
+shell that runs the test suite: the tests assume it is unset.
 
 ## Hub xite (the xID xite) contents
 

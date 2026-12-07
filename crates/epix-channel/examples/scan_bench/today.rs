@@ -79,7 +79,9 @@ mod tests {
         let scanner = Scanner::new(&dir.path().join("index.db"), [5u8; 32]).unwrap();
         let mut seen = 0;
         for file in pool::shard_files(dir.path()) {
-            for record in pool::read_shard(&std::fs::read(&file).unwrap()).unwrap() {
+            for record in
+                pool::read_shard(&std::fs::read(&file).unwrap(), pool::FORMAT_TODAY).unwrap()
+            {
                 assert!(!scanner.process(&record, 1).unwrap());
                 seen += 1;
             }

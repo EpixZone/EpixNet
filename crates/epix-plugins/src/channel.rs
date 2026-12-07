@@ -58,7 +58,7 @@ pub const EPIX_MAIL_XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 /// with the owner's key, which a lab does not have, so a lab's Mail is its
 /// own signed copy at another address. With this set to that address the node
 /// treats the copy as the mail client: no permission prompt, the feed and the
-/// dashboard link to it, and `channelInfo` names it.
+/// dashboard link to it, and `channelSessionInfo` names it.
 ///
 /// It grants nothing that the operator of the node cannot already grant: the
 /// `CHANNELS` permission on any xite gives a page the same access. Whoever
@@ -85,23 +85,26 @@ struct MailXite {
     refused: Option<String>,
 }
 
+/// What the node does with the variable as the process sees it. Fails
+/// closed: a value the node cannot use never moves the Mail privilege
+/// anywhere; the real address keeps it and the reason is kept for the log.
+fn mail_xite_resolve(var: Result<String, std::env::VarError>) -> MailXite {
+    let resolved = match var {
+        Ok(value) => mail_xite_from(Some(&value)),
+        Err(std::env::VarError::NotPresent) => mail_xite_from(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{MAIL_XITE_ENV} is not valid UTF-8"))
+        }
+    };
+    match resolved {
+        Ok(address) => MailXite { address, refused: None },
+        Err(reason) => MailXite { address: EPIX_MAIL_XITE.to_string(), refused: Some(reason) },
+    }
+}
+
 fn mail_xite_setting() -> &'static MailXite {
     static SETTING: std::sync::OnceLock<MailXite> = std::sync::OnceLock::new();
-    SETTING.get_or_init(|| {
-        let resolved = match std::env::var(MAIL_XITE_ENV) {
-            Ok(value) => mail_xite_from(Some(&value)),
-            Err(std::env::VarError::NotPresent) => mail_xite_from(None),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                Err(format!("{MAIL_XITE_ENV} is not valid UTF-8"))
-            }
-        };
-        match resolved {
-            Ok(address) => MailXite { address, refused: None },
-            // Fail closed: a value the node cannot read never moves the Mail
-            // privilege anywhere. `run_channel_plugin` logs the reason.
-            Err(reason) => MailXite { address: EPIX_MAIL_XITE.to_string(), refused: Some(reason) },
-        }
-    })
+    SETTING.get_or_init(|| mail_xite_resolve(std::env::var(MAIL_XITE_ENV)))
 }
 
 /// The xite this node treats as Epix Mail: [`EPIX_MAIL_XITE`], unless a test
@@ -4320,7 +4323,8 @@ mod feed_row_tests {
 
 #[cfg(test)]
 mod mail_seam_tests {
-    use super::{mail_xite_from, EPIX_MAIL_XITE, MAIL_XITE_ENV};
+    use super::{mail_xite_from, mail_xite_resolve, EPIX_MAIL_XITE, MAIL_XITE_ENV};
+    use std::env::VarError;
 
     const OTHER: &str = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
 
@@ -4349,6 +4353,25 @@ mod mail_seam_tests {
             let refused = mail_xite_from(Some(bad)).expect_err(bad);
             assert!(refused.contains(MAIL_XITE_ENV), "{refused}");
         }
+    }
+
+    /// Whatever the process environment holds, a value the node cannot use
+    /// leaves the privilege with the real Epix Mail and keeps the reason.
+    #[test]
+    fn an_unusable_variable_fails_closed_to_the_real_mail_xite() {
+        let unset = mail_xite_resolve(Err(VarError::NotPresent));
+        assert_eq!((unset.address.as_str(), &unset.refused), (EPIX_MAIL_XITE, &None));
+
+        let named = mail_xite_resolve(Ok(OTHER.to_string()));
+        assert_eq!((named.address.as_str(), &named.refused), (OTHER, &None));
+
+        let malformed = mail_xite_resolve(Ok("not-an-address".to_string()));
+        assert_eq!(malformed.address, EPIX_MAIL_XITE);
+        assert!(malformed.refused.unwrap().contains("not a xite address"));
+
+        let not_text = mail_xite_resolve(Err(VarError::NotUnicode("\u{fffd}".into())));
+        assert_eq!(not_text.address, EPIX_MAIL_XITE);
+        assert!(not_text.refused.unwrap().contains("UTF-8"));
     }
 }
 

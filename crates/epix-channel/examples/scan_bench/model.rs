@@ -381,6 +381,43 @@ mod tests {
         assert_eq!(FIXED_LEN, 15_360);
     }
 
+    /// The positive controls below use the same helpers on the sending and
+    /// the receiving side, so they would pass with a wrong label or a swapped
+    /// salt. This restates the schedule of the design, written out with
+    /// literal labels and explicit concatenations, and requires the helpers
+    /// to agree with it.
+    #[test]
+    fn the_schedule_is_the_one_the_design_states() {
+        let (ctx, tag, dh2, dh3, ss) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32]);
+        let cell: Vec<u8> = (0..kemeleon::CELL_LEN).map(|i| (i % 251) as u8).collect();
+
+        // mask = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 1658)
+        // W    = Kemeleon(c) XOR mask
+        let mut mask = [0u8; 1658];
+        kdf("epix-channel/fc-mask/v2", &tag, &dh2, &mut mask);
+        let w = mask_cell(&tag, &dh2, &cell);
+        assert!((0..1658).all(|i| w[i] == cell[i] ^ mask[i]));
+
+        // th1 = SHA-256(ctx | tag | W)
+        let transcript = [&ctx[..], &tag[..], &w[..]].concat();
+        assert_eq!(transcript.len(), 1722);
+        let expected_th1: [u8; 32] = Sha256::digest(&transcript).into();
+        assert_eq!(th1(&ctx, &tag, &w), expected_th1);
+
+        // fc_key = HKDF(salt=th1, ikm=DH2 | DH3 | ss, info="epix-channel/fc-hdr/v2", 32)
+        let ikm = [&dh2[..], &dh3[..], &ss[..]].concat();
+        assert_eq!(
+            header_key(&expected_th1, &dh2, &dh3, &ss),
+            kdf32("epix-channel/fc-hdr/v2", &expected_th1, &ikm)
+        );
+        // Each input matters and none can stand in for another.
+        assert_ne!(
+            header_key(&expected_th1, &dh3, &dh2, &ss),
+            header_key(&expected_th1, &dh2, &dh3, &ss)
+        );
+        assert_ne!(mask_cell(&dh2, &tag, &cell), w);
+    }
+
     #[test]
     fn model_opens_a_first_contact_for_the_right_generation_only() {
         let seed = [9u8; 32];
