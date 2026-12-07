@@ -24,11 +24,31 @@ async fn session() -> (WsSession, CommandRegistry, String) {
     (WsSession::new(state.clone(), Some("1Opt".to_string())), CommandRegistry::with_defaults(), "1Opt".to_string())
 }
 
+/// Dispatch as the page while the user answers the node's dialog with yes: a
+/// page's optionalHelp and optionalHelpAll(true) ask first,
+/// and only an ADMIN caller skips the dialog.
+async fn approved(s: &WsSession, reg: &CommandRegistry, cmd: &str, params: Value) -> Result<Value, String> {
+    s.state.register_bound_conn(s.address().unwrap(), 1);
+    let mut events = s.state.subscribe_events();
+    let state = s.state.clone();
+    let answer = tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            let payload: Value = serde_json::from_str(&event.payload).unwrap();
+            if payload["cmd"] == "confirm" {
+                state.resolve_callback(payload["id"].as_i64().unwrap(), json!(true));
+                return;
+            }
+        }
+    });
+    let result = reg.dispatch(s, cmd, &params, 1).await;
+    answer.abort();
+    result
+}
+
 #[tokio::test]
 async fn help_add_reports_count_and_size() {
     let (s, reg, _addr) = session().await;
-    let res = reg
-        .dispatch(&s, "optionalHelp", &json!({ "directory": "big/", "title": "Big set" }), 1)
+    let res = approved(&s, &reg, "optionalHelp", json!({ "directory": "big/", "title": "Big set" }))
         .await
         .unwrap();
     assert_eq!(res["num"], 2, "two files under big/: {res}");
@@ -38,7 +58,7 @@ async fn help_add_reports_count_and_size() {
 #[tokio::test]
 async fn help_remove_and_help_all() {
     let (s, reg, _addr) = session().await;
-    reg.dispatch(&s, "optionalHelp", &json!({ "directory": "big/", "title": "B" }), 1).await.unwrap();
+    approved(&s, &reg, "optionalHelp", json!({ "directory": "big/", "title": "B" })).await.unwrap();
 
     let ok = reg
         .dispatch(&s, "optionalHelpRemove", &json!({ "directory": "big/" }), 1)
@@ -51,8 +71,7 @@ async fn help_remove_and_help_all() {
         .unwrap();
     assert_eq!(missing, json!({ "error": "Not found" }));
 
-    let val = reg
-        .dispatch(&s, "optionalHelpAll", &json!({ "value": true }), 1)
+    let val = approved(&s, &reg, "optionalHelpAll", json!({ "value": true }))
         .await
         .unwrap();
     assert_eq!(val, Value::from(true));
@@ -65,8 +84,7 @@ async fn help_remove_and_help_all() {
 #[tokio::test]
 async fn capital_o_aliases_match_the_app_call_shapes() {
     let (s, reg, addr) = session().await;
-    let res = reg
-        .dispatch(&s, "OptionalHelp", &json!(["big/", "Big set", addr]), 1)
+    let res = approved(&s, &reg, "OptionalHelp", json!(["big/", "Big set", addr]))
         .await
         .unwrap();
     assert_eq!(res["num"], 2, "{res}");
@@ -125,8 +143,7 @@ async fn merger_can_use_optional_help_on_its_merged_xites() {
     assert_eq!(err, "Forbidden");
 
     s.state.add_permission(&addr, "Merger:Test").await;
-    let res = reg
-        .dispatch(&s, "OptionalHelp", &json!(["data/", "Hub files", "1Hub"]), 1)
+    let res = approved(&s, &reg, "OptionalHelp", json!(["data/", "Hub files", "1Hub"]))
         .await
         .unwrap();
     assert_eq!(res["num"], 0, "hub declares no optional files: {res}");

@@ -6,6 +6,7 @@
 //! a resolution - a tampered proof is rejected.
 
 mod attestation;
+pub mod beacon_attest;
 mod checkpoint;
 mod finality;
 mod identity_snapshot;
@@ -198,6 +199,28 @@ where
     }
     note_endpoint_rotation(endpoints, all_unreachable);
     Err(last.expect("at least one endpoint was attempted"))
+}
+
+/// Map a failed request to one endpoint for [`rotate_endpoints`]. Only a
+/// failure to REACH the endpoint (connect, timeout, a transport error) stays
+/// [`ChainError::Rpc`] and so counts towards the outage memo. A request this
+/// node could not even build (an oversized or invalid URL: nothing was sent)
+/// and an answer that is not the JSON asked for (an HTTP error page from the
+/// endpoint or a proxy in front of it) are [`ChainError::Malformed`]: neither
+/// says the endpoint is down, and counting them let one lookup a xite page
+/// chose stop every lookup in the process from dialing for the cooldown.
+pub(crate) fn endpoint_request_error(error: reqwest::Error) -> ChainError {
+    if error.is_timeout() || error.is_connect() {
+        return ChainError::Rpc(error.to_string());
+    }
+    if error.is_builder() {
+        // The message would carry the whole (possibly huge) URL.
+        return ChainError::Malformed("invalid chain request, not sent".into());
+    }
+    if error.is_status() || error.is_decode() || error.is_body() || error.is_redirect() {
+        return ChainError::Malformed(format!("chain endpoint answered unusably: {error}"));
+    }
+    ChainError::Rpc(error.to_string())
 }
 
 /// How long a rotation that failed to REACH every endpoint short-circuits the
@@ -479,6 +502,45 @@ pub fn finality_pin_anchor() -> Option<String> {
 /// validator set), the value the durable checkpoint binds to.
 pub fn finality_pin_fingerprint(pin: &finality::PinnedSet) -> String {
     checkpoint::pinned_set_fingerprint(pin)
+}
+
+/// The CometBFT RPC endpoints the node reads blocks from (the light client's
+/// candidates). Beacon proofs read the vote extensions a block carries from
+/// here; the signatures, not the endpoint, carry the trust.
+static CMT_RPC_URLS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Install the CometBFT RPC endpoints, most preferred first.
+pub fn set_cmt_rpc_urls(urls: Vec<String>) {
+    if let Ok(mut w) = CMT_RPC_URLS.write() {
+        *w = urls
+            .into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+    }
+}
+
+/// The CometBFT RPC endpoints: the installed list, else `EPIX_CMT_RPC_URL`,
+/// else [`DEFAULT_CMT_RPC_URL`].
+pub fn cmt_rpc_urls() -> Vec<String> {
+    let installed = CMT_RPC_URLS.read().map(|r| r.clone()).unwrap_or_default();
+    if !installed.is_empty() {
+        return installed;
+    }
+    vec![std::env::var("EPIX_CMT_RPC_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CMT_RPC_URL.to_string())]
+}
+
+/// The finality policy knobs `(skew_secs, ws_period_secs, min_power_bps)`.
+pub(crate) fn finality_policy() -> (i64, i64, u32) {
+    (
+        XID_SKEW_SECS.load(Ordering::Relaxed),
+        XID_WS_PERIOD_SECS.load(Ordering::Relaxed),
+        XID_MIN_POWER_BPS.load(Ordering::Relaxed),
+    )
 }
 
 /// Enable/disable client-side finality verification (and leaf-binding enforcement).
@@ -892,10 +954,11 @@ pub fn wake_light_client() {
 mod lc_status_tests {
     use super::*;
 
-    /// The only test that writes the status cell, so it can assert exact
-    /// values without racing another test.
+    /// Asserts exact values of the status cell, so it holds the lock the
+    /// light-client tests (which run real cycles and write the cell too) hold.
     #[test]
     fn setters_land_in_the_snapshot_and_success_clears_the_error() {
+        let _guard = FINALITY_STATE_TEST_LOCK.blocking_lock();
         lc_status::set_phase("probing");
         lc_status::set_sources(2, 4);
         lc_status::set_last_error(Some("only 2/4 sources reachable".into()));
@@ -1667,8 +1730,11 @@ impl ChainError {
     /// Whether this outcome is the chain's own answer about the name, as
     /// opposed to a failure to ask it.
     ///
-    /// Only [`ChainError::NotFound`] is authoritative: the chain was reached,
-    /// verified, and said the name does not exist. Everything else is an
+    /// Only [`ChainError::NotFound`] is authoritative: an endpoint was
+    /// reached and said the name does not exist. That answer carries NO proof
+    /// (the xID tree cannot prove absence), so it is only as good as the
+    /// endpoint, and [`xid_signers::resolve_identities_or_cached`] does not
+    /// let it override an identity this node already proved. Everything else is an
     /// outage (`Rpc`), a hostile or broken RPC (`MerkleInvalid`,
     /// `DigestMismatch`, `LeafBindingFailed`, `Malformed`), or a trust state
     /// that is not established yet (`NotFinalized`, `FinalityUnverified`,
@@ -1793,22 +1859,29 @@ pub mod xid_signers {
     }
 
     /// [`resolve_identities_checked`], with a durable-cache FALLBACK for
-    /// non-authoritative failures: when the chain cannot be asked (boot
+    /// failed lookups: when the chain cannot be asked (boot
     /// before Tor, an RPC outage, an offline mesh node), an identity list
     /// this node chain-proved earlier - still covered by the pinned trust
     /// lineage - answers instead. The bool is true when the answer came from
     /// the cache: the caller must treat the verdict as provisional and
     /// re-verify once the chain is reachable (staleness, not forgery, is the
     /// residual risk - a revocation landed after the entry was stored keeps
-    /// being honored until then). An authoritative answer (the name really
-    /// does not exist) is never masked by the cache.
+    /// being honored until then).
+    ///
+    /// "Not found" gets the same treatment when it contradicts a proven
+    /// entry. It is the one answer an endpoint can give with no proof behind
+    /// it (the xID tree has no non-membership proof), and a registered name
+    /// is never removed from the chain, so for a name this node already
+    /// proved it can only come from a hostile or misrouted endpoint. Letting
+    /// it through would hand a single endpoint a way to erase a chosen
+    /// user's content from every node that re-verifies it. A name with no
+    /// proven entry is still reported not found.
     pub async fn resolve_identities_or_cached(
         name: &str,
         tld: &str,
     ) -> super::Result<(Vec<Identity>, bool)> {
         match resolve_identities_checked(name, tld).await {
             Ok(identities) => Ok((identities, false)),
-            Err(error) if error.is_authoritative() => Err(error),
             Err(error) => match durable_cached(&format!("{name}.{tld}")) {
                 Some(identities) => Ok((identities, true)),
                 None => Err(error),
@@ -1910,6 +1983,7 @@ pub mod xid_signers {
                 active: true,
                 revoked_at: 0,
                 revoked_at_time: 0,
+                rln_commitment: String::new(),
             }
         }
 

@@ -36,6 +36,11 @@ impl Node {
         self.routing.lock().unwrap().len()
     }
 
+    /// Peer entries held in the value store, across every key.
+    pub fn stored_peers(&self) -> usize {
+        self.store.lock().unwrap().len()
+    }
+
     /// Serve an inbound RPC from `from` (whom we also learn).
     pub fn handle(&self, from: Contact, req: Request) -> Response {
         self.routing.lock().unwrap().insert(from);
@@ -151,8 +156,11 @@ impl Node {
             }
         }
         let closest = self.find_node(key, rpc).await;
+        // Each claim goes only to contacts reached over its own transport
+        // class, so no DHT node learns two of our network identities
+        // together.
         let sends = closest.iter().flat_map(|c| {
-            self_peers.iter().map(move |p| {
+            self_peers.iter().filter(|p| epix_core::self_addr_fits_link(p, &c.addr)).map(move |p| {
                 let peer = p.clone();
                 async move {
                     let _ = rpc.send(c, Request::Announce(key, peer)).await;

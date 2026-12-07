@@ -358,6 +358,19 @@ mod tests {
         assert!(!is_canonical_recoverable_signature(&alternate));
     }
 
+    /// Record verification now requires the canonical
+    /// encoding, which is safe only if every signer in the tree emits it.
+    /// Both digest schemes go through `sign_digest`; check many random keys.
+    #[test]
+    fn signers_always_emit_canonical_signatures() {
+        for i in 0..2000 {
+            let private_key = if i % 2 == 0 { new_seed() } else { new_private_key() };
+            let data = format!("record payload {i}");
+            assert!(is_canonical_recoverable_signature(&sign(&data, &private_key).unwrap()));
+            assert!(is_canonical_recoverable_signature(&sign_keccak(&data, &private_key).unwrap()));
+        }
+    }
+
     #[test]
     fn high_s_recovery_variant_is_valid_but_not_canonical() {
         let private_key = new_seed();

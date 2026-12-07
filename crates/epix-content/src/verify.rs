@@ -140,6 +140,45 @@ pub trait VerifyContext {
 /// `signers`, or an include/user rule's `signers`) plus the xite address, which
 /// is always valid. Mirrors `getValidSigners`.
 pub fn valid_signers(inner_path: &str, content: &Value, ctx: &dyn VerifyContext) -> Vec<String> {
+    signers_resolved_by(inner_path, content, ctx, &|name| ctx.resolve_xid(name))
+}
+
+/// The signers whose signature counts on a child content.json stamped with
+/// its own `modified`: [`valid_signers`], except that an xID name stands only
+/// for the linked identities that may still sign at that time. A name resolves
+/// to every identity it ever linked, revoked ones included, so that content
+/// signed before a revocation keeps verifying; without this cutoff a revoked
+/// key stays a signer of the name's directory (and of everything the name is
+/// granted) for good.
+fn signers_at_modified(inner_path: &str, content: &Value, ctx: &dyn VerifyContext) -> Vec<String> {
+    let modified = content.get("modified").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    signers_resolved_by(inner_path, content, ctx, &|name| match ctx.resolve_xid_identities(name) {
+        Some(identities) => identities
+            .iter()
+            .filter(|identity| identity_signs_at(identity, modified))
+            .map(|identity| identity.address.clone())
+            .collect(),
+        // A context that holds addresses without identity records.
+        None => ctx.resolve_xid(name),
+    })
+}
+
+/// Whether a linked identity may sign content stamped `modified`: active, or
+/// revoked with the content modified before the revocation plus grace. The
+/// same cutoff [`verify_chain_cert`] applies to the identity that made a cert.
+fn identity_signs_at(identity: &XidIdentity, modified: f64) -> bool {
+    identity.active
+        || (identity.revoked_at_time != 0
+            && modified > 0.0
+            && modified < identity.revoked_at_time as f64 + REVOCATION_GRACE_PERIOD_SECS)
+}
+
+fn signers_resolved_by(
+    inner_path: &str,
+    content: &Value,
+    ctx: &dyn VerifyContext,
+    resolve: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<String> {
     let mut signers: Vec<String> = Vec::new();
     if inner_path == "content.json" {
         // Prefer the loaded root's signers; bootstrap from the content being
@@ -159,7 +198,7 @@ pub fn valid_signers(inner_path: &str, content: &Value, ctx: &dyn VerifyContext)
     let resolved: Vec<String> = signers
         .iter()
         .filter(|s| s.contains('.'))
-        .flat_map(|name| ctx.resolve_xid(name))
+        .flat_map(|name| resolve(name))
         .collect();
     signers.extend(resolved);
     let xite = ctx.xite_address().to_string();
@@ -215,10 +254,43 @@ pub fn get_rules(inner_path: &str, content: &Value, ctx: &dyn VerifyContext) -> 
             return includes.get(&relative).cloned();
         }
         if parent.get("user_contents").is_some() {
+            if !user_contents_govern(&parts, cut, ctx) {
+                return None;
+            }
             return user_content_rules(&parent, inner_path, content);
         }
     }
     None
+}
+
+/// Whether the `user_contents` of the loaded manifest in directory
+/// `parts[..cut]` govern the path `parts`. The rules an owner writes there
+/// hold for everything below only under two limits:
+///
+/// - A user gets exactly one manifest, `<user>/content.json` directly below
+///   the rules manifest. A manifest any deeper would be a further signed unit
+///   of the same user with a full quota of its own, and one the archive check
+///   (which looks one level up) never reaches.
+/// - A manifest that itself sits in such a user slot is user content, and a
+///   `user_contents` block in it is never rules: honoring it would let any
+///   user write the rules for a namespace below their own directory.
+fn user_contents_govern(parts: &[&str], cut: usize, ctx: &dyn VerifyContext) -> bool {
+    if parts.last() == Some(&"content.json") && parts.len() - cut != 2 {
+        return false;
+    }
+    if cut == 0 {
+        return true;
+    }
+    let above_dir = parts[..cut - 1].join("/");
+    let above = if above_dir.is_empty() {
+        "content.json".to_string()
+    } else {
+        format!("{above_dir}/content.json")
+    };
+    !ctx.loaded_content(&above).is_some_and(|above| {
+        above.get("includes").and_then(Value::as_object).is_none()
+            && above.get("user_contents").is_some()
+    })
 }
 
 /// The stored content.json whose current rules govern `inner_path`. Includes
@@ -245,8 +317,13 @@ pub fn governing_content_path(inner_path: &str, ctx: &dyn VerifyContext) -> Opti
             .get("includes")
             .and_then(Value::as_object)
             .is_some_and(|includes| includes.contains_key(&relative));
-        if declared_include || parent.get("user_contents").is_some() {
+        if declared_include {
             return Some(candidate);
+        }
+        if parent.get("user_contents").is_some() {
+            // The same limits `get_rules` applies: no governor, not a
+            // more distant one.
+            return user_contents_govern(&parts, cut, ctx).then_some(candidate);
         }
     }
     None
@@ -549,6 +626,20 @@ fn verify_chain_cert(
     let Some(user_address) = rules.get("user_address").and_then(|v| v.as_str()) else {
         return err("Cannot determine user address from rules");
     };
+    // The cert subject is always `<address>#xid/<name>`, so `cert_sign` does
+    // not cover the auth type the content declares. That value feeds the urn
+    // `permission_rules` patterns are prefix-matched against, so only the one
+    // the subject fixes is accepted.
+    if content.get("cert_auth_type").and_then(|v| v.as_str()) != Some("xid") {
+        return err("Invalid cert_auth_type for xID cert");
+    }
+    // A dir named by an xID holds that xID's content only. `cert_sign` is
+    // public in every manifest its identity signed, so without this anyone
+    // could carry another name's cert (and with it that name's
+    // `cert_user_id` and permissions) into a dir of their own.
+    if user_address.contains('.') && !xid_fqdn(name).eq_ignore_ascii_case(user_address) {
+        return err(format!("xID cert name '{name}' does not match user directory"));
+    }
     let Some(identities) = ctx.resolve_xid_identities(&xid_fqdn(name)) else {
         return err(format!("xID name '{name}' not found on chain"));
     };
@@ -782,6 +873,12 @@ fn verify_content_rules(
     {
         return err("Includes not allowed");
     }
+    // Delegating a namespace is the owner's alone. User content (rules that
+    // came from `user_contents`, which always name the user) that declares
+    // `user_contents` of its own, in any form, is refused outright.
+    if rules.get("user_address").is_some() && content.get("user_contents").is_some() {
+        return err("user_contents not allowed in user content");
+    }
     Ok(())
 }
 
@@ -855,7 +952,14 @@ pub fn verify_content_file(
     let Some(signs) = signs else {
         return err("Invalid old-style sign");
     };
-    let signers = valid_signers(inner_path, content, ctx);
+    // The root's list feeds `signers_sign` and stays as declared. A child's
+    // xID-named signers are narrowed to the identities that may sign at the
+    // child's own `modified`.
+    let signers = if inner_path == "content.json" {
+        valid_signers(inner_path, content, ctx)
+    } else {
+        signers_at_modified(inner_path, content, ctx)
+    };
     let required = signs_required(inner_path, content);
 
     // A delegated signer list on the root must be authorized by the owner.
@@ -888,9 +992,8 @@ pub fn verify_content_file(
             // Epix accepts two signature schemes: the classic
             // double-SHA256 and keccak256 (chain / ethsecp256k1). User_contents
             // content is signed with keccak, so try both.
-            if epix_crypt::verify(&data, address, sig)
-                || epix_crypt::verify_keccak(&data, address, sig)
-            {
+            // Either the bare payload or the domain-separated one.
+            if crate::verify_content_signature(&data, ctx.xite_address(), address, sig) {
                 valid += 1;
             }
         }
@@ -942,6 +1045,16 @@ fn is_archived(inner_path: &str, content: &Value, ctx: &dyn VerifyContext) -> bo
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
     modified <= before || modified <= dir_archived
+}
+
+/// What downloading a root manifest stores under the xite's size limit: the
+/// manifest itself plus every required file it declares. Each path counts in
+/// full even when several paths share one hash, because every path is stored
+/// as its own copy. Optional files are bounded by the optional-files limit.
+pub fn root_download_size(content: &Value, raw_len: i64) -> Result<i64, VerifyError> {
+    raw_len
+        .checked_add(sum_file_sizes(content, "files")?)
+        .ok_or_else(|| VerifyError("files size total overflow".to_string()))
 }
 
 fn sum_file_sizes(content: &Value, node: &str) -> Result<i64, VerifyError> {
@@ -2167,6 +2280,7 @@ mod tests {
     /// formatted into the panic message: these fixtures are built from signing
     /// keys, so echoing values derived from them into test output is what the
     /// cleartext-logging scanners flag.
+    #[track_caller]
     fn assert_rejected(result: Result<(), VerifyError>, expected: &str) {
         let error = result.expect_err("expected verification to reject this content");
         assert!(error.0.contains(expected), "rejected, but not for {expected:?}");
@@ -2471,5 +2585,474 @@ mod tests {
             verify_content_file(&inner, &content, bytes.len() as i64, &ctx),
             "Valid signs: 0/1",
         );
+    }
+
+    // --- User manifests and delegation -----
+
+    /// A hub whose owner allows each user one `data.json` of at most 10000
+    /// bytes, with no cert requirement.
+    fn hub(extra: Value) -> std::collections::HashMap<String, Value> {
+        let mut parent = json!({
+            "address": "1Site", "inner_path": "data/users/content.json", "modified": 1,
+            "user_contents": {
+                "cert_signers": {}, "permissions": {},
+                "permission_rules": { ".*": { "files_allowed": "data\\.json", "max_size": 10000 } },
+            },
+        });
+        merge(&mut parent["user_contents"], extra);
+        loaded_parent(parent)
+    }
+
+    /// A manifest at `inner` signed by `key`, carrying `extra` on top.
+    fn manifest(inner: &str, key: &str, extra: Value) -> (Value, Vec<u8>) {
+        let mut content =
+            json!({ "address": "1Site", "inner_path": inner, "modified": 100, "files": {} });
+        merge(&mut content, extra);
+        sign_content(content, key)
+    }
+
+    #[test]
+    fn user_manifest_cannot_declare_user_contents() {
+        let (user_key, user) = new_identity();
+        let inner = format!("data/users/{user}/content.json");
+
+        // Control: the same manifest without the block is ordinary user
+        // content and verifies.
+        let (content, bytes) = manifest(&inner, &user_key, json!({}));
+        let ctx = user_ctx(hub(json!({})));
+        assert!(verify_content_file(&inner, &content, bytes.len() as i64, &ctx).is_ok());
+
+        // A user manifest that declares rules of its own, in any form.
+        for block in [
+            json!({}),
+            json!({ "cert_signers": {}, "permissions": {},
+                    "permission_rules": { ".*": { "files_allowed": ".*" } } }),
+        ] {
+            let (content, bytes) =
+                manifest(&inner, &user_key, json!({ "user_contents": block }));
+            let ctx = user_ctx(hub(json!({})));
+            assert_rejected(
+                verify_content_file(&inner, &content, bytes.len() as i64, &ctx),
+                "user_contents not allowed",
+            );
+        }
+
+        // Control: the owner's own rules manifest, authorized by a root
+        // include, is where user_contents belongs and keeps verifying.
+        let (owner_key, owner) = new_identity();
+        let hub_path = "data/users/content.json";
+        let (hub, hub_bytes) = sign_content(
+            json!({
+                "address": owner, "inner_path": hub_path, "modified": 2, "files": {},
+                "user_contents": { "cert_signers": {}, "permissions": {} },
+            }),
+            &owner_key,
+        );
+        let mut loaded = std::collections::HashMap::new();
+        loaded.insert(
+            "content.json".to_string(),
+            json!({ "address": owner, "includes": { hub_path: {} } }),
+        );
+        let ctx = Ctx { address: owner, loaded, limit: i64::MAX };
+        assert!(verify_content_file(hub_path, &hub, hub_bytes.len() as i64, &ctx).is_ok());
+    }
+
+    #[test]
+    fn user_manifest_cannot_govern_a_nested_namespace() {
+        let (user_key, user) = new_identity();
+        let (nested_key, nested) = new_identity();
+        let user_path = format!("data/users/{user}/content.json");
+        let nested_path = format!("data/users/{user}/{nested}/content.json");
+
+        // The user's manifest with its own rules block is present among the
+        // loaded manifests, as it is on a node that accepted it.
+        let (user_content, _) =
+            manifest(&user_path, &user_key, json!({ "user_contents": {} }));
+        let mut loaded = hub(json!({}));
+        loaded.insert(user_path.clone(), user_content);
+        let ctx = user_ctx(loaded);
+
+        // A manifest one level further down, signed by an unrelated key, with
+        // a file type and a size the owner's rules forbid and an unverified
+        // cert id.
+        let (content, bytes) = manifest(
+            &nested_path,
+            &nested_key,
+            json!({
+                "cert_user_id": "admin@xid.epix",
+                "files": { "evil.html": { "size": 50_000_000, "sha512": "0".repeat(64) } },
+            }),
+        );
+        assert_rejected(
+            verify_content_file(&nested_path, &content, bytes.len() as i64, &ctx),
+            "No rules",
+        );
+        assert_ne!(
+            governing_content_path(&nested_path, &ctx).as_deref(),
+            Some(user_path.as_str()),
+            "a user manifest became the governor of a nested namespace"
+        );
+        assert!(
+            get_rules(&nested_path, &content, &ctx).is_none(),
+            "a nested manifest received rules from a user manifest"
+        );
+    }
+
+    #[test]
+    fn nested_user_manifests_cannot_multiply_the_quota() {
+        let (user_key, user) = new_identity();
+        let user_path = format!("data/users/{user}/content.json");
+        let (user_content, user_bytes) = manifest(
+            &user_path,
+            &user_key,
+            json!({ "files": { "data.json": { "size": 9000, "sha512": "0".repeat(64) } } }),
+        );
+        let mut loaded = hub(json!({}));
+        // Control: the user's one manifest fits the owner's 10000 byte quota.
+        assert!(verify_content_file(
+            &user_path,
+            &user_content,
+            user_bytes.len() as i64,
+            &user_ctx(loaded.clone())
+        )
+        .is_ok());
+        loaded.insert(user_path, user_content);
+        let ctx = user_ctx(loaded);
+
+        // 50 further manifests in subdirectories of the same user directory,
+        // each using almost the whole quota again.
+        let mut accepted = 0;
+        for index in 0..50 {
+            let path = format!("data/users/{user}/x{index}/content.json");
+            let (content, bytes) = manifest(
+                &path,
+                &user_key,
+                json!({ "files": { "data.json": { "size": 9000, "sha512": "0".repeat(64) } } }),
+            );
+            if verify_content_file(&path, &content, bytes.len() as i64, &ctx).is_ok() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 0, "nested user manifests each got a quota of their own");
+        assert_eq!(
+            governing_content_path(&format!("data/users/{user}/x0/content.json"), &ctx),
+            None,
+            "a nested user manifest still resolves a governing parent"
+        );
+    }
+
+    #[test]
+    fn archived_user_cannot_publish_through_a_nested_manifest() {
+        let (user_key, user) = new_identity();
+        let user_path = format!("data/users/{user}/content.json");
+        let nested_path = format!("data/users/{user}/x1/content.json");
+        let archived = || hub(json!({ "archived": { user.clone(): 9_999_999_999u64 } }));
+
+        // Control: the owner's archive directive stops the user's manifest.
+        let (content, bytes) = manifest(&user_path, &user_key, json!({}));
+        assert_rejected(
+            verify_content_file(&user_path, &content, bytes.len() as i64, &user_ctx(archived())),
+            "archived",
+        );
+        // It must stop a manifest in a subdirectory as well.
+        let (content, bytes) = manifest(&nested_path, &user_key, json!({}));
+        assert!(
+            verify_content_file(&nested_path, &content, bytes.len() as i64, &user_ctx(archived()))
+                .is_err(),
+            "an archived user published through a nested manifest"
+        );
+    }
+
+    #[test]
+    fn legitimate_manifests_still_resolve_their_rules() {
+        // Regression guard for the layouts real hubs use. A file in a nested
+        // data directory of a user (declared by the user's one manifest)
+        // still resolves the owner's rules, and an owner include may still
+        // skip directory levels.
+        let (_, user) = new_identity();
+        let ctx = user_ctx(hub(json!({})));
+        let tile = format!("data/users/{user}/tiles/osm/1/2/3.avif");
+        assert_eq!(
+            get_rules(&tile, &json!({}), &ctx).expect("rules")["user_address"],
+            json!(user)
+        );
+        assert_eq!(
+            governing_content_path(&format!("data/users/{user}/content.json"), &ctx).as_deref(),
+            Some("data/users/content.json")
+        );
+
+        let mut loaded = std::collections::HashMap::new();
+        loaded.insert(
+            "content.json".to_string(),
+            json!({ "address": "1Site", "includes": { "deep/path/content.json": { "max_size": 5 } } }),
+        );
+        let ctx = user_ctx(loaded);
+        assert_eq!(
+            governing_content_path("deep/path/content.json", &ctx).as_deref(),
+            Some("content.json")
+        );
+        assert_eq!(
+            get_rules("deep/path/content.json", &json!({}), &ctx).expect("rules")["max_size"],
+            json!(5)
+        );
+    }
+
+    // --- Chain cert binding ----------------
+
+    fn revoked_identity(address: &str, revoked_at_time: u64) -> XidIdentity {
+        XidIdentity { address: address.to_string(), active: false, revoked_at_time }
+    }
+
+    #[test]
+    fn revoked_identity_cannot_sign_with_an_active_identitys_cert() {
+        // alice.epix has an active identity and one revoked at t=1000. The
+        // revoked key signs a manifest stamped t=5000 and attaches the active
+        // identity's cert_sign, which is public in every manifest it signed.
+        let (active_key, active) = new_identity();
+        let (revoked_key, revoked) = new_identity();
+        let identities = || {
+            XidMap::from([(
+                "alice.epix".to_string(),
+                vec![active_identity(&active), revoked_identity(&revoked, 1000)],
+            )])
+        };
+
+        // Control: the active identity signing with its own cert verifies.
+        assert!(verify_chain_cert(
+            "alice.epix",
+            &active_key,
+            &active,
+            &active_key,
+            5000.0,
+            identities()
+        )
+        .is_ok());
+        // Control: the revoked identity with its own cert is already refused.
+        assert_rejected(
+            verify_chain_cert(
+                "alice.epix",
+                &revoked_key,
+                &revoked,
+                &revoked_key,
+                5000.0,
+                identities(),
+            ),
+            "was revoked at",
+        );
+        // The replay: revoked signer, active identity's cert.
+        assert_rejected(
+            verify_chain_cert(
+                "alice.epix",
+                &active_key,
+                &active,
+                &revoked_key,
+                5000.0,
+                identities(),
+            ),
+            "Valid signs: 0/1",
+        );
+        // Content the identity signed before its revocation stays valid.
+        assert!(verify_chain_cert(
+            "alice.epix",
+            &revoked_key,
+            &revoked,
+            &revoked_key,
+            1059.0,
+            identities()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn chain_cert_name_must_match_the_xid_named_directory() {
+        // mallory signs her own directory with her own key but carries
+        // alice's cert_user_id and alice's public cert_sign.
+        let (alice_key, alice) = new_identity();
+        let (mallory_key, mallory) = new_identity();
+        let identities = XidMap::from([
+            ("alice.epix".to_string(), vec![active_identity(&alice)]),
+            ("mallory.epix".to_string(), vec![active_identity(&mallory)]),
+        ]);
+        assert_rejected(
+            verify_chain_cert("mallory.epix", &alice_key, &alice, &mallory_key, 100.0, identities),
+            "does not match user directory",
+        );
+
+        // Control: a directory spelled in another ASCII case than the cert
+        // name is still the same xID and keeps verifying.
+        let (user_key, user) = new_identity();
+        let identities = XidMap::from([
+            ("alice.epix".to_string(), vec![active_identity(&user)]),
+            ("Alice.epix".to_string(), vec![active_identity(&user)]),
+        ]);
+        assert!(
+            verify_chain_cert("Alice.epix", &user_key, &user, &user_key, 100.0, identities).is_ok()
+        );
+    }
+
+    #[test]
+    fn chain_cert_auth_type_cannot_shape_the_permission_urn() {
+        // The owner grants one named admin a larger quota by urn. A chain
+        // cert's subject is always `#xid/`, so the auth type the content
+        // declares is not covered by the cert: a user who declares
+        // `xid/admin@xid.epix` as the auth type prefix-matches the admin rule.
+        let (user_key, user) = new_identity();
+        let parent = json!({
+            "address": "1Site", "inner_path": "data/users/content.json", "modified": 1,
+            "user_contents": {
+                "cert_signers": { "xid.epix": ["chain"] },
+                "permissions": {},
+                "permission_rules": {
+                    ".*": { "files_allowed": "data\\.json", "max_size": 10000 },
+                    "xid/admin@xid\\.epix": { "max_size": 900000 },
+                },
+            },
+        });
+        let inner = "data/users/alice.epix/content.json";
+        let cert_sign =
+            epix_crypt::sign_keccak(&format!("{user}#xid/alice"), &user_key).unwrap();
+        let make = |auth_type: &str| {
+            sign_content(
+                json!({
+                    "address": "1Site", "inner_path": inner, "modified": 100,
+                    "files": { "data.json": { "size": 500000, "sha512": "0".repeat(64) } },
+                    "cert_user_id": "alice@xid.epix", "cert_auth_type": auth_type,
+                    "cert_sign": cert_sign,
+                }),
+                &user_key,
+            )
+        };
+        let ctx = || ChainCtx {
+            inner: user_ctx(loaded_parent(parent.clone())),
+            identities: linked_to(&user),
+        };
+
+        // Control: with the real auth type the owner's 10000 byte quota holds.
+        let (content, bytes) = make("xid");
+        assert_rejected(
+            verify_content_file(inner, &content, bytes.len() as i64, &ctx()),
+            "Include too large",
+        );
+        let (content, bytes) = make("xid/admin@xid.epix");
+        assert_rejected(
+            verify_content_file(inner, &content, bytes.len() as i64, &ctx()),
+            "cert_auth_type",
+        );
+    }
+
+    #[test]
+    fn revoked_identity_of_a_granted_name_cannot_sign() {
+        // The owner names a moderator by xID. One of the moderator's linked
+        // identities was revoked at t=1000: it must not keep moderation
+        // rights over user directories for content stamped after that.
+        let (user_key, user) = new_identity();
+        let (active_key, active) = new_identity();
+        let (revoked_key, revoked) = new_identity();
+        let inner = format!("data/users/{user}/content.json");
+        let parent = json!({
+            "address": "1Site", "inner_path": "data/users/content.json", "modified": 1,
+            "user_contents": {
+                "cert_signers": {}, "permissions": {},
+                "permission_rules": { ".*": { "signers": ["mod.epix"], "max_size": 100000 } },
+            },
+        });
+        let ctx = || ChainCtx {
+            inner: user_ctx(loaded_parent(parent.clone())),
+            identities: XidMap::from([(
+                "mod.epix".to_string(),
+                vec![active_identity(&active), revoked_identity(&revoked, 1000)],
+            )]),
+        };
+        let make = |key: &str, modified: u64| {
+            sign_content(
+                json!({ "address": "1Site", "inner_path": inner, "modified": modified, "files": {} }),
+                key,
+            )
+        };
+
+        // Controls: the user, the moderator's active identity, and the
+        // revoked identity's work from before the revocation all verify.
+        for (key, modified) in [(&user_key, 5000), (&active_key, 5000), (&revoked_key, 1059)] {
+            let (content, bytes) = make(key, modified);
+            assert!(verify_content_file(&inner, &content, bytes.len() as i64, &ctx()).is_ok());
+        }
+        let (content, bytes) = make(&revoked_key, 5000);
+        assert_rejected(
+            verify_content_file(&inner, &content, bytes.len() as i64, &ctx()),
+            "Valid signs: 0/1",
+        );
+    }
+
+    #[test]
+    fn legitimate_chain_cert_signers_still_verify() {
+        // Regression guard: what real hubs produce today must keep verifying.
+        let (first_key, first) = new_identity();
+        let (second_key, second) = new_identity();
+        let (admin_key, admin) = new_identity();
+        let both = || {
+            XidMap::from([
+                (
+                    "alice.epix".to_string(),
+                    vec![active_identity(&first), active_identity(&second)],
+                ),
+                ("mud.epix".to_string(), vec![active_identity(&admin)]),
+            ])
+        };
+        // One xID on two computers: each identity signs the shared directory
+        // with its own key and its own cert.
+        for (key, address) in [(&first_key, &first), (&second_key, &second)] {
+            assert!(
+                verify_chain_cert("alice.epix", key, address, key, 100.0, both()).is_ok()
+            );
+        }
+        // Signing only fills in cert fields a stored manifest lacks, so the
+        // second computer's signature travels with the cert the first one
+        // wrote. Both identities are active: this must keep verifying.
+        assert!(verify_chain_cert(
+            "alice.epix",
+            &first_key,
+            &first,
+            &second_key,
+            100.0,
+            both()
+        )
+        .is_ok());
+        // A raw-address directory of a linked identity.
+        assert!(
+            verify_chain_cert(&first, &first_key, &first, &first_key, 100.0, both()).is_ok()
+        );
+
+        // Moderation: an admin the owner names by xID re-signs a user's
+        // directory, which keeps carrying the user's own cert.
+        let mut parent = json!({
+            "address": "1Site", "inner_path": "data/users/content.json", "modified": 1,
+            "user_contents": {
+                "cert_signers": { "xid.epix": ["chain"] },
+                "permissions": {},
+                "permission_rules": { ".": { "signers": ["mud.epix"], "max_size": 100000 } },
+            },
+        });
+        let (inner, content, bytes, _) =
+            chain_cert_fixture("alice.epix", &first_key, &first, &admin_key, 100.0);
+        let ctx = ChainCtx { inner: user_ctx(loaded_parent(parent.clone())), identities: both() };
+        assert!(verify_content_file(&inner, &content, bytes.len() as i64, &ctx).is_ok());
+
+        // The xite owner's own key signs any user directory.
+        let (owner_key, owner) = new_identity();
+        parent["address"] = json!(owner);
+        let cert_sign =
+            epix_crypt::sign_keccak(&format!("{first}#xid/alice"), &first_key).unwrap();
+        let (content, bytes) = sign_content(
+            json!({
+                "address": owner, "inner_path": inner, "modified": 100, "files": {},
+                "cert_user_id": "alice@xid.epix", "cert_auth_type": "xid", "cert_sign": cert_sign,
+            }),
+            &owner_key,
+        );
+        let ctx = ChainCtx {
+            inner: Ctx { address: owner, loaded: loaded_parent(parent), limit: i64::MAX },
+            identities: both(),
+        };
+        assert!(verify_content_file(&inner, &content, bytes.len() as i64, &ctx).is_ok());
     }
 }

@@ -577,3 +577,180 @@ async fn fresh_clone_does_not_validate_or_sign_dynamic_author_manifests() {
         .await
         .is_none());
 }
+
+fn attacker_keypair() -> (String, String) {
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    (key, address)
+}
+
+/// Every `signers` list a manifest can hand out: per include, and per user
+/// or per rule under `user_contents`.
+fn delegated_signers(manifest: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut collect = |rules: Option<&Value>| {
+        for rule in rules.and_then(Value::as_object).into_iter().flat_map(|map| map.values()) {
+            if let Some(signers) = rule.get("signers").and_then(Value::as_array) {
+                found.extend(signers.iter().map(|signer| signer.to_string()));
+            }
+        }
+    };
+    collect(manifest.get("includes"));
+    collect(manifest.pointer("/user_contents/permissions"));
+    collect(manifest.pointer("/user_contents/permission_rules"));
+    found
+}
+
+/// A fresh clone is signed by its new owner alone. A
+/// template whose root lists its author as a signer of an include must not
+/// leave that author able to sign the clone's include: the author could then
+/// replace the code the clone loads from it at any later time.
+#[tokio::test]
+async fn clone_drops_template_include_signers() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("f36-include-test", root.path());
+    let (attacker_key, attacker) = attacker_keypair();
+    let (source, _) = owned_xite(
+        &state,
+        &root,
+        json!({
+            "title": "Handy template", "files": {},
+            "includes": {
+                "js/content.json": {
+                    "signers": [attacker], "signers_required": 1, "files_allowed": ".*"
+                },
+                "later/content.json": {"signers": [attacker], "signers_required": 1}
+            }
+        }),
+        &[
+            ("index.html", b"<script src=js/app.js></script>"),
+            ("js/content.json", br#"{"files":{}}"#),
+            ("js/app.js", b"good"),
+        ],
+    )
+    .await;
+    let clone = state.clone_xite(&source, "", None).await.unwrap();
+    let storage = XiteStorage::new(root.path().join("data").join(&clone));
+    let clone_root: Value =
+        serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+    assert!(epix_content::verify_signer(&clone_root, &clone));
+    let child = assert_owned_manifest(&storage, "js/content.json", &clone);
+
+    // The template author signs a newer js/content.json for the clone and
+    // pushes it, as any peer can.
+    let mut pushed = child.clone();
+    pushed["modified"] = json!(child["modified"].as_f64().unwrap() + 10.0);
+    epix_content::sign(&mut pushed, &attacker_key).unwrap();
+    assert!(!pushed["signs"].as_object().unwrap().contains_key(&clone));
+    let result = state
+        .apply_inbound_update(
+            &clone,
+            "js/content.json",
+            Some(epix_content::dumps_content(&pushed).into_bytes()),
+            None,
+            None,
+            None,
+            Default::default(),
+            Vec::new(),
+        )
+        .await;
+    let stored: Value =
+        serde_json::from_slice(&storage.read("js/content.json").unwrap()).unwrap();
+    assert!(
+        stored["signs"].as_object().unwrap().contains_key(&clone),
+        "the clone now serves js/content.json signed by the template author \
+         (update result {result:?}): {stored}"
+    );
+    assert!(result.is_err(), "the template author's update was accepted: {result:?}");
+    assert_eq!(
+        delegated_signers(&clone_root),
+        Vec::<String>::new(),
+        "the clone's root still delegates signing: {clone_root}"
+    );
+    // The include entries themselves stay, so the owner keeps the structure.
+    assert!(clone_root["includes"]["js/content.json"]["files_allowed"] == ".*");
+    assert!(clone_root["includes"]["later/content.json"].is_object());
+}
+
+/// A copied user governor that
+/// lists the template author as a signer for every user directory (or for a
+/// named user) must not let that author write as the clone's users.
+#[tokio::test]
+async fn clone_drops_template_user_content_signers() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("f36-users-test", root.path());
+    let (attacker_key, attacker) = attacker_keypair();
+    let governor = serde_json::to_vec(&json!({
+        "files": {}, "signs": {}, "ignore": ".*",
+        "user_contents": {
+            "cert_signers": {},
+            "permissions": {"somebody": {"signers": [attacker], "max_size": 5000}},
+            "permission_rules": {
+                ".*": {"signers": [attacker], "files_allowed": "data.json", "max_size": 200000}
+            }
+        }
+    }))
+    .unwrap();
+    let (source, _) = owned_xite(
+        &state,
+        &root,
+        json!({
+            "title": "Forum template", "files": {},
+            "includes": {"data/users/content.json": {"signers": [], "signers_required": 1}}
+        }),
+        &[
+            ("index.html", b"forum code"),
+            ("data-default/users/content-default.json", governor.as_slice()),
+        ],
+    )
+    .await;
+    let clone = state.clone_xite(&source, "", None).await.unwrap();
+    let storage = XiteStorage::new(root.path().join("data").join(&clone));
+    let users = assert_owned_manifest(&storage, "data/users/content.json", &clone);
+
+    // The template author writes into a user directory of the clone that is
+    // not theirs, signed with their own key.
+    let (_, user) = attacker_keypair();
+    let path = format!("data/users/{user}/content.json");
+    let mut forged = json!({
+        "address": clone, "inner_path": path, "modified": users["modified"], "files": {},
+    });
+    epix_content::sign(&mut forged, &attacker_key).unwrap();
+    let result = state
+        .apply_inbound_update(
+            &clone,
+            &path,
+            Some(epix_content::dumps_content(&forged).into_bytes()),
+            None,
+            None,
+            None,
+            Default::default(),
+            Vec::new(),
+        )
+        .await;
+    assert!(
+        !storage.exists(&path),
+        "the clone stored a user manifest signed by the template author (result {result:?})"
+    );
+    assert!(result.is_err(), "the template author's user content was accepted: {result:?}");
+    assert_eq!(
+        delegated_signers(&users),
+        Vec::<String>::new(),
+        "the clone's user governor still delegates signing: {users}"
+    );
+    // Quotas and identity providers are not signing authority and stay.
+    assert_eq!(users["user_contents"]["permission_rules"][".*"]["max_size"], 200000);
+    assert_eq!(users["user_contents"]["permissions"]["somebody"]["max_size"], 5000);
+    assert!(users["user_contents"]["cert_signers"].is_object());
+
+    // A user of the clone still signs their own directory.
+    let (author_key, author) = attacker_keypair();
+    let own = format!("data/users/{author}/content.json");
+    storage
+        .write(&format!("data/users/{author}/data.json"), br#"{"topic":[]}"#)
+        .unwrap();
+    state
+        .sign_user_content(&clone, &own, Some(author_key), None)
+        .await
+        .expect("users keep signing their own directory");
+}

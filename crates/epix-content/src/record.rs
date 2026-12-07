@@ -42,6 +42,82 @@ pub enum RecordError {
     UnauthorizedAuthor,
     /// The signature does not recover to `author` (forged, tampered, or garbage).
     BadSignature,
+    /// The record's signed `ctx` names another hub or merge file: it was
+    /// signed for a different place and replayed here.
+    WrongContext,
+    /// The hub requires every record to name its context (`ctx`) and this
+    /// one does not.
+    MissingContext,
+}
+
+/// The signed field that binds a record to one merge file of one hub:
+/// `"<canonical hub address>/<merge file inner_path>"`.
+/// A record carrying it verifies only in that file.
+pub const RECORD_CONTEXT_FIELD: &str = "ctx";
+
+/// The root content.json key with which a hub owner makes `ctx` mandatory
+/// for every record in the hub's merge files: `"record_context": "required"`.
+/// Owner-signed, so a hub opts in once its users' clients set `ctx`.
+pub const RECORD_CONTEXT_POLICY_KEY: &str = "record_context";
+
+/// The place a record is being verified for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordContext {
+    /// `"<canonical hub address>/<inner_path>"`, or empty when the caller
+    /// cannot say (a record with a `ctx` then is not checked against it).
+    pub expected: String,
+    /// The hub requires records to carry `ctx`.
+    pub required: bool,
+}
+
+impl RecordContext {
+    /// The context of merge file `inner_path` of the hub `canonical`; the
+    /// hub's root content.json says whether `ctx` is mandatory.
+    pub fn of(canonical: &str, inner_path: &str, hub_root: Option<&Value>) -> Self {
+        Self {
+            expected: record_context_value(canonical, inner_path),
+            required: hub_root
+                .and_then(|root| root.get(RECORD_CONTEXT_POLICY_KEY))
+                .and_then(Value::as_str)
+                == Some("required"),
+        }
+    }
+
+    /// No context known: only a record's own signature rules apply.
+    pub fn unbound() -> Self {
+        Self::default()
+    }
+}
+
+/// The `ctx` value for merge file `inner_path` of hub `canonical`.
+pub fn record_context_value(canonical: &str, inner_path: &str) -> String {
+    format!("{canonical}/{}", inner_path.trim_start_matches('/'))
+}
+
+/// [`verify_record`], plus the context binding: a record whose signed `ctx`
+/// names another file is rejected wherever it is replayed, and a hub that
+/// requires `ctx` rejects records without one.
+pub fn verify_record_in(
+    record: &Value,
+    valid_signers: &[String],
+    now_ms: i64,
+    context: &RecordContext,
+) -> Result<(), RecordError> {
+    verify_record(record, valid_signers, now_ms)?;
+    match record.get(RECORD_CONTEXT_FIELD) {
+        Some(Value::String(ctx)) => {
+            if !context.expected.is_empty() && *ctx != context.expected {
+                return Err(RecordError::WrongContext);
+            }
+        }
+        Some(_) => return Err(RecordError::WrongContext),
+        None => {
+            if context.required {
+                return Err(RecordError::MissingContext);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The canonical signed payload of a record: the object with ONLY `sign`
@@ -146,6 +222,15 @@ pub fn verify_record(
     // moderation relaxation below accepts either.
     if !valid_signers.iter().any(|s| s == author) {
         return Err(RecordError::UnauthorizedAuthor);
+    }
+
+    // Only the one canonical encoding (header 27..=30, low-s) that every
+    // signer emits is accepted. A recoverable signature has three keyless
+    // re-encodings that recover to the same key; the OR-Set dedups by the raw
+    // `sign` string, so accepting them lets any peer store each record up to
+    // four times against the owner's grow-only `max_size`.
+    if !epix_crypt::is_canonical_recoverable_signature(sign) {
+        return Err(RecordError::BadSignature);
     }
 
     let payload = record_signed_data(record);

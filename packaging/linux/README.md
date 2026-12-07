@@ -80,6 +80,11 @@ tests a PID namespace, matching the capability restriction Firefox encounters
 on Ubuntu. It is not loaded in the browser session. The helper escapes custom
 paths and covers changing AppImage mount suffixes, leaves the global restriction
 enabled, and also remains available as `enable-epixnet-sandbox.sh` for recovery.
+Run without `--firefox-path`, the helper (and the package hook) covers only
+`/opt/epixnet/firefox`. An AppImage gets a separate rule for its mount path,
+installed when the launcher asks for it: AppArmor attaches by path alone, so a
+`/tmp` path in the shared rule would grant any local user's binary there the
+same namespace permission.
 
 Debian dependencies are calculated with `dpkg-shlibdeps`. RPM dependencies
 use shared-library capabilities on Fedora. openSUSE uses AppImage because

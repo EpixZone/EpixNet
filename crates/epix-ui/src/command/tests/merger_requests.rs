@@ -1282,6 +1282,22 @@ async fn the_xid_linked_toast_reaches_the_tab_that_linked_it() {
     assert_eq!((toast.only, toast.target.as_deref()), (None, None));
 }
 
+/// Say yes to the next confirm the node pushes: a page's optionalHelp asks
+/// the user first.
+fn approve_next_confirm(state: &Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    let mut events = state.subscribe_events();
+    let state = state.clone();
+    tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            let payload: Value = serde_json::from_str(&event.payload).unwrap();
+            if payload["cmd"] == "confirm" {
+                state.resolve_callback(payload["id"].as_i64().unwrap(), json!(true));
+                return;
+            }
+        }
+    })
+}
+
 #[tokio::test]
 async fn the_optional_help_toast_reaches_the_tab_that_asked() {
     let node = Node::new().await;
@@ -1289,6 +1305,7 @@ async fn the_optional_help_toast_reaches_the_tab_that_asked() {
     let tab = node.tab(&page);
     let _other_tab = node.tab(&page);
     let mut events = node.state.subscribe_events();
+    let _approve = approve_next_confirm(&node.state);
     let helped = node
         .run(&tab, "optionalHelp", json!(["media", "My <i>media</i>"]))
         .await
@@ -1337,6 +1354,7 @@ async fn toasts_show_what_a_page_supplied_as_text() {
     let merger = node.merger().await;
     let tab = node.tab(&merger);
     let mut events = node.state.subscribe_events();
+    let _approve = approve_next_confirm(&node.state);
     node.run(
         &tab,
         "optionalHelp",

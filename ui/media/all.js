@@ -1865,7 +1865,11 @@ if (window.getComputedStyle(document.body).transform) {
         this.ws.cmd("identityLinkComplete", { "auth_address": message.address });
         return false;
       }
-      if (!message || typeof message !== "object" || !message.cmd) {
+      // The command name must be a plain string: handleMessage tells the
+      // commands this chrome answers itself (permissionAdd, the EVX grants,
+      // response) from the ones it forwards by strict comparison, and a
+      // String object, which postMessage delivers intact, equals none of them.
+      if (!message || typeof message !== "object" || typeof message.cmd !== "string" || !message.cmd) {
         this.log("Invalid message:", message);
         return false;
       }
@@ -1878,6 +1882,18 @@ if (window.getComputedStyle(document.body).transform) {
       }
       if (message.cmd === "wrapperGetAvatarThumbnail" && e.ports && e.ports.length === 1) {
         return this.actionGetAvatarThumbnail(message, e.ports[0]);
+      }
+      // The id is the page's to choose, and on this chrome's socket the id is
+      // what tells the node a page command from the chrome's own (ids from
+      // 1000000 up, see handleMessage). So a page id is a plain integer below
+      // that range or it is nothing: `null` compares below 1000000 and the
+      // socket then stamps the message with the chrome's next id, and a
+      // negative id is one of this chrome's own cmd() callbacks. A message
+      // with no id at all is fine for what the chrome handles itself (the
+      // node's waiting page sends none) and is never forwarded.
+      if (message.id !== undefined && !(Number.isSafeInteger(message.id) && message.id >= 0 && message.id < 1000000)) {
+        this.log("Invalid inner message id");
+        return false;
       }
       return this.handleMessage(message);
     };
@@ -2001,7 +2017,13 @@ if (window.getComputedStyle(document.body).transform) {
       } else if (cmd === "wrapperCloseWebNotification") {
         return this.actionCloseWebNotification(message);
       } else {
-        if (message.id < 1000000) {
+        // Forwarded to the node as the page's command. Only a real integer
+        // below the chrome's own range goes out (a loose `<` let `null`
+        // through, which the socket restamps with the chrome's next id), and
+        // as a frame built here: the name, the params, that id, and the
+        // `page` mark that tells the node whose command it is whatever its
+        // id. Nothing else the page put on the message reaches the socket.
+        if (typeof cmd === "string" && Number.isSafeInteger(message.id) && message.id < 1000000) {
           if (message.cmd === "fileWrite" && !this.modified_panel_updater_timer && (typeof xite_info !== "undefined" && xite_info !== null ? (ref = xite_info.settings) != null ? ref.own : void 0 : void 0)) {
             this.modified_panel_updater_timer = setTimeout(((function (_this) {
               return function () {
@@ -2010,7 +2032,7 @@ if (window.getComputedStyle(document.body).transform) {
               };
             })(this)), 1000);
           }
-          return this.ws.send(message);
+          return this.ws.send({"cmd": cmd, "params": message.params, "id": message.id, "page": true});
         } else {
           return this.log("Invalid inner message id");
         }
@@ -2018,7 +2040,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.toRelativeQuery = function (query) {
-      var back, m;
+      var back, m, resolved;
       if (query == null) {
         query = null;
       }
@@ -2036,6 +2058,24 @@ if (window.getComputedStyle(document.body).transform) {
         // a page can put itself in the address bar (refresh + direct links).
         m = window.location.pathname.match(/^\/[^\/]+/);
         back = (m ? m[0] : "") + query;
+        // On a shared origin that segment is all the address bar says about
+        // which xite this is, and the browser folds dot segments (plain,
+        // percent-encoded or behind a backslash) when it resolves the URL:
+        // `/../other.epix/` or `/../Config` would show another xite's or the
+        // node's own address over this page's content. Judge the path the
+        // browser will actually use, and leave the address bar alone when it
+        // is not under this xite's segment.
+        if (m) {
+          try {
+            resolved = new URL(back, window.location.href).pathname;
+          } catch (error) {
+            resolved = null;
+          }
+          if (resolved === null || !resolved.startsWith(m[0] + "/")) {
+            this.log("Refusing a state URL outside this xite's path:", query);
+            return window.location.pathname + window.location.search + (window.location.hash || "");
+          }
+        }
       } else if (query.replace("?", "")) {
         back += "?" + query.replace("?", "");
       }
@@ -2979,7 +3019,15 @@ if (window.getComputedStyle(document.body).transform) {
       offset = 75 - (percent * 75);
       circle = "<div class=\"circle\"><svg class=\"circle-svg\" width=\"30\" height=\"30\" viewport=\"0 0 30 30\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\">\n  				<circle r=\"12\" cx=\"15\" cy=\"15\" fill=\"transparent\" class=\"circle-bg\"></circle>\n  				<circle r=\"12\" cx=\"15\" cy=\"15\" fill=\"transparent\" class=\"circle-fg\" style=\"stroke-dashoffset: " + offset + "\"></circle>\n</svg></div>";
       body = "<span class='message'>" + body + "</span>" + circle;
-      elem = $(".notification-" + type);
+      // The type is a name, chosen by the page for its own toasts, and must
+      // never work as a selector: `x,.notification-ask` would match every
+      // dialog this chrome shows (a permission request, a node confirm, the
+      // EVX consent) and let the page rewrite its text or close it. Reduce
+      // it to the id Notifications.add gives the toast, and look only for a
+      // progress toast in the notification area, which is all a progress
+      // update may ever touch.
+      type = String(type).replace(/[^A-Za-z0-9-]/g, "");
+      elem = $(".notification-progress.notification-" + type, this.notifications.elem);
       if (elem.length) {
         width = $(".body .message", elem).outerWidth();
         $(".body .message", elem).html(body);

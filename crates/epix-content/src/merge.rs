@@ -15,7 +15,7 @@
 //! `watermark` compaction is deferred (see the plan §0): all versions are
 //! retained, so a losing concurrent version simply stays on disk (recoverable).
 
-use crate::record::{derive_post_id, derive_post_id_keyed, verify_record};
+use crate::record::{derive_post_id, derive_post_id_keyed, verify_record_in, RecordContext};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,12 +128,20 @@ fn sort_records(records: &mut [Value]) {
 /// Merge two containers into the union of their VERIFIED records, deduped by
 /// signature. Grow-only and commutative + idempotent: no version is ever
 /// dropped for being absent on one side. Every record (local and inbound) is
-/// re-verified against `valid_signers`, so a poisoned on-disk file cannot
-/// smuggle a forged record through a merge. `now_ms` bounds record clocks.
-pub fn merge_orset(local: &Value, inbound: &Value, valid_signers: &[String], now_ms: i64) -> Value {
+/// re-verified against `valid_signers` and the merge file's `context`, so a
+/// poisoned on-disk file cannot smuggle a forged record through a merge, nor
+/// a record signed for another hub or file be replayed into this one.
+/// `now_ms` bounds record clocks.
+pub fn merge_orset(
+    local: &Value,
+    inbound: &Value,
+    valid_signers: &[String],
+    now_ms: i64,
+    context: &RecordContext,
+) -> Value {
     let mut by_sign: BTreeMap<String, Value> = BTreeMap::new();
     for r in records_of(local).into_iter().chain(records_of(inbound)) {
-        if verify_record(&r, valid_signers, now_ms).is_err() {
+        if verify_record_in(&r, valid_signers, now_ms, context).is_err() {
             continue;
         }
         let sig = sign_of(&r).to_string();
@@ -194,7 +202,19 @@ pub fn display_winner<'a>(versions: &[&'a Value]) -> Option<&'a Value> {
     let accepted: Vec<&Value> = versions
         .iter()
         .copied()
-        .filter(|r| is_deleted(r) || Some(author_of(r)) == owner)
+        .filter(|r| {
+            if !is_deleted(r) {
+                return Some(author_of(r)) == owner;
+            }
+            // A tombstone that names the author of the version it removes
+            // (`target_author`, signed) applies only to that author's post:
+            // a moderator's tombstone for a bait copy of someone else's
+            // post_id cannot hide the real post.
+            match r.get("target_author").and_then(Value::as_str) {
+                Some(target) => Some(target) == owner,
+                None => true,
+            }
+        })
         .collect();
     frontier(&accepted).into_iter().max_by(|a, b| {
         is_deleted(a)
@@ -229,7 +249,7 @@ pub fn live_records(container: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{derive_post_id, record_signed_data};
+    use crate::record::{derive_post_id, record_context_value, record_signed_data};
 
     // A test signing key generated at runtime (not a hard-coded literal), shared
     // across this module's tests so every record has one consistent author.
@@ -296,10 +316,10 @@ mod tests {
     fn merge_is_commutative_and_idempotent() {
         let a = make_container(vec![ver("p1", 1, 0, false, "one")]);
         let b = make_container(vec![ver("p2", 1, 0, false, "two")]);
-        let ab = merge_orset(&a, &b, &signers(), 10_000_000);
-        let ba = merge_orset(&b, &a, &signers(), 10_000_000);
+        let ab = merge_orset(&a, &b, &signers(), 10_000_000, &RecordContext::unbound());
+        let ba = merge_orset(&b, &a, &signers(), 10_000_000, &RecordContext::unbound());
         assert_eq!(ab, ba, "commutative");
-        assert_eq!(merge_orset(&ab, &b, &signers(), 10_000_000), ab, "idempotent");
+        assert_eq!(merge_orset(&ab, &b, &signers(), 10_000_000, &RecordContext::unbound()), ab, "idempotent");
         assert_eq!(bodies(&ab), vec!["one", "two"]);
     }
 
@@ -308,7 +328,7 @@ mod tests {
         // Local has a post; an inbound blank container must not remove it.
         let local = make_container(vec![ver("p1", 1, 0, false, "keep me")]);
         let blank = make_container(vec![]);
-        let merged = merge_orset(&local, &blank, &signers(), 10_000_000);
+        let merged = merge_orset(&local, &blank, &signers(), 10_000_000, &RecordContext::unbound());
         assert_eq!(bodies(&merged), vec!["keep me"]);
     }
 
@@ -320,7 +340,7 @@ mod tests {
             &make_container(vec![orig]),
             &make_container(vec![edit]),
             &signers(),
-            10_000_000,
+            10_000_000, &RecordContext::unbound(),
         );
         assert_eq!(bodies(&merged), vec!["v2"], "edit wins, single live row");
     }
@@ -333,7 +353,7 @@ mod tests {
             &make_container(vec![orig]),
             &make_container(vec![tomb]),
             &signers(),
-            10_000_000,
+            10_000_000, &RecordContext::unbound(),
         );
         assert!(bodies(&merged).is_empty(), "tombstoned post is not live");
     }
@@ -345,7 +365,7 @@ mod tests {
         let edit = ver("p1", 9, 5, false, "v3"); // observed the tombstone
         let mut c = make_container(vec![orig]);
         for r in [tomb, edit] {
-            c = merge_orset(&c, &make_container(vec![r]), &signers(), 10_000_000);
+            c = merge_orset(&c, &make_container(vec![r]), &signers(), 10_000_000, &RecordContext::unbound());
         }
         assert_eq!(bodies(&c), vec!["v3"], "edit after delete resurrects");
     }
@@ -360,7 +380,7 @@ mod tests {
             &make_container(vec![orig.clone(), edit.clone()]),
             &make_container(vec![tomb]),
             &signers(),
-            10_000_000,
+            10_000_000, &RecordContext::unbound(),
         );
         // Delete wins for display (no zombie) even though the edit has a higher clock.
         assert!(bodies(&merged).is_empty(), "delete wins the concurrent conflict");
@@ -381,7 +401,7 @@ mod tests {
             &make_container(vec![]),
             &make_container(vec![forged]),
             &signers(),
-            10_000_000,
+            10_000_000, &RecordContext::unbound(),
         );
         assert!(bodies(&merged).is_empty(), "forged record never enters the set");
     }
@@ -438,7 +458,7 @@ mod tests {
     }
 
     fn merge_all(records: &[Value], signers: &[String]) -> Value {
-        merge_orset(&make_container(vec![]), &make_container(records.to_vec()), signers, 10_000_000)
+        merge_orset(&make_container(vec![]), &make_container(records.to_vec()), signers, 10_000_000, &RecordContext::unbound())
     }
 
     #[test]
@@ -518,13 +538,117 @@ mod tests {
             outcomes.push(live_records(&make_container(raw)));
             let mut c = make_container(vec![]);
             for i in order {
-                c = merge_orset(&c, &make_container(vec![recs[i].clone()]), &signers_with_mod(), 10_000_000);
+                c = merge_orset(&c, &make_container(vec![recs[i].clone()]), &signers_with_mod(), 10_000_000, &RecordContext::unbound());
             }
             outcomes.push(live_records(&c));
         }
         assert_eq!(outcomes[0].len(), 1);
         assert_eq!(outcomes[0][0]["body"], "v2");
         assert!(outcomes.iter().all(|o| *o == outcomes[0]), "every order converges");
+    }
+
+    /// The three alternate encodings of a recoverable signature that still
+    /// recover to the same key: the compressed-key header flag (+4), the
+    /// high-s twin `(r, n-s, recid^1)`, and both together.
+    fn malleated_signatures(sig: &str) -> Vec<String> {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let raw = b64.decode(sig).unwrap();
+        let order =
+            hex::decode("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141").unwrap();
+        let mut high = raw.clone();
+        let mut borrow = 0i16;
+        for i in (0..32).rev() {
+            let value = order[i] as i16 - raw[33 + i] as i16 - borrow;
+            borrow = i16::from(value < 0);
+            high[33 + i] = (value + 256 * borrow) as u8;
+        }
+        high[0] = 27 + ((raw[0] - 27) ^ 1);
+        let mut header = raw.clone();
+        header[0] += 4;
+        let mut both = high.clone();
+        both[0] += 4;
+        [header, high, both].iter().map(|r| b64.encode(r)).collect()
+    }
+
+    /// Anyone can re-encode a genuine record's signature
+    /// three more ways without the key. The variants must not verify and must
+    /// not add records to (or inflate) the grow-only set.
+    #[test]
+    fn malleated_signature_variants_do_not_add_records() {
+        let r = ver("f31", 1, 0, false, "x");
+        let variants: Vec<Value> = malleated_signatures(r["sign"].as_str().unwrap())
+            .into_iter()
+            .map(|sig| {
+                let mut v = r.clone();
+                v["sign"] = json!(sig);
+                v
+            })
+            .collect();
+        let verified = variants
+            .iter()
+            .filter(|v| crate::record::verify_record(v, &signers(), 10_000_000).is_ok())
+            .count();
+        let merged = merge_orset(
+            &make_container(vec![r.clone()]),
+            &make_container(variants.clone()),
+            &signers(),
+            10_000_000, &RecordContext::unbound(),
+        );
+        let stored = records_of(&merged).len();
+
+        // A twin of an edit must not dominate it and hide the post.
+        let orig = ver("f31-edit", 1, 0, false, "v1");
+        let edit = ver("f31-edit", 5, 5, false, "v2");
+        let mut twin = edit.clone();
+        twin["sign"] = json!(malleated_signatures(edit["sign"].as_str().unwrap())[0]);
+        let shown = bodies(&merge_all(&[orig, edit, twin], &signers()));
+        assert!(
+            verified == 0 && stored == 1 && shown == vec!["v2"],
+            "variants that verify: {verified} of 3; records stored for one genuine \
+             record: {stored}; live bodies with an edit twin present: {shown:?}"
+        );
+        assert_eq!(records_of(&merged)[0]["sign"], r["sign"]);
+    }
+
+    /// A moderator's tombstone names its target only by
+    /// `post_id` (plus the copied nonce/date_added), with nothing binding it to
+    /// the directory it was issued for. Mallory posts a bait carrying Alice's
+    /// post_id in her OWN file; the moderator removes the bait; the tombstone
+    /// is then replayed into Alice's file, where the moderator is also a
+    /// signer. Alice's post must stay visible.
+    /// The legacy shape (no `ctx`, no `target_author`) stays exposed until
+    /// the hub requires `ctx`; the test below covers the new shape.
+    #[test]
+    #[ignore = "legacy shape: a context-less tombstone cannot be told apart; hubs opt in with record_context=required"]
+    fn tombstone_issued_for_another_directory_does_not_hide_a_post() {
+        let alice_post = ver("f30-alice", 1_000, 0, false, "alice wrote this");
+        let mallory = {
+            let pk = epix_crypt::new_seed();
+            let addr = epix_crypt::privatekey_to_address(&pk).unwrap();
+            (pk, addr)
+        };
+        // Mallory's bait copies Alice's post_id, nonce and date_added.
+        let bait = foreign_ver(&alice_post, &mallory, 2_000, 0, false, false, "spam");
+        // In Mallory's own file the bait is shown, so a moderator removes it.
+        let mallory_signers = vec![mallory.1.clone(), mod_key().1.clone()];
+        assert_eq!(bodies(&merge_all(&[bait.clone()], &mallory_signers)), vec!["spam"]);
+        let tomb = foreign_ver(&bait, mod_key(), 2_001, 2_000, true, true, "");
+        assert!(bodies(&merge_all(&[bait, tomb.clone()], &mallory_signers)).is_empty());
+
+        // Replayed into Alice's file, it verifies (the moderator is a signer
+        // of every user directory) and hides Alice's post.
+        let merged = merge_orset(
+            &make_container(vec![alice_post]),
+            &make_container(vec![tomb]),
+            &signers_with_mod(),
+            10_000_000, &RecordContext::unbound(),
+        );
+        assert_eq!(
+            bodies(&merged),
+            vec!["alice wrote this"],
+            "a tombstone issued for Mallory's file hid Alice's post"
+        );
     }
 
     #[test]
@@ -537,11 +661,86 @@ mod tests {
         for order in orders {
             let mut c = make_container(vec![]);
             for i in order {
-                c = merge_orset(&c, &make_container(vec![recs[i].clone()]), &signers(), 10_000_000);
+                c = merge_orset(&c, &make_container(vec![recs[i].clone()]), &signers(), 10_000_000, &RecordContext::unbound());
             }
             outcomes.push(bodies(&c));
         }
         assert_eq!(outcomes[0], vec!["v4"]);
         assert!(outcomes.iter().all(|o| *o == outcomes[0]), "all delivery orders converge");
+    }
+
+    /// Re-sign `rec` with `key` after adding `extra` fields.
+    fn resign(mut rec: Value, key: &(String, String), extra: Value) -> Value {
+        rec.as_object_mut().unwrap().remove("sign");
+        for (k, v) in extra.as_object().unwrap() {
+            rec[k] = v.clone();
+        }
+        rec["sign"] = json!(epix_crypt::sign(&record_signed_data(&rec), &key.0).unwrap());
+        rec
+    }
+
+    /// A tombstone signed
+    /// for Mallory's file names that file (`ctx`) and the author it removes
+    /// (`target_author`). Replayed into Alice's file it is rejected by the
+    /// context, and even where no context is known it cannot hide Alice's
+    /// post, because it targets Mallory. A hub that requires `ctx` rejects
+    /// context-less records altogether.
+    #[test]
+    fn bound_tombstone_cannot_be_replayed_into_another_file() {
+        let hub = "epix1hub";
+        let alice_file = "data/users/alice.epix/posts.json";
+        let mallory_file = "data/users/mallory.epix/posts.json";
+        let alice_ctx = RecordContext::of(hub, alice_file, None);
+        let alice_post = resign(
+            ver("f30b-alice", 1_000, 0, false, "alice wrote this"),
+            test_key(),
+            json!({ "ctx": record_context_value(hub, alice_file) }),
+        );
+        let mallory = {
+            let pk = epix_crypt::new_seed();
+            let addr = epix_crypt::privatekey_to_address(&pk).unwrap();
+            (pk, addr)
+        };
+        let bait = foreign_ver(&alice_post, &mallory, 2_000, 0, false, false, "spam");
+        let tomb = resign(
+            foreign_ver(&bait, mod_key(), 2_001, 2_000, true, true, ""),
+            mod_key(),
+            json!({ "ctx": record_context_value(hub, mallory_file), "target_author": mallory.1 }),
+        );
+        for (label, context) in [("alice's file", &alice_ctx), ("unknown context", &RecordContext::unbound())] {
+            let merged = merge_orset(
+                &make_container(vec![alice_post.clone()]),
+                &make_container(vec![tomb.clone()]),
+                &signers_with_mod(),
+                10_000_000,
+                context,
+            );
+            assert_eq!(bodies(&merged), vec!["alice wrote this"], "{label}: the replayed tombstone hid Alice's post");
+        }
+        assert_eq!(
+            crate::record::verify_record_in(&tomb, &signers_with_mod(), 10_000_000, &alice_ctx),
+            Err(crate::record::RecordError::WrongContext)
+        );
+        // A real removal of Alice's post, bound to her file, still works.
+        let removal = resign(
+            foreign_ver(&alice_post, mod_key(), 2_002, 1_000, true, true, ""),
+            mod_key(),
+            json!({ "ctx": record_context_value(hub, alice_file), "target_author": test_key().1 }),
+        );
+        let merged = merge_orset(
+            &make_container(vec![alice_post.clone()]),
+            &make_container(vec![removal]),
+            &signers_with_mod(),
+            10_000_000,
+            &alice_ctx,
+        );
+        assert!(bodies(&merged).is_empty(), "a bound removal of Alice's own post must apply");
+        // A hub that requires ctx drops context-less records.
+        let required = RecordContext::of(hub, alice_file, Some(&json!({ "record_context": "required" })));
+        let legacy = ver("f30b-legacy", 1_000, 0, false, "no ctx");
+        assert_eq!(
+            crate::record::verify_record_in(&legacy, &signers(), 10_000_000, &required),
+            Err(crate::record::RecordError::MissingContext)
+        );
     }
 }

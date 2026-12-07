@@ -253,3 +253,94 @@ async fn merger_hot_update_keeps_its_guards_after_caller_cancellation() {
         .unwrap();
     assert_eq!(rows, vec![json!({ "title": "hello" })]);
 }
+
+/// A signed version-3 frontend whose `post.title` column type is `title_type`,
+/// granted `Merger:EpixPost`.
+async fn frontend(state: &AppState, root: &Path, title_type: &str) -> String {
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let storage = XiteStorage::new(root.join(&address));
+    let schema = json!({
+        "db_name": "Merger", "db_file": "db.db", "version": 3,
+        "maps": { ".+/data/.*/data.json": { "to_table": [{"node": "posts", "table": "post"}] } },
+        "tables": { "post": { "cols": [["post_id", "INTEGER"], ["title", title_type], ["json_id", "INTEGER"]] } }
+    })
+    .to_string();
+    storage.write("dbschema.json", schema.as_bytes()).unwrap();
+    let mut content = json!({
+        "address": address, "modified": 1.0,
+        "files": { "dbschema.json": {
+            "size": schema.len(), "sha512": XiteStorage::hash_bytes(schema.as_bytes())
+        } }
+    });
+    epix_content::sign(&mut content, &key).unwrap();
+    storage
+        .write("content.json", epix_content::dumps_content(&content).as_bytes())
+        .unwrap();
+    state
+        .add_xite(&address, XiteEntry { storage, content: Some(content) })
+        .await;
+    state.add_permission(&address, "Merger:EpixPost").await;
+    address
+}
+
+/// A signed `EpixPost` hub carrying one user data file.
+async fn hub(state: &AppState, root: &Path, data: &str) -> String {
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let storage = XiteStorage::new(root.join(&address));
+    storage.write("data/u/data.json", data.as_bytes()).unwrap();
+    let mut content = json!({
+        "address": address, "modified": 1.0, "merged_type": "EpixPost",
+        "files": { "data/u/data.json": {
+            "size": data.len(), "sha512": XiteStorage::hash_bytes(data.as_bytes())
+        } }
+    });
+    epix_content::sign(&mut content, &key).unwrap();
+    storage
+        .write("content.json", epix_content::dumps_content(&content).as_bytes())
+        .unwrap();
+    state
+        .add_xite(&address, XiteEntry { storage, content: Some(content) })
+        .await;
+    address
+}
+
+#[tokio::test]
+async fn one_rejected_hub_row_keeps_every_merger_database() {
+    let dir = tempdir().unwrap();
+    let state = AppState::new("test");
+    // Frontend A accepts any title; frontend B declares `title TEXT NOT NULL`.
+    let permissive = frontend(&state, dir.path(), "TEXT").await;
+    let strict = frontend(&state, dir.path(), "TEXT NOT NULL").await;
+    hub(&state, dir.path(), r#"{"posts":[{"post_id":1,"title":"hello"}]}"#).await;
+    // Mallory's row has no title, which only B's schema rejects.
+    hub(&state, dir.path(), r#"{"posts":[{"post_id":2}]}"#).await;
+
+    for pass in ["first reconciliation", "repeated reconciliation"] {
+        state.rebuild_merger_dbs().await;
+        let strict_rows = state
+            .db_query(&strict, "SELECT title FROM post", &Value::Null)
+            .await;
+        assert_eq!(
+            strict_rows,
+            Ok(vec![json!({"title": "hello"})]),
+            "{pass}: one hub user's rejected row took the strict frontend's database offline"
+        );
+        let permissive_rows = state
+            .db_query(
+                &permissive,
+                "SELECT post_id, title FROM post ORDER BY post_id",
+                &Value::Null,
+            )
+            .await;
+        assert_eq!(
+            permissive_rows,
+            Ok(vec![
+                json!({"post_id": 1, "title": "hello"}),
+                json!({"post_id": 2, "title": null}),
+            ]),
+            "{pass}: a row another frontend rejected took this frontend's database offline"
+        );
+    }
+}

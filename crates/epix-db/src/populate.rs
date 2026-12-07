@@ -459,7 +459,10 @@ pub fn populate_xite_filtered(
             let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
-            if update_json(conn, schema, &rel_str, &data, xite)? {
+            // update_json is atomic per file. A file whose rows the schema rejects
+            // (NOT NULL, CHECK, UNIQUE, ...) keeps its previous rows and is left
+            // out, like an unreadable file, so one author cannot fail the build.
+            if update_json(conn, schema, &rel_str, &data, xite).unwrap_or(false) {
                 count += 1;
             }
         }
@@ -633,7 +636,10 @@ pub fn populate_xite_paths_filtered(
         let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if update_json(conn, schema, &matched_path, &data, xite)? {
+        // update_json is atomic per file. A file whose rows the schema rejects
+        // (NOT NULL, CHECK, UNIQUE, ...) keeps its previous rows and is left
+        // out, like an unreadable file, so one author cannot fail the build.
+        if update_json(conn, schema, &matched_path, &data, xite).unwrap_or(false) {
             count += 1;
         }
     }
@@ -672,22 +678,43 @@ pub fn populate_values_filtered(
         if path_is_excluded(&matched_path, exclude) {
             continue;
         }
-        if update_json(conn, schema, &matched_path, data, xite)? {
+        // update_json is atomic per file. A file whose rows the schema rejects
+        // (NOT NULL, CHECK, UNIQUE, ...) keeps its previous rows and is left
+        // out, like an unreadable file, so one author cannot fail the build.
+        if update_json(conn, schema, &matched_path, data, xite).unwrap_or(false) {
             count += 1;
         }
     }
     Ok(count)
 }
 
-/// Collect a prepared statement's rows as JSON objects (column -> value).
-fn collect(stmt: &mut rusqlite::Statement, params: impl rusqlite::Params) -> Result<Vec<Value>> {
+/// Collect a prepared statement's rows as JSON objects (column -> value),
+/// failing once the collected names and values pass `max_bytes`.
+fn collect(
+    stmt: &mut rusqlite::Statement,
+    params: impl rusqlite::Params,
+    max_bytes: usize,
+) -> Result<Vec<Value>> {
     let col_names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let mut rows = stmt.query(params).map_err(db_err)?;
     let mut out = Vec::new();
+    let mut bytes = 0usize;
     while let Some(row) = rows.next().map_err(db_err)? {
         let mut obj = Map::new();
         for (i, name) in col_names.iter().enumerate() {
-            obj.insert(name.clone(), from_sql(row.get_ref(i).map_err(db_err)?));
+            let value = row.get_ref(i).map_err(db_err)?;
+            let size = match value {
+                ValueRef::Text(text) => text.len(),
+                _ => 16,
+            };
+            bytes = bytes.saturating_add(name.len()).saturating_add(size);
+            if bytes > max_bytes {
+                return Err(Error::Db(format!(
+                    "query result exceeds {} MB",
+                    max_bytes / (1024 * 1024)
+                )));
+            }
+            obj.insert(name.clone(), from_sql(value));
         }
         out.push(Value::Object(obj));
     }
@@ -696,9 +723,18 @@ fn collect(stmt: &mut rusqlite::Statement, params: impl rusqlite::Params) -> Res
 
 /// Run a read query with positional params, returning rows as JSON objects.
 pub fn query(conn: &Connection, sql: &str, params: &[Value]) -> Result<Vec<Value>> {
+    query_bounded(conn, sql, params, usize::MAX)
+}
+
+fn query_bounded(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+    max_bytes: usize,
+) -> Result<Vec<Value>> {
     let sql_params: Vec<SqlValue> = params.iter().map(to_sql).collect();
     let mut stmt = conn.prepare(sql).map_err(db_err)?;
-    collect(&mut stmt, rusqlite::params_from_iter(sql_params.iter()))
+    collect(&mut stmt, rusqlite::params_from_iter(sql_params.iter()), max_bytes)
 }
 
 /// Run a write statement with positional params, returning the row id inserted
@@ -799,13 +835,23 @@ fn expand_where_dict(sql: &str, map: &Map<String, Value>) -> Option<(String, Vec
 }
 
 pub fn query_value(conn: &Connection, sql: &str, params: &Value) -> Result<Vec<Value>> {
+    query_value_bounded(conn, sql, params, usize::MAX)
+}
+
+/// [`query_value`] that fails once the collected result passes `max_bytes`.
+pub(crate) fn query_value_bounded(
+    conn: &Connection,
+    sql: &str,
+    params: &Value,
+    max_bytes: usize,
+) -> Result<Vec<Value>> {
     match params {
         Value::Object(map) if sql.contains('?') => {
             let Some((sql, values)) = expand_where_dict(sql, map) else {
-                return query(conn, sql, &[]);
+                return query_bounded(conn, sql, &[], max_bytes);
             };
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-            collect(&mut stmt, rusqlite::params_from_iter(values.iter()))
+            collect(&mut stmt, rusqlite::params_from_iter(values.iter()), max_bytes)
         }
         Value::Object(map) => {
             // A list-valued param expands `IN :key` into `IN (:key__0, :key__1,
@@ -848,10 +894,10 @@ pub fn query_value(conn: &Connection, sql: &str, params: &Value) -> Result<Vec<V
                 .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
                 .collect();
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-            collect(&mut stmt, refs.as_slice())
+            collect(&mut stmt, refs.as_slice(), max_bytes)
         }
-        Value::Array(arr) => query(conn, sql, arr),
-        _ => query(conn, sql, &[]),
+        Value::Array(arr) => query_bounded(conn, sql, arr, max_bytes),
+        _ => query_bounded(conn, sql, &[], max_bytes),
     }
 }
 

@@ -31,6 +31,13 @@ ct = [ SLOTS × 32B detection-tag ]     real device tags + uniform random dummie
      [ random pad → pad bucket ]
 ```
 
+`body_len` is cleartext, so the sender fills the body plaintext with trailing
+JSON whitespace until `body_ct` reaches the pad bucket (the random pad is then
+empty). `body_len` reveals only the bucket, never the message length, so it
+cannot link the records of one large send or a re-sealed sent copy to its
+original. Decoders ignore trailing JSON whitespace, so older nodes read these
+bodies unchanged.
+
 - The public pool record is unchanged (`{v, epoch, tag, ct, pow, author, sign}`);
   the **frozen `epix-pool-1` primitive is untouched**. The record's `tag` is a
   fresh **random routing** value (shard placement only) — the real detection tags

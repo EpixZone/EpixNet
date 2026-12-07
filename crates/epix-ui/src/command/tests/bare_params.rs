@@ -120,7 +120,9 @@ async fn vrf_get_beacon_accepts_a_bare_height() {
             }
             request.extend_from_slice(&chunk[..read]);
         }
-        let body = br#"{"beacon":{"height":"424242","beacon":"ab","proposer":"p","timestamp":"5"}}"#;
+        // A beacon is a SHA-256 hex digest for the height asked for; anything
+        // else is refused (input hygiene).
+        let body = br#"{"beacon":{"height":"424242","beacon":"abababababababababababababababababababababababababababababababab","proposer":"p","timestamp":"5"}}"#;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -138,7 +140,7 @@ async fn vrf_get_beacon_accepts_a_bare_height() {
         .await
         .unwrap();
     assert_eq!(result["height"], 424242, "{result}");
-    assert_eq!(result["beacon"], "ab");
+    assert_eq!(result["beacon"], "ab".repeat(32));
     let request = server.join().unwrap();
     assert!(request.starts_with("GET /vrf/v1/beacon/424242 "), "{request}");
 }

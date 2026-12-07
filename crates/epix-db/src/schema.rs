@@ -178,6 +178,23 @@ fn apply_inner(conn: &Connection, schema: &DbSchema) -> Result<()> {
             if crate::internal_identifier(entry.table()) {
                 return Err(Error::Db("reserved internal schema table".into()));
             }
+            // These become the column list of the populate INSERT, which runs
+            // on the node's unrestricted connection.
+            if let ToTable::Spec {
+                key_col,
+                val_col,
+                import_cols,
+                ..
+            } = entry
+            {
+                for name in key_col
+                    .iter()
+                    .chain(val_col)
+                    .chain(import_cols.iter().flatten())
+                {
+                    safe_identifier(name)?;
+                }
+            }
         }
     }
 

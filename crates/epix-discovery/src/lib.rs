@@ -27,7 +27,7 @@ pub fn address_hash(address: &str) -> [u8; 32] {
 
 pub use tracker::{
     discover_via_epix_tracker, discover_via_epix_tracker_attempt, AnnounceParams, AnnounceSender,
-    OnionSigner,
+    OnionSigner, ViaTor,
 };
 pub use tracker_pc::{AnnounceReply, AnnounceReq, AnnounceResp, PeerBuckets};
 

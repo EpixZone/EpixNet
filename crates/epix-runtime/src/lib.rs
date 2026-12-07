@@ -2606,17 +2606,33 @@ async fn run_tor_generation(
     let transport: Arc<dyn epix_transport::Transport> =
         Arc::new(epix_tor::MixedTransport::new(Some(tor.transport(route_all)), mode));
     state.set_transport(transport).await;
+    // Our onion and i2p addresses reach clearnet trackers through an exit,
+    // never next to our IP.
+    state
+        .set_tor_exit_transport(Some(Arc::new(tor.transport(true)) as Arc<dyn epix_transport::Transport>))
+        .await;
     state.set_tor_status(true, if route_all { "Always" } else { "OK" }).await;
 
     // Host an onion service for inbound peers (so Tor-only peers reach us) and
     // feed its streams to the same handler the TCP listener uses.
+    // An onion address used in mixed mode may have been seen next to our
+    // clearnet IP. Tor-always mode keeps the node's onion address unless that
+    // happened, and otherwise moves to its own onion identity, once, so
+    // anyone who saw both cannot identify the user after the switch.
+    // A node that has only ever run Tor-always keeps
+    // its address.
+    let mixed_marker = data_dir.join("onion-used-in-mixed-mode");
+    let onion_nickname = if route_all && mixed_marker.exists() { "epix-always" } else { "epix" };
     if let Some(port) = fileserver_port {
-        match tor.launch_onion_service("epix", port) {
+        match tor.launch_onion_service(onion_nickname, port) {
             Ok((svc, onion_host, mut inbound)) => {
                 state
                     .log("INFO", format!("Tor: onion service up at {onion_host}.onion:{port}"))
                     .await;
                 state.set_onion_address(&onion_host).await;
+                if !route_all {
+                    let _ = tokio::fs::write(&mixed_marker, b"").await;
+                }
                 onion_probe = Some((onion_host.clone(), port));
                 // Handshakes on Tor-bound connections now offer this onion as
                 // our dial-back address (Phase 6).
@@ -2625,7 +2641,7 @@ async fn run_tor_generation(
                 // Load the identity key so announces can answer the tracker's
                 // onion-ownership challenge; without it the onion is never
                 // registered and Tor-only peers can't discover us.
-                match epix_tor::OnionKey::load(&data_dir, "epix") {
+                match epix_tor::OnionKey::load(&data_dir, onion_nickname) {
                     Ok(key) => {
                         state.set_onion_signer(std::sync::Arc::new(TorOnionSigner(key))).await
                     }

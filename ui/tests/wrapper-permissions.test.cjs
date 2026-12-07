@@ -143,7 +143,8 @@ test("a page cannot answer the node's dialogs or claim an elevated id", () => {
   assert.equal(logs.length, 3);
   // An ordinary page command with its own small id is still forwarded.
   instance.handleMessage({ cmd: "siteInfo", params: [], id: 6 });
-  assert.deepEqual(forwarded, [{ cmd: "siteInfo", params: [], id: 6 }]);
+  // The chrome builds the forwarded frame itself and marks it as the page's.
+  assert.deepEqual(JSON.parse(JSON.stringify(forwarded)), [{ cmd: "siteInfo", params: [], id: 6, page: true }]);
 });
 
 // A public gateway grants nothing to any visitor (the node refuses every

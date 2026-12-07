@@ -118,3 +118,43 @@ fn supported_kernel_contains_native_probe() {
         assert_eq!(row["allowed"].as_bool(), Some(expected), "{row}");
     }
 }
+
+/// A pure worker (no
+/// workspace, like run and compile) runs in an empty root where user
+/// namespaces are available, so a guessed host path answers the same whether
+/// it exists or not, and the Wasmtime engine still starts there. Where user
+/// namespaces are disabled the worker falls back to Landlock and seccomp
+/// alone; `EVX_REQUIRE_EMPTY_ROOT` makes that a failure on a conformance host.
+#[test]
+fn pure_worker_cannot_tell_whether_a_host_path_exists() {
+    if abi() < 3 {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let outside = directory.path().join("outside.txt");
+    std::fs::write(&outside, "sacrificial fixture").unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_evx-worker"))
+        .arg("probe")
+        .arg(&outside)
+        .arg(directory.path().join("must-not-exist"))
+        .arg(socket.local_addr().unwrap().port().to_string())
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |op: &str| rows.iter().find(|row| row["op"] == op).unwrap_or_else(|| panic!("no {op} probe")).clone();
+    let (empty, existence, engine) = (row("empty_root"), row("path_existence"), row("wasmtime_engine"));
+    eprintln!("pure worker: empty_root={empty} path_existence={existence}");
+    assert_eq!(engine["allowed"], true, "the engine must start in the empty root: {engine}");
+    if empty["allowed"] == true {
+        assert_eq!(existence["allowed"], false, "a guessed host path still shows whether it exists");
+    } else {
+        assert!(
+            std::env::var_os("EVX_REQUIRE_EMPTY_ROOT").is_none(),
+            "empty root unavailable on required conformance host: {empty}"
+        );
+    }
+}

@@ -356,7 +356,7 @@ async fn loopback_relative_xite_links_do_not_retarget_files_or_ordinary_director
     for (uri, mode, destination) in [
         ("/talk.epix/blocktone.epix/page.html", "same-origin", Some("empty")),
         ("/talk.epix/blocktone.epix/page.html", "navigate", Some("iframe")),
-        ("/talk.epix/blocktone.epix/page.html?wrapper_nonce=fixture", "navigate", Some("document")),
+        ("/talk.epix/blocktone.epix/page.html?wrapper_nonce=fixture", "navigate", Some("iframe")),
     ] {
         let response = loopback_request(&router, uri, mode, destination).await;
         assert_eq!(response.status(), 200, "{uri}");
@@ -364,6 +364,18 @@ async fn loopback_relative_xite_links_do_not_retarget_files_or_ordinary_director
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"local file");
     }
+    // A top-level document navigation is never the wrapper's own iframe load:
+    // a nonce in its URL does not get the raw file onto the wrapper's origin.
+    // It gets this xite's wrapper around that file, still without a retarget.
+    let response = loopback_request(
+        &router, "/talk.epix/blocktone.epix/page.html?wrapper_nonce=fixture", "navigate", Some("document"),
+    ).await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key("location"));
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("file_inner_path = \"blocktone.epix/page.html\""), "{body}");
+    assert!(!body.contains("local file"));
     // These destinations would otherwise qualify for cross-xite navigation.
     for (mode, destination) in [("same-origin", "document"), ("navigate", "empty")] {
         let response = loopback_request(

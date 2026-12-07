@@ -631,19 +631,35 @@ impl AppState {
         .await
         .map_err(|error| error.to_string())
         .and_then(|result| result);
+        let (result, rejected) = match result {
+            Ok((metrics, rejected)) => (Ok(metrics), rejected),
+            Err(error) => (Err(error), Vec::new()),
+        };
+        for (position, path, error) in &rejected {
+            self.log(
+                "WARN",
+                format!(
+                    "merger source {}: {path} left out of {}: {error}",
+                    entry.canonical, targets[needing[*position]].key
+                ),
+            )
+            .await;
+        }
         if !self
             .record_merger_result(result, &format!("merger source {}", entry.canonical))
             .await
         {
             return Err(());
         }
-        for index in needing {
-            targets[index]
-                .cache
-                .as_mut()
-                .unwrap()
-                .sources
-                .insert(entry.canonical.clone(), receipt.clone());
+        // A projection that left a file out keeps no receipt for this hub, so
+        // the next reconciliation (or a newer version of the file) retries it.
+        for (position, index) in needing.into_iter().enumerate() {
+            let sources = &mut targets[index].cache.as_mut().unwrap().sources;
+            if rejected.iter().any(|(rejected, _, _)| *rejected == position) {
+                sources.remove(&entry.canonical);
+            } else {
+                sources.insert(entry.canonical.clone(), receipt.clone());
+            }
         }
         Ok(HubReconciliation::Accepted(receipt))
     }
@@ -832,15 +848,19 @@ fn prune_index_hubs(
     Ok(metrics)
 }
 
+/// Per-file rejections of one hub: `(index position, path, error)`.
+type HubRejections = Vec<(usize, String, String)>;
+
 fn reconcile_hub(
     indices: &[DerivedIndex],
     hub: &str,
     values: Vec<(String, Value)>,
     authority: &str,
     muted: &[String],
-) -> Result<Vec<DeltaMetrics>, String> {
+) -> Result<(Vec<DeltaMetrics>, HubRejections), String> {
     let mut retained = BTreeSet::new();
     let mut metrics = Vec::new();
+    let mut rejected = Vec::new();
     for (path, value) in values {
         if epix_db::path_is_excluded(&format!("{hub}/{path}"), muted) {
             continue;
@@ -850,15 +870,17 @@ fn reconcile_hub(
             digest: digest(&value)?,
             authority: authority.to_string(),
         };
-        for index in indices {
+        for (position, index) in indices.iter().enumerate() {
             let previous = index
                 .source(hub, &path)
                 .map_err(|error| error.to_string())?;
-            metrics.push(
-                index
-                    .apply_source(hub, &path, &version, &value, previous.as_ref())
-                    .map_err(|error| error.to_string())?,
-            );
+            // apply_source rolls a rejected file back as a whole. A file one
+            // frontend's schema rejects (a hub user's row) stays out of that
+            // projection instead of failing every merger database on the node.
+            match index.apply_source(hub, &path, &version, &value, previous.as_ref()) {
+                Ok(delta) => metrics.push(delta),
+                Err(error) => rejected.push((position, path.clone(), error.to_string())),
+            }
         }
     }
     for index in indices {
@@ -872,7 +894,7 @@ fn reconcile_hub(
             }
         }
     }
-    Ok(metrics)
+    Ok((metrics, rejected))
 }
 
 pub(super) struct VerifiedInputDelta {

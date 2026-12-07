@@ -179,6 +179,7 @@ mod tests {
             active,
             revoked_at,
             revoked_at_time,
+            rln_commitment: String::new(),
         }
     }
 

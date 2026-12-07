@@ -364,7 +364,15 @@ pub struct PeerCounts {
     pub local: usize,
 }
 
-/// A xite's peer set.
+/// Most peers one xite's table holds. Every discovery path (trackers, DHT,
+/// PEX, update dial-back hints, LAN) ends in this table and none of them
+/// proves an address exists, so without a ceiling any peer could grow it
+/// without limit: it is held in memory, walked and sorted on every selection
+/// pass, written whole to `peers.json` and reloaded at boot. Sized like a
+/// large BitTorrent peer list, far above what selection can dial through.
+pub const MAX_PEERS: usize = 4_000;
+
+/// A xite's peer set, bounded at [`MAX_PEERS`].
 #[derive(Debug, Default)]
 pub struct Peers {
     map: HashMap<String, Peer>,
@@ -393,13 +401,46 @@ impl Peers {
         addrs.into_iter().filter(|a| self.add(a.clone(), now)).count()
     }
 
+    /// Insert a peer carrying learned state (the boot restore) if unknown.
+    /// A full table ([`MAX_PEERS`]) admits it only by dropping an entry
+    /// that never proved itself; with none left to drop it is refused.
     pub fn restore(&mut self, peer: Peer) -> bool {
         let key = peer.key();
         if self.map.contains_key(&key) {
             return false;
         }
+        if self.map.len() >= MAX_PEERS && !self.evict_unproven() {
+            return false;
+        }
         self.map.insert(key, peer);
         true
+    }
+
+    /// Make room in a full table by dropping the least valuable peer that
+    /// has never proved itself: not connected, never answered, never served
+    /// data. Most failures first, then lowest reputation, then oldest, so a
+    /// flood of invented addresses churns through other unproven entries
+    /// and can never push out a peer that actually worked. Live session
+    /// handles are not gossip and are never dropped here.
+    fn evict_unproven(&mut self) -> bool {
+        let victim = self
+            .map
+            .iter()
+            .filter(|(_, p)| {
+                !p.connected && p.time_response == 0 && p.time_data == 0 && !p.addr.is_session()
+            })
+            .max_by_key(|(_, p)| {
+                (
+                    p.connection_errors,
+                    std::cmp::Reverse(p.reputation),
+                    std::cmp::Reverse(p.time_found),
+                )
+            })
+            .map(|(key, _)| key.clone());
+        match victim {
+            Some(key) => self.map.remove(&key).is_some(),
+            None => false,
+        }
     }
 
     pub fn get(&self, addr: &PeerAddr) -> Option<&Peer> {
@@ -1225,5 +1266,62 @@ mod tests {
         peers.get_mut(&seeder).unwrap().time_data = now - DATA_HISTORY_SECS - 1;
         let decayed = peers.connectable_for_data(10, DialableNets::all(), now);
         assert_eq!(decayed[0], squatter, "expired data history falls back to reputation");
+    }
+
+    /// The bound must not become a way to push good peers out: a full table
+    /// admits a new address only at the expense of an entry that never
+    /// proved itself, and refuses it when every entry has.
+    #[test]
+    fn full_table_evicts_only_unproven_peers() {
+        let addr = |n: u32| {
+            PeerAddr::Ip(SocketAddr::from((std::net::Ipv4Addr::from(0x2d00_0000 + n), 20_000)))
+        };
+        let mut peers = Peers::new();
+        for n in 0..MAX_PEERS as u32 {
+            peers.add(addr(n), 1_000);
+        }
+        // Peers 0..10 answered, peer 10 is connected, peer 11 served data;
+        // peer 12 never answered and has the most failures.
+        for n in 0..10 {
+            peers.get_mut(&addr(n)).unwrap().note_connect_ok(2_000);
+            peers.get_mut(&addr(n)).unwrap().connected = false;
+        }
+        peers.get_mut(&addr(10)).unwrap().connected = true;
+        peers.get_mut(&addr(11)).unwrap().note_data_served(2_000);
+        peers.get_mut(&addr(12)).unwrap().note_connect_fail(2_000);
+
+        let fresh = addr(1_000_000);
+        assert!(peers.add(fresh.clone(), 3_000), "a full table still learns a new peer");
+        assert_eq!(peers.len(), MAX_PEERS);
+        assert!(peers.get(&fresh).is_some());
+        assert!(peers.get(&addr(12)).is_none(), "the failing, never-answered peer went first");
+        for n in 0..12 {
+            assert!(peers.get(&addr(n)).is_some(), "proven peer {n} was pushed out");
+        }
+
+        // A table with nothing but proven peers refuses the newcomer.
+        let mut proven = Peers::new();
+        for n in 0..MAX_PEERS as u32 {
+            proven.add(addr(n), 1_000);
+            proven.get_mut(&addr(n)).unwrap().note_connect_ok(2_000);
+        }
+        assert!(!proven.add(fresh.clone(), 3_000));
+        assert_eq!(proven.len(), MAX_PEERS);
+        assert!(proven.get(&fresh).is_none());
+    }
+
+    /// Every discovery path (PEX, update dial-back hints,
+    /// trackers, DHT) ends in this table, and none of them proves an address
+    /// exists. Whatever a peer sends, one xite's table must stay bounded: it
+    /// is held in memory, sorted on every selection pass, written to
+    /// peers.json and reloaded at boot.
+    #[test]
+    fn peer_table_is_bounded() {
+        let mut peers = Peers::new();
+        for n in 0..20_000u32 {
+            let ip = std::net::Ipv4Addr::from(0x2d00_0000 + n);
+            peers.add(PeerAddr::Ip(SocketAddr::from((ip, 20_000))), 1_000);
+        }
+        assert!(peers.len() <= 4_000, "one xite's peer table grew to {} entries", peers.len());
     }
 }

@@ -664,7 +664,10 @@ impl<'a> Loop<'a> {
         // Helper completion.
         if let Some(helper) = self.helper.as_mut() {
             if helper.poll().is_some() && helper.readers == 0 {
-                let helper = self.helper.take().expect("helper present");
+                let mut helper = self.helper.take().expect("helper present");
+                // The helper is reaped: release its input before keeping it
+                // in `finished`, or each guest call pins one descriptor.
+                helper.release_input();
                 let raw_request = self.helper_request.take();
                 let ok = helper.terminal && helper.exit_code == Some(0);
                 if !ok {

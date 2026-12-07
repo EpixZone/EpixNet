@@ -46,7 +46,15 @@ pub fn validate_grantable_permission(permission: &str) -> Result<(), String> {
     match permission {
         "ADMIN" | "NOSANDBOX" | "CHANNELS" | "LOCAL_PROFILE" => Ok(()),
         p if p.starts_with("Merger:") && suffix_ok(&p["Merger:".len()..]) => Ok(()),
-        p if p.starts_with("Channels:") && valid_channel_app_name(&p["Channels:".len()..]) => Ok(()),
+        // `mail` is the app of every Mail thread, so `Channels:mail` would be
+        // the whole inbox behind an app-scope prompt; the whole inbox is
+        // `CHANNELS`, whose prompt says so.
+        p if p.starts_with("Channels:")
+            && p != "Channels:mail"
+            && valid_channel_app_name(&p["Channels:".len()..]) =>
+        {
+            Ok(())
+        }
         _ => Err(format!("Unknown or malformed permission: {}", permission.chars().take(64).filter(|c| !c.is_control()).collect::<String>())),
     }
 }
@@ -69,6 +77,9 @@ pub fn valid_channel_app_name(app: &str) -> bool {
 const ADMIN_COMMANDS: &[&str] = &[
     "evxRecoverWorkspace",
     "announcerStats",
+    // Blocks a cert node-wide, on every xite, and an xID's cert_sign is
+    // public and the same on every hub: an operator action, never a page's.
+    "badCert",
     "certList",
     "certSet",
     // Turns channels on or off for any identity the node holds: an operator
@@ -77,6 +88,11 @@ const ADMIN_COMMANDS: &[&str] = &[
     "channelJoinAllsite",
     "identityRemove",
     "identitySetDefault",
+    // Reverse-resolves every address the node holds against the chain and
+    // returns each linked name: the full persona set, sent to the chain RPC
+    // on a page's demand. The node's own picker does
+    // discovery itself.
+    "identityDiscover",
     "chartDbQuery",
     "chartGetPeerLocations",
     "configList",
@@ -178,6 +194,17 @@ pub const EVX_WRAPPER_COMMANDS: &[&str] = &[
 
 /// Commands that create or clone a new xite - blocked by NoNewSites.
 const NEW_XITE_COMMANDS: &[&str] = &["siteAdd", "siteClone", "mergerSiteAdd"];
+
+/// The `target_address` of a `siteClone`: the existing xite an "Upgrade code"
+/// copies the source over and signs with that xite's stored key. One reading
+/// shared by the gate in [`CommandRegistry::dispatch`] and the handler, so the
+/// two can never disagree about whether a call is an upgrade.
+fn clone_target(params: &Value) -> Option<&str> {
+    params
+        .get("target_address")
+        .or_else(|| params.as_array().and_then(|a| a.get(2)))
+        .and_then(Value::as_str)
+}
 
 /// Commands that remove a xite - also blocked by NoNewSites, so an operator can
 /// lock the node's xite set (no adds and no deletes) with one switch.
@@ -556,6 +583,42 @@ impl CommandRegistry {
         // only the operator socket may change the list there.
         if restrict && matches!(cmd, "muteAdd" | "muteRemove") {
             return Err(format!("{cmd} is disabled on this gateway"));
+        }
+        // optionalHelp / optionalHelpAll start bulk downloads and confirm
+        // with non-ADMIN callers; a gateway's visitors are not its operator.
+        if restrict
+            && matches!(cmd, "optionalHelp" | "OptionalHelp" | "optionalHelpAll" | "OptionalHelpAll")
+        {
+            return Err(format!("{cmd} is disabled on this gateway"));
+        }
+        // siteClone with a `target_address` ("Upgrade code") copies the
+        // source xite over an existing one and signs the result with that
+        // xite's stored key. It is a decision about the target, so a page of
+        // some other xite never makes it: only the wrapper's own command,
+        // the operator socket, a xite holding ADMIN (the dashboard's
+        // button), or the target's own page, which may already rewrite and
+        // sign its own files. Checked here and not in the handler so the
+        // rule also holds through `as`. A gateway visitor chooses the xite
+        // to bind to and may send any id, and must not make the gateway
+        // create and own xites either, so there the whole command belongs
+        // to the operator socket.
+        if cmd == "siteClone" {
+            if restrict {
+                return Err(format!("{cmd} is disabled on this gateway"));
+            }
+            if let Some(target) = clone_target(params) {
+                let allowed = session.elevated(req_id)
+                    || session.admin
+                    || match session.xite.as_deref() {
+                        Some(bound) => bound == target || session.state.xite_has_admin(bound).await,
+                        None => false,
+                    };
+                if !allowed {
+                    return Err("siteClone into an existing xite requires ADMIN".into());
+                }
+            } else if !(session.elevated(req_id) || caller_has_admin(session).await) {
+                confirm_new_clone(session, params).await?;
+            }
         }
         if cmd == "permissionAdd" || cmd == "corsPermission" {
             if restrict {
@@ -1549,11 +1612,7 @@ impl WsCommand for XiteClone {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let target = p
-            .get("target_address")
-            .or_else(|| p.as_array().and_then(|a| a.get(2)))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        let target = clone_target(p).map(str::to_string);
         // `redirect: false` (EpixNet's fourth parameter) creates the clone
         // without navigating: the page goes on with the address it gets back.
         let redirect = p
@@ -2194,6 +2253,7 @@ impl WsCommand for FileWrite {
         // Route a merged- prefixed path to its real xite (a merger page
         // writes into its merged xites, e.g. starring a repo in the index).
         let (target, inner, identity_xite) = s.resolve_write_target(inner_path).await?;
+        require_file_permission(s, &target, &inner, &identity_xite).await?;
         s.state
             .write_file_as(&target, &inner, &bytes, &identity_xite)
             .await?;
@@ -2267,11 +2327,31 @@ impl WsCommand for FileDelete {
             .or_else(|| p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()))
             .ok_or("fileDelete: inner_path required")?;
         let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
+        require_file_permission(s, &address, &inner_path, &identity_xite).await?;
         s.state
             .delete_file_as(&address, &inner_path, Some(s.id), &identity_xite)
             .await?;
         Ok(Value::from("ok"))
     }
+}
+
+/// A page may change files only of a xite the node owns, in its identity's
+/// own user folder, or where that identity is a listed signer (EpixNet's
+/// hasFilePermission, see [`AppState::require_file_permission`]). The
+/// operator socket and ADMIN callers keep their reach: they may already
+/// claim ownership with siteSetOwned.
+async fn require_file_permission(
+    s: &WsSession,
+    target: &str,
+    inner_path: &str,
+    identity_xite: &str,
+) -> Result<(), String> {
+    if caller_has_admin(s).await {
+        return Ok(());
+    }
+    s.state
+        .require_file_permission(target, identity_xite, inner_path)
+        .await
 }
 
 /// `siteSetOwned(owned)` - claim/relinquish ownership (reveals the owner
@@ -2931,6 +3011,24 @@ impl WsCommand for EcdsaSign {
         let privatekey = match arg_str(p, "privatekey", 1) {
             Some(pk) => pk.to_string(),
             None => {
+                // The identity key also signs the user's content.json and
+                // merge records on every hub, with this same signature over a
+                // canonical JSON object and nothing binding it to a xite. Any
+                // page may call this, so it never signs a JSON object with
+                // that key: those signatures come only from siteSign and
+                // recordSign.
+                if data.trim_start().starts_with('{') {
+                    return Err("ecdsaSign: the identity key does not sign JSON objects \
+                                (they would be valid user content); use recordSign"
+                        .into());
+                }
+                // Nor the domain-separated content.json payload, which is a
+                // manifest signature in the same way.
+                if data.starts_with(epix_content::CONTENT_SIGN_DOMAIN) {
+                    return Err("ecdsaSign: the identity key does not sign content.json \
+                                payloads"
+                        .into());
+                }
                 let address = s.address()?.to_string();
                 s.state.user_cert_auth_privatekey(&address).await?
             }
@@ -2967,6 +3065,26 @@ impl WsCommand for SiteSignMessage {
     }
 }
 
+/// Top-level content.json fields `recordSign` refuses in a record: the cert a
+/// user folder needs and the fields that name signers or other manifests.
+const RECORD_REFUSED_FIELDS: &[&str] = &[
+    "cert_auth_type",
+    "cert_sign",
+    "cert_user_id",
+    // Set only by the node, from the `inner_path` the page may write to:
+    // a page-chosen ctx could name any hub.
+    "ctx",
+    "files_merged",
+    "files_optional",
+    "includes",
+    "inner_path",
+    "signers",
+    "signers_sign",
+    "signs",
+    "signs_required",
+    "user_contents",
+];
+
 /// `recordSign(record)` - sign one merge-file post record (a `posts.json`
 /// entry) with the current user's CERT-AWARE auth key, over the canonical
 /// record payload. Returns the record with `sign` embedded. Canonicalization
@@ -2978,12 +3096,51 @@ impl WsCommand for RecordSign {
         "recordSign"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let record = p
+        let mut record = p
             .get("record")
             .or_else(|| p.as_array().and_then(|a| a.first()))
             .cloned()
             .ok_or("recordSign: record required")?;
+        // A record's payload is the same signature over a canonical JSON
+        // object that a user content.json carries, so a "record" holding a
+        // manifest's cert and authority fields would come back as a valid
+        // content.json for the user. No record needs those fields.
+        if let Some(field) = record
+            .as_object()
+            .and_then(|obj| RECORD_REFUSED_FIELDS.iter().find(|f| obj.contains_key(**f)))
+        {
+            return Err(format!("recordSign: a record cannot carry the content.json field {field}"));
+        }
         let address = s.address()?.to_string();
+        // `recordSign(record, inner_path, address?)`: the merge file (and, for
+        // a merger, the merged hub) the record is for. The node then signs a
+        // `ctx` naming exactly that file, so the record verifies nowhere else:
+        // not in another user's folder, not on another hub.
+        // A page may name only a hub it may write to. Without
+        // `inner_path` the record is context-free, as before; a hub that
+        // requires `ctx` refuses such records.
+        if let Some(inner_path) = arg_str(p, "inner_path", 1) {
+            let target = match arg_str(p, "address", 2) {
+                Some(target) => target.to_string(),
+                None => address.clone(),
+            };
+            require_xite_permission(s, &target).await?;
+            let canonical = match s.state.content(&target).await {
+                Some(content) => content
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| target.clone()),
+                None => return Err(format!("recordSign: unknown xite {target}")),
+            };
+            let Value::Object(fields) = &mut record else {
+                return Err("recordSign: record must be an object".into());
+            };
+            fields.insert(
+                epix_content::RECORD_CONTEXT_FIELD.to_string(),
+                Value::from(epix_content::record_context_value(&canonical, inner_path)),
+            );
+        }
         s.state.sign_record(&address, record).await
     }
 }
@@ -3004,6 +3161,7 @@ fn beacon_json(b: &epix_chain::Beacon) -> Value {
         "beacon": b.beacon,
         "proposer": b.proposer,
         "timestamp": b.timestamp,
+        "verified": b.verified,
     })
 }
 
@@ -3055,11 +3213,15 @@ impl WsCommand for VrfMultiBlockBeacon {
         let blocks = arg_u64(p, "blocks", 1).unwrap_or(1);
         let vrf = epix_chain::Vrf::new_multi(s.state.chain_rpc_urls().await);
         match vrf.multi_block_beacon(end, blocks).await {
-            Ok(combined) => Ok(json!({ "beacon": combined })),
+            Ok((combined, verified)) => Ok(json!({ "beacon": combined, "verified": verified })),
             Err(e) => Ok(json!({ "error": e.to_string() })),
         }
     }
 }
+
+/// The most values one `vrfDeriveRandom` returns (about 670 KB of JSON). The
+/// Python VrfPlugin allowed 100.
+const VRF_DERIVE_MAX_COUNT: u64 = 10_000;
 
 /// `vrfDeriveRandom(beacon, seed, count)` - deterministic values from a beacon.
 /// Pure (no RPC): `sha256(beacon ‖ seed ‖ i)` per the reference derivation.
@@ -3072,8 +3234,15 @@ impl WsCommand for VrfDeriveRandom {
     async fn handle(&self, _s: &WsSession, p: &Value) -> Result<Value, String> {
         let beacon = arg_str(p, "beacon", 0).ok_or("vrfDeriveRandom: beacon required")?;
         let seed = arg_str(p, "seed", 1).unwrap_or("");
-        let count = arg_u64(p, "count", 2).unwrap_or(1) as usize;
-        Ok(json!(epix_chain::derive_random(beacon, seed, count)))
+        // Any page may send this, and the values are allocated up front: an
+        // unbounded count lets one message abort the node on allocation.
+        let count = arg_u64(p, "count", 2).unwrap_or(1);
+        if count > VRF_DERIVE_MAX_COUNT {
+            return Err(format!(
+                "vrfDeriveRandom: count must be at most {VRF_DERIVE_MAX_COUNT}"
+            ));
+        }
+        Ok(json!(epix_chain::derive_random(beacon, seed, count as usize)))
     }
 }
 
@@ -3850,6 +4019,11 @@ impl WsCommand for PermissionDetails {
             "CHANNELS" => "Allow this xite to read your whole private message inbox (every app) \
                 and to send private messages as your identity"
                 .to_string(),
+            // Not grantable (see `validate_grantable_permission`): never
+            // describe it as the one-app channel it is not.
+            "Channels:mail" => "This permission cannot be granted: <b>mail</b> is your whole \
+                Mail inbox, not an app channel."
+                .to_string(),
             p if p.starts_with("Channels:") => {
                 // The app name comes from the xite; it is rendered as HTML.
                 let app = p["Channels:".len()..]
@@ -4242,6 +4416,49 @@ impl WsCommand for OptionalHelp {
         require_xite_permission(s, &address).await?;
         let directory = arg_str(p, "directory", 0).ok_or("optionalHelp: directory required")?;
         let title = arg_str(p, "title", 1).unwrap_or_default();
+        let helped = s
+            .state
+            .optional_help_list(&address)
+            .await
+            .is_some_and(|list| list.contains_key(directory));
+        // The user's own folder holds files the user authored, which this
+        // node has anyway: helping distribute it needs no dialog. EpixPost
+        // switches it on for every profile.
+        let own_directory = match s.address() {
+            Ok(bound) => s.state.own_user_directory(bound).await,
+            Err(_) => None,
+        };
+        let own = own_directory
+            .is_some_and(|own| directory.trim_end_matches('/') == own);
+        if !helped && !own && !caller_has_admin(s).await {
+            // A "no" is remembered, so a page cannot ask again on every visit.
+            if s.state.optional_help_declined(&address, directory).await {
+                return Err("You declined to help distribute these files on this node; the \
+                            dashboard can still turn it on"
+                    .into());
+            }
+            let what = if directory.is_empty() {
+                "every optional file".to_string()
+            } else {
+                format!(
+                    "the optional files under <b>{}</b>",
+                    crate::state::html_escape(directory)
+                )
+            };
+            let asked = confirm_optional_download(
+                s,
+                &format!(
+                    "Download and help distribute {what} of <b>{}</b>?",
+                    crate::state::html_escape(&address)
+                ),
+            )
+            .await;
+            if asked.is_err() {
+                s.state.set_optional_help_declined(&address, directory, true).await;
+            }
+            asked?;
+        }
+        s.state.set_optional_help_declined(&address, directory, false).await;
         let (num, size) = s
             .state
             .optional_help_add(&address, &directory, &title)
@@ -4328,8 +4545,37 @@ impl WsCommand for OptionalHelpAll {
             .or_else(|| p.as_array().and_then(|a| a.first()))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        if value {
+            confirm_optional_download(
+                s,
+                &format!(
+                    "Download every optional file of <b>{}</b>, now and whenever new ones \
+                     are published, and help distribute them?",
+                    crate::state::html_escape(&address)
+                ),
+            )
+            .await?;
+        }
         s.state.set_autodownloadoptional_checked(&address, value).await?;
         Ok(Value::from(value))
+    }
+}
+
+/// Ask the user, through the bound xite's wrapper, before a non-ADMIN caller
+/// starts a bulk optional download: the sidebar toggles for the same thing
+/// are ADMIN-only and fileNeed honours the user's switch, so a page must not
+/// turn it on silently. The body is built by the node from escaped values.
+/// A dismissal or timeout changes nothing.
+async fn confirm_optional_download(s: &WsSession, body: &str) -> Result<(), String> {
+    if caller_has_admin(s).await {
+        return Ok(());
+    }
+    let xite = s.address()?;
+    let asker = s.state.dialog_conn(s.id);
+    if s.state.confirm_to(asker, xite, body, "Help distribute").await {
+        Ok(())
+    } else {
+        Err("Optional downloads were not changed".into())
     }
 }
 
@@ -4604,7 +4850,9 @@ impl WsCommand for IdentityList {
         "identityList"
     }
     async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
-        Ok(s.state.identity_list_for(s.address()?).await)
+        let xite = s.address()?;
+        let all = s.trusted || s.admin || s.state.xite_sees_all_identities(xite).await;
+        Ok(s.state.identity_list_scoped(xite, all).await)
     }
 }
 
@@ -4976,6 +5224,54 @@ async fn caller_has_admin(s: &WsSession) -> bool {
         }
 }
 
+/// Ask the user before a page creates a new xite with `siteClone` (no
+/// `target_address`): the clone is a xite this node then owns, serves and
+/// keeps a signing key for, so a page must not mint them silently, as
+/// EpixNet's Site.clone asked too. The wrapper's own ids,
+/// the operator and ADMIN xites (the dashboard) are not asked; the caller
+/// checks that. A source the node does not serve answers nothing in the
+/// handler, so it is not asked about either. A dismissal or timeout creates
+/// nothing.
+async fn confirm_new_clone(s: &WsSession, p: &Value) -> Result<(), String> {
+    let Some(source) = p
+        .get("address")
+        .or_else(|| p.as_array().and_then(|a| a.first()))
+        .and_then(|v| v.as_str())
+    else {
+        return Ok(());
+    };
+    if !s.state.has_any_alias(source).await {
+        return Ok(());
+    }
+    // New xites are disabled on this node: the handler refuses the clone, so
+    // the user is not asked about one that cannot happen.
+    if s.state.no_new_xites().await {
+        return Ok(());
+    }
+    let root = p
+        .get("root_inner_path")
+        .or_else(|| p.as_array().and_then(|a| a.get(1)))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let part = if root.is_empty() {
+        String::new()
+    } else {
+        format!(" (<b>{}</b>)", crate::state::html_escape(root))
+    };
+    let body = format!(
+        "Create a new xite of your own from <b>{}</b>{part}? This node will serve it \
+         and keep its signing key.",
+        crate::state::html_escape(source)
+    );
+    let xite = s.address()?;
+    let asker = s.state.dialog_conn(s.id);
+    if s.state.confirm_to(asker, xite, &body, "Create xite").await {
+        Ok(())
+    } else {
+        Err("No xite was created".into())
+    }
+}
+
 /// Ask the user, through the bound xite's wrapper, before a non-ADMIN caller
 /// changes the node-wide mute list (EpixNet's ContentFilter asked too). A
 /// dismissal or timeout changes nothing.
@@ -5054,7 +5350,23 @@ impl WsCommand for SiteblockAdd {
         let xite = arg_str(p, "site_address", 0).ok_or("siteblockAdd: site_address required")?;
         let xite = require_address(xite)?;
         let reason = arg_str(p, "reason", 1).unwrap_or("");
-        s.state.siteblock_add_checked(&xite, reason).await?;
+        // A held xite is paused with the block; the user is then asked
+        // whether to delete its files too. The operator
+        // socket has no screen and keeps the paused files.
+        let paused = s.state.siteblock_add_checked(&xite, reason).await?;
+        if let Ok(bound) = s.address() {
+            let asker = s.state.dialog_conn(s.id);
+            for held in paused {
+                let body = format!(
+                    "<b>{}</b> is blocked and paused: this node no longer serves, updates or \
+                     shares it. Also delete its files from this computer?",
+                    crate::state::html_escape(&held)
+                );
+                if s.state.confirm_to(asker, bound, &body, "Delete files").await {
+                    s.state.try_remove_xite_from(&held, s.id).await?;
+                }
+            }
+        }
         Ok(Value::from("ok"))
     }
 }
@@ -5442,6 +5754,33 @@ mod tests {
         assert_eq!(out, json!(epix_chain::derive_random("deadbeef", "myseed", 3)));
     }
 
+    /// Any page may send `vrfDeriveRandom`, so its `count` is
+    /// bounded before anything is allocated. Unbounded, a count of 10^12 asks
+    /// for a 24 TB vector and the allocation failure aborts the whole node.
+    #[tokio::test]
+    async fn vrf_derive_random_count_is_bounded() {
+        let state = AppState::new("test");
+        let session = WsSession::new(state, Some("1site".into()));
+        let registry = CommandRegistry::with_defaults();
+        // Just over the bound: refused (checked first, so the unfixed node
+        // fails here instead of attempting the huge count below).
+        let over = registry
+            .dispatch(&session, "vrfDeriveRandom", &json!(["deadbeef", "s", 10_001]), 1)
+            .await;
+        assert!(over.is_err(), "count 10001 answered: {} values", over.map(|v| v.as_array().map_or(0, Vec::len)).unwrap_or(0));
+        let huge = registry
+            .dispatch(&session, "vrfDeriveRandom", &json!(["deadbeef", "s", 1_000_000_000_000u64]), 2)
+            .await
+            .unwrap_err();
+        assert!(huge.contains("count"), "{huge}");
+        // Up to the bound still answers in full.
+        let most = registry
+            .dispatch(&session, "vrfDeriveRandom", &json!(["deadbeef", "s", 10_000]), 3)
+            .await
+            .unwrap();
+        assert_eq!(most.as_array().unwrap().len(), 10_000);
+    }
+
     #[tokio::test]
     async fn ecdsa_sign_then_verify_roundtrips() {
         let state = AppState::new("test");
@@ -5766,7 +6105,9 @@ mod tests {
         let target = XiteStorage::new(dir.path().join("data").join("1B"));
         assert_eq!(target.read("js/app.js").unwrap(), b"original();");
         assert!(!target.exists("js/new.js"));
-        // The page's own files are not cors- routes.
+        // The page's own files are not cors- routes (for a xite the node owns:
+        // a page may not change the code of one it does not).
+        state.set_owned("1A", true).await;
         registry
             .dispatch(&page, "fileWrite", &json!(["js/app.js", planted]), 13)
             .await
@@ -6540,6 +6881,9 @@ mod tests {
                 crate::state::XiteEntry { storage: storage.clone(), content: Some(content) },
             )
             .await;
+        // The node owns it: a page may not delete files of a xite it does
+        // not own.
+        state.set_owned("1Del", true).await;
         let session = WsSession::new(state, Some("1Del".into()));
 
         // A required file: deleted from disk.
@@ -6652,6 +6996,10 @@ mod tests {
                 },
             )
             .await;
+        // The flow manages identities (set default, remove), which only an
+        // ADMIN xite may do, and an ADMIN xite sees every identity. What a
+        // plain page sees is covered by the page authority tests.
+        state.add_permission("talk.epix", "ADMIN").await;
         let session = WsSession::new(state.clone(), Some("talk.epix".into()));
         async fn info(session: &WsSession) -> Value {
             XiteInfo.handle(session, &Value::Null).await.unwrap()
@@ -6773,6 +7121,25 @@ mod tests {
             PermissionDetails.handle(&session, &json!("Channels:<img src=x>")).await.unwrap();
         assert!(!hostile.as_str().unwrap().contains("<img"), "{hostile}");
         assert_eq!(PermissionDetails.handle(&session, &json!("Nope")).await.unwrap(), json!(""));
+    }
+
+    /// `mail` is the app of every Mail thread, so `Channels:mail`
+    /// would be a whole-mailbox grant. It must not be grantable, and the prompt
+    /// must not tell the user that the xite "cannot see your mail".
+    #[tokio::test]
+    async fn channels_mail_is_not_grantable_as_an_app_scope() {
+        assert!(
+            validate_grantable_permission("Channels:mail").is_err(),
+            "Channels:mail is grantable"
+        );
+        assert!(validate_grantable_permission("Channels:talk").is_ok());
+        let state = AppState::new("test");
+        let session = WsSession::new(state, Some("chat.epix".into()));
+        let details = PermissionDetails.handle(&session, &json!(["Channels:mail"])).await.unwrap();
+        assert!(
+            !details.as_str().unwrap().contains("cannot see your mail"),
+            "the prompt for Channels:mail says: {details}"
+        );
     }
 
     #[test]
@@ -6939,3 +7306,7 @@ mod merger_requests_tests;
 #[cfg(test)]
 #[path = "command/tests/merged_identity.rs"]
 mod merged_identity_tests;
+
+#[cfg(test)]
+#[path = "command/tests/page_authority.rs"]
+mod page_authority_tests;

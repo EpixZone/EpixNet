@@ -118,6 +118,11 @@ pub fn edx_salt(content: &Value) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// The self-encryption format's plaintext chunk size (`epix_selfenc::CHUNK_SIZE`,
+/// which this crate only depends on for tests) and its per-chunk AEAD tag.
+const SHARD_CHUNK_MAX: u64 = 1024 * 1024;
+const SHARD_TAG_BYTES: u64 = 16;
+
 /// Read one file's encrypted-shard entry from `files_shard`.
 pub fn edx_shard_entry(content: &Value, inner_path: &str) -> Option<ShardEntry> {
     let e = content.get("files_shard")?.get(inner_path)?;
@@ -132,8 +137,15 @@ pub fn edx_shard_entry(content: &Value, inner_path: &str) -> Option<ShardEntry> 
             *b = u8::from_str_radix(ph.get(i * 2..i * 2 + 2)?, 16).ok()?;
         }
         let cipher_addr = ObjId::from_hex(c.get("ca")?.as_str()?)?;
-        let len = c.get("len").and_then(Value::as_u64)? as u32;
-        let csize = c.get("cs").and_then(Value::as_u64)? as u32;
+        let len = u32::try_from(c.get("len").and_then(Value::as_u64)?).ok()?;
+        let csize = u32::try_from(c.get("cs").and_then(Value::as_u64)?).ok()?;
+        // The self-encryption format fixes both numbers: at most CHUNK_SIZE
+        // plaintext bytes per chunk, and a ciphertext of exactly that plus the
+        // 16-byte AEAD tag. `cs` is what a fetcher reserves, downloads and
+        // reads, so an entry outside the format is not a shard file at all.
+        if u64::from(len) > SHARD_CHUNK_MAX || u64::from(csize) != u64::from(len) + SHARD_TAG_BYTES {
+            return None;
+        }
         chunks.push(ShardChunk { plain_hash, cipher_addr, len, csize });
     }
     Some(ShardEntry { size, mode, chunks })
@@ -321,6 +333,37 @@ pub fn apply_edx(
 mod tests {
     use super::*;
     use crate::bundle;
+
+    /// A shard chunk's plaintext length and ciphertext
+    /// size come from a signed but attacker-authored manifest. The format
+    /// fixes them (len <= CHUNK_SIZE, cs == len + 16), so an entry outside
+    /// that, or one whose number does not fit a u32, must not parse into a
+    /// fetchable shard (the fetcher reserves and reads `cs` bytes).
+    #[test]
+    fn shard_chunk_sizes_are_bounded_at_parse() {
+        let entry = |len: u64, cs: u64| {
+            json!({ "files_shard": { "p": { "size": len, "mode": 0, "chunks": [{
+                "ph": "11".repeat(32), "ca": "22".repeat(32), "len": len, "cs": cs,
+            }]}}})
+        };
+        let max = epix_selfenc::CHUNK_SIZE as u64;
+        assert_eq!(SHARD_CHUNK_MAX, max, "the parse bound tracks the format");
+        // Honest shapes, including the empty file's one empty chunk.
+        assert!(edx_shard_entry(&entry(max, max + 16), "p").is_some());
+        assert!(edx_shard_entry(&entry(1, 17), "p").is_some());
+        assert!(edx_shard_entry(&entry(0, 16), "p").is_some());
+        // A 4 GiB ciphertext object for a 1-byte chunk.
+        assert!(
+            edx_shard_entry(&entry(1, u64::from(u32::MAX)), "p").is_none(),
+            "cs = u32::MAX parsed as a fetchable shard"
+        );
+        // 2^32 + 17 silently truncated to 17 by an `as u32` cast.
+        assert!(edx_shard_entry(&entry(1, (1u64 << 32) + 17), "p").is_none());
+        // A chunk longer than the format's chunk size.
+        assert!(edx_shard_entry(&entry(max + 1, max + 17), "p").is_none());
+        // A ciphertext size that is not the plaintext plus the AEAD tag.
+        assert!(edx_shard_entry(&entry(1, 4 << 20), "p").is_none());
+    }
 
     fn sample_files() -> BTreeMap<String, Vec<u8>> {
         [

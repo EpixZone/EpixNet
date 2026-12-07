@@ -886,3 +886,253 @@ async fn a_merger_socket_hears_merged_site_info_as_its_own_identity() {
     assert_eq!(pushed["identity_scope"], "xite");
     serving.abort();
 }
+
+// ---- Signing oracles over the node-wide xID key --------------
+
+/// The victim's own hub page posts once, so a signed manifest (with its
+/// public `cert_sign`) exists on the hub. Returns that manifest.
+async fn f06_victim_posts(f: &Fixture, name: &str) -> Value {
+    let registry = CommandRegistry::with_defaults();
+    let own = WsSession::new(f.state.clone(), Some(f.hub.clone()));
+    let data = format!("data/users/{name}.epix/data.json");
+    registry
+        .dispatch(&own, "fileWrite", &json!([data, b64(br#"{"post":["mine"]}"#)]), 1)
+        .await
+        .unwrap();
+    registry
+        .dispatch(
+            &own,
+            "siteSign",
+            &json!({ "privatekey": null, "inner_path": format!("data/users/{name}.epix/content.json") }),
+            2,
+        )
+        .await
+        .unwrap();
+    signed(&f.storage, &format!("data/users/{name}.epix/content.json"))
+}
+
+/// An unrelated xite with no permission at all: the attacker's page.
+async fn f06_attacker_page(f: &Fixture) -> WsSession {
+    let attacker = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    f.state
+        .add_xite(
+            &attacker,
+            XiteEntry {
+                storage: XiteStorage::new(f._directory.path().join("data").join(&attacker)),
+                content: Some(json!({ "address": attacker, "files": {} })),
+            },
+        )
+        .await;
+    WsSession::new(f.state.clone(), Some(attacker))
+}
+
+/// Push `manifest` to the hub the way a peer's update arrives.
+async fn f06_push(f: &Fixture, inner_path: &str, manifest: &Value) -> Result<crate::state::InboundUpdate, String> {
+    f.state
+        .apply_inbound_update(
+            &f.hub,
+            inner_path,
+            Some(serde_json::to_vec(manifest).unwrap()),
+            manifest["modified"].as_f64(),
+            None,
+            None,
+            Default::default(),
+            Vec::new(),
+        )
+        .await
+}
+
+/// A page of an unrelated xite must not get a signature from `ecdsaSign`
+/// that a hub accepts as the user's own content.json. The page forges a
+/// newer manifest for the victim's folder on the hub that drops the victim's
+/// file, asks `ecdsaSign` to sign its canonical payload, and pushes it.
+#[tokio::test]
+async fn ecdsa_sign_is_not_a_manifest_oracle_for_other_xites() {
+    let f = fixture("f06avictim", "f06aother").await;
+    let path = "data/users/f06avictim.epix/content.json";
+    let legit = f06_victim_posts(&f, "f06avictim").await;
+    assert!(legit["files"]["data.json"].is_object(), "{legit}");
+    let registry = CommandRegistry::with_defaults();
+    let page = f06_attacker_page(&f).await;
+
+    let mut forged = legit.clone();
+    forged.as_object_mut().unwrap().remove("signs");
+    forged["modified"] = json!(legit["modified"].as_f64().unwrap() + 1.0);
+    forged["files"] = json!({});
+    let signature = registry
+        .dispatch(&page, "ecdsaSign", &json!([epix_content::signed_data(&forged)]), 1)
+        .await;
+    let pushed = match &signature {
+        Ok(sig) => {
+            forged["signs"] = json!({ f.default_id.clone(): sig });
+            Some(f06_push(&f, path, &forged).await)
+        }
+        Err(_) => None,
+    };
+    let still = signed(&f.storage, path);
+    assert!(
+        !matches!(pushed, Some(Ok(_))) && still["files"]["data.json"].is_object(),
+        "ecdsaSign from an unrelated page: {signature:?}; forged manifest push: {pushed:?}; \
+         victim manifest now: {still}"
+    );
+
+    // Control: the same push signed with the victim's real key is accepted,
+    // so the refusal above is the missing signature, not the harness.
+    let key = f.state.user_cert_auth_privatekey(&f.hub).await.unwrap();
+    let mut genuine = legit.clone();
+    genuine.as_object_mut().unwrap().remove("signs");
+    genuine["modified"] = json!(legit["modified"].as_f64().unwrap() + 2.0);
+    genuine["files"] = json!({});
+    epix_content::sign(&mut genuine, &key).unwrap();
+    assert!(f06_push(&f, path, &genuine).await.is_ok(), "control push refused");
+    assert!(signed(&f.storage, path)["files"].get("data.json").is_none());
+}
+
+/// `ecdsaSign` must not mint a merge-file record as the user either: a
+/// record is the same signature over a canonical JSON object.
+#[tokio::test]
+async fn ecdsa_sign_does_not_sign_record_payloads() {
+    let f = fixture("f06bvictim", "f06bother").await;
+    let registry = CommandRegistry::with_defaults();
+    let page = f06_attacker_page(&f).await;
+    let mut record = json!({
+        "author": f.default_id, "post_id": 7, "key": "k", "clock": 1,
+        "date_added": 1, "body": "forged",
+    });
+    let signature = registry
+        .dispatch(&page, "ecdsaSign", &json!([epix_content::record_signed_data(&record)]), 1)
+        .await;
+    if let Ok(sig) = &signature {
+        record["sign"] = sig.clone();
+    }
+    let verified = epix_content::verify_record(&record, &[f.default_id.clone()], 1_000);
+    assert!(
+        signature.is_err() && verified.is_err(),
+        "ecdsaSign: {signature:?}; record verifies as the victim: {verified:?}"
+    );
+    // Plain text still signs with the identity key, as xites use it.
+    let text = registry
+        .dispatch(&page, "ecdsaSign", &json!(["hello"]), 2)
+        .await
+        .unwrap();
+    assert!(epix_crypt::verify("hello", &f.default_id, text.as_str().unwrap()));
+    // Nor a domain-separated content.json payload.
+    let domain = epix_content::domain_signed_data(&f.hub, "{\"address\": \"x\"}");
+    let refused = registry.dispatch(&page, "ecdsaSign", &json!([domain]), 3).await;
+    assert!(refused.is_err(), "the identity key signed a content.json payload: {refused:?}");
+}
+
+/// `recordSign` must not double as a manifest oracle: a "record" made of the
+/// victim's manifest fields comes back signed over exactly the content.json
+/// payload, since only `author` and `post_id` are added.
+#[tokio::test]
+async fn record_sign_is_not_a_manifest_oracle() {
+    let f = fixture("f06cvictim", "f06cother").await;
+    let path = "data/users/f06cvictim.epix/content.json";
+    let legit = f06_victim_posts(&f, "f06cvictim").await;
+    let registry = CommandRegistry::with_defaults();
+    let page = f06_attacker_page(&f).await;
+
+    let mut forged = legit.clone();
+    forged.as_object_mut().unwrap().remove("signs");
+    forged["modified"] = json!(legit["modified"].as_f64().unwrap() + 1.0);
+    forged["files"] = json!({});
+    forged["post_id"] = json!(1);
+    let signed_record = registry.dispatch(&page, "recordSign", &json!([forged]), 1).await;
+    let pushed = match &signed_record {
+        Ok(record) => {
+            let mut manifest = record.clone();
+            let sig = manifest.as_object_mut().unwrap().remove("sign").unwrap();
+            manifest["signs"] = json!({ f.default_id.clone(): sig });
+            Some(f06_push(&f, path, &manifest).await)
+        }
+        Err(_) => None,
+    };
+    let still = signed(&f.storage, path);
+    assert!(
+        !matches!(pushed, Some(Ok(_))) && still["files"]["data.json"].is_object(),
+        "recordSign from an unrelated page: {signed_record:?}; manifest push: {pushed:?}; \
+         victim manifest now: {still}"
+    );
+    // Without the cert fields a user folder needs, the signed "record" is no
+    // manifest this hub accepts.
+    let mut bare = forged.clone();
+    for field in ["cert_auth_type", "cert_sign", "cert_user_id", "inner_path"] {
+        bare.as_object_mut().unwrap().remove(field);
+    }
+    let mut manifest = registry.dispatch(&page, "recordSign", &json!([bare]), 3).await.unwrap();
+    let sig = manifest.as_object_mut().unwrap().remove("sign").unwrap();
+    manifest["signs"] = json!({ f.default_id.clone(): sig });
+    let pushed = f06_push(&f, path, &manifest).await;
+    assert!(pushed.is_err(), "cert-less manifest accepted: {pushed:?}");
+    assert!(signed(&f.storage, path)["files"]["data.json"].is_object());
+
+    // An ordinary record still signs.
+    let ordinary = registry
+        .dispatch(
+            &page,
+            "recordSign",
+            &json!([{ "nonce": "ab", "clock": 1, "date_added": 1, "body": "hi" }]),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ordinary["author"], f.default_id);
+    assert!(epix_content::verify_record(&ordinary, &[f.default_id.clone()], 1_000).is_ok());
+}
+
+/// A record `recordSign`
+/// returns to an unrelated xite's page is bound to that xite's file (`ctx`),
+/// so it does not verify for the hub. The page cannot sign for the hub's file
+/// (it may not write there), nor smuggle its own `ctx`. A context-free record
+/// (an old client) still verifies until the hub requires `ctx`, which then
+/// refuses it.
+#[tokio::test]
+async fn record_sign_output_is_bound_to_its_file() {
+    let f = fixture("f06dvictim", "f06dother").await;
+    let registry = CommandRegistry::with_defaults();
+    let page = f06_attacker_page(&f).await;
+    let hub_file = "data/users/f06dvictim.epix/posts.json";
+    let hub_context = epix_content::RecordContext::of(&f.hub, hub_file, None);
+    let signers = [f.default_id.clone()];
+    let body = json!({ "key": "vote", "clock": 1, "date_added": 1, "body": "made elsewhere" });
+
+    // Bound to the attacker's own file: useless on the hub.
+    let own = registry
+        .dispatch(&page, "recordSign", &json!([body.clone(), hub_file]), 1)
+        .await
+        .unwrap();
+    assert!(own["ctx"].as_str().unwrap().ends_with(hub_file), "{own}");
+    assert_eq!(
+        epix_content::verify_record_in(&own, &signers, 1_000, &hub_context),
+        Err(epix_content::RecordError::WrongContext),
+        "a record signed on an unrelated xite verified for the hub"
+    );
+    // The hub's file needs write access to the hub.
+    let refused = registry
+        .dispatch(&page, "recordSign", &json!([body.clone(), hub_file, f.hub]), 2)
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    // A page-chosen ctx is refused.
+    let mut forged = body.clone();
+    forged["ctx"] = json!(epix_content::record_context_value(&f.hub, hub_file));
+    assert!(registry.dispatch(&page, "recordSign", &json!([forged]), 3).await.is_err());
+
+    // The merger, which may write the hub, gets a record bound to the hub.
+    let merger = WsSession::new(f.state.clone(), Some(f.merger.clone()));
+    let bound = registry
+        .dispatch(&merger, "recordSign", &json!([body.clone(), hub_file, f.hub]), 4)
+        .await
+        .unwrap();
+    assert_eq!(epix_content::verify_record_in(&bound, &signers, 1_000, &hub_context), Ok(()));
+
+    // A context-free record from an old client: accepted until the hub
+    // requires ctx, then refused.
+    let legacy = registry.dispatch(&page, "recordSign", &json!([body]), 5).await.unwrap();
+    assert_eq!(epix_content::verify_record_in(&legacy, &signers, 1_000, &hub_context), Ok(()));
+    let required = epix_content::RecordContext::of(&f.hub, hub_file, Some(&json!({ "record_context": "required" })));
+    assert_eq!(
+        epix_content::verify_record_in(&legacy, &signers, 1_000, &required),
+        Err(epix_content::RecordError::MissingContext)
+    );
+}

@@ -1461,6 +1461,67 @@ mod tests {
         assert!(!pool_records_of(&c1).is_empty(), "keeps at least the highest-work record");
     }
 
+    /// A full shard of honest (pow_bits-level) records is
+    /// replaced wholesale by an inbound shard of the same size whose records
+    /// carry a few more bits of work. The secure property asserted here is
+    /// that records a node already holds are not evicted by a higher-work
+    /// flood. It FAILS on the current work-ordered eviction; the fix changes
+    /// network-wide eviction behaviour and is deferred for a design decision,
+    /// so the test is ignored. Run it with `-- --ignored` to see the hole.
+    #[test]
+    #[ignore = "reproduction: eviction policy change deferred (needs design decision)"]
+    fn higher_work_flood_does_not_evict_held_records() {
+        let mut r = rule();
+        let epoch = 100;
+        let (week, now) = (week_of(epoch), now_for(epoch));
+        let leading_zero_bits = |rec: &Value| {
+            let h = sha256d(record_signed_data(rec).as_bytes());
+            let mut bits = 0u32;
+            for b in h {
+                if b == 0 {
+                    bits += 8;
+                } else {
+                    bits += b.leading_zeros();
+                    break;
+                }
+            }
+            bits
+        };
+        // Six honest records at the pool's pow_bits (8), none of which happens
+        // to carry 16 bits by luck, so the outcome is deterministic.
+        let honest: Vec<Value> = (0..6u8)
+            .map(|i| loop {
+                let rec = valid_record_at(epoch, 3, i + 1, 64, i);
+                if leading_zero_bits(&rec) < 16 {
+                    break rec;
+                }
+            })
+            .collect();
+        r.max_shard_bytes = container_len(&honest);
+        let (local, _) =
+            merge_pool(&make_pool_container(vec![]), &make_pool_container(honest.clone()), &r, week, 3, now);
+        assert_eq!(pool_records_of(&local).len(), 6, "the honest shard is exactly full");
+
+        // The flooder: same size, same shard, 16 bits of work each.
+        let flood: Vec<Value> = (0..6u8)
+            .map(|i| {
+                let pk = epix_crypt::new_seed();
+                let mut rec = json!({
+                    "v": 1, "epoch": epoch, "tag": tag_b64_at(3, 100 + i),
+                    "ct": ct_b64(64, 200 + i), "pow": 0,
+                    "author": epix_crypt::privatekey_to_address(&pk).unwrap(),
+                });
+                solve_pow(&mut rec, 16);
+                rec["sign"] = json!(epix_crypt::sign(&record_signed_data(&rec), &pk).unwrap());
+                rec
+            })
+            .collect();
+        let (merged, _) = merge_pool(&local, &make_pool_container(flood), &r, week, 3, now);
+        let kept: Vec<String> = pool_records_of(&merged).iter().map(|x| sign_of(x).to_string()).collect();
+        let survivors = honest.iter().filter(|h| kept.iter().any(|k| k == sign_of(h))).count();
+        assert_eq!(survivors, 6, "{survivors} of 6 held honest records survived the flood");
+    }
+
     #[test]
     fn oversized_singleton_is_rejected_by_capacity() {
         let mut r = rule();

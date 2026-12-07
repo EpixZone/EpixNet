@@ -441,9 +441,16 @@ async fn a_confirm_survives_its_wrappers_reconnect_and_a_reload_starts_a_new_pag
     let mut short = open_page(&node.state, node.addr, &node.merger, "abc").await;
     drain(&mut short, 7).await;
     assert!(!node.state.page_connected("abc"));
+    // A socket that names a xite without its key is refused outright; one
+    // with no key at all opens, bound to nothing, and its page id is ignored.
     let url = format!(
         "ws://{}/EpixNet-Internal/Websocket?xite={}&page=pagelevelsocket1",
         node.addr, node.merger
+    );
+    assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+    let url = format!(
+        "ws://{}/EpixNet-Internal/Websocket?wrapper_key=&page=pagelevelsocket1",
+        node.addr
     );
     let mut page_level = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     drain(&mut page_level, 8).await;

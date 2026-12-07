@@ -1326,7 +1326,16 @@ impl ControlProvider for RuntimeControlProvider {
     }
 
     async fn trackers(&self) -> Vec<String> {
-        self.state.tracker_list().await
+        // Our own tracker addresses go out only in this link's transport
+        // class, like every other self-advertisement.
+        let own = self.state.own_dialable_addresses().await;
+        let fitting = AppState::fitting_self_addrs(&own, &self.peer);
+        let mut list = self.state.tracker_list().await;
+        list.retain(|tracker| {
+            !own.iter().any(|addr| tracker.contains(addr.as_str()))
+                || fitting.iter().any(|addr| tracker.contains(addr.as_str()))
+        });
+        list
     }
 
     async fn kad(&self, payload: &[u8], _from: &PeerIdentity) -> Result<Vec<u8>, String> {
@@ -1471,7 +1480,21 @@ fn edx_hook_overlay_with_sessions(
     choker: Option<SharedChoker>, control: ControlHandles, shards: bool,
     fetcher: Option<Arc<RuntimeEdxFetcher>>,
 ) -> EdxHook {
+    // The onion, I2P and mesh accept loops call this hook for every inbound
+    // stream; they never pass through `PeerServer`, whose `MAX_INBOUND`
+    // permits only cover the TCP listener. One rendezvous circuit carries up
+    // to 65,535 streams, so without a cap here a single overlay peer could
+    // hold tens of thousands of links (tasks, channels, registry rows). Each
+    // hook (one per overlay transport) gets the clearnet budget, and a stream
+    // past it is dropped at once, like the TCP shedding.
+    let inbound = Arc::new(tokio::sync::Semaphore::new(epix_protocol::server::MAX_INBOUND));
     Arc::new(move |peer: PeerAddr, stream| {
+        let Ok(permit) = inbound.clone().try_acquire_owned() else {
+            drop(stream);
+            let shed: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                Box::pin(async {});
+            return shed;
+        };
         let store = store.clone();
         let fetcher = fetcher.clone();
         let privatekey = privatekey.clone();
@@ -1480,6 +1503,7 @@ fn edx_hook_overlay_with_sessions(
         let control = control_provider(&state, &control, peer.clone(), dialback.clone());
         let state = state.clone();
         Box::pin(async move {
+            let _permit = permit;
             let (reg, stream) = ConnHandle::new(Direction::In, peer.clone()).attach(stream);
             let handshake = tokio::time::timeout(
                 ACCEPT_HANDSHAKE_TIMEOUT,
@@ -1540,12 +1564,13 @@ impl EdxServe {
             Some(self.fetcher.clone()),
         )
     }
-    /// The overlay (no-Noise) accept hook for Tor/I2P/Reticulum.
+    /// The overlay (no-Noise) accept hook for Tor/I2P/Reticulum. Presents
+    /// the overlay identity key, never the clearnet one.
     pub fn overlay_hook(&self) -> EdxHook {
         edx_hook_overlay_with_sessions(
             self.state.clone(),
             self.store.clone(),
-            self.privatekey.clone(),
+            overlay_node_key(&self.privatekey),
             self.choker.clone(),
             self.control.clone(),
             self.shards,
@@ -1589,6 +1614,28 @@ pub async fn node_key(state: &Arc<AppState>) -> String {
         state.log("WARN", format!("could not persist EDX node key: {e}")).await;
     }
     key
+}
+
+/// The EDX identity key this node presents on overlay links (Tor, I2P,
+/// mesh, and every link in Tor-always mode), derived one-way from the
+/// clearnet key. One key on every transport let any peer tie our IP to our
+/// onion through the Hello's `node_pk`; a derived key needs no second file
+/// and cannot be linked back.
+pub fn overlay_node_key(clearnet_key: &str) -> String {
+    /// Child index reserved for the overlay identity.
+    const OVERLAY_CHILD: u32 = 0x0F39_0001;
+    let seed = hex::decode(clearnet_key).unwrap_or_else(|_| clearnet_key.as_bytes().to_vec());
+    hex::encode(epix_crypt::derive_child(&seed, OVERLAY_CHILD))
+}
+
+/// The EDX identity key for a link to `peer`: the clearnet key only on a
+/// direct clearnet link, the overlay key everywhere else.
+pub fn link_node_key(clearnet_key: &str, peer: &PeerAddr) -> String {
+    if matches!(peer, PeerAddr::Ip(_)) && !epix_core::route_all_via_overlay() {
+        clearnet_key.to_string()
+    } else {
+        overlay_node_key(clearnet_key)
+    }
 }
 
 /// Write the node key with owner-only permissions FROM CREATION. A
@@ -2410,6 +2457,20 @@ impl RuntimeEdxFetcher {
         let shared = store_fetch_shared(store);
         let claim = {
             let mut claims = shared.claims.lock().expect("claims");
+            // `ensure_sparse` resets an unfinished record reserved under
+            // another size. While another fetch is filling it, that reset would
+            // wipe a live transfer, so the later caller with a different size
+            // (possibly a hostile manifest's) is the one that fails.
+            if claims.get(&id).is_some_and(|slot| slot.0 > 0) {
+                if let Ok(Some((held, false))) = store.info(id) {
+                    if held != size {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!("object {id} is being fetched as {held} bytes, not {size}"),
+                        ));
+                    }
+                }
+            }
             // Read under the lock: a removal by a departing claim also runs
             // under it, so "did the record exist" cannot go stale here.
             let fresh = !store.contains(id).unwrap_or(false);
@@ -2437,22 +2498,38 @@ impl RuntimeEdxFetcher {
         peer: &PeerAddr,
         lane: u8,
     ) -> Result<OpenedLink, String> {
+        self.dial_as(transport, peer, lane, peer).await
+    }
+
+    /// [`Self::dial`], advertising ourselves as on a link of `class`'s
+    /// transport class: which self-addresses the Hello offers and which node
+    /// key it presents. A clearnet peer reached through a Tor exit is dialed
+    /// as an overlay link, so it learns nothing of our clearnet identity.
+    async fn dial_as(
+        &self,
+        transport: &Arc<dyn Transport>,
+        peer: &PeerAddr,
+        lane: u8,
+        class: &PeerAddr,
+    ) -> Result<OpenedLink, String> {
         // A client context: client_hello only reads the key, caps and version;
         // reuse the AppState provider (harmless) and the object store.
         let store = self.state.edx_store().await.ok_or("no EDX store")?;
         // Offer our dial-back addresses in the Hello. The socket the peer sees
         // is our ephemeral source port, so without this an overlay-only or
-        // NATed node that only ever dials OUT can never be dialed back.
+        // NATed node that only ever dials OUT can never be dialed back. Only
+        // the ones of this link's transport class: a clearnet peer must not
+        // learn our onion or i2p address.
         let listen: Vec<PeerAddr> = self
             .state
-            .own_dialable_addresses()
+            .own_dialable_addresses_for(class)
             .await
             .iter()
             .filter_map(|s| PeerAddr::parse(s).ok())
             .collect();
         let provider: Arc<dyn SignedProvider> =
             Arc::new(AppStateProvider { state: self.state.clone(), incoming: None });
-        let mut ctx = ServeCtx::new(store, provider, self.privatekey.clone())
+        let mut ctx = ServeCtx::new(store, provider, link_node_key(&self.privatekey, class))
             .with_on_served(upload_recorder(self.state.clone()))
             .with_foreground(edx_foreground_flag())
             .with_version(epix_protocol::self_advert_version());
@@ -2482,7 +2559,10 @@ impl RuntimeEdxFetcher {
         // uncapped semaphore wait outside the timeout broke that invariant
         // and let one exhausted dial budget park every dial to the peer.
         tokio::time::timeout(peer.connect_timeout(), async {
-            let _circuit_slot = match peer.is_overlay() || epix_core::route_all_via_overlay() {
+            let _circuit_slot = match peer.is_overlay()
+                || class.is_overlay()
+                || epix_core::route_all_via_overlay()
+            {
                 true => Some(overlay_dial_permit().await),
                 false => None,
             };
@@ -2648,10 +2728,23 @@ impl RuntimeEdxFetcher {
         // BLAKE3 address (== the shard's bao root). The bytes stay in the
         // Store; decrypt streams each chunk back out on demand below, so the
         // whole ciphertext is never resident alongside the plaintext.
+        let mut seen = HashSet::new();
         for c in &shard.chunks {
             let id = c.cipher_addr;
             let csize = c.csize as u64;
-            if store.is_complete(id).unwrap_or(false) {
+            // A chunk list may name one address many times. Check each object
+            // once: every check below reads it whole, in one poll.
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Ok(Some((stored, true))) = store.info(id) {
+                // Never read an object of another size under this chunk's
+                // name: it would be allocated whole and fail decrypt anyway.
+                if stored != csize {
+                    return Err(format!(
+                        "shard {id} is held as {stored} bytes, the manifest says {csize}"
+                    ));
+                }
                 match store.read_bytes(id, now) {
                     // Readable in the Store; decrypt reads it again below.
                     Ok(_) => continue,
@@ -4040,6 +4133,22 @@ impl RuntimeEdxFetcher {
             Ok(Some((size, _))) => size,
             _ => return false,
         };
+        if size != r.size {
+            // The object is fine; the manifest entry names it with another
+            // size. Materializing it would write `size` bytes for a file every
+            // size rule counted as `r.size`, and a
+            // revalidate would only rehash a healthy object.
+            self.state
+                .log(
+                    "DEBUG",
+                    format!(
+                        "EDX materialize {}/{}: object {} is {size} bytes, signed size {}",
+                        address, r.path, r.id, r.size
+                    ),
+                )
+                .await;
+            return false;
+        }
         if let Err(e) = self
             .materialize(
                 address,
@@ -4360,7 +4469,10 @@ impl RuntimeEdxFetcher {
         if epix_blob::bundle::is_bundleable(size) {
             return;
         }
-        if !store.is_complete(id).unwrap_or(false) || store.is_extern(id).unwrap_or(false) {
+        // Only an object of exactly the signed size may become this file.
+        if store.info(id).ok().flatten() != Some((size, true))
+            || store.is_extern(id).unwrap_or(false)
+        {
             return;
         }
         {
@@ -4578,6 +4690,19 @@ impl RuntimeEdxFetcher {
         store: &Arc<Store>,
         authority: Option<&EdxMaterializeAuthority>,
     ) -> Result<(), String> {
+        // `size` is the signed declaration. The object is keyed by hash only,
+        // so the same id can be named with any size; bind the two before
+        // reading (or writing) a byte.
+        match store.info(id) {
+            Ok(Some((stored, true))) if stored == size => {}
+            Ok(Some((stored, true))) => {
+                return Err(format!(
+                    "EDX object {id} size {stored} differs from signed declaration {size} for {inner_path}"
+                ));
+            }
+            Ok(_) => return Err(format!("EDX object {id} is not complete")),
+            Err(e) => return Err(e.to_string()),
+        }
         if epix_blob::bundle::is_bundleable(size) {
             let bytes = store.read_bytes(id, now_secs()).map_err(|e| e.to_string())?;
             return self
@@ -5141,6 +5266,7 @@ impl RuntimeEdxFetcher {
         // A concurrent quota pass must not retire a just-completed object in
         // the gap before its verified bytes are copied into state.
         let object_hold = store.hold_eviction(object.id);
+        let mut reserved_here = false;
         let result = async {
             let now = now_secs();
             if let Some((stored_size, true)) = store.info(object.id).map_err(|e| e.to_string())? {
@@ -5167,6 +5293,13 @@ impl RuntimeEdxFetcher {
                 ));
             }
 
+            // Whether THIS pull creates the record, read under the claims lock
+            // that a departing claim also removes records under.
+            reserved_here = {
+                let shared = store_fetch_shared(&store);
+                let claims = shared.claims.lock().expect("claims");
+                !claims.contains_key(&object.id) && !store.contains(object.id).unwrap_or(true)
+            };
             let _claim = self
                 .claim_object(&store, object.id, Ns::Plain, object.size, now)
                 .map_err(|e| e.to_string())?;
@@ -5188,10 +5321,22 @@ impl RuntimeEdxFetcher {
                 .ok_or_else(|| "fetched merge delta object has the wrong size".into())
         }
         .await;
-        // Failed verified transfers intentionally retain landed groups for a
-        // retry, but they are still cache. Drop the in-flight hold first so the
-        // configured byte and sparse-reservation quotas can reclaim them.
         drop(object_hold);
+        // The id, size and bytes are the sending peer's choice, and nothing
+        // here is signed until the caller verifies the records. The bytes go
+        // back in memory, and a relay prepares its own outbound object, so
+        // nothing serves this pull from the Store. A record this pull created
+        // is removed whatever the outcome; otherwise any peer could park bytes
+        // of its choosing here for everyone to fetch by hash.
+        // A record that existed before, that another fetch still claims,
+        // or that a xite file now owns is left alone.
+        if reserved_here {
+            let shared = store_fetch_shared(&store);
+            let claims = shared.claims.lock().expect("claims");
+            if !claims.contains_key(&object.id) && !store.is_extern(object.id).unwrap_or(true) {
+                let _ = store.remove(object.id);
+            }
+        }
         let _ = store.enforce_quota(store_quota());
         result
     }
@@ -5956,6 +6101,26 @@ impl EdxFetcher for RuntimeEdxFetcher {
 
     async fn announce(&self, peer: PeerAddr, payload: Vec<u8>) -> Result<Vec<u8>, String> {
         self.announce_attempt(peer, payload).await.map_err(|error| error.to_string())
+    }
+
+    async fn announce_via_tor(&self, peer: PeerAddr, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        let transport = self.state.tor_exit_transport().await.ok_or("no Tor exit route")?;
+        // A fresh link that is never pooled: it must not be confused with,
+        // nor reused as, the direct link to the same tracker. Dialed as an
+        // onion-class link, so its Hello offers only our onion and presents
+        // the overlay node key.
+        let class = PeerAddr::Onion { host: String::new(), port: 0 };
+        let (conn, _identity, _handle, serve, _activity) =
+            self.dial_as(&transport, &peer, 0, &class).await?;
+        let result =
+            tokio::time::timeout(peer.file_timeout(), epix_edx::fetch::announce(&conn, payload))
+                .await
+                .map_err(|_| "announce timed out".to_string())
+                .and_then(|answer| answer.map_err(|error| error.to_string()));
+        if let Some(serve) = serve {
+            serve.abort();
+        }
+        result
     }
 
     async fn announce_attempt(
@@ -9398,7 +9563,13 @@ mod tests {
             }),
             "the receiver stored the signed publisher delta record"
         );
-        assert!(receiver_store.is_complete(delta_id).unwrap(), "the delta object hash completed");
+        // The verified bytes were merged from memory. The pulled object is not
+        // kept: a relay prepares its own, and keeping it would let any peer
+        // park unverified bytes here.
+        assert!(
+            !receiver_store.contains(delta_id).unwrap(),
+            "the pulled delta object is not retained after the merge"
+        );
         server_task.abort();
     }
 
@@ -9719,6 +9890,68 @@ mod tests {
         // The seeder earned reciprocity credit for the bytes it served us.
         let credit = choker.lock().unwrap().credit_of(&server_pk);
         assert!(credit > 0, "the serving peer should be credited, got {credit}");
+    }
+
+    /// The onion, I2P and mesh accept loops hand every
+    /// inbound stream straight to the overlay hook, with none of the
+    /// `MAX_INBOUND` shedding the clearnet `PeerServer` does. One rendezvous
+    /// circuit can carry 65,535 streams, so the hook itself must shed links
+    /// past the cap instead of holding every one (tasks, channels, registry
+    /// row) for the handshake and Hello timeouts and beyond.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlay_inbound_links_are_capped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("hardening", data.path());
+        let serve = ensure_edx_serve(&new_serve_cell(ControlHandles::detached()), &state)
+            .await
+            .unwrap();
+        let hook = serve.overlay_hook();
+        let cap = epix_protocol::server::MAX_INBOUND;
+        let opened = cap + 100;
+        let mut clients = Vec::with_capacity(opened);
+        for _ in 0..opened {
+            let (mut client, server) = tokio::io::duplex(4096);
+            // A real EDX link start: the magic, then (never) a Hello.
+            client.write_all(&epix_edx::MAGIC).await.unwrap();
+            let hook = hook.clone();
+            tokio::spawn(async move {
+                hook(PeerAddr::Onion { host: String::new(), port: 0 }, Box::pin(server)).await
+            });
+            clients.push(client);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // A shed link reads EOF at once; a held one is still waiting for our
+        // Hello (30s) and reads nothing inside the window.
+        let mut probes = tokio::task::JoinSet::new();
+        for mut client in clients {
+            probes.spawn(async move {
+                let mut buf = [0u8; 64];
+                let live = match tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    client.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => false,
+                    Ok(Ok(_)) | Err(_) => true,
+                };
+                (live, client)
+            });
+        }
+        let mut held = 0;
+        let mut keep = Vec::new();
+        while let Some(probe) = probes.join_next().await {
+            let (live, client) = probe.unwrap();
+            held += usize::from(live);
+            keep.push(client);
+        }
+        eprintln!("opened {opened} overlay streams, node holds {held} (clearnet cap {cap})");
+        assert!(
+            held <= cap,
+            "one overlay peer holds {held} live inbound links, past the {cap} clearnet cap"
+        );
     }
 
     /// `listModified` over EDX: a client asks one peer which signed files
@@ -10218,6 +10451,65 @@ mod tests {
             .map(|s| format!("id={} idle={}s open={}s", s.id, s.idle_secs, s.opened_secs))
             .collect();
         panic!("reaped link is STILL listed on /Stats: {rows:?}");
+    }
+
+    /// Over the production topology (ConnHandle::attach +
+    /// tap_inbound + serve): a peer that completed Hello with a throwaway key
+    /// sends cheap requests naming distinct, frame-sized `xite` strings. The
+    /// node must not retain them for the life of the connection.
+    #[tokio::test]
+    async fn inbound_xite_names_are_bounded() {
+        let peer = PeerAddr::parse("198.51.100.9:26553").unwrap();
+        let (srv_io, cli_io) = tokio::io::duplex(1 << 20);
+
+        let state = AppState::new("f12-test");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        std::mem::forget(dir);
+        let ctx = ServeCtx::new(
+            store,
+            Arc::new(AppStateProvider { state: state.clone(), incoming: None }),
+            epix_crypt::new_seed(),
+        );
+        let (reg, stream) = ConnHandle::new(Direction::In, peer.clone()).attach(Box::pin(srv_io));
+        let _server = tokio::spawn({
+            let peer = peer.clone();
+            async move {
+                let (conn, incoming) = epix_edx::link::accept_overlay(stream).await.unwrap();
+                let incoming = tap_inbound(reg, incoming, peer, None, Arc::new(Mutex::new(None)));
+                serve(conn, incoming, Arc::new(ctx), None).await
+            }
+        });
+
+        let (conn, _in) = epix_edx::link::dial_overlay(Box::pin(cli_io)).await.unwrap();
+        let cdir = tempfile::tempdir().unwrap();
+        let cstore = Arc::new(Store::open(cdir.path()).unwrap());
+        std::mem::forget(cdir);
+        let cctx = ServeCtx::new(
+            cstore,
+            Arc::new(AppStateProvider { state: AppState::new("client"), incoming: None }),
+            epix_crypt::new_seed(),
+        );
+        client_hello(&conn, &cctx, vec![], None).await.unwrap();
+
+        const REQUESTS: usize = 300;
+        let mut sent = 0usize;
+        for i in 0..REQUESTS {
+            let xite = format!("{i:08}{}", "A".repeat(60_000));
+            sent += xite.len();
+            let _ = conn.request(Req::HasXite { xite }).await;
+        }
+        let row = epix_protocol::registry::snapshot()
+            .into_iter()
+            .find(|s| s.addr == peer)
+            .expect("the link is listed after Hello");
+        let retained: usize = row.xites.iter().map(String::len).sum();
+        assert!(
+            row.xites.len() <= 64 && retained <= 64 * 128,
+            "one connection made the node retain {} xite names / {retained} bytes of the {sent} \
+             bytes it sent",
+            row.xites.len()
+        );
     }
 
 
@@ -11002,6 +11294,10 @@ mod tests {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             l.local_addr().unwrap()
         };
+        // Both nodes run on loopback here. A stranger may not name loopback
+        // or LAN addresses for us to dial, so R knows
+        // them already, as it would a LAN publisher it discovered itself.
+        state_r.add_peers(&xite_addr, [PeerAddr::Ip(dead), PeerAddr::Ip(p_addr)]).await;
         let provider = AppStateProvider { state: state_r.clone(), incoming: None };
         let applied = provider
             .apply_update(
@@ -11173,6 +11469,21 @@ mod tests {
         assert!(err.contains("mode 1"), "expected a mode refusal, got {err}");
     }
 
+    /// An overlay link presents a key that cannot be tied
+    /// to the clearnet one, stable across restarts.
+    #[test]
+    fn overlay_links_present_a_different_node_key() {
+        let clearnet = epix_crypt::new_seed();
+        let overlay = overlay_node_key(&clearnet);
+        assert_eq!(overlay, overlay_node_key(&clearnet), "stable across restarts");
+        let address = |key: &str| epix_crypt::privatekey_to_address(key).unwrap();
+        assert_ne!(address(&clearnet), address(&overlay));
+        let ip = PeerAddr::parse("203.0.113.9:26552").unwrap();
+        let onion = PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap();
+        assert_eq!(link_node_key(&clearnet, &ip), clearnet);
+        assert_eq!(link_node_key(&clearnet, &onion), overlay);
+    }
+
     /// The persisted EDX identity key is owner-only from the moment it exists:
     /// a write-then-chmod leaves this node's wire identity readable by every
     /// local user in between, and forever if the chmod fails.
@@ -11239,6 +11550,320 @@ mod tests {
         store.ensure_sparse(id, Ns::Plain, 4096, 1).unwrap();
         drop(fetcher.claim_object(&store, id, Ns::Plain, 4096, 1).unwrap());
         assert!(store.contains(id).unwrap(), "a pre-existing record is left alone");
+    }
+
+    /// A reservation under a wrong size may be reset
+    /// by the real one, but never while another fetch of that object is
+    /// filling it, or a hostile manifest could keep wiping a live transfer.
+    #[test]
+    fn a_live_claim_is_not_reset_by_a_conflicting_size() {
+        let data: Vec<u8> = (0..48 * 1024 + 100).map(|i: usize| (i.wrapping_mul(31) % 251) as u8).collect();
+        let id = ObjId::of(&data);
+        let size = data.len() as u64;
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = Store::open(src_dir.path()).unwrap();
+        src.insert_bytes(id, Ns::Plain, &data, 1).unwrap();
+        let mut group0 = Vec::new();
+        src.encode_slice(id, &[0..16 * 1024], &mut group0, 1).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let fetcher = RuntimeEdxFetcher::new(AppState::new("node"), epix_crypt::new_seed(), None);
+        let live = fetcher.claim_object(&store, id, Ns::Plain, size, 1).unwrap();
+        store.write_slice_partial(id, &[0..16 * 1024], &group0[..], 1).unwrap();
+
+        assert!(
+            fetcher.claim_object(&store, id, Ns::Plain, size - 1, 2).is_err(),
+            "a conflicting size was admitted while another fetch held the object"
+        );
+        assert!(!store.present_bits(id).unwrap().is_empty(), "the live fetch lost its groups");
+        assert_eq!(store.info(id).unwrap(), Some((size, false)));
+        drop(live);
+    }
+
+    /// A node holding the signed manifest of a
+    /// xite whose owner declared `movie.bin` honestly (400 KB), `honest` paths
+    /// with the same `b3` and its true size, and `decoys` that name the same
+    /// `b3` with `size: 1`. The node already has movie.bin (an earlier honest
+    /// download), so the object is complete in its Store as an extern.
+    async fn node(
+        honest_copies: &[&str],
+        decoys: &[&str],
+    ) -> (Arc<AppState>, String, tempfile::TempDir, Arc<Store>, Vec<u8>) {
+        let privkey = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&privkey).unwrap();
+        let owner_dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(owner_dir.path());
+        storage.write("index.html", b"<h1>decoys</h1>").unwrap();
+        let movie: Vec<u8> = (0..400_000usize).map(|i| (i % 251) as u8).collect();
+        storage.write("movie.bin", &movie).unwrap();
+        let mut xite = Xite::new(epix_core::Address::parse(address.clone()).unwrap(), storage);
+        xite.sign(&privkey, 1000.0).unwrap();
+        let mut content: serde_json::Value =
+            serde_json::from_slice(&xite.storage.read("content.json").unwrap()).unwrap();
+        let honest = content["files"]["movie.bin"].clone();
+        let b3 = ObjId::from_hex(honest["b3"].as_str().unwrap()).unwrap();
+        assert_eq!(b3, ObjId::of(&movie));
+        for copy in honest_copies {
+            content["files"][*copy] = honest.clone();
+        }
+        for decoy in decoys {
+            let mut entry = honest.clone();
+            entry["size"] = serde_json::json!(1);
+            content["files"][*decoy] = entry;
+        }
+        let mut merkle = std::collections::BTreeMap::new();
+        for (path, entry) in content["files"].as_object().unwrap() {
+            if let Some(b3) = entry.get("b3").and_then(serde_json::Value::as_str) {
+                merkle.insert(
+                    path.clone(),
+                    (ObjId::from_hex(b3).unwrap(), entry["size"].as_u64().unwrap()),
+                );
+            }
+        }
+        content["files_merkle_root"] =
+            serde_json::json!(epix_blob::manifest::files_merkle_root(&merkle).to_string());
+        content.as_object_mut().unwrap().remove("signs");
+        content.as_object_mut().unwrap().remove("sign");
+        epix_content::sign(&mut content, &privkey).unwrap();
+        let content_bytes = serde_json::to_vec(&content).unwrap();
+
+        let state = AppState::new("visitor");
+        state.config_set("log_level", serde_json::json!("DEBUG")).await;
+        let dir = tempfile::tempdir().unwrap();
+        XiteStorage::new(dir.path()).write("content.json", &content_bytes).unwrap();
+        XiteStorage::new(dir.path()).write("movie.bin", &movie).unwrap();
+        state.set_transport(Arc::new(TcpTransport) as Arc<dyn Transport>).await;
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(test_store(store_dir.path(), dir.path()));
+        std::mem::forget(store_dir);
+        state.set_edx_store(store.clone()).await.unwrap();
+        state
+            .add_xite(&address, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        assert!(state.load_content_from_disk(&address).await, "load registers movie.bin");
+        assert!(store.is_complete(b3).unwrap(), "premise: the object is complete locally");
+        state
+            .set_edx_fetcher(Arc::new(RuntimeEdxFetcher::new(
+                state.clone(),
+                epix_crypt::new_seed(),
+                None,
+            )))
+            .await;
+        (state, address, dir, store, movie)
+    }
+
+    /// A file
+    /// signed as 1 byte must not materialize a 400 KB object the node already
+    /// holds (each such fetch also read the whole object into RAM).
+    #[tokio::test]
+    async fn declared_size_binds_an_already_complete_object() {
+        let (state, address, dir, _store, movie) = node(&[], &["decoy.bin"]).await;
+        let result = state.edx_fetch_file(&address, "decoy.bin", false).await;
+        let landed = std::fs::metadata(dir.path().join("decoy.bin")).map(|m| m.len()).ok();
+        assert!(
+            !matches!(result, Some(Ok(true))) && landed.is_none(),
+            "a file signed as 1 byte materialized as {landed:?} bytes of a {} byte object \
+             (result {result:?})",
+            movie.len()
+        );
+    }
+
+    /// Decoys signed as 1 byte must land
+    /// in `missed`, not as full copies, while the honest entry for the same
+    /// object still materializes.
+    #[tokio::test]
+    async fn batch_rejects_an_object_larger_than_declared() {
+        let (state, address, dir, _store, movie) =
+            node(&["copy.bin"], &["d1.bin", "d2.bin", "d3.bin"]).await;
+        let want = ["copy.bin", "d1.bin", "d2.bin", "d3.bin"]
+            .into_iter()
+            .map(|path| EdxWant::path(path))
+            .collect();
+        let batch = state.edx_fetch_files(&address, want, vec![], None, None).await.unwrap();
+        assert!(
+            batch.done.contains(&"copy.bin".to_string()),
+            "honest duplicate: done {:?} missed {:?}",
+            batch.done,
+            batch.missed
+        );
+        assert_eq!(std::fs::read(dir.path().join("copy.bin")).unwrap(), movie);
+        let mut landed = 0u64;
+        for decoy in ["d1.bin", "d2.bin", "d3.bin"] {
+            landed += std::fs::metadata(dir.path().join(decoy)).map(|m| m.len()).unwrap_or(0);
+        }
+        assert!(
+            landed == 0 && !batch.done.iter().any(|p| p.starts_with('d')),
+            "3 decoys declared as 3 bytes wrote {landed} bytes to disk (done {:?})",
+            batch.done
+        );
+    }
+
+    /// A shard chunk whose signed `cs` is far above the
+    /// format's 1 MiB + 16 must be refused before the fetcher reserves,
+    /// downloads and reads it.
+    #[tokio::test]
+    async fn oversized_shard_chunk_is_never_reserved() {
+        let blob: Vec<u8> = (0..4usize << 20).map(|i| (i.wrapping_mul(13) % 251) as u8).collect();
+        let id = ObjId::of(&blob);
+        let seeder = spawn_shard_seeder(&[(id.0, blob.clone())]).await;
+        let privkey = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&privkey).unwrap();
+        let mut content = serde_json::json!({
+            "address": address,
+            "inner_path": "content.json",
+            "modified": 1000,
+            "files": {},
+            "edx_salt": "00".repeat(32),
+            "files_shard": { "p": { "size": 1, "mode": 0, "chunks": [{
+                "ph": "11".repeat(32), "ca": id.to_string(), "len": 1, "cs": blob.len(),
+            }]}},
+        });
+        epix_content::sign(&mut content, &privkey).unwrap();
+        let bytes = serde_json::to_vec(&content).unwrap();
+        let (state, _dir) = client_for(&address, &bytes, &content, seeder).await;
+        let store = state.edx_store().await.unwrap();
+
+        let result = state.edx_fetch_file(&address, "p", false).await;
+        assert!(!matches!(result, Some(Ok(true))));
+        assert!(
+            !store.contains(id).unwrap(),
+            "a 1-byte shard chunk reserved and pulled a {} byte object (complete: {:?}, result \
+             {result:?})",
+            blob.len(),
+            store.is_complete(id)
+        );
+    }
+
+    /// Any peer that completed Hello can name a declared
+    /// merge file of a stored user manifest, attach an object marker to an
+    /// UNSIGNED stale Update, and make the node pull that object from it. The
+    /// bytes then fail record verification, but they must not stay in the
+    /// node's Store, where every peer could fetch them by hash.
+    #[tokio::test]
+    async fn unsigned_stale_update_leaves_no_peer_chosen_object() {
+        let xite_key = epix_crypt::new_seed();
+        let xite_addr = epix_crypt::privatekey_to_address(&xite_key).unwrap();
+        let author_key = epix_crypt::new_seed();
+        let author = epix_crypt::privatekey_to_address(&author_key).unwrap();
+        let child_path = format!("data/users/{author}/content.json");
+        let posts_path = format!("data/users/{author}/posts.json");
+        let (parent_bytes, root_bytes, root) = signed_user_chain(
+            &xite_addr,
+            &xite_key,
+            serde_json::json!({
+                "cert_signers": {},
+                "permissions": {},
+                "permission_rules": { ".*": {
+                    "max_size": 20_000_000,
+                    "merge_files": { "posts.json": { "class": "epix-orset-1", "max_size": 20_000_000 } }
+                }}
+            }),
+        );
+        let mut child = serde_json::json!({
+            "address": xite_addr,
+            "inner_path": child_path,
+            "modified": 1000,
+            "files": {},
+            "files_merged": { "posts.json": { "class": "epix-orset-1" } }
+        });
+        epix_content::sign(&mut child, &author_key).unwrap();
+        let nonce = epix_crypt::new_seed();
+        let date = now_secs() as i64 - 1;
+        let mut record = serde_json::json!({
+            "post_id": epix_content::derive_post_id(&author, &nonce, date),
+            "nonce": nonce,
+            "author": author,
+            "clock": epix_core::now_ms().saturating_sub(1),
+            "supersedes": 0,
+            "deleted": false,
+            "body": "hello",
+            "date_added": date,
+        });
+        let sign =
+            epix_crypt::sign(&epix_content::record_signed_data(&record), &author_key).unwrap();
+        record["sign"] = serde_json::json!(sign);
+        let posts = serde_json::to_vec(&epix_content::make_container(vec![record])).unwrap();
+
+        // Victim: serves the hub with that user's signed child and posts.json.
+        let victim_dir = tempfile::tempdir().unwrap();
+        let victim_storage = XiteStorage::new(victim_dir.path());
+        victim_storage.write("content.json", &root_bytes).unwrap();
+        victim_storage.write("data/users/content.json", &parent_bytes).unwrap();
+        victim_storage.write(&child_path, &serde_json::to_vec(&child).unwrap()).unwrap();
+        victim_storage.write(&posts_path, &posts).unwrap();
+        let victim = AppState::new("victim");
+        victim
+            .add_xite(&xite_addr, XiteEntry { storage: victim_storage.clone(), content: Some(root) })
+            .await;
+        let victim_store_dir = tempfile::tempdir().unwrap();
+        let victim_store = Arc::new(test_store(victim_store_dir.path(), victim_dir.path()));
+        victim.set_edx_store(victim_store.clone()).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let victim_addr = listener.local_addr().unwrap();
+        let server = epix_protocol::PeerServer::new(edx_hook(
+            victim.clone(),
+            victim_store.clone(),
+            epix_crypt::new_seed(),
+            None,
+            ControlHandles::detached(),
+            false,
+            None,
+        ));
+        let server_task = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+
+        // Attacker: a throwaway node key, no xite or author key, 1 MiB of its
+        // own bytes, and the INLINE_MERGE cap it simply claims in Hello.
+        let junk: Vec<u8> = (0..1usize << 20).map(|i| (i.wrapping_mul(17) % 253) as u8).collect();
+        let junk_id = ObjId::of(&junk);
+        let attacker_dir = tempfile::tempdir().unwrap();
+        let attacker_store = Arc::new(Store::open(attacker_dir.path()).unwrap());
+        attacker_store.insert_bytes(junk_id, Ns::Plain, &junk, 1).unwrap();
+        let attacker_ctx = Arc::new(ServeCtx {
+            caps: caps::MESH | caps::INLINE_MERGE,
+            now: || 0,
+            ..ServeCtx::new(attacker_store, Arc::new(NoProvider), epix_crypt::new_seed())
+        });
+        let stream = TcpTransport.dial(&epix_core::PeerAddr::Ip(victim_addr)).await.unwrap();
+        let link = epix_edx::link::dial(stream).await.unwrap();
+        let identity =
+            client_hello(&link.conn, &attacker_ctx, vec![], Some(link.handshake_hash)).await.unwrap();
+        tokio::spawn(epix_edx::server::serve_authenticated(
+            link.conn.clone(),
+            link.incoming,
+            attacker_ctx.clone(),
+            identity,
+            Reach::Clearnet,
+        ));
+        let marker = encode_inline_merge(
+            "posts.json",
+            InlineMergeBody::Object { id: junk_id, size: junk.len() as u64 },
+        )
+        .unwrap();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            link.conn.request(Req::Update {
+                xite: xite_addr.clone(),
+                inner_path: child_path.clone(),
+                signed: Vec::new(),
+                inline: vec![marker],
+                modified: 0.0,
+                diffs: Vec::new(),
+                sender_peers: Vec::new(),
+            }),
+        )
+        .await
+        .expect("the Update was answered");
+        assert!(matches!(resp, Ok(Resp::Err { .. })), "unsigned junk was not refused: {resp:?}");
+        assert_eq!(victim_storage.read(&posts_path).unwrap(), posts, "posts.json is untouched");
+        assert!(
+            !victim_store.contains(junk_id).unwrap(),
+            "the victim kept the peer-chosen object (complete: {:?}) and now serves it by hash",
+            victim_store.is_complete(junk_id)
+        );
+        server_task.abort();
     }
 
     #[tokio::test]

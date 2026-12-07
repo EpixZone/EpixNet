@@ -231,9 +231,12 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "Epix Chain Config",
         "xid_bootstrap_quorum",
-        "RPC quorum",
+        "RPC endpoints that must agree on first start",
         "2",
-        "text",
+        // How many of the RPC endpoints above must report the same chain
+        // before a node with no saved validator set trusts it.
+        // More is harder to fool and needs more endpoints online.
+        "select:1 (any one endpoint, least safe)=1|2 (default)=2|3 (safer, needs 3 online)=3|4 (safest, needs 4 online)=4",
     ),
     ("Epix Chain Config", "xid_clear_cache", "Clear xID Cache", "", "button:xidClearCache"),
     // --- Identities: the linked xIDs this node holds. The list is rendered

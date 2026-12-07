@@ -524,6 +524,10 @@ Add it to the ui_host config key, or access the UI                  by IP."
         }
     }
 
+    if let Some(response) = content_host_node_route(&ctx, req.method(), req.uri().path(), &host_raw).await {
+        return response;
+    }
+
     if req.method() == axum::http::Method::OPTIONS {
         return (
             [
@@ -617,6 +621,56 @@ async fn operator_origin_gate(
     // An opaque-origin page never reaches node controls (no null-origin read).
     is_cross_origin_request(ctx, headers, path, host, None).await
         .then(|| (StatusCode::FORBIDDEN, "Xite access to node controls blocked").into_response())
+}
+
+/// The node's global routes on a host-mode content host (`name.content.epix`).
+///
+/// That host is the xite page's own origin, and the page keeps
+/// `allow-same-origin` there, so anything served on it is same-origin to xite
+/// script: a `fetch()` reads the body, and a frame or popup the page opens
+/// exposes its DOM. Global paths are not rewritten under the xite's path
+/// ([`rewrite_proxy_host`]), so without this gate the plugin manager, the
+/// backup wizard, the statistics and the file manager would all be the
+/// page's to read and to drive, CSRF tokens included.
+///
+/// A content host therefore gets only what a page loads from its own origin:
+/// static UI media, the Bigfile upload POST, the BitTorrent stream and the
+/// xite export (the dashboard's "Save as .zip", which checks the page against
+/// the xite it asks for). The
+/// dashboard page links to the node's own pages, so a read of one of those
+/// moves to the node origin, as `/Config` already does
+/// ([`operator_origin_gate`], which keeps answering the operator paths).
+/// Every other global route is refused, whatever token the caller holds.
+/// `None`: not a content host, or not a global route.
+async fn content_host_node_route(
+    ctx: &Ctx,
+    method: &axum::http::Method,
+    path: &str,
+    host: &str,
+) -> Option<Response> {
+    content_host_xite(strip_port(host))?;
+    if !is_global_path(path) || is_operator_path(path) {
+        return None;
+    }
+    let read = matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD);
+    if read
+        && (path.starts_with("/uimedia/")
+            || path == "/bt/stream"
+            // The xite export authorises the page against the xite it names.
+            || path == "/EpixNet-Internal/Zip"
+            || matches!(path, "/favicon.ico" | "/apple-touch-icon.png" | "/apple-touch-icon-precomposed.png"))
+    {
+        return None;
+    }
+    if path == BIGFILE_UPLOAD_PATH && method == axum::http::Method::POST {
+        return None;
+    }
+    if read && matches!(path, "/Plugins" | "/Plugins/" | "/Stats" | "/Stats/" | "/Backup" | "/Backup/") {
+        return Some(
+            Redirect::temporary(&format!("http://127.0.0.1:{}{path}", ctx.state.ui_port().await)).into_response(),
+        );
+    }
+    Some((StatusCode::FORBIDDEN, "Open node pages on the node's own origin").into_response())
 }
 
 /// Whether a state-changing request came from this node's own UI.
@@ -1654,6 +1708,26 @@ async fn render_wrapper(
     // once here and key everything below (state lookups, wrapper identity,
     // the WS session) by the address.
     let mut address = ctx.state.canonical_key(&requested).await;
+    // ContentFilter: a blocked xite gets the block page before anything below
+    // can register or clone it. A name resolved later is checked again below.
+    if let Some(reason) = ctx.state.siteblock_reason(&address).await {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            blocklisted_html(&address, &reason),
+        )
+            .into_response();
+    }
+    // The wrapper is chrome for a navigation. A subresource request naming a
+    // xite this node does not have (an <img>, a no-cors fetch from any page)
+    // is not the user asking for it, so it never registers or clones one.
+    let subresource = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|mode| !mode.eq_ignore_ascii_case("navigate"));
+    if subresource && !ctx.state.has_xite(&address).await {
+        return (StatusCode::NOT_FOUND, "unknown xite").into_response();
+    }
     if !bootstrap_peers.is_empty() && !ctx.state.ui_restrict().await {
         // Shared links use the canonical address. Register before the resolver
         // starts so its first fetch can use the supplied peer, without relaxing
@@ -3484,6 +3558,27 @@ async fn serve_file(
     if let Some(response) = loopback_content::redirect_node_file(&ctx, &address, &path, &uri, &headers).await {
         return response;
     }
+    // No content host took this request, so the file would be served on the
+    // origin its wrapper uses. A top-level document navigation is never the
+    // wrapper's own iframe load: a nonce in its URL (forged, stale, or copied
+    // out of the frame) must not suppress the wrapper.
+    if q.wrapper_nonce.is_some()
+        && !local_content
+        && !is_proxy_host(headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(strip_port).unwrap_or(""))
+        && headers
+            .get("sec-fetch-dest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|d| d.eq_ignore_ascii_case("document"))
+    {
+        if let Some(inner) = wrapper_inner_path(&path, true) {
+            let outer_query = raw_query
+                .as_deref()
+                .map(strip_wrapper_nonce)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return render_wrapper(ctx, address, inner, wrapper_request_path(&uri), outer_query, headers).await;
+        }
+    }
     // In host mode the chrome host serves only the wrapper. Every xite FILE
     // belongs on the content host: an HTML file served raw here - in a frame
     // some page opened, with a nonce it guessed - would run as the wrapper's
@@ -3522,6 +3617,15 @@ async fn serve_file(
     // A `.epix` name in the URL resolves to the bech32 serving key.
     let mut requested = address;
     let mut address = ctx.state.canonical_key(&requested).await;
+    // Off a content host the bytes below are served on the origin the wrapper
+    // uses, where the wrapper's iframe sandbox is all that keeps the page an
+    // opaque origin, and only inside that iframe. The same sandbox on the
+    // response keeps the document opaque wherever it loads: top-level, in a
+    // popup, or in a frame another page created. Only the user's NOSANDBOX
+    // grant to this xite (the same-origin iframe) lifts it.
+    let mut sandbox_response = !local_content
+        && !headers.contains_key(CONTENT_HOST_MARKER)
+        && !ctx.state.xite_permissions(&address).await.iter().any(|p| p == "NOSANDBOX");
     // A merger xite's `merged-<type>/<address>/<path>` URL serves the merged
     // xite's file (MergerSite's checkMergerPath): retarget everything below -
     // the clone/wait loop, the Range branch, and the read - at the merged xite.
@@ -3530,9 +3634,16 @@ async fn serve_file(
             requested = maddr.clone();
             address = maddr;
             path = minner;
+            // The grant is the merger's; this file is another xite's.
+            sandbox_response = !headers.contains_key(CONTENT_HOST_MARKER);
         }
         Ok(None) => {}
         Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+    }
+    // ContentFilter: a blocked xite's files are neither served nor fetched,
+    // on any route (content host, nonce-carrying frame load, merged path).
+    if ctx.state.siteblock_reason(&address).await.is_some() {
+        return (StatusCode::FORBIDDEN, "This xite is blocked on this node").into_response();
     }
     // Progressive serve during an on-demand clone (EpixNet's `needFile`, per
     // file): kick the clone off (coalesced with any already running) and serve
@@ -3606,16 +3717,31 @@ async fn serve_file(
             || !ctx.state.xite_file_exists(&address, &path).await
             || (is_html && ctx.state.html_doc_gated(&address).await));
     if still_loading && plausible_xite_ref(&requested) && ctx.state.has_on_demand().await {
+        // A file request is never the user asking to add a xite: any page can
+        // issue an <img>, font or media load for any address, with no prompt.
+        // Only a navigation (the wrapper) or an explicit add starts a new
+        // registration; here an unknown xite may only wait on an attempt that
+        // is already running. A registered but incomplete xite still resumes.
+        let attempt_in_flight = |key: &str| {
+            ctx.state.is_cloning(key) || ctx.state.clone_attempt_running(key)
+        };
+        if !registered && !attempt_in_flight(&address) && !attempt_in_flight(&requested) {
+            return if is_html {
+                download_wait_response(true)
+            } else {
+                (StatusCode::NOT_FOUND, "unknown xite").into_response()
+            };
+        }
         // Kick the clone off; also resumes an interrupted clone. Keep the
         // handle so an unsuccessful attempt returns a retryable waiting page
         // instead of serving an incomplete document or stranding the request.
-        let ensure = {
+        let ensure = registered.then(|| {
             let state = ctx.state.clone();
             let target = requested.clone();
             tokio::spawn(async move {
                 state.ensure_xite(&target).await;
             })
-        };
+        });
         let ct = content_type(&path).to_string();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         loop {
@@ -3623,7 +3749,11 @@ async fn serve_file(
             // Never boot the page while its required scripts/styles are
             // missing, including the gap between automatic retry attempts.
             let gated = is_html && ctx.state.html_doc_gated(&key).await;
-            let attempt_running = ctx.state.is_cloning(&key) || !ensure.is_finished();
+            let attempt_running = ctx.state.is_cloning(&key)
+                || ensure.as_ref().map_or_else(
+                    || attempt_in_flight(&key) || attempt_in_flight(&requested),
+                    |ensure| !ensure.is_finished(),
+                );
             if !gated
                 && ctx.state.has_xite(&key).await
                 && ctx.state.xite_file_exists(&key, &path).await
@@ -3643,7 +3773,7 @@ async fn serve_file(
                     crate::state::LoadingFile::Ready(_) if gated => {} // wait for the core set
                     crate::state::LoadingFile::Ready(bytes) => {
                         let bytes = substitute_html_vars(&ctx.state, &k, &ct, bytes).await;
-                        return serve_file_conditional(&ct, &headers, bytes);
+                        return sandbox_shared_origin(serve_file_conditional(&ct, &headers, bytes), sandbox_response);
                     }
                     crate::state::LoadingFile::NotInXite => {
                         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -3741,7 +3871,10 @@ async fn serve_file(
                         {
                             h.insert(header::CONTENT_RANGE, v);
                         }
-                        return (StatusCode::PARTIAL_CONTENT, h, bytes.clone()).into_response();
+                        return sandbox_shared_origin(
+                            (StatusCode::PARTIAL_CONTENT, h, bytes.clone()).into_response(),
+                            sandbox_response,
+                        );
                     }
                 }
                 // EDX range missed: serve the covering bytes if they are already
@@ -3757,7 +3890,10 @@ async fn serve_file(
                         if let Ok(v) = header::HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
                             h.insert(header::CONTENT_RANGE, v);
                         }
-                        return (StatusCode::PARTIAL_CONTENT, h, bytes).into_response();
+                        return sandbox_shared_origin(
+                            (StatusCode::PARTIAL_CONTENT, h, bytes).into_response(),
+                            sandbox_response,
+                        );
                     }
                 }
                 // The file is declared and the range is satisfiable, but the
@@ -3785,7 +3921,7 @@ async fn serve_file(
     match ctx.state.read_file(&address, &path).await {
         Some(bytes) => {
             let bytes = substitute_html_vars(&ctx.state, &address, &ct, bytes).await;
-            serve_file_conditional(&ct, &headers, bytes)
+            sandbox_shared_origin(serve_file_conditional(&ct, &headers, bytes), sandbox_response)
         }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
@@ -3963,11 +4099,13 @@ fn parse_range(header: &str, total: u64) -> Option<(u64, Option<u64>)> {
 /// Content-Disposition:attachment for file types dangerous to render inline
 /// (svg/xml/pdf/flash).
 ///
-/// A xite's own files normally carry no Content-Security-Policy: its wrapper
-/// supplies the iframe sandbox and either a separate content origin or the
-/// shared-origin opaque fallback. Applying a noscript CSP to those files
-/// would block the xite's own scripts. Raw responses and foreign files served
-/// through a loopback content host add their restrictive response policy.
+/// A xite's own files carry no Content-Security-Policy on their content host:
+/// the page has a real origin of its own there. Applying a noscript CSP to
+/// those files would block the xite's own scripts. In the shared-origin
+/// fallback `serve_file` adds [`SHARED_ORIGIN_SANDBOX`], the wrapper iframe's
+/// own sandbox, so the file stays opaque outside that iframe too. Raw
+/// responses and foreign files served through a loopback content host add
+/// their restrictive response policy.
 fn file_headers(content_type: &str, status: StatusCode) -> axum::http::HeaderMap {
     let mut pairs = vec![
         (header::CONTENT_TYPE, content_type.to_string()),
@@ -4049,6 +4187,24 @@ async fn serve_bt_stream(
             (status, format!("bt stream: {e}")).into_response()
         }
     }
+}
+
+/// The response sandbox for a xite file served on an origin the wrapper also
+/// uses: the token list of the wrapper's iframe (`ui/wrapper.html`), so the
+/// page inside that iframe keeps exactly what it had, and never
+/// `allow-same-origin`.
+const SHARED_ORIGIN_SANDBOX: &str = "sandbox allow-forms allow-scripts allow-downloads allow-top-navigation allow-popups allow-modals allow-presentation allow-pointer-lock allow-popups-to-escape-sandbox";
+
+/// Keep a xite file an opaque origin however the browser loads it. Only a
+/// document is affected: scripts, styles, media and data ignore the directive.
+fn sandbox_shared_origin(mut response: Response, sandbox: bool) -> Response {
+    if sandbox {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(SHARED_ORIGIN_SANDBOX),
+        );
+    }
+    response
 }
 
 /// Serve xite-file bytes with an ETag, answering a matching `If-None-Match`
@@ -4190,9 +4346,10 @@ async fn ws_upgrade(
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // Reject a WebSocket whose Origin isn't the request host, loopback, or a
-    // previously-served wrapper host - so a cross-origin page can't drive the
-    // local command API (EpixNet's allowed_ws_origins check).
+    // Reject a WebSocket whose Origin isn't the request host or a
+    // previously-served wrapper host - so a cross-origin page, another
+    // loopback port included, can't drive the local command API (EpixNet's
+    // allowed_ws_origins check).
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
     // The xite page is never the wrapper. In path mode it is an opaque origin
@@ -4213,15 +4370,16 @@ async fn ws_upgrade(
     // The wrapper page embeds its xite's secret `wrapper_key` (a random value
     // only the wrapper receives); presenting it binds the session to that
     // xite AND marks the socket as the wrapper chrome, which is what lets its
-    // elevated-id commands carry authority. Any other key is taken as an
-    // address or `.epix` name (older wrappers, manual clients, tests): the
-    // session binds to the address but is a page-level session with no
-    // wrapper authority. A wrapper in resolving mode (the name has no address
-    // yet) sends an empty key: that session binds to no xite at all.
-    // The loopback rule above lets any local app open a page-level socket;
-    // the wrapper's authority additionally needs the wrapper's own origin
-    // (the request host, or a host the wrapper was served from) - a key that
-    // leaked to some other local origin buys nothing.
+    // elevated-id commands carry authority. The key is the only way to bind
+    // a socket to a xite. A socket bound by naming the xite (its address or
+    // `.epix` name as the key, or `?xite=`) proved nothing, yet it would act
+    // as that xite: every grant the xite holds, and the dashboard holds ADMIN
+    // at a public address. So an unknown key is refused, as EpixNet answers
+    // "Wrapper key not found". A wrapper in resolving mode (the name has no
+    // address yet) sends an empty key: that session binds to no xite at all.
+    // The key also needs the wrapper's own origin (the request host, or a
+    // host the wrapper was served from): a key that leaked to some other
+    // origin buys nothing.
     let wrapper_origin = origin_host.is_empty()
         // Ports are part of an origin. Another server on the same loopback
         // host must not acquire wrapper authority if it learns a key.
@@ -4229,13 +4387,14 @@ async fn ws_upgrade(
         || ctx.state.is_served_wrapper_host(origin_host);
     let (xite, wrapper) = match q.wrapper_key.filter(|key| !key.is_empty()) {
         Some(key) => match ctx.state.xite_by_wrapper_key(&key).await {
-            Some(address) => (Some(address), wrapper_origin),
-            None => (Some(ctx.state.canonical_key(&key).await), false),
+            Some(address) if wrapper_origin => (Some(address), true),
+            Some(_) => return (StatusCode::FORBIDDEN, "Invalid origin").into_response(),
+            None => return (StatusCode::FORBIDDEN, "Wrapper key not found").into_response(),
         },
-        None => match q.xite.filter(|key| !key.is_empty()) {
-            Some(key) => (Some(ctx.state.canonical_key(&key).await), false),
-            None => (None, false),
-        },
+        None if q.xite.as_deref().is_some_and(|key| !key.is_empty()) => {
+            return (StatusCode::FORBIDDEN, "Wrapper key not found").into_response();
+        }
+        None => (None, false),
     };
     let page = q.page.filter(|page| valid_page_id(page));
     ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper, page))
@@ -4474,6 +4633,20 @@ async fn handle_text(ctx: &Ctx, session: &WsSession, text: &str) -> String {
     let id = req.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let params = req.get("params").cloned().unwrap_or(Value::Null);
 
+    // The chrome marks every frame it forwards for its page (`page`), and a
+    // page's id is always below the chrome's own range. The id alone used to
+    // tell the two apart, so a page command the chrome restamped with one of
+    // its own ids (a page sent `id: null`) ran with the chrome's authority
+    // and granted its xite ADMIN. Whatever the chrome does to a page frame's
+    // id, it never carries the chrome's authority: refuse it here, before the
+    // dialog answers and the dispatcher that both trust an elevated id.
+    if id >= crate::command::WRAPPER_ID_BASE && req.get("page").is_some() {
+        ctx.state
+            .log("WARNING", format!("ws {cmd}: page frame with wrapper id {id} refused"))
+            .await;
+        return json!({"cmd": "response", "to": id, "result": {"error": "Invalid message id"}}).to_string();
+    }
+
     // A reply to a server-pushed confirm/prompt: resolve the waiting callback
     // rather than dispatching it as a command. `to` is the pushed event's id.
     if cmd == "response" {
@@ -4530,6 +4703,13 @@ async fn ui_password_gate(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // /Login and /Logout are mounted outside `security_gate`, and the login
+    // page below answers before it. A xite's content host gets neither: the
+    // logout form carries the node CSRF token.
+    let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if let Some(response) = content_host_node_route(&ctx, request.method(), request.uri().path(), host).await {
+        return response;
+    }
     if ctx.state.ui_password().await.is_none() {
         return next.run(request).await;
     }
@@ -4974,6 +5154,9 @@ mod log_stream_routing_tests {
                 .await;
         }
         let (key, _) = state.wrapper_keys("1Dashboard").await;
+        // A real page socket presents its own xite's wrapper key: an address
+        // is not a credential.
+        let (page_key, _) = state.wrapper_keys("1Page").await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = crate::UiServer::new(state.clone()).router();
@@ -4982,7 +5165,7 @@ mod log_stream_routing_tests {
         });
         let url = |k: &str| format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={k}");
         let (mut console, _) = tokio_tungstenite::connect_async(url(&key)).await.unwrap();
-        let (mut page, _) = tokio_tungstenite::connect_async(url("1Page")).await.unwrap();
+        let (mut page, _) = tokio_tungstenite::connect_async(url(&page_key)).await.unwrap();
 
         let open = json!({ "cmd": "consoleLogStream", "params": { "filter": "" }, "id": 1_000_001 });
         console.send(Message::Text(open.to_string().into())).await.unwrap();

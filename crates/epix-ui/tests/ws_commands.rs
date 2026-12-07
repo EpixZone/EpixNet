@@ -189,13 +189,71 @@ async fn as_runs_commands_for_other_xites_with_admin_only() {
 async fn bad_cert_is_recorded() {
     let (state, _root, address, _key) = state_with_xite().await;
     let registry = CommandRegistry::with_defaults();
-    let session = WsSession::new(state.clone(), Some(address));
+    // ADMIN: the wrapper (an elevated id) may, a page may not.
+    let session = WsSession::new_wrapper(state.clone(), Some(address));
     registry
-        .dispatch(&session, "badCert", &json!({ "sign": "SIGxyz" }), 1)
+        .dispatch(&session, "badCert", &json!({ "sign": "SIGxyz" }), WRAPPER_ID)
         .await
         .unwrap();
     assert!(state.is_bad_cert("SIGxyz"));
     assert!(!state.is_bad_cert("SIGother"));
+}
+
+/// A page of an unrelated xite cannot mark another user's cert
+/// bad. `badCert` is node-wide (one set for every xite) and an xID's
+/// `cert_sign` is public and the same on every hub, so a page that could call
+/// it would make this node refuse that user's next update everywhere.
+#[tokio::test]
+async fn page_cannot_blocklist_another_users_cert() {
+    // A hub whose include `data/users/u1/content.json` carries `cert_sign`.
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub_key = epix_crypt::new_seed();
+    let hub = epix_crypt::privatekey_to_address(&hub_key).unwrap();
+    let storage = XiteStorage::new(hub_dir.path());
+    let child = "data/users/u1/content.json";
+    let mut root = json!({ "address": hub, "modified": 1.0, "files": {}, "includes": { child: {} } });
+    epix_content::sign(&mut root, &hub_key).unwrap();
+    storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+    let user_manifest = |modified: f64| {
+        let mut c = json!({
+            "address": hub, "inner_path": child, "modified": modified, "files": {},
+            "cert_user_id": "u1@xid.epix", "cert_auth_type": "xid", "cert_sign": "VICTIM_CERT_SIGN",
+        });
+        epix_content::sign(&mut c, &hub_key).unwrap();
+        c
+    };
+    storage.write(child, &serde_json::to_vec(&user_manifest(1.0)).unwrap()).unwrap();
+    let state = AppState::new("f32");
+    state.add_xite(&hub, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+
+    // The attacker: any other xite's page, no permission, an ordinary id.
+    let (attacker_dir, attacker) = (tempfile::tempdir().unwrap(), "1AttackerXite".to_string());
+    state
+        .add_xite(
+            &attacker,
+            XiteEntry {
+                storage: XiteStorage::new(attacker_dir.path()),
+                content: Some(json!({ "address": attacker, "files": {} })),
+            },
+        )
+        .await;
+    let page = WsSession::new(state.clone(), Some(attacker));
+    let registry = CommandRegistry::with_defaults();
+    let gate = registry
+        .dispatch(&page, "badCert", &json!({ "sign": "VICTIM_CERT_SIGN" }), 1)
+        .await;
+
+    // The user's next, correctly signed update.
+    let next = serde_json::to_vec(&user_manifest(2.0)).unwrap();
+    let applied = state
+        .apply_inbound_update(&hub, child, Some(next), Some(2.0), None, None, Default::default(), Vec::new())
+        .await;
+    assert!(
+        gate.as_ref().is_err_and(|e| e.contains("permission"))
+            && applied == Ok(epix_ui::state::InboundUpdate::Applied),
+        "badCert from an unrelated page: {gate:?}; victim's next update: {applied:?}"
+    );
+    assert!(!state.is_bad_cert("VICTIM_CERT_SIGN"));
 }
 
 #[tokio::test]
@@ -215,6 +273,9 @@ async fn server_portcheck_reports_cached_status() {
 #[tokio::test]
 async fn xite_clone_copies_template_not_live_data() {
     let (state, root, address, _key) = state_with_xite().await;
+    // Cloning as the dashboard does: an ADMIN xite, so no confirm dialog
+    // (a page's new clone asks first).
+    state.add_permission(&address, "ADMIN").await;
     let registry = CommandRegistry::with_defaults();
     let session = WsSession::new(state.clone(), Some(address.clone()));
 
@@ -298,6 +359,9 @@ fn redirect_events(
 #[tokio::test]
 async fn xite_clone_with_redirect_false_does_not_navigate() {
     let (state, root, address, _key) = state_with_xite().await;
+    // Cloning as the dashboard does: an ADMIN xite, so no confirm dialog
+    // (a page's new clone asks first).
+    state.add_permission(&address, "ADMIN").await;
     let registry = CommandRegistry::with_defaults();
     let session = WsSession::new_wrapper(state.clone(), Some(address.clone()));
     for params in [
@@ -412,7 +476,9 @@ async fn xite_clone_drops_the_sources_legacy_root_signers() {
     );
     assert!(state.xite_owned(&cloned).await);
 
-    // The same through the `siteClone` page command.
+    // The same through the `siteClone` command, from the dashboard (ADMIN,
+    // so no confirm dialog; a page asks first).
+    state.add_permission(&address, "ADMIN").await;
     let session = WsSession::new_wrapper(state.clone(), Some(address.clone()));
     let res = CommandRegistry::with_defaults()
         .dispatch(
@@ -436,6 +502,9 @@ async fn xite_clone_drops_the_sources_legacy_root_signers() {
 #[tokio::test]
 async fn xite_clone_from_template_root_uses_root_content() {
     let (state, root, address, _key) = state_with_xite().await;
+    // Cloning as the dashboard does: an ADMIN xite, so no confirm dialog
+    // (a page's new clone asks first).
+    state.add_permission(&address, "ADMIN").await;
     // A blank starter page under a `template-new/` root, with NO content.json
     // in that directory (mirrors the real dashboard xite).
     let src_dir = root.path().join("data").join(&address);
@@ -546,6 +615,9 @@ async fn xite_clone_with_blank_title_uses_default_title() {
 async fn xite_clone_upgrade_with_dot_root_copies_files_and_keeps_identity() {
     let (state, root, address, _key) = state_with_xite().await;
     let registry = CommandRegistry::with_defaults();
+    // "Upgrade code" is the dashboard's button: a page of a xite that holds
+    // ADMIN. A page without it cannot name another xite as the target.
+    state.add_permission(&address, "ADMIN").await;
     let session = WsSession::new(state.clone(), Some(address.clone()));
 
     // The existing clone: its own key, an outdated page, live user data, and
@@ -576,7 +648,7 @@ async fn xite_clone_upgrade_with_dot_root_copies_files_and_keeps_identity() {
             &session,
             "siteClone",
             &json!({ "address": address, "root_inner_path": ".", "target_address": clone_addr }),
-            WRAPPER_ID,
+            1,
         )
         .await
         .unwrap();
@@ -772,4 +844,227 @@ async fn set_xite_privatekey_rejects_a_key_that_cannot_sign_the_xite() {
         None,
         "an empty key must clear the saved one, not store \"\""
     );
+}
+
+/// The template, a xite the node owns (the
+/// victim, its key stored by the clone that made it) and an unrelated xite
+/// the node only serves (the attacker's: no key, no permission) whose
+/// index.html is the payload.
+async fn fixture() -> (Arc<AppState>, tempfile::TempDir, String, String, String) {
+    let (state, root, template, _key) = state_with_xite().await;
+    let victim = state.clone_xite(&template, "", None).await.unwrap();
+    assert!(state.xite_privatekey(&victim).await.is_some(), "the victim's key is stored");
+    let attacker = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    let storage = XiteStorage::new(root.path().join("data").join(&attacker));
+    storage.write("index.html", b"PWNED").unwrap();
+    state
+        .add_xite(
+            &attacker,
+            XiteEntry {
+                storage,
+                content: Some(json!({ "address": attacker, "title": "S", "files": {} })),
+            },
+        )
+        .await;
+    assert!(state.xite_privatekey(&attacker).await.is_none());
+    assert!(state.xite_permissions(&attacker).await.is_empty());
+    (state, root, template, victim, attacker)
+}
+
+fn snapshot(root: &tempfile::TempDir, address: &str) -> (Vec<u8>, Vec<u8>) {
+    let dir = root.path().join("data").join(address);
+    (
+        std::fs::read(dir.join("index.html")).unwrap(),
+        std::fs::read(dir.join("content.json")).unwrap(),
+    )
+}
+
+/// `siteClone` with a `target_address` copies the source
+/// over a xite whose key the node stores and signs the result with that key.
+/// A page of an unrelated xite must not reach it: not with the id the
+/// wrapper forwards, not on a socket it opened itself whatever id it picks,
+/// not positionally and not through `as`.
+#[tokio::test]
+async fn page_cannot_clone_over_owned_xite() {
+    let (state, root, _template, victim, attacker) = fixture().await;
+    let registry = CommandRegistry::with_defaults();
+    let before = snapshot(&root, &victim);
+    assert_eq!(before.0, b"<h1>template</h1>");
+
+    let named = json!({
+        "address": attacker, "root_inner_path": "", "target_address": victim, "redirect": false,
+    });
+    let positional = json!([attacker, "", victim, false]);
+    let through_as = json!([attacker, "siteClone", named]);
+    let forwarded = WsSession::new_wrapper(state.clone(), Some(attacker.clone()));
+    let self_opened = WsSession::new(state.clone(), Some(attacker.clone()));
+    for (label, session, cmd, params, id) in [
+        ("page id forwarded by the wrapper", &forwarded, "siteClone", &named, 1),
+        ("positional parameters", &forwarded, "siteClone", &positional, 1),
+        ("through as", &forwarded, "as", &through_as, 1),
+        ("socket the page opened", &self_opened, "siteClone", &named, 1),
+        ("elevated id on a socket the page opened", &self_opened, "siteClone", &named, WRAPPER_ID),
+    ] {
+        let res = registry.dispatch(session, cmd, params, id).await;
+        let after = snapshot(&root, &victim);
+        assert_eq!(
+            String::from_utf8_lossy(&after.0),
+            "<h1>template</h1>",
+            "{label}: the victim's index.html was replaced (result {res:?})"
+        );
+        assert_eq!(after.1, before.1, "{label}: the victim's content.json was re-signed");
+        assert!(
+            res.as_ref().is_err_and(|error| error.contains("requires ADMIN")),
+            "{label}: must be refused, got {res:?}"
+        );
+    }
+}
+
+/// A page's NEW clone (no target) creates a xite the node
+/// then owns and keeps a key for, so the user is asked first, as EpixNet's
+/// Site.clone did. A no creates nothing; a yes creates it. The dashboard
+/// (ADMIN) and the wrapper chrome are not asked.
+#[tokio::test]
+async fn page_new_clone_asks_first() {
+    let (state, root, template, _victim, attacker) = fixture().await;
+    let registry = Arc::new(CommandRegistry::with_defaults());
+    let xite_dirs = || std::fs::read_dir(root.path().join("data")).unwrap().count();
+    // The attacker's xite has an open tab that can show the dialog.
+    state.register_bound_conn(&attacker, 77);
+    let mint = json!({ "address": template, "redirect": false });
+    let ask = || {
+        let (state, registry, attacker, mint) =
+            (state.clone(), registry.clone(), attacker.clone(), mint.clone());
+        tokio::spawn(async move {
+            let page = WsSession::new_wrapper(state, Some(attacker));
+            registry.dispatch(&page, "siteClone", &mint, 1).await
+        })
+    };
+    async fn pushed_confirm(
+        events: &mut tokio::sync::broadcast::Receiver<epix_ui::state::UiEvent>,
+    ) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv()).await.ok()?.ok()?;
+            let payload: Value = serde_json::from_str(&event.payload).unwrap();
+            if payload["cmd"] == "confirm" {
+                return Some(payload);
+            }
+        }
+    }
+
+    for (answer, created) in [(false, 0), (true, 1)] {
+        let before = xite_dirs();
+        let mut events = state.subscribe_events();
+        let pending = ask();
+        let confirm = pushed_confirm(&mut events).await;
+        eprintln!(
+            "new clone from a page: confirm pushed: {}; xites created before the answer: {}",
+            confirm.is_some(),
+            xite_dirs() - before
+        );
+        let confirm = confirm.expect("the user is asked before a page creates a xite");
+        assert_eq!(xite_dirs(), before, "the page created a xite before the user answered");
+        assert!(confirm["params"][0].as_str().unwrap().contains(&template), "{confirm}");
+        assert!(state.resolve_callback(confirm["id"].as_i64().unwrap(), json!(answer)));
+        let res = pending.await.unwrap();
+        assert_eq!(res.is_ok(), answer, "{res:?}");
+        assert_eq!(xite_dirs(), before + created, "answer {answer}");
+    }
+
+    // The dashboard and the chrome's own command create without a dialog.
+    state.add_permission(&template, "ADMIN").await;
+    let dashboard = WsSession::new_wrapper(state.clone(), Some(template.clone()));
+    let chrome = WsSession::new_wrapper(state.clone(), Some(attacker.clone()));
+    for (label, session, id) in [("ADMIN xite page", &dashboard, 1), ("wrapper chrome", &chrome, WRAPPER_ID)] {
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registry.dispatch(session, "siteClone", &mint, id),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label}: waited on a dialog"))
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(state.has_xite(res["address"].as_str().unwrap()).await, "{label}");
+    }
+}
+
+/// The callers that hold real authority over the target
+/// still upgrade it: a xite with ADMIN (the dashboard's "Upgrade code"), the
+/// wrapper chrome's own command, the owned xite's own page, and the operator
+/// socket.
+#[tokio::test]
+async fn authorised_callers_still_upgrade() {
+    let (state, root, template, victim, attacker) = fixture().await;
+    let registry = CommandRegistry::with_defaults();
+    let params = json!({ "address": attacker, "root_inner_path": "", "target_address": victim });
+
+    state.add_permission(&template, "ADMIN").await;
+    let dashboard = WsSession::new_wrapper(state.clone(), Some(template.clone()));
+    let chrome = WsSession::new_wrapper(state.clone(), Some(attacker.clone()));
+    let own_page = WsSession::new_wrapper(state.clone(), Some(victim.clone()));
+    let operator = WsSession::new_trusted(state.clone(), None);
+    for (label, session, id) in [
+        ("ADMIN xite page", &dashboard, 1),
+        ("wrapper chrome", &chrome, WRAPPER_ID),
+        ("the owned xite's own page", &own_page, 1),
+        ("operator socket", &operator, 1),
+    ] {
+        let res = registry
+            .dispatch(session, "siteClone", &params, id)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(res["address"], victim, "{label}");
+        assert_eq!(snapshot(&root, &victim).0, b"PWNED", "{label}");
+        state.clone_xite(&template, "", Some(victim.clone())).await.unwrap();
+        assert_eq!(snapshot(&root, &victim).0, b"<h1>template</h1>", "{label}");
+    }
+}
+
+/// On a restricted gateway every visitor can bind to any
+/// xite and send the wrapper's elevated id, and no dialog is shown. Such a
+/// visitor must not be able to use a key the gateway stores, nor make the
+/// gateway create and own new xites. The operator socket still can.
+#[tokio::test]
+async fn gateway_visitor_cannot_clone() {
+    let (state, root, template, victim, attacker) = fixture().await;
+    let registry = CommandRegistry::with_defaults();
+    state.add_permission(&template, "ADMIN").await;
+    state.config_set("ui_restrict", json!(true)).await;
+    let before = snapshot(&root, &victim);
+    let xite_dirs = || std::fs::read_dir(root.path().join("data")).unwrap().count();
+    let dirs_before = xite_dirs();
+
+    let upgrade = json!({ "address": attacker, "root_inner_path": "", "target_address": victim });
+    let mint = json!({ "address": template, "redirect": false });
+    for bound in [&attacker, &victim, &template] {
+        let visitor = WsSession::new_wrapper(state.clone(), Some(bound.clone()));
+        for id in [1, WRAPPER_ID] {
+            let res = registry.dispatch(&visitor, "siteClone", &upgrade, id).await;
+            assert_eq!(
+                snapshot(&root, &victim),
+                before,
+                "visitor bound to {bound} (id {id}) changed a xite the gateway owns: {res:?}"
+            );
+            assert!(
+                res.as_ref().is_err_and(|error| error.contains("disabled on this gateway")),
+                "upgrade by a visitor bound to {bound} (id {id}): {res:?}"
+            );
+            let res = registry.dispatch(&visitor, "siteClone", &mint, id).await;
+            assert_eq!(
+                xite_dirs(),
+                dirs_before,
+                "visitor bound to {bound} (id {id}) made the gateway create a xite: {res:?}"
+            );
+            assert!(
+                res.as_ref().is_err_and(|error| error.contains("disabled on this gateway")),
+                "new clone by a visitor bound to {bound} (id {id}): {res:?}"
+            );
+        }
+    }
+
+    let operator = WsSession::new_trusted(state.clone(), None);
+    let res = registry.dispatch(&operator, "siteClone", &mint, 1).await.unwrap();
+    assert!(state.has_xite(res["address"].as_str().unwrap()).await);
+    let res = registry.dispatch(&operator, "siteClone", &upgrade, 1).await.unwrap();
+    assert_eq!(res["address"], victim);
 }

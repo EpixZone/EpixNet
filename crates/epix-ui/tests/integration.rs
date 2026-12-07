@@ -155,13 +155,15 @@ async fn serves_xite_files_over_http() {
         body.headers()["content-type"],
         "text/html; charset=utf-8"
     );
-    // Inner xite files carry NO CSP (like EpixNet) - the wrapper's iframe
-    // sandbox attribute does the sandboxing; a `default-src 'none'` CSP here
-    // would block the xite's own scripts + service worker. Referrer-Policy stays.
-    assert!(
-        body.headers().get("content-security-policy").is_none(),
-        "inner file has no CSP",
-    );
+    // Inner xite files carry no content-restricting CSP (like EpixNet): a
+    // `default-src 'none'` here would block the xite's own scripts. On the
+    // origin the wrapper shares with them they do carry the wrapper iframe's
+    // own sandbox as a response header, so the document is an opaque origin
+    // outside that iframe too (a top-level navigation, a popup, a foreign
+    // frame) and cannot read its wrapper's key. Referrer-Policy stays.
+    let csp = body.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.starts_with("sandbox allow-forms allow-scripts "), "{csp}");
+    assert!(!csp.contains("allow-same-origin") && !csp.contains(';'), "{csp}");
     assert_eq!(body.headers()["referrer-policy"], "same-origin");
     assert_eq!(body.text().await.unwrap(), "<html>hi from xite</html>");
 
@@ -580,18 +582,20 @@ async fn a_socket_without_the_wrapper_key_never_gains_wrapper_authority() {
     use tokio_tungstenite::tungstenite::http;
     let (addr, xite, key, _dir) = start_server().await;
 
-    // Binding by address (a manual client, an older wrapper, or a page that
-    // opened its own socket) gives a page-level session: an elevated id is
-    // just a number it chose, so admin commands and grants stay refused and
-    // nothing is persisted.
+    // Naming the xite (its address as the key: a manual client, or a page
+    // that opened its own socket) proves nothing, so it binds nothing: the
+    // upgrade is refused.
     let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={xite}");
+    assert!(tokio_tungstenite::connect_async(url).await.is_err(), "an address is not a wrapper key");
+
+    // A socket with no key binds to no xite: an elevated id on it is just a
+    // number it chose, so admin commands and grants stay refused.
+    let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key=");
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let denied = call(&mut ws, "siteList", 1_000_001).await;
     assert!(denied["result"]["error"].as_str().unwrap().contains("permission"), "{denied}");
     let denied = call_params(&mut ws, "permissionAdd", json!("ADMIN"), 1_000_002).await;
-    assert!(denied["result"]["error"].as_str().unwrap().contains("prompt"), "{denied}");
-    let info = call(&mut ws, "siteInfo", 1_000_003).await;
-    assert!(info["result"]["settings"]["permissions"].as_array().unwrap().is_empty());
+    assert!(denied["result"]["error"].is_string(), "{denied}");
     // Pushed-dialog answers from such a socket are ignored (no reply at all).
     ws.send(Message::Text(
         json!({ "cmd": "response", "id": 1_000_004, "to": 1, "result": true }).to_string().into(),
@@ -602,8 +606,8 @@ async fn a_socket_without_the_wrapper_key_never_gains_wrapper_authority() {
     assert_eq!(pong["to"], 9, "the ignored answer produced no frame of its own");
 
     // The real key from some other local origin (a page on another local
-    // server that learned it) binds, but is not the wrapper: the wrapper's
-    // socket comes from the wrapper's own origin.
+    // server that learned it) is refused: the wrapper's socket comes from the
+    // wrapper's own origin.
     let req = http::Request::builder()
         .uri(format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}"))
         .header("Host", addr.to_string())
@@ -614,11 +618,7 @@ async fn a_socket_without_the_wrapper_key_never_gains_wrapper_authority() {
         .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
         .body(())
         .unwrap();
-    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.expect("loopback origins may open page sockets");
-    let denied = call(&mut ws, "siteList", 1_000_001).await;
-    assert!(denied["result"]["error"].as_str().unwrap().contains("permission"), "{denied}");
-    let info = call(&mut ws, "siteInfo", 2).await;
-    assert_eq!(info["result"]["address"].as_str(), Some(xite.as_str()), "still bound to the xite");
+    assert!(tokio_tungstenite::connect_async(req).await.is_err(), "another origin cannot use the key");
     // From the wrapper's origin the same key is the wrapper.
     let req = http::Request::builder()
         .uri(format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}"))
@@ -634,16 +634,16 @@ async fn a_socket_without_the_wrapper_key_never_gains_wrapper_authority() {
     let allowed = call(&mut ws, "siteList", 1_000_001).await;
     assert!(allowed["result"].is_array(), "{allowed}");
 
-    // A random key that matches no xite binds the same way (and to nothing).
+    // A random key that matches no xite, or `?xite=`, is refused the same way.
     let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={}", "f".repeat(64));
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let denied = call(&mut ws, "siteList", 1_000_001).await;
-    assert!(denied["result"]["error"].is_string(), "{denied}");
+    assert!(tokio_tungstenite::connect_async(url).await.is_err(), "an unknown key binds nothing");
+    let url = format!("ws://{addr}/EpixNet-Internal/Websocket?xite={xite}");
+    assert!(tokio_tungstenite::connect_async(url).await.is_err(), "?xite= binds nothing");
 
     // The sandboxed inner frame is an opaque origin: a socket it opens says
     // `Origin: null` and is refused at the upgrade, whatever key it carries.
     let req = http::Request::builder()
-        .uri(format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={xite}"))
+        .uri(format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}"))
         .header("Host", addr.to_string())
         .header("Origin", "null")
         .header("Connection", "Upgrade")
@@ -655,14 +655,111 @@ async fn a_socket_without_the_wrapper_key_never_gains_wrapper_authority() {
     assert!(tokio_tungstenite::connect_async(req).await.is_err(), "null-origin WS refused");
 }
 
+/// Send one raw frame and wait for the response to `id`, skipping pushed
+/// events (a grant pushes `setSiteInfo` on the same socket).
+async fn raw_call(ws: &mut Ws, frame: Value, id: i64) -> Value {
+    ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(Ok(Message::Text(t))) = ws.next().await {
+                let message: Value = serde_json::from_str(&t).unwrap();
+                if message["cmd"] == "response" && message["to"] == id {
+                    return message;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the frame is answered")
+}
+
+/// The wrapper's socket carries two kinds of frames: the chrome's own (ids
+/// from 1_000_000 up, the chrome's authority) and the page's, which the
+/// chrome forwards with the page's small id and marks `page`. The id range
+/// was the only thing telling them apart, so a page command that reached the
+/// socket with an elevated id (the chrome restamped `id: null`) ran as the
+/// chrome: a zero-permission page granted itself ADMIN through `as`. A frame
+/// marked as the page's must never get the chrome's authority from its id.
+#[tokio::test]
+async fn page_forwarded_frame_never_carries_chrome_authority() {
+    use tokio_tungstenite::tungstenite::http;
+    let (addr, xite, key, state, _dir) = start_server_with_state().await;
+    let req = http::Request::builder()
+        .uri(format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}"))
+        .header("Host", addr.to_string())
+        .header("Origin", format!("http://{addr}"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    // This is the wrapper's socket: the chrome's own elevated id is trusted.
+    let allowed = call(&mut ws, "siteList", 1_000_001).await;
+    assert!(allowed["result"].is_array(), "{allowed}");
+    assert!(!state.xite_has_admin(&xite).await);
+
+    // The page's command, forwarded by the chrome, with an elevated id.
+    let forged = raw_call(
+        &mut ws,
+        json!({ "cmd": "as", "params": [xite, "permissionAdd", "ADMIN"], "id": 1_000_002, "page": true }),
+        1_000_002,
+    )
+    .await;
+    assert!(forged["result"]["error"].is_string(), "a page frame ran with the chrome's authority: {forged}");
+    assert!(!state.xite_has_admin(&xite).await, "the page granted itself ADMIN");
+    let forged = raw_call(
+        &mut ws,
+        json!({ "cmd": "permissionAdd", "params": ["ADMIN"], "id": 1_000_003, "page": true }),
+        1_000_003,
+    )
+    .await;
+    assert!(forged["result"]["error"].is_string(), "{forged}");
+    assert!(!state.xite_has_admin(&xite).await, "the page granted itself ADMIN");
+    let forged = raw_call(
+        &mut ws,
+        json!({ "cmd": "configList", "params": [], "id": 1_000_004, "page": true }),
+        1_000_004,
+    )
+    .await;
+    assert!(forged["result"]["error"].is_string(), "a page frame read the node config: {forged}");
+
+    // A page frame with the page's own small id is an ordinary page command.
+    let info = raw_call(
+        &mut ws,
+        json!({ "cmd": "siteInfo", "params": {}, "id": 7, "page": true }),
+        7,
+    )
+    .await;
+    assert_eq!(info["result"]["address"].as_str(), Some(xite.as_str()), "{info}");
+    let denied = raw_call(
+        &mut ws,
+        json!({ "cmd": "configList", "params": [], "id": 8, "page": true }),
+        8,
+    )
+    .await;
+    assert!(denied["result"]["error"].as_str().unwrap().contains("permission"), "{denied}");
+
+    // The chrome's own frame (the grant after the user's click) is unchanged.
+    let granted = raw_call(
+        &mut ws,
+        json!({ "cmd": "permissionAdd", "params": "ADMIN", "id": 1_000_005 }),
+        1_000_005,
+    )
+    .await;
+    assert_eq!(granted["result"], "ok", "{granted}");
+    assert!(state.xite_has_admin(&xite).await);
+}
+
 #[tokio::test]
 async fn own_write_is_not_echoed_back() {
     // EpixNet notifies `ws != self`: the connection whose fileWrite produced a
     // file_done must not receive the event (an echo re-renders the page
     // mid-interaction), while every other connection on the xite does.
     use base64::Engine;
-    let (addr, xite, _key, _dir) = start_server().await;
-    let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={xite}");
+    let (addr, _xite, key, _dir) = start_server().await;
+    let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}");
     let (mut writer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let (mut watcher, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     call_params(&mut writer, "channelJoin", json!({ "channels": ["siteChanged"] }), 1).await;
@@ -708,11 +805,156 @@ async fn same_host_different_port_is_not_the_wrappers_origin() {
         .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
         .body(())
         .unwrap();
-    let (mut ws, _) = tokio_tungstenite::connect_async(request).await
-        .expect("another loopback origin may open only a page-level socket");
-    let response = call(&mut ws, "siteList", 1_000_001).await;
-    assert!(response["result"]["error"].is_string(),
-        "a key presented by a different port must not confer wrapper authority");
+    assert!(tokio_tungstenite::connect_async(request).await.is_err(),
+        "a key presented by a different port must not open the xite's socket");
+}
+
+/// Open the node's WebSocket with `query`, sending `Host` and, when given,
+/// `Origin`. `None`: the upgrade was refused.
+async fn open(addr: std::net::SocketAddr, query: &str, host: &str, origin: Option<&str>) -> Option<Ws> {
+    use tokio_tungstenite::tungstenite::http;
+    let mut request = http::Request::builder()
+        .uri(format!("ws://{addr}/EpixNet-Internal/Websocket?{query}"))
+        .header("Host", host)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+    if let Some(origin) = origin {
+        request = request.header("Origin", origin);
+    }
+    tokio_tungstenite::connect_async(request.body(()).unwrap()).await.ok().map(|(ws, _)| ws)
+}
+
+/// What an admin probe got out of a socket: empty when every ADMIN command
+/// was refused.
+async fn admin_leaks(ws: &mut Ws, state: &AppState, xite: &str, probe: &str) -> Vec<String> {
+    let mut leaks = Vec::new();
+    let list = call(ws, "siteList", 1).await;
+    if let Some(rows) = list["result"].as_array() {
+        leaks.push(format!("siteList answered {} row(s)", rows.len()));
+    }
+    let set = call_params(ws, "configSet", json!([probe, "x"]), 2).await;
+    if state.config_get(probe).await.is_some() {
+        leaks.push(format!("configSet persisted {probe} ({})", set["result"]));
+    }
+    let rebound = call_params(ws, "as", json!([xite, "siteList", []]), 3).await;
+    if let Some(rows) = rebound["result"].as_array() {
+        leaks.push(format!("as siteList answered {} row(s)", rows.len()));
+    }
+    leaks
+}
+
+/// The xite's `wrapper_key` is the credential of its WebSocket session. A
+/// socket that names the xite instead (its address as the key, or `?xite=`)
+/// never proved it is that xite's wrapper, and used to be bound to it all
+/// the same: bound to a xite that holds ADMIN (the dashboard holds it on
+/// every node, at a compiled-in address), it ran every ADMIN command with no
+/// secret at all, from any local client and from script on any other
+/// loopback origin.
+#[tokio::test]
+async fn socket_without_the_wrapper_key_cannot_bind_to_an_admin_xite() {
+    let (addr, xite, key, state, _dir) = start_server_with_state().await;
+    state.add_permission(&xite, "ADMIN").await;
+    let host = addr.to_string();
+    let foreign_port = if addr.port() == 65535 { 65534 } else { addr.port() + 1 };
+    let other_port = format!("http://127.0.0.1:{foreign_port}");
+
+    let by_key = format!("wrapper_key={xite}");
+    let by_xite = format!("xite={xite}");
+    let attempts = [
+        ("address as the key, no Origin", &by_key, None),
+        ("address as the key, another loopback port", &by_key, Some(other_port.as_str())),
+        ("?xite=, no Origin", &by_xite, None),
+        ("?xite=, another loopback port", &by_xite, Some(other_port.as_str())),
+    ];
+    let mut leaks = Vec::new();
+    for (n, (label, query, origin)) in attempts.into_iter().enumerate() {
+        if let Some(mut ws) = open(addr, query, &host, origin).await {
+            let probe = format!("probe_{n}");
+            for leak in admin_leaks(&mut ws, &state, &xite, &probe).await {
+                leaks.push(format!("{label}: {leak}"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "a socket that never presented the wrapper_key ran ADMIN commands:\n{}", leaks.join("\n"));
+
+    // The xite's own page keeps its grant: its commands travel on the
+    // wrapper's socket, which presented the key from the wrapper's origin.
+    let own_origin = format!("http://{addr}");
+    let mut ws = open(addr, &format!("wrapper_key={key}"), &host, Some(&own_origin))
+        .await
+        .expect("the wrapper's own socket opens");
+    let list = call(&mut ws, "siteList", 1).await;
+    assert!(list["result"].is_array(), "an ADMIN xite's page still runs admin commands: {list}");
+}
+
+/// Ports are part of an origin. A page on another loopback port is not the
+/// node's UI, and used to be let in by host name alone: with a xite's key it
+/// got that xite's session, ADMIN grant included.
+#[tokio::test]
+async fn another_loopback_origin_cannot_open_the_socket() {
+    let (addr, xite, key, state, _dir) = start_server_with_state().await;
+    state.add_permission(&xite, "ADMIN").await;
+    let host = addr.to_string();
+    let foreign_port = if addr.port() == 65535 { 65534 } else { addr.port() + 1 };
+    let mut leaks = Vec::new();
+    for (n, origin) in [format!("http://127.0.0.1:{foreign_port}"), "http://localhost:3000".to_string()]
+        .into_iter()
+        .enumerate()
+    {
+        for (m, query) in [format!("wrapper_key={key}"), String::new()].into_iter().enumerate() {
+            if let Some(mut ws) = open(addr, &query, &host, Some(&origin)).await {
+                let probe = format!("origin_probe_{n}_{m}");
+                let got = admin_leaks(&mut ws, &state, &xite, &probe).await;
+                leaks.push(format!("{origin} opened a socket ({query:?}): {got:?}"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "another loopback origin reached the command API:\n{}", leaks.join("\n"));
+}
+
+/// The part that is still open. The wrapper page, and with it the
+/// `wrapper_key`, is served to any client that can reach the UI port, so a
+/// local process that is not the user's browser can read the key and open
+/// the wrapper's own socket: `permissionAdd` and the EVX consent commands
+/// then run with no dialog ever shown. No header check stops a client that
+/// writes its own headers; this needs a credential only the user's browser
+/// holds. Ignored until that exists (it fails today by design).
+#[tokio::test]
+#[ignore = "open: needs a per-user UI credential"]
+async fn local_client_cannot_take_wrapper_authority_with_a_scraped_key() {
+    let (addr, xite, _key, state, _dir) = start_server_with_state().await;
+    let host = addr.to_string();
+    // Step 1: any client reads the wrapper page (forged navigation headers).
+    let html = reqwest::Client::new()
+        .get(format!("http://{addr}/{xite}/"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let scraped = html
+        .lines()
+        .find_map(|line| line.strip_prefix("wrapper_key = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or("")
+        .to_string();
+    // Step 2: with it, the client is the wrapper, with or without an Origin.
+    let own_origin = format!("http://{addr}");
+    for origin in [None, Some(own_origin.as_str())] {
+        let Some(mut ws) = open(addr, &format!("wrapper_key={scraped}"), &host, origin).await else {
+            continue;
+        };
+        let granted = call_params(&mut ws, "permissionAdd", json!("ADMIN"), 1_000_002).await;
+        assert!(
+            !state.xite_has_admin(&xite).await,
+            "a client that only scraped the wrapper page granted ADMIN with no dialog (Origin {origin:?}): {granted}"
+        );
+    }
 }
 
 #[tokio::test]

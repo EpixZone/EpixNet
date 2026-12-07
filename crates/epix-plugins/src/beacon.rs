@@ -438,7 +438,15 @@ fn parse_tracker_line(line: &str) -> Option<Tracker> {
         return None;
     }
     if s.starts_with("udp://") || s.starts_with("http://") || s.starts_with("https://") {
-        return Tracker::parse(s);
+        // The built-in defaults are this build's own list. Every other URL in
+        // the book came from a peer (GetTrackers) or a published list, so it
+        // is dialed only through the pinned community path: no loopback or
+        // private host, the DNS answer checked on each announce, no
+        // redirects, a bounded reply.
+        if epix_core::DEFAULT_TRACKERS.contains(&s) {
+            return Tracker::parse(s);
+        }
+        return Tracker::community_bt(s);
     }
     // Split a declared Epix-side scheme off before host parsing, so the
     // quirk handling below applies to every spelling alike.
@@ -1073,5 +1081,55 @@ mod tests {
             list_entries(b"epix://1.2.3.4:15441\n\nepix://5.6.7.8:1 \n"),
             vec!["epix://1.2.3.4:15441".to_string(), "epix://5.6.7.8:1".to_string()]
         );
+    }
+
+    /// A BitTorrent URL a peer gossips (GetTrackers) is
+    /// stored by `found()` and announced to for every xite. It must not be
+    /// able to aim the node at its own UI, loopback or the LAN.
+    #[test]
+    fn gossiped_bt_url_cannot_target_private_hosts() {
+        for url in [
+            "http://127.0.0.1:42222/bt/stream?m=http://attacker.example/x.torrent&x=",
+            "http://192.168.1.1/apply.cgi?reboot=1&x=",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://[::1]:8443/announce",
+            "udp://10.0.0.1:6969/announce",
+            "udp://100.64.0.1:6969/announce",
+            "http://localhost:9001/announce",
+        ] {
+            let parsed = parse_tracker_line(url);
+            let mut book = TrackerBook { content: json!({}), seen: Default::default() };
+            let stored = book.found(url);
+            assert!(
+                parsed.is_none() && !stored && book.addresses().is_empty(),
+                "gossiped {url:?} accepted: parsed {parsed:?}, stored in book {stored}"
+            );
+        }
+    }
+
+    /// A gossiped tracker HOSTNAME cannot be screened at
+    /// intake (its DNS answer can be loopback, and an HTTP tracker can
+    /// redirect). It must be announced to only through the pinned community
+    /// path (resolve once, public address only, no redirects, bounded reply),
+    /// i.e. come out of the book as `Tracker::CommunityBt`. The built-in
+    /// defaults are this build's own list and stay plain `Tracker::Bt`.
+    #[test]
+    fn gossiped_bt_hostname_uses_the_pinned_public_path() {
+        let url = "http://tracker.attacker.example/announce";
+        let mut book = TrackerBook { content: json!({}), seen: Default::default() };
+        assert!(book.found(url));
+        let live = book.addresses();
+        assert!(
+            matches!(live.as_slice(), [Tracker::CommunityBt(u)] if u == url),
+            "gossiped hostname tracker would be announced to as {live:?}"
+        );
+        for default in epix_core::DEFAULT_TRACKERS {
+            if default.starts_with("udp://") || default.starts_with("http") {
+                assert!(
+                    matches!(parse_tracker_line(default), Some(Tracker::Bt(_))),
+                    "default {default}"
+                );
+            }
+        }
     }
 }

@@ -159,6 +159,9 @@ pub const DASHBOARD_XITE_ADDRESS: &str = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2t
 /// `xid_xite`.
 pub const XID_XITE_ADDRESS: &str = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
 
+/// Epix Mail, the built-in channel client (`epix_plugins::channel::EPIX_MAIL_XITE`).
+pub const EPIX_MAIL_XITE_ADDRESS: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
+
 /// Extra peer discovery beyond the trackers - the runtime installs a DHT
 /// lookup here so announces and on-demand clones can find peers for rare
 /// xites when the trackers come up short. Kept as a trait so `epix-ui` has
@@ -469,6 +472,13 @@ pub trait EdxFetcher: Send + Sync {
         self.announce(peer, payload).await.map_err(AttemptError::Failed)
     }
 
+    /// One tracker announce over a fresh, unpooled link that leaves through
+    /// a Tor exit and presents only our overlay identity.
+    /// Fetchers without a Tor route refuse.
+    async fn announce_via_tor(&self, _peer: PeerAddr, _payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        Err("no Tor exit route".into())
+    }
+
     /// Store-and-forward hints after the `after` cursor over EDX
     /// (`Req::UpdatesSince`): `(xite, modified)` pairs plus the peer's current
     /// head, which the caller keeps as its next cursor.
@@ -516,6 +526,10 @@ impl epix_discovery::AnnounceSender for EdxAnnounceSender {
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, AttemptError<String>> {
         self.fetcher.announce_attempt(tracker.clone(), payload).await
+    }
+
+    async fn send_via_tor(&self, tracker: &PeerAddr, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.fetcher.announce_via_tor(tracker.clone(), payload).await
     }
 }
 
@@ -916,6 +930,19 @@ enum ObjectDeclarationKind {
 struct VerifiedManifestUnit {
     inner_path: String,
     content: Value,
+}
+
+/// How long a remote signed listing may be reused while the xite's verified
+/// epoch is unchanged. Short: it only has to absorb request floods.
+const EDX_SIGNED_LIST_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One xite's last remote signed listing and what it was computed against.
+struct EdxSignedListMemo {
+    epoch: u64,
+    root: PathBuf,
+    max_bytes: u64,
+    at: std::time::Instant,
+    entries: Arc<Vec<(String, f64, u64)>>,
 }
 
 #[derive(Clone)]
@@ -3718,6 +3745,13 @@ fn optional_reannounce_delay(address: &str) -> std::time::Duration {
 /// list comes from the pushing peer, so it cannot be walked in full.
 const PUSH_REFETCH_PEERS: usize = 4;
 
+/// How many body-less pushes may be fetching their content.json back at once,
+/// node-wide. Such a push is ~100 unsigned bytes from any peer and costs this
+/// node up to [`PUSH_REFETCH_PEERS`] outbound dials, so without a ceiling one
+/// connection turns the node into a dialer on demand. The overflow is told to
+/// come back later (the bounded-retry BUSY).
+const MAX_BODYLESS_REFETCHES: usize = 4;
+
 /// The Config page schema lives in its own module (a declarative table,
 /// excluded from copy-paste detection there); re-exported so every existing
 /// `state::CONFIG_SCHEMA` / `CONFIG_RESTART_KEYS` / `is_config_action` path
@@ -4302,6 +4336,12 @@ pub struct AppState {
     verified_manifest_contents:
         std::sync::RwLock<HashMap<String, HashMap<String, Value>>>,
     verified_index_epochs: std::sync::Mutex<HashMap<String, u64>>,
+    /// Per-xite memo of the remote signed listing (see
+    /// `edx_verified_signed_list`); its async lock is also what makes
+    /// concurrent requests share one computation.
+    edx_signed_list_memos: std::sync::Mutex<
+        HashMap<String, Arc<tokio::sync::Mutex<Option<EdxSignedListMemo>>>>,
+    >,
     feed_source_epochs: std::sync::Mutex<HashMap<String, u64>>,
     db_source_epochs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Global generation of all data that can contribute to a merger DB.
@@ -4464,10 +4504,20 @@ pub struct AppState {
     tor_state: RwLock<(bool, String)>,
     /// Our onion address and the local SOCKS port, once the runtime has them.
     tor_socks_port: RwLock<Option<u16>>,
+    /// A Tor transport that routes clearnet peers through an exit, for the
+    /// separate tracker announce of our overlay addresses. Set by the
+    /// runtime once Tor is up.
+    tor_exit_transport: RwLock<Option<Arc<dyn epix_transport::Transport>>>,
     onion_address: RwLock<Option<String>>,
     /// Signer for tracker onion-ownership challenges (`onion_sign_this`),
     /// set once the onion service is up. Included in every self-advert.
     onion_signer: RwLock<Option<std::sync::Arc<dyn epix_xite::OnionSigner>>>,
+    /// Secret behind the stateless `onion_sign_this` nonces this node's
+    /// tracker issues. Random per process.
+    tracker_challenge_secret: String,
+    /// Overlay self-addresses each announcing source registered in the
+    /// current window: `source key -> (window start, addresses)`.
+    tracker_claim_budget: std::sync::Mutex<HashMap<String, (i64, std::collections::HashSet<String>)>>,
     /// Our own `.b32.i2p` short address (host without the `.i2p` suffix) once
     /// the I2P inbound session is ready. Advertised in PEX so peers can reach
     /// and gossip us over I2P. Set by the runtime's I2P loop.
@@ -4489,6 +4539,9 @@ pub struct AppState {
     /// URIs), so the same pushed version isn't processed twice concurrently
     /// (EpixNet's `files_parsing`).
     updates_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Slots for body-less pushes fetching their content.json back
+    /// ([`MAX_BODYLESS_REFETCHES`]).
+    bodyless_refetches: Arc<tokio::sync::Semaphore>,
     /// Short-lived locks for signed CRDT merge files. A merge is a disk
     /// read-union-write transaction; without per-path serialization two live
     /// pushes can read the same base and the later write drops the other
@@ -4927,6 +4980,7 @@ pub(crate) mod xid_test {
                 active: true,
                 revoked_at: 0,
                 revoked_at_time: 0,
+                rln_commitment: String::new(),
             });
         }
     }
@@ -5148,6 +5202,41 @@ impl PageRoutes {
             !replies.is_empty()
         });
     }
+}
+
+/// Remove the signing authority a manifest copied from a clone's template
+/// hands out: the `signers` of each include, and of each user and each rule
+/// under `user_contents`. Verification adds exactly those lists to the xite
+/// address when it decides who may sign a child manifest, so a clone that
+/// kept them would be signed by its new owner and still be writable by the
+/// template's author. Quotas, file patterns and the `cert_signers` identity
+/// providers are not signing authority and stay. Returns whether anything
+/// was removed.
+fn strip_delegated_signers(manifest: &mut Value) -> bool {
+    fn strip(rules: Option<&mut Value>) -> bool {
+        let mut changed = false;
+        for rule in rules
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|rules| rules.values_mut())
+        {
+            let Some(rule) = rule.as_object_mut() else {
+                continue;
+            };
+            let delegates = rule
+                .get("signers")
+                .is_some_and(|signers| signers.as_array().is_none_or(|list| !list.is_empty()));
+            if delegates {
+                rule.insert("signers".into(), json!([]));
+                changed = true;
+            }
+        }
+        changed
+    }
+    let includes = strip(manifest.get_mut("includes"));
+    let users = strip(manifest.pointer_mut("/user_contents/permissions"));
+    let rules = strip(manifest.pointer_mut("/user_contents/permission_rules"));
+    includes || users || rules
 }
 
 /// Outcome of an accepted inbound `update` push (errors are `Err` strings that
@@ -5663,7 +5752,8 @@ async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
                 job.body,
                 job.modified,
                 job.payload,
-                job.sender_peers,
+                // Only our addresses of this peer's transport class.
+                Arc::new(AppState::fitting_self_addrs(&job.sender_peers, &peer)),
                 push_progress,
                 )
                 .await
@@ -5760,7 +5850,12 @@ fn tracker_gated(
     i2p_on: bool,
 ) -> bool {
     match tracker {
-        epix_xite::Tracker::Bt(_) => tor_on && tor_status == "Always",
+        // The configured route policy, not only the live status: in Tor
+        // Always mode the status moves to Bootstrapping, Recovering or Failed
+        // when Tor degrades, and a direct announce then would leak the real IP.
+        epix_xite::Tracker::Bt(_) => {
+            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
+        }
         epix_xite::Tracker::CommunityBt(_) => {
             epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
         }
@@ -6039,6 +6134,7 @@ impl AppState {
             verified_manifest_chains: std::sync::RwLock::new(HashMap::new()),
             verified_manifest_contents: std::sync::RwLock::new(HashMap::new()),
             verified_index_epochs: std::sync::Mutex::new(HashMap::new()),
+            edx_signed_list_memos: std::sync::Mutex::new(HashMap::new()),
             feed_source_epochs: std::sync::Mutex::new(HashMap::new()),
             db_source_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             db_merger_epoch: AtomicU64::new(0),
@@ -6085,8 +6181,11 @@ impl AppState {
             port_reachability: RwLock::new((false, None)),
             tor_state: RwLock::new((false, "Disabled".to_string())),
             tor_socks_port: RwLock::new(None),
+            tor_exit_transport: RwLock::new(None),
             onion_address: RwLock::new(None),
             onion_signer: RwLock::new(None),
+            tracker_challenge_secret: epix_crypt::new_seed(),
+            tracker_claim_budget: std::sync::Mutex::new(HashMap::new()),
             i2p_address: RwLock::new(None),
             ui_loopback: RwLock::new(false),
             bad_certs: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -6095,6 +6194,7 @@ impl AppState {
             tracker: crate::tracker::TrackerDb::new(),
             pins_path: persist.pins_path,
             updates_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            bodyless_refetches: Arc::new(tokio::sync::Semaphore::new(MAX_BODYLESS_REFETCHES)),
             merge_path_locks: std::sync::Mutex::new(HashMap::new()),
             tree_mutation_locks: std::sync::Mutex::new(HashMap::new()),
             xite_activation_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -7314,6 +7414,9 @@ impl AppState {
         if self.has_xite(address).await {
             return Ok(());
         }
+        if self.siteblock_reason(address).await.is_some() {
+            return Err(format!("Xite {address} is blocked"));
+        }
         let root = self.data_root.as_ref().ok_or("no data dir")?;
         let dir = root.join("data").join(address);
         self.add_xite(address, XiteEntry { storage: XiteStorage::new(&dir), content: None,
@@ -7631,7 +7734,15 @@ impl AppState {
         // content address - including their learned reputation/error state, so
         // a restart doesn't flatten selection back to a blind lottery.
         let mut peers = Peers::new();
-        for saved in self.load_persisted_peers(&canonical) {
+        let mut saved_peers = self.load_persisted_peers(&canonical);
+        if saved_peers.len() > epix_peer::MAX_PEERS {
+            // A table persisted before the cap existed (or a flooded one):
+            // keep the peers that proved themselves, drop the overflow here
+            // instead of evicting it one insert at a time.
+            saved_peers.sort_by_key(|p| p.time_response == 0 && p.time_data == 0);
+            saved_peers.truncate(epix_peer::MAX_PEERS);
+        }
+        for saved in saved_peers {
             peers.restore(saved);
         }
         // Restore optional-file pins persisted by OptionalManager.
@@ -9090,6 +9201,60 @@ impl AppState {
         true
     }
 
+    /// Whether an address NAMED BY A REMOTE PEER (PEX gossip, an update's
+    /// dial-back hints) may enter a peer table or be dialed. Nobody verified
+    /// it, so it must at least be a complete, wire-packable, connectable
+    /// address, and it must be globally routable unless the peer that named
+    /// it is itself on our LAN (`from_lan`): otherwise any stranger could
+    /// point this node's dials at loopback, RFC1918 or link-local services
+    /// (blind port scanning of the host and its network, with the reply
+    /// timing as the oracle). The unspecified address reaches localhost on
+    /// Linux, and an IPv4-mapped IPv6 address dials the IPv4 host it wraps,
+    /// so both are judged by what they really reach.
+    fn gossip_addr_allowed(addr: &PeerAddr, from_lan: bool) -> bool {
+        if addr.is_session() || !addr.is_wellformed() || addr.pack().is_none() {
+            return false;
+        }
+        let PeerAddr::Ip(sa) = addr else { return true };
+        let ip = sa.ip().to_canonical();
+        if sa.port() == 0
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
+        {
+            return false;
+        }
+        from_lan || !PeerAddr::Ip(std::net::SocketAddr::new(ip, sa.port())).is_private()
+    }
+
+    /// Whether a peer reached over `addr` is on our own LAN or host, and may
+    /// therefore gossip private addresses. Only a socket address counts: it
+    /// is what the accept/dial actually saw, not something the peer claims.
+    fn is_lan_peer(addr: &PeerAddr) -> bool {
+        matches!(addr, PeerAddr::Ip(_)) && addr.is_private()
+    }
+
+    /// Screen the dial-back addresses a pushed update declares for itself.
+    /// They are a claim nobody verified, so keep one only if a stranger may
+    /// name it ([`Self::gossip_addr_allowed`]) or the xite's peer table
+    /// already holds it (a LAN publisher we found ourselves, a live session,
+    /// the fallbacks our own sync passes in).
+    async fn screen_declared_peers(&self, keys: &[String], declared: Vec<PeerAddr>) -> Vec<PeerAddr> {
+        if declared.is_empty() {
+            return declared;
+        }
+        let xites = self.xites.read().await;
+        declared
+            .into_iter()
+            .filter(|p| {
+                Self::gossip_addr_allowed(p, false)
+                    || keys
+                        .iter()
+                        .any(|k| xites.get(k).is_some_and(|x| x.peers.get(p).is_some()))
+            })
+            .collect()
+    }
+
     /// Add discovered peers to a xite, syncing `settings.peers` to the count.
     /// Silently drops this node's own addresses (see [`Self::is_own_peer`]) and
     /// placeholder shapes (an inbound overlay sender whose handshake never
@@ -9196,6 +9361,15 @@ impl AppState {
     /// Max peers one PEX reply hands out, whatever the requester asks for.
     const PEX_NEED_CAP: usize = 100;
 
+    /// Max addresses one PEX request may teach us. An honest client sends the
+    /// ten peers it would dial plus its own overlay addresses; the list is
+    /// unauthenticated and a single frame carries thousands.
+    const PEX_INGEST_CAP: usize = 50;
+
+    /// The responder's own addresses an honest PEX reply appends to the
+    /// `need` peers it was asked for (onion, i2p, mesh).
+    const PEX_SELF_ADDRS: usize = 3;
+
     /// Serve one peer exchange: absorb the peers `from` sent us (and `from`
     /// itself when it reached us over an overlay), then answer with our
     /// connectable peers they lack plus our own reachable overlay addresses.
@@ -9213,6 +9387,9 @@ impl AppState {
             return Vec::new();
         }
         let need = need.min(Self::PEX_NEED_CAP);
+        // Only a bounded prefix of the requester's list is ever looked at.
+        let mut got = got;
+        got.truncate(Self::PEX_INGEST_CAP);
 
         // What they already have, so we never echo it back.
         let mut exclude: std::collections::HashSet<String> =
@@ -9230,7 +9407,6 @@ impl AppState {
         // still arrives from an ephemeral port unless its handshake advertised
         // a fileserver port; trackers cover clearnet self-advertising, so
         // those are not recorded here.
-        let mut got = got;
         if from.is_overlay() {
             got.push(from.clone());
         }
@@ -9240,16 +9416,22 @@ impl AppState {
         // EDX deserializes PeerAddr directly, so that filter has to be explicit
         // or a peer could seed us - and everyone we gossip to - with junk
         // addresses that burn a full dial timeout each. Same rule as
-        // `adopt_dialback`.
-        got.retain(|p| p.is_wellformed() && p.pack().is_some());
+        // `adopt_dialback`. Private and other never-routable addresses are
+        // taken only from a requester on our own LAN (the mirror of
+        // `pex_peers` never handing them out).
+        let from_lan = Self::is_lan_peer(from);
+        got.retain(|p| Self::gossip_addr_allowed(p, from_lan));
         self.add_peers(xite, got).await;
 
         let mut reply = self.pex_peers(xite, need, &exclude).await;
 
-        // Advertise our own reachable overlay addresses (onion + i2p + mesh)
-        // so peers can reach us over an anonymity network or mesh link and
-        // gossip us on. Clearnet self-advertising is left to trackers (they
-        // see our source IP:port).
+        // Advertise our own reachable overlay address of the requester's
+        // transport class (an onion requester learns our onion, an i2p one
+        // our i2p destination), so peers can reach us over that network and
+        // gossip us on. Never across classes: a clearnet requester must not
+        // learn our onion, nor an onion requester our i2p destination.
+        // Clearnet self-advertising is left to
+        // trackers (they see our source IP:port).
         let fs_port = self.fileserver_port().await;
         let mut self_addrs: Vec<PeerAddr> = Vec::new();
         if let Some(onion) = self.onion_address().await {
@@ -9266,7 +9448,7 @@ impl AppState {
             }
         }
         for p in self_addrs {
-            if !exclude.contains(&p.to_string()) {
+            if epix_core::self_addr_fits_link(&p, from) && !exclude.contains(&p.to_string()) {
                 reply.push(p);
             }
         }
@@ -9308,12 +9490,79 @@ impl AppState {
     /// namespaces. Every returned path belongs to the installed verified
     /// authority index, still matches its accepted bytes, is a regular file,
     /// and does not cross a symlink.
+    ///
+    /// Any peer reaches this with a tiny `HasXite` / `ListSigned`, and one
+    /// listing reads and parses every accepted manifest under the xite's
+    /// exclusive tree lock. So concurrent requests for one xite share a single
+    /// computation (they queue on the xite's memo slot, not on the tree lock,
+    /// so a mutation waits for at most one listing), and its result is reused
+    /// while the verified epoch is unchanged, for [`EDX_SIGNED_LIST_MEMO_TTL`].
+    /// Every committed mutation bumps the epoch, and a peer that fetches a
+    /// listed file gets it through `edx_read_verified_signed`, which checks
+    /// the bytes again, so a reused listing can be at worst briefly stale
+    /// about out-of-band disk edits, never a way to serve unverified bytes.
     pub async fn edx_verified_signed_list(
         &self,
         address: &str,
         since: f64,
         max_bytes: u64,
     ) -> Vec<(String, u64, u64)> {
+        let (canonical, root, epoch) = {
+            let xites = self.xites.read().await;
+            let Some(xite) = self.resolve_xite(&xites, address) else { return Vec::new() };
+            let canonical = canonical_address(xite.content.as_ref(), address);
+            let epoch = self.verified_index_epoch(&canonical);
+            (canonical, xite.storage.root().to_path_buf(), epoch)
+        };
+        let slot = {
+            let mut memos = self.edx_signed_list_memos.lock().unwrap();
+            // Drop memos nobody is using that have aged out (xites that went
+            // quiet or were removed), so the map tracks live xites only.
+            memos.retain(|_, slot| {
+                slot.try_lock().map_or(true, |memo| {
+                    memo.as_ref().is_some_and(|m| m.at.elapsed() < EDX_SIGNED_LIST_MEMO_TTL)
+                })
+            });
+            memos.entry(canonical.clone()).or_default().clone()
+        };
+        let mut memo = slot.lock().await;
+        let fresh = memo.as_ref().filter(|m| {
+            m.epoch == epoch
+                && m.root == root
+                && m.max_bytes == max_bytes
+                && m.at.elapsed() < EDX_SIGNED_LIST_MEMO_TTL
+        });
+        let entries = match fresh {
+            Some(m) => m.entries.clone(),
+            None => {
+                let entries =
+                    Arc::new(self.edx_verified_signed_entries(address, max_bytes).await);
+                *memo = Some(EdxSignedListMemo {
+                    epoch,
+                    root,
+                    max_bytes,
+                    at: std::time::Instant::now(),
+                    entries: entries.clone(),
+                });
+                entries
+            }
+        };
+        drop(memo);
+        entries
+            .iter()
+            .filter(|(_, modified, _)| *modified > since)
+            .map(|(path, modified, size)| (path.clone(), modified.max(0.0) as u64, *size))
+            .collect()
+    }
+
+    /// The uncached listing behind [`Self::edx_verified_signed_list`]: every
+    /// accepted live manifest as `(path, modified, size)`, not yet filtered
+    /// by `since`.
+    async fn edx_verified_signed_entries(
+        &self,
+        address: &str,
+        max_bytes: u64,
+    ) -> Vec<(String, f64, u64)> {
         let (canonical, storage, epoch) = {
             let xites = self.xites.read().await;
             let Some(xite) = self.resolve_xite(&xites, address) else { return Vec::new() };
@@ -9337,29 +9586,19 @@ impl AppState {
         // A xite with NO installed snapshot (added or signed outside an
         // activation/commit) still rebuilds here - the lever only existed for
         // the steady state, where every loaded xite has a snapshot.
-        let installed = {
-            let contents = self
-                .verified_manifest_contents
-                .read()
-                .expect("verified_manifest_contents")
-                .get(&canonical)
-                .cloned();
-            match contents {
-                Some(contents) if !contents.is_empty() => Some((
-                    self.verified_manifest_chains
-                        .read()
-                        .expect("verified_manifest_chains")
-                        .get(&canonical)
-                        .cloned()
-                        .unwrap_or_default(),
-                    contents,
-                )),
-                _ => None,
-            }
-        };
+        // Only whether a snapshot is installed matters here: it is read again
+        // under the tree lock. (A full copy taken here stayed alive across
+        // both awaits below, so every request queued on the lock pinned its
+        // own copy of the xite's whole manifest set.)
+        let installed = self
+            .verified_manifest_contents
+            .read()
+            .expect("verified_manifest_contents")
+            .get(&canonical)
+            .is_some_and(|contents| !contents.is_empty());
         let rebuilt = match installed {
-            Some(_) => None,
-            None => match self.verified_xite_index(address, &canonical, &storage).await {
+            true => None,
+            false => match self.verified_xite_index(address, &canonical, &storage).await {
                 Ok(index) => Some((
                     index.manifest_chains.clone(),
                     index
@@ -9433,9 +9672,8 @@ impl AppState {
                 }
                 let content = prepared_contents.get(&path)?;
                 let modified = content.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
-                (modified > since).then(|| {
-                    (path.clone(), modified.max(0.0) as u64, live[&path])
-                })
+                let size = live[&path];
+                Some((path, modified, size))
             })
             .collect()
     }
@@ -10683,6 +10921,16 @@ impl AppState {
         *self.tor_socks_port.read().await
     }
 
+    /// The Tor transport that reaches clearnet peers through an exit, once
+    /// Tor is up ([`Self::set_tor_exit_transport`]).
+    pub async fn tor_exit_transport(&self) -> Option<Arc<dyn epix_transport::Transport>> {
+        self.tor_exit_transport.read().await.clone()
+    }
+
+    pub async fn set_tor_exit_transport(&self, transport: Option<Arc<dyn epix_transport::Transport>>) {
+        *self.tor_exit_transport.write().await = transport;
+    }
+
     pub async fn set_tor_socks_port(&self, port: Option<u16>) {
         *self.tor_socks_port.write().await = port;
     }
@@ -10727,6 +10975,24 @@ impl AppState {
             }
         }
         out
+    }
+
+    /// [`Self::own_dialable_addresses`] as offered on a link to `peer`: only
+    /// the ones of that link's transport class, so no peer can tie our IP,
+    /// onion and i2p addresses together.
+    pub async fn own_dialable_addresses_for(&self, peer: &PeerAddr) -> Vec<String> {
+        Self::fitting_self_addrs(&self.own_dialable_addresses().await, peer)
+    }
+
+    /// The entries of `own` (our own dialable addresses) that may be offered
+    /// on a link to `peer` ([`epix_core::self_addr_fits_link`]).
+    pub fn fitting_self_addrs(own: &[String], peer: &PeerAddr) -> Vec<String> {
+        own.iter()
+            .filter(|s| {
+                PeerAddr::parse(s).is_ok_and(|addr| epix_core::self_addr_fits_link(&addr, peer))
+            })
+            .cloned()
+            .collect()
     }
 
     /// Record whether the UI listener bound to loopback (set at serve time).
@@ -10906,6 +11172,10 @@ impl AppState {
                 map.insert("address_index".into(), json!(index));
             }
             map.insert("files".into(), json!({}));
+            // The template's delegated signers go the same way as its root
+            // signer list: signed by the new owner, they would let the
+            // template's author sign the clone's includes for good.
+            strip_delegated_signers(&mut content);
             content
         };
 
@@ -10998,7 +11268,7 @@ impl AppState {
                 continue;
             }
             let initialized = initialized_manifests.contains(&path);
-            let manifest = if path == "content.json" {
+            let mut manifest = if path == "content.json" {
                 content.clone()
             } else {
                 let bytes = match dst_storage.read(&path) {
@@ -11025,6 +11295,15 @@ impl AppState {
                 return Err(format!("Invalid cloned manifest {path}: expected an object"));
             }
             if initialized {
+                // A manifest this clone instantiates from the template is
+                // signed below with the new owner's key. Whoever the template
+                // listed as a signer of its includes or of its users' content
+                // must not come along under that signature.
+                if strip_delegated_signers(&mut manifest) {
+                    dst_storage
+                        .write(&path, epix_content::dumps_content(&manifest).as_bytes())
+                        .map_err(|e| format!("Could not initialize cloned manifest {path}: {e}"))?;
+                }
                 manifests_to_sign.push(path.clone());
             }
             if let Some(includes) = manifest.get("includes").and_then(Value::as_object) {
@@ -11580,8 +11859,21 @@ impl AppState {
     /// and the bucket-set reply for all of them would not fit one frame.
     const ANNOUNCE_HASH_CAP: usize = 64;
 
+    /// Max distinct onion (and, separately, i2p) self-addresses one announce
+    /// registers when a single list applies to every hash. A node hosts one
+    /// of each; the claims are unproven, so without a cap one frame turned
+    /// hundreds of claims times thousands of hashes into rows.
+    const ANNOUNCE_CLAIM_CAP: usize = 4;
+
+    /// The hashes an announce may register under: the same ones it is answered
+    /// for. Registration was uncapped while the reply was capped, so one
+    /// ~60 KB frame inserted hundreds of thousands of tracker rows.
+    fn registered_hashes(hashes: &[[u8; 32]]) -> &[[u8; 32]] {
+        &hashes[..hashes.len().min(Self::ANNOUNCE_HASH_CAP)]
+    }
+
     /// Serve one tracker announce: record the announcer's addresses for every
-    /// hash it named, then answer with the peers we know for each hash, in
+    /// hash it named (up to `ANNOUNCE_HASH_CAP`), then answer with the peers we know for each hash, in
     /// request order (at most `ANNOUNCE_HASH_CAP` of them).
     ///
     /// Codec-free so both wire protocols serve the same tracker. The request
@@ -11603,7 +11895,13 @@ impl AppState {
             return resp;
         }
         let need = crate::tracker::NeedTypes::from_list(&req.need_types);
-        let mine = self.register_announcer_addrs(req, from).await;
+        let (mine, challenge) = self.register_announcer_addrs(req, from).await;
+        // Onions are registered only once proven: an
+        // announce that claimed one without a valid proof gets a challenge to
+        // sign, which the announcer answers with a second announce.
+        if challenge {
+            resp.onion_sign_this = self.onion_challenge(now_secs() / Self::ONION_CHALLENGE_WINDOW);
+        }
 
         // Reply: the peers we know for each hash, bucketed by type. `need_num`
         // is what the requester would like; 30 per hash is what any requester
@@ -11617,17 +11915,134 @@ impl AppState {
     }
 
     /// Record the announcer's addresses for every hash it named, returning them
-    /// so it never gets itself back in the results.
+    /// so it never gets itself back in the results, and whether its onion
+    /// claim still needs proving.
     async fn register_announcer_addrs(
         &self,
         req: &epix_discovery::tracker_pc::AnnounceReq,
         from: &PeerAddr,
-    ) -> std::collections::HashSet<String> {
+    ) -> (std::collections::HashSet<String>, bool) {
         let mut mine: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.register_clearnet_addr(req, from, &mut mine).await;
         self.register_i2p_source_addr(req, from, &mut mine).await;
-        self.register_request_self_addrs(req, &mut mine).await;
-        mine
+        let challenge = self.register_request_self_addrs(req, from, &mut mine).await;
+        (mine, challenge)
+    }
+
+    /// How long one `onion_sign_this` nonce stays valid (this window and the
+    /// previous one).
+    const ONION_CHALLENGE_WINDOW: i64 = 300;
+    /// Most onion proofs one announce may carry (a node has one onion).
+    const ANNOUNCE_PROOF_CAP: usize = 2;
+    /// Distinct overlay self-addresses one source may register per window:
+    /// a clearnet /24 (IPv4) or /48 (IPv6) source, and the shared budget of
+    /// every source without an IP (onion and i2p inbound look alike). Both
+    /// are shared by many honest nodes: every onion-only node announces
+    /// through the overlay budget, and mixed-mode nodes announce their onion
+    /// through Tor exits, many per exit network. Onions are proven, so
+    /// the budget only bounds fresh-key spam.
+    const SOURCE_CLAIM_BUDGET: usize = 64;
+    const SHARED_SOURCE_CLAIM_BUDGET: usize = 512;
+    const CLAIM_BUDGET_WINDOW: i64 = 3600;
+    /// Sources tracked at once; beyond it, new sources register no claims
+    /// until the window frees room.
+    const CLAIM_BUDGET_SOURCES: usize = 10_000;
+
+    /// The nonce this tracker issues for one time window: a MAC of the window
+    /// under a per-process secret, so no per-challenge state is kept.
+    fn onion_challenge(&self, window: i64) -> String {
+        let mac = Sha256::digest(format!("{}:onion-challenge:{window}", self.tracker_challenge_secret));
+        format!("{window:x}.{}", hex::encode(&mac[..16]))
+    }
+
+    /// The onion identity keys an announce proved it holds: valid Ed25519
+    /// signatures over a nonce this tracker issued in the current or the
+    /// previous window.
+    fn proven_onion_keys(&self, req: &epix_discovery::tracker_pc::AnnounceReq) -> Vec<[u8; 32]> {
+        let window = now_secs() / Self::ONION_CHALLENGE_WINDOW;
+        let fresh = !req.onion_sign_this.is_empty()
+            && [window, window - 1].iter().any(|w| self.onion_challenge(*w) == req.onion_sign_this);
+        if !fresh {
+            return Vec::new();
+        }
+        req.onion_signs
+            .iter()
+            .take(Self::ANNOUNCE_PROOF_CAP)
+            .filter_map(|(public, signature)| {
+                let public: [u8; 32] = public.as_slice().try_into().ok()?;
+                let signature: [u8; 64] = signature.as_slice().try_into().ok()?;
+                let key = ed25519_dalek::VerifyingKey::from_bytes(&public).ok()?;
+                key.verify_strict(
+                    req.onion_sign_this.as_bytes(),
+                    &ed25519_dalek::Signature::from_bytes(&signature),
+                )
+                .ok()?;
+                Some(public)
+            })
+            .collect()
+    }
+
+    /// The identity key a v3 onion host names, when the host is well formed
+    /// (version 3, valid checksum). v2 hosts carry no key and are never
+    /// proven.
+    fn onion_v3_key(host: &str) -> Option<[u8; 32]> {
+        if host.len() != 56 {
+            return None;
+        }
+        let packed = PeerAddr::Onion { host: host.to_ascii_lowercase(), port: 0 }.pack()?;
+        if packed.len() != 37 {
+            return None;
+        }
+        let (public, rest) = packed.split_at(32);
+        if rest[2] != 3 {
+            return None;
+        }
+        use sha3::Digest as _;
+        let mut hasher = sha3::Sha3_256::new();
+        hasher.update(b".onion checksum");
+        hasher.update(public);
+        hasher.update([3u8]);
+        let checksum = hasher.finalize();
+        (checksum[..2] == rest[..2]).then(|| public.try_into().expect("32 bytes"))
+    }
+
+    /// Whether `from` may register the overlay self-address `addr` now: each
+    /// source has a small budget of distinct addresses per window, so fake
+    /// claims cannot fill the table or eclipse a xite's bucket from one place.
+    fn claim_within_budget(&self, from: &PeerAddr, addr: &str) -> bool {
+        let (key, budget) = match from {
+            PeerAddr::Ip(sa) => match sa.ip() {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    (format!("ip4:{}.{}.{}", o[0], o[1], o[2]), Self::SOURCE_CLAIM_BUDGET)
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let s = v6.segments();
+                    (format!("ip6:{:x}:{:x}:{:x}", s[0], s[1], s[2]), Self::SOURCE_CLAIM_BUDGET)
+                }
+            },
+            _ => ("overlay".to_string(), Self::SHARED_SOURCE_CLAIM_BUDGET),
+        };
+        let now = now_secs();
+        let mut budgets = self.tracker_claim_budget.lock().unwrap();
+        if budgets.len() >= Self::CLAIM_BUDGET_SOURCES {
+            budgets.retain(|_, (start, _)| now - *start < Self::CLAIM_BUDGET_WINDOW);
+            if budgets.len() >= Self::CLAIM_BUDGET_SOURCES && !budgets.contains_key(&key) {
+                return false;
+            }
+        }
+        let entry = budgets.entry(key).or_insert_with(|| (now, Default::default()));
+        if now - entry.0 >= Self::CLAIM_BUDGET_WINDOW {
+            *entry = (now, Default::default());
+        }
+        if entry.1.contains(addr) {
+            return true;
+        }
+        if entry.1.len() >= budget {
+            return false;
+        }
+        entry.1.insert(addr.to_string());
+        true
     }
 
     /// Clearnet: source IP + the port it announced, if it asked to be added.
@@ -11652,7 +12067,7 @@ impl AppState {
         let mut a = *sa;
         a.set_port(req.port);
         let addr = PeerAddr::Ip(a);
-        self.tracker_announce(&req.hashes, &addr).await;
+        self.tracker_announce(Self::registered_hashes(&req.hashes), &addr).await;
         mine.insert(addr.to_string());
     }
 
@@ -11673,33 +12088,53 @@ impl AppState {
         }
         let PeerAddr::I2p { port, .. } = from else { unreachable!() };
         let addr = Self::request_self_addr(dest, false, *port);
-        self.tracker_announce(&req.hashes, &addr).await;
+        self.tracker_announce(Self::registered_hashes(&req.hashes), &addr).await;
         mine.insert(addr.to_string());
     }
 
-    /// Onion / i2p self-addresses from the request. We register them on
-    /// trust: this tracker issues no `onion_sign_this` challenge, so
-    /// `resp.onion_sign_this` stays empty and the request's `onion_signs`
-    /// are never needed.
+    /// Onion / i2p self-addresses from the request. An onion is registered
+    /// only when the announce proves it holds the onion's identity key by
+    /// signing this tracker's `onion_sign_this` nonce; an unproven claim
+    /// returns true so the reply carries a challenge.
+    /// The i2p protocol has no proof, so its claims rest on the shape check.
+    /// Both kinds count against the source's claim budget.
     async fn register_request_self_addrs(
         &self,
         req: &epix_discovery::tracker_pc::AnnounceReq,
+        from: &PeerAddr,
         mine: &mut std::collections::HashSet<String>,
-    ) {
+    ) -> bool {
+        let proven = self.proven_onion_keys(req);
+        let mut challenge = false;
         for (list, is_onion) in [(&req.onions, true), (&req.i2p, false)] {
             let kind = if is_onion { "onion" } else { "i2p" };
             if !req.add.iter().any(|add| add == kind) {
                 continue;
             }
+            let parallel = list.len() == req.hashes.len();
+            let mut claimed = 0;
             for (i, host) in list.iter().enumerate() {
                 if !Self::is_overlay_self_host(host, is_onion) {
                     continue;
                 }
+                let hashes = Self::hashes_for(list, i, &req.hashes);
+                if hashes.is_empty() || (!parallel && claimed == Self::ANNOUNCE_CLAIM_CAP) {
+                    break;
+                }
+                claimed += 1;
+                if is_onion && !Self::onion_v3_key(host).is_some_and(|key| proven.contains(&key)) {
+                    challenge = true;
+                    continue;
+                }
                 let addr = Self::request_self_addr(host, is_onion, req.port);
-                self.tracker_announce(Self::hashes_for(list, i, &req.hashes), &addr).await;
+                if !self.claim_within_budget(from, &addr.to_string()) {
+                    continue;
+                }
+                self.tracker_announce(hashes, &addr).await;
                 mine.insert(addr.to_string());
             }
         }
+        challenge
     }
 
     /// Whether an announce request's claimed onion / i2p self-address has the
@@ -11735,11 +12170,13 @@ impl AppState {
 
     /// The hashes one entry of a request's parallel array applies to: parallel
     /// arrays map to hashes one-to-one; a single value applies to every hash.
+    /// Only the registered hashes count, so an entry past them maps to none.
     fn hashes_for<'a>(list: &[String], i: usize, hashes: &'a [[u8; 32]]) -> &'a [[u8; 32]] {
+        let registered = Self::registered_hashes(hashes);
         if list.len() == hashes.len() {
-            std::slice::from_ref(&hashes[i])
+            registered.get(i).map(std::slice::from_ref).unwrap_or(&[])
         } else {
-            hashes
+            registered
         }
     }
 
@@ -14514,6 +14951,8 @@ impl AppState {
         );
         let limit = self.size_limit_bytes(address).await;
         xite.stage_content_limited(&bytes, limit).map_err(|e| e.to_string())?;
+        self.check_root_download_size(address, xite.content.as_ref(), bytes.len())
+            .await?;
         let transaction = Self::bind_manifest_transaction(
             storage,
             canonical,
@@ -15290,7 +15729,16 @@ impl AppState {
         // crossed a bump, and apps iterate the expected rows and died on the
         // error object (the frozen loading overlay).
         loop {
-            let result = receipt.db.query_untrusted(query, params).map_err(|e| e.to_string());
+            // Off the async workers: the pool checkout and the query block for
+            // up to their budgets, and a burst of page queries must not stall
+            // every other task on the node meanwhile.
+            let result = {
+                let (db, query, params) = (receipt.db.clone(), query.to_owned(), params.clone());
+                tokio::task::spawn_blocking(move || db.query_untrusted(&query, &params))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|result| result.map_err(|e| e.to_string()))
+            };
             let after = self
                 .recheck_db_query_receipt(address, &receipt.canonical)
                 .await;
@@ -15536,6 +15984,95 @@ impl AppState {
         ))
     }
 
+    /// EpixNet's hasFilePermission for a page's `fileWrite` / `fileDelete`
+    /// outside a user folder: allowed when the node owns `address`, or when
+    /// the identity the page acts as (see [`Self::write_file_as`]) is a valid
+    /// signer of the manifest governing `inner_path` (the root's `signers`,
+    /// or an include's, such as a moderator directory). Paths inside
+    /// `data/users/<dir>/` are left to [`Self::require_identity_for`].
+    /// Without this a page could replace the code or the root manifest of a
+    /// xite it does not own, including a merged xite reached through a
+    /// `merged-<type>/` path, and the node serves local files as they are.
+    pub(crate) async fn require_file_permission(
+        &self,
+        address: &str,
+        identity_xite: &str,
+        inner_path: &str,
+    ) -> Result<(), String> {
+        const FORBIDDEN: &str = "Forbidden, you can only modify your own files";
+        let inner_path = crate::page_path::canonical(inner_path)?;
+        if matches!(crate::page_path::user_folder(&inner_path), Some(Some(_)))
+            || self.xite_owned(address).await
+        {
+            return Ok(());
+        }
+        let Some(identity) = self.identity_for(identity_xite).await else {
+            // Under data/users/ the missing xID is the reason, as for a folder.
+            return Err(if crate::page_path::user_folder(&inner_path).is_some() {
+                epix_user::XID_REQUIRED.to_string()
+            } else {
+                FORBIDDEN.to_string()
+            });
+        };
+        let governing = self.content_inner_path(address, &inner_path).await;
+        let (storage, root, canonical) = {
+            let xites = self.xites.read().await;
+            let xite = xites.get(address).ok_or("unknown xite")?;
+            (
+                xite.storage.clone(),
+                xite.content.clone(),
+                canonical_address(xite.content.as_ref(), address),
+            )
+        };
+        let Ok(parsed) = Address::parse(canonical) else {
+            return Err(FORBIDDEN.into());
+        };
+        // The governing manifest, plus every manifest an include may declare
+        // between it and the file: a moderator writes the first file of an
+        // included directory before its content.json exists (EpixNet's
+        // getValidSigners resolved the rules for the path itself).
+        let governing_dir = governing
+            .strip_suffix("content.json")
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string();
+        let mut manifests = vec![governing.clone()];
+        let mut directory = inner_path.as_str();
+        while let Some((parent, _)) = directory.rsplit_once('/') {
+            directory = parent;
+            let below_governing = governing_dir.is_empty()
+                || directory == governing_dir
+                || directory.starts_with(&format!("{governing_dir}/"));
+            if !below_governing {
+                break;
+            }
+            manifests.push(format!("{directory}/content.json"));
+        }
+        let mut xite = Xite::new(parsed, storage);
+        xite.content = root;
+        let xid = identity.xid();
+        let is_signer = manifests.iter().any(|manifest| {
+            let content = xite
+                .storage
+                .read(manifest)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .or_else(|| xite.content.clone().filter(|_| manifest == "content.json"))
+                .unwrap_or_else(|| json!({}));
+            xite.valid_signers_for_content(manifest, &content, &epix_content::XidMap::default())
+                .iter()
+                .any(|signer| {
+                    signer.eq_ignore_ascii_case(&identity.auth_address)
+                        || signer.eq_ignore_ascii_case(&xid)
+                })
+        });
+        if is_signer {
+            Ok(())
+        } else {
+            Err(FORBIDDEN.into())
+        }
+    }
+
     // --- Identities (identityList / identitySelect / identitySetDefault /
     //     identityLinkStart / identityLinkComplete / identityRemove) ----------
 
@@ -15572,23 +16109,76 @@ impl AppState {
         self.identity_events.subscribe()
     }
 
-    /// The identity rows for a xite (`siteInfo.identities`).
-    pub async fn identity_rows(&self, xite: &str) -> Vec<Value> {
-        self.user.read().await.identity_list(xite)
+    /// Whether pages of `xite` may see every identity the node holds, not
+    /// only the one in effect for that xite. Every xID's
+    /// content is public on every hub, so showing a xite the whole list links
+    /// all of the user's personas, even on a xite browsed anonymously. Only
+    /// the identity manager (the xID xite), the mail client, and xites the
+    /// user granted ADMIN or the whole inbox (`CHANNELS`) see the full list:
+    /// each of them already acts across identities.
+    pub async fn xite_sees_all_identities(&self, xite: &str) -> bool {
+        if xite == XID_XITE_ADDRESS || xite == EPIX_MAIL_XITE_ADDRESS {
+            return true;
+        }
+        self.xite_permissions(xite)
+            .await
+            .iter()
+            .any(|p| p == "ADMIN" || p == "CHANNELS")
     }
 
-    /// `identityList`: the rows plus the xite's selection state.
+    /// The identity rows a page of `xite` may see: every linked identity for
+    /// a xite that [`Self::xite_sees_all_identities`], otherwise only the one
+    /// in effect for it (none when it is browsed anonymously), with no word
+    /// on which identity is the node-wide default.
+    fn visible_identity_rows(user: &User, xite: &str, all: bool) -> Vec<Value> {
+        let rows = user.identity_list(xite);
+        if all {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|row| row["selected"] == Value::Bool(true))
+            .map(|mut row| {
+                if let Value::Object(fields) = &mut row {
+                    fields.remove("default");
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// The identity rows for a xite (`siteInfo.identities`, the legacy cert
+    /// rows), filtered as [`Self::visible_identity_rows`].
+    pub async fn identity_rows(&self, xite: &str) -> Vec<Value> {
+        let all = self.xite_sees_all_identities(xite).await;
+        Self::visible_identity_rows(&*self.user.read().await, xite, all)
+    }
+
+    /// `identityList`: the rows plus the xite's selection state. A xite that
+    /// does not see every identity gets only its own row, and no default or
+    /// unlinked addresses.
     pub async fn identity_list_for(&self, xite: &str) -> Value {
+        let all = self.xite_sees_all_identities(xite).await;
+        self.identity_list_scoped(xite, all).await
+    }
+
+    /// [`Self::identity_list_for`] with the visibility decided by the caller:
+    /// the operator (admin socket) and the wrapper's own elevated requests see
+    /// every identity whatever xite they act for.
+    pub async fn identity_list_scoped(&self, xite: &str, all: bool) -> Value {
         let user = self.user.read().await;
         json!({
-            "identities": user.identity_list(xite),
+            "identities": Self::visible_identity_rows(&user, xite, all),
             "selected": user
                 .identity_for(xite)
                 .map(|i| Value::from(i.auth_address.clone()))
                 .unwrap_or(Value::Null),
-            "default": user.default_identity.clone().map(Value::from).unwrap_or(Value::Null),
+            "default": if all {
+                user.default_identity.clone().map(Value::from).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
             "scope": user.identity_scope(xite).as_str(),
-            "unlinked": user.unlinked_identity_addresses(),
+            "unlinked": if all { json!(user.unlinked_identity_addresses()) } else { json!([]) },
         })
     }
 
@@ -15667,6 +16257,15 @@ impl AppState {
             self.push_identity_changed(IdentityChangeScope::Default).await;
         }
         removed
+    }
+
+    /// Whether `address` is an identity address this node holds the key of:
+    /// a held identity, or a minted one not linked yet (`identityLinkStart`
+    /// hands those out before the chain link exists).
+    pub async fn holds_identity_address(&self, address: &str) -> bool {
+        let user = self.user.read().await;
+        user.identities().iter().any(|i| i.auth_address == address)
+            || user.identity_addresses().iter().any(|a| a == address)
     }
 
     /// Every xID name linked on chain to an address this user holds, as
@@ -18366,21 +18965,25 @@ impl AppState {
         let ours = self.connectable_peers(address, 10).await;
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
-        let have = self.pex_have_addrs(&ours).await;
-
         let mut learned: Vec<PeerAddr> = Vec::new();
         for peer in ours.iter().take(max_peers) {
+            let have = self.pex_have_addrs(&ours, peer).await;
             let Some(Ok(found)) =
-                self.edx_pex(peer.clone(), &canonical, need, have.clone()).await
+                self.edx_pex(peer.clone(), &canonical, need, have).await
             else {
                 continue;
             };
             self.set_peer_connected(address, peer, true).await;
-            for p in found {
-                // Same wire-form gate as the serving side: a peer's PEX
-                // answer is untrusted input, and an unpackable address
-                // would cost a full dial timeout every selection pass.
-                if !p.is_wellformed() || p.pack().is_none() {
+            // We asked for `need` peers: an honest answer is at most that
+            // plus the responder's own overlay addresses, whatever a frame
+            // could carry.
+            let from_lan = Self::is_lan_peer(peer);
+            for p in found.into_iter().take(need as usize + Self::PEX_SELF_ADDRS) {
+                // Same gate as the serving side: a peer's PEX answer is
+                // untrusted input, an unpackable address would cost a full
+                // dial timeout every selection pass, and a private one from
+                // a peer outside our LAN is a dial target it chose for us.
+                if !Self::gossip_addr_allowed(&p, from_lan) {
                     continue;
                 }
                 if known.insert(p.to_string()) {
@@ -18395,10 +18998,11 @@ impl AppState {
         count
     }
 
-    /// The addresses a PEX exchange offers the peer: the public ones we already
-    /// know, plus our own reachable overlay addresses so the peers we reach
-    /// add and gossip us (mirrors the server-side pex reply).
-    async fn pex_have_addrs(&self, ours: &[PeerAddr]) -> Vec<PeerAddr> {
+    /// The addresses a PEX exchange offers `target`: the public ones we already
+    /// know, plus our own reachable overlay address of the link's transport
+    /// class so the peers we reach add and gossip us (mirrors the server-side
+    /// pex reply).
+    async fn pex_have_addrs(&self, ours: &[PeerAddr], target: &PeerAddr) -> Vec<PeerAddr> {
         let mut have: Vec<PeerAddr> =
             ours.iter().filter(|p| !p.is_private()).cloned().collect();
         let fs_port = self.fileserver_port().await;
@@ -18415,7 +19019,11 @@ impl AppState {
                 have.push(p);
             }
         }
-        have
+        let known = ours.iter().filter(|p| !p.is_private()).count();
+        let (known_peers, own) = have.split_at(known);
+        let mut out = known_peers.to_vec();
+        out.extend(own.iter().filter(|p| epix_core::self_addr_fits_link(p, target)).cloned());
+        out
     }
 
     /// Live connection stats (`connection`, `connection_in`, `connection_onion`,
@@ -18517,9 +19125,9 @@ impl AppState {
     /// HTML body; the route wraps it in the shared page shell.
     pub async fn stats_html(&self) -> String {
         use std::fmt::Write;
-        let esc = |s: &str| {
-            s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-        };
+        // Quotes too: peer-sent strings (the xite names a remote peer asked
+        // about) land in quoted attributes below, not only in element text.
+        let esc = html_escape;
         // `tor_enabled` is only true once routing is live ("OK"/"Always"); it is
         // false during "Bootstrapping" and "Failed" too. Report those transient
         // states verbatim instead of collapsing them to "off", so a Tor that is
@@ -19307,6 +19915,12 @@ impl AppState {
     /// Whether an on-demand clone is currently downloading this xite's files.
     pub fn is_cloning(&self, address: &str) -> bool {
         self.clones_in_flight.lock().unwrap().contains(address)
+    }
+
+    /// Whether an `ensure_xite` attempt keyed `key` is running, from its first
+    /// step (before the resolver registers the xite or starts downloading).
+    pub fn clone_attempt_running(&self, key: &str) -> bool {
+        self.clone_attempts.lock().unwrap().contains_key(key)
     }
 
     /// How long a removal waits for the clone attempts of the registration it
@@ -23076,6 +23690,14 @@ impl AppState {
             self.load_content_from_disk(&key0).await;
             return true;
         }
+        // ContentFilter: a blocked xite is never added or downloaded, by any
+        // caller, the operator included (`siteblockIgnoreAddSite` unblocks it
+        // first). A name is checked again on its resolved address by the
+        // resolver before it clones.
+        if self.siteblock_reason(&key0).await.is_some() {
+            self.log("INFO", format!("Not cloning {key0}: it is blocked")).await;
+            return false;
+        }
         // NoNewSites (unless an operator forces it): the xite set is locked, but
         // an xID must still RESOLVE and a xite already on this node must still
         // serve and resume/update. Only a brand-new xite (one we do not already
@@ -24091,7 +24713,8 @@ impl AppState {
         let raw = serde_json::from_slice::<Value>(&bytes)
             .map_err(|error| format!("merge database input is not JSON ({full}): {error}"))?;
         let empty = epix_content::make_container(Vec::new());
-        Ok(epix_content::merge_orset(&empty, &raw, &signers, now))
+        let context = epix_content::RecordContext::of(canonical, full, contents.get("content.json"));
+        Ok(epix_content::merge_orset(&empty, &raw, &signers, now, &context))
     }
 
     fn immutable_db_value(entry: &Value, source: &DbInputSource<'_>) -> Result<Value, String> {
@@ -26250,6 +26873,8 @@ impl AppState {
         staged
             .stage_content_limited(signed, self.size_limit_bytes(address).await)
             .map_err(|error| error.to_string())?;
+        self.check_root_download_size(address, staged.content.as_ref(), signed.len())
+            .await?;
         let guard = self
             .acquire_manifest_guard(&canonical, "content.json")
             .await?;
@@ -26458,6 +27083,18 @@ impl AppState {
                 canonical_address(xite.content.as_ref(), address),
             )
         };
+        // A root draft is adopted as the managed manifest below, and its
+        // `address` is what permission grants, the registry and the verified
+        // index are keyed by. A draft naming another xite would make this one
+        // inherit that xite's later grants, so it must keep its own address.
+        if inner_path == "content.json" {
+            let claimed = serde_json::from_slice::<Value>(bytes).ok().and_then(|draft| {
+                draft.get("address").and_then(Value::as_str).map(str::to_string)
+            });
+            if claimed.is_some_and(|claimed| claimed != canonical) {
+                return Err(format!("content.json must keep the address {canonical}"));
+            }
+        }
         let governing = self.content_inner_path(address, inner_path).await;
         let manifest_guard = self.acquire_manifest_mutex(&canonical, &governing).await?;
         let tree = self.tree_mutation_lock(&canonical).lock_owned().await;
@@ -27122,9 +27759,6 @@ impl AppState {
         bytes: &[u8],
         max_size: Option<u64>,
     ) -> Result<Option<Vec<u8>>, String> {
-        let Ok((verified, _)) = Self::verify_merge_copy(bytes, signers) else {
-            return Ok(None);
-        };
         let (storage, canonical) = {
             let xites = self.xites.read().await;
             let xite = xites.get(address).ok_or("unknown xite")?;
@@ -27133,11 +27767,20 @@ impl AppState {
                 canonical_address(xite.content.as_ref(), address),
             )
         };
+        let context = self.record_context(&canonical, inner_path).await;
+        let Ok((verified, _)) = Self::verify_merge_copy(bytes, signers, &context) else {
+            return Ok(None);
+        };
         let merge_lock = self.merge_path_lock(&canonical, inner_path);
         let _guard = merge_lock.lock().await;
         let (_, existing) = Self::read_existing_merge_file(&storage, inner_path)?;
-        let merged =
-            epix_content::merge_orset(&existing, &verified, signers, epix_core::now_ms());
+        let merged = epix_content::merge_orset(
+            &existing,
+            &verified,
+            signers,
+            epix_core::now_ms(),
+            &context,
+        );
         Self::encode_merge_with_limit(inner_path, &merged, max_size)?;
         serde_json::to_vec(&verified).map(Some).map_err(|e| e.to_string())
     }
@@ -27323,15 +27966,16 @@ impl AppState {
         let mut relay = HashMap::new();
         for relative in declared {
             let delta = payload.merge_deltas.get(&relative);
+            let full = Self::child_merge_full_path(commit.inner_path, &relative);
+            let context = self.record_context(commit.canonical, &full).await;
             let verified = match delta {
-                Some(delta) => Self::verify_merge_copy(delta, commit.signers)
+                Some(delta) => Self::verify_merge_copy(delta, commit.signers, &context)
                     .map_err(|error| {
                         format!("Staged merge delta for {relative} became invalid: {error}")
                     })?
                     .0,
                 None => epix_content::make_container(Vec::new()),
             };
-            let full = Self::child_merge_full_path(commit.inner_path, &relative);
             let aliases_manifest = Path::new(&full)
                 .file_name()
                 .and_then(std::ffi::OsStr::to_str)
@@ -27355,7 +27999,7 @@ impl AppState {
                 &epix_content::make_container(Vec::new()),
                 &existing,
                 commit.signers,
-                epix_core::now_ms(),
+                epix_core::now_ms(), &context,
             );
             let existing_signatures: std::collections::HashSet<String> =
                 epix_content::records_of(&verified_existing)
@@ -27377,7 +28021,7 @@ impl AppState {
                 &verified_existing,
                 &verified,
                 commit.signers,
-                epix_core::now_ms(),
+                epix_core::now_ms(), &context,
             );
             let out = Self::encode_merge_with_limit(&full, &merged, max_size)?;
             if merged != existing {
@@ -27418,7 +28062,19 @@ impl AppState {
     /// "nothing here yet" answer). THE single definition of the signed-CRDT
     /// envelope rule: staging, inline apply, and the anti-entropy copies all
     /// pass through here.
-    fn verify_merge_copy(bytes: &[u8], signers: &[String]) -> Result<(Value, usize), String> {
+    /// The record context of merge file `inner_path` of hub `canonical`:
+    /// what a record's signed `ctx` must name, and whether the hub's
+    /// owner-signed root requires it.
+    async fn record_context(&self, canonical: &str, inner_path: &str) -> epix_content::RecordContext {
+        let root = self.content(canonical).await;
+        epix_content::RecordContext::of(canonical, inner_path, root.as_ref())
+    }
+
+    fn verify_merge_copy(
+        bytes: &[u8],
+        signers: &[String],
+        context: &epix_content::RecordContext,
+    ) -> Result<(Value, usize), String> {
         let incoming: Value = serde_json::from_slice(bytes)
             .map_err(|_| "served unparsable bytes".to_string())?;
         let incoming_count = epix_content::records_of(&incoming).len();
@@ -27427,6 +28083,7 @@ impl AppState {
             &incoming,
             signers,
             epix_core::now_ms(),
+            context,
         );
         let verified_count = epix_content::records_of(&verified).len();
         let canonical_empty = incoming_count == 0
@@ -27447,8 +28104,9 @@ impl AppState {
         inner_path: &str,
         signers: &[String],
     ) -> (epix_worker::PeerOutcome, String, Option<Value>) {
+        let context = self.record_context(canonical, inner_path).await;
         match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
-            Some(Ok(Some(bytes))) => match Self::verify_merge_copy(&bytes, signers) {
+            Some(Ok(Some(bytes))) => match Self::verify_merge_copy(&bytes, signers, &context) {
                 Ok((verified, count)) => (
                     epix_worker::PeerOutcome::FileOk,
                     format!("served {count} verified record(s)"),
@@ -27478,6 +28136,7 @@ impl AppState {
         union_from: usize,
         mut merged: Value,
     ) -> (Value, usize, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
+        let context = self.record_context(canonical, inner_path).await;
         let union_from = union_from.max(1);
         let trace = std::env::var("EPIX_MERGE_TRACE").map_or(false, |v| !v.is_empty() && v != "0");
         let mut served = 0usize;
@@ -27494,7 +28153,7 @@ impl AppState {
                     &merged,
                     &verified,
                     signers,
-                    epix_core::now_ms());
+                    epix_core::now_ms(), &context);
                 served += 1;
             }
             if trace {
@@ -27522,7 +28181,8 @@ impl AppState {
         transaction: &ManifestTransaction,
     ) -> Result<Option<MergeRecordsResult>, String> {
         let authority = self.verified_merge_authority(address, inner_path).await?;
-        if Self::verify_merge_copy(bytes, &authority.signers).is_err() {
+        let context = self.record_context(&authority.canonical, inner_path).await;
+        if Self::verify_merge_copy(bytes, &authority.signers, &context).is_err() {
             return Ok(None);
         }
         let (storage, canonical) = {
@@ -27549,7 +28209,7 @@ impl AppState {
             return Err("governing manifest changed before merge".into());
         }
         let (signers, max_size) = self.verify_merge_authority_locked(&authority, inner_path)?;
-        let Ok((verified, _)) = Self::verify_merge_copy(bytes, &signers) else {
+        let Ok((verified, _)) = Self::verify_merge_copy(bytes, &signers, &context) else {
             return Ok(None);
         };
         let merge_lock = self.merge_path_lock(&canonical, inner_path);
@@ -27562,7 +28222,7 @@ impl AppState {
             &epix_content::make_container(Vec::new()),
             &existing,
             &signers,
-            epix_core::now_ms(),
+            epix_core::now_ms(), &context,
         );
         let existing_records = epix_content::records_of(&verified_existing);
         let before = existing_records.len();
@@ -27588,7 +28248,7 @@ impl AppState {
             &existing,
             &verified,
             &signers,
-            epix_core::now_ms(),
+            epix_core::now_ms(), &context,
         );
         let after = epix_content::records_of(&merged).len();
         let changed = merged != existing;
@@ -27731,6 +28391,7 @@ impl AppState {
             (e.storage.clone(), canonical_address(e.content.as_ref(), address),
             )
         };
+        let context = self.record_context(&canonical, inner_path).await;
         let authority = match self.verified_merge_authority(address, inner_path).await {
             Ok(authority)
                 if authority.canonical == canonical
@@ -27819,7 +28480,7 @@ impl AppState {
             &epix_content::make_container(Vec::new()),
             &fetched,
             &signers,
-            epix_core::now_ms(),
+            epix_core::now_ms(), &context,
         );
         if !epix_content::records_of(&fetched).is_empty()
             && epix_content::records_of(&verified_fetched).is_empty()
@@ -27842,7 +28503,7 @@ impl AppState {
             &existing,
             &verified_fetched,
             &signers,
-            epix_core::now_ms(),
+            epix_core::now_ms(), &context,
         );
         let out = match Self::encode_merge_with_limit(inner_path, &merged, max_size) {
             Ok(out) => out,
@@ -29469,6 +30130,7 @@ impl AppState {
             let Ok(current) = serde_json::from_slice::<Value>(&current_bytes) else {
                 continue;
             };
+            let context = self.record_context(&canonical, &full).await;
             let old_path = format!("{full}-old");
             let old = match storage
                 .read(&old_path)
@@ -29489,13 +30151,13 @@ impl AppState {
                 &epix_content::make_container(Vec::new()),
                 &old,
                 &signers,
-                epix_core::now_ms(),
+                epix_core::now_ms(), &context,
             );
             let verified_current = epix_content::merge_orset(
                 &epix_content::make_container(Vec::new()),
                 &current,
                 &signers,
-                epix_core::now_ms(),
+                epix_core::now_ms(), &context,
             );
             let old_signatures: std::collections::HashSet<String> = epix_content::records_of(&verified_old)
                 .into_iter()
@@ -30552,6 +31214,35 @@ impl AppState {
             progress))
     }
 
+    /// What a pushed manifest is measured against: whether the xite was
+    /// voluntarily downloaded, the version to beat (the root's in-memory
+    /// clock, or - for an include / user content.json - the on-disk child's
+    /// own `modified`), and the xite's storage.
+    async fn inbound_update_baseline(
+        &self,
+        key: &str,
+        inner_path: &str,
+        is_root: bool,
+    ) -> Result<(bool, f64, XiteStorage), String> {
+        let xites = self.xites.read().await;
+        let x = xites.get(key).ok_or("Unknown xite")?;
+        let current = if is_root {
+            x.content
+                .as_ref()
+                .and_then(|c| c.get("modified"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        } else {
+            x.storage
+                .read(inner_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|c| c.get("modified").and_then(|v| v.as_f64()))
+                .unwrap_or(0.0)
+        };
+        Ok((x.settings.downloaded.is_some(), current, x.storage.clone()))
+    }
+
     /// Handle a peer pushing us a new `content.json` (the inbound `update` wire
     /// command - the receive half of the publish round-trip). Mirrors EpixNet's
     /// `FileRequest.actionUpdate`: reject unknown/not-downloaded xites, skip
@@ -30577,12 +31268,21 @@ impl AppState {
     ) -> Result<InboundUpdate, String> {
         // A xite may be served under aliases (raw address + `.epix` name); an
         // update applies to every key sharing the pushed canonical address.
+        // An entry served under an ADDRESS is this xite only when its content
+        // names that same address: a content.json naming another address is a
+        // local working copy (copied, not re-signed yet), and the pushed
+        // bytes, verified for the address it names, must never land in it.
         let mut keys: Vec<String> = {
             let xites = self.xites.read().await;
             xites
                 .iter()
                 .filter(|(k, x)| {
-                    k.as_str() == xite || canonical_address(x.content.as_ref(), k) == xite
+                    let canonical = canonical_address(x.content.as_ref(), k);
+                    if epix_crypt::is_valid_address(k) {
+                        k.as_str() == xite && canonical == xite
+                    } else {
+                        k.as_str() == xite || canonical == xite
+                    }
                 })
                 .map(|(k, _)| k.clone())
                 .collect()
@@ -30613,7 +31313,10 @@ impl AppState {
             keys.swap(0, pos);
         }
         let key = keys[0].clone();
-        let update_guard = if payload.defer_required_fetch {
+        // Whoever pushed this declared these addresses for itself, and
+        // nothing about the push is verified yet.
+        let sender_peers = self.screen_declared_peers(&keys, sender_peers).await;
+        let mut update_guard = if payload.defer_required_fetch {
             // A clone's level apply must not queue behind a push that is mid
             // inline-fetch for this same child: whoever holds the guard is
             // already landing it, and the pending-relay machinery (or the
@@ -30630,30 +31333,28 @@ impl AppState {
         } else {
             self.acquire_manifest_guard(&lock_address, inner_path).await?
         };
-        // Only accept pushes for xites we voluntarily downloaded. The version
-        // to beat is the root's in-memory clock, or - for an include / user
-        // content.json - the on-disk child's own `modified`.
-        let (downloaded, current_modified, storage) = {
-            let xites = self.xites.read().await;
-            let x = xites.get(&key).ok_or("Unknown xite")?;
-            let current = if is_root {
-                x.content
-                    .as_ref()
-                    .and_then(|c| c.get("modified"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0)
-            } else {
-                x.storage
-                    .read(inner_path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .and_then(|c| c.get("modified").and_then(|v| v.as_f64()))
-                    .unwrap_or(0.0)
-            };
-            (x.settings.downloaded.is_some(), current, x.storage.clone())
-        };
+        // Only accept pushes for xites we voluntarily downloaded.
+        let (downloaded, mut current_modified, mut storage) =
+            self.inbound_update_baseline(&key, inner_path, is_root).await?;
         if !downloaded {
             return Err("Xite not yet downloaded".into());
+        }
+        // The same rule as resync: a stored content.json that does not verify
+        // for this address (authored or edited here and not signed yet) is a
+        // local working copy, authoritative locally and never downloaded over.
+        if storage.exists("content.json") {
+            let probe_storage = storage.clone();
+            let probe_address = lock_address.clone();
+            let verifies = tokio::task::spawn_blocking(move || {
+                Address::parse(probe_address).is_ok_and(|address| {
+                    Xite::new(address, probe_storage).load_content().unwrap_or(false)
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !verifies {
+                return Err("local content.json does not verify for this address".into());
+            }
         }
         payload.validate_disjoint_paths()?;
         if !payload.merge_objects.is_empty() && !payload.require_merge_delivery {
@@ -30723,6 +31424,30 @@ impl AppState {
         let bytes = match body.filter(|b| !b.is_empty()) {
             Some(b) => b,
             None => {
+                // Nothing in a body-less push is verified: there is no
+                // signature to check yet, the version is only a claim and
+                // the addresses are the pusher's own. So the fetch-back runs
+                // WITHOUT the manifest guard. Held across it, ~100 unsigned
+                // bytes pinned the node-wide activation gate (no xite could
+                // be added or removed, and with a writer waiting no file
+                // written or signed anywhere) and this manifest's lock (real
+                // updates queued behind it) for as long as the named
+                // addresses took to time out. The guard is taken again once
+                // there are bytes to verify, and the version to beat re-read.
+                if modified_hint.is_some_and(|hint| {
+                    !hint.is_finite() || hint > (now_secs() as f64) + 60.0 * 60.0 * 24.0
+                }) {
+                    return Err(format!(
+                        "File {inner_path} invalid: Modify timestamp is in the far future!"
+                    ));
+                }
+                let Ok(refetch_slot) = self.bodyless_refetches.clone().try_acquire_owned() else {
+                    return Err(format!(
+                        "{}Too many body-less updates are being fetched back",
+                        epix_edx::server::RETRYABLE_UPDATE_PREFIX
+                    ));
+                };
+                drop(update_guard);
                 // Fetch the signed content.json back from the sender over EDX
                 // GetSigned. The sender may be an onion/i2p peer: use its dial
                 // deadline, not a flat clearnet one.
@@ -30740,9 +31465,19 @@ impl AppState {
                 // the push carries the publisher's own dialable addresses, so
                 // try those before losing the update. First success wins.
                 if fetched.is_none() {
-                    for sp in sender_peers.iter().take(PUSH_REFETCH_PEERS) {
-                        if sender.as_ref() == Some(sp) {
+                    let networks = self.dialable_networks().await;
+                    for (i, sp) in sender_peers.iter().take(PUSH_REFETCH_PEERS).enumerate() {
+                        if sender.as_ref() == Some(sp) || sender_peers[..i].contains(sp) {
                             continue; // already tried above
+                        }
+                        // The same gates as `preferred_update_peers`, so a
+                        // push naming our own address, or a network we
+                        // cannot dial, costs no dial at all.
+                        if !networks.can_dial(sp)
+                            || !epix_peer::Peer::new(sp.clone(), 0).is_connectable()
+                            || self.is_own_peer(sp).await
+                        {
+                            continue;
                         }
                         fetched = self.fetch_signed_from(sp, &lock_address, inner_path).await;
                         if fetched.is_some() {
@@ -30750,7 +31485,17 @@ impl AppState {
                         }
                     }
                 }
-                fetched.ok_or("File invalid update: Can't download updated file")?
+                drop(refetch_slot);
+                let fetched = fetched.ok_or("File invalid update: Can't download updated file")?;
+                update_guard = self.acquire_manifest_guard(&lock_address, inner_path).await?;
+                let (downloaded, modified, fresh_storage) =
+                    self.inbound_update_baseline(&key, inner_path, is_root).await?;
+                if !downloaded {
+                    return Err("Xite not yet downloaded".into());
+                }
+                current_modified = modified;
+                storage = fresh_storage;
+                fetched
             }
         };
 
@@ -30852,6 +31597,13 @@ impl AppState {
             if let Err(e) = xite.stage_content_limited(&bytes, limit) {
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(format!("File {inner_path} invalid: {e}"));
+            }
+            if let Err(e) = self
+                .check_root_download_size(&key, xite.content.as_ref(), bytes.len())
+                .await
+            {
+                self.updates_in_flight.lock().unwrap().remove(&uri);
+                return Err(e);
             }
         } else {
             // An include / user content.json: verify only against the exact
@@ -31526,7 +32278,12 @@ impl AppState {
                 return None;
             }
             let bytes = self.xites.read().await.get(address)?.storage.read(&archive).ok()?;
-            return read_from_archive(&archive, &bytes, &within);
+            // Inflating is CPU work bounded by FILEPACK_MAX_* below; keep it
+            // off the async workers.
+            return tokio::task::spawn_blocking(move || read_from_archive(&archive, &bytes, &within))
+                .await
+                .ok()
+                .flatten();
         }
         let xites = self.xites.read().await;
         xites.get(address)?.storage.read(inner_path).ok()
@@ -31807,6 +32564,35 @@ impl AppState {
         mb.saturating_mul(1024 * 1024)
     }
 
+    /// Refuse a root fetched from peers whose manifest plus declared required
+    /// files exceed the xite's size limit, before any of those files is
+    /// fetched (the limit used to bound only the content.json text). The
+    /// declared size is recorded in `settings.size` so the wrapper's existing
+    /// "Xite is larger than allowed / Set limit" prompt offers the right
+    /// limit; once raised, the next sync downloads it.
+    async fn check_root_download_size(
+        &self,
+        key: &str,
+        content: Option<&Value>,
+        raw_len: usize,
+    ) -> Result<(), String> {
+        let Some(content) = content else {
+            return Err("Root content.json was not staged".into());
+        };
+        let raw_len = i64::try_from(raw_len).map_err(|_| "Content too large".to_string())?;
+        let declared = epix_content::verify::root_download_size(content, raw_len)
+            .map_err(|error| error.to_string())?;
+        let limit = self.size_limit_bytes(key).await;
+        if declared <= limit {
+            return Ok(());
+        }
+        if let Some(xite) = self.xites.write().await.get_mut(key) {
+            xite.settings.size = declared;
+        }
+        self.push_xite_info(key).await;
+        Err(format!("Content too large {declared} B > {limit} B, aborting task..."))
+    }
+
     /// Pause/resume a xite (`sitePause`/`siteResume`). A paused xite is skipped
     /// by the re-sync loop. Returns false if the xite isn't served here.
     pub async fn set_serving(&self, address: &str, serving: bool) -> bool {
@@ -31890,6 +32676,50 @@ impl AppState {
         address: &str,
     ) -> Option<serde_json::Map<String, Value>> {
         self.xites.read().await.get(address).map(|x| x.settings.optional_help.clone())
+    }
+
+    /// Whether the user declined a page's request to help distribute
+    /// `directory` of `address`.
+    pub async fn optional_help_declined(&self, address: &str, directory: &str) -> bool {
+        self.xites
+            .read()
+            .await
+            .get(address)
+            .is_some_and(|x| x.settings.optional_help_declined.iter().any(|d| d == directory))
+    }
+
+    /// Remember (`declined`) or forget the user's "no" to helping distribute
+    /// `directory` of `address`, persisted with the xite's settings. At most
+    /// 256 directories are remembered per xite; the oldest go first.
+    pub async fn set_optional_help_declined(&self, address: &str, directory: &str, declined: bool) {
+        let changed = {
+            let mut xites = self.xites.write().await;
+            let Some(x) = xites.get_mut(address) else { return };
+            let list = &mut x.settings.optional_help_declined;
+            let had = list.iter().any(|d| d == directory);
+            if declined && !had {
+                list.push(directory.to_string());
+                if list.len() > 256 {
+                    list.remove(0);
+                }
+            } else if !declined && had {
+                list.retain(|d| d != directory);
+            }
+            declined != had
+        };
+        if changed {
+            self.persist_xites().await;
+        }
+    }
+
+    /// The user directory (`data/users/<xid>`) of the identity in effect for
+    /// `xite`, if any: the folder of files the user authored there.
+    pub async fn own_user_directory(&self, xite: &str) -> Option<String> {
+        self.user
+            .read()
+            .await
+            .identity_for(xite)
+            .map(|identity| format!("data/users/{}", identity.xid()))
     }
 
     /// Stop helping distribute a directory (`optionalHelpRemove`). Returns
@@ -34662,10 +35492,12 @@ impl AppState {
     }
 
     /// `siteInfo`'s identity fields for a page of `identity_xite`, null
-    /// everywhere when it is browsed anonymously. The full identity list rides
-    /// along so pickers render without a round trip; `identity_scope` says
+    /// everywhere when it is browsed anonymously. The identity rows ride along
+    /// (only the one in effect, unless the xite sees every identity, see
+    /// [`Self::visible_identity_rows`]); `identity_scope` says
     /// whether the xite inherits the default.
     async fn site_info_identity(&self, identity_xite: &str) -> [(&'static str, Value); 5] {
+        let all = self.xite_sees_all_identities(identity_xite).await;
         let user = self.user.read().await;
         let identity = user.identity_for(identity_xite);
         [
@@ -34689,7 +35521,7 @@ impl AppState {
             ),
             (
                 "identities",
-                Value::Array(user.identity_list(identity_xite)),
+                Value::Array(Self::visible_identity_rows(&user, identity_xite, all)),
             ),
             (
                 "identity_scope",
@@ -35106,14 +35938,13 @@ impl AppState {
         self.allowed_ws_origins.lock().unwrap().contains(host)
     }
 
-    /// Whether a WebSocket `Origin` host is allowed: same as the request host,
-    /// loopback, or a previously-served wrapper host.
+    /// Whether a WebSocket `Origin` host is allowed: same as the request host
+    /// (port included) or a previously-served wrapper host. Another loopback
+    /// port is another origin: a dev server, a notebook or a local gateway
+    /// there is not the node's UI, and its script must not drive the node's
+    /// command API.
     pub fn is_ws_origin_allowed(&self, origin_host: &str, request_host: &str) -> bool {
         if origin_host.is_empty() || origin_host.eq_ignore_ascii_case(request_host) {
-            return true;
-        }
-        let host_only = origin_host.split(':').next().unwrap_or(origin_host);
-        if host_only == "127.0.0.1" || host_only == "localhost" || host_only == "[::1]" {
             return true;
         }
         self.allowed_ws_origins.lock().unwrap().contains(&origin_host.to_ascii_lowercase())
@@ -35533,9 +36364,28 @@ fn split_archive_path(inner_path: &str) -> Option<(String, String)> {
     None
 }
 
-/// Read `within` out of an in-memory `.zip` or `.tar.gz` archive.
+/// The largest FilePack entry served, inflated. The entry is held in memory
+/// whole, and an archive is author-controlled: a few bytes of zip, gzip or a
+/// GNU sparse tar header can claim gigabytes, so the claimed and the actual
+/// inflated size are both checked against this.
+const FILEPACK_MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How much of a `.tar.gz` stream is inflated looking for an entry, so a pack
+/// of large decoy entries before the requested one cannot burn unbounded CPU.
+const FILEPACK_MAX_SCAN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Read `within` out of an in-memory `.zip` or `.tar.gz` archive. `None` when
+/// it is missing, damaged, or inflates past [`FILEPACK_MAX_ENTRY_BYTES`].
 fn read_from_archive(archive_path: &str, bytes: &[u8], within: &str) -> Option<Vec<u8>> {
     use std::io::Read;
+    let read_capped = |declared: u64, reader: &mut dyn Read| -> Option<Vec<u8>> {
+        if declared > FILEPACK_MAX_ENTRY_BYTES {
+            return None;
+        }
+        let mut out = Vec::new();
+        reader.take(FILEPACK_MAX_ENTRY_BYTES + 1).read_to_end(&mut out).ok()?;
+        (out.len() as u64 <= FILEPACK_MAX_ENTRY_BYTES).then_some(out)
+    };
     if archive_path.ends_with(".zip") {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
         // ZIP 9.0 indexed raw filename bytes only, so a decoded CP437 name
@@ -35547,20 +36397,17 @@ fn read_from_archive(archive_path: &str, bytes: &[u8], within: &str) -> Option<V
             })
         })?;
         let mut file = zip.by_index(index).ok()?;
-        let mut out = Vec::new();
-        file.read_to_end(&mut out).ok()?;
-        Some(out)
+        read_capped(file.size(), &mut file)
     } else {
         // .tar.gz
-        let gz = flate2::read::GzDecoder::new(bytes);
+        let gz = flate2::read::GzDecoder::new(bytes).take(FILEPACK_MAX_SCAN_BYTES);
         let mut tar = tar::Archive::new(gz);
         for entry in tar.entries().ok()? {
             let mut entry = entry.ok()?;
             let path = entry.path().ok()?;
             if path.to_string_lossy() == within {
-                let mut out = Vec::new();
-                entry.read_to_end(&mut out).ok()?;
-                return Some(out);
+                // `size()` is the expanded size for a GNU sparse entry.
+                return read_capped(entry.size(), &mut entry);
             }
         }
         None
@@ -36160,6 +37007,22 @@ mod tests {
     include!("state/merger_index_tests.rs");
     include!("state/merger_cache_tests.rs");
 
+    /// The xID xite asks for an identity's RLN commitment before the chain
+    /// link exists, so a minted address not linked yet counts as held.
+    #[tokio::test]
+    async fn a_minted_identity_address_is_held_before_its_link() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let linked = state.test_support_link_identity("heldlinked").await;
+        let minted = state
+            .change_sidebar_user(|user| user.generate_new_identity_address().map(|(address, _)| address))
+            .await
+            .unwrap();
+        assert!(state.holds_identity_address(&linked).await);
+        assert!(state.holds_identity_address(&minted).await);
+        assert!(!state.holds_identity_address("epix1u27mu9nrs562fl6c6wdee4vgqs8xhjgcwlcr4v").await);
+    }
+
     /// A child manifest's required files leave out what the node never
     /// stores, judged by the whole path: a child in `repo/.hg/` names its
     /// hgrc without the folder.
@@ -36571,8 +37434,8 @@ mod tests {
                 h
             })
             .collect();
-        let onion = "a".repeat(56);
-        let req = AnnounceReq {
+        let (key, onion) = test_onion(1);
+        let mut req = AnnounceReq {
             hashes: hashes.clone(),
             port: 26959,
             need_types: vec!["onion".into()],
@@ -36586,9 +37449,16 @@ mod tests {
         // 200 hashes in one small request would build a reply that cannot be
         // framed; only the cap is answered.
         assert_eq!(resp.peers.len(), AppState::ANNOUNCE_HASH_CAP);
-        // Only the well-formed onion was stored, under each named hash - the
-        // junk claim never entered the db.
-        assert_eq!(state.tracker_stats().await, (hashes.len(), hashes.len()));
+        // The onion is not registered until proven: the reply challenges.
+        assert_eq!(state.tracker_stats().await, (0, 0));
+        assert!(!resp.onion_sign_this.is_empty());
+        sign_announce(&mut req, &resp.onion_sign_this, &key);
+        state.announce_serve(&req, &announcer).await;
+        // Only the well-formed, proven onion was stored, under each answered
+        // hash (registration is capped like the reply) - the junk claim never
+        // entered the db.
+        let cap = AppState::ANNOUNCE_HASH_CAP;
+        assert_eq!(state.tracker_stats().await, (cap, cap));
 
         // And it is what we hand back to the next requester.
         let ask = AnnounceReq {
@@ -36600,6 +37470,163 @@ mod tests {
         let other = PeerAddr::parse("9.9.9.9:2222").unwrap();
         let resp = state.announce_serve(&ask, &other).await;
         assert_eq!(resp.peers[0].unpack(), vec![PeerAddr::Onion { host: onion, port: 26959 }]);
+    }
+
+    /// A v3 onion identity for tests: the signing key and its host.
+    fn test_onion(seed: u8) -> (ed25519_dalek::SigningKey, String) {
+        use sha3::Digest as _;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let public = key.verifying_key().to_bytes();
+        let mut hasher = sha3::Sha3_256::new();
+        hasher.update(b".onion checksum");
+        hasher.update(public);
+        hasher.update([3u8]);
+        let checksum = hasher.finalize();
+        let mut packed = public.to_vec();
+        packed.extend_from_slice(&checksum[..2]);
+        packed.push(3);
+        packed.extend_from_slice(&0u16.to_le_bytes());
+        let host = match PeerAddr::unpack_onion(&packed) {
+            Some(PeerAddr::Onion { host, .. }) => host,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(AppState::onion_v3_key(&host), Some(public), "{host}");
+        (key, host)
+    }
+
+    fn sign_announce(
+        req: &mut epix_discovery::tracker_pc::AnnounceReq,
+        nonce: &str,
+        key: &ed25519_dalek::SigningKey,
+    ) {
+        use ed25519_dalek::Signer as _;
+        req.onion_sign_this = nonce.to_string();
+        req.onion_signs = vec![(
+            key.verifying_key().to_bytes().to_vec(),
+            key.sign(nonce.as_bytes()).to_bytes().to_vec(),
+        )];
+    }
+
+    /// An onion row needs
+    /// proof of the onion's identity key over this tracker's nonce. A forged,
+    /// mismatched or stale proof registers nothing; one source can register
+    /// only a few distinct overlay addresses per window, so fake claims can
+    /// neither fill the table nor eclipse a xite's bucket from one place.
+    #[tokio::test]
+    async fn onion_rows_need_proof_and_a_source_budget() {
+        use epix_discovery::tracker_pc::AnnounceReq;
+        let state = AppState::new("hardening-proof");
+        let from = PeerAddr::parse("203.0.113.9:1").unwrap();
+        let announce = |host: &str, hash: u8| AnnounceReq {
+            hashes: vec![[hash; 32]],
+            onions: vec![host.to_string()],
+            add: vec!["onion".into()],
+            port: 1,
+            ..Default::default()
+        };
+        let (key, host) = test_onion(7);
+        let (other_key, _) = test_onion(8);
+        let nonce = state.announce_serve(&announce(&host, 1), &from).await.onion_sign_this;
+        let mut attempts = Vec::new();
+        // Unsigned, signed by another key, signed over another nonce, a nonce
+        // this tracker never issued, and an unprovable v2 host.
+        attempts.push(("unsigned", announce(&host, 1)));
+        let mut req = announce(&host, 1);
+        sign_announce(&mut req, &nonce, &other_key);
+        attempts.push(("another key", req));
+        let mut req = announce(&host, 1);
+        sign_announce(&mut req, &nonce, &key);
+        req.onion_sign_this = format!("{nonce}x");
+        attempts.push(("signature over another nonce", req));
+        let mut req = announce(&host, 1);
+        let never_issued = format!("0.{}", random_hex(16));
+        sign_announce(&mut req, &never_issued, &key);
+        attempts.push(("forged nonce", req));
+        let mut req = announce("abcdefghij234567", 1);
+        sign_announce(&mut req, &nonce, &key);
+        attempts.push(("v2 host", req));
+        for (label, req) in attempts {
+            state.announce_serve(&req, &from).await;
+            assert_eq!(state.tracker_stats().await, (0, 0), "{label} registered an onion");
+        }
+        // The real proof registers it.
+        let mut req = announce(&host, 1);
+        sign_announce(&mut req, &nonce, &key);
+        assert!(state.announce_serve(&req, &from).await.onion_sign_this.is_empty());
+        assert_eq!(state.tracker_stats().await, (1, 1));
+
+        // The source budget: SOURCE_CLAIM_BUDGET distinct addresses per /24.
+        for seed in 20..(20 + AppState::SOURCE_CLAIM_BUDGET as u8 + 12) {
+            let (key, host) = test_onion(seed);
+            let mut req = announce(&host, 2);
+            sign_announce(&mut req, &nonce, &key);
+            state.announce_serve(&req, &from).await;
+        }
+        let rows = state.tracker_stats().await.1;
+        eprintln!("{} proven onions from one /24 -> {rows} rows (budget {})", AppState::SOURCE_CLAIM_BUDGET + 13, AppState::SOURCE_CLAIM_BUDGET);
+        assert_eq!(rows, AppState::SOURCE_CLAIM_BUDGET);
+        // Another network still registers.
+        let (key, host) = test_onion(250);
+        let mut req = announce(&host, 2);
+        sign_announce(&mut req, &nonce, &key);
+        state.announce_serve(&req, &PeerAddr::parse("198.51.100.4:1").unwrap()).await;
+        assert_eq!(state.tracker_stats().await.1, AppState::SOURCE_CLAIM_BUDGET + 1);
+    }
+
+    /// One announce frame must not register an unbounded
+    /// number of tracker rows. A real client announces one hash with its own
+    /// one onion / i2p address; registration must be bounded like the reply.
+    #[tokio::test]
+    async fn one_announce_frame_registers_a_bounded_number_of_rows() {
+        use epix_discovery::tracker_pc::{encode_request, AnnounceReq};
+
+        fn vm_rss_kb() -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+            line.split_whitespace().nth(1)?.parse().ok()
+        }
+        let state = AppState::new("hardening");
+        // 200 distinct v2-length (16 char) "onion" hosts: shape-valid, unproven.
+        let onions: Vec<String> = (0..200u32).map(|i| format!("{i:016x}")).collect();
+        let from = PeerAddr::parse("203.0.113.9:1").unwrap();
+        let rss_before = vm_rss_kb();
+        let mut first_frame = None;
+        for frame in 0..12u32 {
+            let hashes: Vec<[u8; 32]> = (0..1800u32)
+                .map(|i| {
+                    let mut h = [0u8; 32];
+                    h[..4].copy_from_slice(&frame.to_le_bytes());
+                    h[4..8].copy_from_slice(&i.to_le_bytes());
+                    h
+                })
+                .collect();
+            let req = AnnounceReq {
+                hashes,
+                onions: onions.clone(),
+                add: vec!["onion".into()],
+                port: 1,
+                ..Default::default()
+            };
+            // The whole request fits one EDX frame (64 KiB payload cap).
+            assert!(encode_request(&req).unwrap().len() < 64 * 1024);
+            state.announce_serve(&req, &from).await;
+            if first_frame.is_none() {
+                first_frame = Some(state.tracker_stats().await);
+            }
+        }
+        let first_frame = first_frame.unwrap();
+        let total = state.tracker_stats().await;
+        eprintln!(
+            "after 1 frame (hashes, rows) = {first_frame:?}; after 12 frames = {total:?}; \
+             VmRSS {rss_before:?} kB -> {:?} kB",
+            vm_rss_kb()
+        );
+        assert!(
+            first_frame.1 <= 256,
+            "one ~61 KB announce frame registered {} tracker rows",
+            first_frame.1
+        );
+        assert!(total.1 <= 12 * 256, "12 frames registered {} tracker rows", total.1);
     }
 
     async fn absorb_tracker_attempt(
@@ -37733,6 +38760,140 @@ mod tests {
 
         // Idempotent: a second call is a no-op that still reports present.
         assert!(state.load_content_from_disk(addr).await);
+    }
+
+    /// `HasXite` / `ListSigned` from any peer run this
+    /// listing, which reads and parses every accepted manifest of the xite
+    /// under the xite's exclusive tree lock. A flood of those tiny requests
+    /// must not queue in front of the xite's own mutations (incoming updates,
+    /// user writes, signing): a writer arriving during the flood may wait for
+    /// about one listing, not for every request the peer sent before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn has_xite_flood_does_not_starve_xite_mutations() {
+        const MANIFESTS: usize = 1_500;
+        const FLOOD: usize = 48;
+        const MAX: u64 = 1024 * 1024;
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let root = json!({ "address": address, "modified": 7.0, "files": {} });
+        storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+        let mut chains = HashMap::from([("content.json".to_string(), Vec::new())]);
+        let mut units =
+            vec![VerifiedManifestUnit { inner_path: "content.json".into(), content: root.clone() }];
+        // A hub: one accepted per-user manifest per member.
+        for i in 0..MANIFESTS {
+            let path = format!("data/users/1User{i:05}/content.json");
+            let content = json!({
+                "modified": 1000 + i,
+                "cert_user_id": format!("user{i}@xid.epix"),
+                "files": { "data.json": { "sha512": "ab".repeat(32), "size": 120 } },
+            });
+            storage.write(&path, &serde_json::to_vec(&content).unwrap()).unwrap();
+            chains.insert(path.clone(), vec!["content.json".to_string(), path.clone()]);
+            units.push(VerifiedManifestUnit { inner_path: path, content });
+        }
+        let state = AppState::new("test");
+        state
+            .add_xite(&address, XiteEntry { storage: storage.clone(), content: Some(root) })
+            .await;
+        state.replace_verified_manifest_chains(&address, chains);
+        state.replace_verified_manifest_contents(&address, &units);
+
+        let started = std::time::Instant::now();
+        let listed = state.edx_verified_signed_list(&address, 0.0, MAX).await;
+        let single = started.elapsed();
+        assert_eq!(listed.len(), MANIFESTS + 1);
+        // `since` still selects by the f64 `modified` (1000 + i).
+        let recent = state
+            .edx_verified_signed_list(&address, (1000 + MANIFESTS - 5) as f64, MAX)
+            .await;
+        assert_eq!(recent.len(), 4, "{recent:?}");
+
+        // A committed mutation: nothing remembered from before may be reused.
+        state.bump_verified_index_epoch(&address);
+        let mut flood = tokio::task::JoinSet::new();
+        for _ in 0..FLOOD {
+            let state = state.clone();
+            let address = address.clone();
+            flood.spawn(async move { state.edx_verified_signed_list(&address, 0.0, MAX).await.len() });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let queued = std::time::Instant::now();
+        let tree = state.tree_mutation_lock(&address);
+        let guard = tree.lock().await;
+        let writer_wait = queued.elapsed();
+        drop(guard);
+        while let Some(len) = flood.join_next().await {
+            assert_eq!(len.unwrap(), MANIFESTS + 1, "every flood request is still answered");
+        }
+        eprintln!(
+            "one listing of {} manifests took {single:?}; a writer behind {FLOOD} requests waited {writer_wait:?}",
+            MANIFESTS + 1
+        );
+        assert!(
+            writer_wait < single * 4 + std::time::Duration::from_millis(250),
+            "a xite mutation waited {writer_wait:?} behind {FLOOD} remote listings (one takes {single:?})"
+        );
+    }
+
+    /// Advertise per transport
+    /// class). A clearnet peer that sends `Pex{need: 0, peers: []}` got back
+    /// our onion and I2P addresses on a socket whose source is our IP. An
+    /// onion requester gets our onion only, never our i2p destination.
+    #[tokio::test]
+    async fn clearnet_pex_reply_does_not_link_our_overlay_addresses() {
+        let dir = tempdir().unwrap();
+        let addr = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        let state = AppState::new("test");
+        state
+            .add_xite(addr, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.set_fileserver_port(26552).await;
+        state.set_onion_address("jszogollvhtyttpbcdhghuewsbojgdioixvoqphtyq5bqyvfkjx3k5qd").await;
+        state.set_i2p_address("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32").await;
+        let clearnet_peer = PeerAddr::parse("203.0.113.9:40000").unwrap();
+        let reply = state.pex_exchange(addr, 0, Vec::new(), &clearnet_peer).await;
+        eprintln!("PEX reply to clearnet {clearnet_peer}: {reply:?}");
+        assert!(
+            !reply.iter().any(PeerAddr::is_overlay),
+            "a clearnet peer learned our overlay addresses: {reply:?}"
+        );
+        let onion_peer = PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap();
+        let reply = state.pex_exchange(addr, 0, Vec::new(), &onion_peer).await;
+        eprintln!("PEX reply to onion {onion_peer}: {reply:?}");
+        assert!(reply.iter().any(|p| matches!(p, PeerAddr::Onion { .. })), "{reply:?}");
+        assert!(!reply.iter().any(|p| matches!(p, PeerAddr::I2p { .. })), "{reply:?}");
+        // The outbound PEX offer follows the same rule.
+        let have = state.pex_have_addrs(&[], &clearnet_peer).await;
+        assert!(!have.iter().any(PeerAddr::is_overlay), "{have:?}");
+        let have = state.pex_have_addrs(&[], &onion_peer).await;
+        assert!(have.iter().all(|p| matches!(p, PeerAddr::Onion { .. })) && !have.is_empty(), "{have:?}");
+    }
+
+    /// The Hello `listen` list an outbound link offers
+    /// was `own_dialable_addresses`, built with no reference to the peer's
+    /// transport, so the same list (onion + I2P + clearnet ip:port) went to
+    /// clearnet, onion and I2P peers alike. Now each link gets its own class.
+    #[tokio::test]
+    async fn hello_listen_does_not_pair_ip_and_onion() {
+        let state = AppState::new("test");
+        state.set_fileserver_port(26552).await;
+        state.set_port_status(true, Some("198.51.100.20".into())).await;
+        state.set_onion_address("jszogollvhtyttpbcdhghuewsbojgdioixvoqphtyq5bqyvfkjx3k5qd").await;
+        state.set_i2p_address("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32").await;
+        for (label, peer, expect) in [
+            ("clearnet", "203.0.113.9:26552", "198.51.100.20:"),
+            ("onion", "expyuzz4wqqyqhjn.onion:26552", ".onion:"),
+            ("i2p", "shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p:26552", ".i2p:"),
+        ] {
+            let peer = PeerAddr::parse(peer).unwrap();
+            let listen = state.own_dialable_addresses_for(&peer).await;
+            eprintln!("Hello listen offered to a {label} peer: {listen:?}");
+            assert_eq!(listen.len(), 1, "{label}: {listen:?}");
+            assert!(listen[0].contains(expect), "{label}: {listen:?}");
+        }
     }
 
     #[tokio::test]
@@ -41046,8 +42207,9 @@ mod tests {
         let mut v2 = json!({ "address": address, "modified": 2000, "files": {} });
         epix_content::sign(&mut v2, &privkey).unwrap();
 
-        let dead = PeerAddr::parse("10.0.0.1:26959").unwrap();
-        let good = PeerAddr::parse("10.0.0.2:26959").unwrap();
+        // Public (TEST-NET-3) addresses: a push may not name private ones.
+        let dead = PeerAddr::parse("203.0.113.1:26959").unwrap();
+        let good = PeerAddr::parse("203.0.113.2:26959").unwrap();
         let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
         state
             .set_edx_fetcher(Arc::new(Refetch {
@@ -41075,6 +42237,553 @@ mod tests {
         // Tried in order, stopping at the first that answered.
         assert_eq!(*tried.lock().unwrap(), vec![dead, good]);
         assert_eq!(state.content(&address).await.unwrap()["modified"].as_i64(), Some(2000));
+    }
+
+    /// Fetcher stand-in for the tests below: records every
+    /// address `fetch_signed` is asked to dial (optionally parking there like
+    /// a peer that handshakes and then never answers), and answers `pex` with
+    /// a canned reply.
+    struct HardeningFetcher {
+        tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
+        stall: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+        pex_reply: Vec<PeerAddr>,
+    }
+    #[async_trait::async_trait]
+    impl EdxFetcher for HardeningFetcher {
+        async fn fetch_signed(
+            &self,
+            peer: PeerAddr,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<Vec<u8>>, String> {
+            self.tried.lock().unwrap().push(peer);
+            while self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+                let released = self.release.notified();
+                if !self.stall.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                released.await;
+            }
+            Err("unreachable".into())
+        }
+        async fn fetch_file(&self, _: &str, _: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+        async fn fetch_signed_many(
+            &self,
+            _: &str,
+            _: Vec<String>,
+            _: Vec<PeerAddr>,
+            _: Option<EdxSignedProgress>,
+        ) -> HashMap<String, Vec<u8>> {
+            unreachable!()
+        }
+        async fn fetch_range(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<Vec<u8>>, String> {
+            unreachable!()
+        }
+        async fn push_update(
+            &self,
+            _: PeerAddr,
+            _: &str,
+            _: &str,
+            _: Arc<Vec<u8>>,
+            _: f64,
+            _: Arc<UpdatePayload>,
+            _: Arc<Vec<String>>,
+            _: Arc<EdxPushProgress>,
+        ) -> Result<bool, EdxPushError> {
+            Ok(false)
+        }
+        async fn fetch_files(
+            &self,
+            _: &str,
+            _: Vec<EdxWant>,
+            _: Vec<PeerAddr>,
+            _: Option<Value>,
+            _: Option<EdxBatchProgress>,
+        ) -> EdxBatch {
+            unreachable!()
+        }
+        async fn list_signed(
+            &self,
+            _: PeerAddr,
+            _: &str,
+            _: u64,
+        ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
+            Err("unreachable".into())
+        }
+        async fn pex(
+            &self,
+            _: PeerAddr,
+            _: &str,
+            _: u32,
+            _: Vec<PeerAddr>,
+        ) -> Result<Vec<PeerAddr>, String> {
+            Ok(self.pex_reply.clone())
+        }
+        async fn get_trackers(&self, _: PeerAddr) -> Result<Vec<String>, String> {
+            Err("unreachable".into())
+        }
+        async fn kad(&self, _: PeerAddr, _: Vec<u8>) -> Result<Vec<u8>, String> {
+            Err("unreachable".into())
+        }
+        async fn announce(&self, _: PeerAddr, _: Vec<u8>) -> Result<Vec<u8>, String> {
+            Err("unreachable".into())
+        }
+        async fn updates_since(
+            &self,
+            _: PeerAddr,
+            _: u64,
+        ) -> Result<(Vec<(String, i64)>, u64), String> {
+            Err("unreachable".into())
+        }
+    }
+
+    /// Addresses no REMOTE peer may steer this node at: loopback, RFC1918,
+    /// link-local (cloud metadata), the unspecified address (reaches localhost
+    /// on Linux) and an IPv4-mapped loopback.
+    fn hardening_internal_targets() -> Vec<PeerAddr> {
+        ["127.0.0.1:22", "192.168.1.1:80", "169.254.169.254:80", "0.0.0.0:8545", "[::ffff:127.0.0.1]:22"]
+            .iter()
+            .map(|s| PeerAddr::parse(s).unwrap())
+            .collect()
+    }
+
+    fn hardening_is_internal(addr: &PeerAddr) -> bool {
+        match addr {
+            PeerAddr::Ip(sa) => {
+                let ip = sa.ip().to_canonical();
+                ip.is_unspecified()
+                    || PeerAddr::Ip(std::net::SocketAddr::new(ip, sa.port())).is_private()
+            }
+            _ => false,
+        }
+    }
+
+    /// A body-less `Update` is ~100 unsigned bytes from
+    /// any peer that completed a Hello with a throwaway key. Before any
+    /// signature exists to check, it must not (1) hold the node-wide
+    /// activation gate or the xite's manifest lock across the fetch-back,
+    /// (2) make the node dial loopback, LAN or its own addresses, (3) be
+    /// believed about an absurd `modified`, or (4) fan out without bound.
+    #[tokio::test]
+    async fn bodyless_update_must_not_pin_gate_or_dial_unscreened_peers() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let privkey = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&privkey).unwrap();
+        let mut v1 = json!({ "address": address, "modified": 1000, "files": {} });
+        epix_content::sign(&mut v1, &privkey).unwrap();
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        storage.write("content.json", &serde_json::to_vec(&v1).unwrap()).unwrap();
+        let state = AppState::new("test");
+        state.add_xite(&address, XiteEntry { storage, content: Some(v1) }).await;
+        state.set_fileserver_port(26552).await;
+        state.set_port_status(true, Some("74.208.249.9".into())).await;
+
+        let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let release = Arc::new(tokio::sync::Notify::new());
+        state
+            .set_edx_fetcher(Arc::new(HardeningFetcher {
+                tried: tried.clone(),
+                stall: stall.clone(),
+                release: release.clone(),
+                pex_reply: Vec::new(),
+            }))
+            .await;
+        let mut failures: Vec<String> = Vec::new();
+
+        // (1) One unsigned body-less push whose advertised publisher address
+        // accepts the dial and then never answers.
+        let public = PeerAddr::parse("203.0.113.5:26959").unwrap();
+        let attack = tokio::spawn({
+            let state = state.clone();
+            let address = address.clone();
+            let public = public.clone();
+            async move {
+                state
+                    .apply_inbound_update(
+                        &address,
+                        "content.json",
+                        Some(Vec::new()),
+                        Some(3000.0),
+                        None,
+                        None,
+                        Default::default(),
+                        vec![public],
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tried.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled fetch-back never started");
+
+        if state.xite_activation_gate.clone().try_write_owned().is_err() {
+            failures.push("the node-wide activation gate is read-held across the fetch-back".into());
+        }
+        let other_dir = tempdir().unwrap();
+        let other = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        let added = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.add_xite(
+                other,
+                XiteEntry { storage: XiteStorage::new(other_dir.path()), content: None },
+            ),
+        )
+        .await;
+        if added.is_err() {
+            failures.push("add_xite (opening any new xite) hangs behind the unsigned push".into());
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            state.acquire_manifest_mutex(&address, "content.json"),
+        )
+        .await
+        {
+            Ok(guard) => drop(guard),
+            Err(_) => failures.push("the xite's root manifest lock is held across the fetch-back".into()),
+        }
+        // A legitimate, signed newer root pushed meanwhile must still apply.
+        let mut v2 = json!({ "address": address, "modified": 2000, "files": {} });
+        epix_content::sign(&mut v2, &privkey).unwrap();
+        let legit = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.apply_inbound_update(
+                &address,
+                "content.json",
+                Some(serde_json::to_vec(&v2).unwrap()),
+                Some(2000.0),
+                None,
+                None,
+                Default::default(),
+                Vec::new(),
+            ),
+        )
+        .await;
+        if !matches!(legit, Ok(Ok(InboundUpdate::Applied))) {
+            failures.push(format!(
+                "a signed newer root queued behind the unsigned push: {legit:?}"
+            ));
+        }
+
+        // The peer finally gives up: the push fails, having verified nothing.
+        stall.store(false, Ordering::SeqCst);
+        release.notify_waiters();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), attack)
+            .await
+            .expect("the unsigned push never finished")
+            .unwrap();
+        assert!(outcome.is_err(), "an unfetchable body-less push must fail, got {outcome:?}");
+        if *tried.lock().unwrap() != vec![public.clone()] {
+            failures.push(format!("unexpected dials for the first push: {:?}", tried.lock().unwrap()));
+        }
+
+        // (2) Loopback, LAN, link-local, unspecified and own addresses named
+        // as "publisher addresses" are never dialed for an unsigned push.
+        tried.lock().unwrap().clear();
+        let own = PeerAddr::parse("74.208.249.9:26552").unwrap();
+        for target in hardening_internal_targets().into_iter().chain([own.clone()]) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                state.apply_inbound_update(
+                    &address,
+                    "content.json",
+                    Some(Vec::new()),
+                    Some(3000.0),
+                    None,
+                    None,
+                    Default::default(),
+                    vec![target],
+                ),
+            )
+            .await
+            .expect("a non-stalling fetch-back returns");
+        }
+        let dialed: Vec<String> = tried
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| hardening_is_internal(p) || **p == own)
+            .map(|p| p.to_string())
+            .collect();
+        if !dialed.is_empty() {
+            failures.push(format!("an unsigned push made the node dial {dialed:?}"));
+        }
+
+        // (3) A `modified` no real update can carry is rejected before any dial.
+        tried.lock().unwrap().clear();
+        for hint in [9e18, f64::NAN, f64::INFINITY] {
+            let _ = state
+                .apply_inbound_update(
+                    &address,
+                    "content.json",
+                    Some(Vec::new()),
+                    Some(hint),
+                    None,
+                    None,
+                    Default::default(),
+                    vec![public.clone()],
+                )
+                .await;
+        }
+        if !tried.lock().unwrap().is_empty() {
+            failures.push(format!(
+                "an absurd modified hint still triggered {} dial(s)",
+                tried.lock().unwrap().len()
+            ));
+        }
+
+        // (4) Overlapping unsigned pushes for distinct manifests (each has its
+        // own lock, so nothing serializes them) stay bounded node-wide; the
+        // overflow is told to retry instead of dialing.
+        tried.lock().unwrap().clear();
+        stall.store(true, Ordering::SeqCst);
+        let mut flood = Vec::new();
+        for i in 0..12 {
+            let state = state.clone();
+            let address = address.clone();
+            let peer = PeerAddr::parse(&format!("203.0.113.{}:26959", 10 + i)).unwrap();
+            flood.push(tokio::spawn(async move {
+                state
+                    .apply_inbound_update(
+                        &address,
+                        &format!("data/users/u{i}/content.json"),
+                        Some(Vec::new()),
+                        Some(3000.0),
+                        None,
+                        None,
+                        Default::default(),
+                        vec![peer],
+                    )
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let in_flight = tried.lock().unwrap().len();
+        if in_flight > 4 {
+            failures.push(format!(
+                "{in_flight} unsigned body-less fetch-backs ran at once (no node-wide bound)"
+            ));
+        }
+        stall.store(false, Ordering::SeqCst);
+        release.notify_waiters();
+        let mut busy = 0;
+        for task in flood {
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("flood push never finished")
+                .unwrap();
+            if matches!(&result, Err(e) if e.starts_with(epix_edx::server::RETRYABLE_UPDATE_PREFIX)) {
+                busy += 1;
+            }
+        }
+        if in_flight <= 4 && busy != 12 - in_flight {
+            failures.push(format!(
+                "{in_flight} fetch-backs ran but only {busy} of the other pushes were told to retry"
+            ));
+        }
+
+        assert!(failures.is_empty(), "violations:\n - {}", failures.join("\n - "));
+    }
+
+    /// What a PEX request can do to the
+    /// peer table. The requester's list is unauthenticated and one frame
+    /// carries ~7,000 addresses.
+    #[tokio::test]
+    async fn pex_ingest_is_bounded_and_drops_private_addresses() {
+        let dir = tempdir().unwrap();
+        let addr = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        let state = AppState::new("test");
+        state
+            .add_xite(addr, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.set_fileserver_port(26552).await;
+        let from = PeerAddr::parse("203.0.113.9:40000").unwrap();
+        let mut failures: Vec<String> = Vec::new();
+        let known = |state: &Arc<AppState>, p: PeerAddr| {
+            let state = state.clone();
+            async move { state.xites.read().await.get(addr).unwrap().peers.get(&p).is_some() }
+        };
+
+        // (a) Internal dial targets named by a remote, public peer.
+        state.pex_exchange(addr, 0, hardening_internal_targets(), &from).await;
+        let mut accepted = Vec::new();
+        for target in hardening_internal_targets() {
+            if known(&state, target.clone()).await {
+                accepted.push(target.to_string());
+            }
+        }
+        if !accepted.is_empty() {
+            failures.push(format!("a public peer's PEX registered internal dial targets {accepted:?}"));
+        }
+        let dialable = state.connectable_peers(addr, usize::MAX).await;
+        if dialable.iter().any(hardening_is_internal) {
+            failures.push(format!(
+                "internal addresses are now dial candidates: {:?}",
+                dialable.iter().filter(|p| hardening_is_internal(p)).map(|p| p.to_string()).collect::<Vec<_>>()
+            ));
+        }
+
+        // (b) One frame-sized request.
+        let batch = |round: u32| -> Vec<PeerAddr> {
+            (0..7_000u32)
+                .map(|i| {
+                    let n = round * 7_000 + i;
+                    let ip = std::net::Ipv4Addr::from(0x2d00_0000 + n);
+                    PeerAddr::Ip(std::net::SocketAddr::from((ip, 2_000 + (n % 60_000) as u16)))
+                })
+                .collect()
+        };
+        let before = state.peer_counts(addr).await.total;
+        state.pex_exchange(addr, 0, batch(0), &from).await;
+        let one = state.peer_counts(addr).await.total - before;
+        if one > 50 {
+            failures.push(format!("one PEX request added {one} peers"));
+        }
+
+        // (c) A flood of them.
+        for round in 1..100 {
+            state.pex_exchange(addr, 0, batch(round), &from).await;
+        }
+        let total = state.peer_counts(addr).await.total;
+        if total > 4_000 {
+            failures.push(format!("100 PEX requests grew the peer table to {total} entries"));
+        }
+
+        // (d) Control: a LAN peer may still gossip its LAN neighbours.
+        let lan_from = PeerAddr::parse("192.168.1.50:26552").unwrap();
+        let lan_peer = PeerAddr::parse("192.168.1.51:26552").unwrap();
+        state.pex_exchange(addr, 0, vec![lan_peer.clone()], &lan_from).await;
+        assert!(known(&state, lan_peer).await, "a LAN peer's LAN gossip must still be learned");
+
+        assert!(failures.is_empty(), "(PEX serve) violations:\n - {}", failures.join("\n - "));
+    }
+
+    /// A peer this node dials for PEX is
+    /// asked for `need` peers and must not get to hand back a frame full.
+    #[tokio::test]
+    async fn run_pex_reply_is_bounded_and_screened() {
+        let dir = tempdir().unwrap();
+        let addr = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        let state = AppState::new("test");
+        state
+            .add_xite(addr, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.set_fileserver_port(26552).await;
+        let responder = PeerAddr::parse("203.0.113.9:26552").unwrap();
+        state.add_peers(addr, [responder.clone()]).await;
+
+        let mut reply = hardening_internal_targets();
+        reply.extend((0..7_000u32).map(|n| {
+            let ip = std::net::Ipv4Addr::from(0x2d00_0000 + n);
+            PeerAddr::Ip(std::net::SocketAddr::from((ip, 2_000 + (n % 60_000) as u16)))
+        }));
+        state
+            .set_edx_fetcher(Arc::new(HardeningFetcher {
+                tried: Arc::new(std::sync::Mutex::new(Vec::new())),
+                stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                release: Arc::new(tokio::sync::Notify::new()),
+                pex_reply: reply,
+            }))
+            .await;
+
+        let need = 5u32;
+        let learned = state.run_pex(addr, 3, need).await;
+        let mut failures: Vec<String> = Vec::new();
+        // An honest reply is `need` peers plus the responder's own overlay
+        // addresses (onion, i2p, mesh).
+        if learned > need as usize + 3 {
+            failures.push(format!("asked one peer for {need} peers and learned {learned}"));
+        }
+        let table: Vec<PeerAddr> = state
+            .xites
+            .read()
+            .await
+            .get(addr)
+            .unwrap()
+            .peers
+            .peers()
+            .map(|p| p.addr.clone())
+            .collect();
+        let internal: Vec<String> =
+            table.iter().filter(|p| hardening_is_internal(p)).map(|p| p.to_string()).collect();
+        if !internal.is_empty() {
+            failures.push(format!("a public peer's PEX reply registered {internal:?}"));
+        }
+        assert!(failures.is_empty(), "(PEX client) violations:\n - {}", failures.join("\n - "));
+    }
+
+    /// A stale, unsigned push (nothing in it
+    /// is ever verified) must not register internal or junk dial targets
+    /// through its self-declared `sender_peers`.
+    #[tokio::test]
+    async fn unsigned_stale_update_must_not_register_internal_dial_targets() {
+        let privkey = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&privkey).unwrap();
+        let mut v1 = json!({ "address": address, "modified": 1000, "files": {} });
+        epix_content::sign(&mut v1, &privkey).unwrap();
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        storage.write("content.json", &serde_json::to_vec(&v1).unwrap()).unwrap();
+        let state = AppState::new("test");
+        state.add_xite(&address, XiteEntry { storage, content: Some(v1) }).await;
+        state.set_fileserver_port(26552).await;
+
+        // PeerAddr::parse accepts any host before `.onion`; it cannot be packed.
+        let junk_onion = PeerAddr::parse("not-a-real-onion-host!.onion:80").unwrap();
+        let public = PeerAddr::parse("198.51.100.7:26552").unwrap();
+        let mut declared = hardening_internal_targets();
+        declared.push(junk_onion.clone());
+        declared.push(public);
+        for chunk in declared.chunks(5) {
+            let result = state
+                .apply_inbound_update(
+                    &address,
+                    "content.json",
+                    Some(Vec::new()),
+                    Some(0.0),
+                    None,
+                    None,
+                    Default::default(),
+                    chunk.to_vec(),
+                )
+                .await;
+            assert_eq!(result, Ok(InboundUpdate::NotChanged));
+        }
+        let table: Vec<PeerAddr> = state
+            .xites
+            .read()
+            .await
+            .get(&address)
+            .unwrap()
+            .peers
+            .peers()
+            .map(|p| p.addr.clone())
+            .collect();
+        let bad: Vec<String> = table
+            .iter()
+            .filter(|p| hardening_is_internal(p) || **p == junk_onion)
+            .map(|p| p.to_string())
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "an unsigned stale Update registered these as peers of the xite: {bad:?}"
+        );
     }
 
     /// A pushed user-content update whose data file arrives as a DIFF PATCH
@@ -47419,14 +49128,16 @@ mod tests {
         assert_eq!(info["cert_user_id"], "alice@xid.epix");
         assert_eq!(info["xid_directory"], "alice.epix");
         assert_eq!(info["identities"][0]["selected"], true);
-        assert_eq!(info["identities"][0]["default"], true);
+        // A page is not told which identity is the node-wide default.
+        assert!(info["identities"][0].get("default").is_none(), "{info}");
 
-        // Explicitly anonymous on this xite despite the default.
+        // Explicitly anonymous on this xite despite the default: the page
+        // sees no identity at all.
         state.identity_select(&xite, Some("")).await.unwrap();
         let info = state.xite_info(&xite).await;
         assert!(info["auth_address"].is_null());
         assert_eq!(info["identity_scope"], "none");
-        assert_eq!(info["identities"][0]["selected"], false);
+        assert_eq!(info["identities"], json!([]));
         assert_eq!(
             state.sign_record(&xite, json!({ "body": "hi" })).await.unwrap_err(),
             epix_user::XID_REQUIRED
@@ -47570,7 +49281,7 @@ mod tests {
         assert_eq!(info["cert_user_id"], "alice@xid.epix");
         assert_eq!(info["xid_directory"], "alice.epix");
         assert_eq!(info["identity_scope"], "inherit");
-        assert_eq!(info["identities"][0]["default"], true);
+        assert_eq!(info["identities"][0]["selected"], true);
 
         let raw: Value =
             serde_json::from_slice(&std::fs::read(root.path().join("private/users.json")).unwrap())
@@ -50962,6 +52673,153 @@ mod tests {
             "anti-entropy union",
         )]);
         assert!(AppState::encode_merge_with_limit(&posts, &oversized, Some(64)).is_err());
+    }
+
+    /// Push one inline merge delta for `posts.json` the way
+    /// any EDX peer can (no sender, hint equal to the stored version).
+    async fn hardening_push_merge_delta(
+        state: &Arc<AppState>,
+        xite: &str,
+        child: &str,
+        records: Vec<Value>,
+    ) -> Result<bool, String> {
+        let delta = serde_json::to_vec(&epix_content::make_container(records)).unwrap();
+        state
+            .apply_inbound_update(
+                xite,
+                child,
+                None,
+                Some(42.0),
+                None,
+                None,
+                UpdatePayload {
+                    diffs: HashMap::new(),
+                    merge_deltas: HashMap::from([("posts.json".to_string(), delta)]),
+                    merge_objects: HashMap::new(),
+                    require_merge_delivery: true,
+                    defer_required_fetch: false,
+                },
+                Vec::new(),
+            )
+            .await
+            .map(|update| matches!(update, InboundUpdate::Applied))
+    }
+
+    /// The header+4 re-encoding of a record signature,
+    /// which anyone can make without the key.
+    fn hardening_header_variant(sig: &str) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut raw = b64.decode(sig).unwrap();
+        raw[0] += 4;
+        b64.encode(raw)
+    }
+
+    /// A peer without any key re-encodes the victim's
+    /// record signature and pushes the twin. It must not be stored, so it
+    /// cannot eat the owner-granted max_size and block the victim's next post.
+    #[tokio::test]
+    async fn signature_variants_cannot_exhaust_the_merge_quota() {
+        let (_dir, state, xite, storage, child, posts, author_key, owner_key) =
+            inline_merge_fixture_with_owner_key().await;
+        let first = signed_merge_record(&author_key, "a");
+        let second = signed_merge_record(&author_key, "a much longer second post body");
+        // The owner grants exactly enough room for the author's two posts.
+        let limit = serde_json::to_vec(&epix_content::make_container(vec![
+            first.clone(),
+            second.clone(),
+        ]))
+        .unwrap()
+        .len();
+        let parent_path = "data/users/content.json";
+        let mut parent: Value =
+            serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        parent["user_contents"]["permission_rules"][".*"]["merge_files"]["posts.json"]
+            ["max_size"] = json!(limit);
+        epix_content::sign(&mut parent, &owner_key).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let root: Value = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state
+            .add_xite(&xite, XiteEntry { storage: storage.clone(), content: Some(root) })
+            .await;
+        let count = || {
+            let merged: Value = serde_json::from_slice(&storage.read(&posts).unwrap()).unwrap();
+            epix_content::records_of(&merged).len()
+        };
+
+        assert_eq!(
+            hardening_push_merge_delta(&state, &xite, &child, vec![first.clone()]).await,
+            Ok(true)
+        );
+        assert_eq!(count(), 1);
+        let mut twin = first.clone();
+        twin["sign"] = json!(hardening_header_variant(first["sign"].as_str().unwrap()));
+        let twin_outcome = hardening_push_merge_delta(&state, &xite, &child, vec![twin]).await;
+        let after_twin = count();
+        let second_outcome = hardening_push_merge_delta(&state, &xite, &child, vec![second]).await;
+        let after_second = count();
+        assert!(
+            twin_outcome.is_err() && after_twin == 1 && second_outcome == Ok(true) && after_second == 2,
+            "signature twin push: {twin_outcome:?} (records now {after_twin}); \
+             the author's genuine second post: {second_outcome:?} (records now {after_second})"
+        );
+    }
+
+    /// Records carry no xite, directory or file binding,
+    /// so any peer can push into this hub's posts.json (a) a record the same
+    /// identity signed through `recordSign` for ANOTHER hub, and (b) a
+    /// moderation tombstone naming only a post_id. Both are applied today. A
+    /// fix needs a context field inside the signed payload (format change).
+    #[tokio::test]
+    #[ignore = "needs a signed-format change"]
+    async fn inline_merge_accepts_records_signed_for_another_context() {
+        let (_dir, state, xite, storage, child, posts, author_key, owner_key) =
+            inline_merge_fixture_with_owner_key().await;
+        let author = epix_crypt::privatekey_to_address(&author_key).unwrap();
+        let owner = epix_crypt::privatekey_to_address(&owner_key).unwrap();
+        let other_hub = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let foreign = state
+            .sign_record(
+                &other_hub,
+                json!({"nonce": epix_crypt::new_seed(), "date_added": now_secs(),
+                    "clock": epix_core::now_ms(), "supersedes": 0, "deleted": false,
+                    "body": "posted on another hub"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign["author"], json!(author), "one identity signs on every hub");
+
+        let own = signed_merge_record(&author_key, "the author's post on this hub");
+        assert_eq!(
+            hardening_push_merge_delta(&state, &xite, &child, vec![own.clone()]).await,
+            Ok(true)
+        );
+        let foreign_outcome =
+            hardening_push_merge_delta(&state, &xite, &child, vec![foreign]).await;
+        // A tombstone the owner (a signer of every user directory) issued for
+        // a bait carrying the same post_id in another user's file.
+        let clock = own["clock"].as_i64().unwrap();
+        let mut tomb = json!({"post_id": own["post_id"], "nonce": own["nonce"],
+            "date_added": own["date_added"], "author": owner, "clock": clock + 1,
+            "supersedes": clock, "deleted": true, "moderated": true, "body": ""});
+        tomb["sign"] = json!(epix_crypt::sign(
+            &epix_content::record_signed_data(&tomb),
+            &owner_key
+        )
+        .unwrap());
+        let tomb_outcome = hardening_push_merge_delta(&state, &xite, &child, vec![tomb]).await;
+        let merged: Value = serde_json::from_slice(&storage.read(&posts).unwrap()).unwrap();
+        let live: Vec<Value> = epix_content::live_records(&merged)
+            .iter()
+            .map(|r| r["body"].clone())
+            .collect();
+        assert!(
+            foreign_outcome.is_err()
+                && tomb_outcome.is_err()
+                && live == vec![json!("the author's post on this hub")],
+            "record signed for another hub: {foreign_outcome:?}; replayed tombstone: \
+             {tomb_outcome:?}; live bodies now {live:?}"
+        );
     }
 
     #[tokio::test]
@@ -55778,5 +57636,44 @@ mod tests {
         for f in ["f0.bin", "f1.bin", "f2.bin"] {
             assert!(net.remove(f).unwrap().send(()).is_err(), "{f}'s fetch was cancelled");
         }
+    }
+
+    /// The "xites" cell of the Stats connection table puts
+    /// the xite names a PEER sent (any string, in any request) into a quoted
+    /// `title` attribute. A name with a quote in it must stay inside that
+    /// attribute; before the fix it closed the attribute and the rest of the
+    /// name became live attributes (event handlers) on the node's own origin.
+    #[tokio::test]
+    async fn stats_page_keeps_peer_xite_names_inside_the_title_attribute() {
+        use epix_protocol::registry::{ConnHandle, Direction};
+        let state = AppState::new("test");
+        let handle =
+            ConnHandle::new(Direction::In, PeerAddr::parse("198.51.100.3:26552").unwrap());
+        handle.activate();
+        handle.note_cmd_recv(
+            "HasXite",
+            Some("x' tabindex='0' autofocus='' onfocus='alert(document.domain)"),
+        );
+        handle.note_cmd_recv("HasXite", Some("y\" onmouseover=\"alert(2)"));
+        let html = state.stats_html().await;
+        drop(handle);
+
+        let row = html
+            .split("<tr>")
+            .find(|row| row.contains("198.51.100.3:26552"))
+            .expect("the connection is listed");
+        let cell = row.split("<span title=").nth(1).expect("the xites cell");
+        // What a browser takes as the attribute value: up to the closing quote.
+        let quote = cell.chars().next().unwrap();
+        let value = cell[1..].split(quote).next().unwrap();
+        let after = &cell[1 + value.len() + 1..];
+        assert!(
+            value.contains("alert(document.domain)") && value.contains("alert(2)"),
+            "a peer's xite name closed the title attribute, leaving these attributes on the \
+             element: {}",
+            after.split('>').next().unwrap()
+        );
+        assert!(after.starts_with(">2</span>"), "nothing follows the title attribute: {after}");
+        assert!(!value.contains(['\'', '"', '<', '>']), "{value}");
     }
 }

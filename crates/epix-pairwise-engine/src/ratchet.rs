@@ -233,21 +233,26 @@ fn choose_bucket(header_block: usize, payload_len: usize, buckets: &[usize]) -> 
 
 // --- Double Ratchet ---------------------------------------------------------
 
-fn dh_ratchet(s: &mut Session, header_dh: [u8; 32]) {
+/// `None` for a small-order peer ratchet key, whose DH output would make the
+/// new chain keys public constants. It is refused before any state changes
+/// (the second DH cannot fail once the first passed: same point).
+fn dh_ratchet(s: &mut Session, header_dh: [u8; 32]) -> Option<()> {
+    let recv_dh = curve::dh_checked(&s.dhs_priv, &header_dh)?;
     s.pn = s.ns;
     s.ns = 0;
     s.nr = 0;
     s.dhr_pub = Some(header_dh);
-    let (rk1, ckr) = kdf_rk(&s.rk, &curve::dh(&s.dhs_priv, &header_dh));
+    let (rk1, ckr) = kdf_rk(&s.rk, &recv_dh);
     s.rk = rk1;
     s.ckr = Some(ckr);
     let new_priv = rand32();
     let new_pub = curve::public_key(&new_priv);
-    let (rk2, cks) = kdf_rk(&s.rk, &curve::dh(&new_priv, &header_dh));
+    let (rk2, cks) = kdf_rk(&s.rk, &curve::dh_checked(&new_priv, &header_dh)?);
     s.rk = rk2;
     s.cks = Some(cks);
     s.dhs_priv = new_priv;
     s.dhs_pub = new_pub;
+    Some(())
 }
 
 fn skip_message_keys(s: &mut Session, until: u32) {
@@ -287,7 +292,7 @@ fn ratchet_decrypt_key(s: &mut Session, dh: [u8; 32], pn: u32, n: u32) -> Option
     }
     if s.dhr_pub != Some(dh) {
         skip_message_keys(s, pn);
-        dh_ratchet(s, dh);
+        dh_ratchet(s, dh)?;
     }
     skip_message_keys(s, n);
     // Fail closed if the skip was refused (gap > MAX_SKIP): `skip_message_keys`
@@ -372,9 +377,9 @@ pub fn begin(
     };
 
     let ik_a_priv = keys::ik_priv(seed);
-    let dh1 = curve::dh(&ik_a_priv, &spk_b);
-    let dh2 = curve::dh(&eph, &ik_b);
-    let dh3 = curve::dh(&eph, &spk_b);
+    let dh1 = curve::dh_checked(&ik_a_priv, &spk_b)?;
+    let dh2 = curve::dh_checked(&eph, &ik_b)?;
+    let dh3 = curve::dh_checked(&eph, &spk_b)?;
     let mut ikm = Vec::with_capacity(96);
     ikm.extend_from_slice(&dh1);
     ikm.extend_from_slice(&dh2);
@@ -385,7 +390,7 @@ pub fn begin(
     // RatchetInitAlice(SK, DHr = spk_b).
     let dhs_priv = rand32();
     let dhs_pub = curve::public_key(&dhs_priv);
-    let (rk, cks) = kdf_rk(&sk, &curve::dh(&dhs_priv, &spk_b));
+    let (rk, cks) = kdf_rk(&sk, &curve::dh_checked(&dhs_priv, &spk_b)?);
 
     let tck_send = kdf32("epix-channel/tck/v1", &sk, b"a2b");
     let tck_recv = kdf32("epix-channel/tck/v1", &sk, b"b2a");
@@ -484,7 +489,9 @@ pub fn fc_candidate(seed: &[u8; 32], tag: &[u8; 32], ct: &[u8]) -> bool {
         return false;
     }
     let Some(eph_pub) = curve::elligator_decode(tag) else { return false };
-    let dh2 = curve::dh(&keys::ik_priv(seed), &eph_pub);
+    // A small-order tag (e.g. 0^32 decodes to u = 0) would give every
+    // identity the same public DH2: never a match.
+    let Some(dh2) = curve::dh_checked(&keys::ik_priv(seed), &eph_pub) else { return false };
     let fc_key = kdf32("epix-channel/fc-hdr/v1", tag, &dh2);
     aead_open(&fc_key, &nonce_from("fc-hdr", tag), tag, &ct[..FC_HDR_BLOCK]).is_some()
 }
@@ -503,7 +510,7 @@ pub fn open_first(
     }
     let eph_pub = curve::elligator_decode(tag)?;
     let ik_b_priv = keys::ik_priv(seed);
-    let dh2 = curve::dh(&ik_b_priv, &eph_pub);
+    let dh2 = curve::dh_checked(&ik_b_priv, &eph_pub)?;
     let fc_key = kdf32("epix-channel/fc-hdr/v1", tag, &dh2);
     let hp = aead_open(&fc_key, &nonce_from("fc-hdr", tag), tag, &ct[..FC_HDR_BLOCK])?;
     if hp.len() < 70 {
@@ -517,8 +524,9 @@ pub fn open_first(
 
     // X3DH responder.
     let spk_b_priv = keys::spk_priv(seed, spk_idx);
-    let dh1 = curve::dh(&spk_b_priv, &ik_a);
-    let dh3 = curve::dh(&spk_b_priv, &eph_pub);
+    // A small-order ik_a needs no private key to produce DH1: refuse it.
+    let dh1 = curve::dh_checked(&spk_b_priv, &ik_a)?;
+    let dh3 = curve::dh_checked(&spk_b_priv, &eph_pub)?;
     let mut ikm = Vec::with_capacity(96);
     ikm.extend_from_slice(&dh1);
     ikm.extend_from_slice(&dh2);

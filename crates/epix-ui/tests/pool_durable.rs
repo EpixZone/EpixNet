@@ -827,3 +827,59 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
         serde_json::from_slice(&XiteStorage::new(&root).read(&shard).unwrap()).unwrap();
     assert_eq!(pool::pool_records_of(&persisted), vec![better]);
 }
+
+fn record_at(private_key: &str, marker: u8, epoch: i64) -> Value {
+    let mut value = record(private_key, marker, false);
+    value.as_object_mut().unwrap().remove("sign");
+    value["epoch"] = json!(epoch);
+    value["sign"] = json!(epix_crypt::sign(&record_signed_data(&value), private_key).unwrap());
+    value
+}
+
+/// A shard of a
+/// CLOSED week (older than last week) holds mail that was already sent and
+/// that nobody re-sends. An inbound push of higher-work records must not
+/// evict it; the push is refused and the shard is unchanged. In the current
+/// week, work-ordered eviction still converges as before.
+#[tokio::test]
+async fn closed_week_push_cannot_evict_held_records() {
+    for (label, days_back, evicts) in [("closed week", 21, false), ("current week", 0, true)] {
+        let key = epix_crypt::new_seed();
+        let epoch = pool::epoch_now(now_ms()) - days_back;
+        let mut candidates: Vec<Value> = (1..=16).map(|marker| record_at(&key, marker, epoch)).collect();
+        // Eviction keeps the lowest work ids: the flood is the most work.
+        candidates.sort_by_key(work_id);
+        let flood: Vec<Value> = candidates[..2].to_vec();
+        let held: Vec<Value> = candidates[candidates.len() - 2..].to_vec();
+        // Room for about three records: the held two fit, two more do not.
+        let cap = serde_json::to_vec(&pool::make_pool_container(candidates[4..7].to_vec())).unwrap().len();
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("xite");
+        let state = node(home.path(), &root, cap).await;
+        let rule = state.pool_rules_for(XITE).await.remove(0);
+        let tag = base64::engine::general_purpose::STANDARD
+            .decode(held[0]["tag"].as_str().unwrap())
+            .unwrap();
+        let shard = pool::shard_path(&rule, epoch, &tag);
+        let push = |records: Vec<Value>| {
+            serde_json::to_vec(&pool::make_pool_container(records)).unwrap()
+        };
+        state.apply_inbound_pool_update(XITE, &shard, &push(held.clone())).await.unwrap();
+        let before = std::fs::read(root.join(&shard)).unwrap();
+
+        let result = state.apply_inbound_pool_update(XITE, &shard, &push(flood)).await;
+        let after: Value = serde_json::from_slice(&std::fs::read(root.join(&shard)).unwrap()).unwrap();
+        let kept = held
+            .iter()
+            .filter(|h| pool::pool_records_of(&after).iter().any(|r| r["sign"] == h["sign"]))
+            .count();
+        eprintln!("{label}: flood push -> {:?}; held records kept {kept} of 2", result.as_ref().map(|_| "accepted"));
+        if evicts {
+            assert!(kept < 2, "{label}: the work-ordered eviction rule changed");
+        } else {
+            assert!(result.is_err(), "{label}: the flood was accepted");
+            assert_eq!(std::fs::read(root.join(&shard)).unwrap(), before, "{label}: shard changed");
+        }
+    }
+}

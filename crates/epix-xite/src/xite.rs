@@ -3489,6 +3489,111 @@ mod tests {
         assert!(!verified.contains_key("corrupt/child/content.json"));
     }
 
+    /// A hub user stores a manifest that
+    /// declares `user_contents` of its own plus a manifest one level further
+    /// down that only those self-written rules would allow, and a second user
+    /// stores an extra manifest in a subdirectory to get a second quota. The
+    /// stored walk (restart, clone) must admit none of them.
+    #[test]
+    fn stored_walk_refuses_units_nested_in_a_user_directory() {
+        let xite_key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&xite_key).unwrap();
+        let mallory_key = epix_crypt::new_seed();
+        let mallory = epix_crypt::privatekey_to_address(&mallory_key).unwrap();
+        let nested_key = epix_crypt::new_seed();
+        let nested = epix_crypt::privatekey_to_address(&nested_key).unwrap();
+        let user_key = epix_crypt::new_seed();
+        let user = epix_crypt::privatekey_to_address(&user_key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let write = |path: &str, mut content: Value, key: &str| {
+            content["address"] = json!(address);
+            if path != "content.json" {
+                content["inner_path"] = json!(path);
+            }
+            storage.write(path, &signed(content, key)).unwrap();
+        };
+        write(
+            "content.json",
+            json!({ "modified": 1, "files": {}, "includes": { "data/users/content.json": {} } }),
+            &xite_key,
+        );
+        write(
+            "data/users/content.json",
+            json!({
+                "modified": 2, "files": {},
+                "user_contents": {
+                    "permissions": {}, "cert_signers": {},
+                    "permission_rules": {
+                        ".*": { "files_allowed": "data\\.json", "max_size": 10000 },
+                    },
+                },
+            }),
+            &xite_key,
+        );
+        let mallory_path = format!("data/users/{mallory}/content.json");
+        write(
+            &mallory_path,
+            json!({ "modified": 3, "files": {}, "user_contents": {} }),
+            &mallory_key,
+        );
+        let nested_path = format!("data/users/{mallory}/{nested}/content.json");
+        write(
+            &nested_path,
+            json!({
+                "modified": 4,
+                "cert_user_id": "admin@xid.epix",
+                "files": { "evil.html": { "size": 50_000_000, "sha512": "0".repeat(64) } },
+            }),
+            &nested_key,
+        );
+        let user_path = format!("data/users/{user}/content.json");
+        let quota_file = json!({ "data.json": { "size": 9000, "sha512": "0".repeat(64) } });
+        write(&user_path, json!({ "modified": 3, "files": quota_file.clone() }), &user_key);
+        let extra_path = format!("data/users/{user}/x1/content.json");
+        write(&extra_path, json!({ "modified": 4, "files": quota_file }), &user_key);
+
+        let paths = vec![
+            "data/users/content.json".to_string(),
+            mallory_path.clone(),
+            user_path.clone(),
+            nested_path.clone(),
+            extra_path.clone(),
+        ];
+        let mut xite = Xite::new(Address::parse(address.clone()).unwrap(), storage.clone());
+        let mut walk = xite
+            .begin_verified_manifest_walk(paths, 8)
+            .unwrap()
+            .unwrap();
+        let mut verified = std::collections::HashMap::new();
+        let none = std::collections::HashMap::new();
+        while let Some(path) = walk.next_path().map(str::to_string) {
+            if let Ok(Some(item)) = xite.verify_next_stored_manifest(&mut walk, &path, &none) {
+                verified.insert(path, item.governing_path().to_string());
+            }
+        }
+        assert_eq!(
+            verified.get(&user_path).map(String::as_str),
+            Some("data/users/content.json"),
+            "an ordinary user manifest stays governed by the owner's rules"
+        );
+        assert_eq!(
+            verified.get(&nested_path),
+            None,
+            "a manifest nested in a user directory was admitted under that user's own rules"
+        );
+        assert_eq!(
+            verified.get(&mallory_path),
+            None,
+            "a user manifest declaring user_contents was admitted"
+        );
+        assert_eq!(
+            verified.get(&extra_path),
+            None,
+            "a second manifest in a subdirectory of a user directory was admitted"
+        );
+    }
+
     #[test]
     fn verified_manifest_walk_refuses_oversize_or_duplicate_sources() {
         let key = epix_crypt::new_seed();

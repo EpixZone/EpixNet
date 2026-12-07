@@ -252,8 +252,26 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn siteblock_add_checked(&self, address: &str, reason: &str) -> Result<(), String> {
-        self.change_siteblock(address, Some(reason)).await
+    /// Block `address` (a xite address or its sha256 hash) and pause every
+    /// held xite the entry matches, so inbound updates, resync and seeding
+    /// stop as well as serving. The files stay; the
+    /// returned addresses are the paused xites, so the caller can offer to
+    /// delete them. Unblocking leaves them paused for the user to resume.
+    pub async fn siteblock_add_checked(&self, address: &str, reason: &str) -> Result<Vec<String>, String> {
+        self.change_siteblock(address, Some(reason)).await?;
+        let mut paused = Vec::new();
+        for held in self.xite_addresses().await {
+            let hashed = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(held.as_bytes()))
+            };
+            if held != address && hashed != address {
+                continue;
+            }
+            self.set_serving_checked(&held, false).await?;
+            paused.push(held);
+        }
+        Ok(paused)
     }
 
     pub async fn siteblock_remove_checked(&self, address: &str) -> Result<(), String> {

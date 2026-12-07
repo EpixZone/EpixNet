@@ -48,6 +48,30 @@ pub trait AnnounceSender: Send + Sync {
             .await
             .map_err(AttemptError::Failed)
     }
+
+    /// Send the announce over a link that leaves through a Tor exit, so the
+    /// tracker sees the exit, never our IP, and the link presents nothing of
+    /// our clearnet identity. Used to register our onion and i2p addresses
+    /// with a clearnet tracker without tying them to our IP.
+    /// Senders without a Tor route refuse.
+    async fn send_via_tor(
+        &self,
+        _tracker: &PeerAddr,
+        _payload: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        Err("no Tor exit route".into())
+    }
+}
+
+/// An [`AnnounceSender`] whose every send leaves through a Tor exit
+/// ([`AnnounceSender::send_via_tor`]).
+pub struct ViaTor<'a>(pub &'a dyn AnnounceSender);
+
+#[async_trait::async_trait]
+impl AnnounceSender for ViaTor<'_> {
+    async fn send(&self, tracker: &PeerAddr, payload: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+        self.0.send_via_tor(tracker, payload).await
+    }
 }
 
 /// Parameters for an `announce` request.

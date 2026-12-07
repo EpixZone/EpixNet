@@ -150,3 +150,93 @@ fn corrupt_body_is_addressed_but_unopenable() {
     assert!(e.open_first(&bob, &fc.tag, &[]).is_err());
     assert!(!e.first_contact_candidate(&bob, &fc.tag, &[0u8; 3]));
 }
+
+// --- Low-order (all-zero) points ------------------------------
+
+/// The "universal" first-contact keyslot: detection tag 0^32
+/// decodes to the order-2 point u = 0, so every recipient's detection DH is
+/// 0^32, and a header claiming `ik_a = 0^32` and `ratchet_pub = 0^32` makes
+/// DH1/DH3 and the first DH-ratchet output 0^32 as well. Every key the
+/// recipient derives is then a public constant, so the attacker can build
+/// this keyslot without any recipient key material. Built only from the
+/// crate's public KDF/MAC/AEAD primitives, exactly as an attacker would.
+fn universal_zero_keyslot() -> ([u8; 32], Vec<u8>) {
+    use epix_pairwise_engine::crypto::{aead_seal, kdf, kdf32, mac};
+    let tag = [0u8; 32];
+    let zero = [0u8; 32];
+    // Header block: fc_key = KDF(tag, DH2 = 0), nonce from the public tag.
+    let fc_key = kdf32("epix-channel/fc-hdr/v1", &tag, &zero);
+    let mut hdr_nonce = [0u8; 12];
+    kdf("fc-hdr", &[], &tag, &mut hdr_nonce);
+    let mut hp = vec![0u8; 128];
+    // ik_a = 0 (hp[..32]), ratchet_pub_a = 0 (hp[32..64]), spk_idx = 0.
+    let xid = b"mallory.epix";
+    hp[68..70].copy_from_slice(&(xid.len() as u16).to_le_bytes());
+    hp[70..70 + xid.len()].copy_from_slice(xid);
+    let mut ct = aead_seal(&fc_key, &hdr_nonce, &tag, &hp);
+    // Body block: SK = KDF(0^96), then the responder's first DH-ratchet step
+    // kdf_rk(SK, DH(spk_b, 0) = 0) and the n = 0 chain message key.
+    let sk = kdf32("epix-channel/x3dh/v1", &[0xFFu8; 32], &[0u8; 96]);
+    let mut rk_ck = [0u8; 64];
+    kdf("epix-channel/rk/v1", &sk, &zero, &mut rk_ck);
+    let ckr: [u8; 32] = rk_ck[32..].try_into().unwrap();
+    let mk = mac(&ckr, &[1]);
+    let mut kn = [0u8; 44];
+    kdf("epix-channel/mk/v1", &mk, &[], &mut kn);
+    let key: [u8; 32] = kn[..32].try_into().unwrap();
+    let nonce: [u8; 12] = kn[32..44].try_into().unwrap();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "c": hex::encode([0x55u8; 16]), "m": [], "s": "hi", "b": "to everyone", "t": 1
+    }))
+    .unwrap();
+    // LEN(4, LE) || payload || zeros, to the 512-byte keyslot bucket.
+    let mut body = vec![0u8; 512 - 144 - 16];
+    body[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    body[4..4 + payload.len()].copy_from_slice(&payload);
+    ct.extend_from_slice(&aead_seal(&key, &nonce, &tag, &body));
+    (tag, ct)
+}
+
+#[test]
+fn zero_tag_keyslot_opens_for_no_identity() {
+    let e = PairwiseEngine;
+    let (tag, ct) = universal_zero_keyslot();
+    assert_eq!(ct.len(), 512, "a keyslot-sized record");
+    // Three unrelated identities that share no key material with the
+    // attacker. Before the fix every one of them accepted the same keyslot as
+    // a first contact authenticated by ik_a = 0^32.
+    for _ in 0..3 {
+        let victim = IdentitySecret::new(seed());
+        let opened = e.open_first(&victim, &tag, &ct);
+        assert!(
+            opened.is_err(),
+            "the universal keyslot opened for an unrelated identity: {:?}",
+            opened.ok().map(|o| (o.sender_xid, o.ik_a, o.body))
+        );
+        assert!(
+            !e.first_contact_candidate(&victim, &tag, &ct),
+            "a low-order detection tag must not match an identity"
+        );
+    }
+}
+
+#[test]
+fn low_order_bundle_keys_are_unusable() {
+    use base64::Engine as _;
+    let e = PairwiseEngine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let honest = e.publish_bundle(&IdentitySecret::new(seed()), "mallory.epix");
+    // The same bundle with the identity key replaced by the order-2 point 0
+    // (what the attacker publishes so its zero ik_a passes the anti-spoof).
+    let mut zero_ik = honest.clone();
+    zero_ik["ik"] = serde_json::json!(b64(&[0u8; 32]));
+    assert!(e.sender_ik(&honest).is_some(), "an honest bundle stays usable");
+    assert!(e.sender_ik(&zero_ik).is_none(), "a zero identity key must not bind a sender");
+    // An honest sender must not seal to a zero-key bundle either: every key
+    // that session derives would be readable by any pool observer.
+    let alice = IdentitySecret::new(seed());
+    assert!(e.begin_session(&alice, &zero_ik, [2u8; 16]).is_err());
+    let mut zero_spk = honest.clone();
+    zero_spk["spk"] = serde_json::json!(b64(&[0u8; 32]));
+    assert!(e.begin_session(&alice, &zero_spk, [3u8; 16]).is_err());
+}

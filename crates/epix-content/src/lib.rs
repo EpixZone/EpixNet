@@ -24,7 +24,8 @@ pub use pool::{
     POOL_RECORD_FORMAT,
 };
 pub use record::{
-    derive_post_id, derive_post_id_keyed, record_signed_data, verify_record, RecordError,
+    derive_post_id, derive_post_id_keyed, record_context_value, record_signed_data, verify_record,
+    verify_record_in, RecordContext, RecordError, RECORD_CONTEXT_FIELD, RECORD_CONTEXT_POLICY_KEY,
     CLOCK_SKEW_BOUND_MS,
 };
 pub use verify::{
@@ -44,11 +45,41 @@ pub fn signed_data(content: &Value) -> String {
     dumps_sorted(&c)
 }
 
+/// The signing domain of a content.json signature: a
+/// signature over [`domain_signed_data`] can never double as a merge record,
+/// a message an xite asked the identity key to sign, or another xite's
+/// manifest, because the payload names its purpose and its xite.
+pub const CONTENT_SIGN_DOMAIN: &str = "EpixNet-content-v1";
+
+/// The domain-separated payload of a content.json of xite `xite_address`:
+/// `"EpixNet-content-v1\0<xite address>\0<canonical payload>"`.
+pub fn domain_signed_data(xite_address: &str, data: &str) -> String {
+    format!("{CONTENT_SIGN_DOMAIN}\0{xite_address}\0{data}")
+}
+
+/// Whether `sig` by `address` signs the canonical payload `data` of a
+/// content.json of xite `xite_address`, in either accepted form: the legacy
+/// bare payload or the domain-separated one ([`domain_signed_data`]), each
+/// with either hash scheme. Verifiers accept both during the transition; a
+/// later release makes signers emit only the domain form.
+pub fn verify_content_signature(data: &str, xite_address: &str, address: &str, sig: &str) -> bool {
+    if epix_crypt::verify(data, address, sig) || epix_crypt::verify_keccak(data, address, sig) {
+        return true;
+    }
+    let domain = domain_signed_data(xite_address, data);
+    epix_crypt::verify(&domain, address, sig) || epix_crypt::verify_keccak(&domain, address, sig)
+}
+
 /// Verify the signature `signs[address]` against the canonical payload.
 /// Returns false if the address has no entry in `signs` or the signature is bad.
 pub fn verify_signer(content: &Value, address: &str) -> bool {
+    let xite = content.get("address").and_then(Value::as_str).unwrap_or("");
     match content.get("signs").and_then(|s| s.get(address)).and_then(|v| v.as_str()) {
-        Some(sig) => epix_crypt::verify(&signed_data(content), address, sig),
+        Some(sig) => {
+            let data = signed_data(content);
+            epix_crypt::verify(&data, address, sig)
+                || epix_crypt::verify(&domain_signed_data(xite, &data), address, sig)
+        }
         None => false,
     }
 }
@@ -63,9 +94,13 @@ pub fn verify_all(content: &Value) -> Vec<(String, bool)> {
             signs
                 .iter()
                 .map(|(addr, sig)| {
+                    let xite = content.get("address").and_then(Value::as_str).unwrap_or("");
                     let ok = sig
                         .as_str()
-                        .map(|s| epix_crypt::verify(&data, addr, s))
+                        .map(|s| {
+                            epix_crypt::verify(&data, addr, s)
+                                || epix_crypt::verify(&domain_signed_data(xite, &data), addr, s)
+                        })
                         .unwrap_or(false);
                     (addr.clone(), ok)
                 })
@@ -96,10 +131,49 @@ pub fn sign(content: &mut Value, privatekey: &str) -> Result<String> {
     Ok(sig)
 }
 
+/// Sign `content` like [`sign`], over the domain-separated payload
+/// ([`domain_signed_data`]) of xite `xite_address`. Nodes from this release
+/// on verify it; signers switch to it once peers have upgraded.
+pub fn sign_domain(content: &mut Value, privatekey: &str, xite_address: &str) -> Result<String> {
+    let data = domain_signed_data(xite_address, &signed_data(content));
+    let address = epix_crypt::privatekey_to_address(privatekey)
+        .map_err(|_| Error::Crypt("that is not a valid private key".into()))?;
+    let sig = epix_crypt::sign(&data, privatekey).map_err(Error::Crypt)?;
+    if let Value::Object(map) = content {
+        map.remove("sign");
+        let mut signs = serde_json::Map::new();
+        signs.insert(address, Value::String(sig.clone()));
+        map.insert("signs".to_string(), Value::Object(signs));
+    } else {
+        return Err(Error::Protocol("content is not a JSON object".into()));
+    }
+    Ok(sig)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A domain-separated content signature verifies,
+    /// for its own xite only, and the bare payload signature still does.
+    #[test]
+    fn domain_separated_content_signatures_verify_for_their_xite_only() {
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut content = json!({ "address": address, "modified": 1, "files": {} });
+        sign_domain(&mut content, &key, &address).unwrap();
+        assert!(verify_signer(&content, &address));
+        let data = signed_data(&content);
+        let sig = content["signs"][&address].as_str().unwrap();
+        assert!(verify_content_signature(&data, &address, &address, sig));
+        assert!(!verify_content_signature(&data, "epix1otherxite", &address, sig));
+        // The domain signature is not a signature over the bare payload, so a
+        // node that only knows the legacy form cannot be fed it as one.
+        assert!(!epix_crypt::verify(&data, &address, sig));
+        sign(&mut content, &key).unwrap();
+        assert!(verify_signer(&content, &address), "the legacy form still verifies");
+    }
 
     #[test]
     fn separators_and_sorting_match_python() {

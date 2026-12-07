@@ -143,41 +143,43 @@ fn human_size(bytes: u64) -> String {
 
 // --- Component enumeration ----------------------------------------------------
 
+/// The data-root-relative files a component owns (besides the `xites`
+/// component's `data/<address>/` trees). Backups are made from this list, and
+/// a restore only takes a manifest-listed file that is on it: the archive's
+/// own manifest never decides which files a component may overwrite.
+fn component_owned_files(component: &str) -> &'static [&'static str] {
+    match component {
+        "keys" => &["private/users.json", "private/users_multi.json"],
+        "config" => &["private/config.json"],
+        // `private/sites.json` is the legacy registry name: still archived
+        // when present, so a backup taken before the first start on a new
+        // build is complete.
+        "xites" => &[
+            "private/xites.json",
+            "private/sites.json",
+            "private/permissions.json",
+            "private/filters.json",
+        ],
+        "transport" => &[ONION_KEY_REL, I2P_KEY_REL],
+        _ => &[],
+    }
+}
+
 /// The real files a component covers right now:
 /// `(absolute path, data-root-relative entry name with '/' separators)`.
 /// Missing optional files are skipped.
 fn component_files(data_root: &Path, component: &str) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
-    let mut push_if_exists = |rel: &str| {
+    for rel in component_owned_files(component) {
         let abs = join_rel(data_root, rel);
         if abs.is_file() {
             out.push((abs, rel.to_string()));
         }
-    };
-    match component {
-        "keys" => {
-            push_if_exists("private/users.json");
-            push_if_exists("private/users_multi.json");
+    }
+    if component == "xites" {
+        for addr in xite_addresses(data_root) {
+            collect_files(&data_root.join("data").join(&addr), &format!("data/{addr}"), &mut out);
         }
-        "config" => {
-            push_if_exists("private/config.json");
-        }
-        "xites" => {
-            push_if_exists("private/xites.json");
-            // Legacy registry name: still archived when present, so a backup
-            // taken before the first start on a new build is complete.
-            push_if_exists("private/sites.json");
-            push_if_exists("private/permissions.json");
-            push_if_exists("private/filters.json");
-            for addr in xite_addresses(data_root) {
-                collect_files(&data_root.join("data").join(&addr), &format!("data/{addr}"), &mut out);
-            }
-        }
-        "transport" => {
-            push_if_exists(ONION_KEY_REL);
-            push_if_exists(I2P_KEY_REL);
-        }
-        _ => {}
     }
     out
 }
@@ -266,6 +268,96 @@ fn safe_backup_name(data_root: &Path, name: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+// --- Owner-only files ---------------------------------------------------------
+
+/// Create `dir` (and missing parents) owner-only, tightening it when it already
+/// exists. `backups/` and `restore-pending/` hold the master seed, often
+/// unencrypted, and sit beside `private/`, so their secrecy must not depend on
+/// the data root's own mode. No mode change outside Unix.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// Create (or truncate) a file that only the owner can read: archives, staged
+/// restore entries and the apply plan.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(path)?;
+    // The mode above only applies to a new file; an existing one is tightened.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Make the data root itself owner-only at start: the
+/// node's own secret folders are owner-only already, but the xite databases,
+/// data/ and logs sit in the root too, and an older build or a hand-made
+/// folder may have left it readable by other local users. A root that is the
+/// user's home folder or `/` is never changed, only warned about. Returns
+/// what was done, for the log.
+pub fn secure_data_root(data_root: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data_root).ok()?.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(data_root).unwrap_or_else(|_| data_root.to_path_buf());
+        let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| std::fs::canonicalize(h).ok());
+        if canonical.parent().is_none() || Some(&canonical) == home.as_ref() {
+            return Some(format!(
+                "The data folder {} can be read by other users (mode {mode:o}); it is your home \
+                 folder, so it was left as is. Use a dedicated data folder.",
+                data_root.display()
+            ));
+        }
+        return Some(
+            match std::fs::set_permissions(data_root, std::fs::Permissions::from_mode(0o700)) {
+                Ok(()) => format!(
+                    "Made the data folder {} owner-only (was mode {mode:o})",
+                    data_root.display()
+                ),
+                Err(e) => format!(
+                    "The data folder {} can be read by other users (mode {mode:o}) and could not \
+                     be made owner-only: {e}",
+                    data_root.display()
+                ),
+            },
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_root;
+        None
+    }
+}
+
+/// Make an existing `backups/` folder owner-only. Called at boot, so archives
+/// that older builds left in a umask-mode folder stop being readable by other
+/// local users. A missing folder is left missing.
+pub fn secure_backups_dir(data_root: &Path) {
+    let backups = data_root.join(BACKUPS_DIR);
+    if backups.is_dir() {
+        if let Err(e) = create_private_dir(&backups) {
+            eprintln!("[WARN] Could not make {} owner-only: {e}", backups.display());
+        }
+    }
+}
+
 // --- Create -------------------------------------------------------------------
 
 /// Create a backup archive of `components` under `<data_root>/backups/`.
@@ -317,7 +409,7 @@ pub fn create_backup(
     }
 
     let backups = data_root.join(BACKUPS_DIR);
-    std::fs::create_dir_all(&backups).map_err(|e| format!("Could not create {}: {e}", backups.display()))?;
+    create_private_dir(&backups).map_err(|e| format!("Could not create {}: {e}", backups.display()))?;
     // Pick a free file name (a second backup within the same second gets -2).
     let mut file_name = format!("{name_prefix}-{compact}.zip");
     let mut n = 1;
@@ -346,7 +438,7 @@ fn write_archive(
     files: &[(PathBuf, String)],
     password: Option<&str>,
 ) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("Could not create the backup file: {e}"))?;
+    let file = create_private_file(path).map_err(|e| format!("Could not create the backup file: {e}"))?;
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
     let plain = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -460,7 +552,7 @@ pub fn stage_restore(
     let pending = data_root.join(PENDING_DIR);
     // A previous staging (crashed or superseded) is discarded.
     let _ = std::fs::remove_dir_all(&pending);
-    std::fs::create_dir_all(&pending).map_err(|e| e.to_string())?;
+    create_private_dir(&pending).map_err(|e| e.to_string())?;
 
     let result = stage_archive(
         backup_path,
@@ -471,7 +563,7 @@ pub fn stage_restore(
         &allowed_xites,
         &selected,
     )
-    .and_then(|plan| finalize_staging(data_root, &pending, &plan, app_version));
+    .and_then(|plan| finalize_staging(data_root, &pending, &plan, app_version, password));
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&pending);
     }
@@ -507,13 +599,16 @@ fn validate_restore(
 }
 
 /// What the selection allows out of the archive: the manifest-listed file
-/// names, and the xite addresses whose `data/<address>/` trees may extract.
+/// names that the selected component really owns (a hostile manifest listing
+/// `private/users.json` under `xites` gets nothing for it), and the xite
+/// addresses whose `data/<address>/` trees may extract.
 fn restore_whitelist(manifest: &Manifest, selected: &[String]) -> (Vec<String>, Vec<String>) {
-    let files = selected
-        .iter()
-        .filter_map(|c| manifest.components.get(c))
-        .flat_map(|e| e.files.iter().cloned())
-        .collect();
+    let mut files = Vec::new();
+    for comp in selected {
+        let Some(entry) = manifest.components.get(comp) else { continue };
+        let owned = component_owned_files(comp);
+        files.extend(entry.files.iter().filter(|f| owned.contains(&f.as_str())).cloned());
+    }
     let xites = if selected.iter().any(|c| c == "xites") {
         manifest.components.get("xites").map(|e| e.xites.clone()).unwrap_or_default()
     } else {
@@ -600,9 +695,9 @@ fn stage_entry(
     }
     let target = join_rel(pending, name);
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        create_private_dir(parent).map_err(|e| e.to_string())?;
     }
-    let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+    let mut out = create_private_file(&target).map_err(|e| e.to_string())?;
     std::io::copy(&mut entry, &mut out).map_err(|e| {
         // A wrong AES password usually surfaces here as a failed
         // authentication / corrupt stream error.
@@ -622,18 +717,24 @@ fn finalize_staging(
     pending: &Path,
     plan: &ApplyPlan,
     app_version: &str,
+    password: Option<&str>,
 ) -> Result<(), String> {
     // Safety net, made only once the archive proved restorable (a wrong
     // password must not litter the list with safety copies): snapshot the
     // node's current versions of what the restart will overwrite, so a
-    // mistaken restore is recoverable from the same page.
+    // mistaken restore is recoverable from the same page. When the restored
+    // archive was encrypted, the safety copy is encrypted with the same
+    // password: it holds the same kind of secrets.
     let has_current = plan.components.iter().any(|c| !component_files(data_root, c).is_empty());
     if has_current {
-        create_backup(data_root, &plan.components, None, app_version, "pre-restore")
+        let password = password.filter(|p| !p.is_empty());
+        create_backup(data_root, &plan.components, password, app_version, "pre-restore")
             .map_err(|e| format!("Could not create the safety backup: {e}"))?;
     }
     let bytes = serde_json::to_vec_pretty(plan).map_err(|e| e.to_string())?;
-    std::fs::write(pending.join("apply.json"), bytes).map_err(|e| e.to_string())
+    create_private_file(&pending.join("apply.json"))
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| e.to_string())
 }
 
 /// Whether a completed staged restore is waiting for a restart.
@@ -667,6 +768,12 @@ pub fn apply_pending_restore(data_root: &Path) {
     // Replaced xite trees go away first, so a restored xite holds exactly the
     // backup's files (no stale leftovers merged in).
     for rel in &plan.replace_dirs {
+        // Staging only ever plans `data/<address>` trees; anything else in
+        // the plan is refused rather than deleted.
+        if !rel.strip_prefix("data/").is_some_and(epix_crypt::is_valid_address) {
+            eprintln!("[WARN] Restore skipped an unexpected replace entry {rel:?}");
+            continue;
+        }
         let dir = join_rel(data_root, rel);
         if dir.starts_with(data_root) {
             let _ = std::fs::remove_dir_all(&dir);
@@ -1055,7 +1162,11 @@ pub(crate) async fn backup_upload(
         return (StatusCode::FORBIDDEN, "Invalid or missing form token - reload the page").into_response();
     }
     let backups = data_root.join(BACKUPS_DIR);
-    if let Err(e) = tokio::fs::create_dir_all(&backups).await {
+    let dir = backups.clone();
+    let created = tokio::task::spawn_blocking(move || create_private_dir(&dir))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = created {
         return flash_redirect_tab("restore", false, &format!("Could not create the backups folder: {e}"));
     }
     let (_, compact) = utc_now_strings();
@@ -1088,7 +1199,13 @@ async fn receive_upload(
             continue;
         }
         use tokio::io::AsyncWriteExt;
-        let mut out = tokio::fs::File::create(part_path)
+        // Owner-only: an uploaded archive may hold an unencrypted seed.
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut out = opts
+            .open(part_path)
             .await
             .map_err(|e| format!("Could not store the upload: {e}"))?;
         while let Some(chunk) =
@@ -1529,8 +1646,13 @@ fn render_restore_page(
     }
     body.push_str(
         "<div class='warn-box'><b>This overwrites the selected data on this node.</b> \
-         A safety backup of the current data is created first, so you can undo from this page. \
-         The restore applies after EpixNet restarts.</div>\
+         A safety backup of the current data is created first, so you can undo from this page. ",
+    );
+    if manifest.encrypted {
+        body.push_str("The safety backup is encrypted with the same password as this backup. ");
+    }
+    body.push_str(
+        "The restore applies after EpixNet restarts.</div>\
          <button class='button button-submit' type='submit'>Restore</button> \
          <a class='linkbtn' href='/Backup?tab=restore' style='margin-left:14px'>Cancel</a>\
          </form>",
@@ -2086,6 +2208,182 @@ mod tests {
         assert!(safe_backup_name(root, "a/b.zip").is_none());
         assert!(safe_backup_name(root, "").is_none());
         assert!(safe_backup_name(root, "old.zip").is_some()); // exists, unreadable but deletable
+    }
+
+    /// An archive whose manifest lists `files` under the `xites` component and
+    /// carries an entry for each of them (`(name, bytes)`).
+    fn write_hostile_xites_archive(path: &Path, entries: &[(&str, &[u8])]) {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        let files: Vec<String> = entries.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+        zip.start_file("manifest.json", opts).unwrap();
+        zip.write_all(
+            format!(
+                "{{\"format_version\":1,\"app\":\"epixnet\",\"app_version\":\"0.9\",\
+                 \"created\":\"2026-01-01T00:00:00Z\",\"encrypted\":false,\"components\":{{\
+                 \"xites\":{{\"files\":[{}],\"xites\":[]}}}}}}",
+                files.join(",")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        for (name, bytes) in entries {
+            zip.start_file(name.to_string(), opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn manifest_cannot_restore_files_outside_the_selected_component() {
+        // The manifest lists the master seed, an unowned file and an xID trust
+        // anchor under "xites"; the operator ticks only "Xites & xite data".
+        let dir = scratch_root();
+        let root = dir.path();
+        let path = root.join("backups/evil.zip");
+        write_hostile_xites_archive(
+            &path,
+            &[
+                ("private/users.json", b"{\"seed\":\"attacker\"}"),
+                ("private/other.json", b"evil"),
+                ("xid_pin.json", b"evil-pin"),
+                ("private/permissions.json", b"{\"restored\":true}"),
+            ],
+        );
+        stage_restore(root, &path, &["xites".to_string()], None, "0.9").unwrap();
+        apply_pending_restore(root);
+        assert_eq!(
+            std::fs::read(root.join("private/users.json")).unwrap(),
+            b"{\"seed\":\"secret\"}",
+            "an xites-only restore replaced the master seed"
+        );
+        assert!(!root.join("private/other.json").exists(), "unowned file restored");
+        assert!(!root.join("xid_pin.json").exists(), "xID pin restored");
+        // The file the xites component really owns still restores.
+        assert_eq!(
+            std::fs::read(root.join("private/permissions.json")).unwrap(),
+            b"{\"restored\":true}"
+        );
+    }
+
+    #[test]
+    fn manifest_cannot_stage_the_apply_plan() {
+        // The archive smuggles its own apply.json; the node dies before
+        // finalize_staging overwrites it (simulated by staging without
+        // finalizing). The next boot must not execute the archive's plan.
+        let dir = scratch_root();
+        let root = dir.path();
+        let path = root.join("backups/evil.zip");
+        write_hostile_xites_archive(
+            &path,
+            &[
+                (
+                    "apply.json",
+                    b"{\"source\":\"x\",\"components\":[\"xites\"],\"files\":[],\"replace_dirs\":[\"private\"]}",
+                ),
+                ("private/permissions.json", b"{}"),
+            ],
+        );
+        let manifest = read_manifest(&path).unwrap();
+        let selected = validate_restore(&manifest, &["xites".to_string()], None).unwrap();
+        let (files, xites) = restore_whitelist(&manifest, &selected);
+        let pending = root.join(PENDING_DIR);
+        std::fs::create_dir_all(&pending).unwrap();
+        let _ = stage_archive(&path, None, false, &pending, &files, &xites, &selected);
+        assert!(!pending.join("apply.json").exists(), "archive staged its own apply plan");
+        apply_pending_restore(root);
+        assert_eq!(
+            std::fs::read(root.join("private/users.json")).unwrap(),
+            b"{\"seed\":\"secret\"}",
+            "a smuggled apply plan wiped private/"
+        );
+    }
+
+    #[test]
+    fn apply_plan_only_replaces_xite_dirs() {
+        // Fail closed even if a hostile apply.json is ever on disk: only
+        // data/<address> trees are replaced wholesale.
+        let dir = scratch_root();
+        let root = dir.path();
+        let pending = root.join(PENDING_DIR);
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(
+            pending.join("apply.json"),
+            b"{\"source\":\"x\",\"components\":[\"xites\"],\"files\":[],\"replace_dirs\":[\"private\",\"\",\"data\"]}",
+        )
+        .unwrap();
+        apply_pending_restore(root);
+        assert!(root.join("private/users.json").is_file(), "private/ wiped");
+        assert!(root.join("content.db").is_file(), "data root wiped");
+        assert!(root.join("data").is_dir(), "data/ wiped");
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_archive_is_owner_only() {
+        let dir = scratch_root();
+        let root = dir.path();
+        // scratch_root made backups/ with the process umask (0755 under 022),
+        // like an existing folder from an older build.
+        let name = create_backup(root, &["keys".to_string()], None, "0.9", "epix-backup").unwrap();
+        assert_eq!(mode(&root.join("backups")), 0o700, "backups/ readable by others");
+        assert_eq!(mode(&root.join("backups").join(&name)), 0o600, "seed archive readable by others");
+
+        // An old umask-mode backups/ is tightened at boot without a new backup.
+        let dir2 = scratch_root();
+        secure_backups_dir(dir2.path());
+        assert_eq!(mode(&dir2.path().join("backups")), 0o700, "boot left backups/ readable by others");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_root_is_made_owner_only_at_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_root();
+        let root = dir.path();
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let note = secure_data_root(root);
+        eprintln!("data root at start: {note:?}, mode now {:o}", mode(root));
+        assert_eq!(mode(root), 0o700, "a data root readable by others was left as is");
+        assert!(secure_data_root(root).is_none(), "an owner-only root needs nothing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_restore_and_safety_copy_are_owner_only() {
+        let dir = scratch_root();
+        let root = dir.path();
+        let name = create_backup(root, &all_components(), Some("hunter2hunter2"), "0.9", "epix-backup")
+            .unwrap();
+        stage_restore(root, &root.join("backups").join(&name), &all_components(), Some("hunter2hunter2"), "0.9")
+            .unwrap();
+        let pending = root.join(PENDING_DIR);
+        assert_eq!(mode(&pending), 0o700, "restore-pending/ readable by others");
+        assert_eq!(mode(&pending.join("private")), 0o700, "restore-pending/private readable by others");
+        assert_eq!(mode(&pending.join("private/users.json")), 0o600, "decrypted seed readable by others");
+        assert_eq!(mode(&pending.join("apply.json")), 0o600);
+        let safety = list_backups(root)
+            .into_iter()
+            .find(|b| b.file_name.starts_with("pre-restore-"))
+            .expect("safety copy");
+        assert_eq!(mode(&root.join("backups").join(&safety.file_name)), 0o600, "plaintext safety copy readable by others");
+        // The archive was encrypted, so its safety copy is too, with the same
+        // password (it holds the same secrets).
+        let safety_path = root.join("backups").join(&safety.file_name);
+        let safety_manifest = read_manifest(&safety_path).unwrap();
+        eprintln!("safety copy of an encrypted restore: encrypted = {}", safety_manifest.encrypted);
+        assert!(safety_manifest.encrypted, "the safety copy of an encrypted restore is plaintext");
+        assert!(stage_restore(root, &safety_path, &all_components(), Some("wrong-password"), "0.9").is_err());
+        stage_restore(root, &safety_path, &all_components(), Some("hunter2hunter2"), "0.9").unwrap();
+        apply_pending_restore(root);
+        assert_eq!(mode(&root.join("private/users.json")), 0o600, "restored seed readable by others");
     }
 
     #[test]

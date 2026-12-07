@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -65,19 +66,82 @@ class PackagingTests(unittest.TestCase):
             "bash", str(HERE / "enable-sandbox.sh"), "--print-profile", "--firefox-path", path,
         ], text=True)
 
+    def private_folder(self):
+        # A folder only this user can write, with no world-writable folder
+        # above it (the role /run/user/<uid> plays for the AppImage launcher).
+        base = HERE.parents[1] / "target"
+        base.mkdir(exist_ok=True)  # absent in a checkout that never built
+        folder = Path(tempfile.mkdtemp(dir=base))
+        folder.chmod(0o700)
+        self.addCleanup(shutil.rmtree, folder, True)
+        return folder
+
     def test_sandbox_permission_survives_appimage_remounts(self):
+        private = self.private_folder()
         self.assertEqual(
-            self.sandbox_profile("/tmp/.mount_MyNameAb0123/usr/bin/firefox/firefox"),
-            self.sandbox_profile("/tmp/.mount_MyNameCd4567/usr/bin/firefox/firefox"),
+            self.sandbox_profile(f"{private}/.mount_MyNameAb0123/usr/bin/firefox/firefox"),
+            self.sandbox_profile(f"{private}/.mount_MyNameCd4567/usr/bin/firefox/firefox"),
         )
         self.assertEqual(
-            self.sandbox_profile("/tmp/.mount_EpixNeAb0123/usr/bin/firefox/firefox"),
+            self.sandbox_profile(f"{private}/.mount_EpixNeAb0123/usr/bin/firefox/firefox"),
+            self.sandbox_profile(f"{private}/.mount_EpixNeCd4567/usr/bin/firefox/firefox"),
+        )
+        # The AppImage rule is its own profile, never the native /opt rule.
+        self.assertNotEqual(
+            self.sandbox_profile(f"{private}/.mount_EpixNeAb0123/usr/bin/firefox/firefox"),
             self.sandbox_profile("/opt/epixnet/firefox/firefox"),
         )
         self.assertEqual(
-            self.sandbox_profile("/custom/appimage_extracted_123abc/usr/bin/firefox/firefox"),
-            self.sandbox_profile("/custom/appimage_extracted_987def/usr/bin/firefox/firefox"),
+            self.sandbox_profile(f"{private}/appimage_extracted_123abc/usr/bin/firefox/firefox"),
+            self.sandbox_profile(f"{private}/appimage_extracted_987def/usr/bin/firefox/firefox"),
         )
+
+    def test_no_appimage_rule_for_a_shared_folder(self):
+        # An AppImage mounted or extracted where
+        # another user can create a matching path (anything under /tmp) gets no
+        # rule; the launcher points the user to the .deb or .rpm instead.
+        for path in ("/tmp/.mount_EpixNeAb0123/usr/bin/firefox/firefox",
+                     "/tmp/appimage_extracted_123abc/usr/bin/firefox/firefox",
+                     "/var/tmp/.mount_EpixNeAb0123/usr/bin/firefox/firefox"):
+            result = subprocess.run([
+                "bash", str(HERE / "enable-sandbox.sh"), "--print-profile", "--firefox-path", path,
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 3, path + result.stdout)
+            self.assertNotIn("profile", result.stdout)
+            self.assertIn(".deb", result.stderr)
+
+    def test_apprun_relaunches_from_the_runtime_folder(self):
+        runtime = self.private_folder()
+        appdir = self.root / "mount"
+        (appdir / "usr/bin").mkdir(parents=True)
+        shutil.copy2(HERE / "AppRun", appdir / "AppRun")
+        record = self.root / "calls"
+        browser = appdir / "usr/bin/epix-browser"
+        browser.write_text('#!/bin/sh\nprintf "browser TMPDIR=%s\\n" "${TMPDIR-unset}" >> "$RECORD"\n')
+        browser.chmod(0o755)
+        image = self.root / "EpixNet.AppImage"
+        image.write_text('#!/bin/sh\nprintf "image TMPDIR=%s\\n" "$TMPDIR" >> "$RECORD"\n'
+                         f'exec "{appdir}/AppRun" "$@"\n')
+        image.chmod(0o755)
+        env = {"PATH": os.environ["PATH"], "APPIMAGE": str(image), "XDG_RUNTIME_DIR": str(runtime),
+               "TMPDIR": "/tmp", "RECORD": str(record)}
+        subprocess.run([str(appdir / "AppRun")], env=env, check=True)
+        self.assertEqual(record.read_text().splitlines(),
+                         [f"image TMPDIR={runtime}", "browser TMPDIR=/tmp"])
+
+    def test_native_profile_grants_no_world_writable_paths(self):
+        # The deb/rpm hook installs the rule for /opt/epixnet only. A path any
+        # local user can create (under /tmp) must not receive the userns grant.
+        native = subprocess.check_output(
+            ["bash", str(HERE / "enable-sandbox.sh"), "--print-profile"], text=True)
+        hook = (HERE / "update-desktop.sh").read_text()
+        hook_args = re.search(r"^\s*bash \S+/enable-sandbox\.sh(.*?)\|\|", hook, re.M).group(1).split()
+        installed = subprocess.check_output(
+            ["bash", str(HERE / "enable-sandbox.sh"), "--print-profile",
+             *[arg for arg in hook_args if arg != "--if-needed"]], text=True)
+        for profile in (native, installed, self.sandbox_profile("/opt/epixnet/firefox/firefox")):
+            self.assertNotIn("tmp/", profile)
+            self.assertIn("opt/epixnet/firefox/firefox", profile)
 
     def test_sandbox_rule_quotes_reserved_path_characters(self):
         profile = self.sandbox_profile('/tmp/space "quote" [a]*?@{x}\\path/firefox')
