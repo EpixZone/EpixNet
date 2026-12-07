@@ -418,6 +418,20 @@ pub fn parse_bundle(digest_hex: &str, v: &serde_json::Value) -> Option<FinalityB
             round: att_round,
         });
     }
+    // The height and time the validators signed are inside every extension.
+    // The top-level `height` is what the endpoint read from ONE stored entry,
+    // and a validator that stopped signing (offline, jailed, unbonded) leaves
+    // its last entry behind: read from that one, the height is old and the
+    // current signatures of everyone else would not count. Take the newest
+    // signed point among the entries for this digest instead. The signatures
+    // still decide whether enough power stands behind it.
+    let (height, block_time_unix) = attestations
+        .iter()
+        .filter_map(|att| parse_vote_extension(&att.vote_extension))
+        .filter(|(_, _, digest)| digest == digest_hex)
+        .map(|(height, block_time, _)| (height, block_time))
+        .max()
+        .unwrap_or((height, block_time_unix));
     Some(FinalityBundle { digest_hex: digest_hex.to_string(), height, round, block_time_unix, attestations })
 }
 
@@ -758,6 +772,49 @@ mod tests {
         let parsed = parse_bundle(DIGEST, &json).expect("parses");
         assert_eq!(parsed.attestations.len(), 3);
         assert_eq!(verify_finality(&parsed, &set, &params()), Ok(HEIGHT));
+    }
+
+    /// What the chain answers after a validator that signed this digest left
+    /// the set: its last entry stays stored, listed first, and the top-level
+    /// height is read from it. The current signatures of the others still
+    /// prove the digest.
+    #[test]
+    fn a_stale_entry_listed_first_does_not_hide_the_current_signatures() {
+        use base64::Engine as _;
+        let (set, keys) = setup(&[1, 1, 1, 1]);
+        let stale_height = HEIGHT - 50;
+        let stale = bundle(&set, &keys, &[0], stale_height, ROUND, BT - 60, DIGEST);
+        let current = bundle(&set, &keys, &[1, 2, 3], HEIGHT, ROUND, BT, DIGEST);
+        let atts: Vec<serde_json::Value> = stale
+            .attestations
+            .iter()
+            .chain(&current.attestations)
+            .map(|a| {
+                serde_json::json!({
+                    "validator_cons_addr": a.valcons,
+                    "signature": hex::encode(&a.signature),
+                    "vote_extension": base64::engine::general_purpose::STANDARD.encode(&a.vote_extension),
+                    "round": ROUND.to_string(),
+                })
+            })
+            .collect();
+        let json = serde_json::json!({
+            "height": stale_height.to_string(),
+            "block_time": BT.to_string(),
+            "attestations": atts,
+        });
+        let parsed = parse_bundle(DIGEST, &json).expect("parses");
+        assert_eq!(parsed.height, HEIGHT);
+        assert_eq!(parsed.block_time_unix, BT);
+        assert_eq!(verify_finality(&parsed, &set, &params()), Ok(HEIGHT));
+        // The stale signer alone proves nothing, whatever height is claimed.
+        let json = serde_json::json!({
+            "height": HEIGHT.to_string(),
+            "block_time": BT.to_string(),
+            "attestations": [atts[0].clone()],
+        });
+        let parsed = parse_bundle(DIGEST, &json).expect("parses");
+        assert!(verify_finality(&parsed, &set, &params()).is_err());
     }
 
     #[test]
