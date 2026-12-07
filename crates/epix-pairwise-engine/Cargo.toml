@@ -21,13 +21,22 @@ base64 = "0.23"
 hex = "0.4"
 getrandom = "0.4"
 zeroize = "1"
-# X25519 for the pool scan only (curve::DhSecret). The node already links this
-# library for TLS, with these features; nothing else in this crate uses it.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# X25519 for curve::DhSecret, behind the `kept-dh` feature. Same features as
+# the copy that rustls brings into the browser and mobile builds.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 # ML-KEM-1024 (FIPS 203). Pinned exactly; only src/pq.rs names this crate.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 
+[features]
+# curve::DhSecret: a kept X25519 private key that runs on AWS-LC. Off by
+# default: the desktop node does not link AWS-LC, and nothing in it uses this
+# type yet. The scan benchmark in epix-channel turns it on.
+kept-dh = ["dep:aws-lc-rs"]
+
 [dev-dependencies]
+# This crate's own tests always build with `kept-dh`, so DhSecret is held to
+# curve::dh wherever the tests run.
+epix-pairwise-engine = { path = ".", features = ["kept-dh"] }
 # Test-only cross-checks for pq.rs and the Kemeleon reference implementation.
 ml-kem = { version = "0.3", features = ["hazmat"] }
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-1024"] }

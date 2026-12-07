@@ -3059,6 +3059,7 @@ dependencies = [
  "curve25519-elligator2",
  "epix-crypt",
  "epix-envelope",
+ "epix-pairwise-engine",
  "fips203",
  "getrandom 0.4.3",
  "hex",

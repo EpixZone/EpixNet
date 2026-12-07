@@ -45,9 +45,21 @@ Three tests tie the model to the design:
   X25519 and `8 x G` decapsulations per record, the numbers the gate is
   stated in. Every run prints these counts.
 
-The model uses the primitives a real scanner would: the receiver's X25519
-keys are kept ready (`curve::DhSecret`), and ML-KEM runs on AVX2 where the
-processor has it. A run prints the mean time of each step, so two runs can be
+The model uses the fastest primitives the engine has: the receiver's X25519
+keys are kept ready (`curve::DhSecret`, which runs on AWS-LC), and ML-KEM runs
+on AVX2 where the processor has it. Two limits on what that shows:
+
+- `curve::DhSecret` sits behind the engine's `kept-dh` feature, which is off
+  in a node build. The desktop node does not link AWS-LC today, so a scanner
+  that uses it adds that library to the node. That is a decision for the
+  scanner's own work package; until then the X25519 times of the model are
+  what the scan could cost, not what a node build contains.
+- The gains are for x86_64 on Linux. AWS-LC has an assembly X25519 for x86_64
+  and aarch64 on Linux, Apple and BSD systems only; on Windows it has not been
+  measured and may be slower than the engine's own. On aarch64 ML-KEM still
+  runs the portable code, because the Neon backend is not wired in.
+
+A run prints the mean time of each step, so two runs can be
 compared step by step. The Elligator2 decode and the hash did not change
 between the builds measured so far; if their times differ between two runs,
 the machine was loaded differently and the totals are not comparable.

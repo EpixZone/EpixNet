@@ -138,6 +138,12 @@ fn div_q5(rem: u64, limb: u64) -> (u64, u64) {
 /// When that bound is at most 1, the quotient is `t >> 64` or one more, and
 /// `div_q5` tries exactly those two. Multiplied out, the bound reads
 /// `k * d <= 2^64 * (2 * d - 2^64)`; for this divisor it is about 0.90.
+///
+/// The same bound shows that the one correction that is left never fires
+/// wrongly. It starts from `(t >> 64) + 1` and steps down when `r > q0`. If
+/// that candidate was already the quotient, stepping down would need
+/// `u1 * k + (u0 - q0) * (2^64 - d) > d * 2^64`, but the left side is below
+/// `k * d + 2^64 * (2^64 - d)`, which the bound puts at or below `d * 2^64`.
 const _: () = {
     let d = Q5_NORM as u128;
     let k = (((1u128 << 64) + Q5_RECIP as u128) * d).wrapping_neg();
@@ -378,9 +384,9 @@ mod tests {
 
     #[test]
     fn div_q5_matches_wide_division() {
-        // The corners: both correction steps of the division are rare, and
-        // they sit where the remainder or the limb is extreme or the dividend
-        // is just below, at or just above a multiple of Q5.
+        // The corners: a wrong estimate or a wrong correction would show
+        // where the remainder or the limb is extreme, or the dividend is just
+        // below, at or just above a multiple of Q5.
         let rems = [0, 1, 2, Q5 / 2, Q5 - 2, Q5 - 1];
         let limbs = [
             0,

@@ -5,7 +5,9 @@
 //! seed (`d | z`), never the expanded private key.
 
 // The library builds its AVX2 backend on every x86_64 target (its build script
-// turns it on), and leaves the decision to use it to the caller.
+// turns it on, unless LIBCRUX_DISABLE_SIMD256 is set in the environment, which
+// this file does not support), and leaves the decision to use it to the caller.
+// On aarch64 it builds a Neon backend that this file does not use yet.
 #[cfg(target_arch = "x86_64")]
 use libcrux_ml_kem::mlkem1024::avx2::unpacked as avx2;
 use libcrux_ml_kem::mlkem1024::portable::unpacked as portable;

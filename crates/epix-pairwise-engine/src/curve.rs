@@ -7,12 +7,17 @@
 //! first-contact record's tag from the pseudorandom HMAC tags of established
 //! records.
 //!
-//! [`DhSecret`] is the one exception to the single library: a private key
-//! kept ready for the many exchanges of a pool scan, which runs the X25519 of
-//! AWS-LC (the library the node already links for TLS). It computes the same
-//! function as [`dh`] in less than half the time, and the tests hold the two
-//! to each other.
+//! `DhSecret` (feature `kept-dh`, off by default) is the one exception to the
+//! single library: a private key kept ready for the many exchanges of a pool
+//! scan, which runs the X25519 of AWS-LC. It computes the same function as
+//! [`dh`], and the tests hold the two to each other. Where AWS-LC has an
+//! assembly X25519 (x86_64 and aarch64 on Linux, Apple and BSD systems) an
+//! exchange takes less than half the time of [`dh`]; elsewhere, Windows
+//! included, it has not been measured and may be slower. The browser and
+//! mobile builds already link AWS-LC for TLS. The desktop node does not, so
+//! turning the feature on for it adds that library to the node.
 
+#[cfg(feature = "kept-dh")]
 use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
 use curve25519_elligator2::{MapToPointVariant, MontgomeryPoint, Randomized};
 
@@ -31,31 +36,41 @@ pub fn dh(secret: &[u8; 32], peer_public: &[u8; 32]) -> [u8; 32] {
 /// An X25519 private key kept ready for many exchanges with different peers.
 ///
 /// A pool scan does several exchanges for every slot of every record, with a
-/// handful of private keys, and they are most of its cost. The key is held by
-/// AWS-LC, which wipes it when this value is dropped.
-pub struct DhSecret(PrivateKey);
+/// handful of private keys, and they are most of its cost. AWS-LC holds one
+/// copy of the key and wipes it when this value is dropped; a second copy is
+/// kept here for the fallback in [`DhSecret::dh`] and wiped the same way.
+#[cfg(feature = "kept-dh")]
+pub struct DhSecret {
+    key: PrivateKey,
+    secret: zeroize::Zeroizing<[u8; 32]>,
+}
 
+#[cfg(feature = "kept-dh")]
 impl DhSecret {
     /// Keep `secret` (clamped when used, as in [`dh`]) ready for exchanges.
+    /// Panics only when the library cannot allocate the key.
     pub fn new(secret: &[u8; 32]) -> Self {
-        DhSecret(
-            PrivateKey::from_private_key(&X25519, secret)
+        DhSecret {
+            key: PrivateKey::from_private_key(&X25519, secret)
                 .expect("every 32-byte string is an X25519 private key"),
-        )
+            secret: zeroize::Zeroizing::new(*secret),
+        }
     }
 
     /// x25519 Diffie-Hellman with `peer_public`. Equal to [`dh`] for every
-    /// input. For a point of small order the library reports an error where
-    /// [`dh`] returns the all-zero secret; this returns the zeros too, so a
-    /// caller sees one behaviour.
+    /// input, by construction: the library reports an error for a point of
+    /// small order (where [`dh`] returns the all-zero secret) and when it
+    /// cannot allocate, and on any error this computes the answer with
+    /// [`dh`] itself. A caller sees one behaviour, and a failure inside the
+    /// library can never pass as a shared secret.
     pub fn dh(&self, peer_public: &[u8; 32]) -> [u8; 32] {
         let peer = UnparsedPublicKey::new(&X25519, peer_public);
-        agree(&self.0, &peer, (), |shared| {
+        agree(&self.key, &peer, (), |shared| {
             let mut out = [0u8; 32];
             out.copy_from_slice(shared);
             Ok(out)
         })
-        .unwrap_or([0u8; 32])
+        .unwrap_or_else(|()| dh(&self.secret, peer_public))
     }
 }
 
@@ -110,14 +125,15 @@ mod tests {
 
     /// `DhSecret` runs another X25519 implementation than `dh`. They must
     /// never differ: one side of a handshake may use either.
+    #[cfg(feature = "kept-dh")]
     #[test]
     fn kept_secret_agrees_with_dh() {
         for _ in 0..300 {
             let secret = rand32();
             let kept = DhSecret::new(&secret);
             // A real public key, a key decoded from a representative, and an
-            // arbitrary 32-byte string (which may be on the twist, at or
-            // above the field prime, or have its top bit set).
+            // arbitrary 32-byte string (which may be on the twist or have its
+            // top bit set).
             let honest = public_key(&rand32());
             let decoded = elligator_decode(&rand32()).expect("every string decodes");
             let arbitrary = rand32();
@@ -128,9 +144,40 @@ mod tests {
         }
     }
 
+    /// A public key may be written as a number at or above the field prime
+    /// `p = 2^255 - 19`; both implementations must reduce it. `p + 9` is the
+    /// base point, so the answer there is the public key of the secret.
+    #[cfg(feature = "kept-dh")]
+    #[test]
+    fn kept_secret_agrees_with_dh_on_numbers_above_the_prime() {
+        for secret in [rand32(), rand32(), [0x42; 32]] {
+            let kept = DhSecret::new(&secret);
+            // p + k for k = 2..=18: the low byte runs from 0xEF to 0xFF.
+            for k in 2u8..=18 {
+                let mut peer = [0xFFu8; 32];
+                peer[0] = 0xED + k;
+                peer[31] = 0x7F;
+                let mut reduced = [0u8; 32];
+                reduced[0] = k;
+                assert_eq!(dh(&secret, &peer), dh(&secret, &reduced), "p + {k}");
+                assert_eq!(kept.dh(&peer), dh(&secret, &peer), "p + {k}");
+                peer[31] = 0xFF;
+                assert_eq!(
+                    kept.dh(&peer),
+                    dh(&secret, &peer),
+                    "p + {k} with the top bit"
+                );
+                if k == 9 {
+                    assert_eq!(kept.dh(&peer), public_key(&secret));
+                }
+            }
+        }
+    }
+
     /// The points of small order, where the shared secret is all zeros
     /// whatever the secret is. `dh` returns the zeros, and so must `DhSecret`,
     /// although its library reports them as an error.
+    #[cfg(feature = "kept-dh")]
     #[test]
     fn kept_secret_agrees_with_dh_on_points_of_small_order() {
         fn from_hex(hex: &str) -> [u8; 32] {
