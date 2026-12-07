@@ -35,18 +35,28 @@ fn write_hub(hub_key: &str, hub: &str, storage: &XiteStorage) -> Value {
     root
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_mail_privilege_follows_the_named_xite() {
+#[test]
+fn the_mail_privilege_follows_the_named_xite() {
     // A lab's own copy of Mail: any well-formed address other than the real one.
     let lab_mail = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
     assert_ne!(lab_mail, EPIX_MAIL_XITE);
-    // Upper case and padded, to show the node compares the canonical form.
+    // Set before the runtime starts, so no other thread exists that could be
+    // reading the environment. Upper case and padded, to show the node
+    // compares the canonical form.
     std::env::set_var(
         MAIL_XITE_ENV,
         format!("  {}\n", lab_mail.to_ascii_uppercase()),
     );
     assert_eq!(mail_xite(), lab_mail);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(pages_and_operator(lab_mail));
+}
 
+async fn pages_and_operator(lab_mail: String) {
     let home = tempfile::tempdir().unwrap();
     let state = AppState::with_data_dir("test", home.path());
     let hub_key = epix_crypt::new_seed();
