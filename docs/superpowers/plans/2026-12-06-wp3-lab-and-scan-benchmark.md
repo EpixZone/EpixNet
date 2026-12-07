@@ -200,6 +200,12 @@ per record (2.0 minutes); the model 5.13, 6.26, 7.39 and 8.52 ms per record
 with 1, 2, 3 and 4 generations (8.6, 10.4, 12.3 and 14.2 minutes); a second
 scan with marks 2 seconds. The numbers are in spec 14.7.
 
+Follow-up, same day (pull request 833): the probe was made cheaper with a
+faster Kemeleon decoder, ML-KEM on AVX2, a ChaCha20 mask and a kept X25519 key
+on AWS-LC. The same run now gives 1.88, 2.43, 3.00 and 3.60 ms per record with
+1, 2, 3 and 4 generations (3.1, 4.0, 5.0 and 6.0 minutes), with today's
+scanner at 1.17 ms as the control.
+
 Rulings made while building:
 
 - The seam is an environment variable honoured by every build, with a warning

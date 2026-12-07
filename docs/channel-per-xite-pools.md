@@ -767,7 +767,8 @@ Key schedule for a first contact from A to device B in channel C:
 ```
 ctx    = SHA-256("epix-channel/ctx/v2" | C | SHA-256(bundle_auth_payload_B))
 (c,ss) = ML-KEM.Encaps(pqk_B)
-mask   = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 1658)
+mk     = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 32)
+mask   = ChaCha20(key=mk, nonce=0^12, block 0 onwards), 1658 bytes of keystream
 W      = Kemeleon(c) XOR mask                  the 1658-byte cell, see 14.5
 th1    = SHA-256(ctx | tag | W)
 fc_key = HKDF(salt=th1, ikm=DH2 | DH3 | ss, info="epix-channel/fc-hdr/v2", 32)
@@ -799,6 +800,10 @@ section:
 
 Notes on the schedule:
 
+- The mask is a ChaCha20 keystream (RFC 8439) under a key derived for this one
+  cell, so the fixed nonce is sound. It was 1658 bytes of HKDF output until
+  2026-12-07; the keystream is as good a mask and costs a twelfth of the time
+  (14.7).
 - `ss` enters both the header key and the session secret. Signal has no hidden
   header, so copying its handshake alone would leave "who wrote to whom" open.
 - `DH3` (the sender's ephemeral with the recipient's prekey) enters the header
@@ -1304,22 +1309,46 @@ given up and its consumed row stays `done`.
 **Scanning costs more.** Probing one slot for a first contact costs one
 Elligator2 decode, one X25519, one 1658-byte mask and one Kemeleon decode, and
 then per generation tried: one X25519, one decapsulation, one hash of about 1.7
-KB, one HKDF and one AEAD attempt. Early estimates ran from 3 to 6 times
-today's cost and were too low. The whole probe was measured on 2026-12-06 with
-a model built from the real primitives (`docs/scan-benchmark.md`), over 100,000
-records on one desktop core (Xeon Gold 5122, 3.6 GHz). Per slot: the
-Elligator2 decode takes 0.03 ms, each X25519 0.07 ms, the mask 0.06 ms and the
-Kemeleon decode 0.32 ms. Per generation tried: the decapsulation takes 0.06
-ms, the hash 0.01 ms and the header attempt less than 0.01 ms. For the 8 slots
-of a record that is 5.1 ms per record and identity with one generation tried,
-6.3 ms with two, 7.4 ms with three and 8.5 ms with four, or 8.6, 10.4, 12.3 and
-14.2 minutes per 100,000 records. Today's scanner, measured the same way over
-real records, takes 1.2 ms per record (2.0 minutes per 100,000; the earlier
-estimate of 0.5 ms was too low). So a scan costs 4 to 7 times what it costs
-today. With three generations the Kemeleon decode is 35% of the time, the four
-X25519 are 31% and the three decapsulations 19%. The model is not the scanner:
-it does no session tag lookups and keeps its marks in memory. Nothing was
-measured on a phone. Four rules bound the work:
+KB, one HKDF and one AEAD attempt. The whole probe is measured with a model
+built from the real primitives (`docs/scan-benchmark.md`), over 100,000
+records on one desktop core (Xeon Gold 5122, 3.6 GHz).
+
+The first measurement, on 2026-12-06, gave 5.1 ms per record and identity with
+one generation tried, 6.3 ms with two, 7.4 ms with three and 8.5 ms with four,
+or 8.6, 10.4, 12.3 and 14.2 minutes per 100,000 records. The probe was then
+made cheaper in four places (pull request 833): a Kemeleon decoder that works
+in 64-bit limbs, ML-KEM on AVX2, the mask as a ChaCha20 keystream (14.3), and
+an X25519 private key that is kept ready and runs on AWS-LC.
+
+The second measurement, on 2026-12-07, same machine and same pool. Per slot:
+the Elligator2 decode takes 0.034 ms, each X25519 0.033 ms (was 0.071), the
+mask 0.005 ms (was 0.060) and the Kemeleon decode 0.069 ms (was 0.318). Per
+generation tried: the decapsulation takes 0.025 ms (was 0.057), the hash 0.011
+ms and the header attempt 0.006 ms. For the 8 slots of a record that is 1.9 ms
+per record and identity with one generation tried, 2.4 ms with two, 3.0 ms
+with three and 3.6 ms with four, or 3.1, 4.0, 5.0 and 6.0 minutes per 100,000
+records. Each generation held adds about 0.6 ms per record. Today's scanner,
+measured in the same run over real records, takes 1.2 ms per record (2.0
+minutes per 100,000; the earlier estimate of 0.5 ms was too low). So a scan
+costs 1.6 to 3.1 times what it costs today. With three generations the four
+X25519 are 35% of the time, the three decapsulations 20%, the Kemeleon decode
+18%, the Elligator2 decode 9% and the hashes 9%.
+
+Three limits on these numbers:
+
+- The X25519 figure needs AWS-LC in the node. The desktop node does not link
+  it today (the browser and mobile builds do, for TLS), and the kept key sits
+  behind a build feature that is off. With the engine's own X25519 the scan
+  with three generations comes to 4.2 ms per record, 7.0 minutes per 100,000
+  (computed from the per-step times, not run). Whether the scanner uses AWS-LC
+  is decided with the scanner (14.10).
+- The gains are for x86_64. On aarch64, which is what a phone has, ML-KEM
+  still runs portable code (the library's Neon backend is not wired in), and
+  nothing was measured on a phone.
+- The model is not the scanner: it does no session tag lookups and keeps its
+  marks in memory.
+
+Four rules bound the work:
 
 - **Which generations are tried.** Generation G is tried on a record only when
   the record's week lies from `exp(G) - 17` to `exp(G)`, 18 weeks. No honest
@@ -1383,14 +1412,15 @@ blocks the cutover.
 
 The runs use three generations, the most a device holds on schedule. A fourth,
 held only after one made out of schedule, adds one X25519 and one
-decapsulation per slot. The proposed desktop limit is not met: in the model
-the cold scan of run 1 takes 12.3 minutes on one desktop core, and 8.6 minutes
-even with a single generation (measured, above). A faster Kemeleon decoder
-alone does not close that: with a decode that cost nothing, run 1 would still
-take about 8 minutes. Before the gate is run, the probe is made cheaper (14.10)
-or the owner moves the limit. Run 2 was also modelled: the same pool scanned
-again with the marks of run 1 took 2 seconds, with no Kemeleon decode and no
-decapsulation.
+decapsulation per slot. In the model the cold scan of run 1 took 12.3 minutes
+on one desktop core at first, and takes 5.0 minutes (300.3 seconds) after the
+probe was made cheaper (measured, above). That is the proposed limit with no
+room to spare, and only with AWS-LC's X25519; with the engine's own it is 7.0
+minutes. The real scanner also does work the model leaves out. So the
+proposal for the desktop limit is now 6 minutes if the scanner uses AWS-LC and
+8.5 minutes if it does not; the owner sets it. Run 2 was also modelled: the
+same pool scanned again with the marks of run 1 took 2 seconds, with no
+Kemeleon decode and no decapsulation.
 
 ### 14.8 Migration and cleanup
 
@@ -1515,9 +1545,14 @@ yet:
 - The 24 hours of running time after which an unanswered deletion pass or a
   returning device's catch-up is given up (14.6).
 - The scan gate (14.7): which phone, and the limits (proposed: 20 minutes, 5%
-  of the battery, 2 seconds to stage a send, 5 minutes on a desktop core; the
-  model measures 12.3 minutes on a desktop core, so the desktop figure has to
-  move or the probe has to get cheaper).
+  of the battery, 2 seconds to stage a send; on a desktop core 6 minutes with
+  AWS-LC's X25519 in the node or 8.5 minutes without, where the model measures
+  5.0 and computes 7.0). The phone figure stays open until the benchmark has
+  run on the phone.
+- Whether the node links AWS-LC so that the scanner can use its X25519. It is
+  a second C and assembly crypto library in the desktop node (the browser and
+  mobile builds have it already), it is formally verified where it is fastest,
+  and it takes 2 minutes off a 7-minute scan.
 
 Left for later, with no wire change:
 
@@ -1568,14 +1603,15 @@ should carry.
   release) against the three conditions in 14.3. The old spec listed this as an
   open review item; it is still open.
 - The three gate runs of 14.7 on the named phone, and on a desktop core with
-  the real scanner (the model's numbers are in 14.7). Things to try, by the
-  time they can save with three generations: a faster Kemeleon decoder (35% of
-  the scan; split the number at `3329^512`, or use 64-bit limbs with `3329^4`
-  per pass, with the current decoder as its reference); a faster X25519 (31%;
-  0.07 ms each in `curve25519-elligator2`, four per slot: another backend of
-  that crate, or a second library for the plain exchanges only); the mask as a
-  ChaCha20 keystream instead of 1658 bytes of HKDF output (6.5%, 0.06 ms per
-  slot). The benchmark has not run on a phone yet.
+  the real scanner (the model's numbers are in 14.7). Done so far (pull request
+  833): the Kemeleon decoder (0.318 ms to 0.069 ms), ML-KEM on AVX2, the mask
+  as a ChaCha20 keystream, and a kept X25519 key on AWS-LC behind the engine's
+  `kept-dh` feature. Still to try or to check: the Neon backend of the ML-KEM
+  library for aarch64, with a phone or an aarch64 test machine to run it on;
+  AWS-LC's X25519 on Windows, where it has no assembly and may be slower than
+  the engine's own; the Elligator2 decode (9% of the scan, 0.034 ms); whether
+  the release build keeps the decoder's correction step free of branches (the
+  source has none). The benchmark has not run on a phone yet.
 - How peers treat a name's `content.json` that was signed over stale sibling
   files (the signing side was traced, the receiving side was not).
 - The session numbers in 14.7 (4 weeks, 4 sessions), and the size and age
