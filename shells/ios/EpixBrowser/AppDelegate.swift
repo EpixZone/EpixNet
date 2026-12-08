@@ -95,7 +95,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         }
         return delegate
     }()
-    var dappRequest: (id: UUID, reply: (Any?, String?) -> Void)?
+    /// Page requests waiting for the wallet, each with its own reply. Pages ask
+    /// for several things at once (eth_chainId, eth_accounts, provider state
+    /// from every frame); a single slot rejected the overlap with "Another
+    /// wallet request is pending", which broke xID registration.
+    var dappRequests: [UUID: (Any?, String?) -> Void] = [:]
+    static let maxDappRequests = 32
 
 
     // The preboot listener remains owned while any web view may still use it.
@@ -983,6 +988,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
 
     }
 
+    /// The wallet closing its own page (tabs.remove), usually right after the
+    /// user approved or rejected a page's request. Its answer is still on the
+    /// way to the page, so rejecting the request here turned every approval
+    /// into "Request rejected: wallet closed". Only reject a request that is
+    /// still waiting once the answer had time to arrive.
+    func walletClosedItself() {
+        let pending = Set(dappRequests.keys)
+        walletVC?.dismiss(animated: true)
+        walletVC = nil
+        guard !pending.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.walletVC == nil,
+                !pending.isDisjoint(with: self.dappRequests.keys) else { return }
+            self.cancelDappRequest("Request rejected: wallet closed")
+        }
+    }
+
     @objc private func dismissWallet() {
         walletWebView?.evaluateJavaScript("window.dispatchEvent(new Event('epix-wallet-closed'))")
         cancelDappRequest("Request rejected: wallet closed")
@@ -1014,7 +1036,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             {
                 web.load(URLRequest(url: home))
             }
-            dismissWallet()
+            walletClosedItself()
             return
         }
         #if DEBUG
@@ -1872,12 +1894,12 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
     }
 
     func cancelDappRequest(_ reason: String) {
-        let request = dappRequest
-        dappRequest = nil
-        if request != nil {
+        let requests = dappRequests
+        dappRequests = [:]
+        if !requests.isEmpty {
             walletWebView?.evaluateJavaScript("window.dispatchEvent(new Event('epix-wallet-closed'))")
         }
-        request?.reply(nil, reason)
+        for reply in requests.values { reply(nil, reason) }
     }
 
     func userContentController(
@@ -1892,8 +1914,8 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
             var body = payload["msg"] as? [String: Any],
             let bytes = try? JSONSerialization.data(withJSONObject: payload), bytes.count <= 262144
         else { replyHandler(nil, "Wallet request from this document is not allowed"); return }
-        guard dappRequest == nil else {
-            replyHandler(nil, "Another wallet request is pending"); return
+        guard dappRequests.count < Self.maxDappRequests else {
+            replyHandler(nil, "Too many wallet requests are pending"); return
         }
         guard let url = URL(string: "\(nodeBase)/EpixWallet/mobile.html") else {
             replyHandler(nil, "Wallet is unavailable"); return
@@ -1904,7 +1926,7 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
         payload["msg"] = body
         let wallet = walletWebView ?? makeWalletWebView(url: url)
         let id = UUID()
-        dappRequest = (id, replyHandler)
+        dappRequests[id] = replyHandler
         let script = """
             for (let i = 0; i < 100 && !window.__epixMobileBackgroundReady; i++) {
                 await new Promise(resolve => setTimeout(resolve, 100));
@@ -1916,8 +1938,7 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
             """
         wallet.callAsyncJavaScript(script, arguments: ["payload": payload, "origin": origin],
                                   in: nil, in: .page) { [weak self] result in
-            guard let self, self.dappRequest?.id == id else { return }
-            self.dappRequest = nil
+            guard let self, self.dappRequests.removeValue(forKey: id) != nil else { return }
             guard self.dappOrigin(message) == origin else {
                 replyHandler(nil, "The requesting tab changed"); return
             }
@@ -1927,9 +1948,8 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
-            guard let self, self.dappRequest?.id == id else { return }
-            self.walletWebView?.evaluateJavaScript("window.dispatchEvent(new Event('epix-wallet-closed'))")
-            self.cancelDappRequest("Wallet request expired")
+            guard let self, let reply = self.dappRequests.removeValue(forKey: id) else { return }
+            reply(nil, "Wallet request expired")
         }
     }
 

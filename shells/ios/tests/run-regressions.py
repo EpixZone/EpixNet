@@ -59,7 +59,8 @@ struct WKScriptMessage {
 struct Tab { var webView: WKWebView }
 final class Shell {
     var currentTab: Tab?
-    var dappRequest: (id: UUID, reply: (Any?, String?) -> Void)?
+    var dappRequests: [UUID: (Any?, String?) -> Void] = [:]
+    static let maxDappRequests = 32
     var failSave = false
     var nodeBase = "http://127.0.0.1:42222"
     var currentDisplay = "dashboard.epix"
@@ -78,6 +79,7 @@ final class Shell {
         nativeReplies.append(reply)
     }
     func dismissWallet() { closeCalls += 1 }
+    func walletClosedItself() { closeCalls += 1 }
 '''
 
 checks = r'''
@@ -230,14 +232,14 @@ check(caller("https://127.0.0.1/", host: "127.0.0.1") == nil, "loopback cannot u
 
 
 var rejections = 0
-shell.dappRequest = (UUID(), { _, error in
+for _ in 0..<2 { shell.dappRequests[UUID()] = { _, error in
     rejections += 1
     check(error == "cancelled", "cancellation explains the reason")
-})
+} }
 wallet.scripts = []
 shell.cancelDappRequest("cancelled")
 shell.cancelDappRequest("cancelled again")
-check(rejections == 1 && shell.dappRequest == nil, "cancellation resolves native request exactly once")
+check(rejections == 2 && shell.dappRequests.isEmpty, "cancellation resolves every pending native request exactly once")
 check(wallet.scripts.count == 1 && wallet.scripts[0].contains("epix-wallet-closed"), "cancellation also stops the wallet approval flow")
 print("\(failures) regression failure(s)")
 exit(failures == 0 ? 0 : 1)
