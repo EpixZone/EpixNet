@@ -411,6 +411,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
                 source: provider, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
         let web = WKWebView(frame: .zero, configuration: config)
+        #if DEBUG
+            // Like the wallet sheet: Safari's Web Inspector can open xite pages.
+            if #available(iOS 16.4, *) { web.isInspectable = true }
+        #endif
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
@@ -1003,6 +1007,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             return
         }
         if message.name == "epixClose" {
+            // Setup ends on the register page with "Finish". Without this the
+            // sheet reopened on "Account Created!" until the app restarted.
+            if let web = walletWebView, web.url?.path == "/EpixWallet/mobile-register.html",
+                let home = URL(string: "\(nodeBase)/EpixWallet/mobile.html")
+            {
+                web.load(URLRequest(url: home))
+            }
             dismissWallet()
             return
         }
@@ -1926,3 +1937,4 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
         if presentationController.presentedViewController === walletVC { dismissWallet() }
     }
 }
+
