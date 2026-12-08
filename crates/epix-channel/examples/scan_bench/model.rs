@@ -14,7 +14,8 @@
 //! ```text
 //! eph    = Elligator2.decode(tag)
 //! DH2    = X25519(IK_B, eph)
-//! mask   = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 1658)
+//! mk     = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 32)
+//! mask   = ChaCha20 keystream under mk, zero nonce, from block 0, 1658 bytes
 //! c      = Kemeleon.decode(W XOR mask)
 //! per held generation that covers the record's week:
 //!   DH3    = X25519(SPK_B, eph)
@@ -28,6 +29,8 @@
 //! tag once per slot, as today's code does. `fc_key` is used for one header
 //! only, so any fixed nonce is sound, and the cost is the same either way.
 
+use chacha20::cipher::{KeyIvInit, StreamCipher};
+use chacha20::ChaCha20;
 use epix_pairwise_engine::crypto::{aead_open, kdf, kdf32};
 use epix_pairwise_engine::{curve, kemeleon, pq};
 use sha2::{Digest, Sha256};
@@ -77,6 +80,8 @@ pub struct Timers {
 /// One prekey generation as the receiver holds it.
 struct Generation {
     spk_priv: [u8; 32],
+    /// The same key, kept ready for the exchanges of a scan.
+    spk: curve::DhSecret,
     pq: pq::PqSecret,
     /// `SHA-256("epix-channel/ctx/v2" | C | SHA-256(bundle_auth_payload_B))`.
     /// It names the channel and this generation's signed bundle, so it is
@@ -111,9 +116,21 @@ pub enum Probe {
 
 pub struct Scanner {
     ik_priv: [u8; 32],
+    /// The same key, kept ready for the exchanges of a scan.
+    ik: curve::DhSecret,
     generations: Vec<Generation>,
     pub counters: Counters,
     pub timers: Timers,
+}
+
+/// The X25519 implementation the model's receiver runs.
+pub fn x25519_backend() -> &'static str {
+    curve::DhSecret::backend()
+}
+
+/// The ML-KEM implementation the model's receiver runs.
+pub fn ml_kem_backend() -> &'static str {
+    pq::backend_name()
 }
 
 fn derive(seed: &[u8; 32], label: &str, index: u32, out: &mut [u8]) {
@@ -136,9 +153,17 @@ fn th1(ctx: &[u8; 32], tag: &[u8; 32], cell: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn mask_cell(tag: &[u8; 32], dh2: &[u8; 32], cell: &[u8]) -> [u8; kemeleon::CELL_LEN] {
+/// The ChaCha20 keystream (RFC 8439) under `key` with a nonce of 12 zero
+/// bytes, from block 0. A mask key is used for one cell only, so the fixed
+/// nonce is sound.
+fn mask_stream(key: &[u8; 32]) -> [u8; kemeleon::CELL_LEN] {
     let mut out = [0u8; kemeleon::CELL_LEN];
-    kdf(MASK_INFO, tag, dh2, &mut out);
+    ChaCha20::new(&(*key).into(), &[0u8; 12].into()).apply_keystream(&mut out);
+    out
+}
+
+fn mask_cell(tag: &[u8; 32], dh2: &[u8; 32], cell: &[u8]) -> [u8; kemeleon::CELL_LEN] {
+    let mut out = mask_stream(&kdf32(MASK_INFO, tag, dh2));
     for (o, c) in out.iter_mut().zip(cell) {
         *o ^= c;
     }
@@ -174,6 +199,7 @@ impl Scanner {
                 let mut ctx = [0u8; 32];
                 derive(seed, "scan-bench/ctx", g, &mut ctx);
                 Generation {
+                    spk: curve::DhSecret::new(&spk_priv),
                     spk_priv,
                     pq: pq::PqSecret::from_seed(&pq_seed),
                     ctx,
@@ -181,6 +207,7 @@ impl Scanner {
             })
             .collect();
         Self {
+            ik: curve::DhSecret::new(&ik_priv),
             ik_priv,
             generations,
             counters: Counters::default(),
@@ -230,18 +257,14 @@ impl Scanner {
         let eph = timed(&mut c.elligator, &mut t.elligator, || {
             curve::elligator_decode(tag)
         })?;
-        let dh2 = timed(&mut c.x25519, &mut t.x25519, || {
-            curve::dh(&self.ik_priv, &eph)
-        });
+        let dh2 = timed(&mut c.x25519, &mut t.x25519, || self.ik.dh(&eph));
         let unmasked = timed(&mut c.mask, &mut t.mask, || mask_cell(tag, &dh2, cell));
         let ciphertext = timed(&mut c.kemeleon, &mut t.kemeleon, || {
             kemeleon::decode(&unmasked)
         });
         let nonce = header_nonce(tag);
         for (index, g) in self.generations.iter().enumerate() {
-            let dh3 = timed(&mut c.x25519, &mut t.x25519, || {
-                curve::dh(&g.spk_priv, &eph)
-            });
+            let dh3 = timed(&mut c.x25519, &mut t.x25519, || g.spk.dh(&eph));
             let ss = timed(&mut c.decaps, &mut t.decaps, || g.pq.decaps(&ciphertext));
             let th1 = timed(&mut c.hash, &mut t.hash, || th1(&g.ctx, tag, cell));
             let opened = timed(&mut c.header_attempts, &mut t.header_attempts, || {
@@ -359,6 +382,12 @@ pub fn seal_first_contact(
 mod tests {
     use super::*;
     use crate::pool;
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::ChaCha20Poly1305;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
 
     fn random_record(seed: u64) -> Vec<u8> {
         let mut ct = vec![0u8; pool::NEXT_BUCKET];
@@ -391,12 +420,27 @@ mod tests {
         let (ctx, tag, dh2, dh3, ss) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32]);
         let cell: Vec<u8> = (0..kemeleon::CELL_LEN).map(|i| (i % 251) as u8).collect();
 
-        // mask = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 1658)
-        // W    = Kemeleon(c) XOR mask
-        let mut mask = [0u8; 1658];
-        kdf("epix-channel/fc-mask/v2", &tag, &dh2, &mut mask);
+        // mask_key = HKDF(salt=tag, ikm=DH2, info="epix-channel/fc-mask/v2", 32)
+        // mask     = ChaCha20 keystream under mask_key, nonce of 12 zero bytes,
+        //            from block 0, 1658 bytes
+        // W        = Kemeleon(c) XOR mask
+        let mask_key = kdf32("epix-channel/fc-mask/v2", &tag, &dh2);
+        let mask = mask_stream(&mask_key);
         let w = mask_cell(&tag, &dh2, &cell);
         assert!((0..1658).all(|i| w[i] == cell[i] ^ mask[i]));
+        // The keystream is checked against two things the model does not
+        // compute itself. Block 0: the test vector of RFC 8439, appendix A.1,
+        // for a key and a nonce of zero bytes.
+        let zero_key_block = "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7\
+                              da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586";
+        assert_eq!(hex(&mask_stream(&[0u8; 32])[..64]), zero_key_block);
+        // Block 1 onwards: the AEAD of the same RFC encrypts with this
+        // keystream from block 1 (block 0 keys its authenticator), so zeros
+        // sealed under mask_key must come out as the mask from byte 64 on.
+        let sealed = ChaCha20Poly1305::new(&mask_key.into())
+            .encrypt(&[0u8; 12].into(), &[0u8; 1658 - 64][..])
+            .unwrap();
+        assert_eq!(&mask[64..], &sealed[..1658 - 64]);
 
         // th1 = SHA-256(ctx | tag | W)
         let transcript = [&ctx[..], &tag[..], &w[..]].concat();

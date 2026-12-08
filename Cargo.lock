@@ -2723,6 +2723,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
+ "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "epix-content",
  "epix-core",
@@ -3052,11 +3053,13 @@ dependencies = [
 name = "epix-pairwise-engine"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "chacha20poly1305 0.11.0",
  "curve25519-elligator2",
  "epix-crypt",
  "epix-envelope",
+ "epix-pairwise-engine",
  "fips203",
  "getrandom 0.4.3",
  "hex",
