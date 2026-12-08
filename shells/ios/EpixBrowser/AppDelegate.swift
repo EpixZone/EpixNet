@@ -1831,11 +1831,17 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
     /// WebKit's security origin identifies the caller. Paths and values in
     /// JavaScript messages never establish wallet identity. Restrict iframes
     /// to the visible tab's origin so embedded third parties cannot ask.
+    // A xite page runs at `<label>.content.epix` inside the wrapper at
+    // `<label>.epix` (docs/wrapper-sandbox.md), so a request may come from the
+    // tab's own host or from that tab's content host. The reported origin is the
+    // requesting document's own origin, as the desktop and Android wallets see it.
     func dappOrigin(_ message: WKScriptMessage) -> String? {
         guard let web = message.webView, web === currentTab?.webView,
             let top = web.url, let frameURL = message.frameInfo.request.url,
             top.scheme == "https", frameURL.scheme == "https",
-            let host = frameURL.host?.lowercased(), host == top.host?.lowercased(),
+            let topHost = top.host?.lowercased(),
+            let host = frameURL.host?.lowercased(),
+            host == topHost || host == dappContentHost(topHost),
             !["localhost", "127.0.0.1", "::1"].contains(host),
             (frameURL.port ?? 443) == (top.port ?? 443),
             message.frameInfo.securityOrigin.protocol == "https",
@@ -1843,6 +1849,15 @@ extension AppDelegate: WKScriptMessageHandlerWithReply, UIAdaptivePresentationCo
             (message.frameInfo.securityOrigin.port == 0 ? 443 : message.frameInfo.securityOrigin.port) == (frameURL.port ?? 443)
         else { return nil }
         return "https://\(host)" + (frameURL.port.map { $0 == 443 ? "" : ":\($0)" } ?? "")
+    }
+
+    /// `talk.epix` -> `talk.content.epix`, or nil for a host that is not a
+    /// single-label `.epix` xite host (the node's `content_host_for`).
+    func dappContentHost(_ xiteHost: String) -> String? {
+        guard xiteHost.hasSuffix(".epix") else { return nil }
+        let label = String(xiteHost.dropLast(".epix".count))
+        guard !label.isEmpty, !label.contains(".") else { return nil }
+        return "\(label).content.epix"
     }
 
     func cancelDappRequest(_ reason: String) {

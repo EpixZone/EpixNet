@@ -214,6 +214,14 @@ check(caller("https://evil.epix/", host: "evil.epix") == nil, "cross-origin fram
 check(caller("https://talk.epix/", host: "evil.epix") == nil, "native security origin controls identity")
 check(caller("https://talk.epix/", web: WKWebView("https://talk.epix/")) == nil, "background tabs cannot request a connection")
 check(caller("http://talk.epix/") == nil, "insecure origins cannot request a connection")
+check(caller("https://talk.content.epix/index.html", host: "talk.content.epix") == "https://talk.content.epix",
+      "the tab's own xite page on its content host can request a connection")
+check(caller("https://TALK.content.epix/", host: "talk.content.epix") == "https://talk.content.epix", "content hosts match without regard to case")
+check(caller("https://evil.content.epix/", host: "evil.content.epix") == nil, "another xite's content host cannot use this tab")
+check(caller("https://talk.content.epix/", host: "talk.epix") == nil, "the native security origin must be the content host too")
+check(caller("https://a.talk.content.epix/", host: "a.talk.content.epix") == nil, "nested content hosts are refused")
+tab.url = URL(string: "https://talk.content.epix/")
+check(caller("https://talk.content.content.epix/", host: "talk.content.content.epix") == nil, "a content host tab has no content host of its own")
 tab.url = URL(string: "https://talk.epix:8443/")
 check(caller("https://talk.epix:8443/", port: 0) == nil, "default security port cannot authorize another port")
 check(caller("https://talk.epix:8443/", port: 8443) == "https://talk.epix:8443", "explicit ports stay isolated")
@@ -235,7 +243,7 @@ print("\(failures) regression failure(s)")
 exit(failures == 0 ? 0 : 1)
 '''
 
-methods = ["userContentController", "handleStore", "replyStore", "navigate", "searchUrl", "nodeUrl", "targetFrom", "xiteRewrite", "dappOrigin", "cancelDappRequest"]
+methods = ["userContentController", "handleStore", "replyStore", "navigate", "searchUrl", "nodeUrl", "targetFrom", "xiteRewrite", "dappOrigin", "dappContentHost", "cancelDappRequest"]
 swift = stub + "\n".join(method(name) for name in methods)
 swift += "\n" + method("isWalletFrame", optional=True)
 swift += "\n" + method("acceptsWalletMessage", optional=True)
