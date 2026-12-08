@@ -177,7 +177,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     /// dashboard and reach the wallet only by tapping the Epix button. So we
     /// only present wallet-opened tabs once the user has actually opened the
     /// wallet at least once; the register flow is still reachable from the
-    /// wallet popup after that first tap.
+    /// wallet popup after that first tap. Approval tabs for a page's request
+    /// (`interaction=true`) are always presented (onWalletNewTab).
     private var walletUserEngaged = false
     /// A GeckoView permission callback parked while the Android runtime
     /// permission dialog (e.g. CAMERA for the wallet's Keystone QR scanner)
@@ -2182,7 +2183,11 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         source: WebExtension,
         details: WebExtension.CreateTabDetails,
     ): GeckoResult<GeckoSession>? {
-        if (disposed || !walletUserEngaged) return null
+        if (disposed) return null
+        // Hide only the wallet's unsolicited first-run page. A tab the wallet
+        // opens to approve a page's request (connect, sign) must show even
+        // before the user first opened the wallet in this run.
+        if (!walletUserEngaged && !isWalletInteractionUrl(details.url)) return null
         return admitSession(openPopupSession(heightFraction = 0.95, openSession = false))
     }
 
@@ -2705,4 +2710,11 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         private val COLOR_READY = Color.parseColor("#a78bfa")
         private val COLOR_ROUTED = Color.parseColor("#4ade80")
     }
+}
+
+/** True for a wallet page opened to answer a page's request: the wallet adds
+ *  `interaction=true` to the query of those URLs (popup.html#/sign?interaction=true). */
+internal fun isWalletInteractionUrl(url: String?): Boolean {
+    val query = url?.substringAfter('?', "") ?: return false
+    return query.split('&').any { it == "interaction=true" }
 }
