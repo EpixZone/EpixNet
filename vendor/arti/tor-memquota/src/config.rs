@@ -1,7 +1,9 @@
 //! Configuration (private module)
 
+#[cfg(not(target_os = "ios"))]
 use std::sync::LazyLock;
 
+#[cfg(not(target_os = "ios"))]
 use sysinfo::{MemoryRefreshKind, System};
 use tracing::warn;
 
@@ -299,6 +301,7 @@ fn compute_max_from_total_system_mem(mem: Result<usize, MemQueryError>) -> Qty {
 ///
 /// Returns `None` if we were unable to get the total available memory.
 /// But see internal comments for details.
+#[cfg(not(target_os = "ios"))]
 fn total_available_memory() -> Result<usize, MemQueryError> {
     // The sysinfo crate says we should use only one `System` per application.
     // But we're a library, so it's probably best to just make this global and reuse it.
@@ -352,6 +355,32 @@ fn total_available_memory() -> Result<usize, MemQueryError> {
     let mem = std::cmp::min(mem, to_usize_saturating(cgroups.total_memory));
 
     Ok(mem)
+}
+
+/// The total available memory in bytes, on iOS.
+///
+/// EpixNet patch: sysinfo's Apple process code calls macOS-only libc functions
+/// (`proc_pidinfo`), so it does not build for iOS. Ask the kernel for the
+/// physical memory size directly.
+#[cfg(target_os = "ios")]
+fn total_available_memory() -> Result<usize, MemQueryError> {
+    let mut mem: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is a NUL-terminated C string, `mem` is a valid u64 and
+    // `len` holds its size, as sysctlbyname requires.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut mem).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || mem == 0 {
+        return Err(MemQueryError::Unavailable);
+    }
+    Ok(to_usize_saturating(mem))
 }
 
 /// An error when we are unable to obtain the system's total available memory.
