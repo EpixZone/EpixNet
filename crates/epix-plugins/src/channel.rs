@@ -986,7 +986,15 @@ fn classify_session_peer(
     let explicitly_revoked = peer.peer_auth.as_deref().is_some_and(|auth| {
         status_for(auth) == Some(epix_chain::XidIdentityStatus::Revoked)
     });
-    if explicitly_revoked {
+    // The owner can remove a revoked identity from the chain, and it may be
+    // removed before this node ever saw it revoked. A device this node had a
+    // session with that is missing from a finalized snapshot is such a device:
+    // remember it like a revoked one, so the block also holds while the chain
+    // is unreachable.
+    let removed = peer.peer_auth.as_deref().is_some_and(|auth| {
+        snapshot.is_some_and(|value| value.finality.is_some()) && status_for(auth).is_none()
+    });
+    if explicitly_revoked || removed {
         newly_revoked.push(RevokedDevice {
             xid: name.to_string(),
             auth_address: peer.peer_auth.clone().unwrap_or_default(),
@@ -4024,6 +4032,50 @@ mod multi_device_tests {
         db.remember_revoked_device(name, Some("laptop"), "", 12)
             .unwrap();
         assert!(siblings(&engine, &snapshot).is_empty());
+    }
+
+    #[test]
+    fn a_removed_session_device_is_remembered_like_a_revoked_one() {
+        use epix_chain::{XidFinalityBinding, XidIdentityAuth, XidIdentitySnapshot, XidIdentityStatus};
+        let db = epix_channel::ChannelDb::memory().unwrap();
+        let name = "alice.epix";
+        let peer = epix_channel::SessionPeer {
+            xid: name.into(),
+            peer_ik: "IKPHONE".into(),
+            peer_auth: Some("epix1phone".into()),
+        };
+        let laptop = XidIdentityAuth {
+            auth_address: "epix1laptop".into(),
+            status: XidIdentityStatus::Active,
+            revoked_at: 0,
+            revoked_at_time: 0,
+        };
+        let classify = |snapshot: &XidIdentitySnapshot| {
+            let mut out = super::PublishedBundles::default();
+            let mut newly = Vec::new();
+            super::classify_session_peer(&db, name, Some(snapshot), &peer, &mut out, &mut newly).unwrap();
+            (out.revoked_devices.contains(&(name.to_string(), "IKPHONE".to_string())), newly)
+        };
+        // The phone was removed from the chain: it is not in the snapshot at all.
+        let mut snapshot = XidIdentitySnapshot {
+            canonical_name: name.into(),
+            identities: vec![laptop.clone()],
+            finality: None,
+        };
+        let (blocked, newly) = classify(&snapshot);
+        assert!(blocked, "a device missing from the snapshot is blocked for now");
+        assert!(newly.is_empty(), "an unfinalized snapshot is not enough to remember it");
+        snapshot.finality = Some(XidFinalityBinding { height: 9, digest: [3; 32] });
+        let (blocked, newly) = classify(&snapshot);
+        assert!(blocked);
+        assert_eq!(newly.len(), 1, "a finalized snapshot without the device remembers it");
+        assert_eq!(newly[0].auth_address, "epix1phone");
+        assert_eq!(newly[0].peer_ik, "IKPHONE");
+        // A device that is still active is left alone.
+        snapshot.identities.push(XidIdentityAuth { auth_address: "epix1phone".into(), ..laptop });
+        let (blocked, newly) = classify(&snapshot);
+        assert!(!blocked);
+        assert!(newly.is_empty());
     }
 
     #[test]
