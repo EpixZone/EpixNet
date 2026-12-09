@@ -3928,7 +3928,8 @@ async fn serve_file(
 }
 
 /// EpixNet substitutes wrapper variables in served .html files
-/// (`replaceHtmlVariables` + Translate): `{themeclass}` (the user's theme),
+/// (`replaceHtmlVariables` + Translate): `{themeclass}` (the user's theme, or
+/// empty while the user follows the system theme),
 /// `{xite_modified}` (content.json's modified time) and the `lang={lang}`
 /// cache-buster. Xites key their styling off `body.theme-…`, so serving the
 /// raw placeholder leaves them unstyled.
@@ -3945,7 +3946,7 @@ async fn substitute_html_vars(
         Ok(t) => t,
         Err(e) => return e.into_bytes(),
     };
-    text = text.replace("{themeclass}", &state.theme_class().await);
+    text = text.replace("{themeclass}", &state.xite_theme_class().await);
     text = text.replace("lang={lang}", &format!("lang={}", state.ui_language().await));
     if text.contains("{site_modified}") {
         let modified = state

@@ -59,7 +59,8 @@ struct WKScriptMessage {
 struct Tab { var webView: WKWebView }
 final class Shell {
     var currentTab: Tab?
-    var dappRequest: (id: UUID, reply: (Any?, String?) -> Void)?
+    var dappRequests: [UUID: (Any?, String?) -> Void] = [:]
+    static let maxDappRequests = 32
     var failSave = false
     var nodeBase = "http://127.0.0.1:42222"
     var currentDisplay = "dashboard.epix"
@@ -78,6 +79,7 @@ final class Shell {
         nativeReplies.append(reply)
     }
     func dismissWallet() { closeCalls += 1 }
+    func walletClosedItself() { closeCalls += 1 }
 '''
 
 checks = r'''
@@ -214,6 +216,14 @@ check(caller("https://evil.epix/", host: "evil.epix") == nil, "cross-origin fram
 check(caller("https://talk.epix/", host: "evil.epix") == nil, "native security origin controls identity")
 check(caller("https://talk.epix/", web: WKWebView("https://talk.epix/")) == nil, "background tabs cannot request a connection")
 check(caller("http://talk.epix/") == nil, "insecure origins cannot request a connection")
+check(caller("https://talk.content.epix/index.html", host: "talk.content.epix") == "https://talk.content.epix",
+      "the tab's own xite page on its content host can request a connection")
+check(caller("https://TALK.content.epix/", host: "talk.content.epix") == "https://talk.content.epix", "content hosts match without regard to case")
+check(caller("https://evil.content.epix/", host: "evil.content.epix") == nil, "another xite's content host cannot use this tab")
+check(caller("https://talk.content.epix/", host: "talk.epix") == nil, "the native security origin must be the content host too")
+check(caller("https://a.talk.content.epix/", host: "a.talk.content.epix") == nil, "nested content hosts are refused")
+tab.url = URL(string: "https://talk.content.epix/")
+check(caller("https://talk.content.content.epix/", host: "talk.content.content.epix") == nil, "a content host tab has no content host of its own")
 tab.url = URL(string: "https://talk.epix:8443/")
 check(caller("https://talk.epix:8443/", port: 0) == nil, "default security port cannot authorize another port")
 check(caller("https://talk.epix:8443/", port: 8443) == "https://talk.epix:8443", "explicit ports stay isolated")
@@ -222,20 +232,20 @@ check(caller("https://127.0.0.1/", host: "127.0.0.1") == nil, "loopback cannot u
 
 
 var rejections = 0
-shell.dappRequest = (UUID(), { _, error in
+for _ in 0..<2 { shell.dappRequests[UUID()] = { _, error in
     rejections += 1
     check(error == "cancelled", "cancellation explains the reason")
-})
+} }
 wallet.scripts = []
 shell.cancelDappRequest("cancelled")
 shell.cancelDappRequest("cancelled again")
-check(rejections == 1 && shell.dappRequest == nil, "cancellation resolves native request exactly once")
+check(rejections == 2 && shell.dappRequests.isEmpty, "cancellation resolves every pending native request exactly once")
 check(wallet.scripts.count == 1 && wallet.scripts[0].contains("epix-wallet-closed"), "cancellation also stops the wallet approval flow")
 print("\(failures) regression failure(s)")
 exit(failures == 0 ? 0 : 1)
 '''
 
-methods = ["userContentController", "handleStore", "replyStore", "navigate", "searchUrl", "nodeUrl", "targetFrom", "xiteRewrite", "dappOrigin", "cancelDappRequest"]
+methods = ["userContentController", "handleStore", "replyStore", "navigate", "searchUrl", "nodeUrl", "targetFrom", "xiteRewrite", "dappOrigin", "dappContentHost", "cancelDappRequest"]
 swift = stub + "\n".join(method(name) for name in methods)
 swift += "\n" + method("isWalletFrame", optional=True)
 swift += "\n" + method("acceptsWalletMessage", optional=True)

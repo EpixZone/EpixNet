@@ -9199,6 +9199,7 @@ dependencies = [
  "extend",
  "futures",
  "itertools 0.15.0",
+ "libc",
  "pastey",
  "pin-project",
  "serde",
