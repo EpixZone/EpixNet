@@ -955,6 +955,27 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
                 WKUserScript(source: logHook, injectionTime: .atDocumentStart, forMainFrameOnly: false)
             )
         #endif
+        // iOS zooms a page in when an input with text under 16px gets focus
+        // (the wallet's password field), and leaves it zoomed. Every wallet
+        // screen after the unlock page then ran past the right edge. A
+        // viewport limited to scale 1 stops that zoom; ignoring the limit for
+        // the user's own gestures keeps pinch zoom working.
+        config.ignoresViewportScaleLimits = true
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: """
+                    (function () {
+                      var meta = document.querySelector('meta[name="viewport"]');
+                      if (!meta) {
+                        meta = document.createElement("meta");
+                        meta.name = "viewport";
+                        (document.head || document.documentElement).appendChild(meta);
+                      }
+                      meta.setAttribute("content", "width=device-width, initial-scale=1, maximum-scale=1");
+                    })();
+                    """,
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        )
         // Keystone hardware-wallet pairing scans animated QR codes: let the
         // camera preview render inline, and answer the capture-permission ask
         // in walletUIDelegate below (the OS NSCameraUsageDescription prompt
