@@ -271,6 +271,40 @@ pub fn verify_keccak(data: &str, address: &str, sig_b64: &str) -> bool {
     get_sign_address_keccak(data, sig_b64).map(|a| a == address).unwrap_or(false)
 }
 
+/// The text an identity key signs so the chain lets an xID owner link it
+/// (EpixChain v0.7.6, `types.IdentityLinkStatement`). Every field is in the
+/// form the chain stores: `name` and `tld` lowercase, `owner` the bech32
+/// account that sends the link. Naming the chain and the owner keeps the
+/// proof from being reused on another chain or by the name's next owner.
+pub fn xid_link_statement(
+    chain_id: &str,
+    name: &str,
+    tld: &str,
+    owner: &str,
+    identity: &str,
+) -> String {
+    format!(
+        "EpixChain xID identity link\nchain: {chain_id}\nname: {name}.{tld}\nowner: {owner}\nidentity: {identity}"
+    )
+}
+
+/// Sign the xID link statement with `privatekey`, which must be the key of
+/// `identity`. Returns the base64 signature the chain's `linkIdentity` takes
+/// (after base64 decoding): the same format as [`sign`].
+pub fn sign_xid_link(
+    chain_id: &str,
+    name: &str,
+    tld: &str,
+    owner: &str,
+    identity: &str,
+    privatekey: &str,
+) -> Result<String, String> {
+    if privatekey_to_address(privatekey)? != identity {
+        return Err("the private key is not the key of this identity".into());
+    }
+    sign(&xid_link_statement(chain_id, name, tld, owner, identity), privatekey)
+}
+
 /// True if `addr` is a well-formed `epix1…` bech32 address (20-byte payload).
 pub fn is_valid_address(addr: &str) -> bool {
     address_to_hash160(addr).is_ok()
@@ -330,6 +364,29 @@ mod tests {
         assert_eq!(seed.len(), 64);
         let child = hd_privatekey(&seed, 0).unwrap();
         assert!(is_valid_address(&privatekey_to_address(&child).unwrap()));
+    }
+
+    /// The same key, statement and signature are asserted on the chain side
+    /// (EpixChain x/xid/types/link_proof_test.go), so a change of either
+    /// side's signing or statement format fails a test.
+    #[test]
+    fn xid_link_proof_matches_the_chain_vector() {
+        let priv_hex = "11b913374fe145476b2798a4f6b88753c6228d8ea950f905723bcdbb343df0e7";
+        let identity = "epix10n4u87k4fs8dwnd36ll5kwycr5lhwte8srtkj3";
+        let owner = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        assert_eq!(privatekey_to_address(priv_hex).unwrap(), identity);
+        assert_eq!(
+            xid_link_statement("epix_1916-1", "alice", "epix", owner, identity),
+            format!("EpixChain xID identity link\nchain: epix_1916-1\nname: alice.epix\nowner: {owner}\nidentity: {identity}")
+        );
+        let sig = sign_xid_link("epix_1916-1", "alice", "epix", owner, identity, priv_hex).unwrap();
+        assert_eq!(
+            sig,
+            "HGlPZMMYIp50Hax6QM7Cac73ulb8wRdVjKPleavVHkRsUvwib898GFahjpqKgln1osTlwf/vqITVdIlihsngOrg="
+        );
+        // Another identity's address is refused before anything is signed.
+        let other = privatekey_to_address(&new_private_key()).unwrap();
+        assert!(sign_xid_link("epix_1916-1", "alice", "epix", owner, &other, priv_hex).is_err());
     }
 
     #[test]

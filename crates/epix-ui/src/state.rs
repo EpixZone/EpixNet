@@ -16381,6 +16381,44 @@ impl AppState {
         Ok((addr, url))
     }
 
+    /// Sign the chain's xID link statement with the key of `auth_address`
+    /// (`identityLinkProof`): the proof that this identity agrees to be
+    /// linked to `name.tld` by `owner` on `chain_id`. From EpixChain v0.7.6
+    /// the chain refuses a `linkIdentity` without it. Returns the base64
+    /// signature, or an error when this node does not hold the identity's
+    /// key or an input is not in the form the chain stores.
+    pub async fn identity_link_proof(
+        &self,
+        auth_address: &str,
+        chain_id: &str,
+        name: &str,
+        tld: &str,
+        owner: &str,
+    ) -> Result<String, String> {
+        let valid_chain_id = !chain_id.is_empty()
+            && chain_id.len() <= 64
+            && chain_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+        if !valid_chain_id {
+            return Err("Invalid chain ID".into());
+        }
+        if !Self::valid_xid_label(name) || !Self::valid_xid_label(tld) {
+            return Err("Invalid xID name".into());
+        }
+        if !epix_crypt::is_valid_address(owner) {
+            return Err("Invalid owner address".into());
+        }
+        if !self.holds_identity_address(auth_address).await {
+            return Err(format!("This node does not hold the identity {auth_address}"));
+        }
+        let privatekey = self
+            .user
+            .read()
+            .await
+            .privatekey_for(auth_address)
+            .ok_or("No private key for this identity")?;
+        epix_crypt::sign_xid_link(chain_id, name, tld, owner, auth_address, &privatekey)
+    }
+
     /// Complete a link (`identityLinkComplete`): verify on chain that
     /// `auth_address` is an ACTIVE linked identity of `name` (reverse-resolving
     /// the name when none is given), self-sign the cert, record the identity,
@@ -37021,6 +37059,41 @@ mod tests {
         assert!(state.holds_identity_address(&linked).await);
         assert!(state.holds_identity_address(&minted).await);
         assert!(!state.holds_identity_address("epix1u27mu9nrs562fl6c6wdee4vgqs8xhjgcwlcr4v").await);
+    }
+
+    /// The link proof is the identity's signature over the chain's link
+    /// statement, for a minted address too (the xID xite asks for it before
+    /// the link exists), and nothing is signed for an address the node does
+    /// not hold or for inputs the chain would not store.
+    #[tokio::test]
+    async fn identity_link_proof_signs_the_chain_statement_for_held_identities_only() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let minted = state
+            .change_sidebar_user(|user| user.generate_new_identity_address().map(|(address, _)| address))
+            .await
+            .unwrap();
+        let owner = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+
+        let sig = state.identity_link_proof(&minted, "epix_1916-1", "alice", "epix", owner).await.unwrap();
+        let statement = epix_crypt::xid_link_statement("epix_1916-1", "alice", "epix", owner, &minted);
+        assert!(epix_crypt::verify(&statement, &minted, &sig));
+        assert!(epix_crypt::is_canonical_recoverable_signature(&sig));
+
+        let stranger = "epix1u27mu9nrs562fl6c6wdee4vgqs8xhjgcwlcr4v"; // valid, not held
+        assert!(state.identity_link_proof(stranger, "epix_1916-1", "alice", "epix", owner).await.is_err());
+        for (chain, name, tld, owner) in [
+            ("", "alice", "epix", owner),
+            ("epix_1916-1\nname: bob.epix", "alice", "epix", owner),
+            ("epix_1916-1", "Alice", "epix", owner),
+            ("epix_1916-1", "alice", "", owner),
+            ("epix_1916-1", "alice", "epix", "0x1111111111111111111111111111111111111111"),
+        ] {
+            assert!(
+                state.identity_link_proof(&minted, chain, name, tld, owner).await.is_err(),
+                "{chain:?} {name:?} {tld:?} {owner:?}"
+            );
+        }
     }
 
     /// A child manifest's required files leave out what the node never

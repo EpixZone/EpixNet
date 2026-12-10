@@ -223,6 +223,7 @@ const WRITE_COMMANDS: &[&str] = &[
     "identitySelect",
     "identitySetDefault",
     "identityLinkComplete",
+    "identityLinkProof",
     "identityRemove",
 ];
 
@@ -985,6 +986,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(IdentitySelect),
         Arc::new(IdentitySetDefault),
         Arc::new(IdentityLinkStart),
+        Arc::new(IdentityLinkProof),
         Arc::new(IdentityLinkComplete),
         Arc::new(IdentityRemove),
         Arc::new(IdentityDiscover),
@@ -4915,6 +4917,51 @@ impl WsCommand for IdentityLinkStart {
         let address = s.address()?.to_string();
         let (auth_address, url) = s.state.identity_link_start(&address).await?;
         Ok(json!({ "auth_address": auth_address, "url": url }))
+    }
+}
+
+/// `identityLinkProof {auth_address, chain_id, name, tld, owner}` - the
+/// identity's signature over the chain's link statement, which `linkIdentity`
+/// carries from EpixChain v0.7.6 on: `{auth_address, signature}` (base64).
+/// It lets `owner` link this identity to `name.tld`, so only the xID xite
+/// (which sends the link), the admin socket and ADMIN pages may ask, and a
+/// read-only gateway refuses it ([`WRITE_COMMANDS`]): there the identities are
+/// the operator's, not the visitor's.
+struct IdentityLinkProof;
+#[async_trait]
+impl WsCommand for IdentityLinkProof {
+    fn name(&self) -> &'static str {
+        "identityLinkProof"
+    }
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let allowed = s.trusted
+            || s.admin
+            || match s.xite.as_deref() {
+                Some(xite) => {
+                    xite == crate::state::XID_XITE_ADDRESS || s.state.xite_has_admin(xite).await
+                }
+                None => false,
+            };
+        if !allowed {
+            return Err("identityLinkProof: only the xID xite may ask for a link proof".into());
+        }
+        let field = |key: &str| {
+            p.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("identityLinkProof: {key} required"))
+        };
+        let auth_address = field("auth_address")?.to_lowercase();
+        let chain_id = field("chain_id")?;
+        let name = field("name")?.to_lowercase();
+        let tld = field("tld")?.to_lowercase();
+        let owner = field("owner")?.to_lowercase();
+        let signature = s
+            .state
+            .identity_link_proof(&auth_address, chain_id, &name, &tld, &owner)
+            .await?;
+        Ok(json!({ "auth_address": auth_address, "signature": signature }))
     }
 }
 
