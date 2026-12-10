@@ -7394,6 +7394,24 @@ impl AppState {
         }
     }
 
+    /// The `{themeclass}` put on a xite page. While the user follows the system
+    /// theme (`use_system_theme`, on unless set to false) it is empty, so the
+    /// page follows `prefers-color-scheme` like the wrapper around it does
+    /// (`Wrapper.updateTheme`). A fixed class showed a light page inside a dark
+    /// wrapper on a device in dark mode.
+    pub async fn xite_theme_class(&self) -> String {
+        let follows_system = self
+            .global_settings()
+            .await
+            .get("use_system_theme")
+            .and_then(Value::as_bool)
+            != Some(false);
+        if follows_system {
+            return String::new();
+        }
+        self.theme_class().await
+    }
+
     /// Merge `value` into the user's settings and persist users.json. Merging
     /// (rather than replacing) keeps node-managed keys like
     /// `next_identity_index` even if the dashboard sends only theme fields.
@@ -49515,6 +49533,23 @@ mod tests {
             crate::paths::resolve_data_directory(&target).unwrap().display().to_string());
         // The old root stays in place as a backup.
         assert!(old.path().join("private/users.json").exists());
+    }
+
+    #[tokio::test]
+    async fn xite_theme_class_follows_the_system_unless_a_theme_is_fixed() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        // Default: follow the system theme, so the xite page gets no fixed class.
+        assert_eq!(state.xite_theme_class().await, "");
+        state.set_global_settings(json!({"theme": "dark"})).await;
+        assert_eq!(state.xite_theme_class().await, "");
+        state.set_global_settings(json!({"use_system_theme": false})).await;
+        assert_eq!(state.xite_theme_class().await, "theme-dark");
+        state.set_global_settings(json!({"theme": "light"})).await;
+        assert_eq!(state.xite_theme_class().await, "theme-light");
+        // Node pages keep a fixed class (the wrapper corrects itself at runtime).
+        state.set_global_settings(json!({"use_system_theme": true})).await;
+        assert_eq!(state.theme_class().await, "theme-light");
     }
 
     #[tokio::test]

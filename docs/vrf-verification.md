@@ -51,10 +51,10 @@ It works like this:
 2. Validators sign `(height, block_time, digest)` in their ABCI++ vote
    extensions; the client verifies more than 2/3 of the pinned voting power
    signed it (`finality.rs`, `attestation.rs`).
-3. The CometBFT light client (`lightclient.rs`) only keeps that pinned
-   validator set current. It verifies one header per cycle (hourly by default,
-   `xid_lc_interval_secs`), persists only the latest one, and exposes no app
-   hash to the rest of the crate.
+3. The light client (`lightclient.rs`) only keeps that pinned validator set
+   current, from the validator set handovers signed in the vote extensions
+   (`valset_attest.rs`, hourly by default, `xid_lc_interval_secs`). It
+   verifies no block header and exposes no app hash to the rest of the crate.
 
 The VRF store is not covered by the xID digest, and the crate has no ICS23 /
 IAVL proof verifier (`Cargo.toml` excludes `ics23` on purpose, for mobile
@@ -74,8 +74,9 @@ weight). So there is nothing existing to plug a beacon proof into.
 - Proof retention is short: `rpc.epix.zone` answered proven queries for
   versions up to about 100 blocks back and refused at 150 ("ensure height has
   not been pruned"). `rpc-epix.onenov.xyz` refused at 300; `rpc-epix.dnsarz.net`
-  answered at 300. The light client's trusted header is usually much older
-  than that, so its stored `app_hash` is useless for this.
+  answered at 300. The node holds no verified header (the light client follows
+  validator sets from vote extensions), so it has no `app_hash` to check such
+  a proof against.
 - Beacons form a hash chain over headers. On mainnet
   `beacon[N] = SHA256(beacon[N-1] || hex(block_hash[N]) || bech32 valcons of
   header[N].proposer || unix(header[N].time) || "")`: the data-hash term is
@@ -89,10 +90,11 @@ weight). So there is nothing existing to plug a beacon proof into.
    proof ops with `iavl_spec` and `tendermint_spec`. This reverses the
    explicit "no ics23" choice in `Cargo.toml`; decide whether the mobile
    size cost is acceptable.
-2. On-demand light-client verification near head: a new `lightclient` API that
-   skip-verifies a header at a chosen recent height `V` from the trusted state
-   (reusing `verify_forward`), returning its `app_hash` without waiting for the
-   hourly cycle. Cost per call: one `/commit`, two `/validators`, a handful of
+2. On-demand header verification near head: check the commit of the header
+   at a chosen recent height `V` against the pinned validator set and return
+   its `app_hash`. The node verifies no block header today (the light client
+   follows validator sets from vote extensions), so this adds CometBFT header
+   hashing and commit sign bytes. Cost per call: one `/commit`, a handful of
    ed25519 verifies; cache per `V` for a few seconds.
 3. Read path: query `BeaconKey(h)` at version `V - 1` with `prove=true` against
    the CometBFT RPC (`EPIX_CMT_RPC_URL`, not the REST endpoints), verify against

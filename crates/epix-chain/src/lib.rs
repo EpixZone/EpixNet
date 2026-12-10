@@ -15,6 +15,7 @@ mod lightclient;
 mod merkle;
 mod resolver;
 mod types;
+pub mod valset_attest;
 mod vrf;
 
 pub use attestation::{ChainAttestation, StateDigest};

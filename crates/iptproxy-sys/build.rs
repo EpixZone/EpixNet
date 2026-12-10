@@ -91,7 +91,7 @@ fn link_static(rev: &str, target: &str, target_os: &str, manifest: &Path, out_di
     // Also drop it beside libepix_ffi.a (…/target/<triple>/<profile>/) so a
     // non-cargo final linker - the iOS Xcode project - can resolve
     // `-lepix_snowflake` from its existing LIBRARY_SEARCH_PATHS.
-    if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+    if let Some(profile_dir) = profile_dir(&out_dir) {
         let _ = std::fs::copy(&linked, profile_dir.join("libepix_snowflake.a"));
     }
     // The Go runtime the archive carries needs these platform libraries.
@@ -206,11 +206,22 @@ fn download(url: &str, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
 /// `cargo run` and the packaged app can load it, keeping an OUT_DIR copy too.
 fn copy_beside_exe(lib: &Path, out_dir: &Path) {
     let name = lib.file_name().unwrap();
-    // OUT_DIR = …/target/<profile>/build/<pkg>-<hash>/out
-    if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+    if let Some(profile_dir) = profile_dir(out_dir) {
         let _ = std::fs::copy(lib, profile_dir.join(name));
     }
     if lib.parent() != Some(out_dir) {
         let _ = std::fs::copy(lib, out_dir.join(name));
     }
+}
+
+/// The `<profile>` folder that holds the final artifacts, found as the parent
+/// of the nearest `build` folder above OUT_DIR. Cargo used to lay OUT_DIR out
+/// as `<profile>/build/<pkg>-<hash>/out` and newer cargo uses
+/// `<profile>/build/<pkg>/<hash>/out`, so a fixed depth points at the wrong
+/// folder on one of them.
+fn profile_dir(out_dir: &Path) -> Option<&Path> {
+    out_dir
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
 }

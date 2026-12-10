@@ -4267,8 +4267,8 @@ fn initialize_xid_finality(data_root: &std::path::Path) -> Result<XidFinalityBoo
                             "xID finality checkpoint {} could not be restored: {error}. If the \
                              light client advanced from another trust root, delete xid_pin.json \
                              to continue from the light client's verified pin, or delete \
-                             xid_lc_pin.json, xid_lc_state.json and \
-                             xid_finality_checkpoint.json to start over from xid_pin.json.",
+                             xid_lc_pin.json and xid_finality_checkpoint.json to start over \
+                             from xid_pin.json.",
                             checkpoint_path.display()
                         ));
                     };
@@ -4295,8 +4295,8 @@ fn initialize_xid_finality(data_root: &std::path::Path) -> Result<XidFinalityBoo
                             Err(format!(
                                 "xID finality checkpoint {} could not be restored: {error} \
                                  (nor from the light client's pin: {second}). Delete \
-                                 xid_lc_pin.json, xid_lc_state.json and \
-                                 xid_finality_checkpoint.json to start over from xid_pin.json.",
+                                 xid_lc_pin.json and xid_finality_checkpoint.json to start \
+                                 over from xid_pin.json.",
                                 checkpoint_path.display()
                             ))
                         }
@@ -4391,8 +4391,8 @@ fn spawn_xid_lightclient(state: std::sync::Arc<AppState>, data_root: std::path::
         // Hourly is deliberately lazy: the pin only needs to advance often
         // enough to stay inside the 7-day weak-subjectivity window, and voting
         // power cannot shift meaningfully in under the 21-day unbonding
-        // period. One advance is ~5 small JSON GETs to a single RPC, so this
-        // is ~120 requests/day - less than one web page load.
+        // period. One advance is 3 small JSON GETs to a single RPC, so this
+        // is ~72 requests/day - less than one web page load.
         let interval_secs = state
             .config_get("xid_lc_interval_secs")
             .await
@@ -4536,7 +4536,7 @@ async fn xid_lightclient_config(
     state: &AppState,
     data_root: &std::path::Path,
 ) -> epix_chain::LightClientConfig {
-    let mut cfg = epix_chain::LightClientConfig::new(data_root.join("xid_lc_state.json"));
+    let mut cfg = epix_chain::LightClientConfig::new();
     cfg.checkpoint_path = Some(data_root.join("xid_finality_checkpoint.json"));
     cfg.auto_pin_path = Some(data_root.join("xid_lc_pin.json"));
     if let Some(secs) = state
@@ -4634,10 +4634,10 @@ async fn advance_with_rpc_rotation(
 /// errors (RPC hiccup, Tor not up yet) at DEBUG — the active pin is untouched
 /// in every non-advanced case and the next tick retries.
 ///
-/// One transient-looking error is not transient: a header rejected as "from
-/// the future" means this machine's clock is behind the chain by more than
-/// the verifier's drift allowance, and no retry can succeed until the clock
-/// is fixed. That one is raised to WARN with the fix spelled out, once per
+/// One transient-looking error is not transient: a block time the validators
+/// signed that is ahead of this machine's clock means the clock is behind the
+/// chain by more than the allowed drift, and no retry can succeed until the
+/// clock is fixed. That one is raised to WARN with the fix spelled out, once per
 /// failure streak (`warned_clock_skew`), so a default INFO log shows the
 /// cause instead of only the downstream "trust not established" symptoms.
 async fn log_xid_lightclient_outcome(
@@ -4695,14 +4695,14 @@ async fn log_xid_lightclient_outcome(
 }
 
 /// The operator-facing explanation when a light-client error is really a
-/// local clock problem. The CometBFT verifier rejects a header whose time is
-/// more than `max_clock_drift` ahead of the local clock as "from the future";
-/// on a live chain that only happens when THIS machine's clock is behind (a
+/// local clock problem. The light client rejects a signed block time that is
+/// more than its allowed drift ahead of the local clock; on a live chain that
+/// only happens when THIS machine's clock is behind (a
 /// classic after sleep/hibernate, and on WSL2). Everything downstream then
 /// fails closed with "trust not established", which points nowhere near the
 /// cause, so name the cause and the fix.
 fn light_client_clock_skew_hint(error: &str) -> Option<String> {
-    if !error.contains("header from the future") {
+    if !error.contains("ahead of this node's clock") {
         return None;
     }
     Some(format!(
@@ -5957,17 +5957,20 @@ mod tests {
     }
 
     #[test]
-    fn clock_skew_hint_names_the_clock_for_a_future_header() {
-        let error = "light client: header 6212615 REJECTED: header from the future: \
-                     header_time=2026-10-24T20:48:25Z now=2026-10-24T20:47:39Z \
-                     max_clock_drift=30s (leaving current pin untouched)";
-        let hint = light_client_clock_skew_hint(error).expect("future header is clock skew");
+    fn clock_skew_hint_names_the_clock_for_a_future_block_time() {
+        let error = "light client: validator set handover at 6212615 REJECTED: the signed block \
+                     time (unix 1792874905) is ahead of this node's clock (leaving current pin \
+                     untouched)";
+        let hint = light_client_clock_skew_hint(error).expect("a future block time is clock skew");
         assert!(hint.contains("clock"), "{hint}");
         assert!(hint.contains("NTP"), "{hint}");
         assert!(
-            hint.contains("header 6212615"),
+            hint.contains("handover at 6212615"),
             "keeps the verifier detail: {hint}"
         );
+        // A pin dated ahead of the clock is the same problem.
+        let error = "light client: the trusted validator set is dated 400s ahead of this node's clock";
+        assert!(light_client_clock_skew_hint(error).is_some());
     }
 
     #[test]
@@ -5975,7 +5978,7 @@ mod tests {
         for error in [
             "light client: rpc request failed: Tor-always mode: chain RPC blocked until Tor is ready",
             "network bootstrap: only 1/4 sources reachable (need 2)",
-            "light client: header 5 REJECTED: insufficient signers overlap (leaving current pin untouched)",
+            "light client: cannot bridge trust from 5 to 900",
         ] {
             assert!(light_client_clock_skew_hint(error).is_none(), "{error}");
         }
@@ -6070,7 +6073,7 @@ mod tests {
         let result = boot(NodeOptions::new(dir.path(), "dashboard.epix")).await;
         assert!(result.is_err());
         assert!(!dir.path().join("private/users.json").exists());
-        assert!(!dir.path().join("xid_lc_state.json").exists());
+        assert!(!dir.path().join("xid_lc_pin.json").exists());
         drop(lease);
     }
 

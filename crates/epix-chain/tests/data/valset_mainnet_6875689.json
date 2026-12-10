@@ -1,0 +1,91 @@
+{
+ "height": 6875689,
+ "validators_hash": "C131C573D0BB62874D97F9B41E8C1F60D1C99AB1CD24CDD6FE5BEE913A1A3A60",
+ "total": 21,
+ "set": [
+  {
+   "pubkey": "52e8030f38751d542bd0c09ff8f67bb4125729d8a11cd8f514a47c3ea813e201",
+   "power": 3800424903
+  },
+  {
+   "pubkey": "60e6b326da3c619bd71cdf2fdf73a3029c26655d032d69745a4911407103e70d",
+   "power": 2212367417
+  },
+  {
+   "pubkey": "094627cd3dd8a6973a4a2b00b9db76cab2cd0499543aa0368fc1be5b665dc9a5",
+   "power": 1210210285
+  },
+  {
+   "pubkey": "19fe005c54fe817458d125358c452e8c275c8a6e2d03541f4fcd402d02323a64",
+   "power": 1184738272
+  },
+  {
+   "pubkey": "48d1d3fc96cc9c22fb2186c1689fb08bdcb7791d6a5e451802097b2dc8876c8c",
+   "power": 746154870
+  },
+  {
+   "pubkey": "d898ecfbf7cc5acb6614dbb06df4a20dce59f153a015af0e25448221472cbf46",
+   "power": 319006665
+  },
+  {
+   "pubkey": "6b646fcf71e42296d13b94a1d17174b4c0409e25e5bead0f0568e5e799a37329",
+   "power": 186625070
+  },
+  {
+   "pubkey": "1094234ded5216663523469a78d74453d1b34c6b62c32fb483466e3ff20ccd58",
+   "power": 180949822
+  },
+  {
+   "pubkey": "ab7ce35ced77a9d6aac0f7e0733a03a2e3c860d6036af3cdd963b289aa8ae782",
+   "power": 178605710
+  },
+  {
+   "pubkey": "e391f3d0d7398ab4b3e6f1fd5646ba3508419846058884197300649316014724",
+   "power": 140662999
+  },
+  {
+   "pubkey": "f38caef982b3b3de2f21ff7f5a68adef4e0803e8bd0d08a6b15c1bd5a147d7a7",
+   "power": 128394119
+  },
+  {
+   "pubkey": "5129b29bf8d61112c555f6114940714c98ca1ab941ed6cdea68672608d980e34",
+   "power": 103810613
+  },
+  {
+   "pubkey": "cb656dc6c67324d63d999bb58d8a9aea3b67813d4041e0b5352fc7aa33ff4b6e",
+   "power": 102497626
+  },
+  {
+   "pubkey": "c4931dec2c0aba51ee1af5573e6cbf56e682ce53d847c8e75c305586a565d8d9",
+   "power": 100423627
+  },
+  {
+   "pubkey": "530dc546b3832a523ba3258a56333721f9d242b35452bed384efc9ef56d990ef",
+   "power": 88882785
+  },
+  {
+   "pubkey": "7e5933a913afb2bd2bb07207acd9329dea8db83fd426a528adf91d6ccd59dc99",
+   "power": 69806373
+  },
+  {
+   "pubkey": "352926e1d42276b1fdff48528e95834d34d22c83a2d788850e77d8a41ac7f35e",
+   "power": 46557797
+  },
+  {
+   "pubkey": "dafcf3dd5abd4d8d0de73276b9f15214224851d61039de12813937e4526f61f3",
+   "power": 6598113
+  },
+  {
+   "pubkey": "1f023f59e3bf77672934697abf7b3a3d071535ef96476b4a97f22ae6ccc66078",
+   "power": 5368372
+  },
+  {
+   "pubkey": "250165aa1de8e39de66441a5c75718a8b01aec44c585257c9e567f211409efae",
+   "power": 2295998
+  },
+  {
+   "pubkey": "40c5a57e6b4f2cdc792c590a78d5340ab5dc9b3f80cace8c9f48154e9cdb5a99",
+   "power": 1610998
+  }
+ ]
+}

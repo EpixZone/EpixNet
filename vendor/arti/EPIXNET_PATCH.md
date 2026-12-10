@@ -68,3 +68,8 @@ authority certificate from the simulated relay's keys directory is used.
 | tor-protover | 0.47.0 | `3e69fbc196208a9d6232d2c38e32806f3bb064792fd84ac6ee12b5ba1e482240` |
 | tor-rtcompat | 0.47.0 | `99036f7a4fa9735e0beac7f241592da1a072c94a018e4fa702001700f5922291` |
 | tor-rtmock | 0.47.0 | `9140515718465f1ede62fa33e96cc929acf075a3893cb349d1c606976c846a21` |
+
+`tor-memquota` reads the total memory with `sysinfo` on every platform except
+iOS. sysinfo's Apple process code calls `proc_pidinfo`, which libc only defines
+for macOS, so it does not compile for iOS. On iOS the crate asks the kernel for
+`hw.memsize` with `sysctlbyname` instead.
