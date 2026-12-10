@@ -4,5 +4,8 @@
   "version": "1.0.0",
   "dependencies": {
     "web-ext": "10.8.0"
+  },
+  "overrides": {
+    "css-what": "8.1.0"
   }
 }
