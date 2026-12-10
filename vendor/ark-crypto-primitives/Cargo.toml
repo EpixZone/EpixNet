@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "ark-crypto-primitives"
-version = "0.5.0"
+version = "0.5.1"
 authors = ["arkworks contributors"]
 build = false
 include = [
@@ -22,6 +22,7 @@ include = [
     "LICENSE-APACHE",
     "LICENSE-MIT",
 ]
+autolib = false
 autobins = false
 autoexamples = false
 autotests = false
@@ -40,6 +41,41 @@ keywords = [
 categories = ["cryptography"]
 license = "MIT/Apache-2.0"
 repository = "https://github.com/arkworks-rs/crypto-primitives"
+
+[features]
+commitment = ["crh"]
+crh = [
+    "sponge",
+    "dep:derivative",
+]
+default = ["std"]
+encryption = ["dep:derivative"]
+merkle_tree = [
+    "crh",
+    "hashbrown",
+]
+parallel = [
+    "std",
+    "rayon",
+    "ark-ec/parallel",
+    "ark-std/parallel",
+    "ark-ff/parallel",
+]
+prf = []
+print-trace = ["ark-std/print-trace"]
+r1cs = [
+    "ark-r1cs-std",
+    "tracing",
+]
+signature = ["dep:derivative"]
+snark = []
+sponge = ["merlin"]
+std = [
+    "ark-ff/std",
+    "ark-ec/std",
+    "ark-std/std",
+    "ark-relations/std",
+]
 
 [lib]
 name = "ark_crypto_primitives"
@@ -151,38 +187,6 @@ default-features = false
 
 [dev-dependencies.criterion]
 version = "0.4"
-
-[features]
-commitment = ["crh"]
-crh = ["sponge", "dep:derivative"]
-default = ["std"]
-encryption = ["dep:derivative"]
-merkle_tree = [
-    "crh",
-    "hashbrown",
-]
-parallel = [
-    "std",
-    "rayon",
-    "ark-ec/parallel",
-    "ark-std/parallel",
-    "ark-ff/parallel",
-]
-prf = []
-print-trace = ["ark-std/print-trace"]
-r1cs = [
-    "ark-r1cs-std",
-    "tracing",
-]
-signature = ["dep:derivative"]
-snark = []
-sponge = ["merlin"]
-std = [
-    "ark-ff/std",
-    "ark-ec/std",
-    "ark-std/std",
-    "ark-relations/std",
-]
 
 [target.'cfg(all(target_has_atomic = "8", target_has_atomic = "16", target_has_atomic = "32", target_has_atomic = "64", target_has_atomic = "ptr"))'.dependencies.ahash]
 version = "0.8"
