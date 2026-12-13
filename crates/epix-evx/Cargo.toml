@@ -51,7 +51,7 @@ epix-crypt = { path = "../epix-crypt" }
 # Fixture programs are written as WebAssembly text and compiled to the binary
 # the manifest pins. The service itself never links the text format.
 wat = "1.254"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs"] }
 # examples/wrapper_fixture.rs: the real UI server with this plugin, in path
 # mode or (--host) behind the browsers' TLS proxy, for real-browser checks.
 epix-browser-net = { path = "../epix-browser-net" }

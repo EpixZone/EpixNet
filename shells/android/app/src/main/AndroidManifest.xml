@@ -4,7 +4,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- JobScheduler restores approved EVX wakeups after reboot. -->
+    <!-- JobScheduler restores approved xite sync and EVX wakeups after reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Wallet: Keystone hardware-wallet pairing scans animated QR codes. -->
     <uses-permission android:name="android.permission.CAMERA" />

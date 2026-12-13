@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile production foreground/boot methods and EVX task scheduling with queued Swift platform doubles.
+"""Compile production foreground, sync, mail and EVX scheduling with queued Swift platform doubles.
 
 Requires swiftc. This executes lifecycle ordering without UIKit, a native node,
 network access, or an iOS simulator. Queued work is drained explicitly so both
@@ -57,14 +57,27 @@ final class DispatchQueue {
 ''' + (root / "tests/EVXTestScheduler.swift").read_text() + r'''
 final class UserDefaults {
     static let standard = UserDefaults()
-    var enabled = false
-    func bool(forKey key: String) -> Bool { enabled }
-    func set(_ value: Bool, forKey key: String) { enabled = value }
+    var flags: [String: Bool] = [:]
+    func bool(forKey key: String) -> Bool { flags[key] ?? false }
+    func set(_ value: Bool, forKey key: String) { flags[key] = value }
 }
-final class UNMutableNotificationContent { var badge: Int? }
+enum Sound { case `default` }
+enum Permission { case alert, sound }
+enum UNAuthorizationStatus { case authorized, provisional, ephemeral, denied }
+enum AlertSetting { case enabled, disabled }
+struct NotificationSettings {
+    var authorizationStatus = UNAuthorizationStatus.authorized
+    var alertSetting = AlertSetting.enabled
+    var notificationCenterSetting = AlertSetting.enabled
+}
+final class UNMutableNotificationContent {
+    var badge: Int?
+    var title = "", body = ""
+    var sound: Sound?
+}
 struct UNTimeIntervalNotificationTrigger { let timeInterval: Double, repeats: Bool }
 struct UNNotificationRequest {
-    let identifier: String, content: UNMutableNotificationContent, trigger: UNTimeIntervalNotificationTrigger
+    let identifier: String, content: UNMutableNotificationContent, trigger: UNTimeIntervalNotificationTrigger?
 }
 final class UNUserNotificationCenter {
     static let instance = UNUserNotificationCenter()
@@ -72,7 +85,23 @@ final class UNUserNotificationCenter {
     var changes: [Int] = []
     var reset: UNNotificationRequest?
     var onAdd: ((Error?) -> Void)?
+    var alerts: [UNNotificationRequest] = []
+    var onAlert: ((Error?) -> Void)?
+    var prompts = 0
+    var settings = NotificationSettings()
+    func getNotificationSettings(_ completion: (NotificationSettings) -> Void) { completion(settings) }
+    func requestAuthorization(options: [Permission], completion: @escaping (Bool, Error?) -> Void) {
+        precondition(DispatchQueue.current == "main" && UIApplication.shared.applicationState == .active)
+        precondition(options == [.alert, .sound])
+        prompts += 1
+        completion(false, nil)
+    }
     func add(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void) {
+        if request.trigger == nil {
+            alerts.append(request)
+            onAlert = completion
+            return
+        }
         reset = request
         onAdd = completion
     }
@@ -115,7 +144,18 @@ final class View {
     func viewWithTag(_ tag: Int) -> View? { self }
     func removeFromSuperview() { removed = true }
 }
-final class Controller { let view = View() }
+enum AlertStyle { case alert, `default` }
+struct UIAlertAction { let title: String, style: AlertStyle }
+struct UIAlertController {
+    let title: String, message: String, preferredStyle: AlertStyle
+    func addAction(_ action: UIAlertAction) {}
+}
+final class Window { let rootViewController: Controller? = Controller() }
+final class Controller {
+    let view = View()
+    var presentedViewController: UIAlertController?
+    func present(_ alert: UIAlertController, animated: Bool) { presentedViewController = alert }
+}
 final class Label { var text: String? }
 // The extracted boot method may prepare storage. These doubles never write.
 final class FileManager {
@@ -136,12 +176,26 @@ struct NodeConfig {
 }
 enum NodeState { case idle, starting, serving, failed }
 struct BootFailure: Error {}
+struct MobileWakeResult {
+    let success: Bool, newMail: Bool, newActivity: Bool, nextSyncMs: UInt64?, notificationToken: UInt64
+}
 final class EpixNode {
     var foreground = false
     var generation: UInt64 = 0
     var runs: [UInt64] = [], cancellations: [UInt64] = []
     var nextWake: UInt64? = nil
     var successful = true
+    var newMail = false
+    var newActivity = false
+    var notificationsEnabled = false
+    var nextSync: UInt64?
+    var notificationToken: UInt64 = 0
+    var acknowledged: [UInt64] = []
+    func acknowledgeMobileNotifications(token: UInt64) {
+        precondition(DispatchQueue.current == "userInitiated", "notification acknowledgement belongs on the IO queue")
+        acknowledged.append(token)
+    }
+    func mobileNotificationsEnabled() -> Bool { notificationsEnabled }
     var onStart: (() -> Void)?
     var onRun: (() -> Void)?
     func evxSetForeground(active: Bool) { foreground = active }
@@ -150,13 +204,13 @@ final class EpixNode {
         generation += 1
         return generation
     }
-    func runEvxBackground(generation: UInt64, timeoutMs: UInt64) -> Bool {
+    func runMobileBackground(generation: UInt64, timeoutMs: UInt64) -> MobileWakeResult {
         precondition(DispatchQueue.current != "main")
         precondition(lifecycle == .serving && generation == self.generation && !foreground)
         precondition((1...90_000).contains(timeoutMs))
         runs.append(generation)
         onRun?()
-        return successful
+        return MobileWakeResult(success: successful, newMail: newMail, newActivity: newActivity, nextSyncMs: nextSync, notificationToken: notificationToken)
     }
     func cancelEvxBackground(generation: UInt64) { cancellations.append(generation) }
     func evxNextWakeMs() -> UInt64? { nextWake }
@@ -188,9 +242,9 @@ final class Shell {
     lazy var lifecycle = NodeLifecycle(node: node)
     static let torBoot = UIColor(), torRouted = UIColor()
     let statusButton: UIButton? = UIButton()
-    var window: Int? = nil
+    var window: Window?
     var browserStarts = 0
-    func startBrowser() { browserStarts += 1; window = 1; bootNode(target: bootTarget) }
+    func startBrowser() { browserStarts += 1; window = Window(); bootNode(target: bootTarget) }
     var walletVC: Controller? = Controller()
     var bootTarget = "dashboard.epix"
     var startupCompleted = 0
@@ -212,7 +266,7 @@ final class Shell {
     func showError(_ message: String) {}
 '''
 swift += "\n".join(method(name) for name in (
-    "showNodeStatus", "requestNextWake", "applicationWillEnterForeground", "applicationDidBecomeActive", "wakeNodeForForeground", "bootNode"))
+    "showNodeStatus", "requestNextWake", "applicationWillEnterForeground", "applicationDidBecomeActive", "wakeNodeForForeground", "offerNotificationPermission", "bootNode"))
 swift += r'''
 }
 var checks = 0
@@ -366,14 +420,114 @@ check(returning.results == [false] && headless.node.cancellations == [3, 5],
 check(headless.node.boots == 1 && headless.node.foreground && headless.loaded == 1,
       "the browser adopts the headless node without a second boot")
 let center = UNUserNotificationCenter.current()
-check(center.changes.isEmpty && center.reset == nil, "no badge or permission request without opt-in")
+check(center.changes.isEmpty && center.reset == nil && center.alerts.isEmpty && center.prompts == 0,
+      "no notifications or permission prompts without opt-in")
+let mail = Shell()
+mail.lifecycle.register()
+mail.node.notificationsEnabled = true
+mail.node.newMail = true
+mail.node.notificationToken = 12
+mail.node.successful = false
+mail.node.nextWake = 0
+mail.node.nextSync = 120_000
+application.applicationState = .background
+let received = BGTask()
+scheduler.launch!(received)
+mail.lifecycle.queue.drain()
+check(center.alerts.count == 1 && center.prompts == 0 && received.results.isEmpty && dueIn(120) &&
+      mail.node.acknowledged.isEmpty, "an EVX retry cannot postpone sync or acknowledge pending mail")
+let message = center.alerts[0]
+check(message.identifier == "newMail" && message.content.title == "New mail" &&
+      message.content.body == "Open EpixNet to check your inbox." && message.content.badge == nil,
+      "generic notification contains no mail metadata or badge override")
+mail.node.notificationToken = 13
+center.onAlert!(nil)
+check(mail.node.acknowledged.isEmpty && received.results.isEmpty, "await the actual acknowledgement before release")
+mail.lifecycle.queue.drain()
+check(received.results == [false] && mail.node.acknowledged == [12],
+      "acknowledge only the posted batch and preserve an independent EVX retry")
+mail.node.successful = true
+mail.node.nextSync = 0
+let blocked = BGTask()
+center.settings.authorizationStatus = .denied
+scheduler.launch!(blocked)
+mail.lifecycle.queue.drain()
+check(center.alerts.count == 1 && blocked.results == [true] && mail.node.acknowledged == [12] && dueIn(60),
+      "denied permission leaves mail pending and an overdue sync never busy-loops")
+center.settings.authorizationStatus = .authorized
+center.settings.alertSetting = .disabled
+center.settings.notificationCenterSetting = .disabled
+let suppressed = BGTask()
+scheduler.launch!(suppressed)
+mail.lifecycle.queue.drain()
+check(suppressed.results == [true] && center.alerts.count == 1 && mail.node.acknowledged == [12],
+      "badge-only authorization cannot mark mail delivered")
+center.settings = NotificationSettings()
+let denied = BGTask()
+scheduler.launch!(denied)
+mail.lifecycle.queue.drain()
+center.onAlert!(BootFailure())
+mail.lifecycle.queue.drain()
+check(denied.results == [true] && mail.node.acknowledged == [12],
+      "notification delivery failure leaves mail pending without repeating a completed sync")
+let staleNotification = BGTask()
+scheduler.launch!(staleNotification)
+mail.lifecycle.queue.drain()
+staleNotification.expirationHandler!()
+center.onAlert!(nil)
+mail.lifecycle.queue.drain()
+check(mail.node.acknowledged == [12] && staleNotification.results == [false],
+      "late notification callback cannot acknowledge an expired batch")
+let expiredMail = BGTask()
+mail.node.onRun = { expiredMail.expirationHandler!() }
+scheduler.launch!(expiredMail)
+mail.lifecycle.queue.drain()
+check(center.alerts.count == 3 && expiredMail.results == [false], "expired wake cannot send new mail")
+mail.offerNotificationPermission()
+DispatchQueue.main.drain()
+check(center.prompts == 0, "headless wake cannot request permission")
+application.applicationState = .active
+mail.window = Window()
+mail.offerNotificationPermission()
+mail.offerNotificationPermission()
+DispatchQueue.main.drain()
+check(center.prompts == 1 && mail.window?.rootViewController?.presentedViewController?.title == "Notifications are off",
+      "foreground opt-in asks once and explains denied permission")
+mail.window?.rootViewController?.presentedViewController = nil
+mail.offerNotificationPermission()
+DispatchQueue.main.drain()
+check(center.prompts == 1, "declined notification permission is remembered")
+let activity = Shell()
+activity.lifecycle.register()
+activity.node.newActivity = true
+activity.node.notificationToken = 21
+let firstActivity = BGTask()
+scheduler.launch!(firstActivity)
+activity.lifecycle.queue.drain()
+check(center.alerts.count == 4 && center.alerts.last?.content.title == "New xite activity" &&
+      center.alerts.last?.content.body == "Open EpixNet to see what’s new." && activity.node.acknowledged.isEmpty,
+      "xite activity presents a single generic notification")
+center.onAlert!(nil)
+activity.lifecycle.queue.drain()
+check(firstActivity.results == [true] && activity.node.acknowledged == [21], "activity delivery acknowledges its token")
+activity.node.newMail = true
+activity.node.notificationToken = 22
+let together = BGTask()
+scheduler.launch!(together)
+activity.lifecycle.queue.drain()
+check(center.alerts.count == 5 && center.alerts.last?.content.title == "New mail and xite activity" &&
+      center.alerts.last?.content.body == "Open EpixNet to see what’s new.",
+      "one combined notification covers both changes without exposing mail or xite details")
+center.onAlert!(nil)
+activity.lifecycle.queue.drain()
+check(together.results == [true] && activity.node.acknowledged == [21, 22], "combined delivery acknowledges one token")
 let optedIn = Shell()
 optedIn.lifecycle.register()
 optedIn.lifecycle.badgeEnabled = true
 let badged = BGTask()
 scheduler.launch!(badged)
 check(center.changes.isEmpty && center.reset?.content.badge == 0 &&
-      center.reset?.trigger.timeInterval == 95 && center.reset?.trigger.repeats == false,
+      center.reset?.trigger?.timeInterval == 95 && center.reset?.trigger?.repeats == false,
       "arm a silent, one-shot cleanup before showing a badge")
 center.onAdd!(nil)
 check(center.changes == [1], "authorized wake shows the app icon badge")
@@ -389,7 +543,7 @@ scheduler.launch!(noCleanup)
 center.onAdd!(BootFailure())
 check(center.changes.last == 0, "failed reset scheduling cannot strand an active badge")
 optedIn.lifecycle.queue.drain()
-print("\(checks) iOS foreground and EVX background checks passed")
+print("\(checks) iOS foreground, sync, mail and EVX background checks passed")
 '''
 with tempfile.TemporaryDirectory(prefix="epix-ios-foreground-") as directory:
     path = pathlib.Path(directory)

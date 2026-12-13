@@ -2,7 +2,7 @@ import BackgroundTasks
 import Foundation
 import UserNotifications
 
-/// One node for both browser sessions and headless EVX wakes. Serializing boot
+/// One node for browser sessions, xite sync, and headless EVX wakes. Serializing boot
 /// matters because start() also returns immediately when a boot is in progress.
 final class NodeLifecycle {
     static let taskID = "zone.epix.EpixNet.evx"
@@ -128,6 +128,16 @@ final class NodeLifecycle {
         }
     }
 
+    /// An EVX retry must not postpone an independently scheduled sync.
+    private func nextDelay(_ due: UInt64?, _ result: MobileWakeResult) -> UInt64? {
+        guard let due else { return nil }
+        if result.nextSyncMs == 0 && due == 0 { return 60_000 }
+        if result.success { return due }
+        let retry = max(due, Self.retryMs)
+        guard let sync = result.nextSyncMs else { return retry }
+        return min(retry, sync == 0 ? 60_000 : sync)
+    }
+
     private func launch(_ task: BGTask) {
         let deadline = DispatchTime.now() + .seconds(Self.budgetSeconds)
         let generation = lock.withLock { () -> UInt64 in
@@ -162,14 +172,55 @@ final class NodeLifecycle {
                 self.finish(generation, success: false, revoke: true)
                 return
             }
-            // Network availability alone isn't a peer connection. Rust waits
-            // for peers and finishes the admitted work before returning.
+            // Sync and EVX share the remaining OS budget and cancellation token.
             let remainingMs = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
-            let success = self.node.runEvxBackground(generation: generation, timeoutMs: remainingMs)
+            let result = self.node.runMobileBackground(generation: generation, timeoutMs: remainingMs)
             guard self.isRunning(generation) else { return }
             let delay = self.node.evxNextWakeMs()
-            self.schedule(success ? delay : delay.map { max($0, Self.retryMs) })
-            self.finish(generation, success: success)
+            guard self.isRunning(generation) else { return }
+            self.schedule(self.nextDelay(delay, result))
+            guard result.newMail || result.newActivity else {
+                self.finish(generation, success: result.success)
+                return
+            }
+            self.notifyUpdates(generation, result)
+        }
+    }
+
+    /// The node owns consent and deduplication. A denied alert stays pending,
+    /// as does one whose callback arrives after the OS ended this wake.
+    private func notifyUpdates(_ generation: UInt64, _ result: MobileWakeResult) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard self.isRunning(generation) else { return }
+            let permitted: [UNAuthorizationStatus] = [.authorized, .provisional, .ephemeral]
+            guard permitted.contains(settings.authorizationStatus),
+                  settings.alertSetting == .enabled || settings.notificationCenterSetting == .enabled else {
+                self.finish(generation, success: result.success)
+                return
+            }
+            let content = UNMutableNotificationContent()
+            if result.newActivity {
+                content.title = result.newMail ? "New mail and xite activity" : "New xite activity"
+                content.body = "Open EpixNet to see what’s new."
+            } else {
+                content.title = "New mail"
+                content.body = "Open EpixNet to check your inbox."
+            }
+            content.sound = .default
+            let identifier = result.newActivity ? "newActivity" : "newMail"
+            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+            center.add(request) { error in
+                self.queue.async {
+                    guard self.isRunning(generation) else { return }
+                    if error == nil {
+                        self.node.acknowledgeMobileNotifications(token: result.notificationToken)
+                    } else {
+                        NSLog("Background notification unavailable")
+                    }
+                    self.finish(generation, success: result.success)
+                }
+            }
         }
     }
 

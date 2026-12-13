@@ -55,7 +55,7 @@ def compile_app(output):
         output, *swiftc, str(source), str(HERE / "EVXTestScheduler.swift"),
         str(HERE / "EVXSimulatorApp.swift"), str(LIB / "libepix_ffi.a"),
         *bridges, "-liconv", "-lresolv", "-lz", "-framework", "CoreFoundation",
-        "-framework", "Security", "-framework", "SystemConfiguration", "-framework", "UIKit",
+        "-framework", "Network", "-framework", "Security", "-framework", "SystemConfiguration", "-framework", "UIKit",
         "-o", str(app / "EVXFixture"), timeout=300,
     )
     return app

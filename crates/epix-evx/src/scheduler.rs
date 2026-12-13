@@ -85,7 +85,7 @@ pub const RETRY_INTERVAL: u64 = 2;
 /// before the scheduler inspects it again by itself. A content change for
 /// the xite inspects it at once, so this is only the safety net for a
 /// change no event announced.
-pub const INSPECTION_RECHECK: u64 = 300;
+pub use evx_state::INSPECTION_RECHECK;
 
 /// Smallest and largest jitter added to a wake, in seconds. The jitter is
 /// up to a tenth of the job's period within these bounds, so a thousand
@@ -395,8 +395,14 @@ pub(crate) async fn run(service: Arc<EvxService>, app: Arc<AppState>) {
         if tick_due {
             #[cfg(mobile_evx)]
             {
-                task.epoch = service.mobile.epoch();
-                task.offline = false;
+                // A worker can finish during a follow-up tick that skipped
+                // probes while it was busy. Retain earlier retry decisions
+                // until the OS grants a new wake.
+                let epoch = service.mobile.epoch();
+                if epoch != task.epoch {
+                    task.epoch = epoch;
+                    task.offline = false;
+                }
             }
             tick_due = false;
             let wake = match now_unix() {
@@ -567,7 +573,12 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
     // xite. Planning only the first candidate would starve every other xite
     // when that site's peers are unavailable.
     let workers = if cfg!(mobile_evx) && scheduler.busy() == 0 { candidates.len() } else { BACKGROUND_WORKERS };
-    for decision in plan(&candidates, scheduler.busy(), workers, BACKGROUND_RUNS_PER_DAY) {
+    let decisions = plan(&candidates, scheduler.busy(), workers, BACKGROUND_RUNS_PER_DAY);
+    #[cfg(mobile_evx)]
+    let probe_budget = service.mobile.probe_budget(
+        decisions.iter().filter(|decision| matches!(decision, Decision::Admit { .. })).count(),
+    );
+    for decision in decisions {
         match decision {
             Decision::Admit { xite, job } => {
                 if let Some(row) = rows.remove(&(xite, job)) {
@@ -576,7 +587,7 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
                         break;
                     }
                     #[cfg(mobile_evx)]
-                    if !service.connected(app, &row.xite, task.epoch).await {
+                    if !service.connected(app, &row.xite, task.epoch, probe_budget).await {
                         task.offline = true;
                         hints.push(now_unix().unwrap_or(now) + 60);
                         continue;
@@ -756,6 +767,9 @@ async fn launch_recovered(
 ) -> HashSet<String> {
     let mut launched: HashSet<String> = HashSet::new();
     let mut waiting: Vec<Occurrence> = Vec::new();
+    // Even a recovered offline reservation must leave time for new work.
+    #[cfg(mobile_evx)]
+    let probe_budget = service.mobile.probe_budget(pending.len());
     for occurrence in std::mem::take(pending) {
         let xite = occurrence.row.xite.clone();
         if occurrence.slot.end_unix <= now {
@@ -782,7 +796,7 @@ async fn launch_recovered(
             continue;
         }
         #[cfg(mobile_evx)]
-        if !service.connected(app, &xite, epoch).await || now_unix().unwrap_or(u64::MAX) >= occurrence.slot.end_unix {
+        if !service.connected(app, &xite, epoch, probe_budget).await || now_unix().unwrap_or(u64::MAX) >= occurrence.slot.end_unix {
             *offline = true;
             waiting.push(occurrence);
             continue;

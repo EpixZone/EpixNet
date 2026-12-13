@@ -6,6 +6,7 @@
 use crate::state::AppState;
 use crate::state::avatar_cache::AvatarCommand;
 use crate::state::local_profile::LocalProfileCommand;
+use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -759,6 +760,9 @@ impl CommandRegistry {
                 .and_then(|v| v.as_str())
                 .ok_or("Missing cmd")?
                 .to_string();
+            if matches!(inner_cmd.as_str(), "mobileNotificationStatus" | "mobileNotificationSet") {
+                return Err("Mobile notification preferences cannot be accessed through as".into());
+            }
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
@@ -956,6 +960,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(ChartDbQuery),
         Arc::new(NotificationQuery),
         Arc::new(NotificationCount),
+        Arc::new(MobileNotificationCommand::Status),
+        Arc::new(MobileNotificationCommand::Set),
         Arc::new(NotificationSubscribe),
         Arc::new(NotificationList),
         Arc::new(NotificationMute),
@@ -1442,6 +1448,15 @@ impl WsCommand for ConfigSet {
             _ => (None, Value::Null),
         };
         let key = key.ok_or("configSet: key required")?;
+        // Keep form and WebSocket values in the same canonical string representation.
+        let value = match key {
+            "mobile_sync_interval_minutes" if !value.is_null() => {
+                let minutes = crate::config_schema::mobile_sync_minutes(&value)
+                    .ok_or(crate::config_schema::SYNC_INTERVAL_ERROR)?;
+                Value::from(minutes.to_string())
+            }
+            _ => value,
+        };
         if key == "ui_port" && crate::config_schema::ui_port(&value).is_none() {
             return Err("ui_port must be an integer from 1 to 65535".into());
         }

@@ -2369,6 +2369,12 @@ async fn save_config_values(
     ctx: &Ctx,
     params: &std::collections::HashMap<String, String>,
 ) -> Response {
+    if let Some(minutes) = params.get("mobile_sync_interval_minutes") {
+        if crate::config_schema::mobile_sync_minutes(&Value::from(minutes.as_str())).is_none() {
+            let error = url_encode(crate::config_schema::SYNC_INTERVAL_ERROR);
+            return Redirect::to(&format!("/Config?error={error}")).into_response();
+        }
+    }
     let flash = apply_data_dir(ctx, params).await;
     apply_schema_keys(ctx, params).await;
     let to = match flash {
@@ -2630,7 +2636,8 @@ fn render_config_page(
                 sections.push_str("</div>");
             }
             sections.push_str(&format!(
-                "<h2 class='section-title'>{}</h2><div class='config'>",
+                "<h2 class='section-title'{}>{}</h2><div class='config'>",
+                if *section == "Background sync" { " id='background-sync'" } else { "" },
                 esc(section)
             ));
             current_section = section;
@@ -2671,6 +2678,11 @@ fn render_config_page(
                 action = esc(action),
                 label = esc(label),
             )
+        } else if kind == "minutes" {
+            format!(
+                "<input class='input-text' type='number' min='0' max='10080' step='1' required inputmode='numeric' name='{key}' value='{val}' aria-label='Background sync interval in minutes'>",
+                key = esc(key), val = esc(val),
+            )
         } else if kind == "textarea" {
             format!(
                 "<textarea class='input-text' name='{key}' rows='2' spellcheck='false'>{val}</textarea>",
@@ -2698,6 +2710,8 @@ fn render_config_page(
         } else {
             let note = if coming_soon {
                 "<span class='default'> - coming soon (not yet supported)</span>"
+            } else if *key == "mobile_sync_interval_minutes" {
+                "<br>Use 0 to turn sync off, or enter 1 to 10080 minutes. Your phone decides when to run each check. Frequent checks can use more battery and data. Paused xites stay paused."
             } else if *key == "data_dir" {
                 "<br>Copies node identities, settings and downloaded xites to a new folder. \
                  Browser profiles and wallet extension storage remain in their original folder."

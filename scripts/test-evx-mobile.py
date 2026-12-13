@@ -32,8 +32,15 @@ def build(command, package, *args):
 
 def check(log):
     print(log, end="")
-    if not 0 <= log.find("PEX ") < log.find("Update ") or log.count("Update ") != 1:
-        raise RuntimeError("Expected a peer exchange followed by a single publication")
+    # Other tests use the same peer for signed calculations. Only a PEX for
+    # the publisher's own xite can satisfy the publication precondition.
+    lines = log.splitlines()
+    updates = [line for line in lines if line.startswith("Update ")]
+    if len(updates) != 1:
+        raise RuntimeError("Expected exactly one publication")
+    xite = updates[0].split(" ", 2)[1]
+    if not xite or f"PEX {xite}" not in lines[:lines.index(updates[0])]:
+        raise RuntimeError("Expected a peer exchange for the publishing xite before its update")
 
 
 def host():
