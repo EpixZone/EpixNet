@@ -1,0 +1,322 @@
+//! One-shot, binary-only EVX interpreter for the mobile profile.
+//!
+//! Preparation validates and instantiates a fresh module without running any
+//! guest code. The host persists admission before consuming [`Prepared`].
+//! Only `evx.call` can suspend for a typed broker operation. The host owns
+//! consent, effect publication and durable state. Its callbacks must be bounded
+//! and nonblocking. No guest callbacks, timers or engine state survive a run.
+//!
+//! These are guest resource limits. They cannot contain a native engine failure
+//! or measure per-process RSS or CPU time.
+#![forbid(unsafe_code)]
+
+use std::time::{Duration, Instant};
+
+use evx_api::{Denied, Limits, Request, Response, RunResult, Status, MAX_REQUEST, MAX_RESPONSE};
+use evx_validation::validate::{
+    validate_with, Caps, EXPORT_MEMORY, EXPORT_RUN, IMPORT_MODULE, IMPORT_NAME,
+};
+use wasmi::{
+    Caller, CompilationMode, Config, EnforcedLimits, Engine, Linker, Memory, Module, Store,
+    StoreLimits, StoreLimitsBuilder, TypedFunc, TypedResumableCall, Val,
+};
+
+/// Largest accepted core Wasm binary.
+pub const MAX_BINARY: usize = 65_536;
+/// Per-invocation guest memory cap in bytes.
+pub const MAX_MEMORY: u64 = 4 * 1024 * 1024;
+/// Includes the cost of translating guest functions on first use.
+pub const MAX_FUEL: u64 = 10_000_000;
+/// Maximum calls, including malformed requests.
+pub const MAX_CALLS: u32 = 64;
+// Bound between cancellation checks for a tight guest loop. The first
+// slice must cover lazy translation of the largest entry function (8 KiB,
+// seven fuel per byte), which happens before the call can be resumed.
+const SLICE: u64 = 65_536;
+
+struct State {
+    bounds: StoreLimits,
+    call: Option<[i32; 4]>,
+}
+
+/// A private instance with a checked entry point, consumed by [`Prepared::run`].
+pub struct Prepared {
+    store: Store<State>,
+    memory: Memory,
+    entry: TypedFunc<(), i32>,
+    limits: Limits,
+    started: Instant,
+    deadline: Instant,
+}
+
+fn suspend(
+    mut caller: Caller<'_, State>,
+    rp: i32,
+    rl: i32,
+    op: i32,
+    oc: i32,
+) -> Result<i32, wasmi::Error> {
+    // Return a resumable host trap. No native work or authorization happens
+    // in the interpreter. No guest-provided pointer reaches the broker.
+    caller.data_mut().call = Some([rp, rl, op, oc]);
+    Err(wasmi::Error::new("evx.call"))
+}
+
+/// Verify the EVX ABI and instantiate a fresh interpreter. This never accepts
+/// text, native code or a serialized engine artifact.
+pub fn prepare(module: &[u8], limits: &Limits) -> Result<Prepared, Denied> {
+    let started = Instant::now();
+    limits.validate()?;
+    if module.len() > MAX_BINARY {
+        return Err(Denied::new("mobile Wasm binary limit"));
+    }
+    let mut limits = limits.clone();
+    limits.memory_bytes = limits.memory_bytes.min(MAX_MEMORY);
+    limits.fuel = limits.fuel.min(MAX_FUEL);
+    limits.host_calls = limits.host_calls.min(MAX_CALLS);
+    limits.wall_seconds = limits.wall_seconds.min(30.0);
+    limits.host_call_seconds = limits.host_call_seconds.min(limits.wall_seconds);
+    // A single-threaded guest also stops at the CPU budget measured as wall
+    // time. The host remains responsible for any separate process accounting.
+    let deadline =
+        started + Duration::from_secs_f64(limits.wall_seconds.min(limits.process_cpu_seconds));
+    let caps = Caps {
+        max_functions: 512,
+        max_params: 32,
+        max_locals_per_function: 256,
+        max_total_locals: 4096,
+        max_body_bytes: 8192,
+        max_weighted_complexity: 100_000,
+        max_table_elements: 256,
+        max_data_segments: 128,
+        max_globals: 256,
+        max_exports: 64,
+        ..Caps::default()
+    };
+    let summary =
+        validate_with(module, &caps).map_err(|_| Denied::new("invalid mobile EVX module"))?;
+    if summary.memory_min_pages > limits.memory_bytes / 65_536 {
+        return Err(Denied::new("initial guest memory limit"));
+    }
+
+    let mut config = Config::default();
+    config
+        .allow_start_fn(false)
+        .wasm_multi_memory(false)
+        .wasm_reference_types(false)
+        .wasm_tail_call(false)
+        .wasm_extended_const(false)
+        .ignore_custom_sections(true)
+        .consume_fuel(true)
+        .compilation_mode(CompilationMode::LazyTranslation)
+        .enforced_limits(EnforcedLimits::strict())
+        .set_max_recursion_depth(128)
+        .set_max_stack_height(256 * 1024)
+        .set_max_cached_stacks(0);
+    let engine = Engine::new(&config);
+    let module =
+        Module::new(&engine, module).map_err(|_| Denied::new("mobile Wasm validation failed"))?;
+    let bounds = StoreLimitsBuilder::new()
+        .instances(1)
+        .memories(1)
+        .tables(1)
+        .table_elements(caps.max_table_elements as usize)
+        .memory_size(limits.memory_bytes as usize)
+        .build();
+    let mut store = Store::new(&engine, State { bounds, call: None });
+    store.limiter(|state| &mut state.bounds);
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap(IMPORT_MODULE, IMPORT_NAME, suspend)
+        .map_err(|_| Denied::new("mobile Wasm import failed"))?;
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|_| Denied::new("mobile Wasm instantiation failed"))?;
+    let entry = instance
+        .get_typed_func::<(), i32>(&store, EXPORT_RUN)
+        .map_err(|_| Denied::new("mobile Wasm entry point missing"))?;
+    let memory = instance
+        .get_memory(&store, EXPORT_MEMORY)
+        .ok_or_else(|| Denied::new("mobile Wasm memory missing"))?;
+    if Instant::now() >= deadline {
+        return Err(Denied::new("mobile preparation deadline"));
+    }
+    Ok(Prepared {
+        store,
+        memory,
+        entry,
+        limits,
+        started,
+        deadline,
+    })
+}
+
+enum Stop {
+    Timeout,
+    Denied(Denied),
+    Fault(&'static str),
+}
+
+impl From<wasmi::Error> for Stop {
+    fn from(error: wasmi::Error) -> Self {
+        match error.as_trap_code() {
+            Some(wasmi::TrapCode::OutOfFuel) => Self::Fault("fuel exhausted"),
+            Some(wasmi::TrapCode::StackOverflow) => Self::Fault("guest stack limit"),
+            _ => Self::Fault("mobile Wasm trap"),
+        }
+    }
+}
+
+impl Prepared {
+    /// Execute once. Check cancellation around every broker request, before
+    /// every fuel refill and on completion. A request can only queue a tracker
+    /// refresh. The host must still recheck authority before any network I/O.
+    pub fn run(
+        mut self,
+        cancelled: impl Fn() -> bool,
+        mut broker: impl FnMut(Request) -> Result<Response, Denied>,
+    ) -> RunResult {
+        let mut report = RunResult::denied("execution cancelled");
+        let mut unissued = self.limits.fuel;
+        let check = || {
+            if cancelled() {
+                return Err(Stop::Denied(Denied::Cancelled(
+                    "mobile execution cancelled".into(),
+                )));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(Stop::Timeout);
+            }
+            Ok(())
+        };
+        let mut queued = false;
+        let outcome = (|| {
+            check()?;
+            let initial = unissued.min(SLICE);
+            self.store.set_fuel(initial)?;
+            unissued -= initial;
+            report.worker_started = true;
+            let mut step = self.entry.call_resumable(&mut self.store, ())?;
+            loop {
+                check()?;
+                step = match step {
+                    TypedResumableCall::Finished(value) => return Ok(value),
+                    TypedResumableCall::OutOfFuel(paused) => {
+                        let remaining = self.store.get_fuel()?;
+                        let needed = paused.required_fuel().saturating_sub(remaining);
+                        if unissued == 0 || needed > unissued {
+                            return Err(Stop::Fault("fuel exhausted"));
+                        }
+                        let refill = unissued.min(SLICE.max(needed));
+                        self.store.set_fuel(remaining + refill)?;
+                        unissued -= refill;
+                        paused.resume(&mut self.store)?
+                    }
+                    TypedResumableCall::HostTrap(paused) => {
+                        if report.broker_calls >= self.limits.host_calls {
+                            return Err(Stop::Fault("host call budget exhausted"));
+                        }
+                        report.broker_calls += 1;
+                        let start = Instant::now();
+                        let len = dispatch(
+                            &mut self.store,
+                            self.memory,
+                            &mut broker,
+                            &mut report,
+                            &mut queued,
+                        )?;
+                        check()?;
+                        if start.elapsed().as_secs_f64() >= self.limits.host_call_seconds {
+                            return Err(Stop::Timeout);
+                        }
+                        paused.resume(&mut self.store, &[Val::I32(len)])?
+                    }
+                };
+            }
+        })();
+        match outcome {
+            Ok(value) => {
+                report.status = Status::Ok;
+                report.error = None;
+                report.value = Some(value);
+                report.tracker_refresh_requested = queued;
+            }
+            Err(Stop::Timeout) => {
+                report.status = Status::Timeout;
+                report.error = Some("mobile execution deadline".into());
+            }
+            Err(Stop::Fault(message)) => {
+                report.status = Status::Error;
+                report.error = Some(message.into());
+            }
+            Err(Stop::Denied(denial)) => {
+                let denied = RunResult::from_denial(denial);
+                report.status = denied.status;
+                report.error = denied.error;
+                report.host_cancellation = denied.host_cancellation;
+            }
+        }
+        report.fuel_used = self
+            .limits
+            .fuel
+            .saturating_sub(unissued + self.store.get_fuel().unwrap_or(0));
+        report.memory_bytes = self.memory.data_size(&self.store) as u64;
+        report.supervisor_elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        report.effective_limits = Some(self.limits);
+        report
+    }
+}
+
+fn dispatch(
+    store: &mut Store<State>,
+    memory: Memory,
+    broker: &mut impl FnMut(Request) -> Result<Response, Denied>,
+    report: &mut RunResult,
+    queued: &mut bool,
+) -> Result<i32, Stop> {
+    let [rp, rl, op, oc] = store
+        .data_mut()
+        .call
+        .take()
+        .ok_or(Stop::Fault("unexpected host trap"))?;
+    let bytes = memory.data(&*store);
+    if rp < 0
+        || !(0..=MAX_REQUEST as i32).contains(&rl)
+        || op < 0
+        || !(MAX_RESPONSE as i32..=MAX_REQUEST as i32).contains(&oc)
+        || rp as usize + rl as usize > bytes.len()
+        || op as usize + oc as usize > bytes.len()
+    {
+        return Ok(-1);
+    }
+    // Typed decoding owns all data before the reply can overlap its input.
+    let response = match Request::decode(&bytes[rp as usize..rp as usize + rl as usize]) {
+        Ok(request) => {
+            let refresh = request == Request::TrackersRefresh;
+            let response = broker(request).map_err(Stop::Denied)?;
+            *queued |= refresh
+                && matches!(
+                    response,
+                    Response::Queued {
+                        ok: true,
+                        queued: true
+                    }
+                );
+            response
+        }
+        Err(_) => Response::error("request or capability denied"),
+    };
+    let encoded =
+        serde_json::to_vec(&response).map_err(|_| Stop::Fault("invalid broker response"))?;
+    if encoded.len() > MAX_RESPONSE {
+        return Ok(-2);
+    }
+    report.responses.push(response);
+    memory
+        .write(store, op as usize, &encoded)
+        .map_err(|_| Stop::Fault("invalid reply buffer"))?;
+    Ok(encoded.len() as i32)
+}
+
+#[cfg(test)]
+mod tests;

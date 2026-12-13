@@ -2500,4 +2500,11 @@ fn activity_jobs_include_due_and_future_and_exclude_expired_or_paused() {
     let listed = f.state.activity_jobs(None, NOW).unwrap();
     let names: Vec<_> = listed.iter().map(|job| job.xite.as_str()).collect();
     assert_eq!(names, ["due", "future"]);
+    assert_eq!(f.state.next_background_wake(NOW, 1).unwrap(), Some(NOW));
+    f.state.reserve_daily_run("due", NOW, 1).unwrap();
+    assert_eq!(f.state.next_background_wake(NOW, 1).unwrap(), Some(NOW + 10));
+    f.state.revoke_xite("future").unwrap();
+    assert_eq!(f.state.next_background_wake(NOW, 1).unwrap(), Some((NOW / 86400 + 1) * 86400));
+    f.state.revoke_xite("due").unwrap();
+    assert_eq!(f.state.next_background_wake(NOW, 1).unwrap(), None);
 }

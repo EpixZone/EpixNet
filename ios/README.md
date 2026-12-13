@@ -51,17 +51,57 @@ shell, uses `Generated/epix_ffiFFI.h` as the bridging header, and links
 
 ## Ports
 
-The app binds the UI to `127.0.0.1:43210` and the peer fileserver to
-`26553` (seeded into the app's `config.json` on first launch), not the
-desktop defaults. The iOS simulator shares the Mac's network namespace,
-so the defaults would collide with a desktop node running on the same
-machine.
+The shell first requests `127.0.0.1:42222` for the UI. On a bind failure
+it retries with a system-assigned port. This also applies to headless
+launches, since the simulator shares loopback with the Mac. The EVX test
+profile disables the inbound fileserver and dials a loopback peer.
+
+## Scheduled EVX jobs
+
+After you enable a signed schedule in the EVX console, leaving the app
+requests a network-connected background processing opportunity. iOS chooses
+when to deliver it. A wake can boot the node without opening a browser or
+wallet. The node checks for a responsive EpixNet peer before admission,
+finishes the eligible work, and releases the task. Failed connections leave
+the occurrence unclaimed for a later wake. Returning to the app or losing
+the OS allowance cancels the background opportunity.
+
+The toolbar network icon shows that the node is running. Tap it to opt in
+to an app icon badge during EVX background wakes. Only this switch asks
+for badge permission. Completion clears the badge, with a silent reset
+scheduled in case the app is terminated first.
+
+## Test EVX on iOS
+
+Run the deterministic Swift lifecycle tests from the repository root.
+
+    python3 shells/ios/tests/run-foreground-regressions.py
+
+On an Apple Silicon Mac, select full Xcode and install a matching iOS
+Simulator runtime. With Rust and Python 3 available, run the same test
+as CI from the repository root. This builds a disposable test app from
+a clean checkout. It needs no staged wallet or signing team.
+
+    brew install protobuf  # if protoc is missing
+    rustup target add aarch64-apple-ios-sim
+    bash shells/ios/tests/test-evx-simulator.sh
+
+The runner typechecks the system task API and injects task deliveries
+in a disposable test app. It verifies that an outage leaves the job due,
+then checks a real EDX peer exchange, the guest result, the next due time
+and an idle interval between launches. The guest
+has no publication capabilities. The runner removes its own simulator.
+
+On a signed test device, enable a test job, background the app, then follow
+[Apple's device debugger steps](https://developer.apple.com/documentation/backgroundtasks/starting-and-terminating-tasks-during-development)
+for `zone.epix.EpixNet.evx`. Verify one completed occurrence in the console.
+Repeat with the peer disconnected and with task expiration before admission.
+Neither attempt should reserve an occurrence. With the badge enabled, check
+that it clears on completion and expiration. Only a device can establish
+system delivery and expiration behavior.
 
 ## Known limitations
 
-- Foreground-only: iOS suspends the process shortly after backgrounding,
-  so the node syncs and seeds only while the app is open. Background
-  refresh tasks are future work.
 - Tor is enabled by the active UIKit shell; clearnet routing defaults on and
   is user-configurable. The legacy SwiftUI sample is not the app entry point.
 - Full wallet signing, permission-denial and physical-device QA remain release

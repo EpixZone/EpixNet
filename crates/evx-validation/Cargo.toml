@@ -1,0 +1,14 @@
+[package]
+name = "evx-validation"
+version = "0.1.0"
+edition = "2021"
+description = "Binary Wasm features, structural limits and ABI shared by the EVX engines."
+
+[dependencies]
+evx-api = { path = "../evx-api" }
+# Match the wasmparser version used for the desktop Wasmtime configuration.
+wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }
+thiserror = "2"
+
+[dev-dependencies]
+wat = "1.254"

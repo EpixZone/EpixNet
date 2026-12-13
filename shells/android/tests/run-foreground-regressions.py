@@ -68,6 +68,13 @@ object VerifiedAddonManager {
     var refreshes = 0
     fun refresh() { refreshes++ }
 }
+object EvxJobService {
+    val updates = mutableListOf<Boolean>()
+    fun visibilityChanged(activity: Shell, active: Boolean) {
+        check(Scheduler.lane == "MAIN")
+        updates.add(active)
+    }
+}
 object NearbyMeshService {
     fun resumeIfWanted(activity: Shell): Boolean {
         check(Scheduler.lane == "MAIN")
@@ -194,6 +201,7 @@ class FixbuttonScrollDouble {
     fun onLocationChanged(session: GeckoSession, url: String) {}
 }
 class Shell : Activity() {
+    val applicationContext get() = this
     val fixbuttonScroll = FixbuttonScrollDouble()
     val node get() = EmbeddedNodeHost.node
     val activityJob = SupervisorJob()
@@ -250,6 +258,7 @@ class Shell : Activity() {
             if (session === startupSession && url == startupPageUrl) startupLoads.add(session to url)
         }
     }
+    fun offerEvxStatusIcon() {}
     fun animateSplashMark() {}
     fun showSplash() { splashes++; splashOverlay = Any() }
     fun updateSplash(stage: SplashStage) {}
@@ -300,6 +309,7 @@ fun main() {
     fun verify(condition: Boolean, message: String) { checks++; check(condition) { message } }
     fun scenario(body: (Shell) -> Unit) {
         EmbeddedNodeHost.reset()
+        EvxJobService.updates.clear()
         val shell = Shell()
         try { body(shell) } finally {
             shell.dispose()
@@ -317,6 +327,7 @@ fun main() {
         Scheduler.drain()
         verify(warm.node!!.wakes == 1 && EmbeddedNodeHost.requests.isEmpty(), "same-network foreground wakes without boot")
         warm.onPause(); warm.onResume(); Scheduler.drain()
+        verify(EvxJobService.updates == listOf(true, false, true), "EVX follows foreground transitions")
         verify(warm.node!!.wakes == 2, "later foreground return also wakes")
     }
     for (state in listOf(NodeState.IDLE, NodeState.STARTING, NodeState.FAILED)) scenario { shell ->
@@ -334,6 +345,7 @@ fun main() {
         cold.onResume(); Scheduler.drain()
         verify(cold.node!!.wakes == 0, "early resume cannot wake a starting node")
         EmbeddedNodeHost.complete(NodeState.SERVING); Scheduler.drain()
+        verify(EvxJobService.updates == listOf(true, true), "successful boot restores foreground EVX")
         verify(cold.node!!.wakes == 1 && cold.startupLoads.size == 1, "foreground boot retains early wake and navigation")
         verify(cold.portProbes == 1 && cold.multicastAcquisitions == 1, "successful boot reaches readiness and activity lock acquisition")
         val request = EmbeddedNodeHost.requests.single().request
@@ -353,6 +365,7 @@ fun main() {
         background.bootAndOpen("dashboard.epix"); Scheduler.drain()
         background.onResume(); Scheduler.drain(); background.onPause()
         EmbeddedNodeHost.complete(NodeState.SERVING); Scheduler.drain()
+        verify(EvxJobService.updates == listOf(true, false, false), "late boot preserves EVX background state")
         verify(background.node!!.wakes == 0, "background boot completion waits for foreground")
         background.onResume(); Scheduler.drain()
         verify(background.node!!.wakes == 1, "foreground after background boot wakes")

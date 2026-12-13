@@ -2645,6 +2645,12 @@ if (window.getComputedStyle(document.body).transform) {
         return "on a " + esc(value && typeof value === "object" ? value.type : value) + " schedule";
       };
       body = "This xite asks to run EVX programs on this node.";
+      if (payload.host && payload.host.mobile_interpreter === true) {
+        body += "<br><br><b>Mobile execution</b><br>Only allow publishers you trust. Programs run in a bounded Wasm interpreter inside this app. A flaw in the interpreter could expose your node or wallet. Memory limits apply to the guest, not the entire app.";
+        if (payload.effective && payload.effective.allow_background === true) {
+          body += "<br>The phone controls when jobs wake. A job waits for a live EpixNet peer before it runs.";
+        }
+      }
       body += "<br><small>Xite: <b>" + esc(payload.xite) + "</b> &middot; Publisher: " + esc(payload.publisher) + "</small>";
       body += "<br><small>Integrity: " + esc(payload.integrity) + " &middot; Declaration: " + esc(String(payload.declaration_digest).slice(0, 16)) + "\u2026</small>";
       if (tracker === void 0) tracker = this.evxTrackerConsent(payload);

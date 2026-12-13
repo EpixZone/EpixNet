@@ -58,9 +58,7 @@
 //! page cannot mint, widen or forge a grant (the dispatcher gate plus the
 //! digest expected-version check).
 
-// The node includes EVX on macOS, Linux and Windows (docs/evx-platforms.md).
-// On mobile targets this crate is empty, so a workspace build still succeeds.
-#![cfg(any(target_os = "macos", target_os = "linux", windows))]
+#![cfg(any(target_os = "macos", target_os = "linux", windows, mobile_evx))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -70,6 +68,10 @@ use std::sync::Arc;
 use epix_plugin::Plugin;
 use epix_ui::{AppState, WsCommand};
 
+#[cfg(mobile_evx)]
+mod mobile_host;
+#[cfg(mobile_evx)]
+mod mobile;
 mod checkpoint;
 mod backend_binding;
 #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
@@ -81,7 +83,11 @@ pub mod limits;
 pub mod scheduler;
 pub mod service;
 mod trackers;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(test)]
+mod tracker_fixture;
+#[cfg(all(test, mobile_evx))]
+mod mobile_tests;
+#[cfg(all(test, not(mobile_evx), any(target_os = "macos", target_os = "linux", windows)))]
 mod service_execution_tests;
 
 pub use limits::{clamp, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS, HOST_CEILING};

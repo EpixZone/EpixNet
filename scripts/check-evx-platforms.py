@@ -8,12 +8,14 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 MOBILE = "tor,i2p-embedded,bridges,mesh,local-discovery"
-# The EVX runtime a supported product must carry, per platform. The Windows
-# backend adds the Win32 primitives crate; an excluded product must carry
-# nothing from either set.
-UNIX_RUNTIME = {"epix-evx", "evx-host", "evx-supervisor", "evx-workspace", "wasmtime"}
+# Product builds must carry exactly one engine. Neither the Wasmtime worker
+# stack nor text compilation belongs in a phone's normal/build dependency tree.
+COMMON = {"epix-evx", "evx-validation", "evx-workspace", "evx-state"}
+UNIX_RUNTIME = COMMON | {"evx-host", "evx-supervisor", "evx-runtime", "wasmtime"}
 WINDOWS_RUNTIME = UNIX_RUNTIME | {"evx-windows-native"}
-ANY_RUNTIME = UNIX_RUNTIME | WINDOWS_RUNTIME
+MOBILE_RUNTIME = COMMON | {"evx-mobile", "wasmi"}
+ANY_RUNTIME = WINDOWS_RUNTIME | MOBILE_RUNTIME
+MOBILE_FORBIDDEN = {"evx-android", "evx-worker", "cranelift-codegen", "wat", "wast", "wasmi_wasi"}
 # Resolve each product separately so workspace feature unification cannot
 # hide an unsupported platform or make a download-only embedder look enabled.
 # Each profile: package, target, feature override, required runtime set
@@ -25,8 +27,11 @@ PROFILES = {
     "macos-server": ("epix-server", "aarch64-apple-darwin", None, UNIX_RUNTIME),
     "linux-server": ("epix-server", "x86_64-unknown-linux-gnu", None, UNIX_RUNTIME),
     "windows-server": ("epix-server", "x86_64-pc-windows-msvc", None, WINDOWS_RUNTIME),
-    "ios-ffi": ("epix-ffi", "aarch64-apple-ios", MOBILE, None),
-    "android-ffi": ("epix-ffi", "aarch64-linux-android", MOBILE + ",bittorrent", None),
+    "ios-ffi": ("epix-ffi", "aarch64-apple-ios", MOBILE, MOBILE_RUNTIME),
+    "ios-sim-ffi": ("epix-ffi", "aarch64-apple-ios-sim", MOBILE, MOBILE_RUNTIME),
+    "android-ffi": ("epix-ffi", "aarch64-linux-android", MOBILE + ",bittorrent", MOBILE_RUNTIME),
+    "ios-minimal-ffi": ("epix-ffi", "aarch64-apple-ios", "", MOBILE_RUNTIME),
+    "android-minimal-ffi": ("epix-ffi", "aarch64-linux-android", "", MOBILE_RUNTIME),
     "macos-nmh": ("epix-nmh", "aarch64-apple-darwin", None, None),
     "linux-nmh": ("epix-nmh", "x86_64-unknown-linux-gnu", None, None),
     "windows-nmh": ("epix-nmh", "x86_64-pc-windows-msvc", None, None),
@@ -38,7 +43,9 @@ def check(profile):
     command = ["cargo", "tree", "--locked", "-p", package, "--target", target,
                "--edges", "normal,build", "--prefix", "none", "--format", "{p}"]
     if features is not None:
-        command += ["--no-default-features", "--features", features]
+        command.append("--no-default-features")
+        if features:
+            command += ["--features", features]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     if result.returncode:
         raise SystemExit(f"{profile}: Cargo dependency resolution failed:\n{result.stderr}")
@@ -46,6 +53,8 @@ def check(profile):
     if package not in packages:
         raise SystemExit(f"{profile}: product missing from Cargo dependency output")
     included = ANY_RUNTIME & packages
+    if required == MOBILE_RUNTIME:
+        included |= MOBILE_FORBIDDEN & packages
     if required is None and included:
         raise SystemExit(f"{profile}: unsupported EVX dependencies included: {', '.join(sorted(included))}")
     if required is not None and included != required:

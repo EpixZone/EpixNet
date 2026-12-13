@@ -13,6 +13,7 @@ use std::path::Path;
 use evx_workspace::sys::{file_privacy, Dir, Kind, Privacy};
 
 pub(crate) const MARKER: &str = "backend.json";
+#[cfg(any(not(mobile_evx), test))]
 pub(crate) const DIRECT: &str = "{\"version\":1,\"profile\":\"direct-worker-v1\"}";
 
 /// Most bytes a marker may hold; the real ones are under 100.
@@ -22,6 +23,7 @@ fn fail() -> String {
     "EVX backend binding unavailable or mismatched".to_string()
 }
 
+#[cfg(not(mobile_evx))]
 pub(crate) fn direct_lifecycle(root: &Path) -> (
     Option<std::sync::Arc<evx_supervisor::direct_lifecycle::DirectLifecycle>>, Option<String>,
 ) {
@@ -68,6 +70,7 @@ fn open_parent(root: &Path) -> Result<(Dir, &str), String> {
 }
 
 /// Create `root` as a private directory, or tighten an existing empty one.
+#[cfg(not(mobile_evx))]
 fn create_private_root(root: &Path) -> Result<(), String> {
     let (parent, name) = open_parent(root)?;
     if !parent.create_private_dir(name).map_err(|error| error.to_string())? {

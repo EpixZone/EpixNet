@@ -24,7 +24,7 @@ pub mod compile;
 pub mod engine;
 pub mod exec;
 pub mod features;
-pub mod validate;
+pub use evx_validation::validate;
 
 #[cfg(feature = "compiler")]
 pub use compile::precompile;

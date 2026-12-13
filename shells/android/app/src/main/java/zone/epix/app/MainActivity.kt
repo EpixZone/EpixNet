@@ -406,6 +406,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
 
     override fun onPause() {
         splashAnimationsActive = false
+        EvxJobService.visibilityChanged(this, false)
         splashMark?.clearAnimation()
         super.onPause()
     }
@@ -413,6 +414,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     override fun onResume() {
         super.onResume()
         splashAnimationsActive = true
+        EvxJobService.visibilityChanged(this, true)
         animateSplashMark()
         wakeNodeForForeground()
         NearbyMeshService.resumeIfWanted(this)
@@ -421,10 +423,37 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     /** A foreground return can need fresh xite content without a network change. */
     private fun wakeNodeForForeground() {
         if (disposed || !splashAnimationsActive) return
+        offerEvxStatusIcon()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 node?.let { if (it.state() == NodeState.SERVING) it.networkChanged() }
             }
+        }
+    }
+
+    /** Offer once, only when this profile has an enabled background schedule. */
+    private fun offerEvxStatusIcon() {
+        if (!EvxStatus.needsPermission(this)) return
+        val handle = node ?: return
+        val prefs = getPreferences(Context.MODE_PRIVATE)
+        if (prefs.getBoolean(PREF_EVX_STATUS_OFFERED, false)) return
+        scope.launch {
+            val scheduled = withContext(Dispatchers.IO) {
+                runCatching { handle.evxNextWakeMs() != null }.getOrDefault(false)
+            }
+            if (!scheduled || disposed || !splashAnimationsActive || isFinishing ||
+                !EvxStatus.needsPermission(this@MainActivity) ||
+                prefs.getBoolean(PREF_EVX_STATUS_OFFERED, false)
+            ) return@launch
+            prefs.edit().putBoolean(PREF_EVX_STATUS_OFFERED, true).apply()
+            showOwnedDialog(AlertDialog.Builder(this@MainActivity)
+                .setTitle("Show an icon while EVX runs?")
+                .setMessage("Allow notifications to see a quiet status icon while scheduled jobs run in the background. Jobs can run either way.")
+                .setPositiveButton("Show icon") { _, _ ->
+                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), nextExternalRequestCode())
+                }
+                .setNegativeButton("No thanks", null)
+                .create())
         }
     }
 
@@ -1800,6 +1829,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                 loadStartupPage(currentTab.session, errorPage(result.error))
                 return@launch
             }
+            // The activity may have paused before the native node was ready.
+            EvxJobService.visibilityChanged(applicationContext, splashAnimationsActive)
             nodeBase = checkNotNull(result.uiBase)
             fixbuttonScroll.setNodeBase(nodeBase)
             nativeSocksPort = withContext(Dispatchers.IO) { node?.torSocksPort()?.toInt()?.takeIf { it in 1..65535 } }
@@ -2652,15 +2683,16 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     }
 
     companion object {
+        private const val PREF_EVX_STATUS_OFFERED = "evxStatusOffered"
         private const val PREF_HIDE_FIXBUTTON_ON_SCROLL = "hideFixbuttonOnScroll"
-        private const val PREF_TOR_CLEARNET = "torClearnet"
+        internal const val PREF_TOR_CLEARNET = "torClearnet"
         private const val PREF_CLEARNET_ALLOW = "clearnetAllow"
         private const val PREF_BROWSER_CONTROLS_POSITION = "browserControlsPosition"
 
         // The embedded node's UI server (StartupRequest.uiPort): the EpixNet
         // requested default. Startup uses the endpoint returned by its owned
         // native node, including a different port selected after a collision.
-        private const val UI_PORT = 42222
+        internal const val UI_PORT = 42222
         private const val DOWNLOAD_REQUEST_CODE = 0x3000
         // Do not let a late picker/permission answer settle a newer request.
         private var externalRequestCode = 0x4000

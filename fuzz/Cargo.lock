@@ -698,10 +698,10 @@ name = "evx-runtime"
 version = "0.1.0"
 dependencies = [
  "evx-api",
+ "evx-validation",
  "hex",
  "sha2 0.10.9",
  "thiserror",
- "wasmparser",
  "wasmtime",
 ]
 
@@ -738,6 +738,15 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "windows-sys",
+]
+
+[[package]]
+name = "evx-validation"
+version = "0.1.0"
+dependencies = [
+ "evx-api",
+ "thiserror",
+ "wasmparser",
 ]
 
 [[package]]

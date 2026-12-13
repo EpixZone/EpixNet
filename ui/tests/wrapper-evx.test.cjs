@@ -1036,3 +1036,12 @@ test("tracker URL reapproval displays saved quotas and leaves the persistent lim
   assert.doesNotMatch(dialogs[0].body,/Current resource limits|keeps the limits saved on this node/);
   assert.match(dialogs[0].body,/Effective limits on this node:/);
 });
+
+test("only the mobile host discloses shared process risks before a grant", () => {
+  for (const mobile of [true, false]) {
+    const prompt = wrapper({}, { evxInspect: () => inspectPayload({ host: { mobile_interpreter: mobile } }) });
+    prompt.instance.handleMessage({ cmd: "evxRequest", params: { program: "presence" }, id: 40 });
+    assert.equal(prompt.dialogs[0].body.includes("node or wallet"), mobile);
+    assert.equal(prompt.dialogs[0].body.includes("live EpixNet peer"), mobile);
+  }
+});

@@ -5245,12 +5245,9 @@ async fn serve(
     plugins.register(Arc::new(epix_plugins::SidebarPlugin));
     plugins.register(Arc::new(epix_plugins::BeaconPlugin));
     plugins.register(Arc::new(epix_plugins::ChannelPlugin));
-    // EVX: the `evx*` commands and the grant store under private/evx. The
-    // worker binary is resolved at start (beside this executable; EVX_WORKER
-    // overrides it on Unix only); without a usable worker, runs report
-    // `unsupported host`. Mobile targets and download-only embedders omit
-    // the plugin.
-    #[cfg(all(feature = "evx", any(target_os = "macos", target_os = "linux", windows), not(all(target_os = "macos", feature = "apple-xpc"))))]
+    // Desktop and mobile share the command and scheduling policy. The
+    // selected EVX crate has exactly one host implementation on phones.
+    #[cfg(all(feature = "evx", any(target_os = "macos", target_os = "linux", windows, target_os = "ios", target_os = "android"), not(all(target_os = "macos", feature = "apple-xpc"))))]
     plugins.register(Arc::new(epix_evx::EvxPlugin::default()));
     #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
     match epix_evx::EvxPlugin::from_signed_apple_package() {

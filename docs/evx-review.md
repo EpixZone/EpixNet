@@ -8,6 +8,9 @@ consent and management commands, wrapper rendering, scheduling and recovery.
 All execution tests use disposable fixtures. No live xites, wallets or chain
 actions are involved.
 
+This review predates the [mobile interpreter](evx-mobile.md).
+See [platform acceptance](evx-platforms.md) for current build profiles.
+
 ## Reproduced defects
 
 Each regression below was first run against the vulnerable implementation and

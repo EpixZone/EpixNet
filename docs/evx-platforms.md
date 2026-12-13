@@ -1,7 +1,9 @@
 # EVX platform acceptance
 
-macOS direct-child and Linux workers have implemented process boundaries. The
-Apple XPC adapter and node backend work in signed development bundles. A
+macOS, Linux and Windows run confined workers. The [mobile interpreter](evx-mobile.md)
+shares the app process on iOS and Android.
+
+The Apple XPC adapter and node backend work in signed development bundles. A
 Developer ID package/bootstrap path is implemented and exercised with a
 separate ad-hoc fixture profile. Actual release identity validation remains
 external; the App Store profile remains disabled. A successful
@@ -259,13 +261,13 @@ absence do not establish prior worker death.
 
 ## Other platform gates
 
-Wasmtime's [Pulley interpreter](https://docs.wasmtime.dev/examples-pulley.html)
-removes the native-code backend requirement; it does not provide an OS
-process boundary or make a blocked host call interruptible. iOS still needs a
-device-tested host, scoped broker, cancellation and memory policy, and handling
-for suspension, expiration and interrupted effects. In-process failure can
-terminate the app. Desktop interpreter tests cannot establish those device
-properties or guarantee background scheduling.
+The [mobile EVX profile](evx-mobile.md) uses Wasmi with binary Wasm,
+bounded guest resources and cooperative cancellation. The app contains the
+node, wallet and interpreter in one process. Review that risk separately
+from desktop confinement. Verify physical-device behavior under memory
+pressure, background expiration and interrupted publication. The earlier
+[iOS extension and Android isolated-service research](evx-mobile-isolation.md)
+covers a separate process model.
 
 The desktop Pulley profile also runs the real confined worker, compiler,
 broker, hostile IPC and authenticated activation suites. Test helpers forward
@@ -305,26 +307,27 @@ emulator or device result, and is not a node backend. The Windows CI job
 `scripts/evx-platform-acceptance.py` on a real Windows runner; creating a
 job does not establish its results, the retained evidence does.
 
-The node's optional EVX dependency and plugin registration cover macOS,
-Linux and Windows. On Windows the plugin uses the direct worker backend
-described in [evx-windows-backend.md](evx-windows-backend.md): the same
-service, journal and broker over an AppContainer and Job Object launcher.
-Mobile products have no EVX management or execution commands. The native
-messaging host also excludes EVX. Enabling the node's `evx` feature on
-another target does not bypass the target gate; on mobile targets the EVX
-crates compile as empty crates, so `cargo build --workspace` still succeeds.
+## Product dependencies
 
 ```sh
 python3 scripts/check-evx-platforms.py
 ```
 
-This guard resolves 11 separate product/target dependency graphs. It requires
-the Unix EVX set for macOS/Linux browser and server builds, the Windows set
-(the Unix set plus `evx-windows-native`) for Windows browser and server
-builds, and excludes every EVX runtime crate from the iOS/Android FFI and
-the native messaging hosts. Graph checks do not compile or link the full
-Windows product; its native toolchain build remains required in Windows
-release CI.
+The guard resolves 14 separate normal and build dependency graphs.
+
+- The macOS, Linux and Windows browser and server builds use the desktop
+  Wasmtime stack. Windows also requires `evx-windows-native`.
+- The iOS and Android FFI builds, including minimal builds and the iOS
+  simulator, require `epix-evx`, `evx-state`, `evx-workspace`,
+  `evx-validation`, `evx-mobile` and `wasmi`. Desktop workers, Wasmtime,
+  Cranelift code generation, WASI, Wasm text parsers and the isolated-service
+  fixture are excluded.
+- The three desktop native messaging hosts exclude EVX.
+
+The guard checks dependency selection. Each product still needs a native
+build and execution tests.
+
+## Linux packaging
 
 The Linux package build now builds and stages `evx-worker` beside the node.
 Tar, Debian/RPM and AppImage assembly include it, and stage validation rejects

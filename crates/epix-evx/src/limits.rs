@@ -25,11 +25,26 @@ use evx_api::Limits;
 /// and the worker and helper together may use 30 CPU seconds and 512 MiB
 /// resident. `host_call_seconds` is below `wall_seconds` so the clamped
 /// result always satisfies `Limits::validate`'s ordering rule.
+#[cfg(not(mobile_evx))]
 pub const HOST_CEILING: Limits = Limits {
     memory_bytes: 64 * 1024 * 1024,
     fuel: 1_000_000_000,
     host_calls: 256,
     storage_bytes: 16 * 1024 * 1024,
+    wall_seconds: 30.0,
+    host_call_seconds: 5.0,
+    process_cpu_seconds: 30.0,
+    process_rss_bytes: 512 * 1024 * 1024,
+};
+
+/// Mobile limits apply to the interpreted guest. Process-level metrics are
+/// unavailable in a shared address space. A CPU time budget also caps wall time.
+#[cfg(mobile_evx)]
+pub const HOST_CEILING: Limits = Limits {
+    memory_bytes: evx_mobile::MAX_MEMORY,
+    fuel: evx_mobile::MAX_FUEL,
+    host_calls: evx_mobile::MAX_CALLS,
+    storage_bytes: (evx_api::MAX_FILE * evx_api::MAX_ENTRIES) as u64,
     wall_seconds: 30.0,
     host_call_seconds: 5.0,
     process_cpu_seconds: 30.0,
@@ -50,7 +65,7 @@ pub const BACKGROUND_RUNS_PER_DAY: u32 = 288;
 /// xite while another's job runs, and little enough that background work
 /// can never take the machine; the per-xite run lock keeps each xite at
 /// one, so this is also the most xites running in the background at once.
-pub const BACKGROUND_WORKERS: usize = 2;
+pub const BACKGROUND_WORKERS: usize = if cfg!(mobile_evx) { 1 } else { 2 };
 
 /// The limits a grant stores for `requested`: every field is the smaller of
 /// the request and [`HOST_CEILING`].

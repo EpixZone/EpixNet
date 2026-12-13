@@ -61,4 +61,4 @@ A fixed helper cannot prove containment of a compromised native engine.
 The device gate still needs independent process-death observations, native
 permission probes, process/container freshness, descendant behavior, trusted
 resource accounting, background expiration and host-crash tests. See
-[the mobile boundary](../../../docs/evx-mobile.md) for the complete gate list.
+[the isolation research](../../../docs/evx-mobile-isolation.md) for the complete gate list.

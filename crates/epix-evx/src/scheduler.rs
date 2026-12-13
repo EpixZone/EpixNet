@@ -356,6 +356,10 @@ pub(crate) struct TaskState {
     /// they run on their own tasks like admitted occurrences, counted
     /// against [`BACKGROUND_WORKERS`], never inline in a tick.
     recovered: Vec<Occurrence>,
+    #[cfg(mobile_evx)]
+    epoch: u64,
+    #[cfg(mobile_evx)]
+    offline: bool,
     /// Xites with jobs whose content changed since the last tick: each is
     /// inspected again at the next tick, so a re-signed declaration is
     /// registered (or paused) without waiting for its next due time.
@@ -381,7 +385,19 @@ pub(crate) async fn run(service: Arc<EvxService>, app: Arc<AppState>) {
             scheduler.set_next_wake(None);
             break;
         }
+        #[cfg(mobile_evx)]
+        if !service.mobile.active() {
+            scheduler.set_next_wake(None);
+            scheduler.notify.notified().await;
+            tick_due = true;
+            continue;
+        }
         if tick_due {
+            #[cfg(mobile_evx)]
+            {
+                task.epoch = service.mobile.epoch();
+                task.offline = false;
+            }
             tick_due = false;
             let wake = match now_unix() {
                 Ok(now) => tick(&service, &app, now, &mut task).await,
@@ -390,6 +406,13 @@ pub(crate) async fn run(service: Arc<EvxService>, app: Arc<AppState>) {
                     None
                 }
             };
+            #[cfg(mobile_evx)]
+            if scheduler.busy() == 0 {
+                service.mobile.finish_tick(task.epoch, !task.offline);
+                if !service.mobile.active() {
+                    continue;
+                }
+            }
             scheduler.set_next_wake(wake);
             scheduler.ticks.fetch_add(1, Ordering::SeqCst);
             job_xites = service.state.job_xites().unwrap_or_default();
@@ -489,7 +512,9 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
     let now = now_unix().unwrap_or(now);
     // Recovered occurrences go first: their slot is current and already
     // reserved, so they take the free workers before new admissions do.
-    let mut held_xites = launch_recovered(service, app, &mut task.recovered, now, &mut hints).await;
+    let mut held_xites = launch_recovered(service, app, &mut task.recovered, now, &mut hints,
+        #[cfg(mobile_evx)] task.epoch, #[cfg(mobile_evx)] &mut task.offline,
+    ).await;
     held_xites.extend(task.recovered.iter().map(|occurrence| occurrence.row.xite.clone()));
     reinspect(service, app, now, task, &mut hints).await;
     if service.execution_ready().is_err() {
@@ -538,11 +563,27 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
         });
         rows.insert((row.xite.clone(), row.job.clone()), row.clone());
     }
-    for decision in plan(&candidates, scheduler.busy(), BACKGROUND_WORKERS, BACKGROUND_RUNS_PER_DAY) {
+    // A failed peer probe leaves the single mobile worker free for the next
+    // xite. Planning only the first candidate would starve every other xite
+    // when that site's peers are unavailable.
+    let workers = if cfg!(mobile_evx) && scheduler.busy() == 0 { candidates.len() } else { BACKGROUND_WORKERS };
+    for decision in plan(&candidates, scheduler.busy(), workers, BACKGROUND_RUNS_PER_DAY) {
         match decision {
             Decision::Admit { xite, job } => {
                 if let Some(row) = rows.remove(&(xite, job)) {
-                    admit(service, app, row, now, &mut hints).await;
+                    #[cfg(mobile_evx)]
+                    if scheduler.busy() >= BACKGROUND_WORKERS || !service.mobile.valid(task.epoch) {
+                        break;
+                    }
+                    #[cfg(mobile_evx)]
+                    if !service.connected(app, &row.xite, task.epoch).await {
+                        task.offline = true;
+                        hints.push(now_unix().unwrap_or(now) + 60);
+                        continue;
+                    }
+                    #[cfg(mobile_evx)]
+                    let now = now_unix().unwrap_or(now);
+                    admit(service, app, row, now, &mut hints, #[cfg(mobile_evx)] task.epoch).await;
                 }
             }
             Decision::Wait { reason: WaitReason::DailyBudget, .. } => {
@@ -710,6 +751,8 @@ async fn launch_recovered(
     pending: &mut Vec<Occurrence>,
     now: u64,
     hints: &mut Vec<u64>,
+    #[cfg(mobile_evx)] epoch: u64,
+    #[cfg(mobile_evx)] offline: &mut bool,
 ) -> HashSet<String> {
     let mut launched: HashSet<String> = HashSet::new();
     let mut waiting: Vec<Occurrence> = Vec::new();
@@ -738,9 +781,15 @@ async fn launch_recovered(
             waiting.push(occurrence);
             continue;
         }
+        #[cfg(mobile_evx)]
+        if !service.connected(app, &xite, epoch).await || now_unix().unwrap_or(u64::MAX) >= occurrence.slot.end_unix {
+            *offline = true;
+            waiting.push(occurrence);
+            continue;
+        }
         app.log("INFO", format!("EVX recovery: running {} of {xite} again under the same identity", occurrence.invocation.occurrence)).await;
         launched.insert(xite);
-        spawn_occurrence(service, app, occurrence);
+        spawn_occurrence(service, app, occurrence, #[cfg(mobile_evx)] epoch);
     }
     if !waiting.is_empty() {
         hints.push(now + RETRY_INTERVAL);
@@ -752,7 +801,7 @@ async fn launch_recovered(
 /// Run a reserved, held occurrence on its own task, counted in `busy` and
 /// as its xite's from now until it is finished, and wake the task when it
 /// is.
-fn spawn_occurrence(service: &Arc<EvxService>, app: &Arc<AppState>, occurrence: Occurrence) {
+fn spawn_occurrence(service: &Arc<EvxService>, app: &Arc<AppState>, occurrence: Occurrence, #[cfg(mobile_evx)] epoch: u64) {
     let xite = occurrence.row.xite.clone();
     let job = occurrence.row.job.clone();
     let program = occurrence.row.program.clone();
@@ -761,7 +810,7 @@ fn spawn_occurrence(service: &Arc<EvxService>, app: &Arc<AppState>, occurrence: 
     let app = Arc::clone(app);
     tokio::spawn(async move {
         let result = service
-            .execute(&app, &xite, &program, Run::Job { occurrence: Box::new(occurrence), trigger: Trigger::Job })
+            .execute(&app, &xite, &program, Run::Job { occurrence: Box::new(occurrence), trigger: Trigger::Job, #[cfg(mobile_evx)] epoch })
             .await;
         if let Err(error) = result {
             app.log("WARN", format!("EVX scheduler: job {job} of {xite} refused: {error}")).await;
@@ -777,7 +826,11 @@ fn spawn_occurrence(service: &Arc<EvxService>, app: &Arc<AppState>, occurrence: 
 /// claims nothing and the job sleeps until that slot has passed. The
 /// reservation is held before it is made, so recovery can never take a
 /// fresh claim of this process for a crash's leftover.
-async fn admit(service: &Arc<EvxService>, app: &Arc<AppState>, row: JobRow, now: u64, hints: &mut Vec<u64>) {
+async fn admit(service: &Arc<EvxService>, app: &Arc<AppState>, row: JobRow, now: u64, hints: &mut Vec<u64>, #[cfg(mobile_evx)] epoch: u64) {
+    #[cfg(mobile_evx)]
+    if !service.mobile.valid(epoch) {
+        return;
+    }
     let xite = row.xite.clone();
     let job = row.job.clone();
     let slot = match DurableState::slot_at(&row.schedule, now) {
@@ -867,7 +920,7 @@ async fn admit(service: &Arc<EvxService>, app: &Arc<AppState>, row: JobRow, now:
         hints.push((now / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY);
         return;
     }
-    spawn_occurrence(service, app, Occurrence { invocation, row, slot });
+    spawn_occurrence(service, app, Occurrence { invocation, row, slot }, #[cfg(mobile_evx)] epoch);
 }
 
 /// Why a reservation from an earlier process is closed without running.
@@ -1074,7 +1127,7 @@ async fn record_closed(service: &EvxService, app: &AppState, row: &JobRow, occur
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(mobile_evx)))]
 mod tests {
     use super::*;
 

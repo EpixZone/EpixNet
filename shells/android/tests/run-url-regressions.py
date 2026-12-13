@@ -31,8 +31,8 @@ def method(name):
 
 
 def constant(name):
-    return re.search(r"^        private (?:const )?val " + name + r" = .+$",
-                     source, re.MULTILINE)[0].replace("private ", "", 1)
+    return re.search(r"^        (?:private|internal) (?:const )?val " + name + r" = .+$",
+                     source, re.MULTILINE)[0].strip().split(" ", 1)[1]
 
 
 stub = r'''

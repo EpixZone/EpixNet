@@ -826,6 +826,28 @@ impl DurableState {
         })
     }
 
+    /// Earliest time to request a mobile wake. A spent daily allowance
+    /// must not cause repeated immediate OS launches for an overdue job.
+    pub fn next_background_wake(&self, now: u64, daily_limit: u32) -> Result<Option<u64>> {
+        timestamp(now, "now")?;
+        let day = now / SECONDS_PER_DAY;
+        let tomorrow = (day + 1) * SECONDS_PER_DAY;
+        let conn = crate::connect(&self.path)?;
+        Ok(conn.query_row(
+            "WITH eligible AS (
+                SELECT MAX(j.next_due_unix, ?1,
+                           CASE WHEN d.runs >= ?2 THEN ?3 ELSE 0 END) AS wake,
+                       g.expires_unix AS expiry
+                FROM jobs j JOIN xite_grants g ON g.xite = j.xite
+                LEFT JOIN daily_runs d ON d.xite = j.xite AND d.day = ?4
+                WHERE j.enabled = 1 AND j.paused_reason IS NULL AND j.next_due_unix IS NOT NULL
+                  AND g.enabled = 1 AND g.allow_background = 1
+            ) SELECT MIN(wake) FROM eligible WHERE expiry IS NULL OR expiry > wake",
+            params![now, daily_limit, tomorrow, day],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The first scheduled jobs in due order across enabled background
     /// grants. An expired grant and a job scheduled past its grant's expiry
     /// cannot run. Bound the SQLite result before bringing it into memory.

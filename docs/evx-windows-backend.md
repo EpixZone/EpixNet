@@ -193,9 +193,8 @@ failure disables process recovery exactly as it does on Unix.
 ## Engine profile
 
 Windows executes through Pulley, the Wasmtime interpreter, with
-`signals_based_traps` off, as the native fixture already did and as iOS
-does. `evx-runtime` enables the Pulley backend for every Windows build, so
-the host's engine key and the worker's always agree without feature
+`signals_based_traps` off, as in the native fixture. `evx-runtime` enables
+the Pulley backend for every Windows build, so the host's engine key and the worker's always agree without feature
 coordination between crates. Cranelift JIT under LPAC is left as a later,
 separately measured option.
 

@@ -38,6 +38,7 @@ impl LiveActivity {
             Run::Job {
                 occurrence,
                 trigger,
+                ..
             } => (*trigger, Some(occurrence.invocation.occurrence.clone())),
         };
         let mut rows = self.rows();
@@ -177,6 +178,9 @@ impl EvxService {
         let workspaces = service.open_dir("workspaces").ok()?;
         match workspaces.stat(xite).ok()? {
             None => Some((0, 0)),
+            #[cfg(mobile_evx)]
+            Some(_) => crate::mobile_host::usage(&workspaces.open_dir(xite).ok()?),
+            #[cfg(not(mobile_evx))]
             Some(_) => evx_workspace::usage(&workspaces.open_dir(xite).ok()?).ok(),
         }
     }
@@ -189,12 +193,23 @@ mod tests {
     #[test]
     fn activity_tracks_waiting_running_and_completion_without_leaking_tokens() {
         let live = LiveActivity::default();
-        let first = live.queued("first", "main", &Run::Once { token: None }, 1);
+        let first = live.queued(
+            "first",
+            "main",
+            &Run::Once {
+                token: None,
+                #[cfg(mobile_evx)]
+                epoch: 0,
+            },
+            1,
+        );
         let second = live.queued(
             "second",
             "main",
             &Run::Once {
                 token: Some("private-code".into()),
+                #[cfg(mobile_evx)]
+                epoch: 0,
             },
             2,
         );

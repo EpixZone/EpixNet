@@ -123,6 +123,25 @@ private suspend fun canceledWaiterSharesBoot() = fixture { f ->
     check(f.factories.get() == 1 && f.starts.get() == 1 && f.settingsWrites.get() == 1)
 }
 
+private suspend fun backgroundWakeSharesHandleAndRetriesWithoutReset() = fixture { f ->
+    check(f.coordinator.nativeHandle() === f.fake && f.starts.get() == 0)
+    val config = File(f.directory, "private/config.json")
+    config.parentFile.mkdirs()
+    config.writeText("keep")
+    f.failStart()
+    val failed = f.coordinator.ensureStarted(f.request, retryFailedBoot = true)
+    check(!failed.succeeded && f.factories.get() == 1)
+    check(f.coordinator.ensureStarted(f.request, resetConfig = true, retryFailedBoot = true) == failed)
+    val (entered, release) = f.blockStart()
+    val job = async { f.coordinator.ensureStarted(f.request, retryFailedBoot = true) }
+    entered.await()
+    val foreground = async(start = CoroutineStart.UNDISPATCHED) { f.coordinator.ensureStarted(f.request) }
+    job.cancelAndJoin()
+    release.countDown()
+    check(foreground.await().succeeded && f.starts.get() == 2 && config.readText() == "keep")
+    check(f.coordinator.nativeHandle() === f.fake && f.factories.get() == 1)
+}
+
 private suspend fun failedRetryIsFenced() = fixture { f ->
     f.failStart()
     val first = f.coordinator.ensureStarted(f.request)
@@ -305,6 +324,7 @@ fun main() = runBlocking {
     withTimeout(30_000) {
         incrementedEndpointIsAccepted()
         canceledWaiterSharesBoot()
+        backgroundWakeSharesHandleAndRetriesWithoutReset()
         failedRetryIsFenced()
         resetOnlyTheSelectedFailure()
         resetFailurePreservesDataAndCanRetry()
@@ -314,5 +334,5 @@ fun main() = runBlocking {
         failedStartingStateCannotRetryOrReset()
         parsedOriginValidation()
     }
-    println("PASS: 10 Android node-host regression groups (real coroutines)")
+    println("PASS: 11 Android node-host regression groups (real coroutines)")
 }

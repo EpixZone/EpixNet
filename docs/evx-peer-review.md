@@ -8,6 +8,9 @@ covering rendering contexts, substitution, CSS, WebSocket origins and expiry.
 Fixtures used
 temporary files, keys and processes, without live xites or private user data.
 
+This review predates the [mobile interpreter](evx-mobile.md).
+See [platform acceptance](evx-platforms.md) for current build profiles.
+
 ## Boundaries examined
 
 - Publisher metadata and URLs entering trusted wrapper HTML, script and CSS;
