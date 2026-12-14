@@ -2508,3 +2508,40 @@ fn activity_jobs_include_due_and_future_and_exclude_expired_or_paused() {
     f.state.revoke_xite("due").unwrap();
     assert_eq!(f.state.next_background_wake(NOW, 1).unwrap(), None);
 }
+
+#[test]
+fn mobile_wake_rechecks_only_transient_inspection_pauses_across_restarts() {
+    for reason in ["declaration_unavailable", "content_incomplete"] {
+        let f = fixture();
+        granted_job(&f, "missing", Missed::Skip);
+        f.state.set_job_paused("missing", "sync", Some(reason)).unwrap();
+        let state = DurableState::open(&f.db_path).unwrap();
+        let retry = NOW + crate::INSPECTION_RECHECK;
+        assert_eq!(state.next_background_wake(NOW, 1).unwrap(), Some(retry));
+        assert!(state.due_jobs(retry).unwrap().is_empty());
+        assert_eq!(state.next_background_wake(retry, 1).unwrap(), Some(retry + crate::INSPECTION_RECHECK));
+
+        // A normal job can wake the node sooner. A user pause removes it again.
+        granted_job(&f, "ready", Missed::Skip);
+        assert_eq!(state.next_background_wake(NOW, 1).unwrap(), Some(NOW));
+        state.set_job_paused("ready", "sync", Some("user")).unwrap();
+        assert_eq!(state.next_background_wake(NOW, 1).unwrap(), Some(retry));
+
+        state.reserve_daily_run("missing", NOW, 1).unwrap();
+        assert_eq!(state.next_background_wake(NOW, 1).unwrap(), Some((NOW / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY));
+        state.set_job_enabled("missing", "sync", false).unwrap();
+        assert_eq!(state.next_background_wake(NOW, 2).unwrap(), None);
+        state.set_job_enabled("missing", "sync", true).unwrap();
+        let expiring = XiteGrant { expires_unix: Some(retry), ..grant("missing") };
+        state.set_xite_grant(&expiring).unwrap();
+        assert_eq!(state.next_background_wake(NOW, 2).unwrap(), None);
+        state.revoke_xite("missing").unwrap();
+        assert_eq!(state.next_background_wake(NOW, 2).unwrap(), None);
+    }
+    for reason in ["user", "reconcile_required", "program_unsupported", "declaration_outgrew_grant", "unknown"] {
+        let f = fixture();
+        granted_job(&f, "paused", Missed::Skip);
+        f.state.set_job_paused("paused", "sync", Some(reason)).unwrap();
+        assert_eq!(f.state.next_background_wake(NOW, 1).unwrap(), None, "{reason}");
+    }
+}

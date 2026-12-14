@@ -6,6 +6,7 @@
 use crate::{service::now_unix, EvxService, PLUGIN_NAME};
 use epix_ui::AppState;
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -22,6 +23,9 @@ struct State {
 }
 
 struct Wake {
+    // A worker finishing can trigger several ticks in one OS opportunity.
+    // Repeating an unsuccessful probe would consume the next xite's share.
+    offline: HashSet<String>,
     cancelled: watch::Receiver<bool>,
     until: Instant,
     done: oneshot::Sender<bool>,
@@ -56,6 +60,19 @@ impl Window {
             .wake
             .as_ref()
             .map_or(limit, |w| limit.min(w.until))
+    }
+
+    /// Share the remaining OS allowance between the eligible xites, reserving
+    /// one share for execution. Recompute on each pass, including cold starts.
+    /// Foreground sessions have no OS deadline.
+    pub(crate) fn probe_budget(&self, candidates: usize) -> Duration {
+        let max = Duration::from_secs(15);
+        let shares = u32::try_from(candidates)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        self.state().wake.as_ref().map_or(max, |wake| {
+            max.min(wake.until.saturating_duration_since(Instant::now()) / shares)
+        })
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -134,6 +151,7 @@ impl EvxService {
             }
             state.epoch = state.epoch.wrapping_add(1);
             state.wake = Some(Wake {
+                offline: HashSet::new(),
                 cancelled: cancelled.clone(),
                 until,
                 done,
@@ -153,11 +171,27 @@ impl EvxService {
 
     /// Probe through the same EDX transport and dial policy as publication.
     /// Cached peer flags and general network reachability are insufficient.
-    pub(crate) async fn connected(&self, app: &Arc<AppState>, xite: &str, epoch: u64) -> bool {
-        if !self.mobile.valid(epoch) || app.offline_by_policy() {
+    pub(crate) async fn connected(
+        &self,
+        app: &Arc<AppState>,
+        xite: &str,
+        epoch: u64,
+        budget: Duration,
+    ) -> bool {
+        if !self.mobile.valid(epoch) || app.offline_by_policy() || budget.is_zero() {
             return false;
         }
-        let until = Instant::now() + Duration::from_secs(15);
+        {
+            let state = self.mobile.state();
+            if state
+                .wake
+                .as_ref()
+                .is_some_and(|w| w.offline.contains(xite))
+            {
+                return false;
+            }
+        }
+        let until = self.mobile.deadline(Instant::now() + budget);
         let connect = async {
             let mut announced = false;
             loop {
@@ -202,15 +236,32 @@ impl EvxService {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
+        // Use an exact timer for short shares: rounding each probe up to
+        // the cancellation polling interval would starve the tail again.
+        let connect = tokio::time::timeout_at(until.into(), connect);
         tokio::pin!(connect);
         let mut changes = app.subscribe_plugin_changes();
         let mut check = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
-                ok = &mut connect => return ok && self.mobile.valid(epoch) && !self.scheduler.stopped() && app.plugin_enabled(PLUGIN_NAME).await,
+                result = &mut connect => {
+                    if !self.mobile.valid(epoch) || self.scheduler.stopped() || app.offline_by_policy() {
+                        return false;
+                    }
+                    if matches!(result, Ok(true)) {
+                        return app.plugin_enabled(PLUGIN_NAME).await;
+                    }
+                    let mut state = self.mobile.state();
+                    if state.epoch == epoch {
+                        if let Some(wake) = &mut state.wake {
+                            wake.offline.insert(xite.to_owned());
+                        }
+                    }
+                    return false;
+                }
                 _ = changes.changed() => return false,
                 _ = check.tick() => {
-                    if !self.mobile.valid(epoch) || self.scheduler.stopped() || Instant::now() >= until {
+                    if !self.mobile.valid(epoch) || self.scheduler.stopped() || app.offline_by_policy() {
                         return false;
                     }
                 }

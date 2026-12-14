@@ -292,6 +292,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         scope.launch {
             while (true) {
                 torStatus()?.let { torBadge.setColor(colorFor(it)) }
+                // A user can turn on alerts inside a xite without leaving the app.
+                offerBackgroundNotifications(alertsOnly = true)
                 delay(5_000)
             }
         }
@@ -423,7 +425,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     /** A foreground return can need fresh xite content without a network change. */
     private fun wakeNodeForForeground() {
         if (disposed || !splashAnimationsActive) return
-        offerEvxStatusIcon()
+        offerBackgroundNotifications()
         scope.launch(Dispatchers.IO) {
             runCatching {
                 node?.let { if (it.state() == NodeState.SERVING) it.networkChanged() }
@@ -431,30 +433,48 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         }
     }
 
-    /** Offer once, only when this profile has an enabled background schedule. */
-    private fun offerEvxStatusIcon() {
-        if (!EvxStatus.needsPermission(this)) return
+    /** Request permission only in the foreground after a xite opt-in or an explicit icon choice. */
+    private fun offerBackgroundNotifications(alertsOnly: Boolean = false) {
+        if (!splashAnimationsActive || !localUiReady || !EvxStatus.needsPermission(this)) return
         val handle = node ?: return
         val prefs = getPreferences(Context.MODE_PRIVATE)
-        if (prefs.getBoolean(PREF_EVX_STATUS_OFFERED, false)) return
+        if (prefs.getBoolean(PREF_XITE_PERMISSION_OFFERED, false)) return
+        val offerIcon = !alertsOnly && !prefs.getBoolean(PREF_EVX_STATUS_OFFERED, false)
         scope.launch {
-            val scheduled = withContext(Dispatchers.IO) {
+            val alerts = withContext(Dispatchers.IO) {
+                runCatching { handle.mobileNotificationsEnabled() }.getOrDefault(false)
+            }
+            val scheduled = offerIcon && !alerts && withContext(Dispatchers.IO) {
                 runCatching { handle.evxNextWakeMs() != null }.getOrDefault(false)
             }
-            if (!scheduled || disposed || !splashAnimationsActive || isFinishing ||
+            if (!alerts && !scheduled) return@launch
+            if (!localUiReady || !splashAnimationsActive || isFinishing || dialogs.isNotEmpty() ||
+                permissionRequestCode != null || !hasWindowFocus() ||
                 !EvxStatus.needsPermission(this@MainActivity) ||
-                prefs.getBoolean(PREF_EVX_STATUS_OFFERED, false)
+                prefs.getBoolean(PREF_XITE_PERMISSION_OFFERED, false)
             ) return@launch
+            if (alerts) {
+                prefs.edit().putBoolean(PREF_XITE_PERMISSION_OFFERED, true).apply()
+                requestNotificationPermission()
+                return@launch
+            }
+            if (prefs.getBoolean(PREF_EVX_STATUS_OFFERED, false)) return@launch
             prefs.edit().putBoolean(PREF_EVX_STATUS_OFFERED, true).apply()
-            showOwnedDialog(AlertDialog.Builder(this@MainActivity)
-                .setTitle("Show an icon while EVX runs?")
-                .setMessage("Allow notifications to see a quiet status icon while scheduled jobs run in the background. Jobs can run either way.")
-                .setPositiveButton("Show icon") { _, _ ->
-                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), nextExternalRequestCode())
-                }
-                .setNegativeButton("No thanks", null)
-                .create())
+            showStatusOffer()
         }
+    }
+
+    private fun requestNotificationPermission() {
+        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), nextExternalRequestCode())
+    }
+
+    private fun showStatusOffer() {
+        showOwnedDialog(AlertDialog.Builder(this)
+            .setTitle("Show background activity?")
+            .setMessage("Allow notifications to see a quiet status icon during xite sync and scheduled EVX jobs. Both can run either way.")
+            .setPositiveButton("Show icon") { _, _ -> requestNotificationPermission() }
+            .setNegativeButton("No thanks", null)
+            .create())
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1985,6 +2005,18 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                 showAddonManager()
             }
 
+            lateinit var panel: AlertDialog
+            if (localUiReady) {
+                layout.addAction(R.drawable.ic_panel_globe, "Background sync", "Open Config") {
+                    // Use the endpoint returned by this boot, never the default port.
+                    if (localUiReady && tabs.isNotEmpty()) {
+                        panel.dismiss()
+                        currentDisplay = "Config"
+                        currentTab.session.loadUri("$nodeBase/Config#background-sync")
+                    }
+                }
+            }
+
             layout.addSection("Connection")
             if (currentDisplay.isNotEmpty()) {
                 layout.addInfo(R.drawable.ic_panel_globe, "Current xite", currentDisplay)
@@ -1997,7 +2029,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             layout.addToggle(R.drawable.ic_panel_shield, "Route clearnet through Tor",
                 "Use Tor for websites outside EpixNet", torClearnet, ::setTorClearnet)
 
-            val panel = builder
+            panel = builder
                 .setView(android.widget.ScrollView(builder.context).apply { addView(layout) })
                 .setPositiveButton("Done", null)
                 .create()
@@ -2684,6 +2716,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
 
     companion object {
         private const val PREF_EVX_STATUS_OFFERED = "evxStatusOffered"
+        private const val PREF_XITE_PERMISSION_OFFERED = "xiteNotificationPermissionOffered"
         private const val PREF_HIDE_FIXBUTTON_ON_SCROLL = "hideFixbuttonOnScroll"
         internal const val PREF_TOR_CLEARNET = "torClearnet"
         private const val PREF_CLEARNET_ALLOW = "clearnetAllow"

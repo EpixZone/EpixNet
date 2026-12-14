@@ -16,6 +16,8 @@
 //! [`NodeRuntime::shutdown`] signals every loop and awaits them, so the node
 //! stops cleanly.
 
+pub mod mobile_sweep;
+
 use epix_core::PeerAddr;
 use epix_ui::conn_pool::LinkOpener;
 use epix_ui::{AppState, UpdateOutcome, UPDATE_PHASE_CHECKING};
@@ -1192,6 +1194,7 @@ async fn update_xite(
     state: Arc<AppState>,
     address: String,
     request: PendingUpdate,
+    mobile: bool,
     tor_always: bool,
     shutdown: Arc<Notify>,
 ) -> Option<UpdateOutcome> {
@@ -1230,6 +1233,12 @@ async fn update_xite(
     if !state.xite_update_is_current(&address, request.generation).await {
         return None;
     }
+    if mobile {
+        // Encrypted channel records live in pool shards, independent of the
+        // manifest and merge files. This honors the same cooldown and policy
+        // as a normal node sweep.
+        state.resync_pool_shards_for(&address).await;
+    }
     drop(phase);
     Some(match applied {
         Ok(true) => UpdateOutcome::Applied,
@@ -1249,6 +1258,8 @@ async fn resync_loop(
     period: Duration,
 ) {
     let requests_changed = state.update_requests_changed();
+    let mut inbox = mobile_sweep::register(&state);
+    let mut sweep: Option<mobile_sweep::Sweep> = None;
     let mut tick = interval(period);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
@@ -1265,20 +1276,39 @@ async fn resync_loop(
     let mut volunteer_backoff = HashMap::new();
 
     loop {
+        if sweep.as_ref().is_some_and(mobile_sweep::Sweep::complete) {
+            sweep = None;
+        }
         for (address, generation) in state.take_xite_update_requests() {
             pending.add(address, generation, false, &active);
         }
         if state.edx_fetcher_ready().await {
             while jobs.len() < UPDATE_CONCURRENCY {
-                let Some((address, request)) = pending.next(&active) else { break };
+                let mobile = sweep.as_mut().and_then(|pass| pass.next(&active));
+                let owned = mobile.is_some();
+                let Some((address, request)) = mobile.or_else(|| pending.next(&active)) else { break };
                 if !state.xite_update_is_current(&address, request.generation).await {
+                    if let Some(pass) = sweep.as_ref().filter(|_| owned) {
+                        pass.skipped(&address);
+                    }
                     continue;
+                }
+                // Coalesce a matching normal update without giving this
+                // temporary OS request ownership of its cancellation.
+                let shared = owned && pending.requests.get(&address)
+                    .is_some_and(|p| p.generation == request.generation);
+                if shared {
+                    pending.requests.remove(&address);
+                    pending.order.retain(|key| *key != address);
                 }
                 active.insert(address.clone());
                 let handle = jobs.spawn(update_xite(
-                    state.clone(), address.clone(), request, tor_always, shutdown.clone(),
+                    state.clone(), address.clone(), request, owned, tor_always, shutdown.clone(),
                 ));
-                identities.insert(handle.id(), (address, request.generation));
+                identities.insert(handle.id(), (address.clone(), request.generation));
+                if let Some(pass) = sweep.as_mut().filter(|_| owned) {
+                    pass.started(address, (!shared).then_some(handle));
+                }
             }
             if maintenance_due && maintenance.is_empty() {
                 maintenance_due = false;
@@ -1302,6 +1332,8 @@ async fn resync_loop(
         tokio::select! {
             _ = shutdown.notified() => break,
             _ = requests_changed.notified() => {},
+            Some(request) = inbox.recv(), if sweep.is_none() => sweep = Some(request),
+            _ = mobile_sweep::cancelled(&sweep) => sweep = None,
             _ = tick.tick() => {
                 state.request_all_xite_updates().await;
                 for (address, generation) in state.take_xite_update_requests() {
@@ -1317,7 +1349,11 @@ async fn resync_loop(
                 };
                 let Some((address, generation)) = identities.remove(&id) else { continue };
                 active.remove(&address);
+                if let Some(pass) = sweep.as_mut() {
+                    pass.finished(&address);
+                }
                 let outcome = match joined {
+                    Err(error) if error.is_cancelled() => continue,
                     Ok((_, outcome)) => outcome,
                     Err(error) => {
                         state.log("ERROR", format!("Resync pass for {address} died: {error}")).await;

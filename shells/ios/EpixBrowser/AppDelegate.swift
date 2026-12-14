@@ -737,8 +737,37 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     private func pollTor() {
         DispatchQueue.global(qos: .utility).async {
             let st = self.node.torStatus()
+            // A xite can request notification access while its page is open.
+            self.offerNotificationPermission()
             DispatchQueue.main.async {
                 self.torBadge?.backgroundColor = self.colorFor(st)
+            }
+        }
+    }
+
+    /// Called on the existing utility queue. OS permission is separate from
+    /// the user's opt-in and is never requested by a headless wake.
+    private func offerNotificationPermission() {
+        let offered = "backgroundNotificationPermissionOffered"
+        guard !UserDefaults.standard.bool(forKey: offered),
+              node.mobileNotificationsEnabled() else { return }
+        DispatchQueue.main.async {
+            guard UIApplication.shared.applicationState == .active,
+                  let host = self.window?.rootViewController, host.presentedViewController == nil,
+                  !UserDefaults.standard.bool(forKey: offered) else { return }
+            UserDefaults.standard.set(true, forKey: offered)
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                guard !granted else { return }
+                DispatchQueue.main.async {
+                    guard UIApplication.shared.applicationState == .active,
+                          host.presentedViewController == nil else { return }
+                    let alert = UIAlertController(
+                        title: "Notifications are off",
+                        message: "Allow notifications for EpixNet in Settings to receive background alerts.",
+                        preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    host.present(alert, animated: true)
+                }
             }
         }
     }
@@ -800,7 +829,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         toggleRow.spacing = 8
 
         let badgeLabel = UILabel()
-        badgeLabel.text = "Show an app icon badge while EVX runs in the background"
+        badgeLabel.text = "Show an app icon badge during background sync and EVX jobs"
         badgeLabel.font = .systemFont(ofSize: 14)
         badgeLabel.numberOfLines = 0
         let badge = UISwitch()
@@ -811,12 +840,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         badgeRow.alignment = .center
         badgeRow.spacing = 8
 
+        let sync = UIButton(type: .system)
+        sync.setTitle("Background sync", for: .normal)
+        sync.contentHorizontalAlignment = .leading
+        sync.isEnabled = nativeSocksPort != nil
+        sync.addTarget(self, action: #selector(openSyncSettings), for: .touchUpInside)
+
         let done = UIButton(type: .system)
         done.setTitle("OK", for: .normal)
         done.addTarget(self, action: #selector(dismissPanel), for: .touchUpInside)
         done.contentHorizontalAlignment = .trailing
 
-        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, badgeRow, done])
+        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, badgeRow, sync, done])
         stack.axis = .vertical
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -838,6 +873,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
         ])
         window?.rootViewController?.present(vc, animated: true)
+    }
+
+    @objc private func openSyncSettings() {
+        // The owned loopback endpoint is installed only after a successful boot.
+        guard nativeSocksPort != nil, let url = URL(string: "\(nodeBase)/Config#background-sync") else { return }
+        dismissPanel()
+        currentDisplay = "Config"
+        webView?.load(URLRequest(url: url))
     }
 
     @objc private func badgeChanged(_ toggle: UISwitch) {
@@ -895,12 +938,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         node.evxSetForeground(active: true)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self, self.node.state() == .serving else { return }
+            self.offerNotificationPermission()
             self.node.networkChanged()
         }
     }
 
     /// Allow the off-main SQLite read and OS request to finish even if UIKit
-    /// would otherwise suspend us on return. No EVX work runs on this token.
+    /// would otherwise suspend us on return. Only scheduling runs on this token.
     private func requestNextWake(_ application: UIApplication) {
         var token: UIBackgroundTaskIdentifier = .invalid
         let end = {
@@ -908,7 +952,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             application.endBackgroundTask(token)
             token = .invalid
         }
-        token = application.beginBackgroundTask(withName: "Schedule EVX", expirationHandler: end)
+        token = application.beginBackgroundTask(withName: "Schedule background work", expirationHandler: end)
         lifecycle.enterBackground(completion: end)
     }
 

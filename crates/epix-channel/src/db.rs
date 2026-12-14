@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS mail_sync_retry_position (
     xid TEXT NOT NULL, peer_ik TEXT NOT NULL, after_msg_id INTEGER NOT NULL,
     PRIMARY KEY(identity_id, xid, peer_ik));
 
+-- This cursor belongs only to the local node. It is never served or synced.
+CREATE TABLE IF NOT EXISTS mobile_mail_cursor (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    through_msg_id INTEGER NOT NULL);
+
 CREATE TABLE IF NOT EXISTS session (
     session_id    INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     identity_id   INTEGER NOT NULL REFERENCES identity(identity_id),
@@ -2724,6 +2729,41 @@ impl ChannelDb {
         tx.commit().map_err(db_err)
     }
 
+    /// Establish the initial cutoff before the first background backfill. Existing
+    /// inbox contents must never produce a burst of historical notifications.
+    pub fn init_mobile_mail(&self) -> Result<()> {
+        self.db.conn()?.execute(
+            "INSERT OR IGNORE INTO mobile_mail_cursor SELECT 1, COALESCE(MAX(msg_id),0) FROM msg", [],
+        ).map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Inspect a stable high-water mark without consuming it. An expired
+    /// wake or a rejected OS request must leave the unread batch available.
+    pub fn mobile_mail_batch(&self) -> Result<(u64, bool)> {
+        self.db.conn()?.query_row(
+            "SELECT COALESCE(MAX(msg_id),0), EXISTS(
+                SELECT 1 FROM msg m
+                JOIN identity i ON i.identity_id=m.identity_id
+                JOIN thread t ON t.thread_id=m.thread_id
+                WHERE m.msg_id > (SELECT through_msg_id FROM mobile_mail_cursor WHERE singleton=1)
+                AND m.dir='in' AND m.read=0 AND i.enabled=1
+                AND t.app='mail' AND t.archived=0 AND t.unread>0
+             ) FROM msg", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(db_err)
+    }
+
+    /// An older OS callback cannot rewind the cursor or consume mail that
+    /// arrived between submitting an alert and receiving its acknowledgement.
+    pub fn acknowledge_mobile_mail(&self, through: u64) -> Result<()> {
+        self.db.conn()?.execute(
+            "INSERT INTO mobile_mail_cursor VALUES(1, MIN(?1, (SELECT COALESCE(MAX(msg_id),0) FROM msg)))
+             ON CONFLICT(singleton) DO UPDATE SET through_msg_id=MAX(through_msg_id,excluded.through_msg_id)",
+            [through],
+        ).map_err(db_err)?;
+        Ok(())
+    }
+
     /// Total unread conversations for an identity (drives the badge).
     pub fn unread_count(&self, identity_id: i64) -> Result<i64> {
         self.unread_count_in_app(identity_id, None)
@@ -2991,6 +3031,52 @@ mod tests {
         assert_eq!(d.sent_messages_in_app(idn, Some("mail"), 0, 10).unwrap().len(), 3);
         assert!(d.sent_messages_in_app(idn, Some("talk"), 0, 10).unwrap().is_empty());
         assert_eq!(d.sent_messages_in_app(idn, None, 1, 1).unwrap()[0]["subject"], "to c");
+    }
+
+    #[test]
+    fn mobile_alerts_are_once_per_batch_of_incoming_unread_mail() {
+        let d = db();
+        let id = d.upsert_identity("alice", "test", 0, None).unwrap();
+        let add = |app: &str, dir: &str, read: i64, archived: i64| {
+            let conn = d.db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO thread(identity_id, conv_id, app, unread, archived)
+                 VALUES (?1, hex(randomblob(8)), ?2,1,?3)", rusqlite::params![id, app, archived],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO msg(identity_id,thread_id,conv_id,dir,read)
+                 SELECT identity_id,thread_id,conv_id,?1,?2 FROM thread WHERE thread_id=last_insert_rowid()",
+                rusqlite::params![dir, read],
+            ).unwrap();
+        };
+        add("mail", "in", 0, 0);
+        d.init_mobile_mail().unwrap();
+        add("mail", "out", 0, 0);
+        add("chat", "in", 0, 0);
+        add("mail", "in", 1, 0);
+        add("mail", "in", 0, 1);
+        let (through, new) = d.mobile_mail_batch().unwrap();
+        assert!(!new);
+        d.acknowledge_mobile_mail(through).unwrap();
+        d.set_identity_enabled(id, false).unwrap();
+        add("mail", "in", 0, 0);
+        let (through, new) = d.mobile_mail_batch().unwrap();
+        assert!(!new);
+        d.acknowledge_mobile_mail(through).unwrap();
+        d.set_identity_enabled(id, true).unwrap();
+        add("mail", "in", 0, 0);
+        add("mail", "in", 0, 0);
+        d.init_mobile_mail().unwrap();
+        let first = d.mobile_mail_batch().unwrap();
+        assert!(first.1);
+        assert_eq!(d.mobile_mail_batch().unwrap(), first, "unacknowledged retry");
+        add("mail", "in", 0, 0);
+        d.acknowledge_mobile_mail(first.0).unwrap();
+        let second = d.mobile_mail_batch().unwrap();
+        assert!(second.1 && second.0 > first.0);
+        d.acknowledge_mobile_mail(second.0).unwrap();
+        d.acknowledge_mobile_mail(first.0).unwrap();
+        assert!(!d.mobile_mail_batch().unwrap().1);
     }
 
     #[test]

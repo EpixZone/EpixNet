@@ -19,13 +19,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.epix_ffi.EpixNode
+import uniffi.epix_ffi.MobileWakeResult
 import uniffi.epix_ffi.NodeState
 
-/** Each OS wake owns a single revocable EVX generation. No Activity or browser is needed. */
+/** Xite sync and EVX share one revocable wake. No Activity or browser is needed. */
 class EvxJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var work: Job? = null
-    private var revoke: (() -> Unit)? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
         if (foreground || running) return false
@@ -41,18 +41,25 @@ class EvxJobService : JobService() {
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (wake != null && remaining > 0 && !foreground) {
                     val (node, generation) = wake
-                    retry = !withContext(Dispatchers.IO) {
-                        node.runEvxBackground(generation, remaining.toULong())
+                    val result = withContext(Dispatchers.IO) {
+                        node.runMobileBackground(generation, remaining.toULong())
                     }
-                    if (!retry) next = withContext(Dispatchers.IO) { node.evxNextWakeMs() }
+                    deliverNotifications(node, result)
+                    // A native exponential retry may outlast the next sync.
+                    // Use it for EVX-only failures and cold boot errors.
+                    retry = !result.success && result.nextSyncMs == null
+                    if (!retry) {
+                        val due = withContext(Dispatchers.IO) { node.evxNextWakeMs() }
+                        next = nextDelay(due, result.success, result.nextSyncMs)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.w(TAG, "EVX wake failed", error)
+                Log.w(TAG, "Background wake failed", error)
                 retry = true
             } catch (error: LinkageError) {
-                Log.w(TAG, "EVX runtime unavailable", error)
+                Log.w(TAG, "Background runtime unavailable", error)
                 retry = true
             }
             ensureActive()
@@ -62,6 +69,13 @@ class EvxJobService : JobService() {
             if (!retry && !foreground) enqueue(applicationContext, next)
         }
         return true
+    }
+
+    /** Alert delivery is independent of an unrelated EVX job's retry. */
+    private suspend fun deliverNotifications(node: EpixNode, result: MobileWakeResult) {
+        if ((!result.newMail && !result.newActivity) || foreground || revoke == null) return
+        if (!EvxStatus.notifyActivity(this, result.newMail, result.newActivity)) return
+        withContext(Dispatchers.IO) { node.acknowledgeMobileNotifications(result.notificationToken) }
     }
 
     private suspend fun startNode(): Pair<EpixNode, ULong>? {
@@ -83,7 +97,7 @@ class EvxJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         // The system already releases this job. A cancelled waiter cannot call jobFinished
-        // or run EVX after the process-owned boot returns.
+        // or start background work after the process-owned boot returns.
         work?.cancel()
         finishWork()
         return !foreground
@@ -113,11 +127,23 @@ class EvxJobService : JobService() {
         private val main = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         private var foreground = false
         private var running = false
+        private var revoke: (() -> Unit)? = null
         private var refresh: Job? = null
+
+        private fun nextDelay(due: ULong?, success: Boolean, sync: ULong?): ULong? {
+            if (due == null || sync == null) return due
+            // A failed or expired sweep may still report zero. Avoid busy polling.
+            if (sync == 0uL && (!success || due == 0uL)) return 60_000uL
+            return if (success) due else minOf(900_000uL, sync)
+        }
 
         internal fun visibilityChanged(context: Context, active: Boolean) {
             foreground = active
             refresh?.cancel()
+            if (active) {
+                revoke?.invoke()
+                revoke = null
+            }
             val node = EmbeddedNodeHost.node ?: return
             node.evxSetForeground(active)
             if (active || running) return
@@ -130,7 +156,7 @@ class EvxJobService : JobService() {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    Log.w(TAG, "Could not read the EVX wake schedule", error)
+                    Log.w(TAG, "Could not read the background schedule", error)
                 }
             }
         }
@@ -150,10 +176,10 @@ class EvxJobService : JobService() {
                     .build()
                 try {
                     if (scheduler.schedule(request) != JobScheduler.RESULT_SUCCESS) {
-                        Log.w(TAG, "Could not schedule the next EVX wake")
+                        Log.w(TAG, "Could not schedule the next background wake")
                     }
                 } catch (error: IllegalStateException) {
-                    Log.w(TAG, "JobScheduler rejected the EVX wake", error)
+                    Log.w(TAG, "JobScheduler rejected the background wake", error)
                 }
             }
         }

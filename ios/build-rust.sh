@@ -60,6 +60,9 @@ cargo build -p epix-ffi --release --target "$TRIPLE" \
   --locked --no-default-features --features tor,i2p-embedded,bridges,mesh,local-discovery
 
 # Swift bindings, generated from the metadata baked into the built library.
-cargo run -q -p epix-ffi --features cli --bin uniffi-bindgen -- \
+# The generator is a macOS executable. Xcode's active platform is iOS even
+# after unsetting SDKROOT, so give its host C dependencies an explicit SDK.
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+cargo run -q --locked -p epix-ffi --no-default-features --features cli --bin uniffi-bindgen -- \
   generate --library "target/$TRIPLE/release/libepix_ffi.a" \
   --language swift --out-dir ios/Generated

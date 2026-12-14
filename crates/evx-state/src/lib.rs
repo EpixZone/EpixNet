@@ -73,7 +73,7 @@ pub use canonical::{
 };
 pub use destination::{Destination, MockDestination};
 pub use jobs::{
-    occurrence_parts, JobRow, JobSpec, Slot, ABANDONED, DAILY_RUN_RETENTION_DAYS, MAX_JOBS,
+    occurrence_parts, JobRow, JobSpec, Slot, ABANDONED, DAILY_RUN_RETENTION_DAYS, INSPECTION_RECHECK, MAX_JOBS,
     MAX_JOB_CONCURRENCY, MAX_JOB_ID, OCCURRENCE_SEPARATOR, RETAINED_OCCURRENCES_PER_JOB,
     SECONDS_PER_DAY,
 };

@@ -56,20 +56,32 @@ it retries with a system-assigned port. This also applies to headless
 launches, since the simulator shares loopback with the Mac. The EVX test
 profile disables the inbound fileserver and dials a loopback peer.
 
-## Scheduled EVX jobs
+## Background sync, notifications and scheduled EVX jobs
 
-After you enable a signed schedule in the EVX console, leaving the app
-requests a network-connected background processing opportunity. iOS chooses
-when to deliver it. A wake can boot the node without opening a browser or
-wallet. The node checks for a responsive EpixNet peer before admission,
-finishes the eligible work, and releases the task. Failed connections leave
-the occurrence unclaimed for a later wake. Returning to the app or losing
-the OS allowance cancels the background opportunity.
+Tap the toolbar network icon and choose **Background sync** to open
+Config. Set the sync interval in minutes to check active xites. Zero
+turns periodic sync off and is the default.
 
-The toolbar network icon shows that the node is running. Tap it to opt in
-to an app icon badge during EVX background wakes. Only this switch asks
-for badge permission. Completion clears the badge, with a silent reset
-scheduled in case the app is terminated first.
+Approve alerts separately in each xite. In Epix Mail, open **Settings**,
+turn on **Background alerts on this device**, then confirm in EpixNet.
+Allow notifications when iOS asks. If you previously declined, allow
+them for EpixNet in iOS Settings.
+
+An increase in another approved xite’s dashboard count and new unread
+mail can share one alert. Alerts omit xite names, senders and message
+content. Tap an alert to open EpixNet. See [per-xite consent and the
+notification API](../docs/evx-mobile.md#background-alerts) for details.
+
+Periodic sync and signed schedules enabled in the EVX console share a
+network-connected background task. iOS decides when it runs. A wake can
+boot the node without opening the browser or wallet. EVX checks for a
+responsive peer before claiming a scheduled job. The app releases the
+task after the work finishes. Returning to the app or losing the OS
+allowance cancels the wake.
+
+The network panel also offers a separate app icon badge during background
+work. Completion clears the badge, with a silent reset scheduled in case
+the app is terminated first.
 
 ## Test EVX on iOS
 

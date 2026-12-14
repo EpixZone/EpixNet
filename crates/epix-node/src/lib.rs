@@ -6,6 +6,8 @@
 //! node owns everything else (peer discovery, cloning, the UI server, the
 //! background runtime loops, and - when enabled - in-process Tor).
 
+pub mod mobile_sync;
+
 use epix_core::{Address, PeerAddr};
 use epix_transport::{TcpTransport, Transport};
 use epix_ui::{UiServer, XiteEntry};
