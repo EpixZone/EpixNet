@@ -290,9 +290,6 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     // (`config_bool("channel_encrypt_at_rest", false)`) so the UI never advertises
     // a state the node does not actually use.
     ("Channels", "channel_encrypt_at_rest", "Encrypt the private channel index at rest", "false", "bool"),
-    // Test/dev only: run mail on the INSECURE FakeEngine when no secure engine
-    // is compiled in. Never enable for real mail — it provides no confidentiality.
-    ("Channels", "channel_allow_insecure_engine", "DEV: allow the insecure test channel engine", "false", "bool"),
 ];
 
 /// True for schema entries that aren't stored config keys (action buttons, the

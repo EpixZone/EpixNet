@@ -13,10 +13,8 @@
 //! capability registry so its commands can retrieve it.
 //!
 //! ## Engine
-//! By default this runs the real X3DH + Double Ratchet engine
-//! (`epix_pairwise_engine::PairwiseEngine`). Setting `channel_allow_insecure_engine` swaps in
-//! the deliberately-insecure [`epix_envelope::FakeEngine`] (NO confidentiality —
-//! for pipeline testing only).
+//! The plugin runs `epix_pairwise_engine::PairwiseEngine`: a hybrid handshake
+//! (X25519 with ML-KEM-1024) and a Double Ratchet. There is no other engine.
 
 mod sent_history;
 
@@ -737,6 +735,52 @@ pub(crate) fn ensure_identity_bundle(
             .map_err(db_err)?;
     }
     Ok(bundle)
+}
+
+/// Bundles for tests: a device that has published its first generation.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use epix_envelope::{Engine, IdentitySecret};
+    use epix_pairwise_engine::PairwiseEngine;
+    use serde_json::{json, Value};
+
+    /// The signed version 4 bundle of a device with this seed, under `xid`,
+    /// with the linked auth key given. Returns the bundle and the prekey it
+    /// publishes.
+    pub(crate) fn signed_bundle_with_key(
+        seed: [u8; 32],
+        xid: &str,
+        auth_key: &str,
+        pk_idx: u32,
+    ) -> (Value, epix_envelope::HeldPrekey, i64) {
+        let engine = PairwiseEngine;
+        let id = IdentitySecret::new(seed);
+        let exp = super::week_of_ms(super::now_ms()) + super::PREKEY_LIFETIME_WEEKS;
+        let random: [u8; 32] = super::random_bytes().unwrap();
+        let secret = engine.new_prekey(&id, &random, pk_idx);
+        let mut inst = [0u8; 16];
+        inst.copy_from_slice(&seed[..16]);
+        let mut bundle = engine.build_bundle(&id, xid, &secret, pk_idx, exp, &inst);
+        bundle["auth"] = json!(epix_crypt::privatekey_to_address(auth_key).unwrap());
+        let payload = engine.bundle_auth_payload(&bundle).unwrap();
+        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, auth_key).unwrap());
+        assert!(engine.verify_bundle(&bundle));
+        let hash = engine.bundle_info(&bundle).unwrap().hash;
+        (
+            bundle,
+            epix_envelope::HeldPrekey {
+                pk_idx,
+                secret,
+                bundle_hash: hash,
+            },
+            exp,
+        )
+    }
+
+    /// [`signed_bundle_with_key`] under a fresh auth key.
+    pub(crate) fn signed_bundle(seed: [u8; 32], xid: &str) -> Value {
+        signed_bundle_with_key(seed, xid, &epix_crypt::new_seed(), 1).0
+    }
 }
 
 fn ensure_local_sender_active(
@@ -4113,7 +4157,7 @@ mod multi_device_tests {
         device_bundle_file, ensure_local_sender_active, normalized_recipients,
         refine_device_bundles, unique_destination_devices,
     };
-    use epix_envelope::{Engine, FakeEngine, IdentitySecret, SLOTS};
+    use epix_envelope::{Engine, SLOTS};
     use serde_json::{json, Value};
 
     #[test]
@@ -4169,12 +4213,10 @@ mod multi_device_tests {
 
     #[test]
     fn conflicting_device_key_is_rejected_across_slot_boundary() {
-        let engine = FakeEngine;
+        let engine = epix_pairwise_engine::PairwiseEngine;
         let mut alice = Vec::new();
         for i in 0..SLOTS {
-            alice.push(
-                engine.publish_bundle(&IdentitySecret::new([(i + 1) as u8; 32]), "alice.epix"),
-            );
+            alice.push(super::test_support::signed_bundle([(i + 1) as u8; 32], "alice.epix"));
         }
         let mut copied = alice[0].clone();
         copied["xid"] = json!("mallory.epix");
@@ -4218,12 +4260,8 @@ mod multi_device_tests {
 
     #[test]
     fn valid_signature_does_not_make_a_noncanonical_bundle_name_acceptable() {
-        let auth_key = epix_crypt::new_seed();
-        let mut bundle = epix_pairwise_engine::keys::build_bundle(&[3u8; 32], "alice");
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&auth_key).unwrap());
-        let payload = epix_pairwise_engine::keys::bundle_auth_payload(&bundle).unwrap();
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &auth_key).unwrap());
-        assert!(epix_pairwise_engine::keys::verify_bundle(&bundle));
+        let bundle = super::test_support::signed_bundle([3u8; 32], "alice");
+        assert!(epix_pairwise_engine::PairwiseEngine.verify_bundle(&bundle));
         assert!(!bundle_xid_matches_directory(&bundle, "alice.epix"));
     }
 
@@ -4293,15 +4331,12 @@ mod multi_device_tests {
         use epix_envelope::Engine;
         let key = epix_crypt::new_seed();
         let phone_auth = epix_crypt::privatekey_to_address(&key).unwrap();
-        let mut phone = engine.publish_bundle(&epix_envelope::IdentitySecret::new([6; 32]), name);
-        phone["auth"] = json!(phone_auth);
-        let payload = epix_pairwise_engine::keys::bundle_auth_payload(&phone).unwrap();
-        phone["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        let phone = super::test_support::signed_bundle_with_key([6; 32], name, &key, 1).0;
         assert!(engine.verify_bundle(&phone));
-        let devices = vec![phone.clone(), json!({"v": 3, "auth": phone_auth})];
+        let devices = vec![phone.clone(), json!({"v": 4, "auth": phone_auth})];
         let mut request = super::ChannelSendRequest {
             recipients: vec!["bob.epix".into()], subject: String::new(), body: String::new(),
-            app: DEFAULT_APP.into(), conv_hint: None,
+            app: super::DEFAULT_APP.into(), conv_hint: None,
         };
         assert!(super::extend_send_to_siblings(&request, &sender));
         request.recipients.push(name.into());
@@ -4324,7 +4359,6 @@ mod multi_device_tests {
             height: 4,
             digest: [7; 32],
         });
-        assert!(siblings(&epix_envelope::FakeEngine, &snapshot).is_empty());
         assert_eq!(siblings(&engine, &snapshot), vec![phone]);
         snapshot.identities.push(auth(&phone_auth, Revoked));
         assert!(siblings(&engine, &snapshot).is_empty());
@@ -4469,7 +4503,7 @@ mod multi_device_tests {
             })
             .unwrap();
         let pending = db.pending_outbound(1).unwrap().remove(0);
-        let channel = super::ChannelState::for_test(db.clone(), Arc::new(FakeEngine), XITE.into());
+        let channel = super::ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), XITE.into());
 
         let paused_delivery = channel.delivery_lock.lock().await;
         let staging = tokio::time::timeout(
@@ -4611,7 +4645,7 @@ mod multi_device_tests {
             .reschedule_outbound(outbox_id, super::now_ms())
             .unwrap();
         let retried = reopened.pending_outbound(1).unwrap().remove(0);
-        let restarted_channel = super::ChannelState::for_test(reopened, Arc::new(FakeEngine), XITE.into());
+        let restarted_channel = super::ChannelState::for_test(reopened, Arc::new(epix_pairwise_engine::PairwiseEngine), XITE.into());
         let retry_error = super::append_outbound(&state, &restarted_channel, &retried)
             .await
             .unwrap_err();
@@ -4675,7 +4709,6 @@ mod multi_device_tests {
 mod feed_row_tests {
     use super::{ChannelFeedSource, ChannelState, EPIX_MAIL_XITE};
     use epix_channel::ChannelDb;
-    use epix_envelope::FakeEngine;
     use epix_ui::local_feed::LocalFeedSource as _;
     use std::sync::Arc;
 
@@ -4687,7 +4720,7 @@ mod feed_row_tests {
         let db = Arc::new(ChannelDb::memory().unwrap());
         let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
         db.insert_sent(idn, "cv1", Some("b.epix"), &[], "a.epix", "hi", "body", 10).unwrap();
-        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(FakeEngine), "epix1hub".into()));
+        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into()));
         let source = ChannelFeedSource {
             db: db.clone(),
             ms,
@@ -4711,7 +4744,7 @@ mod feed_row_tests {
         let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
         let members = ["a.epix".to_string(), "b.epix".to_string(), "c.epix".to_string()];
         db.insert_sent(idn, "cv1", None, &members, "a.epix", "hi", "body", 10).unwrap();
-        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(FakeEngine), "epix1hub".into()));
+        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into()));
         let source = |snippets| ChannelFeedSource {
             db: db.clone(),
             ms: ms.clone(),
@@ -4750,7 +4783,7 @@ mod feed_row_tests {
         unread(first, "cv2", 20);
         unread(second, "cv2", 20);
         unread(other, "cv3", 30);
-        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(FakeEngine), "epix1hub".into()));
+        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into()));
         let source = ChannelFeedSource {
             db: db.clone(),
             ms,
@@ -4873,13 +4906,12 @@ mod client_xite_tests {
     async fn a_gateway_pushes_no_channel_events_to_pages() {
         use super::{deliver_channel_event, ChannelState};
         use epix_channel::ChannelDb;
-        use epix_envelope::FakeEngine;
         use serde_json::json;
         use std::sync::Arc;
 
         let state = epix_ui::state::AppState::new("test");
         let db = Arc::new(ChannelDb::memory().unwrap());
-        let ms = ChannelState::for_test(db, Arc::new(FakeEngine), "epix1hub".into());
+        let ms = ChannelState::for_test(db, Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into());
         let mut events = state.subscribe_events();
         let channel_events = |events: &mut tokio::sync::broadcast::Receiver<epix_ui::state::UiEvent>| {
             std::iter::from_fn(|| events.try_recv().ok())
@@ -5004,7 +5036,7 @@ mod hardening_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = epix_ui::state::AppState::with_data_dir("hardening", dir.path());
         let db = Arc::new(ChannelDb::memory().unwrap());
-        let ms = Arc::new(ChannelState::new(db, Arc::new(PairwiseEngine), "epix1hub".into(), Vec::new()));
+        let ms = Arc::new(ChannelState::for_test(db, Arc::new(PairwiseEngine), "epix1hub".into()));
         for _ in 0..50 {
             rescan_coalesced(&state, &ms).await.unwrap();
         }
@@ -5013,8 +5045,10 @@ mod hardening_tests {
         eprintln!("50 new sessions in a burst -> {rescans} full pool rescans");
         assert_eq!(rescans, 2, "one rescan at once, one coalesced");
     }
-    use epix_channel::ChannelDb;
-    use epix_envelope::{prepare_multi_with_origin, Dest, Engine, IdentitySecret, MailOrigin};
+    use epix_channel::{ChannelDb, IdentityDb};
+    use epix_envelope::{
+        prepare_send, Dest, Engine, IdentitySecret, LocalIdentity, MailOrigin, SendRequest,
+    };
     use epix_pairwise_engine::PairwiseEngine;
     use serde_json::Value;
 
@@ -5034,54 +5068,60 @@ mod hardening_tests {
     #[test]
     fn forged_sent_copy_does_not_arm_the_retry_loop() {
         let engine = PairwiseEngine;
-        let now = 1_780_000_000_000i64;
-        let rule = epix_content::pool::PoolRule {
-            dir: "pool".into(),
-            class: epix_content::pool::POOL_RECORD_FORMAT.into(),
-            channel: String::new(),
-            since_week: 0,
-            fanout: 16,
-            pow_bits: 4,
-            pad_buckets: vec![8192, 32768],
-            max_record_bytes: 60000,
-            max_shard_bytes: 6_000_000,
-            newest_first: true,
-            rln_required: false,
-            retention_weeks: 0,
-        };
+        let now = super::now_ms();
+        let channel = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let rule = epix_content::pool::PoolRule::parse(&serde_json::json!({
+            "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16, "pow_bits": 4,
+            "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
+            "max_shard_bytes": 6000000
+        }))
+        .unwrap()
+        .bound_to(&channel)
+        .unwrap();
 
         // The victim: one local identity whose own device key is confirmed.
         let victim = random_identity();
-        let victim_bundle = engine.publish_bundle(&victim, "victim.epix");
-        let victim_ik = hex::encode(engine.bundle_info(&victim_bundle).map(|info| info.ik).unwrap());
+        let (victim_bundle, victim_prekey, victim_exp) = super::test_support::signed_bundle_with_key(
+            victim.seed,
+            "victim.epix",
+            &epix_crypt::new_seed(),
+            1,
+        );
+        let victim_ik = hex::encode(engine.bundle_info(&victim_bundle).unwrap().ik);
         let victim_db = ChannelDb::memory().unwrap();
+        let victim_identity_db = IdentityDb::memory().unwrap();
         let victim_id = victim_db.upsert_identity("victim.epix", "epix1victim", 0, None).unwrap();
 
         // The attacker: a throwaway seed and its own scratch store. It names
         // the victim's xID as "my_xid", so the victim's slot becomes a
         // sent-copy slot.
         let attacker = random_identity();
+        let attacker_bundle = super::test_support::signed_bundle(attacker.seed, "victim.epix");
         let attacker_db = ChannelDb::memory().unwrap();
         let attacker_id = attacker_db.upsert_identity("victim.epix", "epix1attacker", 0, None).unwrap();
         let origin = MailOrigin { source_id: hex::encode([0x42u8; 32]), sent_ms: now };
-        let record: Value = prepare_multi_with_origin(
+        let members = vec!["victim.epix".to_string(), "bob.epix".to_string()];
+        let dests = [Dest::open(&engine, &victim_bundle).unwrap()];
+        let record: Value = prepare_send(
             &attacker_db,
             &engine,
-            attacker_id,
-            &attacker,
-            "victim.epix",
-            &["victim.epix".into(), "bob.epix".into()],
-            &[Dest { bundle: victim_bundle.clone() }],
-            [9u8; 16],
-            "forged",
-            "forged sent copy",
-            "mail",
-            now,
-            now,
-            &rule,
-            false,
-            Some(&origin),
-            None,
+            &SendRequest {
+                identity_id: attacker_id,
+                id_secret: &attacker,
+                my_xid: "victim.epix",
+                my_inst: &[7u8; 16],
+                members: &members,
+                dests: &dests,
+                conv_id: [9u8; 16],
+                subject: "forged",
+                body: "forged sent copy",
+                now_ms: now,
+                next_attempt_ms: now,
+                rule: &rule,
+                record_own: false,
+                mail_origin: Some(&origin),
+                rln_prover: None,
+            },
         )
         .unwrap()
         .commit
@@ -5090,26 +5130,45 @@ mod hardening_tests {
         // The victim's view of the network: its own published, confirmed
         // bundle, and nothing for the attacker's key.
         let mut bundles = PublishedBundles::default();
-        bundles.active.insert("victim.epix".into(), vec![victim_bundle]);
+        bundles.active.insert("victim.epix".into(), vec![victim_bundle.clone()]);
         bundles.confirmed_keys.insert(("victim.epix".into(), victim_ik));
-        let identities = vec![(victim_id, victim, "victim.epix".to_string())];
-        for pass in 0..3 {
-            let (events, progress) = process_batch_blocking(
+        let identities = vec![LocalIdentity::new(
+            &engine,
+            victim_id,
+            IdentitySecret::new(victim.seed),
+            "victim.epix",
+            &[(victim_prekey, victim_exp)],
+        )];
+        let run = |bundles: &PublishedBundles| {
+            process_batch_blocking(
                 &victim_db,
+                &victim_identity_db,
                 &engine,
                 &identities,
+                &channel,
                 std::slice::from_ref(&record),
                 now + 1000,
-                &bundles,
+                bundles,
                 &Default::default(),
             )
-            .unwrap();
+            .unwrap()
+        };
+        for pass in 0..3 {
+            let (events, progress) = run(&bundles);
             assert!(events.is_empty(), "pass {pass}: the forgery was indexed");
             assert!(
                 !progress.deferred_sent_copy,
                 "pass {pass}: a forged sent copy keeps the full-pool retry loop armed"
             );
         }
+
+        // The control: the same record does reach the sent-copy rule. Once
+        // the attacker's key is published under the victim's name (a sibling
+        // whose chain status is still unknown), the record waits for it.
+        bundles.active.insert("victim.epix".into(), vec![victim_bundle, attacker_bundle]);
+        let (events, progress) = run(&bundles);
+        assert!(events.is_empty());
+        assert!(progress.deferred_sent_copy, "the slot opens and is held for the sibling check");
     }
 
     /// `mail` is the Mail inbox's own app, so a `Channels:mail`
