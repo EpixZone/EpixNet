@@ -58,11 +58,15 @@ use epix_ui::AppState;
 use evx_activation::{ActivationLoader, AuthenticationError, BoundProgram};
 use evx_api::{Capability, Grant, Limits, Status};
 use evx_declaration::{Declaration, DeclarationError};
-use evx_host::run_content_activation_with_admission;
+#[cfg(not(mobile_evx))]
+use evx_host::{run_content_activation_with_admission, ActivationOutcome};
+#[cfg(mobile_evx)]
+use crate::mobile_host::{ActivationOutcome, Broker, Config};
 use evx_state::{
     DurableState, Generations, Invocation, JobRow, JobSpec, RunRecord, Slot, XiteGrant,
     ALLOW_ONCE_TTL, MAX_MESSAGE,
 };
+#[cfg(not(mobile_evx))]
 use evx_supervisor::{Broker, Config, RunOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -695,11 +699,18 @@ pub(crate) struct Occurrence {
 pub(crate) enum Run {
     /// `evxRunOnce`: under the grant's `allow_run_once`, or by spending the
     /// token.
-    Once { token: Option<String> },
+    Once {
+        token: Option<String>,
+        #[cfg(mobile_evx)] epoch: u64,
+    },
     /// A job occurrence under the grant's `allow_background`. Boxed: the
     /// occurrence carries the job row and the invocation, many times the
     /// size of a token, and the enum travels into a spawned task.
-    Job { occurrence: Box<Occurrence>, trigger: Trigger },
+    Job {
+        occurrence: Box<Occurrence>,
+        trigger: Trigger,
+        #[cfg(mobile_evx)] epoch: u64,
+    },
 }
 
 /// The authority [`EvxService::execute`] established for one run, handed
@@ -708,6 +719,8 @@ pub(crate) enum Run {
 /// and the capabilities, profiles and limits the broker enforces.
 #[derive(Clone)]
 struct Admitted {
+    #[cfg(mobile_evx)]
+    epoch: u64,
     authority: Authority,
     generation: u64,
     revocations: u64,
@@ -717,6 +730,7 @@ struct Admitted {
 }
 
 struct ExecutionContext<'a> {
+    #[cfg(mobile_evx)] epoch: u64,
     occurrence: Option<&'a Occurrence>,
     plugin_interrupted: Arc<AtomicBool>,
     plugin_changes: tokio::sync::watch::Receiver<()>,
@@ -750,8 +764,11 @@ pub struct EvxService {
     /// Keeps an in-memory node's throwaway state directory alive.
     _scratch: Option<tempfile::TempDir>,
     /// The worker binary, when one was found at start.
+    #[cfg(not(mobile_evx))]
     worker: Option<PathBuf>,
+    #[cfg(not(mobile_evx))]
     direct_lifecycle: Option<Arc<evx_supervisor::direct_lifecycle::DirectLifecycle>>,
+    #[cfg(not(mobile_evx))]
     direct_unavailable: Option<String>,
     /// The pinned and staged worker image under `<root>/windows`, or why
     /// there is none. Built once with the service so the pinned image stays
@@ -784,6 +801,10 @@ pub struct EvxService {
     /// The scheduler's wake handle and counters; the task itself is spawned
     /// by the plugin.
     pub(crate) scheduler: Scheduler,
+    #[cfg(mobile_evx)]
+    pub(crate) mobile: crate::mobile::Window,
+    #[cfg(mobile_evx)]
+    interpreter: Mutex<()>,
     #[cfg(test)]
     before_limits_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -847,10 +868,19 @@ impl EvxService {
         if apple_binding.is_none() && root.file_name().is_some_and(|name| name == "evx-apple-development") {
             return Err("reserved Apple development state root cannot use direct execution".into());
         }
+        #[cfg(not(mobile_evx))]
         let (direct_lifecycle, direct_unavailable) = if apple_binding.is_none() {
             crate::backend_binding::direct_lifecycle(&root)
         } else { (None, None) };
+        #[cfg(not(mobile_evx))]
         crate::backend_binding::bind(&root, apple_binding.unwrap_or(crate::backend_binding::DIRECT), apple_binding.is_none())?;
+        #[cfg(mobile_evx)]
+        {
+            if worker.is_some() || apple_binding.is_some() {
+                return Err("mobile EVX cannot select a desktop worker".into());
+            }
+            crate::backend_binding::bind(&root, crate::mobile_host::BINDING, false)?;
+        }
         for dir in [root.clone(), root.join("workspaces"), root.join("checkpoints")] {
             std::fs::create_dir_all(&dir).map_err(|error| format!("EVX directory {}: {error}", dir.display()))?;
         }
@@ -859,6 +889,7 @@ impl EvxService {
         // A pinned path that is not a regular file is no worker either, and
         // it never falls back to the default: the caller pinned it so that
         // nothing else would run.
+        #[cfg(not(mobile_evx))]
         let worker = if apple_binding.is_some() { None } else { match worker {
             Some(path) => path.is_file().then_some(path),
             None => default_worker_binary(),
@@ -875,8 +906,11 @@ impl EvxService {
             state,
             root,
             _scratch: scratch,
+            #[cfg(not(mobile_evx))]
             worker,
+            #[cfg(not(mobile_evx))]
             direct_lifecycle,
+            #[cfg(not(mobile_evx))]
             direct_unavailable,
             #[cfg(windows)]
             windows_backend,
@@ -891,6 +925,10 @@ impl EvxService {
             revocations: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
             scheduler: Scheduler::default(),
+            #[cfg(mobile_evx)]
+            mobile: crate::mobile::Window::default(),
+            #[cfg(mobile_evx)]
+            interpreter: Mutex::new(()),
             #[cfg(test)]
             before_limits_write: Mutex::new(None),
             #[cfg(test)]
@@ -958,6 +996,7 @@ impl EvxService {
     /// The worker binary when this host can execute, or why it cannot.
     /// The capability probe is read-only. Every child must still install its
     /// sandbox before it reads input; this is never an unconfined fallback.
+    #[cfg(not(mobile_evx))]
     pub fn execution(&self) -> Result<&Path, String> {
         self.direct_context()?.validate().map_err(|error| error.to_string())?;
         evx_supervisor::confinement_available().map_err(|_| UNSUPPORTED_HOST.to_string())?;
@@ -968,6 +1007,7 @@ impl EvxService {
         self.worker.as_deref().ok_or_else(|| UNSUPPORTED_HOST.to_string())
     }
 
+    #[cfg(not(mobile_evx))]
     fn direct_context(&self) -> Result<&Arc<evx_supervisor::direct_lifecycle::DirectLifecycle>, String> {
         self.direct_lifecycle.as_ref().ok_or_else(|| self.direct_unavailable.clone()
             .unwrap_or_else(|| "direct execution is not configured".into()))
@@ -975,6 +1015,7 @@ impl EvxService {
 
     /// Whether the explicitly selected backend can accept execution. This
     /// read-only check never allocates a slot or opens a workspace session.
+    #[cfg(not(mobile_evx))]
     pub fn execution_ready(&self) -> Result<(), String> {
         #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
         if self.apple.is_some() {
@@ -983,6 +1024,7 @@ impl EvxService {
         self.execution().map(|_| ())
     }
 
+    #[cfg(not(mobile_evx))]
     fn prepare_backend(&self, xite: &str, grant: Grant, limits: Limits, allocate: bool) -> Result<Option<(Arc<Broker>, Config)>, String> {
         #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
         if let Some(apple) = &self.apple { return apple.prepare(xite, grant, limits, allocate); }
@@ -1017,6 +1059,18 @@ impl EvxService {
         config.direct_lifecycle = Some(direct_scope);
         broker.check_backend(&config).map_err(|error| error.to_string())?;
         Ok(Some((broker, config)))
+    }
+
+    /// The mobile backend is built in. The signed declaration and operator
+    /// grant are checked separately at each admission.
+    #[cfg(mobile_evx)]
+    pub fn execution_ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(mobile_evx)]
+    fn prepare_backend(&self, xite: &str, grant: Grant, limits: Limits, allocate: bool) -> Result<Option<(Arc<Broker>, Config)>, String> {
+        crate::mobile_host::prepare(&self.workspace_dir(xite), grant, limits, allocate)
     }
 
     /// The stored grant as the `/list` panel reads it (`enabled`,
@@ -1061,6 +1115,10 @@ impl EvxService {
         let mut unbound = BTreeMap::new();
         for id in declaration.programs.keys() {
             match evx_declaration::bind(&declaration, id, &content) {
+                #[cfg(mobile_evx)]
+                Ok(program) if program.entry.size > evx_mobile::MAX_BINARY as u64 => {
+                    unbound.insert(id.clone(), "mobile Wasm binary exceeds 64 KiB".into());
+                }
                 Ok(program) => {
                     bound.insert(id.clone(), program);
                 }
@@ -1648,7 +1706,13 @@ impl EvxService {
         program: &str,
         token: Option<&str>,
     ) -> Result<Value, String> {
-        self.execute(app, xite, program, Run::Once { token: token.map(str::to_string) }).await
+        #[cfg(mobile_evx)]
+        let epoch = self.mobile.epoch();
+        #[cfg(mobile_evx)]
+        if !self.mobile.foreground() {
+            return Err("manual EVX execution requires the foreground".into());
+        }
+        self.execute(app, xite, program, Run::Once { token: token.map(str::to_string), #[cfg(mobile_evx)] epoch }).await
     }
 
     /// Run `job` of `xite` now (`evxRunJob`) as the occurrence of its
@@ -1662,6 +1726,12 @@ impl EvxService {
     /// spent: it bounds what the node starts by itself.
     pub async fn run_job(self: &Arc<Self>, app: &Arc<AppState>, xite: &str, job: &str) -> Result<Value, String> {
         xite_id(xite)?;
+        #[cfg(mobile_evx)]
+        let epoch = self.mobile.epoch();
+        #[cfg(mobile_evx)]
+        if !self.mobile.foreground() {
+            return Err("manual EVX execution requires the foreground".into());
+        }
         job_id(job)?;
         // Registration first, so a job of a freshly re-signed declaration
         // is claimed under its current digest.
@@ -1711,7 +1781,7 @@ impl EvxService {
         let program = row.program.clone();
         let occurrence = Box::new(Occurrence { invocation, row, slot });
         let result = self
-            .execute(app, xite, &program, Run::Job { occurrence, trigger: Trigger::ManualJob })
+            .execute(app, xite, &program, Run::Job { occurrence, trigger: Trigger::ManualJob, #[cfg(mobile_evx)] epoch })
             .await;
         self.wake();
         let mut payload = result?;
@@ -1791,17 +1861,19 @@ impl EvxService {
         // not by a worker result or an unrelated plugin notification.
         let plugin_interrupted = Arc::new(AtomicBool::new(false));
         match run {
-            Run::Once { token } => {
+            Run::Once { token, #[cfg(mobile_evx)] epoch } => {
                 let executed = self
                     .execute_inner(app, xite, program, Trigger::Once, token.as_deref(), ExecutionContext {
+                        #[cfg(mobile_evx)] epoch,
                         occurrence: None, plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
                     })
                     .await?;
                 Ok(executed.payload)
             }
-            Run::Job { occurrence, trigger } => {
+            Run::Job { occurrence, trigger, #[cfg(mobile_evx)] epoch } => {
                 let executed = self
                     .execute_inner(app, xite, program, trigger, None, ExecutionContext {
+                        #[cfg(mobile_evx)] epoch,
                         occurrence: Some(&occurrence), plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
                     })
                     .await;
@@ -1865,7 +1937,13 @@ impl EvxService {
         token: Option<&str>,
         context: ExecutionContext<'_>,
     ) -> Result<Executed, String> {
-        let ExecutionContext { occurrence, plugin_interrupted, plugin_changes, lease } = context;
+        let ExecutionContext { occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
+        // A new opportunity cannot authorize a run queued in an expired one.
+        #[cfg(mobile_evx)]
+        if !self.mobile.valid(epoch) || (trigger != Trigger::Job && !self.mobile.foreground()) {
+            plugin_interrupted.store(true, Ordering::Release);
+            return Err("mobile EVX execution window expired".into());
+        }
         self.execution_ready()?;
         xite_id(xite)?;
         evx_api::validate_identifier(program).map_err(|denied| format!("invalid program: {denied}"))?;
@@ -1978,7 +2056,10 @@ impl EvxService {
         let invocation = occurrence.map(|occurrence| occurrence.invocation.clone());
         let started = now;
         let started_instant = std::time::Instant::now();
-        let admitted = Admitted { authority, generation, revocations, capabilities, profiles, limits };
+        let admitted = Admitted {
+            #[cfg(mobile_evx)] epoch,
+            authority, generation, revocations, capabilities, profiles, limits,
+        };
         let guest_authority = admitted.clone();
         let guest_changes = plugin_changes.clone();
         let guest_interrupted = Arc::clone(&plugin_interrupted);
@@ -2003,7 +2084,14 @@ impl EvxService {
             // shares the original invocation's remaining wall-clock budget.
             let wall = admitted.limits.wall_seconds.min(declared.limits.wall_seconds);
             let deadline = started_instant + std::time::Duration::from_secs_f64(wall);
+            #[cfg(mobile_evx)]
+            let deadline = self.mobile.deadline(deadline);
             let authorized = move || {
+                #[cfg(mobile_evx)]
+                if !service.mobile.valid(admitted.epoch) {
+                    plugin_interrupted.store(true, Ordering::Release);
+                    return Err("EVX background allowance expired".into());
+                }
                 let _policy = service.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
                 if service.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true) {
                     plugin_interrupted.store(true, Ordering::Release);
@@ -2332,8 +2420,10 @@ impl EvxService {
         bound: BoundProgram,
         files: BTreeMap<String, Vec<u8>>,
         policy: BlockingPolicy<'_>,
-    ) -> Result<(evx_host::ActivationOutcome, Result<(), String>), String> {
+    ) -> Result<(ActivationOutcome, Result<(), String>), String> {
         let BlockingPolicy { admitted, invocation, plugin_changes, plugin_interrupted } = policy;
+        #[cfg(mobile_evx)]
+        let _interpreter = self.interpreter.try_lock().map_err(|_| "mobile EVX is busy")?;
         let checkpoints = self.root.join("checkpoints");
         let floor = checkpoint::load(&checkpoints, xite)?;
         let loader_grant = evx_activation::XiteGrant::for_root_address(
@@ -2393,6 +2483,11 @@ impl EvxService {
                 plugin_interrupted.store(true, Ordering::Release);
                 return Err(AuthenticationError::new("plugin configuration changed before admission"));
             }
+            #[cfg(mobile_evx)]
+            if !self.mobile.valid(admitted.epoch) {
+                plugin_interrupted.store(true, Ordering::Release);
+                return Err(AuthenticationError::new("mobile execution expired before admission"));
+            }
             persisted = checkpoint::admit(&checkpoints, xite, &floor, candidate);
             persisted.clone().map_err(AuthenticationError::new)?;
             if let Some(invocation) = invocation {
@@ -2401,6 +2496,7 @@ impl EvxService {
             }
             Ok(())
         };
+        #[cfg(not(mobile_evx))]
         let outcome = run_content_activation_with_admission(
             &config,
             &mut loader,
@@ -2410,6 +2506,11 @@ impl EvxService {
             &broker,
             RunOptions { accepts_tracker_refresh: true, ..RunOptions::default() },
             &mut persist,
+        );
+        #[cfg(mobile_evx)]
+        let outcome = crate::mobile_host::activate(
+            &config, &mut loader, &content, &bound, &mut read, &broker, &mut persist,
+            || self.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true) || !self.mobile.valid(admitted.epoch),
         );
         #[cfg(test)]
         if let Some(hook) = self.before_run_classification.lock().unwrap().take() {
@@ -2643,6 +2744,7 @@ pub(crate) fn run_json(run: &RunRecord) -> Value {
 fn host_json(execution: Result<(), String>) -> Value {
     json!({
         "execution": execution.is_ok(),
+        "mobile_interpreter": cfg!(mobile_evx),
         "reason": execution.err(),
         "ceiling": limits_json(Some(&HOST_CEILING)),
         "background": {
@@ -2652,7 +2754,7 @@ fn host_json(execution: Result<(), String>) -> Value {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(mobile_evx)))]
 mod tests {
     use super::*;
 
@@ -2933,6 +3035,7 @@ mod tests {
         }));
         let interrupted = AtomicBool::new(false);
         let admitted = Admitted {
+            #[cfg(mobile_evx)] epoch: 0,
             authority: Authority::Scheduled,
             generation: generations.generation,
             revocations: 0,

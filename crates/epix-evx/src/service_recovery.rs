@@ -75,6 +75,7 @@ impl EvxService {
         if cancelled() {
             return Err("workspace recovery cancelled by host policy".into());
         }
+        #[cfg(not(mobile_evx))]
         evx_supervisor::process::child_admission_status().map_err(|error| error.to_string())?;
         if let Some(job) = resume_job {
             if !self
@@ -132,12 +133,15 @@ impl EvxService {
             return Err("workspace recovery cancelled by host policy".into());
         }
         let count = if let Some(broker) = &broker {
-            evx_supervisor::reconcile_workspace_cancellable(
+            #[cfg(mobile_evx)]
+            let result = crate::mobile_host::reconcile(config.as_ref().expect("prepared workspace"), broker, &cancelled);
+            #[cfg(not(mobile_evx))]
+            let result = evx_supervisor::reconcile_workspace_cancellable(
                 config.as_ref().expect("prepared broker has config"),
                 broker,
                 &cancelled,
-            )
-            .map_err(|error| format!("workspace recovery: {error}"))?
+            );
+            result.map_err(|error| format!("workspace recovery: {error}"))?
         } else {
             0
         };
@@ -153,6 +157,7 @@ impl EvxService {
         {
             return Err("workspace recovery cancelled by host policy".into());
         }
+        #[cfg(not(mobile_evx))]
         evx_supervisor::process::child_admission_status().map_err(|error| error.to_string())?;
         if let Some(job) = resume_job {
             self.state

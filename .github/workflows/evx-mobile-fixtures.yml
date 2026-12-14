@@ -7,6 +7,9 @@ on:
       - 'packaging/android/evx-fixture/**'
       - 'packaging/android/evx-runtime/**'
       - 'crates/evx-android/**'
+      - 'crates/evx-mobile/**'
+      - 'crates/evx-api/**'
+      - 'crates/evx-validation/**'
       - 'crates/evx-runtime/**'
       - 'Cargo.lock'
       - 'packaging/ios/evx-fixture/**'
@@ -16,6 +19,9 @@ on:
       - 'packaging/android/evx-fixture/**'
       - 'packaging/android/evx-runtime/**'
       - 'crates/evx-android/**'
+      - 'crates/evx-mobile/**'
+      - 'crates/evx-api/**'
+      - 'crates/evx-validation/**'
       - 'crates/evx-runtime/**'
       - 'Cargo.lock'
       - 'packaging/ios/evx-fixture/**'
@@ -49,6 +55,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint the mobile interpreter and shared validator
+        run: cargo clippy -p evx-mobile -p evx-validation --all-targets --locked -- -D warnings
       - name: Fetch pinned official Android API jar
         run: python3 packaging/android/evx-fixture/fetch-api.py --output "$RUNNER_TEMP/evx-android-api"
       - name: Run real Wasm and JVM JNI tests, then typecheck Binder adapters

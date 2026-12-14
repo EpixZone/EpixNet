@@ -1,6 +1,9 @@
 # Android EVX isolation fixture
 
-Product EVX remains disabled on Android. The standalone fixture in
+The Android app uses the [opt-in mobile interpreter](evx-mobile.md).
+This document covers separate experiments with process isolation.
+
+The standalone fixture in
 `packaging/android/evx-fixture` implements a fixed game calculation through an
 Android isolated service. It loads no Wasm, native library, downloaded code,
 wallet or xite data. It does not change the production Android application.
@@ -50,7 +53,7 @@ tools and a device/emulator are absent. SDK provenance is recorded in
 jar were kept only in temporary task storage; global SDK/JDK settings were not
 changed. No private app data or account was accessed.
 
-## Gates before product integration
+## Gates for the isolated-service backend
 
 1. Build and sign the standalone fixture with Android build tools. On a
    disposable device or emulator, verify the actual isolated UID, one-shot
@@ -71,8 +74,8 @@ changed. No private app data or account was accessed.
    30-minute timer or an isolation boundary.
 
 The public Android APIs support a concrete separately isolated candidate.
-Native containment, budgets and lifecycle acceptance remain unproved here;
-there is no production backend, automatic state reset or in-process fallback.
+This fixture still needs native containment, budget and lifecycle tests.
+It has no automatic state reset or fallback to the app process.
 
 Sources: [service isolation](https://developer.android.com/guide/topics/manifest/service-element#isolated),
 [Context service binding](https://developer.android.com/reference/android/content/Context),
@@ -112,7 +115,7 @@ persists an exclusive host-private admission record before binding and keeps tha
 record even after a result, unbind or Binder-owner death. There is no reset API.
 Native descendant death, independent CPU/RSS limits, interrupted compilation,
 workspace/provenance helpers and the host's consent/activation state integration
-remain unfinished. The code cannot currently provide production Android EVX.
+remain unfinished. The app does not use this adapter.
 
 Verified on macOS: six real Pulley/Wasm tests, five actual JVM/JNI executions
 (including an EVX capability callback, exhausted fuel, callback exception,

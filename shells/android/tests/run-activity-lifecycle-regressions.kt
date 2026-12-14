@@ -223,6 +223,8 @@ internal class Shell(private val manager: ConnectivityManager?) : Activity() {
         private set
     var polls = 0
         private set
+    var alertChecks = 0
+        private set
     var holdTor = false
     val torResult = CompletableDeferred<Int>()
     val bootResult = CompletableDeferred<Unit>()
@@ -249,6 +251,10 @@ internal class Shell(private val manager: ConnectivityManager?) : Activity() {
     fun runOnUiThread(action: () -> Unit) { Scheduler.postMain(action) }
     fun refreshOfflineBanner() { check(Scheduler.lane == "MAIN"); refreshes++ }
     suspend fun torStatus(): Int? { polls++; return if (holdTor) torResult.await() else 1 }
+    private fun offerBackgroundNotifications(alertsOnly: Boolean = false) {
+        check(alertsOnly) { "periodic checks must only consider xite alerts" }
+        alertChecks++
+    }
     fun colorFor(status: Int) = status
     fun start() {
         watchConnectivity()
@@ -369,6 +375,7 @@ fun main() {
             verify(shell.node.calls == 1, "live offline-to-online transition wakes native node on IO")
             Scheduler.advanceBy(5_000)
             verify(shell.polls == 2 && shell.badgeUpdates == 2, "virtual five-second timer executes actual Tor poll loop")
+            verify(shell.alertChecks == 2, "each poll checks for xite alert opt-ins")
             shell.snapshotJobs()
             // Android may already have posted callbacks when unregistration
             // succeeds. They remain queued across destruction deliberately.
@@ -391,6 +398,7 @@ fun main() {
             shell.bootResult.complete(Unit)
             shell.lateReply()
             Scheduler.advanceBy(15_000)
+            verify(shell.alertChecks == 2, "a destroyed Activity stops checking for xite alert opt-ins")
             verify(shell.refreshes == refreshes && shell.node.calls == calls && shell.polls == polls,
                 "late callbacks and future polling ticks have no destroyed-Activity effects")
             verify(shell.bootTouches == 0 && shell.lateReplyCompletions == 0 && shell.replyCancellations == 2,
@@ -422,6 +430,7 @@ fun main() {
         held.onDestroy(); Scheduler.drain()
         verify(held.torResult.isActive, "Activity cancellation does not cancel external Tor result")
         held.torResult.complete(1); Scheduler.drain()
+        verify(held.alertChecks == 0, "a late Tor result cannot trigger an alert check after destruction")
         verify(held.badgeUpdates == 0 && held.liveJobs == 0, "late Tor result cannot paint a destroyed badge")
         val heldJoin = held.joinJobs(); Scheduler.drain()
         verify(heldJoin.isCompleted, "suspended Tor poll joins after destruction")

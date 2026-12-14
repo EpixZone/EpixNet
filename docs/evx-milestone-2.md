@@ -94,10 +94,10 @@ The existing `GrantPolicy`/`set_grant` stays for the checkpoint/outbox model;
 
 ### 4. `crates/epix-evx` (new): the node's EVX service and management API
 
-An `epix_plugin::Plugin` named `Evx`, registered in `epix-node` next to the
-others when the `evx` feature is enabled on macOS or Linux. Unsupported
-targets omit the plugin, including its management commands. Owns an
-`EvxService`:
+This milestone registered the `Evx` plugin in `epix-node` on macOS and
+Linux with the `evx` feature. Later builds also support
+[Windows](evx-windows-backend.md) and [iOS and Android](evx-mobile.md).
+The plugin owns an `EvxService`.
 
 - `DurableState` at `<data_root>/private/evx/state.sqlite`; workspaces at
   `<data_root>/private/evx/workspaces/<address>/`; both outside every served
@@ -106,7 +106,7 @@ targets omit the plugin, including its management commands. Owns an
   the `EVX_WORKER` environment variable. Execution requires a supported macOS
   or Linux confinement profile. On those targets, an unavailable worker or
   confinement profile makes runs report `unsupported host`; management
-  remains available. Windows and mobile products do not register the plugin.
+  remains available.
 - Reads the xite's root `content.json` BYTES with `XiteStorage::read_bounded`
   (never the decoded `AppState::content` value, which has already collapsed
   duplicate keys) and accepts it only when `epix_content::verify_signer`

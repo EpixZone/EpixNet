@@ -50,6 +50,12 @@ internal object EmbeddedNodeHost {
         resetConfig: Boolean = false,
     ): BootResult = coordinator.ensureStarted(request, retryOf, resetConfig)
 
+    suspend fun nativeHandle(): EpixNode = coordinator.nativeHandle()
+
+    /** A rescheduled job can retry a failed boot but never reset user settings. */
+    suspend fun ensureBackgroundStarted(request: StartupRequest): BootResult =
+        coordinator.ensureStarted(request, retryFailedBoot = true)
+
     /** Record the preference before dispatch; this write survives Activity destruction. */
     fun updateBrowserSettings(dataDir: String, torClearnet: Boolean) {
         browserSettings.update(dataDir, torClearnet)

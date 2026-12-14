@@ -14,6 +14,7 @@ mod merger_index;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;
 pub(crate) mod local_profile;
+pub(crate) mod mobile_notifications;
 pub mod native_radio;
 
 use epix_core::{Address, AttemptError, DeferredAttempt, PeerAddr};
@@ -4454,6 +4455,8 @@ pub struct AppState {
     /// Node config set via `configSet` (e.g. `language`). Persisted so it
     /// survives restarts.
     config: RwLock<serde_json::Map<String, Value>>,
+    // Separate from configSet and from user settings shared between devices.
+    mobile_notifications: RwLock<mobile_notifications::Preferences>,
     config_path: Option<PathBuf>,
     /// Effective values of [`CONFIG_RESTART_KEYS`] captured when boot finished
     /// applying them ([`Self::snapshot_boot_config`]). The Config page marks a
@@ -6168,6 +6171,7 @@ impl AppState {
             identity_events: tokio::sync::broadcast::channel(64).0,
             pending_link: std::sync::Mutex::new(None),
             config: RwLock::new(persist.config),
+            mobile_notifications: RwLock::new(mobile_notifications::load(persist.data_root.as_deref())),
             config_path: persist.config_path,
             boot_config: std::sync::Mutex::new(None),
             restart_command: std::sync::Mutex::new(None),
@@ -6944,6 +6948,15 @@ impl AppState {
     /// xite's per-user settings, and per-entry `xite`/`title`/`icon` metadata
     /// (icons from the xite's `notification_icons` in content.json).
     pub async fn notification_query(&self) -> Value {
+        self.notification_query_for(None).await
+    }
+
+    /// A background sample runs only eligible subscriptions and excludes
+    /// entries outside the same xite set from private, local sources.
+    pub async fn notification_query_for(
+        &self,
+        eligible: Option<&std::collections::HashSet<String>>,
+    ) -> Value {
         if self.config_get("notification_muted").await.and_then(|v| v.as_bool()).unwrap_or(false) {
             return json!({ "results": [], "num": 0, "sites": 0, "muted": true });
         }
@@ -6957,6 +6970,9 @@ impl AppState {
             return json!({ "results": [], "num": 0, "sites": 0, "muted": false });
         };
         for (address, xite_subs) in by_xite {
+            if eligible.is_some_and(|sites| !sites.contains(address)) {
+                continue;
+            }
             if xite_muted.get(address).and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
@@ -6996,36 +7012,10 @@ impl AppState {
                 .unwrap_or_else(|| json!({}));
             let dismissed = dismissed_all.get(address).cloned().unwrap_or_else(|| json!({}));
             for (name, spec) in queries {
-                let (query_raw, params) = match spec {
-                    Value::Array(a) => (
-                        a.first().and_then(|v| v.as_str()).unwrap_or(""),
-                        a.get(1).cloned().unwrap_or(Value::Null),
-                    ),
-                    Value::String(q) => (q.as_str(), Value::Null),
-                    _ => continue,
-                };
-                if !query_raw.trim_start().to_uppercase().starts_with("SELECT") {
+                let last_seen = dismissed.get(name).and_then(Value::as_i64).unwrap_or(0);
+                let Some(query) = self.notification_sql(address, spec, last_seen).await else {
                     continue;
-                }
-                let mut query = query_raw.to_string();
-                if query.contains(":params") {
-                    let inlined = params
-                        .as_array()
-                        .map(|a| a.iter().map(sql_quote).collect::<Vec<_>>().join(","))
-                        .unwrap_or_default();
-                    query = query.replace(":params", &inlined);
-                }
-                if query.contains("{xid_directory}") {
-                    // No identity, no directory: the query cannot match anything.
-                    let Some(dir) = self.user.read().await.user_directory(address) else {
-                        continue;
-                    };
-                    query = query.replace("{xid_directory}", &dir);
-                }
-                let last_seen = dismissed.get(name).and_then(|v| v.as_i64()).unwrap_or(0);
-                if query.contains("{last_seen}") {
-                    query = query.replace("{last_seen}", &last_seen.to_string());
-                }
+                };
                 let mut entry = json!({
                     "site": address,
                     "title": title,
@@ -7033,27 +7023,13 @@ impl AppState {
                     "count": 0,
                     "last_seen": last_seen,
                 });
-                match self.db_query(address, &query, &Value::Null).await {
-                    Ok(rows) => {
-                        // A notification query is `SELECT COUNT(*) AS count`
-                        // shaped: the total is a column on the first row.
-                        let mut count = rows
-                            .first()
-                            .and_then(|r| r.get("count").or_else(|| r.get("COUNT(*)")))
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        // Subtract the "seen" baseline the xite stored via
-                        // userSetSettings when the user last visited.
-                        let baseline =
-                            seen.get(name).and_then(|v| v.as_i64()).unwrap_or(0);
-                        if baseline > 0 && count > 0 {
-                            count = (count - baseline).max(0);
-                        }
-                        entry["count"] = json!(count);
-                    }
-                    Err(e) => {
-                        entry["error"] = json!(e);
-                    }
+                let baseline = seen.get(name).and_then(Value::as_i64).unwrap_or(0);
+                match self
+                    .unseen_notification_count(address, &query, baseline)
+                    .await
+                {
+                    Ok(count) => entry["count"] = json!(count),
+                    Err(e) => entry["error"] = json!(e),
                 }
                 if let Some(icon) = icons.get(name.as_str()).and_then(|v| v.as_str()) {
                     entry["icon"] = json!(icon);
@@ -7065,10 +7041,69 @@ impl AppState {
         // mail badge — so private data reaches the badge with no shared footprint.
         let mut xite_count = xite_count;
         for entry in self.local_notification_entries().await {
+            if let Some(sites) = eligible {
+                let Some(site) = entry.get("site").and_then(Value::as_str) else { continue };
+                if !sites.contains(site) || xite_muted.get(site).and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+            }
             results.push(entry);
             xite_count += 1;
         }
         json!({ "results": results, "num": results.len(), "sites": xite_count, "muted": false })
+    }
+
+    async fn notification_sql(
+        &self,
+        address: &str,
+        spec: &Value,
+        last_seen: i64,
+    ) -> Option<String> {
+        let (raw, params) = match spec {
+            Value::Array(a) => (a.first()?.as_str()?, a.get(1).and_then(Value::as_array)),
+            Value::String(q) => (q.as_str(), None),
+            _ => return None,
+        };
+        if !raw.trim_start().to_uppercase().starts_with("SELECT") {
+            return None;
+        }
+        let mut query = raw.to_string();
+        if query.contains(":params") {
+            let inlined = params
+                .map(|a| a.iter().map(sql_quote).collect::<Vec<_>>().join(","))
+                .unwrap_or_default();
+            query = query.replace(":params", &inlined);
+        }
+        if query.contains("{xid_directory}") {
+            // Without an identity the query cannot match anything.
+            let dir = self.user.read().await.user_directory(address)?;
+            query = query.replace("{xid_directory}", &dir);
+        }
+        if query.contains("{last_seen}") {
+            query = query.replace("{last_seen}", &last_seen.to_string());
+        }
+        Some(query)
+    }
+
+    async fn unseen_notification_count(
+        &self,
+        address: &str,
+        query: &str,
+        baseline: i64,
+    ) -> Result<i64, String> {
+        let rows = self.db_query(address, query, &Value::Null).await?;
+        // A notification query returns its total in a column on the first row.
+        let count = rows
+            .first()
+            .and_then(|r| r.get("count").or_else(|| r.get("COUNT(*)")))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        // Subtract the baseline stored via userSetSettings on the last visit.
+        if baseline > 0 && count > 0 {
+            Ok((count - baseline).max(0))
+        } else {
+            Ok(count)
+        }
     }
 
     /// Aggregate unread notification count across every subscribed xite,
@@ -47179,6 +47214,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_sql_expands_parameters_and_skips_unusable_subscriptions() {
+        let state = AppState::new("test");
+        let spec = json!([
+            "SELECT COUNT(*) FROM post WHERE title IN (:params) AND created > {last_seen}",
+            ["today", "yesterday's news"]
+        ]);
+        assert_eq!(
+            state.notification_sql("1Blog", &spec, 42).await.as_deref(),
+            Some("SELECT COUNT(*) FROM post WHERE title IN ('today','yesterday''s news') AND created > 42")
+        );
+        for spec in [json!([]), json!("UPDATE post SET seen = 1"), json!("SELECT '{xid_directory}'")] {
+            assert!(state.notification_sql("1Blog", &spec, 0).await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn notification_count_reads_the_count_column_not_row_count() {
         let dir = tempdir().unwrap();
         let storage = XiteStorage::new(dir.path());
@@ -47222,6 +47273,10 @@ mod tests {
             .await;
         let q = state.notification_query().await;
         assert_eq!(q["num"], 1, "num counts entries, not totals: {q}");
+        let mut allowed = std::collections::HashSet::from(["1Other".to_owned()]);
+        assert_eq!(state.notification_query_for(Some(&allowed)).await["num"], 0);
+        allowed.insert(addr.to_owned());
+        assert_eq!(state.notification_query_for(Some(&allowed)).await, q);
         let entry = &q["results"][0];
         assert_eq!(entry["count"], 3);
         assert_eq!(entry["site"], addr);

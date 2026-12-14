@@ -1918,14 +1918,48 @@ fn spawn_channel_sweep(state: Arc<AppState>, ms: Arc<ChannelState>, xite: String
     });
 }
 
+// A mobile wake must wait for commits to the private index, including
+// retained shards on cold boot. A request is acknowledged only after the
+// indexer has drained all deltas already published by the sync pass.
+type MailBarrier = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
+const MAIL_BARRIER: &str = "channel.index-barrier";
+
+pub async fn flush_mobile_mail(state: &AppState) -> bool {
+    let Some(queue) = state.capability::<MailBarrier>(MAIL_BARRIER) else { return false };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    queue.send(tx).await.is_ok() && rx.await.is_ok()
+}
+
+pub async fn mobile_mail_batch(state: &AppState) -> Option<(u64, bool)> {
+    let ms = state.capability::<ChannelState>(CHANNEL_CAP)?;
+    tokio::task::spawn_blocking(move || ms.db.mobile_mail_batch()).await.ok()?.ok()
+}
+
+pub async fn acknowledge_mobile_mail(state: &AppState, through: u64) {
+    let Some(ms) = state.capability::<ChannelState>(CHANNEL_CAP) else { return };
+    let ack = tokio::task::spawn_blocking(move || ms.db.acknowledge_mobile_mail(through)).await;
+    if !matches!(ack, Ok(Ok(()))) {
+        state.log("WARN", "Could not persist the mobile alert acknowledgement").await;
+    }
+}
+
 async fn run_channel_indexer(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     mut rx: tokio::sync::broadcast::Receiver<epix_ui::pool::PoolDelta>,
+    mut barriers: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
 ) {
     let pools = ms.pool_xites();
     loop {
-        match rx.recv().await {
+        let event = tokio::select! {
+            biased;
+            event = rx.recv() => event,
+            Some(reply) = barriers.recv() => {
+                let _ = reply.send(());
+                continue;
+            }
+        };
+        match event {
             Ok(delta) if pools.contains(&delta.address) => {
                 index_records(state, ms, delta.records.as_ref().clone()).await;
             }
@@ -2081,6 +2115,14 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     // lazily per linked identity by the setup worker and by the first command
     // that acts as one.
     let ms = Arc::new(ChannelState::new(db.clone(), engine.clone(), xite.clone(), legacy_xites));
+    if state.mobile_notifications_enabled(mail_xite()).await {
+        let index = db.clone();
+        if !matches!(tokio::task::spawn_blocking(move || index.init_mobile_mail()).await, Ok(Ok(()))) {
+            state.log("WARN", "Could not initialize mobile mail notifications").await;
+        }
+    }
+    let (barrier_tx, barriers) = tokio::sync::mpsc::channel(1);
+    state.install_capability(MAIL_BARRIER, Arc::new(barrier_tx));
     state.install_capability(CHANNEL_CAP, ms.clone());
     state.register_identity_status_provider(
         "channels",
@@ -2141,7 +2183,7 @@ async fn run_channel_plugin(state: Arc<AppState>) {
         spawn_channel_backfill(state.clone(), ms.clone(), pool.clone(), weeks);
         spawn_channel_sweep(state.clone(), ms.clone(), pool);
     }
-    run_channel_indexer(&state, &ms, rx).await;
+    run_channel_indexer(&state, &ms, rx, barriers).await;
 }
 
 // ===========================================================================

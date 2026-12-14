@@ -6,8 +6,9 @@ schedule inside the node, with no xite page open and across node restarts,
 with durable occurrence identities and conservative crash recovery. It implements the
 plan's sections "Local execution and durable schedules", "Background task
 lifecycle", "Scheduling, budgets and native work" and "Required idempotency
-and recovery" for the desktop node. OS wake on mobile (WorkManager,
-BGTaskScheduler), publication, streams and chain operations stay out.
+and recovery" for the desktop node. For later work, see
+[mobile execution](evx-mobile.md) and
+[signed tracker contributions](evx.md#signed-tracker-contributions).
 
 Rules, one line each: a schedule is persisted, not a thread; an occurrence
 identity is reserved before a worker starts and completed atomically with
@@ -209,7 +210,7 @@ claimed and the job reports `clock_rollback` until time passes the slot.
 - Wrapper: dialog text with and without jobs; `evxRunJob`/`evxJobPause`
   from a page id refused through the dispatcher gate.
 
-## Non-goals
+## Outside milestone 3
 
 Mobile OS wake, event-driven triggers from shared data, publication of
 results, retained streams, chain operations, the resource dashboard beyond

@@ -55,6 +55,9 @@ use crate::{
 
 /// Seconds in one UTC day; the daily budget's window.
 pub const SECONDS_PER_DAY: u64 = 86_400;
+/// Delay before rechecking an unavailable declaration or incomplete xite
+/// when no content event or foreground session has prompted an earlier look.
+pub const INSPECTION_RECHECK: u64 = 300;
 /// How many UTC days of a xite's daily run counts are kept behind the day
 /// being reserved. A count is dropped only once it is older than this, so
 /// a clock that rolls back into a recent day finds that day's spent budget
@@ -824,6 +827,34 @@ impl DurableState {
                 params![next_due_unix, xite, job],
             )
         })
+    }
+
+    /// Earliest time to request a mobile wake. A spent daily allowance
+    /// must not cause repeated immediate OS launches for an overdue job.
+    /// Inspection pauses need a later wake even when no other job can run:
+    /// the sleeping scheduler has no timer. This only authorizes inspection,
+    /// never a claim. User, reconciliation and policy pauses remain asleep.
+    pub fn next_background_wake(&self, now: u64, daily_limit: u32) -> Result<Option<u64>> {
+        timestamp(now, "now")?;
+        let day = now / SECONDS_PER_DAY;
+        let tomorrow = (day + 1) * SECONDS_PER_DAY;
+        let conn = crate::connect(&self.path)?;
+        Ok(conn.query_row(
+            "WITH eligible AS (
+                SELECT MAX(j.next_due_unix,
+                           CASE WHEN j.paused_reason IS NULL THEN ?1 ELSE ?5 END,
+                           CASE WHEN d.runs >= ?2 THEN ?3 ELSE 0 END) AS wake,
+                       g.expires_unix AS expiry
+                FROM jobs j JOIN xite_grants g ON g.xite = j.xite
+                LEFT JOIN daily_runs d ON d.xite = j.xite AND d.day = ?4
+                WHERE j.enabled = 1 AND j.next_due_unix IS NOT NULL
+                  AND (j.paused_reason IS NULL OR j.paused_reason IN
+                       ('content_incomplete', 'declaration_unavailable'))
+                  AND g.enabled = 1 AND g.allow_background = 1
+            ) SELECT MIN(wake) FROM eligible WHERE expiry IS NULL OR expiry > wake",
+            params![now, daily_limit, tomorrow, day, now + INSPECTION_RECHECK],
+            |row| row.get(0),
+        )?)
     }
 
     /// The first scheduled jobs in due order across enabled background

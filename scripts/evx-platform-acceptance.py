@@ -14,7 +14,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE_PACKAGES = ["evx-api", "evx-declaration", "evx-runtime", "evx-workspace",
+NATIVE_PACKAGES = ["evx-api", "evx-declaration", "evx-validation", "evx-runtime", "evx-workspace",
                    "evx-activation", "evx-state", "evx-worker", "evx-supervisor",
                    "evx-host", "epix-evx"]
 
@@ -42,7 +42,7 @@ def commands(profile, output=None):
         # logic, and the product dependency gates. The `windows` profile carries
         # the native evidence.
         return [
-            ("portable-core", ["cargo", "test", "-p", "evx-api", "-p", "evx-runtime",
+            ("portable-core", ["cargo", "test", "-p", "evx-api", "-p", "evx-validation", "-p", "evx-runtime",
                                "-p", "evx-activation", "-p", "evx-declaration", "--locked"]),
             ("pulley-core", ["cargo", "test", "-p", "evx-runtime", "--features", "pulley", "--locked"]),
             ("product-gates", [sys.executable, "scripts/check-evx-platforms.py",

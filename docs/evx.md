@@ -22,13 +22,17 @@ same direct worker backend inside less-privileged AppContainers and Job
 Objects, through the Pulley interpreter; see
 [`evx-windows-backend.md`](evx-windows-backend.md). Pulley is also tested
 as an interpreter backend on the Unix hosts. A separate macOS Developer ID
-package can select the signed XPC backend; App Store and mobile product
-integration remain open. The Android fixture does not enable product
-execution. Mobile OS wake and chain operations remain separate work.
-An external independent security review remains a release gate.
-Compiler-free Pulley and mobile limits are described in
-[`evx-mobile.md`](evx-mobile.md). Workspace read provenance and explicit
-recovery are described in [`evx-workspace-provenance.md`](evx-workspace-provenance.md).
+package can select the signed XPC backend. App Store packaging remains open.
+
+On [iOS and Android](evx-mobile.md), the node checks for a live peer before
+starting a scheduled job. The opt-in Wasmi interpreter shares the app process.
+A native engine flaw could expose the node or wallet. The phone determines
+background availability. An external independent security review remains a
+release gate.
+
+See [desktop workspace provenance](evx-workspace-provenance.md) and
+[mobile storage and publication](evx-mobile.md#storage-and-publication)
+for effect and recovery details.
 
 ## Operator console
 
@@ -69,15 +73,17 @@ signed limits, clamped to the host ceiling.
 | Crate | Role | Trust |
 | --- | --- | --- |
 | `evx-api` | Shared types: closed capability set, limits, grants, IPC frames, strict JSON decoding, path and identifier validation. No I/O. | Dependency leaf |
-| `evx-runtime` | Wasm feature profile, structural validator, Wasmtime engine configuration, precompilation, execution with fuel, epoch deadline and store limits. | Trusted code, hostile input |
-| `evx-workspace` | Handle-relative workspace file operations: link-refusing reads, staged writes with a commit step, quota accounting, the cross-process lease. `openat` and `flock` on Unix, NT handle-relative opens and an exclusive directory handle on Windows. | Trusted code, used inside the confined helper |
+| `evx-validation` | Shared binary Wasm feature profile, structural validator and EVX ABI checks. | Trusted code, hostile input |
+| `evx-runtime` | Desktop Wasmtime engine configuration, precompilation, execution with fuel, epoch deadline and store limits. | Trusted code, hostile input |
+| `evx-mobile` | One-shot Wasmi interpreter with guest memory, stack, fuel, cancellation and typed broker requests. | Trusted code in the app process, hostile input |
+| `evx-workspace` | Handle-relative workspace file operations: link-refusing reads, staged writes with a commit step, quota accounting, the cross-process lease. `openat` and `flock` on Unix, NT handle-relative opens and an exclusive directory handle on Windows. | Trusted code, used by desktop helpers and the mobile host |
 | `evx-worker` | The confined binary. Modes `run`, `compile`, `file`, `file-read` and a harness-only `probe`. Confines itself before reading any input. | Untrusted after a guest starts |
 | `evx-supervisor` | Broker, workspace lease, child processes, kernel resource observations, commit authorization, effect-outcome semantics. | Trusted |
 | `evx-activation` | Ed25519-signed activation envelopes, immutable closure capture, two-phase admission, shared-source record verification. | Trusted |
 | `evx-state` | SQLite durable model: grants with separate authority and limits generations, cumulative budgets, idempotent occurrences, atomic checkpoint plus outbox, mock destination. | Trusted |
 | `evx-host` | Binds activation to the supervisor; JSON-on-stdin CLI for harnesses. | Trusted |
 | `evx-declaration` | Strict parser and manifest binder for the signed `evx` section of a root `content.json`: programs, jobs, capability requests, limits; unsupported items disable only the affected work. | Dependency leaf, hostile input |
-| `epix-evx` | The node's EVX plugin: grant store and workspaces under `private/evx/`, the `evx*` WebSocket commands (inspect, status, request, grant, revoke, limits, run once) and the activation of a xite's declared program through `evx-host`. | Trusted |
+| `epix-evx` | The node's EVX plugin: grant store and workspaces under `private/evx/`, the `evx*` WebSocket commands (inspect, status, request, grant, revoke, limits, run once) and activation through `evx-host` on desktop or `evx-mobile` on phones. | Trusted |
 | `evx-windows-native` | Win32 primitives with no EVX policy: AppContainer profiles, Job Objects, LPAC launch and token validation, named pipes, ACLs, process accounting. Empty on other targets. | Trusted |
 | `evx-windows` | The Windows native acceptance fixture: six LPAC/Job Object isolation cases and a real compile/run fixture, built on `evx-windows-native`. | Acceptance fixture |
 | `evx-android` | Pulley execution and JNI bridge for a separate Android isolated service. Native accounting, lifecycle acceptance and product integration remain pending. | Platform work in progress |
@@ -90,6 +96,10 @@ platform hosts must provide their own confined source. Both this envelope path
 and the node's signed-content path compile without Unix filesystem dependencies.
 
 ## Execution boundary
+
+The desktop worker path is shown below. The [mobile path](evx-mobile.md#what-runs-on-the-phone)
+shares declaration, consent, state and activation checks and runs the
+interpreter inside the node.
 
 ```text
 EpixNet node (epix-evx plugin)
@@ -132,8 +142,8 @@ Three layers hold the guest:
 
 ## Effect semantics
 
-A write is staged by the file helper as `.pending-<random>`, synced, then the
-helper reports `prepared`. The supervisor re-authorizes the original request,
+On desktop, the file helper stages a write as `.pending-<random>`, syncs it
+and reports `prepared`. The supervisor re-authorizes the original request,
 checks the limits generation and the deadlines, and only then sends `commit`.
 Any failure after that point yields `effect_unknown`: the file may have
 changed and the caller must reconcile before retrying. A helper that blocks is
@@ -149,12 +159,12 @@ that link-count checks alone cannot exclude. An uncertain write retains the
 previous and pending digests until explicit host reconciliation. Existing
 unregistered files are preserved but not automatically trusted.
 
-Scheduled admission also persists an `execution_started` marker before the
-worker starts. After a crash, only reservations that never reached admission
-may run in their still-current slot. Admitted reservations close as
+On all platforms, scheduled admission persists an `execution_started` marker
+before the guest starts. After a crash, only reservations that never reached
+admission may run in their still-current slot. Admitted reservations close as
 `effect_unknown` and require explicit reconciliation before the job resumes.
-This is conservative: a crash just before spawning can also require review.
-It avoids claiming exactly-once execution for non-transactional file writes.
+A crash just before execution can also require review.
+EVX cannot guarantee exactly-once execution for non-transactional file writes.
 Completed rows may be pruned, but replay and reconciliation guards survive
 publisher removal and re-registration of a job. Limits updates modify limits
 atomically and never restore a revoked grant.
@@ -180,6 +190,7 @@ executed counts and boundaries are in the review report; a test count alone
 is not a security guarantee.
 
 ```sh
+cargo test -p evx-validation -p evx-mobile --locked
 cargo test -p evx-api -p evx-declaration -p evx-runtime -p evx-workspace \
   -p evx-activation -p evx-state -p evx-worker -p evx-supervisor \
   -p evx-host -p epix-evx --locked
@@ -220,26 +231,21 @@ on a desktop do not establish iOS device support.
   and version/device acceptance remain required. App Store packaging still needs
   a compatible outer host and separate acceptance; see
   [`evx-platforms.md`](evx-platforms.md).
-- Pulley removes executable-code generation at execution time. Its compiler
-  still needs containment, and iOS needs a device-tested host, interruption
-  handling and explicit memory policy. Windows executes through Pulley inside
-  AppContainers; see [`evx-windows.md`](evx-windows.md) and
-  [`evx-windows-backend.md`](evx-windows-backend.md). The Android
-  isolated-service runtime adapter has no product admission path; see
-  [`evx-android.md`](evx-android.md).
-  The node includes EVX on macOS, Linux and Windows with its `evx` feature
-  enabled. Mobile targets and the native messaging host omit execution and
-  management commands. The supervisor, worker, host and workspace crates
-  share one code base across the three desktop platforms; only the child
-  launch, measurement and termination mechanics and the workspace lease
-  differ per platform.
+- The desktop `evx` feature covers macOS, Linux and Windows. Windows uses
+  Pulley in AppContainers. See [Windows acceptance](evx-windows.md) and
+  [the worker backend](evx-windows-backend.md). The native messaging host
+  excludes EVX.
+- The iOS and Android FFI builds include [mobile EVX](evx-mobile.md).
+  They use guest resource limits and cooperative cancellation. Independent
+  native process isolation remains [experimental](evx-mobile-isolation.md).
 - Linux positive containment passed on Debian 13 ARM64 with Landlock ABI 6.
   Broader supported-kernel, architecture and package coverage remains required;
   see [`evx-linux-acceptance.md`](evx-linux-acceptance.md).
-- RSS is sampled, not capped. Native allocations can overshoot between polls.
-- Background jobs run inside the desktop node. Mobile OS wake, general publication,
-  retained streams, shared-data APIs, chain operations and the resource
-  dashboard remain separate work.
+- Desktop RSS is sampled. Native allocations can overshoot between polls.
+  Mobile builds cannot isolate guest RSS from the rest of the app.
+- Publication is limited to [signed tracker contributions](#signed-tracker-contributions).
+  General publication, retained streams, shared-data APIs and chain operations
+  remain separate work.
 - The trusted UI boundary includes escaped template values, single-pass
   substitution, framing restrictions and authenticated wrapper commands.
   See [`wrapper-sandbox.md`](wrapper-sandbox.md).
@@ -260,9 +266,10 @@ and approves the xite's EVX request. A successful guest invocation that asks
 for a refresh lets the node download the feeds listed in the root-signed
 `sources.json`. The node writes and signs that user's
 `data/users/<auth address>/trackers.txt` and announces the child manifest.
-Closing the browser leaves the job running in the desktop
-node. Revoking the grant stops future contributions. A successful local
-signature can precede delivery when no peers are online.
+On desktop, closing the browser leaves the job running in the node.
+On mobile, scheduled work waits for a live peer in an available execution
+window. Peers may disconnect before acknowledging publication. Revoking
+the grant stops future contributions.
 
 The guest supplies at least 4,096 writable output bytes to `evx.call`. The
 broker replies `{"ok":true,"queued":true}` to an accepted request. The

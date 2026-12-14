@@ -10,6 +10,8 @@
 //! this crate's exported types (proc-macro mode - no UDL).
 
 use epix_browser_net::{ca::LocalCa, proxy};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod evx;
 mod addons;
 mod native_radio;
 pub use native_radio::*;
@@ -93,6 +95,8 @@ impl EpixError {
 
 /// Shared, mutable node state behind the FFI object.
 struct Inner {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    foreground: bool,
     state: NodeState,
     /// Set once the node boots; drives status/resolve queries.
     node: Option<Arc<AppState>>,
@@ -121,6 +125,8 @@ pub struct EpixNode {
     // A shell can read progress while start() is blocked, without waiting on
     // the state mutex. Zero means no boot has been attempted.
     startup_stage: AtomicU8,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    background: Mutex<evx::Background>,
 }
 
 #[uniffi::export]
@@ -145,7 +151,11 @@ impl EpixNode {
         Arc::new(Self {
             rt,
             startup_stage: AtomicU8::new(0),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            background: Mutex::new(evx::Background::default()),
             inner: Mutex::new(Inner {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                foreground: false,
                 state: NodeState::Idle,
                 node: None,
                 error: None,
@@ -231,6 +241,10 @@ impl EpixNode {
                 inner.browser_proxy = Some(browser_proxy);
                 inner.ui_addr = Some(running.ui_addr);
                 inner.display = Some(running.display.clone());
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if let Some(service) = running.state.capability::<epix_evx::EvxService>(epix_evx::CAPABILITY_KEY) {
+                    service.set_foreground(inner.foreground);
+                }
                 inner.node = Some(running.state);
                 inner.state = NodeState::Serving;
                 Ok(())

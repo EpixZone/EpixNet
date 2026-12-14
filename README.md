@@ -13,6 +13,7 @@ EpixNet supports **Tor** and **I2P** in builds that include those features. Rout
 - **You help hold it up.** Your node shares the xites you have visited and helps other people find each other, like a tiny piece of the network living on your machine.
 - **A dashboard.** See the xites you keep, live network activity, and a world map of the people you are connected to.
 - **Network applications.** Discover a chat board, mail, and a newsfeed. Identity or wallet requirements depend on the application and the action you take.
+- **Optional EVX jobs.** You can let a trusted xite run programs on a schedule. On [iOS and Android](docs/evx-mobile.md), the phone controls wake times and each scheduled job waits for a live EpixNet peer.
 - **Desktop and mobile projects.** Source and build guides are available for Windows, macOS, Linux, Android, and iOS. Features and distribution availability vary by platform; mobile store releases are in preparation.
 
 ## Get started

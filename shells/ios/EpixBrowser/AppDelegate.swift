@@ -1,6 +1,7 @@
 import Network
 import Security
 import UIKit
+import UserNotifications
 import WebKit
 // The node API (EpixNode, NodeConfig, TorStatus, NodeState) comes from the
 // UniFFI-generated Generated/epix_ffi.swift, compiled into this target with
@@ -34,6 +35,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
 
     var window: UIWindow?
     let node = EpixNode()
+    private lazy var lifecycle = NodeLifecycle(node: node)
     /// Open tabs, in creation order. Never empty once the chrome is built.
     var tabs: [BrowserTab] = []
     var currentTabIndex = 0
@@ -47,6 +49,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     var backButton: UIButton?
     var forwardButton: UIButton?
     var tabsButton: UIButton?
+    private var statusButton: UIButton?
     /// Scroll-away chrome: the address-bar top and toolbar bottom constraints
     /// slide off screen while the user scrolls down, back while scrolling up.
     var topBarConstraint: NSLayoutConstraint?
@@ -127,6 +130,20 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             torClearnet = UserDefaults.standard.bool(forKey: Self.prefTorClearnet)
         }
 
+        lifecycle.register()
+        bootTarget = (launchOptions?[.url] as? URL).flatMap(targetFrom) ?? "dashboard.epix"
+        if application.applicationState != .background {
+            startBrowser()
+        }
+        return true
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        lifecycle.cancelBackground()
+        if window == nil { startBrowser() }
+    }
+
+    private func startBrowser() {
         let window = UIWindow(frame: UIScreen.main.bounds)
         let controller = UIViewController()
         do {
@@ -140,7 +157,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             window.rootViewController = controller
             window.makeKeyAndVisible()
             self.window = window
-            return true
+            return
         }
         controller.view = buildBrowserChrome()
         window.rootViewController = controller
@@ -148,10 +165,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         self.window = window
         presentSplash(over: controller.view)
 
-        // The launch URL, if opened via an epix:// link.
-        let target = (launchOptions?[.url] as? URL).flatMap(targetFrom) ?? "dashboard.epix"
-        currentDisplay = target
-        bootNode(target: target)
+        currentDisplay = bootTarget
+        bootNode(target: bootTarget)
         watchConnectivity()
 
         // Reflect the Tor state in the button's badge, at the extension's cadence.
@@ -182,7 +197,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
                 }
             }
         #endif
-        return true
     }
 
     /// The browser chrome: address bar + Epix button on top, the page below.
@@ -336,7 +350,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         UIView.animate(withDuration: 0.2) { root.layoutIfNeeded() }
     }
 
-    /// The bottom toolbar: back, forward, reload, and the tab switcher.
+    /// The bottom toolbar offers navigation, node status and tab switching.
     private func buildToolbar() -> UIView {
         func glyphButton(_ symbol: String, _ label: String, _ action: Selector) -> UIButton {
             let b = UIButton(type: .system)
@@ -377,11 +391,31 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             tabsB.heightAnchor.constraint(equalToConstant: 26),
         ])
 
-        let bar = UIStackView(arrangedSubviews: [back, forward, reload, tabsHolder])
+        let status = glyphButton("hourglass", "EpixNet status", #selector(showEpixPanel))
+        status.accessibilityHint = "Opens network status and background badge settings"
+        statusButton = status
+        let bar = UIStackView(arrangedSubviews: [back, forward, status, reload, tabsHolder])
         bar.axis = .horizontal
         bar.distribution = .fillEqually
         bar.backgroundColor = Self.chromeBg
         return bar
+    }
+
+    private func showNodeStatus(_ state: NodeState) {
+        let symbol: String
+        let label: String
+        let tint: UIColor
+        switch state {
+        case .idle, .starting:
+            (symbol, label, tint) = ("hourglass", "Node starting", Self.torBoot)
+        case .serving:
+            (symbol, label, tint) = ("network", "Node running", Self.torRouted)
+        case .failed:
+            (symbol, label, tint) = ("exclamationmark.triangle", "Node unavailable", .systemRed)
+        }
+        statusButton?.setImage(UIImage(systemName: symbol), for: .normal)
+        statusButton?.tintColor = tint
+        statusButton?.accessibilityValue = label
     }
 
     @objc private func goBackTapped() { webView?.goBack() }
@@ -617,12 +651,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     /// than once: the FFI start() runs again after a failed boot.
     private func bootNode(target: String) {
         bootTarget = target
+        showNodeStatus(.starting)
         stopStartupPolling()
         startupCompleted = 0
         setStartupProgress(
             title: "Starting EpixNet", detail: "Getting your local workspace ready.",
             completed: 0, total: 9)
-        DispatchQueue.global(qos: .userInitiated).async {
+        lifecycle.queue.async {
             let dataDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].path
             try? FileManager.default.createDirectory(
                 atPath: dataDir, withIntermediateDirectories: true)
@@ -636,30 +671,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             DispatchQueue.main.async {
                 self.startStartupPolling()
             }
-            let config = { (uiAddr: String) in
-                NodeConfig(
-                    dataDir: dataDir,
-                    // The resolver takes only the xite name; the full target
-                    // is retained below for navigation after the node starts.
-                    target: target.components(separatedBy: "/")[0],
-                    uiAddr: uiAddr,
-                    torMode: "enable",
-                    version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-                )
-            }
             do {
-                do {
-                    try self.node.start(config: config("127.0.0.1:42222"))
-                } catch {
-                    // The default port can be taken - in the simulator the
-                    // Mac's own desktop node shares this loopback. Let the
-                    // OS pick a port; uiUrl() reports the real bind. Only for
-                    // a bind failure: any other error is shown as-is instead
-                    // of re-running the whole boot on an ephemeral port.
-                    let text = self.node.lastError() ?? "\(error)"
-                    guard text.contains("bind") else { throw error }
-                    try self.node.start(config: config("127.0.0.1:0"))
-                }
+                try self.lifecycle.start(dataDir: dataDir, target: target)
                 guard let base = Self.trustedNodeBase(self.node.uiUrl()),
                     let socks = self.node.torSocksPort(), socks > 0 else {
                     throw NSError(domain: "EpixBrowser", code: 1, userInfo: [
@@ -667,6 +680,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
                     ])
                 }
                 DispatchQueue.main.async {
+                    self.showNodeStatus(.serving)
                     self.nodeBase = base
                     self.nativeSocksPort = socks
                     self.browserProxy = self.node.browserProxy()
@@ -686,6 +700,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
                 let message = self.node.lastError() ?? "\(error)"
                 DispatchQueue.main.async {
                     self.stopStartupPolling()
+                    self.showNodeStatus(.failed)
                     self.splashStatus?.text = "EpixNet couldn’t start"
                     self.splashDetail?.text = message
                     self.nodePageRequested = true
@@ -722,8 +737,37 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     private func pollTor() {
         DispatchQueue.global(qos: .utility).async {
             let st = self.node.torStatus()
+            // A xite can request notification access while its page is open.
+            self.offerNotificationPermission()
             DispatchQueue.main.async {
                 self.torBadge?.backgroundColor = self.colorFor(st)
+            }
+        }
+    }
+
+    /// Called on the existing utility queue. OS permission is separate from
+    /// the user's opt-in and is never requested by a headless wake.
+    private func offerNotificationPermission() {
+        let offered = "backgroundNotificationPermissionOffered"
+        guard !UserDefaults.standard.bool(forKey: offered),
+              node.mobileNotificationsEnabled() else { return }
+        DispatchQueue.main.async {
+            guard UIApplication.shared.applicationState == .active,
+                  let host = self.window?.rootViewController, host.presentedViewController == nil,
+                  !UserDefaults.standard.bool(forKey: offered) else { return }
+            UserDefaults.standard.set(true, forKey: offered)
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                guard !granted else { return }
+                DispatchQueue.main.async {
+                    guard UIApplication.shared.applicationState == .active,
+                          host.presentedViewController == nil else { return }
+                    let alert = UIAlertController(
+                        title: "Notifications are off",
+                        message: "Allow notifications for EpixNet in Settings to receive background alerts.",
+                        preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    host.present(alert, animated: true)
+                }
             }
         }
     }
@@ -758,17 +802,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         }
     }
 
-    /// A small sheet: the info text, then a "Route clearnet through Tor" switch.
-    /// UIAlertController can't host a switch, so this is a plain presented
-    /// controller with a stack view.
+    /// Node status and settings share the same panel as the Epix long press.
     private func presentEpixPanel(info: String) {
         let vc = UIViewController()
         vc.modalPresentationStyle = .formSheet
         vc.view.backgroundColor = .systemBackground
-        vc.preferredContentSize = CGSize(width: 320, height: 260)
+        vc.preferredContentSize = CGSize(width: 360, height: 420)
 
         let title = UILabel()
-        title.text = "Epix"
+        title.text = statusButton?.accessibilityValue ?? "EpixNet"
         title.font = .boldSystemFont(ofSize: 20)
 
         let infoLabel = UILabel()
@@ -786,22 +828,81 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         toggleRow.axis = .horizontal
         toggleRow.spacing = 8
 
+        let badgeLabel = UILabel()
+        badgeLabel.text = "Show an app icon badge during background sync and EVX jobs"
+        badgeLabel.font = .systemFont(ofSize: 14)
+        badgeLabel.numberOfLines = 0
+        let badge = UISwitch()
+        badge.accessibilityLabel = badgeLabel.text
+        badge.isOn = lifecycle.badgeEnabled
+        badge.addTarget(self, action: #selector(badgeChanged(_:)), for: .valueChanged)
+        let badgeRow = UIStackView(arrangedSubviews: [badgeLabel, badge])
+        badgeRow.alignment = .center
+        badgeRow.spacing = 8
+
+        let sync = UIButton(type: .system)
+        sync.setTitle("Background sync", for: .normal)
+        sync.contentHorizontalAlignment = .leading
+        sync.isEnabled = nativeSocksPort != nil
+        sync.addTarget(self, action: #selector(openSyncSettings), for: .touchUpInside)
+
         let done = UIButton(type: .system)
         done.setTitle("OK", for: .normal)
         done.addTarget(self, action: #selector(dismissPanel), for: .touchUpInside)
         done.contentHorizontalAlignment = .trailing
 
-        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, done])
+        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, badgeRow, sync, done])
         stack.axis = .vertical
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        vc.view.addSubview(stack)
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        vc.view.addSubview(scroll)
+        scroll.addSubview(stack)
+        let safe = vc.view.safeAreaLayoutGuide
+        let content = scroll.contentLayoutGuide
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: vc.view.safeAreaLayoutGuide.topAnchor, constant: 20),
-            stack.leadingAnchor.constraint(equalTo: vc.view.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor, constant: -20),
+            scroll.topAnchor.constraint(equalTo: safe.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
         ])
         window?.rootViewController?.present(vc, animated: true)
+    }
+
+    @objc private func openSyncSettings() {
+        // The owned loopback endpoint is installed only after a successful boot.
+        guard nativeSocksPort != nil, let url = URL(string: "\(nodeBase)/Config#background-sync") else { return }
+        dismissPanel()
+        currentDisplay = "Config"
+        webView?.load(URLRequest(url: url))
+    }
+
+    @objc private func badgeChanged(_ toggle: UISwitch) {
+        guard toggle.isOn else {
+            lifecycle.badgeEnabled = false
+            return
+        }
+        toggle.isEnabled = false
+        UNUserNotificationCenter.current().requestAuthorization(options: [.badge]) { [weak self, weak toggle] granted, _ in
+            DispatchQueue.main.async {
+                self?.lifecycle.badgeEnabled = granted
+                toggle?.setOn(granted, animated: true)
+                toggle?.isEnabled = true
+                guard !granted, toggle?.window != nil else { return }
+                let alert = UIAlertController(
+                    title: "Badges are off",
+                    message: "Allow badges for EpixNet in Settings, then turn this switch on again.",
+                    preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                self?.window?.rootViewController?.presentedViewController?.present(alert, animated: true)
+            }
+        }
     }
 
     @objc private func dismissPanel() {
@@ -815,6 +916,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     }
 
     func applicationWillResignActive(_ application: UIApplication) {
+        node.evxSetForeground(active: false)
         // Keep wallet balances/seed screens out of the app-switcher snapshot.
         if let view = walletVC?.view {
             let cover = UIView(frame: view.bounds)
@@ -833,13 +935,29 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     /// Returning on the same network still needs a fresh xite update check.
     private func wakeNodeForForeground() {
         guard UIApplication.shared.applicationState == .active else { return }
+        node.evxSetForeground(active: true)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self, self.node.state() == .serving else { return }
+            self.offerNotificationPermission()
             self.node.networkChanged()
         }
     }
 
+    /// Allow the off-main SQLite read and OS request to finish even if UIKit
+    /// would otherwise suspend us on return. Only scheduling runs on this token.
+    private func requestNextWake(_ application: UIApplication) {
+        var token: UIBackgroundTaskIdentifier = .invalid
+        let end = {
+            guard token != .invalid else { return }
+            application.endBackgroundTask(token)
+            token = .invalid
+        }
+        token = application.beginBackgroundTask(withName: "Schedule background work", expirationHandler: end)
+        lifecycle.enterBackground(completion: end)
+    }
+
     func applicationDidEnterBackground(_ application: UIApplication) {
+        requestNextWake(application)
         // The mobile wallet background lives in its document. Destroy it when
         // backgrounded so decrypted keys and unfinished approvals don't linger.
         cancelDappRequest("Wallet locked because EpixNet moved to the background")

@@ -1,0 +1,15 @@
+[package]
+name = "evx-mobile"
+version = "0.1.0"
+edition = "2021"
+description = "Mobile EVX interpreter for validated binary Wasm and typed broker requests."
+
+[dependencies]
+evx-api = { path = "../evx-api" }
+evx-validation = { path = "../evx-validation" }
+serde_json = "1"
+# Interpreter only. No WAT, SIMD, memory64, WASI or native artifact loading.
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "extra-checks", "portable-dispatch"] }
+
+[dev-dependencies]
+wat = "1.254"

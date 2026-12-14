@@ -28,6 +28,10 @@ uniffi = { version = "0.32", features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 thiserror = "2"
 
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+epix-evx = { path = "../epix-evx" }
+epix-node = { path = "../epix-node", default-features = false, features = ["evx"] }
+
 [dev-dependencies]
 tempfile = "3"
 

@@ -14,6 +14,7 @@ import zipfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / "app/src/main/java/zone/epix/app/MainActivity.kt").read_text()
+wake = (root / "app/src/main/java/zone/epix/app/EvxJobService.kt").read_text()
 coroutines = pathlib.Path(os.environ["COROUTINES_JAR"])
 with zipfile.ZipFile(coroutines) as archive:
     version = archive.read("META-INF/kotlinx_coroutines_core.version").decode().strip()
@@ -68,6 +69,32 @@ object VerifiedAddonManager {
     var refreshes = 0
     fun refresh() { refreshes++ }
 }
+object Context { const val MODE_PRIVATE = 0 }
+object EvxStatus {
+    fun needsPermission(shell: Shell) = shell.needsPermission
+    var accepted = false
+    var offers = 0
+    fun notifyActivity(service: EvxJobService, mail: Boolean, activity: Boolean): Boolean { offers++; return accepted }
+}
+data class MobileWakeResult(val newMail: Boolean, val notificationToken: ULong, val newActivity: Boolean)
+typealias EpixNode = Node
+class Flags {
+    private val map = mutableMapOf<String, Boolean>()
+    fun getBoolean(key: String, default: Boolean) = map.getOrDefault(key, default)
+    fun edit() = this
+    fun putBoolean(key: String, enabled: Boolean): Flags { map[key] = enabled; return this }
+    fun apply() {}
+}
+object EvxJobService {
+    var foreground = false
+    var revoke: (() -> Unit)? = null
+    // INSERT_WAKE_METHODS
+    val updates = mutableListOf<Boolean>()
+    fun visibilityChanged(activity: Shell, active: Boolean) {
+        check(Scheduler.lane == "MAIN")
+        updates.add(active)
+    }
+}
 object NearbyMeshService {
     fun resumeIfWanted(activity: Shell): Boolean {
         check(Scheduler.lane == "MAIN")
@@ -102,6 +129,12 @@ class Node {
     var lifecycle = NodeState.IDLE
     var wakes = 0
     var reads = 0
+    var mail = false
+    var nextWake: ULong? = null
+    val mailAcks = mutableListOf<ULong>()
+    fun acknowledgeMobileNotifications(through: ULong) { check(Scheduler.lane == "IO"); mailAcks.add(through) }
+    fun mobileNotificationsEnabled(): Boolean { check(Scheduler.lane == "IO"); return mail }
+    fun evxNextWakeMs(): ULong? { check(Scheduler.lane == "IO"); return nextWake }
     fun torSocksPort(): UShort? = 42322u
     fun state(): NodeState { check(Scheduler.lane == "IO"); reads++; return lifecycle }
     fun networkChanged() {
@@ -194,6 +227,7 @@ class FixbuttonScrollDouble {
     fun onLocationChanged(session: GeckoSession, url: String) {}
 }
 class Shell : Activity() {
+    val applicationContext get() = this
     val fixbuttonScroll = FixbuttonScrollDouble()
     val node get() = EmbeddedNodeHost.node
     val activityJob = SupervisorJob()
@@ -250,6 +284,22 @@ class Shell : Activity() {
             if (session === startupSession && url == startupPageUrl) startupLoads.add(session to url)
         }
     }
+    val PREF_XITE_PERMISSION_OFFERED = "mail"
+    val PREF_EVX_STATUS_OFFERED = "status"
+    val preferences = Flags()
+    fun getPreferences(mode: Int) = preferences
+    var isFinishing = false
+    var needsPermission = false
+    val dialogs = mutableSetOf<Int>()
+    var permissionRequestCode: Int? = null
+    fun hasWindowFocus() = true
+    var prompts = 0
+    var statusOffers = 0
+    fun requestNotificationPermission() {
+        check(Scheduler.lane == "MAIN" && splashAnimationsActive)
+        prompts++
+    }
+    fun showStatusOffer() { statusOffers++ }
     fun animateSplashMark() {}
     fun showSplash() { splashes++; splashOverlay = Any() }
     fun updateSplash(stage: SplashStage) {}
@@ -285,7 +335,15 @@ class Shell : Activity() {
     }
 '''
 kotlin = kotlin.replace("// INSERT_PRODUCTION_TAB", tab_classes[0].replace("private class", "class", 1))
+def wake_method(decl, indent):
+    start = wake.index(decl)
+    end = wake.index("\n" + " " * indent + "}", start) + indent + 2
+    return wake[start:end].removeprefix("private ")
+
+kotlin = kotlin.replace("// INSERT_WAKE_METHODS", wake_method("private suspend fun deliverNotifications(", 4) +
+                        "\n    " + wake_method("private fun nextDelay(", 8))
 kotlin += declaration("localUiReady") + "\n"
+kotlin += method("offerBackgroundNotifications").replace("this@MainActivity", "this@Shell") + "\n"
 kotlin += "\n    fun deliverLocation(tab: Tab, url: String?) {\n        val callback = object : LocationCallbacks {\n"
 kotlin += location_callbacks[0]
 kotlin += "\n        }\n        callback.onLocationChange(tab.session, url, mutableListOf(), false)\n    }\n"
@@ -300,6 +358,7 @@ fun main() {
     fun verify(condition: Boolean, message: String) { checks++; check(condition) { message } }
     fun scenario(body: (Shell) -> Unit) {
         EmbeddedNodeHost.reset()
+        EvxJobService.updates.clear()
         val shell = Shell()
         try { body(shell) } finally {
             shell.dispose()
@@ -310,6 +369,62 @@ fun main() {
             verify(Scheduler.empty, "fixture drains every queued continuation")
         }
     }
+    scenario { mobile ->
+        val job = EvxJobService
+        verify(job.nextDelay(0uL, false, 120_000uL) == 120_000uL, "sync bounds an independent EVX retry")
+        verify(job.nextDelay(0uL, false, 0uL) == 60_000uL, "overdue sync cannot busy loop")
+        verify(job.nextDelay(20uL, true, 120_000uL) == 20uL, "a nearer EVX deadline wins")
+        verify(job.nextDelay(null, true, null) == null, "disabled schedules let the node sleep")
+        fun deliver(hasMail: Boolean, activity: Boolean = false) {
+            mobile.scope.launch { job.deliverNotifications(mobile.node!!, MobileWakeResult(hasMail, 12uL, activity)) }
+            Scheduler.drain()
+        }
+        deliver(true)
+        job.revoke = {}
+        deliver(false)
+        job.foreground = true
+        deliver(true)
+        verify(EvxStatus.offers == 0, "no alert after cancellation, when idle or when returning to foreground")
+        job.foreground = false
+        deliver(true)
+        verify(EvxStatus.offers == 1 && mobile.node!!.mailAcks.isEmpty(), "blocked mail remains pending")
+        EvxStatus.accepted = true
+        deliver(true)
+        verify(EvxStatus.offers == 2 && mobile.node!!.mailAcks == listOf(12uL), "only an accepted mail batch is acknowledged")
+        deliver(false, true)
+        deliver(true, true)
+        verify(EvxStatus.offers == 4 && mobile.node!!.mailAcks.size == 3, "other xites and combined batches each submit one alert")
+        job.revoke = null
+    }
+    scenario { mobile ->
+        mobile.node!!.lifecycle = NodeState.SERVING
+        mobile.bootResult = BootResult(1L, NodeState.SERVING, null, true)
+        mobile.needsPermission = true
+        mobile.onResume(); Scheduler.drain()
+        verify(mobile.prompts == 0 && mobile.statusOffers == 0, "no prompt without opt-in")
+        mobile.node!!.nextWake = 60000uL
+        mobile.offerBackgroundNotifications(); Scheduler.drain()
+        verify(mobile.prompts == 0 && mobile.statusOffers == 1, "an enabled schedule offers a quiet status icon")
+        mobile.node!!.mail = true
+        mobile.offerBackgroundNotifications(alertsOnly = true)
+        mobile.onPause(); Scheduler.drain()
+        verify(mobile.prompts == 0, "pause suppresses a queued permission request")
+        mobile.onResume()
+        mobile.offerBackgroundNotifications(alertsOnly = true)
+        Scheduler.drain()
+        verify(mobile.prompts == 1 && mobile.statusOffers == 1, "mail opt-in is independent and prompts once")
+        mobile.onPause(); mobile.onResume(); Scheduler.drain()
+        verify(mobile.prompts == 1, "repeated resumes never repeat denied permission prompts")
+    }
+    scenario { mobile ->
+        mobile.node!!.lifecycle = NodeState.SERVING
+        mobile.bootResult = BootResult(1L, NodeState.SERVING, null, true)
+        mobile.needsPermission = true
+        mobile.onResume(); Scheduler.drain()
+        mobile.node!!.mail = true
+        mobile.offerBackgroundNotifications(alertsOnly = true); Scheduler.drain()
+        verify(mobile.prompts == 1 && mobile.statusOffers == 0, "Xite opt-in is detected during an active session")
+    }
     scenario { warm ->
         warm.node!!.lifecycle = NodeState.SERVING
         warm.onResume()
@@ -317,6 +432,7 @@ fun main() {
         Scheduler.drain()
         verify(warm.node!!.wakes == 1 && EmbeddedNodeHost.requests.isEmpty(), "same-network foreground wakes without boot")
         warm.onPause(); warm.onResume(); Scheduler.drain()
+        verify(EvxJobService.updates == listOf(true, false, true), "EVX follows foreground transitions")
         verify(warm.node!!.wakes == 2, "later foreground return also wakes")
     }
     for (state in listOf(NodeState.IDLE, NodeState.STARTING, NodeState.FAILED)) scenario { shell ->
@@ -334,6 +450,7 @@ fun main() {
         cold.onResume(); Scheduler.drain()
         verify(cold.node!!.wakes == 0, "early resume cannot wake a starting node")
         EmbeddedNodeHost.complete(NodeState.SERVING); Scheduler.drain()
+        verify(EvxJobService.updates == listOf(true, true), "successful boot restores foreground EVX")
         verify(cold.node!!.wakes == 1 && cold.startupLoads.size == 1, "foreground boot retains early wake and navigation")
         verify(cold.portProbes == 1 && cold.multicastAcquisitions == 1, "successful boot reaches readiness and activity lock acquisition")
         val request = EmbeddedNodeHost.requests.single().request
@@ -353,6 +470,7 @@ fun main() {
         background.bootAndOpen("dashboard.epix"); Scheduler.drain()
         background.onResume(); Scheduler.drain(); background.onPause()
         EmbeddedNodeHost.complete(NodeState.SERVING); Scheduler.drain()
+        verify(EvxJobService.updates == listOf(true, false, false), "late boot preserves EVX background state")
         verify(background.node!!.wakes == 0, "background boot completion waits for foreground")
         background.onResume(); Scheduler.drain()
         verify(background.node!!.wakes == 1, "foreground after background boot wakes")

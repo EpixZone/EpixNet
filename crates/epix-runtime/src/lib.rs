@@ -16,6 +16,8 @@
 //! [`NodeRuntime::shutdown`] signals every loop and awaits them, so the node
 //! stops cleanly.
 
+pub mod mobile_sweep;
+
 use epix_core::PeerAddr;
 use epix_ui::conn_pool::LinkOpener;
 use epix_ui::{AppState, UpdateOutcome, UPDATE_PHASE_CHECKING};
@@ -1165,6 +1167,17 @@ impl PendingUpdates {
         let request = self.requests.remove(&address)?;
         Some((address, request))
     }
+
+    /// A mobile sweep may satisfy a normal request for the same registration.
+    /// Keep requests made after the xite was removed and added again.
+    fn coalesce(&mut self, address: &str, generation: u64) -> bool {
+        if self.requests.get(address).is_none_or(|request| request.generation != generation) {
+            return false;
+        }
+        self.requests.remove(address);
+        self.order.retain(|key| key != address);
+        true
+    }
 }
 
 /// Clear the UI phase even if a pass panics, is aborted at shutdown, or becomes
@@ -1192,6 +1205,7 @@ async fn update_xite(
     state: Arc<AppState>,
     address: String,
     request: PendingUpdate,
+    mobile: bool,
     tor_always: bool,
     shutdown: Arc<Notify>,
 ) -> Option<UpdateOutcome> {
@@ -1230,6 +1244,12 @@ async fn update_xite(
     if !state.xite_update_is_current(&address, request.generation).await {
         return None;
     }
+    if mobile {
+        // Encrypted channel records live in pool shards, independent of the
+        // manifest and merge files. This honors the same cooldown and policy
+        // as a normal node sweep.
+        state.resync_pool_shards_for(&address).await;
+    }
     drop(phase);
     Some(match applied {
         Ok(true) => UpdateOutcome::Applied,
@@ -1237,6 +1257,24 @@ async fn update_xite(
         Ok(false) => UpdateOutcome::NoChange,
         Err(_) => UpdateOutcome::Failed,
     })
+}
+
+async fn resync_maintenance(
+    state: Arc<AppState>,
+    tor_always: bool,
+    shutdown: Arc<Notify>,
+    mut backoff: HashMap<(String, String), edx::VolunteerBackoff>,
+) -> HashMap<(String, String), edx::VolunteerBackoff> {
+    if await_tor_routed(&state, tor_always, &shutdown).await {
+        state.retry_pending_updates().await;
+        state.reverify_incomplete_indexes().await;
+        let freed = state.enforce_optional_limit().await;
+        if freed > 0 {
+            state.log("INFO", format!("Optional-file cleanup freed {freed} bytes")).await;
+        }
+        edx::volunteer_sweep(&state, &mut backoff).await;
+    }
+    backoff
 }
 
 /// Process startup/readiness/peer wakes and the periodic fallback through one
@@ -1249,6 +1287,8 @@ async fn resync_loop(
     period: Duration,
 ) {
     let requests_changed = state.update_requests_changed();
+    let mut inbox = mobile_sweep::register(&state);
+    let mut sweep: Option<mobile_sweep::Sweep> = None;
     let mut tick = interval(period);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
@@ -1265,43 +1305,46 @@ async fn resync_loop(
     let mut volunteer_backoff = HashMap::new();
 
     loop {
+        if sweep.as_ref().is_some_and(mobile_sweep::Sweep::complete) {
+            sweep = None;
+        }
         for (address, generation) in state.take_xite_update_requests() {
             pending.add(address, generation, false, &active);
         }
         if state.edx_fetcher_ready().await {
             while jobs.len() < UPDATE_CONCURRENCY {
-                let Some((address, request)) = pending.next(&active) else { break };
+                let mobile = sweep.as_mut().and_then(|pass| pass.next(&active));
+                let owned = mobile.is_some();
+                let Some((address, request)) = mobile.or_else(|| pending.next(&active)) else { break };
                 if !state.xite_update_is_current(&address, request.generation).await {
+                    if let Some(pass) = sweep.as_ref().filter(|_| owned) {
+                        pass.skipped(&address);
+                    }
                     continue;
                 }
+                // The OS may cancel the sweep, but not a shared update.
+                let shared = owned && pending.coalesce(&address, request.generation);
                 active.insert(address.clone());
                 let handle = jobs.spawn(update_xite(
-                    state.clone(), address.clone(), request, tor_always, shutdown.clone(),
+                    state.clone(), address.clone(), request, owned, tor_always, shutdown.clone(),
                 ));
-                identities.insert(handle.id(), (address, request.generation));
+                identities.insert(handle.id(), (address.clone(), request.generation));
+                if let Some(pass) = sweep.as_mut().filter(|_| owned) {
+                    pass.started(address, (!shared).then_some(handle));
+                }
             }
             if maintenance_due && maintenance.is_empty() {
                 maintenance_due = false;
-                let state = state.clone();
-                let shutdown = shutdown.clone();
-                let mut backoff = std::mem::take(&mut volunteer_backoff);
-                maintenance.spawn(async move {
-                    if await_tor_routed(&state, tor_always, &shutdown).await {
-                        state.retry_pending_updates().await;
-                        state.reverify_incomplete_indexes().await;
-                        let freed = state.enforce_optional_limit().await;
-                        if freed > 0 {
-                            state.log("INFO", format!("Optional-file cleanup freed {freed} bytes")).await;
-                        }
-                        crate::edx::volunteer_sweep(&state, &mut backoff).await;
-                    }
-                    backoff
-                });
+                maintenance.spawn(resync_maintenance(
+                    state.clone(), tor_always, shutdown.clone(), std::mem::take(&mut volunteer_backoff),
+                ));
             }
         }
         tokio::select! {
             _ = shutdown.notified() => break,
             _ = requests_changed.notified() => {},
+            Some(request) = inbox.recv(), if sweep.is_none() => sweep = Some(request),
+            _ = mobile_sweep::cancelled(&sweep) => sweep = None,
             _ = tick.tick() => {
                 state.request_all_xite_updates().await;
                 for (address, generation) in state.take_xite_update_requests() {
@@ -1317,7 +1360,11 @@ async fn resync_loop(
                 };
                 let Some((address, generation)) = identities.remove(&id) else { continue };
                 active.remove(&address);
+                if let Some(pass) = sweep.as_mut() {
+                    pass.finished(&address);
+                }
                 let outcome = match joined {
+                    Err(error) if error.is_cancelled() => continue,
                     Ok((_, outcome)) => outcome,
                     Err(error) => {
                         state.log("ERROR", format!("Resync pass for {address} died: {error}")).await;
@@ -1349,6 +1396,24 @@ async fn resync_loop(
 mod update_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn mobile_sweep_coalesces_only_the_matching_registration() {
+        let mut queue = PendingUpdates::default();
+        let active = HashSet::new();
+        queue.add("shared".into(), 1, true, &active);
+        queue.add("readded".into(), 3, false, &active);
+        queue.add("waiting".into(), 2, true, &active);
+
+        assert!(!queue.coalesce("readded", 2));
+        assert!(queue.coalesce("shared", 1));
+        assert!(!queue.coalesce("shared", 1));
+        let (address, request) = queue.next(&active).unwrap();
+        assert_eq!(address, "readded");
+        assert_eq!(request.generation, 3);
+        assert_eq!(queue.next(&active).unwrap().0, "waiting");
+        assert!(queue.next(&active).is_none());
+    }
 
     #[test]
     fn pending_updates_keep_one_followup_and_replace_old_registration_policy() {

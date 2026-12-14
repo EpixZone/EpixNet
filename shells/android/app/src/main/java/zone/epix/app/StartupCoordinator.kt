@@ -48,6 +48,9 @@ internal class StartupCoordinator<N : Any>(
     private val native = scope.async(start = CoroutineStart.LAZY) {
         createNode().also { node = it }
     }
+    /** An EVX wake can reserve a cancellable generation before startup completes. */
+    suspend fun nativeHandle(): N = native.await()
+
     private val selection = Mutex()
     private var nextAttemptId = 0L
     private var current: Attempt? = null
@@ -61,6 +64,7 @@ internal class StartupCoordinator<N : Any>(
         request: StartupRequest,
         retryOf: Long? = null,
         resetConfig: Boolean = false,
+        retryFailedBoot: Boolean = false,
     ): BootResult {
         val work = selection.withLock {
             val previous = current
@@ -68,7 +72,7 @@ internal class StartupCoordinator<N : Any>(
             val retry = previous != null && previous.work.isCompleted &&
                 result != null && !result.succeeded &&
                 result.state != NodeState.SERVING && result.state != NodeState.STARTING &&
-                retryOf == previous.id
+                (retryOf == previous.id || retryFailedBoot && !resetConfig)
             if (previous != null && !retry) {
                 previous.work
             } else {
