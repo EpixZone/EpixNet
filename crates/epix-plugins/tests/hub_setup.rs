@@ -1,56 +1,25 @@
 //! The per-identity channel setup, end to end on one node: the plugin boots
 //! with no identity and answers reads with nothing; linking an identity makes
-//! the node publish that identity's key bundle into the hub, signed as that
-//! identity; a second identity gets its own directory; reads follow the xite's
-//! selected identity; xites without a channel grant are refused; removing an
-//! identity drops its private index rows.
+//! the node publish that identity's key bundle into the directory, signed as
+//! that identity, and nowhere else; a second identity gets its own folder;
+//! reads follow the xite's selected identity; xites without a channel grant
+//! are refused; removing an identity drops its private rows.
+//!
+//! This file holds ONE test on purpose: the two lab variables are read once
+//! per process.
+
+mod common;
 
 use epix_plugin::Plugin;
-use epix_plugins::channel::{ChannelPlugin, EPIX_MAIL_XITE};
-use epix_ui::state::{AppState, XiteEntry};
+use epix_plugins::channel::ChannelPlugin;
 use epix_ui::command::CommandRegistry;
+use epix_ui::state::{AppState, XiteEntry};
 use epix_ui::{WsCommand, WsSession};
 use epix_xite::XiteStorage;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// A hub xite: the pool descriptor at the root, and user directories gated by
-/// the xID chain cert with the bundle file rules the Mail xite used.
-fn write_hub(hub_key: &str, hub: &str, storage: &XiteStorage) -> Value {
-    let mut users = json!({
-        "address": hub,
-        "inner_path": "data/users/content.json",
-        "modified": 1.0,
-        "files": {},
-        "user_contents": {
-            "permissions": {},
-            "cert_signers": { "xid.epix": ["chain"] },
-            "permission_rules": {
-                ".*": { "files_allowed": "data\\.json|data-[0-9a-z]+\\.json", "max_size": 8192 }
-            }
-        }
-    });
-    epix_content::sign(&mut users, hub_key).unwrap();
-    storage
-        .write("data/users/content.json", &serde_json::to_vec(&users).unwrap())
-        .unwrap();
-    let mut root = json!({
-        "address": hub,
-        "modified": 1.0,
-        "files": {},
-        "includes": { "data/users/content.json": {} },
-        "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
-            "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
-        }}
-    });
-    epix_content::sign(&mut root, hub_key).unwrap();
-    storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
-    root
-}
 
 async fn wait_for<F, Fut>(what: &str, mut check: F)
 where
@@ -71,23 +40,46 @@ async fn read_json(state: &AppState, hub: &str, path: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn linked_identities_get_their_bundles_published_to_the_hub() {
+#[test]
+fn linked_identities_get_their_bundles_published_to_the_directory() {
+    let directory_key = epix_crypt::new_seed();
+    let directory = epix_crypt::privatekey_to_address(&directory_key).unwrap();
+    let mail_key = epix_crypt::new_seed();
+    let mail_xite = epix_crypt::privatekey_to_address(&mail_key).unwrap();
+    // Set before the runtime starts, so no other thread reads the environment.
+    common::name_lab_xites(&mail_xite, &directory);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(setup_end_to_end(directory_key, directory, mail_key, mail_xite));
+}
+
+async fn setup_end_to_end(
+    directory_key: String,
+    directory: String,
+    mail_key: String,
+    mail_xite: String,
+) {
     let home = tempfile::tempdir().unwrap();
     let state = AppState::with_data_dir("test", home.path());
-    let hub_key = epix_crypt::new_seed();
-    let hub = epix_crypt::privatekey_to_address(&hub_key).unwrap();
-    let storage = XiteStorage::new(home.path().join("data").join(&hub));
-    let root = write_hub(&hub_key, &hub, &storage);
-    state.add_xite(&hub, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
-    state.config_set("channel_xite", json!(hub)).await;
-    state.config_set("channel_legacy_xites", json!("")).await;
+    let storage = XiteStorage::new(home.path().join("data").join(&directory));
+    let root = common::write_directory(&directory_key, &directory, &storage);
+    state.add_xite(&directory, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+    let mail_storage = XiteStorage::new(home.path().join("data").join(&mail_xite));
+    let mail_root = common::write_channel_xite(&mail_key, &mail_xite, &mail_storage);
+    state
+        .add_xite(&mail_xite, XiteEntry { storage: mail_storage.clone(), content: Some(mail_root) })
+        .await;
+    // The single-hub settings of earlier releases are ignored and removed.
+    state.config_set("channel_xite", json!(mail_xite)).await;
 
     let commands = ChannelPlugin.ws_commands();
     let cmd = |name: &str| -> Arc<dyn WsCommand> {
         commands.iter().find(|c| c.name() == name).cloned().unwrap_or_else(|| panic!("{name}"))
     };
-    let mail = WsSession::new_trusted(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
+    let mail = WsSession::new_trusted(state.clone(), Some(mail_xite.clone()));
 
     // Boot with no identity at all: the plugin comes up, the hub is found, and
     // every read answers with nothing rather than an error.
@@ -99,11 +91,14 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     .await;
     assert_eq!(threads.handle(&mail, &json!([{}])).await.unwrap(), json!({ "threads": [] }));
     let info_cmd = cmd("channelSessionInfo");
-    wait_for("the hub", || async {
-        info_cmd.handle(&mail, &json!([{}])).await.unwrap()["hub_ready"] == true
+    wait_for("the directory and the channel", || async {
+        let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
+        info["directory_ready"] == true && info["channel_state"] == "ready"
     })
     .await;
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
+    assert_eq!(info["channel"], mail_xite, "{info}");
+    assert!(state.config_get("channel_xite").await.is_none_or(|v| v.is_null()));
     assert!(info["identity"].is_null(), "{info}");
     assert_eq!(info["identities"], json!([]));
     assert_eq!(info["key_bundle_published"], false);
@@ -126,10 +121,14 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
             .any(|r| r["xid"] == "alice.epix" && r["status"]["Channels"]["state"] == "published")
     })
     .await;
-    let bundle = read_json(&state, &hub, "data/users/alice.epix/data.json").await.unwrap();
+    let bundle = read_json(&state, &directory, "data/users/alice.epix/data.json").await.unwrap();
     assert_eq!(bundle["auth"], alice);
     assert!(bundle["auth_sig"].is_string(), "authenticated bundle: {bundle}");
-    let content = read_json(&state, &hub, "data/users/alice.epix/content.json").await.unwrap();
+    assert_eq!(bundle["v"], 4, "{bundle}");
+    // A bundle names no xite and lives in the directory only.
+    assert!(read_json(&state, &mail_xite, "data/users/alice.epix/data.json").await.is_none());
+    assert!(mail_storage.list_files().unwrap().iter().all(|path| !path.starts_with("data/")));
+    let content = read_json(&state, &directory, "data/users/alice.epix/content.json").await.unwrap();
     assert_eq!(content["cert_user_id"], "alice@xid.epix");
     assert_eq!(content["cert_auth_type"], "xid");
     assert!(content["signs"][&alice].is_string(), "signed as alice: {content}");
@@ -145,7 +144,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     // A second identity gets its own directory; the first is untouched.
     let bob = state.test_support_link_identity("bob").await;
     wait_for("bob's bundle in the hub", || async {
-        read_json(&state, &hub, "data/users/bob.epix/data.json").await.is_some()
+        read_json(&state, &directory, "data/users/bob.epix/data.json").await.is_some()
             && state
                 .identity_config_rows()
                 .await
@@ -153,13 +152,13 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
                 .any(|r| r["xid"] == "bob.epix" && r["status"]["Channels"]["state"] == "published")
     })
     .await;
-    let bob_bundle = read_json(&state, &hub, "data/users/bob.epix/data.json").await.unwrap();
+    let bob_bundle = read_json(&state, &directory, "data/users/bob.epix/data.json").await.unwrap();
     assert_eq!(bob_bundle["auth"], bob);
-    let alice_again = read_json(&state, &hub, "data/users/alice.epix/data.json").await.unwrap();
+    let alice_again = read_json(&state, &directory, "data/users/alice.epix/data.json").await.unwrap();
     assert_eq!(alice_again["auth"], alice, "alice's slot was not clobbered");
 
     // Reads follow the xite's selected identity: Mail switched to bob sees bob.
-    state.identity_select(EPIX_MAIL_XITE, Some(&bob)).await.unwrap();
+    state.identity_select(&mail_xite, Some(&bob)).await.unwrap();
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
     assert_eq!(info["identity"]["xid"], "bob.epix");
     assert_eq!(info["identities"].as_array().unwrap().len(), 2);
@@ -224,7 +223,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     for c in ChannelPlugin.ws_commands() {
         registry.register(c);
     }
-    let mail_page = WsSession::new(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
+    let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
     let err = registry
         .dispatch(&mail_page, "channelIdentitySetEnabled", &json!([bob, false]), 7)
         .await
@@ -264,7 +263,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
         !info["identities"].as_array().unwrap().iter().any(|i| i["xid"] == "bob.epix")
     })
     .await;
-    assert!(read_json(&state, &hub, "data/users/bob.epix/data.json").await.is_some());
+    assert!(read_json(&state, &directory, "data/users/bob.epix/data.json").await.is_some());
     // Mail's override pointed at bob and was cleared with him: it inherits
     // the default (alice) again.
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
@@ -273,7 +272,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     // On a public gateway every page is refused, Epix Mail included, so no
     // visitor acts as the gateway node's identity; the operator socket is not.
     state.config_set("ui_restrict", json!(true)).await;
-    let mail_page = WsSession::new(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
+    let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
     for (session, who) in [(&mail_page, "mail"), (&dm, "talk")] {
         let err = info_cmd.handle(session, &json!([{}])).await.unwrap_err();
         assert!(err.contains("public gateways"), "{who}: {err}");

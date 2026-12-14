@@ -7,41 +7,29 @@
 //! and must be set before anything reads it; a second test in this binary
 //! would race the first for it.
 
+mod common;
+
 use epix_plugin::Plugin;
 use epix_plugins::channel::{
-    mail_xite, ChannelPlugin, ChannelState, EPIX_MAIL_XITE, MAIL_XITE_ENV,
+    directory_xite, mail_xite, ChannelPlugin, ChannelState, DIRECTORY_XITE_ENV, EPIX_MAIL_XITE,
+    MAIL_XITE_ENV,
 };
 use epix_ui::state::{AppState, XiteEntry};
 use epix_ui::{WsCommand, WsSession};
 use epix_xite::XiteStorage;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// A local hub, so the plugin never looks for one on the network.
-fn write_hub(hub_key: &str, hub: &str, storage: &XiteStorage) -> Value {
-    let mut root = json!({
-        "address": hub,
-        "modified": 1.0,
-        "files": {},
-        "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
-            "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
-        }}
-    });
-    epix_content::sign(&mut root, hub_key).unwrap();
-    storage
-        .write("content.json", &serde_json::to_vec(&root).unwrap())
-        .unwrap();
-    root
-}
 
 #[test]
 fn the_mail_privilege_follows_the_named_xite() {
     // A lab's own copy of Mail: any well-formed address other than the real one.
-    let lab_mail = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    let mail_key = epix_crypt::new_seed();
+    let lab_mail = epix_crypt::privatekey_to_address(&mail_key).unwrap();
     assert_ne!(lab_mail, EPIX_MAIL_XITE);
+    // And its own directory, named the same way.
+    let directory_key = epix_crypt::new_seed();
+    let lab_directory = epix_crypt::privatekey_to_address(&directory_key).unwrap();
     // Set before the runtime starts, so no other thread exists that could be
     // reading the environment. Upper case and padded, to show the node
     // compares the canonical form.
@@ -49,33 +37,47 @@ fn the_mail_privilege_follows_the_named_xite() {
         MAIL_XITE_ENV,
         format!("  {}\n", lab_mail.to_ascii_uppercase()),
     );
+    std::env::set_var(DIRECTORY_XITE_ENV, &lab_directory);
     assert_eq!(mail_xite(), lab_mail);
+    assert_eq!(directory_xite(), lab_directory);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap()
-        .block_on(pages_and_operator(lab_mail));
+        .block_on(pages_and_operator(lab_mail, mail_key, lab_directory, directory_key));
 }
 
-async fn pages_and_operator(lab_mail: String) {
+async fn pages_and_operator(
+    lab_mail: String,
+    mail_key: String,
+    lab_directory: String,
+    directory_key: String,
+) {
     let home = tempfile::tempdir().unwrap();
     let state = AppState::with_data_dir("test", home.path());
-    let hub_key = epix_crypt::new_seed();
-    let hub = epix_crypt::privatekey_to_address(&hub_key).unwrap();
-    let storage = XiteStorage::new(home.path().join("data").join(&hub));
-    let root = write_hub(&hub_key, &hub, &storage);
-    state
-        .add_xite(
-            &hub,
-            XiteEntry {
-                storage: storage.clone(),
-                content: Some(root),
-            },
-        )
-        .await;
-    state.config_set("channel_xite", json!(hub)).await;
-    state.config_set("channel_legacy_xites", json!("")).await;
+    for (address, key, is_mail) in [
+        (&lab_mail, &mail_key, true),
+        (&lab_directory, &directory_key, false),
+    ] {
+        let storage = XiteStorage::new(home.path().join("data").join(address));
+        let root = if is_mail {
+            common::write_channel_xite(key, address, &storage)
+        } else {
+            common::write_directory(key, address, &storage)
+        };
+        state
+            .add_xite(
+                address,
+                XiteEntry {
+                    storage,
+                    content: Some(root),
+                },
+            )
+            .await;
+    }
+    // Any third xite: it holds no privilege.
+    let hub = lab_directory.clone();
 
     let commands = ChannelPlugin.ws_commands();
     let cmd = |name: &str| -> Arc<dyn WsCommand> {
@@ -121,7 +123,7 @@ async fn pages_and_operator(lab_mail: String) {
         .handle(&lab_page, &json!([{}]))
         .await
         .expect("the named xite is the mail client");
-    assert_eq!(seen["client_xite"], lab_mail);
+    assert_eq!(seen["channel"], lab_mail);
     assert_eq!(
         threads.handle(&lab_page, &json!([{}])).await.unwrap(),
         json!({ "threads": [] })
@@ -147,7 +149,8 @@ async fn pages_and_operator(lab_mail: String) {
         );
     }
 
-    // The operator still sees everything, and is told which xite is the client.
+    // The operator still sees everything, and is told which xite the channel
+    // is.
     let seen = info.handle(&operator, &json!([{}])).await.unwrap();
-    assert_eq!(seen["client_xite"], lab_mail);
+    assert_eq!(seen["channel"], lab_mail);
 }

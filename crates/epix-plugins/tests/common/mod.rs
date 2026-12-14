@@ -22,6 +22,77 @@ pub fn channel_pool_rule(pow_bits: u32) -> Value {
     })
 }
 
+/// Write and sign a directory xite: user folders gated by the xID chain cert,
+/// with the rules for bundle files, and no pool. Returns its root.
+pub fn write_directory(key: &str, address: &str, storage: &epix_xite::XiteStorage) -> Value {
+    let mut users = json!({
+        "address": address,
+        "inner_path": "data/users/content.json",
+        "modified": 1.0,
+        "files": {},
+        "user_contents": {
+            "permissions": {},
+            "cert_signers": { "xid.epix": ["chain"] },
+            "permission_rules": {
+                ".*": { "files_allowed": "data\\.json|data-[0-9a-z]+\\.json", "max_size": 65536 }
+            }
+        }
+    });
+    epix_content::sign(&mut users, key).unwrap();
+    storage
+        .write("data/users/content.json", &serde_json::to_vec(&users).unwrap())
+        .unwrap();
+    let mut root = json!({
+        "address": address,
+        "modified": 1.0,
+        "files": {},
+        "includes": { "data/users/content.json": {} }
+    });
+    epix_content::sign(&mut root, key).unwrap();
+    storage
+        .write("content.json", &serde_json::to_vec(&root).unwrap())
+        .unwrap();
+    root
+}
+
+/// Write and sign a channel xite: the channel declaration with its pool rule,
+/// and no user content. Returns its root.
+pub fn write_channel_xite(key: &str, address: &str, storage: &epix_xite::XiteStorage) -> Value {
+    let mut root = json!({
+        "address": address,
+        "modified": 1.0,
+        "files": {},
+        "channel": { "v": 1, "pool": "channels", "link": "?Thread/{conv_id}" },
+        "pool": { "channels": channel_pool_rule(16) },
+        "ignore": "pool/.*"
+    });
+    epix_content::sign(&mut root, key).unwrap();
+    storage
+        .write("content.json", &serde_json::to_vec(&root).unwrap())
+        .unwrap();
+    root
+}
+
+/// Name this process's Epix Mail and directory. The node reads each variable
+/// once, so call this once per test binary, before a runtime starts and
+/// before anything asks which xites they are.
+pub fn name_lab_xites(mail: &str, directory: &str) {
+    std::env::set_var(epix_plugins::channel::MAIL_XITE_ENV, mail);
+    std::env::set_var(epix_plugins::channel::DIRECTORY_XITE_ENV, directory);
+    assert_eq!(epix_plugins::channel::mail_xite(), mail);
+    assert_eq!(epix_plugins::channel::directory_xite(), directory);
+}
+
+/// The paths of the pool shards a xite's folder holds.
+pub fn pool_files(storage: &epix_xite::XiteStorage) -> Vec<String> {
+    storage
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .filter(|path| path.starts_with("pool/") && path.ends_with(".json"))
+        .collect()
+}
+
 /// The root content of a xite at `address` that declares a channel pool.
 pub fn channel_root(address: &str, pow_bits: u32) -> Value {
     json!({ "address": address, "pool": { "channels": channel_pool_rule(pow_bits) } })

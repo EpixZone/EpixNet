@@ -41,18 +41,14 @@ const OUTBOX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 
 /// The channel-specific state a running node holds — installed once at startup and
 /// retrieved by the `channel*` commands from the bound `AppState`.
-/// The channel hub: the xite that holds every identity's key bundle
-/// (`data/users/<name>.epix/`) and the anonymous envelope pool. It is the xID
-/// xite, so linking an identity and publishing its channel keys land in one
-/// place; the node auto-adds it when channels are on. The default when
-/// `channel_xite` is unset or blank. The Config page default MUST equal this
-/// (a schema test pins it).
-pub const DEFAULT_CHANNEL_XITE: &str = epix_ui::state::XID_XITE_ADDRESS;
+/// The directory: the xite that holds every identity's key bundle
+/// (`data/users/<name>.epix/`). It is the xID xite, so linking an identity and
+/// publishing its channel keys land in one place. It holds no messages: each
+/// channel xite owns its own pool.
+pub const DIRECTORY_XITE: &str = epix_ui::state::XID_XITE_ADDRESS;
 
-/// The Epix Mail xite: the mail CLIENT. Feed rows deep-link to it, and the
-/// legacy (pre-pool) `messages.json` import reads from it. Until the hub
-/// cutover completes it also hosted the pool, so it is the default entry of
-/// `channel_legacy_xites` (pools still indexed read-only).
+/// The Epix Mail xite: the mail client, and the channel xite every node adds
+/// by itself. Its pool holds the mail records and feed rows link to it.
 pub const EPIX_MAIL_XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
 /// Environment variable that names another xite as Epix Mail, for test
@@ -67,46 +63,70 @@ pub const EPIX_MAIL_XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 /// can set the node's environment can also replace its data directory.
 pub const MAIL_XITE_ENV: &str = "EPIX_LAB_MAIL_XITE";
 
-/// The xite a value of [`MAIL_XITE_ENV`] selects: the real Epix Mail when it
-/// is unset or blank, the named xite when it is a well-formed address (in the
-/// lowercase form addresses are compared in), and an error otherwise.
-fn mail_xite_from(value: Option<&str>) -> Result<String, String> {
+/// Environment variable that names another xite as the directory, for test
+/// networks, for the same reason as [`MAIL_XITE_ENV`]: a lab cannot sign the
+/// real xID xite. A bundle is trusted through the chain, never through the
+/// xite it was read from, so this moves no trust.
+pub const DIRECTORY_XITE_ENV: &str = "EPIX_LAB_DIRECTORY_XITE";
+
+/// The xite a value of a lab variable selects: `default` when it is unset or
+/// blank, the named xite when it is a well-formed address (in the lowercase
+/// form addresses are compared in), and an error otherwise.
+fn lab_xite_from(var: &str, default: &str, value: Option<&str>) -> Result<String, String> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(EPIX_MAIL_XITE.to_string());
+        return Ok(default.to_string());
     };
     if !epix_crypt::is_valid_address(value) {
-        return Err(format!("{MAIL_XITE_ENV} is not a xite address: {value:?}"));
+        return Err(format!("{var} is not a xite address: {value:?}"));
     }
     Ok(value.to_ascii_lowercase())
 }
 
-/// The outcome of reading [`MAIL_XITE_ENV`], kept for the life of the process.
-struct MailXite {
+#[cfg(test)]
+fn mail_xite_from(value: Option<&str>) -> Result<String, String> {
+    lab_xite_from(MAIL_XITE_ENV, EPIX_MAIL_XITE, value)
+}
+
+/// The outcome of reading a lab variable, kept for the life of the process.
+struct LabXite {
     address: String,
     /// Why the variable's value was not used, if it was refused.
     refused: Option<String>,
 }
 
-/// What the node does with the variable as the process sees it. Fails
-/// closed: a value the node cannot use never moves the Mail privilege
-/// anywhere; the real address keeps it and the reason is kept for the log.
-fn mail_xite_resolve(var: Result<String, std::env::VarError>) -> MailXite {
-    let resolved = match var {
-        Ok(value) => mail_xite_from(Some(&value)),
-        Err(std::env::VarError::NotPresent) => mail_xite_from(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(format!("{MAIL_XITE_ENV} is not valid UTF-8"))
-        }
+/// What the node does with a lab variable as the process sees it. Fails
+/// closed: a value the node cannot use never moves a role anywhere; the real
+/// address keeps it and the reason is kept for the log.
+fn lab_xite_resolve(
+    var: &str,
+    default: &str,
+    value: Result<String, std::env::VarError>,
+) -> LabXite {
+    let resolved = match value {
+        Ok(value) => lab_xite_from(var, default, Some(&value)),
+        Err(std::env::VarError::NotPresent) => lab_xite_from(var, default, None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{var} is not valid UTF-8")),
     };
     match resolved {
-        Ok(address) => MailXite { address, refused: None },
-        Err(reason) => MailXite { address: EPIX_MAIL_XITE.to_string(), refused: Some(reason) },
+        Ok(address) => LabXite { address, refused: None },
+        Err(reason) => LabXite { address: default.to_string(), refused: Some(reason) },
     }
 }
 
-fn mail_xite_setting() -> &'static MailXite {
-    static SETTING: std::sync::OnceLock<MailXite> = std::sync::OnceLock::new();
+fn mail_xite_resolve(var: Result<String, std::env::VarError>) -> LabXite {
+    lab_xite_resolve(MAIL_XITE_ENV, EPIX_MAIL_XITE, var)
+}
+
+fn mail_xite_setting() -> &'static LabXite {
+    static SETTING: std::sync::OnceLock<LabXite> = std::sync::OnceLock::new();
     SETTING.get_or_init(|| mail_xite_resolve(std::env::var(MAIL_XITE_ENV)))
+}
+
+fn directory_xite_setting() -> &'static LabXite {
+    static SETTING: std::sync::OnceLock<LabXite> = std::sync::OnceLock::new();
+    SETTING.get_or_init(|| {
+        lab_xite_resolve(DIRECTORY_XITE_ENV, DIRECTORY_XITE, std::env::var(DIRECTORY_XITE_ENV))
+    })
 }
 
 /// The xite this node treats as Epix Mail: [`EPIX_MAIL_XITE`], unless a test
@@ -115,20 +135,30 @@ pub fn mail_xite() -> &'static str {
     &mail_xite_setting().address
 }
 
+/// The xite this node reads and publishes key bundles in: [`DIRECTORY_XITE`],
+/// unless a test network named its own through [`DIRECTORY_XITE_ENV`]. Read
+/// once.
+pub fn directory_xite() -> &'static str {
+    &directory_xite_setting().address
+}
+
 pub struct ChannelState {
     pub db: Arc<ChannelDb>,
     /// What belongs to an identity and not to one channel: prekey
     /// generations, peer pins, consumed openers.
     pub identity_db: Arc<IdentityDb>,
     pub engine: Arc<dyn Engine>,
-    /// The hub: where key bundles and the pool live.
+    /// The directory: where key bundles are read and published.
+    pub directory: String,
+    /// The channel xite this state serves: its pool holds the records and
+    /// its address names the private file.
     pub xite: String,
-    /// Pools still indexed read-only during the hub cutover (records and
-    /// bundles are read from them; nothing is ever sent to them).
-    pub legacy_xites: Vec<String>,
-    /// Set once the hub is present locally with its pool descriptor.
-    pub hub_ready: std::sync::atomic::AtomicBool,
-    pub hub_ready_notify: tokio::sync::Notify,
+    /// Set once the directory is on the node with its verified user rules.
+    /// Gates bundle publishing and key lookups, nothing else.
+    pub directory_ready: std::sync::atomic::AtomicBool,
+    pub directory_ready_notify: tokio::sync::Notify,
+    /// Set once the channel xite is on the node and declares its pool.
+    pub channel_ready: std::sync::atomic::AtomicBool,
     /// Wakes the per-identity setup worker (see `channel_setup`).
     pub setup_wake: tokio::sync::Notify,
     /// Client xites that receive `channelEvent`s: xite -> app scope (`None` =
@@ -168,8 +198,8 @@ impl ChannelState {
         db: Arc<ChannelDb>,
         identity_db: Arc<IdentityDb>,
         engine: Arc<dyn Engine>,
+        directory: String,
         xite: String,
-        legacy_xites: Vec<String>,
     ) -> Self {
         let mut clients = std::collections::HashMap::new();
         clients.insert(mail_xite().to_string(), None);
@@ -177,10 +207,11 @@ impl ChannelState {
             db,
             identity_db,
             engine,
+            directory,
             xite,
-            legacy_xites,
-            hub_ready: std::sync::atomic::AtomicBool::new(false),
-            hub_ready_notify: tokio::sync::Notify::new(),
+            directory_ready: std::sync::atomic::AtomicBool::new(false),
+            directory_ready_notify: tokio::sync::Notify::new(),
+            channel_ready: std::sync::atomic::AtomicBool::new(false),
             setup_wake: tokio::sync::Notify::new(),
             clients: tokio::sync::RwLock::new(clients),
             send_lock: tokio::sync::Mutex::new(()),
@@ -195,17 +226,11 @@ impl ChannelState {
         }
     }
 
-    /// Every pool this node indexes: the hub first, then the legacy pools.
-    pub fn pool_xites(&self) -> Vec<String> {
-        let mut out = vec![self.xite.clone()];
-        out.extend(self.legacy_xites.iter().cloned());
-        out
-    }
-
     #[cfg(test)]
     pub(crate) fn for_test(db: Arc<ChannelDb>, engine: Arc<dyn Engine>, xite: String) -> Self {
         let identity_db = Arc::new(IdentityDb::memory().expect("in-memory identity database"));
-        let state = Self::new(db, identity_db, engine, xite, Vec::new());
+        // One test xite plays both roles.
+        let state = Self::new(db, identity_db, engine, xite.clone(), xite);
         // Unit tests stage sends without the RLN reconciliation pass.
         state.rln_usage_ready.store(true, std::sync::atomic::Ordering::Release);
         state
@@ -564,7 +589,7 @@ pub(crate) async fn identity_ctx_for(
     ms: &ChannelState,
     identity: &epix_user::Identity,
 ) -> Result<IdentityCtx, String> {
-    let identity_id = ensure_identity_row(&ms.db, identity)?;
+    let identity_id = ensure_identity_row(ms, identity)?;
     let seed = state.derive_consumer_seed("channel", &identity.auth_address).await;
     Ok(IdentityCtx {
         identity_id,
@@ -574,25 +599,53 @@ pub(crate) async fn identity_ctx_for(
     })
 }
 
-/// The private-index row for a linked identity, created on first use. Keeps
-/// an existing row's stored bundle (the upsert would otherwise clear it).
+/// The row of a linked identity, created on first use. `identity.db` gives
+/// the identity its id and keeps its setup state; the channel file keeps a
+/// copy under the same id, which is what its own rows refer to.
 pub(crate) fn ensure_identity_row(
-    db: &ChannelDb,
+    ms: &ChannelState,
     identity: &epix_user::Identity,
 ) -> Result<i64, String> {
+    let db_err = |e: epix_core::Error| e.to_string();
     let xid = identity.xid();
-    match db.identity_by_auth(&identity.auth_address).map_err(|e| e.to_string())? {
+    let auth = identity.auth_address.as_str();
+    let (identity_id, enabled) = match ms.identity_db.identity_by_auth(auth).map_err(db_err)? {
         Some(row) => {
             if row.xid != xid {
-                db.upsert_identity(&xid, &identity.auth_address, 0, row.bundle_json.as_deref())
-                    .map_err(|e| e.to_string())?;
+                // The upsert would clear a stored bundle; pass it back.
+                ms.identity_db
+                    .upsert_identity(&xid, auth, 0, row.bundle_json.as_deref())
+                    .map_err(db_err)?;
             }
-            Ok(row.identity_id)
+            (row.identity_id, row.enabled)
         }
-        None => db
-            .upsert_identity(&xid, &identity.auth_address, 0, None)
-            .map_err(|e| e.to_string()),
-    }
+        None => (
+            ms.identity_db.upsert_identity(&xid, auth, 0, None).map_err(db_err)?,
+            true,
+        ),
+    };
+    ms.db.mirror_identity(identity_id, &xid, auth, enabled).map_err(db_err)?;
+    Ok(identity_id)
+}
+
+/// Turn one identity's channels on or off, in `identity.db` and in the
+/// channel file's copy (its unread counts skip an identity that is off).
+pub(crate) fn set_identity_enabled(
+    ms: &ChannelState,
+    identity_id: i64,
+    enabled: bool,
+) -> Result<(), String> {
+    let db_err = |e: epix_core::Error| e.to_string();
+    ms.identity_db.set_identity_enabled(identity_id, enabled).map_err(db_err)?;
+    ms.db.set_identity_enabled(identity_id, enabled).map_err(db_err)
+}
+
+/// Forget an identity: its keys and setup state, and its mail in the channel
+/// file.
+pub(crate) fn delete_identity(ms: &ChannelState, identity_id: i64) -> Result<(), String> {
+    let db_err = |e: epix_core::Error| e.to_string();
+    ms.db.delete_identity(identity_id).map_err(db_err)?;
+    ms.identity_db.delete_identity(identity_id).map_err(db_err)
 }
 
 /// Weeks a new prekey generation may be used to start a thread.
@@ -664,10 +717,6 @@ pub(crate) fn ensure_identity_bundle(
         return Err("channel auth key does not match the linked address".into());
     }
     let db_err = |e: epix_core::Error| e.to_string();
-    // The identity file keeps its own copy of the row, under the same id.
-    if let Some(row) = ms.db.identity_by_id(identity_id).map_err(db_err)? {
-        ms.identity_db.adopt_identity(&row).map_err(db_err)?;
-    }
     let inst = match ms.identity_db.inst(identity_id).map_err(db_err)? {
         Some(inst) => inst,
         None => {
@@ -814,7 +863,7 @@ struct LocalIdentities {
 
 async fn build_identities(state: &Arc<AppState>, ms: &ChannelState) -> LocalIdentities {
     let mut out = LocalIdentities { keys: Vec::new(), meta: std::collections::HashMap::new() };
-    let Ok(rows) = ms.db.identities() else { return out };
+    let Ok(rows) = ms.identity_db.identities() else { return out };
     for r in rows.into_iter().filter(|r| r.enabled) {
         // An identity with no generation yet has published nothing a sender
         // could have opened a thread to. Its sessions still receive.
@@ -1432,6 +1481,31 @@ pub(crate) async fn channel_address(state: &Arc<AppState>, ms: &ChannelState) ->
         .map(|rule| rule.channel)
 }
 
+/// Where the channel xite stands, for a page: `absent`, `downloading`,
+/// `no_channel_declared` or `ready`, with a sentence saying why it is not
+/// ready.
+pub(crate) async fn channel_readiness(
+    state: &Arc<AppState>,
+    ms: &ChannelState,
+) -> (&'static str, Option<String>) {
+    if channel_address(state, ms).await.is_some() {
+        return ("ready", None);
+    }
+    if !state.has_xite(&ms.xite).await {
+        return ("absent", Some(format!("{} is not on this node yet", ms.xite)));
+    }
+    if state.content(&ms.xite).await.is_none() || !state.xite_core_complete(&ms.xite).await {
+        return ("downloading", Some(format!("{} is still downloading", ms.xite)));
+    }
+    (
+        "no_channel_declared",
+        Some(format!(
+            "the copy of {} on this node declares no channel pool; waiting for its current version",
+            ms.xite
+        )),
+    )
+}
+
 async fn index_batch(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
@@ -1451,7 +1525,7 @@ async fn index_batch(
     // Published bundles, so that the check of a first contact's sender can
     // look a name up inside spawn_blocking.
     let bundles =
-        match load_published_bundles(state, &ms.pool_xites(), ms.engine.as_ref(), &ms.db).await {
+        match load_published_bundles(state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await {
             Ok(bundles) => bundles,
             Err(e) => return Err(format!("channel revocation refresh failed closed: {e}")),
         };
@@ -1966,7 +2040,6 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelMarkRead),
             Arc::new(ChannelSetConvState),
             Arc::new(ChannelDeleteLocal),
-            Arc::new(ChannelMigrateLegacy),
             Arc::new(ChannelRlnStatus),
             Arc::new(IdentityRlnCommitment),
             Arc::new(ChannelSubscribe),
@@ -2145,7 +2218,6 @@ async fn run_channel_indexer(
     mut rx: tokio::sync::broadcast::Receiver<epix_ui::pool::PoolDelta>,
     mut barriers: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
 ) {
-    let pools = ms.pool_xites();
     loop {
         let event = tokio::select! {
             biased;
@@ -2156,125 +2228,146 @@ async fn run_channel_indexer(
             }
         };
         match event {
-            Ok(delta) if pools.contains(&delta.address) => {
+            Ok(delta) if delta.address == ms.xite => {
                 index_records(state, ms, delta.records.as_ref().clone()).await;
             }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                for pool in &pools {
-                    let all = state.pool_all_records(pool).await;
-                    index_records(state, ms, all).await;
-                }
+                let all = state.pool_all_records(&ms.xite).await;
+                index_records(state, ms, all).await;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }
 
-/// The hub this node uses, from the persisted `channel_xite`. Unset or blank
-/// means the xID xite. A value naming Epix Mail is the first cutover's
-/// Phase 0 setting (Mail hosted the pool then); channels have since moved to
-/// the xID xite and Mail's content.json declares no pool any more, so a node
-/// that kept the setting would wait for a hub that never comes. It is treated
-/// as blank; the second value says the persisted setting should be cleared so
-/// the Config page shows what the node actually uses.
-fn migrate_hub_xite(value: Option<Value>) -> (String, bool) {
-    let configured = value
-        .and_then(|v| v.as_str().map(str::trim).map(String::from))
-        .filter(|s| !s.is_empty());
-    match configured {
-        Some(x) if x == EPIX_MAIL_XITE => (DEFAULT_CHANNEL_XITE.to_string(), true),
-        Some(x) => (x, false),
-        None => (DEFAULT_CHANNEL_XITE.to_string(), false),
-    }
-}
+/// Settings of the single-hub model. Nothing reads them any more; a stored
+/// value is removed at boot so the Config page shows what the node uses.
+const REMOVED_CONFIG_KEYS: [&str; 3] =
+    ["channel_xite", "channel_legacy_xites", "channel_legacy_mail_xite"];
 
-async fn resolve_hub_xite(state: &Arc<AppState>) -> String {
-    let (xite, clear_stale) = migrate_hub_xite(state.config_get("channel_xite").await);
-    if clear_stale {
-        state
-            .log(
-                "INFO",
-                format!(
-                    "channels: channel_xite named Epix Mail, the pre-cutover pool host; channels moved to the xID xite {xite}, using it and clearing the setting"
-                ),
-            )
-            .await;
-        state.config_set("channel_xite", Value::Null).await;
-    }
-    xite
-}
-
-/// The configured legacy pool xites (`channel_legacy_xites`, one per line or
-/// comma-separated), minus the hub itself. Unset = Epix Mail's old pool.
-fn configured_legacy_xites(value: Option<Value>, hub: &str) -> Vec<String> {
-    let text = match value {
-        None => EPIX_MAIL_XITE.to_string(),
-        Some(Value::String(s)) => s,
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(_) => String::new(),
-    };
-    let mut out: Vec<String> = Vec::new();
-    for item in text.split(|c| c == '\n' || c == ',') {
-        let item = item.trim();
-        if item.is_empty() || item == hub || out.iter().any(|o| o == item) {
-            continue;
+async fn strip_removed_config(state: &Arc<AppState>) {
+    for key in REMOVED_CONFIG_KEYS {
+        if state.config_get(key).await.is_some_and(|value| !value.is_null()) {
+            state.config_set(key, Value::Null).await;
         }
-        out.push(item.to_string());
     }
-    out
 }
 
-/// Wait until the hub xite is served locally with its pool descriptor,
-/// cloning it on demand when the node can (a fresh node has never visited the
-/// xID xite). An operator's NoNewSites lock or an offline node just keeps
-/// waiting; channels come up the moment the hub lands, without a restart.
-async fn ensure_hub(state: &Arc<AppState>, ms: &ChannelState) {
-    let hub = ms.xite.clone();
+/// How long to wait before attempt `attempt` of a boot wait.
+fn boot_wait(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1u64 << attempt.min(7)).min(120))
+}
+
+/// Whether the directory can be used: on the node, with the signed rules for
+/// its user folders.
+async fn directory_present(state: &Arc<AppState>, directory: &str) -> bool {
+    state.has_xite(directory).await
+        && state
+            .read_xite_file(directory, "data/users/content.json")
+            .await
+            .is_some()
+}
+
+/// Wait until the directory is on the node, adding it on demand when the node
+/// may (a fresh node has never visited the xID xite). An operator's
+/// NoNewSites lock or an offline node just keeps waiting. This gates bundle
+/// publishing and key lookups only: the pool, the outbox and the indexer do
+/// not wait for it.
+async fn ensure_directory(state: Arc<AppState>, ms: Arc<ChannelState>) {
+    let directory = ms.directory.clone();
     let mut attempt = 0u32;
-    loop {
-        if state.has_xite(&hub).await {
-            if !state.pool_rules_for(&hub).await.is_empty() {
-                break;
-            }
-            // Served and complete but without a pool descriptor: nothing the
-            // node can fetch will change that, so say why channels are stuck
-            // instead of waiting silently (the on-demand path below returns
-            // without a word for a complete xite).
-            if attempt % 10 == 0 && state.xite_core_complete(&hub).await {
-                state
-                    .log(
-                        "WARNING",
-                        format!(
-                            "channels: hub xite {hub} is served locally but its content.json declares no pool; waiting for the hub owner to publish one"
-                        ),
-                    )
-                    .await;
-            }
-        }
+    while !directory_present(&state, &directory).await {
         if state.has_on_demand().await {
-            let added = state.ensure_xite(&hub).await;
+            let added = state.ensure_xite(&directory).await;
             if !added && attempt % 10 == 0 {
                 state
-                    .log("INFO", format!("channels: hub xite {hub} is not available yet (attempt {attempt})"))
+                    .log(
+                        "INFO",
+                        format!("channels: the directory xite {directory} is not available yet (attempt {attempt})"),
+                    )
                     .await;
             }
         } else if attempt == 0 {
             state
-                .log("INFO", format!("channels: waiting for the hub xite {hub}"))
+                .log("INFO", format!("channels: waiting for the directory xite {directory}"))
                 .await;
         }
         attempt += 1;
-        let secs = (1u64 << attempt.min(7)).min(120);
-        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        tokio::time::sleep(boot_wait(attempt)).await;
     }
-    ms.hub_ready.store(true, std::sync::atomic::Ordering::Release);
+    ms.directory_ready.store(true, std::sync::atomic::Ordering::Release);
     // A stored permit: the setup worker picks it up even if it was mid-pass.
-    ms.hub_ready_notify.notify_one();
+    ms.directory_ready_notify.notify_one();
+}
+
+/// Wait until the channel xite is on the node and its root declares the
+/// channel pool, adding it when the node may. Every channels-enabled node adds
+/// Epix Mail this way; a user who removes it gets it back at the next boot.
+///
+/// A copy from before this release is on the node but declares no such pool.
+/// Adding it again does nothing then, so the node asks its peers for the
+/// current root and looks again.
+async fn ensure_channel_xite(state: &Arc<AppState>, ms: &ChannelState) {
+    let xite = ms.xite.clone();
+    let mut attempt = 0u32;
+    while channel_address(state, ms).await.is_none() {
+        if state.has_xite(&xite).await {
+            state.request_xite_update(&xite).await;
+            if attempt % 10 == 0 {
+                state
+                    .log(
+                        "INFO",
+                        format!(
+                            "channels: {xite} is on this node but its root declares no channel pool yet; asking peers for the current one"
+                        ),
+                    )
+                    .await;
+            }
+        } else if state.has_on_demand().await {
+            let added = state.ensure_xite(&xite).await;
+            if !added && attempt % 10 == 0 {
+                state
+                    .log(
+                        "INFO",
+                        format!("channels: the channel xite {xite} is not available yet (attempt {attempt})"),
+                    )
+                    .await;
+            }
+        } else if attempt == 0 {
+            state
+                .log("INFO", format!("channels: waiting for the channel xite {xite}"))
+                .await;
+        }
+        attempt += 1;
+        tokio::time::sleep(boot_wait(attempt)).await;
+    }
+    ms.channel_ready.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Say which xites play the two roles when a lab variable moved one, and why
+/// a value was refused.
+async fn log_lab_xites(state: &Arc<AppState>) {
+    for (var, setting, real, role) in [
+        (MAIL_XITE_ENV, mail_xite_setting(), EPIX_MAIL_XITE, "Epix Mail"),
+        (DIRECTORY_XITE_ENV, directory_xite_setting(), DIRECTORY_XITE, "the directory"),
+    ] {
+        if let Some(reason) = &setting.refused {
+            state
+                .log("ERROR", format!("channels: {reason}; using the real xite for {role}"))
+                .await;
+        } else if setting.address != real {
+            state
+                .log(
+                    "WARN",
+                    format!(
+                        "channels: {var} is set: treating {} as {role} (for test networks only)",
+                        setting.address
+                    ),
+                )
+                .await;
+        }
+    }
 }
 
 async fn run_channel_plugin(state: Arc<AppState>) {
@@ -2283,24 +2376,10 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     if !state.config_bool("channel_enabled", true).await {
         return;
     }
-    let mail = mail_xite_setting();
-    if let Some(reason) = &mail.refused {
-        state
-            .log("ERROR", format!("channels: {reason}; using the real Epix Mail xite"))
-            .await;
-    } else if mail.address != EPIX_MAIL_XITE {
-        state
-            .log(
-                "WARN",
-                format!(
-                    "channels: {MAIL_XITE_ENV} is set: treating {} as Epix Mail (for test networks only)",
-                    mail.address
-                ),
-            )
-            .await;
-    }
-    let xite = resolve_hub_xite(&state).await;
-    let legacy_xites = configured_legacy_xites(state.config_get("channel_legacy_xites").await, &xite);
+    log_lab_xites(&state).await;
+    strip_removed_config(&state).await;
+    let directory = directory_xite().to_string();
+    let xite = mail_xite().to_string();
     let engine = build_engine();
     let (db, identity_db) = match open_db(&state, &xite).await {
         Ok(opened) => opened,
@@ -2319,8 +2398,8 @@ async fn run_channel_plugin(state: Arc<AppState>) {
         db.clone(),
         identity_db,
         engine.clone(),
+        directory,
         xite.clone(),
-        legacy_xites,
     ));
     if state.mobile_notifications_enabled(mail_xite()).await {
         let index = db.clone();
@@ -2340,9 +2419,10 @@ async fn run_channel_plugin(state: Arc<AppState>) {
         let m = ms.clone();
         tokio::spawn(retry_index_records(s, m));
     }
-    // Per-identity setup: derive keys, publish each identity's bundle into the
-    // hub, import that identity's legacy mail once. Runs from boot so a user
-    // who never opens Mail still gets set up.
+    // Per-identity setup: derive keys and publish each identity's bundle into
+    // the directory. Runs from boot so a user who never opens Mail still gets
+    // set up. It waits for the directory, and for nothing else.
+    tokio::spawn(ensure_directory(state.clone(), ms.clone()));
     tokio::spawn(crate::channel_setup::run_setup_worker(state.clone(), ms.clone()));
 
     let snippets = state.config_bool("channel_feed_snippets", false).await;
@@ -2357,11 +2437,12 @@ async fn run_channel_plugin(state: Arc<AppState>) {
         }))
         .await;
 
-    // Subscribe to the pool-delta bus BEFORE the hub lands and backfill starts,
-    // so no record's delta is missed.
+    // Subscribe to the pool-delta bus BEFORE the channel xite lands and
+    // backfill starts, so no record's delta is missed.
     let rx = state.subscribe_pool_deltas();
-    ensure_hub(&state, &ms).await;
 
+    // RLN comes first: a send is refused until its usage is reconciled, and
+    // that must not wait for either xite.
     install_channel_rln(&state, &ms, &xite).await;
 
     // Reconcile every provisional RLN range before any durable record can
@@ -2370,27 +2451,34 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     spawn_channel_outbox_worker(state.clone(), ms.clone());
     tokio::spawn(sent_history::run(state.clone(), ms.clone()));
 
-    // A shard can have committed durably just before a crash, after its delta
-    // was emitted but before the private index consumed it. No new delta is
-    // generated on restart, so scan the verified/routed local pools once
-    // before waiting for network activity.
-    for pool in ms.pool_xites() {
-        let retained = state.pool_all_records(&pool).await;
-        index_records(&state, &ms, retained).await;
+    tokio::spawn(run_channel_pool(state.clone(), ms.clone()));
+    run_channel_indexer(&state, &ms, rx, barriers).await;
+}
+
+/// What a channel's pool needs once its xite is on the node: one scan of what
+/// is already on disk, the historical backfill and the periodic sweep.
+async fn run_channel_pool(state: Arc<AppState>, ms: Arc<ChannelState>) {
+    ensure_channel_xite(&state, &ms).await;
+    // The gate was built before the root was there to describe it.
+    if let Some(rln) = state.capability::<crate::rln::RlnAdmission>(crate::rln::RLN_CAP) {
+        rln.refresh(&state, &ms.xite).await;
     }
 
-    // Newest-first historical backfill and the periodic anti-entropy sweep,
-    // for the hub and every legacy pool still being read.
+    // A shard can have committed durably just before a crash, after its delta
+    // was emitted but before the private index consumed it. No new delta is
+    // generated on restart, so scan the verified local pool once before
+    // waiting for network activity.
+    let retained = state.pool_all_records(&ms.xite).await;
+    index_records(&state, &ms, retained).await;
+
+    // Newest-first historical backfill and the periodic anti-entropy sweep.
     let weeks = state
         .config_get("channel_backfill_weeks")
         .await
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
         .unwrap_or(4);
-    for pool in ms.pool_xites() {
-        spawn_channel_backfill(state.clone(), ms.clone(), pool.clone(), weeks);
-        spawn_channel_sweep(state.clone(), ms.clone(), pool);
-    }
-    run_channel_indexer(&state, &ms, rx, barriers).await;
+    spawn_channel_backfill(state.clone(), ms.clone(), ms.xite.clone(), weeks);
+    spawn_channel_sweep(state.clone(), ms.clone(), ms.xite.clone());
 }
 
 // ===========================================================================
@@ -2461,7 +2549,7 @@ impl WsCommand for ChannelSessionInfo {
         // Every identity's state, for the account switcher (full grants only;
         // a scoped client learns nothing about the other personas).
         let identities: Vec<Value> = if scope.is_none() {
-            ms.db
+            ms.identity_db
                 .identities()
                 .map_err(|e| e.to_string())?
                 .into_iter()
@@ -2478,11 +2566,13 @@ impl WsCommand for ChannelSessionInfo {
         } else {
             Vec::new()
         };
+        let (channel_state, reason) = channel_readiness(&s.state, &ms).await;
         let mut info = json!({
             "enabled": true,
-            "xite": ms.xite,
-            "hub_ready": ms.hub_ready.load(std::sync::atomic::Ordering::Acquire),
-            "client_xite": mail_xite(),
+            "channel": ms.xite,
+            "channel_state": channel_state,
+            "reason": reason,
+            "directory_ready": ms.directory_ready.load(std::sync::atomic::Ordering::Acquire),
             "identity": Value::Null,
             "identities": identities,
             // Flat legacy fields the current Mail client reads.
@@ -2492,13 +2582,13 @@ impl WsCommand for ChannelSessionInfo {
             "outbox_error": Value::Null,
         });
         let Some(ctx) = identity else { return Ok(info) };
-        let row = ms.db.identity_by_id(ctx.identity_id).map_err(|e| e.to_string())?;
-        // "Published" means this device's bundle is COMMITTED in the hub:
+        let row = ms.identity_db.identity_by_id(ctx.identity_id).map_err(|e| e.to_string())?;
+        // "Published" means this device's bundle is COMMITTED in the directory:
         // written, valid, and hash-declared in the identity's SIGNED
         // content.json - not merely that the node derived keys, and not merely
         // that an unsigned draft sits on disk.
         let key_bundle_published =
-            own_bundle_committed(&s.state, &ms.xite, ms.engine.as_ref(), &ctx.auth, &norm_xid(&ctx.xid))
+            own_bundle_committed(&s.state, &ms.directory, ms.engine.as_ref(), &ctx.auth, &norm_xid(&ctx.xid))
                 .await;
         let app = resolve_app_filter(scope.clone(), requested_app(first_param_object(p)))?;
         let unread = ms.db.unread_count_in_app(ctx.identity_id, app.as_deref()).unwrap_or(0);
@@ -2707,7 +2797,7 @@ impl WsCommand for ChannelKeyLookup {
         // deduped device bundles (the same view the send fan-out uses). Sends
         // go to the hub, so only hub bundles count as reachable.
         let published =
-            load_published_bundles(&s.state, &[ms.xite.clone()], ms.engine.as_ref(), &ms.db).await?;
+            load_published_bundles(&s.state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await?;
         let mut out = serde_json::Map::new();
         for x in xids {
             let Some(xid) = x.as_str() else { continue };
@@ -3020,7 +3110,7 @@ async fn outbound_identity_auth(
     identity_id: i64,
 ) -> Result<String, String> {
     if identity_id > 0 {
-        if let Some(row) = ms.db.identity_by_id(identity_id).map_err(|e| e.to_string())? {
+        if let Some(row) = ms.identity_db.identity_by_id(identity_id).map_err(|e| e.to_string())? {
             return Ok(row.auth_address);
         }
     }
@@ -3836,7 +3926,7 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
     let members = channel_conversation_members(&request.recipients, &sender.xid);
     // Destinations come from the hub only: that is where every send lands.
     let published =
-        load_published_bundles(&s.state, &[ms.xite.clone()], ms.engine.as_ref(), &ms.db).await?;
+        load_published_bundles(&s.state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await?;
     let destinations = resolve_destinations(&ms, &request, &sender, &published).await?;
 
     let _staging_outbox_guard = channel_staging_guard(&ms).await?;
@@ -4050,103 +4140,6 @@ impl WsCommand for ChannelDeleteLocal {
         ensure_conv_in_scope(s, &ms, ctx.identity_id, conv).await?;
         ms.db.delete_conversation(ctx.identity_id, conv).map_err(|e| e.to_string())?;
         Ok(json!({ "ok": true }))
-    }
-}
-
-/// Import this identity's legacy (pre-ECX) mail from any `messages.json` still
-/// on disk into the private index. Idempotent: already-imported and undecryptable
-/// records are skipped, and nothing on the shared site is modified or removed.
-/// Runs automatically at plugin startup (see [`run_channel_plugin`]) so every
-/// legacy user sees their old mail with zero action, BEFORE any rule-driven
-/// cleanup can delete the legacy files out from under them; the WS command
-/// remains for an explicit re-run from the site's settings.
-/// The xite whose `data/users/*/messages.json` legacy mail is imported from:
-/// Epix Mail, the pre-pool mail site (`channel_legacy_mail_xite` overrides it
-/// for test networks). Never the hub.
-async fn legacy_mail_xite(state: &Arc<AppState>) -> String {
-    state
-        .config_get("channel_legacy_mail_xite")
-        .await
-        .and_then(|v| v.as_str().map(str::trim).map(String::from))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| EPIX_MAIL_XITE.to_string())
-}
-
-pub(crate) async fn import_legacy_mail(
-    state: &Arc<AppState>,
-    ms: &Arc<ChannelState>,
-    ctx: &IdentityCtx,
-) -> Result<epix_channel::legacy::LegacyImport, String> {
-    let mail_xite = legacy_mail_xite(state).await;
-    if !state.has_xite(&mail_xite).await {
-        return Ok(epix_channel::legacy::LegacyImport::default());
-    }
-    // The mail key (encrypt index 0) that decrypts legacy ECIES ciphertext
-    // sealed to me - the same key the old site used via eciesDecrypt. Every
-    // identity on the node shares it (its derivation is per xite, shifted by
-    // the xID provider domain, not per identity).
-    let privkey = state.user_encrypt_privatekey(&mail_xite, 0).await?;
-
-    // Gather every user's legacy messages.json currently on disk. Reading is
-    // non-destructive.
-    let mut containers: Vec<Value> = Vec::new();
-    for path in state.list_xite_files(&mail_xite).await {
-        if path.starts_with("data/users/") && path.ends_with("/messages.json") {
-            if let Some(bytes) = state.read_xite_file(&mail_xite, &path).await {
-                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                    containers.push(v);
-                }
-            }
-        }
-    }
-    if containers.is_empty() {
-        return Ok(epix_channel::legacy::LegacyImport::default());
-    }
-
-    // Decrypt + insert off the async runtime (one ECIES open per candidate).
-    let db = (*ms.db).clone();
-    let identity_id = ctx.identity_id;
-    let my_xid = ctx.xid.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        epix_channel::legacy::import_legacy_containers(&db, identity_id, &my_xid, &privkey, &containers)
-    })
-    .await
-    .map_err(|e| format!("legacy mail import task failed: {e}"))?;
-
-    // Refresh the badge if anything landed, and let the page reload threads.
-    if report.imported > 0 {
-        deliver_channel_event(
-            state,
-            ms,
-            json!({
-                "type": "migrated",
-                "imported": report.imported,
-                "identity_id": ctx.identity_id,
-                "xid": ctx.xid,
-                "auth": ctx.auth,
-                "app": "mail",
-            }),
-        )
-        .await;
-    }
-    Ok(report)
-}
-
-struct ChannelMigrateLegacy;
-#[async_trait]
-impl WsCommand for ChannelMigrateLegacy {
-    fn name(&self) -> &'static str {
-        "channelMigrateLegacy"
-    }
-    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
-        let ctx = require_identity(s, &ms, p).await?;
-        let report = import_legacy_mail(&s.state, &ms, &ctx).await?;
-        Ok(json!({
-            "imported": report.imported,
-            "skipped": report.skipped,
-            "scanned": report.scanned,
-        }))
     }
 }
 
@@ -4831,8 +4824,26 @@ mod feed_row_tests {
 
 #[cfg(test)]
 mod mail_seam_tests {
-    use super::{mail_xite_from, mail_xite_resolve, EPIX_MAIL_XITE, MAIL_XITE_ENV};
+    use super::{
+        lab_xite_resolve, mail_xite_from, mail_xite_resolve, DIRECTORY_XITE, DIRECTORY_XITE_ENV,
+        EPIX_MAIL_XITE, MAIL_XITE_ENV,
+    };
     use std::env::VarError;
+
+    /// The directory has the same seam with the same rule: the real xID xite
+    /// unless a well-formed address is named, and a refused value names its
+    /// own variable.
+    #[test]
+    fn the_directory_variable_follows_the_same_rule() {
+        let resolve = |value| lab_xite_resolve(DIRECTORY_XITE_ENV, DIRECTORY_XITE, value);
+        let unset = resolve(Err(VarError::NotPresent));
+        assert_eq!((unset.address.as_str(), &unset.refused), (DIRECTORY_XITE, &None));
+        let named = resolve(Ok(EPIX_MAIL_XITE.to_ascii_uppercase()));
+        assert_eq!((named.address.as_str(), &named.refused), (EPIX_MAIL_XITE, &None));
+        let malformed = resolve(Ok("nope".to_string()));
+        assert_eq!(malformed.address, DIRECTORY_XITE);
+        assert!(malformed.refused.unwrap().contains(DIRECTORY_XITE_ENV));
+    }
 
     const OTHER: &str = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
 
@@ -4961,38 +4972,28 @@ mod backfill_weeks_tests {
 }
 
 #[cfg(test)]
-mod legacy_pool_config_tests {
-    use super::{configured_legacy_xites, migrate_hub_xite, DEFAULT_CHANNEL_XITE, EPIX_MAIL_XITE};
+mod removed_config_tests {
+    use super::{strip_removed_config, REMOVED_CONFIG_KEYS};
+    use epix_ui::state::AppState;
     use serde_json::json;
 
-    /// A node upgraded from the first cutover, where `channel_xite` pointed at
-    /// Mail, must land on the xID hub and clear the stale setting; any other
-    /// explicit hub (test networks) is kept as is.
-    #[test]
-    fn stale_mail_hub_setting_migrates_to_the_xid_xite() {
-        assert_eq!(migrate_hub_xite(None), (DEFAULT_CHANNEL_XITE.to_string(), false));
-        assert_eq!(migrate_hub_xite(Some(json!("  "))), (DEFAULT_CHANNEL_XITE.to_string(), false));
-        assert_eq!(
-            migrate_hub_xite(Some(json!(format!(" {EPIX_MAIL_XITE} ")))),
-            (DEFAULT_CHANNEL_XITE.to_string(), true)
-        );
-        assert_eq!(migrate_hub_xite(Some(json!("epix1testhub"))), ("epix1testhub".to_string(), false));
-        assert_eq!(migrate_hub_xite(Some(json!(42))), (DEFAULT_CHANNEL_XITE.to_string(), false));
-    }
-
-    #[test]
-    fn legacy_pools_parse_lines_commas_and_skip_the_hub() {
-        let hub = "epix1hub";
-        assert_eq!(configured_legacy_xites(None, hub), vec![EPIX_MAIL_XITE.to_string()]);
-        assert!(configured_legacy_xites(Some(json!("")), hub).is_empty());
-        assert_eq!(
-            configured_legacy_xites(Some(json!(" epix1a \nepix1b, epix1a\nepix1hub")), hub),
-            vec!["epix1a".to_string(), "epix1b".to_string()]
-        );
-        assert_eq!(
-            configured_legacy_xites(Some(json!(["epix1x", "epix1hub"])), hub),
-            vec!["epix1x".to_string()]
-        );
+    /// A node that set the single-hub keys keeps none of them, and nothing
+    /// else is touched.
+    #[tokio::test]
+    async fn the_single_hub_settings_are_removed_at_boot() {
+        let state = AppState::new("test");
+        for key in REMOVED_CONFIG_KEYS {
+            state.config_set(key, json!("epix1old")).await;
+        }
+        state.config_set("channel_backfill_weeks", json!("9")).await;
+        strip_removed_config(&state).await;
+        for key in REMOVED_CONFIG_KEYS {
+            assert!(
+                state.config_get(key).await.is_none_or(|value| value.is_null()),
+                "{key} is still set"
+            );
+        }
+        assert_eq!(state.config_get("channel_backfill_weeks").await, Some(json!("9")));
     }
 }
 
@@ -5010,11 +5011,14 @@ mod default_config_tests {
         };
         let (_, _, _, enabled_default, _) = row("channel_enabled");
         assert_eq!(*enabled_default, "true", "channels are ON by default");
-        let (_, _, _, xite_default, _) = row("channel_xite");
-        assert_eq!(*xite_default, super::DEFAULT_CHANNEL_XITE);
-        assert_eq!(super::DEFAULT_CHANNEL_XITE, epix_ui::state::XID_XITE_ADDRESS, "the hub is the xID xite");
-        let (_, _, _, legacy_default, _) = row("channel_legacy_xites");
-        assert_eq!(*legacy_default, super::EPIX_MAIL_XITE, "Mail's old pool stays indexed during the cutover");
+        assert_eq!(super::DIRECTORY_XITE, epix_ui::state::XID_XITE_ADDRESS, "the directory is the xID xite");
+        // The two roles are constants, not settings.
+        for key in super::REMOVED_CONFIG_KEYS {
+            assert!(
+                !epix_ui::state::CONFIG_SCHEMA.iter().any(|(_, k, _, _, _)| *k == key),
+                "{key} is still offered on the Config page"
+            );
+        }
     }
 }
 

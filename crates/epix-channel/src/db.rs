@@ -1283,6 +1283,45 @@ impl ChannelDb {
             .ok_or_else(|| Error::Db("identity upsert did not return id".into()))
     }
 
+    /// Keep this file's copy of an identity that `identity.db` holds: the same
+    /// id, its name and linked address, and whether its channels are on. The
+    /// rows of this file refer to the identity by that id. An address that is
+    /// already here under another id is an error, never a merge.
+    pub fn mirror_identity(
+        &self,
+        identity_id: i64,
+        xid: &str,
+        auth_address: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO identity (identity_id, xid, auth_address, derive_index, enabled)
+             VALUES (?, ?, ?, 0, ?)
+             ON CONFLICT(identity_id)
+             DO UPDATE SET xid=excluded.xid, enabled=excluded.enabled
+             WHERE identity.auth_address=excluded.auth_address",
+            &[
+                Value::from(identity_id),
+                Value::from(xid),
+                Value::from(auth_address),
+                Value::from(enabled as i64),
+            ],
+        )?;
+        let rows = self.db.query(
+            "SELECT auth_address FROM identity WHERE identity_id=?",
+            &[Value::from(identity_id)],
+        )?;
+        let stored = rows
+            .first()
+            .and_then(|r| r.get("auth_address").and_then(|v| v.as_str().map(str::to_string)));
+        if stored.as_deref() != Some(auth_address) {
+            return Err(Error::Db(format!(
+                "identity {identity_id} belongs to another address in this channel file"
+            )));
+        }
+        Ok(())
+    }
+
     const IDENTITY_COLUMNS: &str = "identity_id, xid, auth_address, derive_index, bundle_json, \
          enabled, setup_state, setup_error, setup_attempts, setup_next_ms, published_path, \
          published_ms, published_peers";
@@ -1386,11 +1425,13 @@ impl ChannelDb {
             "DELETE FROM outbound_dependency WHERE outbox_id IN (SELECT outbox_id FROM outbound WHERE identity_id=?1)",
             "DELETE FROM outbound_route_cleanup WHERE outbox_id IN (SELECT outbox_id FROM outbound WHERE identity_id=?1)",
             "DELETE FROM outbound WHERE identity_id=?1",
+            "DELETE FROM unsent WHERE msg_id IN (SELECT msg_id FROM msg WHERE identity_id=?1)",
             "DELETE FROM msg WHERE identity_id=?1",
             "DELETE FROM thread WHERE identity_id=?1",
             "DELETE FROM expected_tag WHERE session_id IN (SELECT session_id FROM session WHERE identity_id=?1)",
             "DELETE FROM session WHERE identity_id=?1",
             "DELETE FROM processed WHERE identity_id=?1",
+            "DELETE FROM no_first_contact WHERE identity_id=?1",
             "DELETE FROM identity WHERE identity_id=?1",
         ] {
             tx.execute(sql, rusqlite::params![identity_id]).map_err(db_err)?;
@@ -2658,12 +2699,15 @@ impl ChannelDb {
         Ok(msg_id)
     }
 
-    /// Insert one already-decrypted LEGACY message into the private index,
-    /// idempotently. `dedup_h` is a stable 16-byte key for the source message
-    /// (so re-running the one-shot migration imports nothing twice); it is
-    /// stored in the `sign_h` column, which is `UNIQUE`. Historical messages are
-    /// imported as already-read (no unread bump). Returns `true` if a new row
+    /// Insert one already-decrypted message that came from no pool record,
+    /// idempotently. `dedup_h` is a stable 16-byte key for the source message;
+    /// it is stored in the `sign_h` column, which is `UNIQUE`. The message is
+    /// stored as already read (no unread bump). Returns `true` if a new row
     /// landed, `false` if it was already present.
+    ///
+    /// Earlier releases imported old `messages.json` mailboxes through this.
+    /// Nothing imports them any more (mail already imported stays); tests use
+    /// it to place a received message.
     #[allow(clippy::too_many_arguments)]
     pub fn import_legacy(
         &self,
@@ -3916,6 +3960,30 @@ mod tests {
         }
         let d = ChannelDb::open(&path).unwrap();
         assert_eq!(d.user_version().unwrap(), ChannelDb::SCHEMA_VERSION);
+    }
+
+    /// The channel file keeps a copy of an identity under the id that
+    /// `identity.db` gave it. The copy follows a rename and the on/off switch;
+    /// an id can never move to another linked address.
+    #[test]
+    fn an_identity_is_mirrored_under_the_id_it_was_given() {
+        let d = ChannelDb::memory().unwrap();
+        d.mirror_identity(7, "alice.epix", "epix1alice", true).unwrap();
+        let row = d.identity_by_auth("epix1alice").unwrap().unwrap();
+        assert_eq!((row.identity_id, row.xid.as_str(), row.enabled), (7, "alice.epix", true));
+
+        d.mirror_identity(7, "alicia.epix", "epix1alice", false).unwrap();
+        let row = d.identity_by_id(7).unwrap().unwrap();
+        assert_eq!((row.xid.as_str(), row.enabled), ("alicia.epix", false));
+        assert_eq!(d.identities().unwrap().len(), 1);
+
+        // The same id for another address is refused and changes nothing.
+        assert!(d.mirror_identity(7, "mallory.epix", "epix1mallory", true).is_err());
+        let row = d.identity_by_id(7).unwrap().unwrap();
+        assert_eq!((row.xid.as_str(), row.auth_address.as_str()), ("alicia.epix", "epix1alice"));
+        // So is the same address under another id.
+        assert!(d.mirror_identity(8, "alice.epix", "epix1alice", true).is_err());
+        assert!(d.identity_by_id(8).unwrap().is_none());
     }
 
     #[test]

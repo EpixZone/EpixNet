@@ -43,7 +43,7 @@ async fn sync_identity(
     identity: &epix_user::Identity,
 ) -> Result<(), String> {
     let row = ms
-        .db
+        .identity_db
         .identity_by_auth(&identity.auth_address)
         .map_err(|e| e.to_string())?;
     let Some(row) = row.filter(|row| row.enabled) else {
@@ -88,7 +88,7 @@ async fn pending_siblings(
     let mut candidates = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in state
-        .list_dir(&ms.xite, &directory)
+        .list_dir(&ms.directory, &directory)
         .await
         .unwrap_or_default()
     {
@@ -97,7 +97,7 @@ async fn pending_siblings(
         };
         let path = format!("{directory}/{file}");
         let Some((_, bundle)) =
-            read_device_bundle(state, &ms.xite, &path, ms.engine.as_ref()).await
+            read_device_bundle(state, &ms.directory, &path, ms.engine.as_ref()).await
         else {
             continue;
         };

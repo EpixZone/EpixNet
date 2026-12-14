@@ -1,5 +1,9 @@
-//! Three independent private stores connected by the public hub's signed bundles
-//! and pool shard transport. Only the chain and peers are local fixtures.
+//! Three independent private stores connected by the directory's signed
+//! bundles and by the transport of Mail's pool shards. Only the chain and
+//! peers are local fixtures.
+//!
+//! This file holds ONE test on purpose: the two lab variables are read once
+//! per process.
 #[path = "support/mail_fair_history.rs"]
 mod mail_fair_history;
 #[path = "support/mail_finality.rs"]
@@ -8,7 +12,7 @@ mod mail_finality;
 use epix_channel::ChannelDb;
 use epix_core::PeerAddr;
 use epix_plugin::Plugin;
-use epix_plugins::channel::{ChannelPlugin, EPIX_MAIL_XITE};
+use epix_plugins::channel::{ChannelPlugin, DIRECTORY_XITE_ENV, MAIL_XITE_ENV};
 use epix_runtime::edx::{edx_hook, enable_serving, ControlHandles};
 use epix_ui::command::CommandRegistry;
 use epix_ui::state::{AppState, XiteEntry};
@@ -22,45 +26,53 @@ use std::time::{Duration, Instant};
 const CONVERSATION: &str = "034b034b034b034b034b034b034b034b";
 const OLD_TIME: i64 = 1_683_000_001_234;
 
+/// The two public xites every device holds: the directory with the signed
+/// key bundles, and Mail with the pool. `address` is Mail's, the channel.
 struct Hub {
     address: String,
     root: Value,
+    directory: String,
+    directory_root: Value,
     users: Value,
 }
 
 impl Hub {
     fn new() -> Self {
+        let directory_key = epix_crypt::new_seed();
+        let directory = epix_crypt::privatekey_to_address(&directory_key).unwrap();
+        let mut users = json!({
+            "address":directory, "inner_path":"data/users/content.json", "modified":1.0, "files":{},
+            "user_contents":{"permissions":{}, "cert_signers":{"xid.epix":["chain"]},
+                "permission_rules":{".*":{"files_allowed":"data\\.json|data-[0-9a-z]+\\.json","max_size":65536}}}
+        });
+        epix_content::sign(&mut users, &directory_key).unwrap();
+        let mut directory_root = json!({
+            "address":directory,"modified":1.0,"files":{},"includes":{"data/users/content.json":{}}
+        });
+        epix_content::sign(&mut directory_root, &directory_key).unwrap();
         let key = epix_crypt::new_seed();
         let address = epix_crypt::privatekey_to_address(&key).unwrap();
-        let mut users = json!({
-            "address":address, "inner_path":"data/users/content.json", "modified":1.0, "files":{},
-            "user_contents":{"permissions":{}, "cert_signers":{"xid.epix":["chain"]},
-                "permission_rules":{".*":{"files_allowed":"data\\.json|data-[0-9a-z]+\\.json","max_size":8192}}}
-        });
-        epix_content::sign(&mut users, &key).unwrap();
         let mut root = json!({
-            "address":address,"modified":1.0,"files":{},"includes":{"data/users/content.json":{}},
+            "address":address,"modified":1.0,"files":{},"ignore":"pool/.*",
+            "channel":{"v":1,"pool":"channels","link":"?Thread/{conv_id}"},
             "pool":{"channels":{"dir":"pool","class":"epix-pool-2","since_week":0,"fanout":16,
-                "pow_bits":6,"pad_buckets":[20480,40960,131072],"max_record_bytes":200000,"max_shard_bytes":6000000,"sync_order":"newest_first"}}
+                "pow_bits":16,"pad_buckets":[20480,40960,131072],"max_record_bytes":200000,"max_shard_bytes":6000000,"sync_order":"newest_first"}}
         });
         epix_content::sign(&mut root, &key).unwrap();
         Self {
             address,
             root,
+            directory,
+            directory_root,
             users,
         }
     }
 
-    async fn install(&self, state: &Arc<AppState>, home: &Path) -> XiteStorage {
+    /// Put both xites on a node. Returns Mail's folder and the directory's.
+    async fn install(&self, state: &Arc<AppState>, home: &Path) -> (XiteStorage, XiteStorage) {
         let files = XiteStorage::new(home.join("data").join(&self.address));
         files
             .write("content.json", &serde_json::to_vec(&self.root).unwrap())
-            .unwrap();
-        files
-            .write(
-                "data/users/content.json",
-                &serde_json::to_vec(&self.users).unwrap(),
-            )
             .unwrap();
         state
             .add_xite(
@@ -71,7 +83,29 @@ impl Hub {
                 },
             )
             .await;
-        files
+        let directory_files = XiteStorage::new(home.join("data").join(&self.directory));
+        directory_files
+            .write(
+                "content.json",
+                &serde_json::to_vec(&self.directory_root).unwrap(),
+            )
+            .unwrap();
+        directory_files
+            .write(
+                "data/users/content.json",
+                &serde_json::to_vec(&self.users).unwrap(),
+            )
+            .unwrap();
+        state
+            .add_xite(
+                &self.directory,
+                XiteEntry {
+                    storage: directory_files.clone(),
+                    content: Some(self.directory_root.clone()),
+                },
+            )
+            .await;
+        (files, directory_files)
     }
 
     async fn start_relay(&self, home: &Path) -> PeerAddr {
@@ -103,7 +137,10 @@ struct Device {
     registry: CommandRegistry,
     session: WsSession,
     state: Arc<AppState>,
+    /// Mail's folder: the pool.
     files: XiteStorage,
+    /// The directory's folder: the key bundles.
+    directory_files: XiteStorage,
     xid: String,
     auth: String,
 }
@@ -111,9 +148,7 @@ struct Device {
 impl Device {
     async fn new(home: &Path, hub: &Hub, name: &str) -> Self {
         let state = AppState::with_data_dir("mail-test", home);
-        let files = hub.install(&state, home).await;
-        state.config_set("channel_xite", json!(hub.address)).await;
-        state.config_set("channel_legacy_xites", json!("")).await;
+        let (files, directory_files) = hub.install(&state, home).await;
         state
             .config_set("channel_send_jitter_max_secs", json!(0))
             .await;
@@ -125,12 +160,13 @@ impl Device {
         for command in ChannelPlugin.ws_commands() {
             registry.register(command);
         }
-        let session = WsSession::new(state.clone(), Some(EPIX_MAIL_XITE.into()));
+        let session = WsSession::new(state.clone(), Some(hub.address.clone()));
         Self {
             registry,
             session,
             state,
             files,
+            directory_files,
             auth,
             xid: format!("{name}.epix"),
         }
@@ -213,15 +249,15 @@ impl Device {
     fn deliver_bundle(&self, destination: &Self) {
         let prefix = format!("data/users/{}/", self.xid);
         for path in self
-            .files
+            .directory_files
             .list_files()
             .unwrap()
             .into_iter()
             .filter(|p| p.starts_with(&prefix))
         {
             destination
-                .files
-                .write(&path, &self.files.read(&path).unwrap())
+                .directory_files
+                .write(&path, &self.directory_files.read(&path).unwrap())
                 .unwrap();
         }
     }
@@ -312,10 +348,22 @@ fn headers(rows: &[Value]) -> Vec<(&str, &str, i64)> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn linked_devices_receive_live_and_preupgrade_sent_mail() {
-    let tmp = tempfile::tempdir().unwrap();
+#[test]
+fn linked_devices_receive_live_and_preupgrade_sent_mail() {
     let hub = Hub::new();
+    // Set before the runtime starts, so no other thread reads the environment.
+    std::env::set_var(MAIL_XITE_ENV, &hub.address);
+    std::env::set_var(DIRECTORY_XITE_ENV, &hub.directory);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(live_and_preupgrade_sent_mail(hub));
+}
+
+async fn live_and_preupgrade_sent_mail(hub: Hub) {
+    let tmp = tempfile::tempdir().unwrap();
     let laptop_home = tmp.path().join("laptop");
     let laptop = Device::new(&laptop_home, &hub, "alice").await;
     let phone = Device::new(&tmp.path().join("phone"), &hub, "alice").await;
@@ -339,13 +387,16 @@ async fn linked_devices_receive_live_and_preupgrade_sent_mail() {
     // support. Only the original laptop has its message or channel record.
     let members = vec![laptop.xid.clone(), bob.xid.clone()];
     {
-        let path = laptop_home
-            .join("private/channels")
-            .join(format!("{}.db", hub.address));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let db = ChannelDb::open(&path).unwrap();
-        let id = db
+        let dir = laptop_home.join("private/channels");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The identity file gives the identity its id; Mail's file refers to
+        // it by that id.
+        let id = epix_channel::IdentityDb::open(&dir.join("identity.db"))
+            .unwrap()
             .upsert_identity(&laptop.xid, &laptop.auth, 0, None)
+            .unwrap();
+        let db = ChannelDb::open(&dir.join(format!("{}.db", hub.address))).unwrap();
+        db.mirror_identity(id, &laptop.xid, &laptop.auth, true)
             .unwrap();
         db.insert_sent(
             id,
@@ -461,4 +512,19 @@ async fn linked_devices_receive_live_and_preupgrade_sent_mail() {
     }
     check_retained_recovery(&laptop, &phone, &bob, &hub, &attestations).await;
     mail_fair_history::check(&laptop, &phone, &hub, &laptop_home).await;
+
+    // Each xite holds its own kind of data: records in Mail's pool, bundles
+    // in the directory, and the private files are named for the channel.
+    for device in [&laptop, &phone, &bob] {
+        let in_mail = device.files.list_files().unwrap();
+        assert!(in_mail.iter().any(|p| p.starts_with("pool/")), "{in_mail:?}");
+        assert!(in_mail.iter().all(|p| !p.starts_with("data/")), "{in_mail:?}");
+        let in_directory = device.directory_files.list_files().unwrap();
+        assert!(in_directory.iter().all(|p| !p.starts_with("pool/")), "{in_directory:?}");
+        assert!(in_directory.iter().any(|p| p.starts_with("data/users/")), "{in_directory:?}");
+    }
+    let private = laptop_home.join("private");
+    assert!(private.join("channels").join(format!("{}.db", hub.address)).is_file());
+    assert!(private.join("channels/identity.db").is_file());
+    assert!(!private.join("channels.db").exists());
 }

@@ -256,26 +256,13 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "button:identityDiscover",
     ),
     // --- Channels (metadata-private mail / DMs / forum over the envelope pool)
-    // ON by default. The hub that holds key bundles and the pool is the xID
-    // xite (auto-added by the node), so encrypted channels work out of the box
-    // for every linked identity. The defaults MUST match the ChannelPlugin's
-    // code defaults (`config_bool("channel_enabled", true)`,
-    // `DEFAULT_CHANNEL_XITE`, `EPIX_MAIL_XITE`) - a test in epix-plugins pins them.
+    // ON by default. Key bundles live in the xID xite and every channel xite
+    // owns its pool; the node adds both xID and Epix Mail by itself, so
+    // encrypted mail works out of the box for every linked identity. Which
+    // xites those are is not a setting. The default MUST match the
+    // ChannelPlugin's code default (`config_bool("channel_enabled", true)`) -
+    // a test in epix-plugins pins it.
     ("Channels", "channel_enabled", "Enable metadata-private channels", "true", "bool"),
-    (
-        "Channels",
-        "channel_xite",
-        "Channel hub xite address (blank = the xID xite; advanced, test networks only)",
-        "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c",
-        "text",
-    ),
-    (
-        "Channels",
-        "channel_legacy_xites",
-        "Legacy pool xites still indexed read-only during the hub cutover (one per line)",
-        "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa",
-        "textarea",
-    ),
     ("Channels", "channel_backfill_weeks", "Weeks of channel history to backfill at start (0 = all); a node away longer refetches everything since its last sync", "4", "text"),
     ("Channels", "channel_send_jitter_max_secs", "Max random send delay (metadata privacy)", "0", "text"),
     ("Channels", "channel_burst_jitter_max_secs", "Max per-record gap for >8-recipient sends (metadata privacy)", "60", "text"),

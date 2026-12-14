@@ -1,39 +1,39 @@
 //! Per-identity channel setup.
 //!
-//! Every linked identity gets its own channel key material (derived from the
-//! node seed and the identity's linked address) and its own published key
-//! bundle in the hub's `data/users/<name>.epix/`. This module owns the job that
-//! gets each identity there and keeps it there:
+//! Every linked identity gets its own channel key material (an identity key
+//! derived from the node seed and the identity's linked address, and prekey
+//! generations made on this device) and its own published key bundle in the
+//! directory's `data/users/<name>.epix/`. This module owns the job that gets
+//! each identity there and keeps it there:
 //!
-//! - a worker that reconciles the private index against the node's linked
-//!   identities (rows created for new ones, dropped for removed ones), publishes
-//!   the bundle of every enabled identity that has none committed in the hub,
-//!   retries with backoff while the hub is not synced or the chain is not
-//!   reachable, and imports each identity's legacy mail once;
+//! - a worker that reconciles `identity.db` against the node's linked
+//!   identities (rows created for new ones, dropped for removed ones),
+//!   publishes the bundle of every enabled identity that has none committed in
+//!   the directory, and retries with backoff while the directory is not synced
+//!   or the chain is not reachable;
 //! - the [`IdentityStatusProvider`] the Config page's Identities section shows
 //!   ("channels: published / pending / failed / off") with its retry and on/off
 //!   actions;
 //! - the `channelIdentitySetup`, `channelIdentitySetEnabled` and
 //!   `channelIdentityStatus` commands.
 //!
-//! Publishing is node-side: the bundle is written into the hub, the identity's
-//! `content.json` is signed as that identity (not as the hub xite's effective
-//! identity), and the hub is published. The multi-device slot rule is the one
-//! the Mail client used to apply: the primary `data.json` when it is free or
-//! already this device's, else the per-device `data-<auth>.json`.
+//! Publishing is node-side: the bundle is written into the directory, the
+//! identity's `content.json` is signed as that identity (not as the xite's
+//! effective identity), and the directory is published. The multi-device slot
+//! rule: the primary `data.json` when it is free or already this device's,
+//! else the per-device `data-<auth>.json`.
 //!
 //! Linking an identity therefore implies a published channel bundle unless the
 //! identity's channels are turned off first: "has a channel account" is public
-//! for every linked identity by default (a deliberate change from the earlier
-//! explicit-publish onboarding).
+//! for every linked identity by default. A bundle names no xite: one copy
+//! serves every channel.
 
 use crate::channel::{
-    ensure_identity_bundle, deliver_channel_event, device_bundle_file, ensure_identity_row,
-    import_legacy_mail, norm_xid, now_ms, own_bundle_committed, ChannelState, IdentityCtx,
+    deliver_channel_event, device_bundle_file, ensure_identity_bundle, ensure_identity_row,
+    norm_xid, now_ms, own_bundle_committed, ChannelState,
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
-use epix_envelope::IdentitySecret;
 use epix_ui::state::{AppState, IdentityEvent, IdentityStatusProvider, UserContentSigner};
 use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
@@ -47,14 +47,14 @@ pub const STATE_FAILED: &str = "failed";
 pub const STATE_OFF: &str = "off";
 
 /// The worker wakes at least this often; every trigger (identity events, the
-/// hub landing, an explicit retry) wakes it sooner.
+/// directory landing, an explicit retry) wakes it sooner.
 const TICK: std::time::Duration = std::time::Duration::from_secs(30);
 /// Publish retry backoff cap.
 const MAX_BACKOFF_SECS: u64 = 600;
 
 /// How a publish attempt failed.
 enum SetupError {
-    /// Retry later: the hub is not synced, no peer took the update, the chain
+    /// Retry later: the directory is not synced, no peer took the update, the chain
     /// could not be reached.
     Transient(String),
     /// Retrying will not help until something changes (a key mismatch, a
@@ -116,7 +116,7 @@ pub(crate) fn status_value(row: &IdentityRow) -> Value {
             .setup
             .error
             .clone()
-            .unwrap_or_else(|| "waiting for the hub xite to sync".to_string()),
+            .unwrap_or_else(|| "waiting for the xID xite to sync".to_string()),
         STATE_FAILED => row.setup.error.clone().unwrap_or_else(|| "setup failed".to_string()),
         STATE_OFF => "channels are off for this identity".to_string(),
         _ => "keys derived; publish pending".to_string(),
@@ -144,10 +144,10 @@ pub(crate) fn status_value(row: &IdentityRow) -> Value {
 }
 
 /// Ask the worker to (re)publish one identity now: a failed or pending row goes
-/// back to `keys`, a published one is re-checked against the hub.
+/// back to `keys`, a published one is re-checked against the directory.
 pub(crate) fn request_setup(ms: &ChannelState, identity_id: i64) -> Result<(), String> {
     let row = ms
-        .db
+        .identity_db
         .identity_by_id(identity_id)
         .map_err(|e| e.to_string())?
         .ok_or("unknown channel identity")?;
@@ -159,7 +159,7 @@ pub(crate) fn request_setup(ms: &ChannelState, identity_id: i64) -> Result<(), S
             next_ms: 0,
             ..row.setup
         };
-        ms.db.set_identity_setup(identity_id, &setup).map_err(|e| e.to_string())?;
+        ms.identity_db.set_identity_setup(identity_id, &setup).map_err(|e| e.to_string())?;
     }
     ms.setup_wake.notify_one();
     Ok(())
@@ -176,7 +176,7 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
         "Channels"
     }
     async fn status(&self, auth_address: &str) -> Option<Value> {
-        let row = self.ms.db.identity_by_auth(auth_address).ok()??;
+        let row = self.ms.identity_db.identity_by_auth(auth_address).ok()??;
         Some(status_value(&row))
     }
 }
@@ -184,12 +184,11 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
 /// The setup worker: reconcile now, then on every trigger.
 pub(crate) async fn run_setup_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
     let mut events = state.subscribe_identity_events();
-    let mut legacy_imported = std::collections::HashSet::new();
     loop {
-        reconcile_identities(&state, &ms, &mut legacy_imported).await;
+        reconcile_identities(&state, &ms).await;
         tokio::select! {
             _ = ms.setup_wake.notified() => {}
-            _ = ms.hub_ready_notify.notified() => {}
+            _ = ms.directory_ready_notify.notified() => {}
             _ = tokio::time::sleep(TICK) => {}
             event = events.recv() => {
                 if let Ok(IdentityEvent::Removed(auth)) = event {
@@ -201,8 +200,8 @@ pub(crate) async fn run_setup_worker(state: Arc<AppState>, ms: Arc<ChannelState>
 }
 
 fn forget_identity(ms: &ChannelState, auth: &str) {
-    if let Ok(Some(row)) = ms.db.identity_by_auth(auth) {
-        let _ = ms.db.delete_identity(row.identity_id);
+    if let Ok(Some(row)) = ms.identity_db.identity_by_auth(auth) {
+        let _ = crate::channel::delete_identity(ms, row.identity_id);
     }
 }
 
@@ -210,22 +209,21 @@ fn forget_identity(ms: &ChannelState, auth: &str) {
 pub(crate) async fn reconcile_identities(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
-    legacy_imported: &mut std::collections::HashSet<i64>,
 ) {
     let linked = state.identities().await;
     drop_unlinked_rows(ms, &linked);
     for identity in &linked {
-        reconcile_identity(state, ms, identity, legacy_imported).await;
+        reconcile_identity(state, ms, identity).await;
     }
 }
 
 /// Rows for identities this node no longer holds are dropped (the removal
 /// event may have been missed while the worker was busy).
 fn drop_unlinked_rows(ms: &ChannelState, linked: &[epix_user::Identity]) {
-    let Ok(rows) = ms.db.identities() else { return };
+    let Ok(rows) = ms.identity_db.identities() else { return };
     for row in rows {
         if !linked.iter().any(|i| i.auth_address == row.auth_address) {
-            let _ = ms.db.delete_identity(row.identity_id);
+            let _ = crate::channel::delete_identity(ms, row.identity_id);
         }
     }
 }
@@ -236,31 +234,30 @@ async fn reconcile_identity(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     identity: &epix_user::Identity,
-    legacy_imported: &mut std::collections::HashSet<i64>,
 ) {
-    let Ok(identity_id) = ensure_identity_row(&ms.db, identity) else { return };
-    let Ok(Some(row)) = ms.db.identity_by_id(identity_id) else { return };
+    let Ok(identity_id) = ensure_identity_row(ms, identity) else { return };
+    let Ok(Some(row)) = ms.identity_db.identity_by_id(identity_id) else { return };
     let now = now_ms();
 
     if !row.enabled {
         if row.setup.state != STATE_OFF {
-            let _ = ms.db.set_identity_setup(
+            let _ = ms.identity_db.set_identity_setup(
                 identity_id,
                 &IdentitySetup { state: STATE_OFF.to_string(), ..row.setup.clone() },
             );
         }
         return;
     }
-    if !needs_publish(state, ms, identity, identity_id, &row, now, legacy_imported).await {
+    if !needs_publish(state, ms, identity, &row, now).await {
         return;
     }
-    if !ms.hub_ready.load(std::sync::atomic::Ordering::Acquire) {
-        let _ = ms.db.set_identity_setup(
+    if !ms.directory_ready.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = ms.identity_db.set_identity_setup(
             identity_id,
             &IdentitySetup {
                 state: STATE_PENDING.to_string(),
-                error: Some("waiting for the hub xite to sync".to_string()),
-                // The hub's arrival wakes the worker; no extra delay.
+                error: Some("waiting for the xID xite to sync".to_string()),
+                // The directory's arrival wakes the worker; no extra delay.
                 next_ms: now,
                 ..row.setup.clone()
             },
@@ -268,46 +265,39 @@ async fn reconcile_identity(
         return;
     }
     let outcome = publish_identity_bundle(state, ms, identity).await;
-    record_publish_outcome(state, ms, identity, identity_id, &row, now, outcome, legacy_imported).await;
+    record_publish_outcome(state, ms, identity, identity_id, &row, now, outcome).await;
 }
 
 /// Whether the stored setup state calls for a publish attempt now. A published
-/// identity is left alone (its legacy mail imported once) while the hub still
-/// carries its committed bundle; it is republished after a resync from a peer
-/// that never got it or a pruned directory.
+/// identity is left alone while the directory still carries its committed
+/// bundle; it is republished after a resync from a peer that never got it or
+/// a pruned folder.
 async fn needs_publish(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     identity: &epix_user::Identity,
-    identity_id: i64,
     row: &epix_channel::IdentityRow,
     now: i64,
-    legacy_imported: &mut std::collections::HashSet<i64>,
 ) -> bool {
     match row.setup.state.as_str() {
         STATE_FAILED => false,
         STATE_PENDING if row.setup.next_ms > now => false,
         STATE_PUBLISHED => {
-            let committed = own_bundle_committed(
+            !own_bundle_committed(
                 state,
-                &ms.xite,
+                &ms.directory,
                 ms.engine.as_ref(),
                 &identity.auth_address,
                 &norm_xid(&identity.xid()),
             )
-            .await;
-            if committed {
-                import_legacy_once(state, ms, identity, identity_id, legacy_imported).await;
-            }
-            !committed
+            .await
         }
         _ => true,
     }
 }
 
-/// Persist a publish attempt's result: published (announce it and import
-/// legacy mail), pending with backoff, or failed.
-#[allow(clippy::too_many_arguments)]
+/// Persist a publish attempt's result: published (announce it), pending with
+/// backoff, or failed.
 async fn record_publish_outcome(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
@@ -316,16 +306,15 @@ async fn record_publish_outcome(
     row: &epix_channel::IdentityRow,
     now: i64,
     outcome: Result<IdentitySetup, SetupError>,
-    legacy_imported: &mut std::collections::HashSet<i64>,
 ) {
     match outcome {
         Ok(setup) => {
-            let _ = ms.db.set_identity_setup(identity_id, &setup);
+            let _ = ms.identity_db.set_identity_setup(identity_id, &setup);
             state
                 .log(
                     "INFO",
                     format!(
-                        "channels: published {}'s key bundle to the hub ({})",
+                        "channels: published {}'s key bundle to the directory ({})",
                         identity.xid(),
                         setup.published_path.as_deref().unwrap_or("")
                     ),
@@ -339,16 +328,15 @@ async fn record_publish_outcome(
                     "identity_id": identity_id,
                     "xid": identity.xid(),
                     "auth": identity.auth_address,
-                    // No app: an identity's keys serve every client app.
+                    // An identity's keys serve every channel.
                     "state": STATE_PUBLISHED,
                 }),
             )
             .await;
-            import_legacy_once(state, ms, identity, identity_id, legacy_imported).await;
         }
         Err(SetupError::Transient(error)) => {
             let attempts = row.setup.attempts + 1;
-            let _ = ms.db.set_identity_setup(
+            let _ = ms.identity_db.set_identity_setup(
                 identity_id,
                 &IdentitySetup {
                     state: STATE_PENDING.to_string(),
@@ -366,7 +354,7 @@ async fn record_publish_outcome(
                     format!("channels: setup for {} failed: {error}", identity.xid()),
                 )
                 .await;
-            let _ = ms.db.set_identity_setup(
+            let _ = ms.identity_db.set_identity_setup(
                 identity_id,
                 &IdentitySetup {
                     state: STATE_FAILED.to_string(),
@@ -379,48 +367,9 @@ async fn record_publish_outcome(
     }
 }
 
-/// Import an identity's legacy (pre-pool) mail once per process run. Idempotent
-/// on the index side too, so a second run after a restart imports nothing new.
-async fn import_legacy_once(
-    state: &Arc<AppState>,
-    ms: &Arc<ChannelState>,
-    identity: &epix_user::Identity,
-    identity_id: i64,
-    legacy_imported: &mut std::collections::HashSet<i64>,
-) {
-    if !legacy_imported.insert(identity_id) {
-        return;
-    }
-    let seed = state.derive_consumer_seed("channel", &identity.auth_address).await;
-    let ctx = IdentityCtx {
-        identity_id,
-        auth: identity.auth_address.clone(),
-        xid: identity.xid(),
-        secret: IdentitySecret::new(seed),
-    };
-    match import_legacy_mail(state, ms, &ctx).await {
-        Ok(report) if report.imported > 0 => {
-            state
-                .log(
-                    "INFO",
-                    format!(
-                        "channels: imported {} legacy mail message(s) for {} into the private index",
-                        report.imported,
-                        identity.xid()
-                    ),
-                )
-                .await;
-        }
-        Ok(_) => {}
-        Err(error) => {
-            state.log("DEBUG", format!("channels: legacy mail import: {error}")).await;
-        }
-    }
-}
-
-/// Publish one identity's key bundle into the hub: derive, pick the slot, write,
-/// sign the identity's user content as that identity, publish, and record the
-/// bundle in the private index.
+/// Publish one identity's key bundle into the directory: build it, pick the
+/// slot, write, sign the identity's user content as that identity, publish,
+/// and record the bundle in `identity.db`.
 async fn publish_identity_bundle(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
@@ -429,8 +378,7 @@ async fn publish_identity_bundle(
     let auth = identity.auth_address.as_str();
     let xid = identity.xid();
     let seed = state.derive_consumer_seed("channel", auth).await;
-    let identity_id =
-        crate::channel::ensure_identity_row(&ms.db, identity).map_err(SetupError::Definite)?;
+    let identity_id = ensure_identity_row(ms, identity).map_err(SetupError::Definite)?;
     let bundle = ensure_identity_bundle(
         ms,
         identity_id,
@@ -447,7 +395,7 @@ async fn publish_identity_bundle(
     let dir = format!("data/users/{xid}");
     let primary = format!("{dir}/data.json");
     let held_by_other = state
-        .read_xite_file(&ms.xite, &primary)
+        .read_xite_file(&ms.directory, &primary)
         .await
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|existing| existing.get("auth").and_then(Value::as_str) != Some(auth));
@@ -455,20 +403,20 @@ async fn publish_identity_bundle(
 
     let bytes = serde_json::to_vec(&bundle).map_err(|e| SetupError::Definite(e.to_string()))?;
     state
-        .write_file_unchecked(&ms.xite, &path, &bytes)
+        .write_file_unchecked(&ms.directory, &path, &bytes)
         .await
         .map_err(classify)?;
     let content_path = format!("{dir}/content.json");
     state
-        .sign_user_content_as(&ms.xite, &content_path, UserContentSigner::for_identity(identity), None)
+        .sign_user_content_as(&ms.directory, &content_path, UserContentSigner::for_identity(identity), None)
         .await
         .map_err(classify)?;
-    ms.db
-        .upsert_identity(&xid, auth, 0, Some(&bundle.to_string()))
+    ms.identity_db
+        .set_identity_bundle(identity_id, Some(&bundle.to_string()))
         .map_err(|e| SetupError::Transient(e.to_string()))?;
     // Signing is the commitment; a publish that reaches no peer yet is retried
     // by the periodic sweep, not a setup failure.
-    let peers = state.publish(&ms.xite, &content_path, None, false).await.unwrap_or(0);
+    let peers = state.publish(&ms.directory, &content_path, None, false).await.unwrap_or(0);
     Ok(IdentitySetup {
         state: STATE_PUBLISHED.to_string(),
         error: None,
@@ -493,7 +441,7 @@ impl WsCommand for ChannelIdentitySetup {
         let ctx = crate::channel::require_identity(s, &ms, p).await?;
         request_setup(&ms, ctx.identity_id)?;
         let row = ms
-            .db
+            .identity_db
             .identity_by_id(ctx.identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
@@ -503,7 +451,7 @@ impl WsCommand for ChannelIdentitySetup {
 
 /// `channelIdentitySetEnabled([auth_address, enabled])` - turn channels on or
 /// off for one held identity. Off: not indexed, not badged, not published
-/// again (a bundle already in the hub stays until overwritten).
+/// again (a bundle already in the directory stays until overwritten).
 pub struct ChannelIdentitySetEnabled;
 #[async_trait]
 impl WsCommand for ChannelIdentitySetEnabled {
@@ -532,15 +480,15 @@ impl WsCommand for ChannelIdentitySetEnabled {
             .into_iter()
             .find(|i| i.auth_address == auth)
             .ok_or_else(|| format!("unknown identity {auth}"))?;
-        let identity_id = ensure_identity_row(&ms.db, &identity)?;
-        ms.db.set_identity_enabled(identity_id, enabled).map_err(|e| e.to_string())?;
+        let identity_id = ensure_identity_row(&ms, &identity)?;
+        crate::channel::set_identity_enabled(&ms, identity_id, enabled)?;
         let row = ms
-            .db
+            .identity_db
             .identity_by_id(identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
         let state = if enabled { STATE_KEYS } else { STATE_OFF };
-        ms.db
+        ms.identity_db
             .set_identity_setup(
                 identity_id,
                 &IdentitySetup { state: state.to_string(), error: None, attempts: 0, next_ms: 0, ..row.setup },
@@ -548,7 +496,7 @@ impl WsCommand for ChannelIdentitySetEnabled {
             .map_err(|e| e.to_string())?;
         ms.setup_wake.notify_one();
         let row = ms
-            .db
+            .identity_db
             .identity_by_id(identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
@@ -570,7 +518,7 @@ impl WsCommand for ChannelIdentityStatus {
             return Ok(Value::Null);
         };
         let row = ms
-            .db
+            .identity_db
             .identity_by_id(ctx.identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
