@@ -17,6 +17,7 @@
 //! (X25519 with ML-KEM-1024) and a Double Ratchet. There is no other engine.
 
 mod cutover;
+pub(crate) mod prekeys;
 mod sent_history;
 
 use async_trait::async_trait;
@@ -703,7 +704,9 @@ pub(crate) fn local_keys(ms: &ChannelState, identity_id: i64) -> Result<Option<L
 /// Build one identity's signed device bundle for its newest prekey
 /// generation, creating the device's incarnation and its first generation when
 /// it has none. Address, signing key, channel seed and directory name all
-/// come from the same linked identity.
+/// come from the same linked identity. A generation this call makes gets a
+/// `pk_idx` of `at_least` or more: the caller passes one more than the highest
+/// it has seen published for this device.
 pub(crate) fn ensure_identity_bundle(
     ms: &ChannelState,
     identity_id: i64,
@@ -711,6 +714,7 @@ pub(crate) fn ensure_identity_bundle(
     xid: &str,
     auth_privatekey: &str,
     seed: [u8; 32],
+    at_least: u32,
     now_ms: i64,
 ) -> Result<Value, String> {
     let signer = epix_crypt::privatekey_to_address(auth_privatekey).map_err(|e| e.to_string())?;
@@ -727,40 +731,59 @@ pub(crate) fn ensure_identity_bundle(
         }
     };
     let secret = IdentitySecret::new(seed);
-    let mut held = ms.identity_db.prekeys(identity_id).map_err(db_err)?;
-    if held.is_empty() {
-        let pk_idx = ms
-            .identity_db
-            .highest_own_pk_idx(identity_id)
-            .map_err(db_err)?
-            .map_or(1, |highest| highest + 1);
-        let week = week_of_ms(now_ms);
-        let prekey = ms.engine.new_prekey(&secret, &random_bytes::<32>()?, pk_idx);
-        ms.identity_db
-            .insert_prekey(
-                identity_id,
-                &epix_channel::PrekeyRow {
-                    pk_idx,
-                    secret: prekey.secret.clone(),
-                    bundle_hash: None,
-                    created_week: week,
-                    exp_week: week + PREKEY_LIFETIME_WEEKS,
-                    created_ms: now_ms,
-                },
-            )
-            .map_err(db_err)?;
-        held = ms.identity_db.prekeys(identity_id).map_err(db_err)?;
+    if ms.identity_db.prekeys(identity_id).map_err(db_err)?.is_empty() {
+        prekeys::add_generation(ms, identity_id, &secret, at_least, now_ms)?;
     }
-    let newest = held.last().ok_or("the device holds no prekey generation")?;
+    let (bundle, hash) = sign_newest_generation(ms, identity_id, &secret, &inst, xid, auth, auth_privatekey)?;
+    let newest_hash = newest_generation(ms, identity_id)?.bundle_hash;
+    if newest_hash == Some(hash) {
+        return Ok(bundle);
+    }
+    if newest_hash.is_none() {
+        ms.identity_db
+            .set_prekey_bundle_hash(identity_id, newest_generation(ms, identity_id)?.pk_idx, &hash)
+            .map_err(db_err)?;
+        return Ok(bundle);
+    }
+    // The generation was published under another signed payload: the name or
+    // the incarnation changed since. One `pk_idx` names one bundle, so the
+    // changed bundle is a new generation.
+    let pk_idx = prekeys::add_generation(ms, identity_id, &secret, at_least, now_ms)?;
+    let (bundle, hash) = sign_newest_generation(ms, identity_id, &secret, &inst, xid, auth, auth_privatekey)?;
+    ms.identity_db
+        .set_prekey_bundle_hash(identity_id, pk_idx, &hash)
+        .map_err(db_err)?;
+    Ok(bundle)
+}
+
+fn newest_generation(ms: &ChannelState, identity_id: i64) -> Result<epix_channel::PrekeyRow, String> {
+    ms.identity_db
+        .prekeys(identity_id)
+        .map_err(|e| e.to_string())?
+        .pop()
+        .ok_or_else(|| "the device holds no prekey generation".to_string())
+}
+
+/// The signed bundle of an identity's newest generation, and its hash.
+fn sign_newest_generation(
+    ms: &ChannelState,
+    identity_id: i64,
+    secret: &IdentitySecret,
+    inst: &[u8; 16],
+    xid: &str,
+    auth: &str,
+    auth_privatekey: &str,
+) -> Result<(Value, [u8; 32]), String> {
+    let newest = newest_generation(ms, identity_id)?;
     let mut bundle = ms.engine.build_bundle(
-        &secret,
+        secret,
         xid,
         &epix_envelope::PrekeySecret {
             secret: newest.secret.clone(),
         },
         newest.pk_idx,
         newest.exp_week,
-        &inst,
+        inst,
     );
     let object = bundle
         .as_object_mut()
@@ -779,12 +802,7 @@ pub(crate) fn ensure_identity_bundle(
         .engine
         .bundle_info(&bundle)
         .ok_or("generated channel bundle has no usable keys")?;
-    if newest.bundle_hash != Some(info.hash) {
-        ms.identity_db
-            .set_prekey_bundle_hash(identity_id, newest.pk_idx, &info.hash)
-            .map_err(db_err)?;
-    }
-    Ok(bundle)
+    Ok((bundle, info.hash))
 }
 
 /// Bundles for tests: a device that has published its first generation.
@@ -2042,6 +2060,8 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelSubscribe),
             Arc::new(crate::channel_setup::ChannelIdentitySetup),
             Arc::new(crate::channel_setup::ChannelIdentitySetEnabled),
+            Arc::new(crate::channel_setup::ChannelIdentityUseThisComputer),
+            Arc::new(crate::channel_setup::ChannelIdentityRetire),
             Arc::new(crate::channel_setup::ChannelIdentityStatus),
         ]
     }
@@ -2439,6 +2459,7 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     // set up. It waits for the directory, and for nothing else.
     tokio::spawn(ensure_directory(state.clone(), ms.clone()));
     tokio::spawn(crate::channel_setup::run_setup_worker(state.clone(), ms.clone()));
+    tokio::spawn(prekeys::run_prekey_worker(state.clone(), ms.clone()));
 
     let snippets = state.config_bool("channel_feed_snippets", false).await;
     let per_identity = state.config_bool("channel_feed_per_identity", true).await;
@@ -2501,29 +2522,25 @@ async fn run_channel_pool(state: Arc<AppState>, ms: Arc<ChannelState>) {
 // WS commands
 // ===========================================================================
 
-/// Whether OUR device's key bundle is committed in the xite's shared data:
-/// present in `data/users/<dir>/` (primary `data.json` or this device's slot),
+/// OUR device's key bundle as the directory has it committed: present in
+/// `data/users/<dir>/` (primary `data.json` or this device's slot),
 /// cryptographically valid, carrying our auth, AND hash-declared by the
 /// directory's signed `content.json`. The last clause is what separates
 /// "published" from "an unsigned local draft" - a failed half-publish must
-/// keep the onboarding publish step visible.
-pub(crate) async fn own_bundle_committed(
+/// keep the onboarding publish step visible. When both slots carry one, the
+/// bundle with the higher `pk_idx` is the one senders follow.
+pub(crate) async fn own_committed_bundle(
     state: &Arc<AppState>,
     xite: &str,
     engine: &dyn Engine,
     auth: &str,
     dir: &str,
-) -> bool {
+) -> Option<Value> {
     let content_path = format!("data/users/{dir}/content.json");
-    let Some(bytes) = state.read_xite_file(xite, &content_path).await else {
-        return false;
-    };
-    let Ok(content) = serde_json::from_slice::<Value>(&bytes) else {
-        return false;
-    };
-    let Some(files) = content.get("files").and_then(Value::as_object) else {
-        return false;
-    };
+    let bytes = state.read_xite_file(xite, &content_path).await?;
+    let content = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let files = content.get("files").and_then(Value::as_object)?;
+    let mut best: Option<(u32, Value)> = None;
     for (name, entry) in files {
         if name != "data.json" && *name != device_bundle_file(auth) {
             continue;
@@ -2543,13 +2560,29 @@ pub(crate) async fn own_bundle_committed(
         let Ok(bundle) = serde_json::from_slice::<Value>(&file_bytes) else {
             continue;
         };
-        if bundle.get("auth").and_then(Value::as_str) == Some(auth)
-            && engine.verify_bundle(&bundle)
-        {
-            return true;
+        if bundle.get("auth").and_then(Value::as_str) != Some(auth) || !engine.verify_bundle(&bundle) {
+            continue;
+        }
+        let Some(pk_idx) = engine.bundle_info(&bundle).map(|info| info.pk_idx) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(held, _)| pk_idx > *held) {
+            best = Some((pk_idx, bundle));
         }
     }
-    false
+    best.map(|(_, bundle)| bundle)
+}
+
+/// Whether OUR device's key bundle is committed in the directory
+/// ([`own_committed_bundle`]).
+pub(crate) async fn own_bundle_committed(
+    state: &Arc<AppState>,
+    xite: &str,
+    engine: &dyn Engine,
+    auth: &str,
+    dir: &str,
+) -> bool {
+    own_committed_bundle(state, xite, engine, auth, dir).await.is_some()
 }
 
 struct ChannelSessionInfo;
@@ -2574,7 +2607,10 @@ impl WsCommand for ChannelSessionInfo {
                         "auth": row.auth_address,
                         "xid": row.xid,
                         "enabled": row.enabled,
-                        "state": crate::channel_setup::effective_state(&row),
+                        "state": crate::channel_setup::effective_state(
+                            &row,
+                            crate::channel_setup::hold_of(&ms, row.identity_id).as_deref(),
+                        ),
                         "unread": ms.db.unread_count(row.identity_id).unwrap_or(0),
                     })
                 })
@@ -2614,7 +2650,7 @@ impl WsCommand for ChannelSessionInfo {
             "auth": ctx.auth,
             "xid": ctx.xid,
             "enabled": row.as_ref().map(|r| r.enabled).unwrap_or(true),
-            "setup": row.as_ref().map(crate::channel_setup::setup_json).unwrap_or(Value::Null),
+            "setup": row.as_ref().map(|r| crate::channel_setup::setup_json_for(&ms, r)).unwrap_or(Value::Null),
             "key_bundle_published": key_bundle_published,
             "unread": unread,
             "outbox_pending": outbox_pending,
@@ -2751,6 +2787,9 @@ impl WsCommand for ChannelRlnStatus {
     }
 }
 
+/// `channelKeyBundlePublish` - ask the node to publish this identity's key
+/// bundle now. The node builds, signs and publishes it itself (the setup
+/// worker); the page gets the state of that job.
 struct ChannelKeyBundlePublish;
 #[async_trait]
 impl WsCommand for ChannelKeyBundlePublish {
@@ -2760,38 +2799,17 @@ impl WsCommand for ChannelKeyBundlePublish {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let ms = channel_state(s).await?;
         let ctx = require_identity(s, &ms, p).await?;
-        let identity = s
-            .state
-            .identities()
-            .await
-            .into_iter()
-            .find(|i| i.auth_address == ctx.auth)
-            .ok_or_else(|| epix_user::XID_REQUIRED.to_string())?;
-        let seed = s.state.derive_consumer_seed("channel", &ctx.auth).await;
-        let bundle = ensure_identity_bundle(
-            &ms,
-            ctx.identity_id,
-            &ctx.auth,
-            &ctx.xid,
-            &identity.auth_privatekey,
-            seed,
-            now_ms(),
-        )?;
-        ms.db
-            .upsert_identity(&ctx.xid, &ctx.auth, 0, Some(&bundle.to_string()))
-            .map_err(|e| e.to_string())?;
-        // The node publishes the bundle into the hub itself (the setup worker
-        // does it); the legacy shape below keeps older Mail clients working,
-        // which wrote the bundle into their own xite from these fields.
         crate::channel_setup::request_setup(&ms, ctx.identity_id)?;
-        let device_path = format!("data/users/{}/{}", ctx.xid, device_bundle_file(&ctx.auth));
+        let row = ms
+            .identity_db
+            .identity_by_id(ctx.identity_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown channel identity")?;
         Ok(json!({
             "ok": true,
             "xid": ctx.xid,
             "auth": ctx.auth,
-            "primary_path": format!("data/users/{}/data.json", ctx.xid),
-            "device_path": device_path,
-            "bundle": bundle,
+            "setup": crate::channel_setup::setup_json_for(&ms, &row),
         }))
     }
 }

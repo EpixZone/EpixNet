@@ -28,9 +28,10 @@
 //! for every linked identity by default. A bundle names no xite: one copy
 //! serves every channel.
 
+use crate::channel::prekeys::{self, OwnSlot, HOLD_OTHER_COMPUTER, HOLD_RETIRED};
 use crate::channel::{
     deliver_channel_event, device_bundle_file, ensure_identity_bundle, ensure_identity_row,
-    norm_xid, now_ms, own_bundle_committed, ChannelState,
+    norm_xid, now_ms, own_committed_bundle, ChannelState,
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
@@ -45,6 +46,9 @@ pub const STATE_PENDING: &str = "pending";
 pub const STATE_PUBLISHED: &str = "published";
 pub const STATE_FAILED: &str = "failed";
 pub const STATE_OFF: &str = "off";
+/// Reported, never stored: this device has stopped publishing for the
+/// identity (see `identity.publish_hold`).
+pub const STATE_HOLD: &str = "hold";
 
 /// The worker wakes at least this often; every trigger (identity events, the
 /// directory landing, an explicit retry) wakes it sooner.
@@ -83,15 +87,43 @@ fn backoff_secs(attempts: i64) -> u64 {
 }
 
 /// The state a row is effectively in: `off` when channels are disabled for it,
-/// else its persisted setup state.
-pub(crate) fn effective_state(row: &IdentityRow) -> &str {
-    if row.enabled { row.setup.state.as_str() } else { STATE_OFF }
+/// `hold` when this device has stopped publishing for it, else its persisted
+/// setup state.
+pub(crate) fn effective_state<'a>(row: &'a IdentityRow, hold: Option<&str>) -> &'a str {
+    if !row.enabled {
+        STATE_OFF
+    } else if hold.is_some() {
+        STATE_HOLD
+    } else {
+        row.setup.state.as_str()
+    }
+}
+
+/// Why this device has stopped publishing for an identity, if it has.
+pub(crate) fn hold_of(ms: &ChannelState, identity_id: i64) -> Option<String> {
+    ms.identity_db.publish_hold(identity_id).ok().flatten()
+}
+
+/// [`setup_json`] with the identity's publish hold read from `identity.db`.
+pub(crate) fn setup_json_for(ms: &ChannelState, row: &IdentityRow) -> Value {
+    setup_json(row, hold_of(ms, row.identity_id).as_deref())
+}
+
+/// What the user is told while a publish hold is set.
+fn hold_text(hold: &str) -> &'static str {
+    if hold == HOLD_RETIRED {
+        "this computer is retired for this identity: it reads the mail it can still open and publishes no keys"
+    } else {
+        "another computer is using this identity: channel keys this computer never made are published for it. \
+         This computer keeps reading with the keys it has and publishes none until you choose"
+    }
 }
 
 /// The setup object `channelSessionInfo` and `channelIdentityStatus` report.
-pub(crate) fn setup_json(row: &IdentityRow) -> Value {
+pub(crate) fn setup_json(row: &IdentityRow, hold: Option<&str>) -> Value {
     json!({
-        "state": effective_state(row),
+        "state": effective_state(row, hold),
+        "hold": hold,
         "error": row.setup.error,
         "attempts": row.setup.attempts,
         "next_retry_ms": row.setup.next_ms,
@@ -103,9 +135,10 @@ pub(crate) fn setup_json(row: &IdentityRow) -> Value {
 
 /// The Config page column for one identity: summary, detail, and the actions
 /// (WS commands run as the node) that make sense in its state.
-pub(crate) fn status_value(row: &IdentityRow) -> Value {
-    let state = effective_state(row);
+pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
+    let state = effective_state(row, hold);
     let detail = match state {
+        STATE_HOLD => hold_text(hold.unwrap_or_default()).to_string(),
         STATE_PUBLISHED => format!(
             "{}, {} peer{}",
             row.setup.published_path.as_deref().unwrap_or("published"),
@@ -128,6 +161,20 @@ pub(crate) fn status_value(row: &IdentityRow) -> Value {
             "params": [{ "auth_address": row.auth_address }],
             "label": "Retry setup",
         }));
+    }
+    if state == STATE_HOLD {
+        actions.push(json!({
+            "cmd": "channelIdentityUseThisComputer",
+            "params": [{ "auth_address": row.auth_address }],
+            "label": "Use this computer",
+        }));
+        if hold != Some(HOLD_RETIRED) {
+            actions.push(json!({
+                "cmd": "channelIdentityRetire",
+                "params": [{ "auth_address": row.auth_address }],
+                "label": "Retire this computer",
+            }));
+        }
     }
     actions.push(json!({
         "cmd": "channelIdentitySetEnabled",
@@ -177,7 +224,7 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
     }
     async fn status(&self, auth_address: &str) -> Option<Value> {
         let row = self.ms.identity_db.identity_by_auth(auth_address).ok()??;
-        Some(status_value(&row))
+        Some(status_value(&row, hold_of(&self.ms, row.identity_id).as_deref()))
     }
 }
 
@@ -248,6 +295,10 @@ async fn reconcile_identity(
         }
         return;
     }
+    // A device on hold publishes nothing until its user chooses.
+    if hold_of(ms, identity_id).is_some() {
+        return;
+    }
     if !needs_publish(state, ms, identity, &row, now).await {
         return;
     }
@@ -268,10 +319,69 @@ async fn reconcile_identity(
     record_publish_outcome(state, ms, identity, identity_id, &row, now, outcome).await;
 }
 
+/// What the directory carries for this device, set against the generations
+/// it holds.
+async fn own_slot(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    identity: &epix_user::Identity,
+    identity_id: i64,
+) -> OwnSlot {
+    let committed = own_committed_bundle(
+        state,
+        &ms.directory,
+        ms.engine.as_ref(),
+        &identity.auth_address,
+        &norm_xid(&identity.xid()),
+    )
+    .await;
+    prekeys::classify_own_slot(ms, identity_id, committed.as_ref()).unwrap_or(OwnSlot::Missing)
+}
+
+/// Stop publishing for an identity because another computer is using it, and
+/// say so.
+async fn hold_for_other_computer(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    identity: &epix_user::Identity,
+    identity_id: i64,
+) {
+    if ms.identity_db.set_publish_hold(identity_id, Some(HOLD_OTHER_COMPUTER)).is_err() {
+        return;
+    }
+    state
+        .log(
+            "WARNING",
+            format!(
+                "channels: another computer is using {}: channel keys this computer never made are published for it. \
+                 This computer keeps reading and publishes no keys until you choose \"Use this computer\" or \"Retire this computer\" on the Config page",
+                identity.xid()
+            ),
+        )
+        .await;
+    deliver_channel_event(
+        state,
+        ms,
+        json!({
+            "type": "setup",
+            "identity_id": identity_id,
+            "xid": identity.xid(),
+            "auth": identity.auth_address,
+            "state": STATE_HOLD,
+            "hold": HOLD_OTHER_COMPUTER,
+        }),
+    )
+    .await;
+}
+
 /// Whether the stored setup state calls for a publish attempt now. A published
-/// identity is left alone while the directory still carries its committed
-/// bundle; it is republished after a resync from a peer that never got it or
-/// a pruned folder.
+/// identity is left alone while the directory carries the bundle of its
+/// newest generation. It is republished, quietly, when the directory carries
+/// nothing for it (a resync from a peer that never got it, a pruned folder)
+/// or one of its own older bundles (a sibling signed the folder over a stale
+/// copy, or a new generation was just made). Keys this computer never made
+/// mean another computer is using the identity: nothing is published and the
+/// user is told.
 async fn needs_publish(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
@@ -282,16 +392,14 @@ async fn needs_publish(
     match row.setup.state.as_str() {
         STATE_FAILED => false,
         STATE_PENDING if row.setup.next_ms > now => false,
-        STATE_PUBLISHED => {
-            !own_bundle_committed(
-                state,
-                &ms.directory,
-                ms.engine.as_ref(),
-                &identity.auth_address,
-                &norm_xid(&identity.xid()),
-            )
-            .await
-        }
+        STATE_PUBLISHED => match own_slot(state, ms, identity, row.identity_id).await {
+            OwnSlot::Newest => false,
+            OwnSlot::Missing | OwnSlot::Older | OwnSlot::Outranked(_) => true,
+            OwnSlot::OtherComputer(_) => {
+                hold_for_other_computer(state, ms, identity, row.identity_id).await;
+                false
+            }
+        },
         _ => true,
     }
 }
@@ -379,6 +487,12 @@ async fn publish_identity_bundle(
     let xid = identity.xid();
     let seed = state.derive_consumer_seed("channel", auth).await;
     let identity_id = ensure_identity_row(ms, identity).map_err(SetupError::Definite)?;
+    // A generation made now must outrank whatever is published for this
+    // device, or senders would keep following the other bundle.
+    let at_least = match own_slot(state, ms, identity, identity_id).await {
+        OwnSlot::OtherComputer(pk_idx) | OwnSlot::Outranked(pk_idx) => pk_idx + 1,
+        _ => 0,
+    };
     let bundle = ensure_identity_bundle(
         ms,
         identity_id,
@@ -386,6 +500,7 @@ async fn publish_identity_bundle(
         &xid,
         &identity.auth_privatekey,
         seed,
+        at_least,
         now_ms(),
     )
     .map_err(SetupError::Definite)?;
@@ -445,7 +560,90 @@ impl WsCommand for ChannelIdentitySetup {
             .identity_by_id(ctx.identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
-        Ok(setup_json(&row))
+        Ok(setup_json_for(&ms, &row))
+    }
+}
+
+/// The identity a hold command names, with its row id.
+async fn held_identity(
+    s: &WsSession,
+    ms: &ChannelState,
+    p: &Value,
+) -> Result<(epix_user::Identity, i64), String> {
+    let ctx = crate::channel::require_identity(s, ms, p).await?;
+    let identity = s
+        .state
+        .identities()
+        .await
+        .into_iter()
+        .find(|i| i.auth_address == ctx.auth)
+        .ok_or_else(|| epix_user::XID_REQUIRED.to_string())?;
+    Ok((identity, ctx.identity_id))
+}
+
+/// `channelIdentityUseThisComputer([{auth_address?|xid?}])` - end a publish
+/// hold in favour of this computer: it makes a new generation that outranks
+/// every bundle it has seen for the device, and publishes it. The other
+/// computer then sees keys it never made and stops in turn.
+pub struct ChannelIdentityUseThisComputer;
+#[async_trait]
+impl WsCommand for ChannelIdentityUseThisComputer {
+    fn name(&self) -> &'static str {
+        "channelIdentityUseThisComputer"
+    }
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let ms = crate::channel::channel_state(s).await?;
+        let (identity, identity_id) = held_identity(s, &ms, p).await?;
+        if hold_of(&ms, identity_id).is_none() {
+            return Err("this computer is not on hold for that identity".into());
+        }
+        let seen = match own_slot(&s.state, &ms, &identity, identity_id).await {
+            OwnSlot::OtherComputer(pk_idx) | OwnSlot::Outranked(pk_idx) => pk_idx,
+            _ => 0,
+        };
+        let seed = s.state.derive_consumer_seed("channel", &identity.auth_address).await;
+        prekeys::add_generation(
+            &ms,
+            identity_id,
+            &epix_envelope::IdentitySecret::new(seed),
+            seen + 1,
+            now_ms(),
+        )?;
+        ms.identity_db.set_publish_hold(identity_id, None).map_err(|e| e.to_string())?;
+        request_setup(&ms, identity_id)?;
+        let row = ms
+            .identity_db
+            .identity_by_id(identity_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown channel identity")?;
+        Ok(setup_json_for(&ms, &row))
+    }
+}
+
+/// `channelIdentityRetire([{auth_address?|xid?}])` - settle a publish hold
+/// in favour of the other computer: this one publishes nothing for the
+/// identity from now on, and keeps reading with the keys it has.
+pub struct ChannelIdentityRetire;
+#[async_trait]
+impl WsCommand for ChannelIdentityRetire {
+    fn name(&self) -> &'static str {
+        "channelIdentityRetire"
+    }
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let ms = crate::channel::channel_state(s).await?;
+        let (_, identity_id) = held_identity(s, &ms, p).await?;
+        if hold_of(&ms, identity_id).is_none() {
+            return Err("this computer is not on hold for that identity".into());
+        }
+        ms.identity_db
+            .set_publish_hold(identity_id, Some(HOLD_RETIRED))
+            .map_err(|e| e.to_string())?;
+        let row = ms
+            .identity_db
+            .identity_by_id(identity_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown channel identity")?;
+        Ok(setup_json_for(&ms, &row))
     }
 }
 
@@ -500,7 +698,7 @@ impl WsCommand for ChannelIdentitySetEnabled {
             .identity_by_id(identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
-        Ok(setup_json(&row))
+        Ok(setup_json_for(&ms, &row))
     }
 }
 
@@ -522,7 +720,7 @@ impl WsCommand for ChannelIdentityStatus {
             .identity_by_id(ctx.identity_id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown channel identity")?;
-        Ok(status_value(&row))
+        Ok(status_value(&row, hold_of(&ms, row.identity_id).as_deref()))
     }
 }
 
@@ -552,7 +750,7 @@ mod tests {
 
     #[test]
     fn status_reflects_state_and_offers_the_right_actions() {
-        let published = status_value(&row(STATE_PUBLISHED, true));
+        let published = status_value(&row(STATE_PUBLISHED, true), None);
         assert_eq!(published["state"], "published");
         assert_eq!(published["summary"], "channels: published");
         assert_eq!(published["detail"], "data/users/alice.epix/data.json, 1 peer");
@@ -561,15 +759,42 @@ mod tests {
         assert_eq!(actions[0]["cmd"], "channelIdentitySetEnabled");
         assert_eq!(actions[0]["params"], json!(["epix1alice", false]));
 
-        let failed = status_value(&row(STATE_FAILED, true));
+        let failed = status_value(&row(STATE_FAILED, true), None);
         assert_eq!(failed["detail"], "boom");
         assert_eq!(failed["actions"][0]["cmd"], "channelIdentitySetup");
         assert_eq!(failed["actions"][0]["params"], json!([{ "auth_address": "epix1alice" }]));
 
-        let off = status_value(&row(STATE_PUBLISHED, false));
+        let off = status_value(&row(STATE_PUBLISHED, false), None);
         assert_eq!(off["state"], "off");
         assert_eq!(off["actions"][0]["label"], "Turn channels on");
-        assert_eq!(setup_json(&row(STATE_PENDING, false))["state"], "off");
+        assert_eq!(setup_json(&row(STATE_PENDING, false), None)["state"], "off");
+    }
+
+    #[test]
+    fn a_device_on_hold_says_why_and_offers_both_choices() {
+        let held = status_value(&row(STATE_PUBLISHED, true), Some(HOLD_OTHER_COMPUTER));
+        assert_eq!(held["state"], "hold");
+        assert!(held["detail"].as_str().unwrap().starts_with("another computer is using this identity"));
+        let commands: Vec<&str> = held["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|action| action["cmd"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            ["channelIdentityUseThisComputer", "channelIdentityRetire", "channelIdentitySetEnabled"]
+        );
+        assert_eq!(setup_json(&row(STATE_PUBLISHED, true), Some(HOLD_OTHER_COMPUTER))["hold"], "other_computer");
+
+        // A retired computer can still be chosen later.
+        let retired = status_value(&row(STATE_PUBLISHED, true), Some(HOLD_RETIRED));
+        assert_eq!(retired["state"], "hold");
+        assert_eq!(retired["actions"][0]["cmd"], "channelIdentityUseThisComputer");
+        assert_eq!(retired["actions"].as_array().unwrap().len(), 2);
+
+        // Channels that are off stay "off", hold or not.
+        assert_eq!(status_value(&row(STATE_PUBLISHED, false), Some(HOLD_RETIRED))["state"], "off");
     }
 
     #[test]
