@@ -1775,14 +1775,39 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   scan benchmark (`docs/scan-benchmark.md`) runs this pass: 5.1 minutes for
   100,000 records on the desktop of the gate, against a limit of 6.
 
+- **A lost channel file (14.7).** `identity.db` is told of a channel file
+  before the file is created, in one transaction: the entry in the list of
+  files, and for a second file of one channel the new `inst` of every identity
+  that has one, its setup state set back so that the setup worker publishes,
+  and every `claimed` row of the channel set to `done`. The publish then makes
+  the new generation, because the signed payload changed. A crash between
+  that transaction and the creation of the file is seen as one more lost file
+  on the next start, which changes `inst` once more and costs nothing else.
+- **The check of `claimed` rows (14.7).** It runs when the node opens a
+  channel file that existed, before the first scan. It does not queue a rescan
+  of its own: the scan of the whole pool that every start makes reads the
+  released openers.
+- **Revoked devices (8).** Both files hold them. The node still writes a
+  revocation it learns into the channel file first. Each time a channel file
+  is opened, what it holds is copied to `identity.db` and what `identity.db`
+  holds is copied to it, so a new file starts with every revocation on record
+  as of the last start. A revocation learned after the last start and lost
+  with the file is learned again from the chain.
+- **`unclaimed.db` and a refused pool (8, 6.7).** The node's Config page shows
+  both in the Channels column of each identity: why the channel's pool is
+  below the floors, and how many conversations of other apps were set aside,
+  with a button that deletes them. `channelUnclaimed` and
+  `channelUnclaimedDelete` give the same to the operator and to a xite with
+  ADMIN. The dashboard xite itself has no view of either.
+
 ### 15.2 Not built yet
 
 - The pending table for a conversation opener whose sender's bundle has not
-  synced (14.6). Such a record stays unsettled and holds back the deletion of
-  the generation until 6 weeks after its `exp`.
-- Revoked-device marks in `identity.db` (8). They are still in the channel
-  file.
-- A view of `unclaimed.db` and of `below_floor` in the dashboard (8, 6.7).
-- A new prekey generation when a lost channel file is replaced (14.6).
-- A backup component for the inbox (14.9).
+  synced (14.6). Such a record stays unsettled and is tried again on every
+  scan of the pool. It holds back the deletion of the generation it was
+  sealed to until 6 weeks after that generation's `exp`, and its message is
+  lost if this node prunes the record's week before the bundle arrives.
+
+The backup component for the inbox is left for later by 14.9 and is not part
+of this release.
 

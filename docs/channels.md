@@ -134,11 +134,46 @@ peer can fetch them:
 |---|---|
 | `<channel address>.db` | conversations, messages, search index, sessions, the outbox |
 | `identity.db` | identities and their setup state, prekey generations with their private halves, the pinned bundle of each peer device, the list of conversation openers already used |
-| `unclaimed.db` | conversations of other apps that an earlier release kept in the single file; nothing reads it yet |
+| `unclaimed.db` | conversations of other apps that an earlier release kept in the single file; no page can open it |
 
 `identity.db` is opened with `secure_delete` on and its write-ahead log is
 truncated after a generation is deleted. This is best effort: file-system
 snapshots, backups and flash storage can keep old pages.
+
+`identity.db` also keeps the revoked devices it has learned of, and a channel
+file gets a copy each time it is opened.
+
+### Conversations that were set aside
+
+`unclaimed.db` exists only on a node that held conversations of an app other
+than mail when it was upgraded. The Config page says how many there are, per
+app, in the Channels column, with a button that deletes the file. The same is
+available to the operator and to a xite with the ADMIN permission:
+
+- `channelUnclaimed()` returns `{apps: [{app, threads, messages}]}`.
+- `channelUnclaimedDelete()` deletes the file and returns `{deleted}`.
+
+Epix Mail's own pages are refused both.
+
+### When a channel file is lost
+
+`identity.db` lists the channel files this node has created. When the file of
+a listed channel is missing at start (it was deleted, or a disk fault took
+it), its conversations and sessions are gone. The node then:
+
+- gives every identity a new device incarnation and publishes a new key
+  generation for it, so the people it wrote with start new sessions with their
+  next message;
+- never accepts again a conversation opener it had already used;
+- writes a warning to the log.
+
+Mail that a peer sent on an old session before it saw the new keys cannot be
+opened, and neither side is told. Messages that were only in the lost file are
+not fetched again.
+
+A crash while a conversation opener was being accepted leaves a claim on it.
+The node settles every such claim when it opens the file: an opener whose
+session was stored is done, and any other is accepted on the next scan.
 
 ## What an observer learns
 
