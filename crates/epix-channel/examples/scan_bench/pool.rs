@@ -4,32 +4,21 @@
 //! Layout is the node's own: `<dir>/pool/w<week>/<xx>.json`, each file one
 //! container `{"record_format": ..., "env": [records]}`.
 //!
-//! Two kinds:
-//!
-//! - **today**: real `epix-pool-1` records made by the real send path (real
-//!   engine, proof of work, signature), 8192-byte `ct`, sealed to a throwaway
-//!   recipient, so none is addressed to the scanner.
-//! - **next**: records in the same container shape with a 20480-byte random
-//!   `ct`. The v0.7 layout does not exist in code yet. A record for someone
-//!   else is random to the scanner by design, so random bytes are the honest
-//!   stand-in for "100,000 records, none addressed to this node".
+//! The records are synthetic: the container shape of a channel pool, with a
+//! random 20480-byte `ct`. A record for someone else is random to the scanner
+//! by design, so random bytes are the honest stand-in for "100,000 records,
+//! none addressed to this node".
 
 use base64::Engine as _;
-use epix_channel::ChannelDb;
-use epix_content::pool::{self, PoolRule};
-use epix_envelope::{prepare_multi_scheduled, Dest, Engine, IdentitySecret};
-use epix_pairwise_engine::PairwiseEngine;
+use epix_content::pool;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The smallest padding bucket of today's pool.
-pub const TODAY_BUCKET: usize = 8192;
-/// The smallest padding bucket after v0.7 (spec 14.4).
+/// The smallest padding bucket of a channel pool (spec 14.4).
 pub const NEXT_BUCKET: usize = 20480;
-/// The container marker of a built pool, by kind.
-pub const FORMAT_TODAY: &str = pool::POOL_RECORD_FORMAT;
-pub const FORMAT_NEXT: &str = "epix-pool-2";
+/// The container marker of a built pool.
+pub const FORMAT_NEXT: &str = pool::POOL_RECORD_FORMAT_2;
 /// A week is closed when it holds this share of what its shards could hold
 /// at most, or earlier, as soon as a record falls into a shard that is full.
 /// Records fall into shards at random (`tag[0] % fanout`), so some shards
@@ -40,7 +29,6 @@ pub const MAX_SHARD_BYTES: usize = 6_000_000;
 const FANOUT: u16 = 16;
 /// First week of a built pool. Any week works; this one is in the past.
 const FIRST_WEEK: i64 = 2900;
-const MS_PER_DAY: i64 = 86_400_000;
 /// A well-formed address for the `author` field of synthetic records.
 const SYNTHETIC_AUTHOR: &str = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
 
@@ -54,26 +42,6 @@ pub struct BuildStats {
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-/// The rule today's records are made under. `pow_bits` is lowered for the
-/// benchmark: the scan does not check the proof of work (ingest does), and 20
-/// bits for every one of 100,000 records would take hours to build.
-pub fn rule_today(pow_bits: u32) -> PoolRule {
-    PoolRule {
-        dir: "pool".into(),
-        class: pool::POOL_RECORD_FORMAT.into(),
-            channel: String::new(),
-        since_week: 0,
-        fanout: FANOUT,
-        pow_bits,
-        pad_buckets: vec![TODAY_BUCKET, 32768, 131072],
-        max_record_bytes: 200_000,
-        max_shard_bytes: MAX_SHARD_BYTES,
-        newest_first: true,
-        rln_required: false,
-        retention_weeks: 0,
-    }
 }
 
 /// Deterministic bytes from a seed and a counter (BLAKE3 in XOF mode). The
@@ -200,94 +168,6 @@ impl ShardWriter {
     }
 }
 
-/// A published v3 bundle for `seed` under `xid`, signed by a fresh auth key,
-/// as the node publishes it.
-pub fn signed_bundle(secret: &IdentitySecret, xid: &str) -> Value {
-    let auth_key = epix_crypt::new_seed();
-    let mut bundle = PairwiseEngine.publish_bundle(secret, xid);
-    bundle["auth"] =
-        json!(epix_crypt::privatekey_to_address(&auth_key).expect("fresh key has an address"));
-    let payload = epix_pairwise_engine::keys::bundle_auth_payload(&bundle)
-        .expect("bundle has every signed field");
-    bundle["auth_sig"] =
-        json!(epix_crypt::sign_keccak(&payload, &auth_key).expect("fresh key signs"));
-    bundle
-}
-
-/// One real `epix-pool-1` record from `sender` to the device behind
-/// `recipient_bundle`, stamped with day `epoch`. Nothing is written to `db`:
-/// the send is prepared, not committed.
-pub fn seal_today(
-    db: &ChannelDb,
-    sender: &IdentitySecret,
-    sender_xid: &str,
-    recipient_bundle: &Value,
-    epoch: i64,
-    rule: &PoolRule,
-    text: &str,
-) -> Result<(String, Value), String> {
-    let dests = [Dest {
-        bundle: recipient_bundle.clone(),
-    }];
-    let now_ms = epoch * MS_PER_DAY + 1;
-    let prepared = prepare_multi_scheduled(
-        db,
-        &PairwiseEngine,
-        1,
-        sender,
-        sender_xid,
-        &[],
-        &dests,
-        epix_envelope::new_conv_id(),
-        "scan benchmark",
-        text,
-        epix_envelope::DEFAULT_APP,
-        now_ms,
-        now_ms,
-        rule,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok((prepared.commit.shard_path, prepared.commit.record))
-}
-
-/// Build a pool of `records` real `epix-pool-1` records under `dir`.
-pub fn build_today(dir: &Path, records: usize, pow_bits: u32) -> Result<BuildStats, String> {
-    let rule = rule_today(pow_bits);
-    let db = ChannelDb::memory().map_err(|e| e.to_string())?;
-    let sender = IdentitySecret::new(seed32(1, 0));
-    let recipient = IdentitySecret::new(seed32(1, 1));
-    let bundle = signed_bundle(&recipient, "bench-recipient.epix");
-    let mut writer = ShardWriter::new(
-        dir,
-        FORMAT_TODAY,
-        stored_record_bytes(TODAY_BUCKET),
-        MAX_SHARD_BYTES,
-    )?;
-    for _ in 0..records {
-        // The send path draws the routing tag, so the shard is known only
-        // after sealing. A record that lands in a full shard is sealed
-        // again for the next week.
-        loop {
-            let (path, record) = seal_today(
-                &db,
-                &sender,
-                "bench-sender.epix",
-                &bundle,
-                writer.epoch(),
-                &rule,
-                "x",
-            )?;
-            if writer.has_room(&path) {
-                writer.push(path, record)?;
-                break;
-            }
-            writer.next_week()?;
-        }
-    }
-    writer.finish()
-}
-
 /// Build a pool of `records` synthetic v0.7-sized records under `dir`.
 pub fn build_next(dir: &Path, records: usize, seed: u64) -> Result<BuildStats, String> {
     build_next_capped(dir, records, seed, MAX_SHARD_BYTES)
@@ -377,21 +257,6 @@ pub fn read_shard(bytes: &[u8], expected: &str) -> Result<Vec<Value>, String> {
         Some(Value::Array(records)) => Ok(records),
         _ => Err("no records array".into()),
     }
-}
-
-/// Whether a record has the outer shape today's scanner can work on: a
-/// signature, and a `ct` whose base64 length is one of today's buckets. The
-/// receive path treats anything else as "not mine" without a word, so the
-/// benchmark counts it instead of timing it.
-pub fn today_record_is_scannable(record: &Value, rule: &PoolRule) -> bool {
-    let Some(ct) = record.get("ct").and_then(Value::as_str) else {
-        return false;
-    };
-    record.get("sign").is_some_and(Value::is_string)
-        && rule
-            .pad_buckets
-            .iter()
-            .any(|bucket| ct.len() == bucket.div_ceil(3) * 4)
 }
 
 /// The decoded `ct` of a record, or `None` when it is missing or not base64.
@@ -499,33 +364,28 @@ mod tests {
     }
 
     /// The per-shard record limit is computed from an upper bound on the
-    /// stored size of a record. Check that it is one, for both kinds.
+    /// stored size of a record. Check that it is one.
     #[test]
     fn a_stored_record_is_within_the_bound_the_cap_is_computed_from() {
         assert_eq!(MAX_SHARD_BYTES / stored_record_bytes(NEXT_BUCKET), 216);
-        assert_eq!(MAX_SHARD_BYTES / stored_record_bytes(TODAY_BUCKET), 529);
-        let container = br#"{"env":[],"record_format":"epix-pool-1"}"#.len() as u64;
-        let (next, today) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for (stats, bucket) in [
-            (build_next(next.path(), 40, 1).unwrap(), NEXT_BUCKET),
-            (build_today(today.path(), 40, 4).unwrap(), TODAY_BUCKET),
-        ] {
-            let per_record = (stats.bytes - stats.shards as u64 * container) as f64 / 40.0;
-            let bound = stored_record_bytes(bucket) as f64;
-            assert!(
-                per_record <= bound,
-                "{per_record} bytes stored, bound {bound}"
-            );
-            assert!(
-                per_record > bound - 400.0,
-                "{per_record} bytes stored, bound {bound}"
-            );
-        }
+        let container = br#"{"env":[],"record_format":"epix-pool-2"}"#.len() as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let stats = build_next(dir.path(), 40, 1).unwrap();
+        let per_record = (stats.bytes - stats.shards as u64 * container) as f64 / 40.0;
+        let bound = stored_record_bytes(NEXT_BUCKET) as f64;
+        assert!(
+            per_record <= bound,
+            "{per_record} bytes stored, bound {bound}"
+        );
+        assert!(
+            per_record > bound - 400.0,
+            "{per_record} bytes stored, bound {bound}"
+        );
     }
 
     #[test]
     fn zero_records_build_an_empty_pool() {
-        let (next, today) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let next = tempfile::tempdir().unwrap();
         assert_eq!(
             build_next(next.path(), 0, 1).unwrap(),
             BuildStats::default()
@@ -534,10 +394,6 @@ mod tests {
         assert!(
             next.path().join("pool").is_dir(),
             "an empty pool is still a pool"
-        );
-        assert_eq!(
-            build_today(today.path(), 0, 4).unwrap(),
-            BuildStats::default()
         );
     }
 
@@ -549,9 +405,6 @@ mod tests {
         assert!(build_next(dir.path(), 1, 2)
             .unwrap_err()
             .contains("already exists"));
-        assert!(build_today(dir.path(), 1, 4)
-            .unwrap_err()
-            .contains("already exists"));
         assert_eq!(
             shard_files(dir.path()),
             before,
@@ -560,37 +413,12 @@ mod tests {
     }
 
     #[test]
-    fn today_pool_holds_real_records_the_node_would_admit() {
-        let dir = tempfile::tempdir().unwrap();
-        let rule = rule_today(4);
-        let stats = build_today(dir.path(), 12, 4).unwrap();
-        assert_eq!(stats.records, 12);
-        let mut seen = 0;
-        for file in shard_files(dir.path()) {
-            for record in read_shard(&std::fs::read(&file).unwrap(), FORMAT_TODAY).unwrap() {
-                assert!(today_record_is_scannable(&record, &rule));
-                assert_eq!(record_ct(&record).unwrap().len(), TODAY_BUCKET);
-                let epoch = record["epoch"].as_i64().unwrap();
-                pool::verify_pool_record(
-                    &record,
-                    &rule,
-                    pool::week_of(epoch),
-                    (epoch + 1) * MS_PER_DAY,
-                )
-                .expect("a real record passes the node's ingest check");
-                seen += 1;
-            }
-        }
-        assert_eq!(seen, 12);
-    }
-
-    #[test]
     fn a_file_that_is_not_a_container_is_an_error_not_a_panic() {
-        assert!(read_shard(b"not json", FORMAT_TODAY).is_err());
-        assert!(read_shard(b"{\"record_format\":\"epix-pool-1\"}", FORMAT_TODAY).is_err());
-        assert!(read_shard(b"[]", FORMAT_TODAY).is_err());
+        assert!(read_shard(b"not json", FORMAT_NEXT).is_err());
+        assert!(read_shard(b"{\"record_format\":\"epix-pool-2\"}", FORMAT_NEXT).is_err());
+        assert!(read_shard(b"[]", FORMAT_NEXT).is_err());
         assert!(
-            read_shard(b"{\"env\":[]}", FORMAT_TODAY).is_err(),
+            read_shard(b"{\"env\":[]}", FORMAT_NEXT).is_err(),
             "no kind named"
         );
         assert_eq!(record_ct(&json!({"ct": "***"})), None);
@@ -599,42 +427,12 @@ mod tests {
     }
 
     #[test]
-    fn a_shard_of_the_other_kind_is_refused() {
-        let today = br#"{"record_format":"epix-pool-1","env":[{"sign":"a"}]}"#;
+    fn a_shard_of_another_class_is_refused() {
+        let old = br#"{"record_format":"epix-pool-1","env":[{"sign":"a"}]}"#;
         let next = br#"{"record_format":"epix-pool-2","env":[{"sign":"a"}]}"#;
-        assert_eq!(read_shard(today, FORMAT_TODAY).unwrap().len(), 1);
         assert_eq!(read_shard(next, FORMAT_NEXT).unwrap().len(), 1);
-        assert!(read_shard(today, FORMAT_NEXT)
+        assert!(read_shard(old, FORMAT_NEXT)
             .unwrap_err()
             .contains("expected"));
-        assert!(read_shard(next, FORMAT_TODAY)
-            .unwrap_err()
-            .contains("expected"));
-    }
-
-    #[test]
-    fn only_a_record_with_a_signature_and_a_bucket_sized_ct_is_scannable_today() {
-        let rule = rule_today(4);
-        let ct = |len: usize| b64(&vec![0u8; len]);
-        assert!(today_record_is_scannable(
-            &json!({"sign": "s", "ct": ct(8192)}),
-            &rule
-        ));
-        assert!(today_record_is_scannable(
-            &json!({"sign": "s", "ct": ct(32768)}),
-            &rule
-        ));
-        for bad in [
-            json!({"sign": "s", "ct": ct(NEXT_BUCKET)}),
-            // 8191 bytes encode to the same length as 8192; 8189 do not.
-            json!({"sign": "s", "ct": ct(8189)}),
-            json!({"sign": "s", "ct": 5}),
-            json!({"sign": "s"}),
-            json!({"ct": ct(8192)}),
-            json!({"sign": 1, "ct": ct(8192)}),
-            json!({}),
-        ] {
-            assert!(!today_record_is_scannable(&bad, &rule));
-        }
     }
 }

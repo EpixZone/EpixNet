@@ -1,28 +1,30 @@
-//! Pool scan benchmark (v0.7 work package 3, gate G3). See
-//! `docs/scan-benchmark.md`.
+//! Pool scan benchmark (gate G3). See `docs/scan-benchmark.md`.
 //!
 //! ```text
-//! scan_bench build --kind today|next --dir DIR --records N [--seed S] [--pow-bits B]
-//! scan_bench scan  --kind today|next-model --dir DIR [--generations G]
-//!                  [--marks FILE] [--label TEXT] [--json FILE]
+//! scan_bench build --kind next --dir DIR --records N [--seed S]
+//! scan_bench scan  --kind next --dir DIR [--generations G] [--index FILE]
+//!                  [--label TEXT] [--json FILE]
+//! scan_bench scan  --kind next-model --dir DIR [--generations G] [--marks FILE]
+//!                  [--label TEXT] [--json FILE]
 //! ```
 //!
-//! `today` runs the node's real receive path on real `epix-pool-1` records.
-//! `next-model` runs a model of the v0.7 first-contact probe (see `model.rs`)
-//! on records of the v0.7 size. Both read one shard at a time, on the calling
-//! thread, so a run is the work of one core.
+//! `next` runs the node's own probe (see `node.rs`) on records of a channel
+//! pool. `next-model` runs a model of that probe built from the primitives
+//! (see `model.rs`), which times each primitive. Both read one shard at a
+//! time, on the calling thread, so a run is the work of one core.
 
 mod model;
+mod node;
 mod pool;
-mod today;
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
-  scan_bench build --kind today|next --dir DIR --records N [--seed S] [--pow-bits B]
-  scan_bench scan  --kind today|next-model --dir DIR [--generations G] [--marks FILE] [--label TEXT] [--json FILE]";
+  scan_bench build --kind next --dir DIR --records N [--seed S]
+  scan_bench scan  --kind next --dir DIR [--generations G] [--index FILE] [--label TEXT] [--json FILE]
+  scan_bench scan  --kind next-model --dir DIR [--generations G] [--marks FILE] [--label TEXT] [--json FILE]";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -31,9 +33,10 @@ struct Options {
     dir: PathBuf,
     records: usize,
     seed: u64,
-    pow_bits: u32,
     generations: usize,
     marks: Option<PathBuf>,
+    /// The private index of the node's scanner, kept between two scans.
+    index: Option<PathBuf>,
     label: String,
     json: Option<PathBuf>,
 }
@@ -42,7 +45,6 @@ impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut out = Self {
             seed: 1,
-            pow_bits: 4,
             generations: 3,
             ..Self::default()
         };
@@ -62,9 +64,9 @@ impl Options {
                 "--dir" => dir = Some(PathBuf::from(value()?)),
                 "--records" => records = Some(number(value()?)? as usize),
                 "--seed" => out.seed = number(value()?)?,
-                "--pow-bits" => out.pow_bits = number(value()?)? as u32,
                 "--generations" => out.generations = number(value()?)? as usize,
                 "--marks" => out.marks = Some(PathBuf::from(value()?)),
+                "--index" => out.index = Some(PathBuf::from(value()?)),
                 "--label" => out.label = value()?,
                 "--json" => out.json = Some(PathBuf::from(value()?)),
                 other => return Err(format!("unknown option {other}")),
@@ -75,9 +77,8 @@ impl Options {
         // does not apply is refused: silently ignoring `--marks` on a run
         // would report a cold scan that was not one.
         let applies: &[&str] = match (out.command.as_str(), out.kind.as_str()) {
-            ("build", "today") => &["--records", "--pow-bits"],
             ("build", "next") => &["--records", "--seed"],
-            ("scan", "today") => &[],
+            ("scan", "next") => &["--generations", "--index"],
             ("scan", "next-model") => &["--generations", "--marks"],
             ("build" | "scan", kind) => return Err(format!("unknown --kind {kind:?}")),
             (command, _) => return Err(format!("unknown command {command:?}")),
@@ -94,7 +95,7 @@ impl Options {
         }
         if out.command == "build" {
             out.records = records.ok_or("build needs --records")?;
-        } else if out.kind == "next-model" && !(1..=4).contains(&out.generations) {
+        } else if !(1..=4).contains(&out.generations) {
             return Err("--generations must be 1 to 4 (a device never holds more)".into());
         }
         Ok(out)
@@ -152,16 +153,16 @@ impl ScanReport {
     }
 }
 
-/// Read every shard under `dir` and hand each record to `each`, timing the
+/// Read every shard under `dir` and hand its records to `each`, timing the
 /// file read and the JSON parse. A shard that cannot be read, cannot be
 /// parsed or is of another kind than `format` is counted and skipped. A
 /// `dir` with no pool in it is an error: a mistyped path must not look like
 /// a scan of nothing.
-fn for_each_record(
+fn for_each_shard(
     dir: &Path,
     format: &str,
     report: &mut ScanReport,
-    mut each: impl FnMut(&Value, &mut ScanReport) -> Result<(), String>,
+    mut each: impl FnMut(&[Value], &mut ScanReport) -> Result<(), String>,
 ) -> Result<(), String> {
     if !dir.join("pool").is_dir() {
         return Err(format!(
@@ -186,33 +187,49 @@ fn for_each_record(
             report.broken_shards += 1;
             continue;
         };
-        for record in &records {
-            report.records += 1;
-            each(record, report)?;
-        }
+        report.records += records.len() as u64;
+        each(&records, report)?;
     }
     Ok(())
 }
 
-fn scan_today(dir: &Path, db_path: &Path) -> Result<ScanReport, String> {
-    let scanner = today::Scanner::new(db_path, [0x5c; 32])?;
-    // Only the bucket list of the rule matters here, not its difficulty.
-    let rule = pool::rule_today(0);
+/// A scan with the node's own pass. `index` is the scanner's private index:
+/// a file an earlier scan wrote holds that scan's marks.
+fn scan_next(dir: &Path, generations: usize, index: &Path) -> Result<ScanReport, String> {
+    let mut scanner = node::Scanner::new(index, [0x5c; 32], generations)?;
     let mut report = ScanReport::default();
+    // Counting what happened to each record reads the marks again. A node
+    // does not do that, so its time is taken out of the total.
+    let mut counting = Duration::ZERO;
     let started = Instant::now();
-    for_each_record(dir, pool::FORMAT_TODAY, &mut report, |record, report| {
-        if !pool::today_record_is_scannable(record, &rule) {
-            report.skipped += 1;
-            return Ok(());
-        }
+    for_each_shard(dir, pool::FORMAT_NEXT, &mut report, |records, report| {
         let start = Instant::now();
-        if scanner.process(record, 1)? {
-            report.opened += 1;
+        let mut marked_before = Vec::with_capacity(records.len());
+        for record in records {
+            marked_before.push(scanner.is_marked(record)?);
         }
+        counting += start.elapsed();
+
+        let start = Instant::now();
+        let stored = scanner.scan(records)? as u64;
         report.probe += start.elapsed();
+
+        let start = Instant::now();
+        let mut unmarked = 0;
+        for (record, before) in records.iter().zip(marked_before) {
+            if before {
+                report.marked += 1;
+            } else if !scanner.is_marked(record)? {
+                unmarked += 1;
+            }
+        }
+        // Neither stored nor ruled out with a mark: no usable `ct`.
+        report.opened += stored;
+        report.skipped += unmarked - stored.min(unmarked);
+        counting += start.elapsed();
         Ok(())
     })?;
-    report.total = started.elapsed();
+    report.total = started.elapsed().saturating_sub(counting);
     Ok(report)
 }
 
@@ -251,29 +268,31 @@ fn scan_next_model(
     let marks_loaded = marks.len();
     let mut report = ScanReport::default();
     let started = Instant::now();
-    for_each_record(dir, pool::FORMAT_NEXT, &mut report, |record, report| {
-        let Some(id) = pool::record_id(record) else {
-            report.skipped += 1;
-            return Ok(());
-        };
-        if marks.contains(&id) {
-            report.marked += 1;
-            return Ok(());
-        }
-        let start = Instant::now();
-        let ct = pool::record_ct(record);
-        report.decode += start.elapsed();
-        let Some(ct) = ct else {
-            report.skipped += 1;
-            return Ok(());
-        };
-        let start = Instant::now();
-        let probe = scanner.probe_record(&ct);
-        report.probe += start.elapsed();
-        match probe {
-            model::Probe::NotMine => marks.insert(id),
-            model::Probe::Opened { .. } => report.opened += 1,
-            model::Probe::Malformed => report.skipped += 1,
+    for_each_shard(dir, pool::FORMAT_NEXT, &mut report, |records, report| {
+        for record in records {
+            let Some(id) = pool::record_id(record) else {
+                report.skipped += 1;
+                continue;
+            };
+            if marks.contains(&id) {
+                report.marked += 1;
+                continue;
+            }
+            let start = Instant::now();
+            let ct = pool::record_ct(record);
+            report.decode += start.elapsed();
+            let Some(ct) = ct else {
+                report.skipped += 1;
+                continue;
+            };
+            let start = Instant::now();
+            let probe = scanner.probe_record(&ct);
+            report.probe += start.elapsed();
+            match probe {
+                model::Probe::NotMine => marks.insert(id),
+                model::Probe::Opened { .. } => report.opened += 1,
+                model::Probe::Malformed => report.skipped += 1,
+            }
         }
         Ok(())
     })?;
@@ -323,11 +342,8 @@ fn run(options: &Options) -> Result<Value, String> {
     match (options.command.as_str(), options.kind.as_str()) {
         ("build", kind) => {
             let started = Instant::now();
-            let stats = if kind == "today" {
-                pool::build_today(&options.dir, options.records, options.pow_bits)?
-            } else {
-                pool::build_next(&options.dir, options.records, options.seed)?
-            };
+            debug_assert_eq!(kind, "next");
+            let stats = pool::build_next(&options.dir, options.records, options.seed)?;
             out["build"] = json!({
                 "records": stats.records,
                 "shards": stats.shards,
@@ -336,11 +352,20 @@ fn run(options: &Options) -> Result<Value, String> {
                 "seconds": started.elapsed().as_secs_f64(),
             });
         }
-        ("scan", "today") => {
-            // The scanner's private index, in a directory of its own that
-            // is removed when this returns.
-            let db_dir = tempfile::tempdir().map_err(|e| format!("temporary directory: {e}"))?;
-            out["scan"] = scan_today(&options.dir, &db_dir.path().join("index.db"))?.to_json();
+        ("scan", "next") => {
+            // Without `--index` the scanner's private index lives in a
+            // directory of its own that is removed when this returns.
+            let scratch = tempfile::tempdir().map_err(|e| format!("temporary directory: {e}"))?;
+            let index = options
+                .index
+                .clone()
+                .unwrap_or_else(|| scratch.path().join("index.db"));
+            out["scan"] = scan_next(&options.dir, options.generations, &index)?.to_json();
+            out["model"] = json!(false);
+            out["generations"] = json!(options.generations);
+            out["backends"] = json!({
+                "x25519": model::x25519_backend(), "ml_kem": model::ml_kem_backend(),
+            });
         }
         ("scan", _) => {
             let scan =
@@ -402,6 +427,11 @@ fn main() {
                 if let Err(error) = std::fs::write(path, format!("{text}\n")) {
                     eprintln!("{}: {error}", path.display());
                     std::process::exit(1);
+                }
+            }
+            if let Some(marked) = result["scan"]["marked"].as_u64().filter(|n| *n > 0) {
+                if result["model"] == false {
+                    eprintln!("note: {marked} records carried a mark of an earlier scan and were not probed, so this is not a cold scan.");
                 }
             }
             if let Some(loaded) = result["marks_loaded"].as_u64().filter(|n| *n > 0) {
@@ -470,8 +500,14 @@ mod tests {
             "many"
         ])
         .is_err());
-        assert!(parse(&["scan", "--kind", "today", "--dir", "/x", "--what"]).is_err());
-        assert!(parse(&["sweep", "--kind", "today", "--dir", "/x"]).is_err());
+        assert!(parse(&["scan", "--kind", "next", "--dir", "/x", "--what"]).is_err());
+        assert!(parse(&["sweep", "--kind", "next", "--dir", "/x"]).is_err());
+        // The old pool class is gone, and so is its kind.
+        assert!(parse(&["scan", "--kind", "today", "--dir", "/x"])
+            .unwrap_err()
+            .contains("unknown --kind"));
+        let out = parse(&["scan", "--kind", "next", "--dir", "/x", "--generations", "5"]);
+        assert!(out.unwrap_err().contains("1 to 4"));
     }
 
     /// An option that does nothing for the chosen run is refused, so a run
@@ -479,16 +515,9 @@ mod tests {
     #[test]
     fn options_that_do_not_apply_are_refused() {
         for args in [
-            &["scan", "--kind", "today", "--dir", "/x", "--marks", "/m"][..],
-            &[
-                "scan",
-                "--kind",
-                "today",
-                "--dir",
-                "/x",
-                "--generations",
-                "2",
-            ],
+            &["scan", "--kind", "next", "--dir", "/x", "--marks", "/m"][..],
+            &["scan", "--kind", "next", "--dir", "/x", "--seed", "2"],
+            &["scan", "--kind", "next-model", "--dir", "/x", "--index", "/i"],
             &[
                 "scan",
                 "--kind",
@@ -502,24 +531,13 @@ mod tests {
             &[
                 "build",
                 "--kind",
-                "today",
-                "--dir",
-                "/x",
-                "--records",
-                "5",
-                "--seed",
-                "2",
-            ],
-            &[
-                "build",
-                "--kind",
                 "next",
                 "--dir",
                 "/x",
                 "--records",
                 "5",
-                "--pow-bits",
-                "2",
+                "--index",
+                "/i",
             ],
             &[
                 "build",
@@ -555,15 +573,15 @@ mod tests {
         ])
         .is_ok());
         assert!(parse(&[
-            "build",
+            "scan",
             "--kind",
-            "today",
+            "next",
             "--dir",
             "/x",
-            "--records",
-            "5",
-            "--pow-bits",
-            "2"
+            "--index",
+            "/i",
+            "--generations",
+            "4"
         ])
         .is_ok());
     }
@@ -581,8 +599,8 @@ mod tests {
         let json = scan.report.to_json();
         assert_eq!(json["ms_per_record"], 0.0);
         assert_eq!(json["minutes_per_100k_records"], 0.0);
-        let today = scan_today(dir.path(), &dir.path().join("index.db")).unwrap();
-        assert_eq!(today.records, 0);
+        let real = scan_next(dir.path(), 3, &dir.path().join("index.db")).unwrap();
+        assert_eq!(real.records, 0);
     }
 
     /// A mistyped `--dir` must not look like a pool with nothing in it.
@@ -595,35 +613,27 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains("holds no pool"));
-            assert!(scan_today(path, &dir.path().join("index.db"))
+            assert!(scan_next(path, 3, &dir.path().join("index.db"))
                 .unwrap_err()
                 .contains("holds no pool"));
         }
     }
 
-    /// Pointed at the other kind of pool, a scan reports every shard as
+    /// Pointed at a pool of another class, a scan reports every shard as
     /// broken and scans nothing, instead of timing records it cannot open.
     #[test]
-    fn the_wrong_kind_of_pool_is_reported_not_timed() {
-        let (next, today) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let built_next = pool::build_next(next.path(), 6, 1).unwrap();
-        let built_today = pool::build_today(today.path(), 6, 4).unwrap();
+    fn a_pool_of_another_class_is_reported_not_timed() {
+        let dir = tempfile::tempdir().unwrap();
+        let week = dir.path().join("pool/w2900");
+        std::fs::create_dir_all(&week).unwrap();
+        let old = json!({"record_format": "epix-pool-1", "env": [{"sign": "a", "ct": "AAAA"}]});
+        std::fs::write(week.join("00.json"), serde_json::to_vec(&old).unwrap()).unwrap();
 
-        let report = scan_today(next.path(), &next.path().join("index.db")).unwrap();
-        assert_eq!(report.broken_shards, built_next.shards as u64);
-        assert_eq!((report.records, report.opened), (0, 0));
-
-        let scan = scan_next_model(today.path(), 3, None).unwrap();
-        assert_eq!(scan.report.broken_shards, built_today.shards as u64);
-        assert_eq!(scan.report.records, 0);
+        let report = scan_next(dir.path(), 3, &dir.path().join("index.db")).unwrap();
+        assert_eq!((report.broken_shards, report.records), (1, 0));
+        let scan = scan_next_model(dir.path(), 3, None).unwrap();
+        assert_eq!((scan.report.broken_shards, scan.report.records), (1, 0));
         assert_eq!(scan.scanner.counters, model::Counters::default());
-
-        // And the right kind is scanned in full.
-        let report = scan_today(today.path(), &today.path().join("index2.db")).unwrap();
-        assert_eq!(
-            (report.records, report.skipped, report.broken_shards),
-            (6, 0, 0)
-        );
     }
 
     #[test]
@@ -651,10 +661,10 @@ mod tests {
     }
 
     #[test]
-    fn todays_scan_counts_the_records_it_cannot_work_on() {
+    fn the_nodes_scan_counts_the_records_it_cannot_work_on() {
         let dir = tempfile::tempdir().unwrap();
-        pool::build_today(dir.path(), 5, 4).unwrap();
-        let bad = json!({"record_format": "epix-pool-1", "env": [
+        pool::build_next(dir.path(), 5, 4).unwrap();
+        let bad = json!({"record_format": "epix-pool-2", "env": [
             {"sign": "a", "ct": "***"},
             {"sign": "b", "ct": "AAAA"},
             {"ct": "AAAA"},
@@ -663,11 +673,29 @@ mod tests {
         let week = dir.path().join("pool/w2900");
         std::fs::write(week.join("zy.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
         std::fs::write(week.join("zz.json"), b"[1, 2").unwrap();
-        let report = scan_today(dir.path(), &dir.path().join("index.db")).unwrap();
+        let report = scan_next(dir.path(), 2, &dir.path().join("index.db")).unwrap();
         assert_eq!(
             (report.records, report.skipped, report.broken_shards),
             (9, 4, 1)
         );
+        assert_eq!((report.opened, report.marked), (0, 0));
+    }
+
+    /// The node's marks are final: a second scan of the same pool, also with
+    /// one more generation held (the rotation run of the gate), probes
+    /// nothing.
+    #[test]
+    fn the_nodes_second_scan_of_a_pool_probes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        pool::build_next(dir.path(), 9, 4).unwrap();
+        let index = dir.path().join("index.db");
+        let first = scan_next(dir.path(), 3, &index).unwrap();
+        assert_eq!((first.records, first.marked, first.opened), (9, 0, 0));
+        let second = scan_next(dir.path(), 4, &index).unwrap();
+        assert_eq!((second.records, second.marked, second.skipped), (9, 9, 0));
+        // Without the index of the first scan it is a cold scan again.
+        let cold = scan_next(dir.path(), 3, &dir.path().join("other.db")).unwrap();
+        assert_eq!((cold.records, cold.marked), (9, 0));
     }
 
     #[test]
@@ -682,7 +710,7 @@ mod tests {
         assert_eq!(first.marks_save_error, None);
         // A generation is added (4 held) and the pool is scanned again: the
         // marks are final, so nothing is probed (the rotation run of the
-        // gate). This is the model's rule, not yet the real scanner's.
+        // gate).
         let second = scan_next_model(dir.path(), 4, Some(&marks_path)).unwrap();
         assert_eq!((second.report.records, second.report.marked), (9, 9));
         assert_eq!((second.marks_loaded, second.marks), (9, 9));
@@ -708,14 +736,13 @@ mod tests {
 
     #[test]
     fn a_whole_run_reports_what_the_gate_is_stated_in() {
-        let (next, today) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let next = tempfile::tempdir().unwrap();
         let options = |command: &str, kind: &str, dir: &Path| Options {
             command: command.into(),
             kind: kind.into(),
             dir: dir.to_path_buf(),
             records: 4,
             seed: 1,
-            pow_bits: 4,
             generations: 3,
             ..Options::default()
         };
@@ -737,13 +764,15 @@ mod tests {
         assert!(scanned.get("marks_save_error").is_none());
         assert!(scanned["scan"]["bytes_read"].as_u64().unwrap() > 4 * 27_000);
 
-        run(&options("build", "today", today.path())).unwrap();
-        let scanned = run(&options("scan", "today", today.path())).unwrap();
+        let scanned = run(&options("scan", "next", next.path())).unwrap();
+        assert_eq!(scanned["model"], false);
+        assert_eq!(scanned["generations"], 3);
         assert_eq!(scanned["scan"]["records"], 4);
         assert_eq!(scanned["scan"]["skipped"], 0);
-        assert!(scanned.get("model").is_none());
+        assert_eq!(scanned["scan"]["opened"], 0);
+        assert_eq!(scanned["backends"]["x25519"], model::x25519_backend());
         // Building again into the same place is refused.
-        assert!(run(&options("build", "today", today.path()))
+        assert!(run(&options("build", "next", next.path()))
             .unwrap_err()
             .contains("already exists"));
     }
