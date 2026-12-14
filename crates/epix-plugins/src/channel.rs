@@ -22,13 +22,17 @@ mod sent_history;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use epix_channel::{ChannelDb, RevokedDevice};
-use epix_envelope::{Engine, FakeEngine, IdentitySecret, PendingOutbound, ProcessOutcome};
+use epix_channel::{ChannelDb, IdentityDb, RevokedDevice};
+use epix_envelope::{Engine, IdentitySecret, PendingOutbound, ProcessOutcome};
 use epix_plugin::Plugin;
 use epix_ui::state::AppState;
 use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+/// The one kind of thread a channel holds. The tag predates one private file
+/// per channel xite and is still what pages name.
+const DEFAULT_APP: &str = "mail";
 
 /// Capability-registry key under which this plugin stashes [`ChannelState`].
 const CHANNEL_CAP: &str = "channel";
@@ -115,6 +119,9 @@ pub fn mail_xite() -> &'static str {
 
 pub struct ChannelState {
     pub db: Arc<ChannelDb>,
+    /// What belongs to an identity and not to one channel: prekey
+    /// generations, peer pins, consumed openers.
+    pub identity_db: Arc<IdentityDb>,
     pub engine: Arc<dyn Engine>,
     /// The hub: where key bundles and the pool live.
     pub xite: String,
@@ -161,6 +168,7 @@ pub struct ChannelState {
 impl ChannelState {
     pub fn new(
         db: Arc<ChannelDb>,
+        identity_db: Arc<IdentityDb>,
         engine: Arc<dyn Engine>,
         xite: String,
         legacy_xites: Vec<String>,
@@ -169,6 +177,7 @@ impl ChannelState {
         clients.insert(mail_xite().to_string(), None);
         Self {
             db,
+            identity_db,
             engine,
             xite,
             legacy_xites,
@@ -197,7 +206,8 @@ impl ChannelState {
 
     #[cfg(test)]
     pub(crate) fn for_test(db: Arc<ChannelDb>, engine: Arc<dyn Engine>, xite: String) -> Self {
-        let state = Self::new(db, engine, xite, Vec::new());
+        let identity_db = Arc::new(IdentityDb::memory().expect("in-memory identity database"));
+        let state = Self::new(db, identity_db, engine, xite, Vec::new());
         // Unit tests stage sends without the RLN reconciliation pass.
         state.rln_usage_ready.store(true, std::sync::atomic::Ordering::Release);
         state
@@ -399,7 +409,7 @@ async fn channel_client_ok(s: &WsSession) -> Result<(), String> {
 fn scoped_grant_app(permission: &str) -> Option<&str> {
     permission
         .strip_prefix("Channels:")
-        .filter(|app| *app != epix_envelope::DEFAULT_APP)
+        .filter(|app| *app != DEFAULT_APP)
 }
 
 /// The app scope a client xite may see: `None` for a full grant (Mail, ADMIN,
@@ -448,7 +458,7 @@ pub(crate) fn resolve_send_app(
     requested: Option<&str>,
 ) -> Result<String, String> {
     Ok(resolve_app_filter(scope, requested)?
-        .unwrap_or_else(|| epix_envelope::DEFAULT_APP.to_string()))
+        .unwrap_or_else(|| DEFAULT_APP.to_string()))
 }
 
 /// App names are short lowercase tokens: they travel inside every sealed body
@@ -587,32 +597,144 @@ pub(crate) fn ensure_identity_row(
     }
 }
 
-/// Build one identity's authenticated device bundle: address, signing key,
-/// channel seed and directory name all come from the same linked identity.
-pub(crate) fn build_identity_bundle(
-    engine: &dyn Engine,
+/// Weeks a new prekey generation may be used to start a thread.
+pub(crate) const PREKEY_LIFETIME_WEEKS: i64 = 16;
+
+/// The week of a clock value, as pool shards count weeks.
+pub(crate) fn week_of_ms(now_ms: i64) -> i64 {
+    epix_content::pool::week_of(epix_content::pool::epoch_now(now_ms))
+}
+
+/// Up to 32 fresh random bytes from the operating system.
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    hex::decode(epix_crypt::new_seed())
+        .ok()
+        .and_then(|bytes| bytes.get(..N)?.try_into().ok())
+        .ok_or_else(|| "no randomness from the operating system".to_string())
+}
+
+/// What this device holds for one identity: its incarnation and its prekey
+/// generations, each with the week it expires in.
+pub(crate) struct LocalKeys {
+    pub inst: [u8; 16],
+    pub prekeys: Vec<(epix_envelope::HeldPrekey, i64)>,
+}
+
+/// Read what the device holds for an identity. Generations that were never
+/// published (no bundle hash yet) cannot have been written to, and are left
+/// out.
+pub(crate) fn local_keys(ms: &ChannelState, identity_id: i64) -> Result<Option<LocalKeys>, String> {
+    let Some(inst) = ms.identity_db.inst(identity_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let prekeys = ms
+        .identity_db
+        .prekeys(identity_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|row| {
+            Some((
+                epix_envelope::HeldPrekey {
+                    pk_idx: row.pk_idx,
+                    secret: epix_envelope::PrekeySecret {
+                        secret: row.secret.clone(),
+                    },
+                    bundle_hash: row.bundle_hash?,
+                },
+                row.exp_week,
+            ))
+        })
+        .collect();
+    Ok(Some(LocalKeys { inst, prekeys }))
+}
+
+/// Build one identity's signed device bundle for its newest prekey
+/// generation, creating the device's incarnation and its first generation when
+/// it has none. Address, signing key, channel seed and directory name all
+/// come from the same linked identity.
+pub(crate) fn ensure_identity_bundle(
+    ms: &ChannelState,
+    identity_id: i64,
     auth: &str,
     xid: &str,
     auth_privatekey: &str,
     seed: [u8; 32],
+    now_ms: i64,
 ) -> Result<Value, String> {
-    let mut bundle = engine.publish_bundle(&IdentitySecret::new(seed), xid);
-    if let Some(object) = bundle.as_object_mut() {
-        object.insert("auth".into(), json!(auth));
+    let signer = epix_crypt::privatekey_to_address(auth_privatekey).map_err(|e| e.to_string())?;
+    if signer != auth {
+        return Err("channel auth key does not match the linked address".into());
     }
-    if bundle.get("v").and_then(Value::as_i64) == Some(3) {
-        let signer =
-            epix_crypt::privatekey_to_address(auth_privatekey).map_err(|e| e.to_string())?;
-        if signer != auth {
-            return Err("channel auth key does not match the linked address".into());
+    let db_err = |e: epix_core::Error| e.to_string();
+    // The identity file keeps its own copy of the row, under the same id.
+    if let Some(row) = ms.db.identity_by_id(identity_id).map_err(db_err)? {
+        ms.identity_db.adopt_identity(&row).map_err(db_err)?;
+    }
+    let inst = match ms.identity_db.inst(identity_id).map_err(db_err)? {
+        Some(inst) => inst,
+        None => {
+            let inst = random_bytes::<16>()?;
+            ms.identity_db.set_inst(identity_id, &inst).map_err(db_err)?;
+            inst
         }
-        let payload = epix_pairwise_engine::keys::bundle_auth_payload(&bundle)
-            .ok_or("could not canonicalize channel bundle")?;
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, auth_privatekey)
-            .map_err(|e| e.to_string())?);
-        if !engine.verify_bundle(&bundle) {
-            return Err("generated channel bundle failed authenticated verification".into());
-        }
+    };
+    let secret = IdentitySecret::new(seed);
+    let mut held = ms.identity_db.prekeys(identity_id).map_err(db_err)?;
+    if held.is_empty() {
+        let pk_idx = ms
+            .identity_db
+            .highest_own_pk_idx(identity_id)
+            .map_err(db_err)?
+            .map_or(1, |highest| highest + 1);
+        let week = week_of_ms(now_ms);
+        let prekey = ms.engine.new_prekey(&secret, &random_bytes::<32>()?, pk_idx);
+        ms.identity_db
+            .insert_prekey(
+                identity_id,
+                &epix_channel::PrekeyRow {
+                    pk_idx,
+                    secret: prekey.secret.clone(),
+                    bundle_hash: None,
+                    created_week: week,
+                    exp_week: week + PREKEY_LIFETIME_WEEKS,
+                    created_ms: now_ms,
+                },
+            )
+            .map_err(db_err)?;
+        held = ms.identity_db.prekeys(identity_id).map_err(db_err)?;
+    }
+    let newest = held.last().ok_or("the device holds no prekey generation")?;
+    let mut bundle = ms.engine.build_bundle(
+        &secret,
+        xid,
+        &epix_envelope::PrekeySecret {
+            secret: newest.secret.clone(),
+        },
+        newest.pk_idx,
+        newest.exp_week,
+        &inst,
+    );
+    let object = bundle
+        .as_object_mut()
+        .ok_or("could not build the channel bundle")?;
+    object.insert("auth".into(), json!(auth));
+    let payload = ms
+        .engine
+        .bundle_auth_payload(&bundle)
+        .ok_or("could not canonicalize channel bundle")?;
+    bundle["auth_sig"] =
+        json!(epix_crypt::sign_keccak(&payload, auth_privatekey).map_err(|e| e.to_string())?);
+    if !ms.engine.verify_bundle(&bundle) {
+        return Err("generated channel bundle failed authenticated verification".into());
+    }
+    let info = ms
+        .engine
+        .bundle_info(&bundle)
+        .ok_or("generated channel bundle has no usable keys")?;
+    if newest.bundle_hash != Some(info.hash) {
+        ms.identity_db
+            .set_prekey_bundle_hash(identity_id, newest.pk_idx, &info.hash)
+            .map_err(db_err)?;
     }
     Ok(bundle)
 }
@@ -637,21 +759,35 @@ fn ensure_local_sender_active(
     Ok(())
 }
 
-/// The local identities the indexer trial-matches inbound records against
-/// (every ENABLED row), plus what an event needs to name each of them.
+/// The local identities the indexer tries inbound records against (every
+/// ENABLED row that has published keys), plus what an event needs to name
+/// each of them.
 struct LocalIdentities {
-    keys: Vec<(i64, IdentitySecret, String)>,
+    keys: Vec<epix_envelope::LocalIdentity>,
     /// identity_id -> (xid, auth_address)
     meta: std::collections::HashMap<i64, (String, String)>,
 }
 
-async fn build_identities(state: &Arc<AppState>, db: &ChannelDb) -> LocalIdentities {
+async fn build_identities(state: &Arc<AppState>, ms: &ChannelState) -> LocalIdentities {
     let mut out = LocalIdentities { keys: Vec::new(), meta: std::collections::HashMap::new() };
-    let Ok(rows) = db.identities() else { return out };
+    let Ok(rows) = ms.db.identities() else { return out };
     for r in rows.into_iter().filter(|r| r.enabled) {
+        // An identity with no generation yet has published nothing a sender
+        // could have opened a thread to. Its sessions still receive.
+        let prekeys = match local_keys(ms, r.identity_id) {
+            Ok(Some(keys)) => keys.prekeys,
+            Ok(None) => Vec::new(),
+            Err(_) => continue,
+        };
         let seed = state.derive_consumer_seed("channel", &r.auth_address).await;
         out.meta.insert(r.identity_id, (r.xid.clone(), r.auth_address.clone()));
-        out.keys.push((r.identity_id, IdentitySecret::new(seed), r.xid));
+        out.keys.push(epix_envelope::LocalIdentity::new(
+            ms.engine.as_ref(),
+            r.identity_id,
+            IdentitySecret::new(seed),
+            &r.xid,
+            &prekeys,
+        ));
     }
     out
 }
@@ -725,7 +861,7 @@ impl PublishedBundles {
         retained: &[Value],
     ) -> Result<(), String> {
         use epix_chain::XidIdentityStatus::Active;
-        if !engine.supports_sent_copies() || snapshot.finality.is_none() {
+        if snapshot.finality.is_none() {
             return Ok(());
         }
         let mut auths = std::collections::HashSet::new();
@@ -743,7 +879,7 @@ impl PublishedBundles {
                 .as_str()
                 .is_some_and(|auth| auths.contains(auth))
             {
-                if let Some(ik) = engine.sender_ik(bundle) {
+                if let Some(ik) = engine.bundle_info(bundle).map(|info| info.ik) {
                     self.confirmed_keys
                         .insert((name.to_string(), hex::encode(ik)));
                 }
@@ -767,14 +903,13 @@ impl PublishedBundles {
             .flatten()
             .filter(|bundle| {
                 bundle["auth"].as_str().is_some_and(|auth| {
-                    bundle["v"] == 3
-                        && auth != sender.auth
+                    auth != sender.auth
                         && confirmed.contains(auth)
                         && epix_pairwise_engine::PairwiseEngine
-                            .sender_ik(bundle)
-                            .is_some_and(|ik| {
+                            .bundle_info(bundle)
+                            .is_some_and(|info| {
                                 self.confirmed_keys
-                                    .contains(&(name.clone(), hex::encode(ik)))
+                                    .contains(&(name.clone(), hex::encode(info.ik)))
                             })
                 })
             })
@@ -873,7 +1008,7 @@ fn published_auth_bindings(
     for (name, bundles) in by_name {
         for bundle in bundles {
             if let (Some(ik), Some(auth)) = (
-                engine.sender_ik(bundle),
+                engine.bundle_info(bundle).map(|info| info.ik),
                 bundle.get("auth").and_then(Value::as_str),
             ) {
                 bindings.push((name.clone(), hex::encode(ik), auth.to_string()));
@@ -1050,7 +1185,7 @@ fn retain_active_bundles(
         let Some(auth) = bundle.get("auth").and_then(Value::as_str) else {
             continue;
         };
-        let Some(peer_ik) = engine.sender_ik(&bundle).map(hex::encode) else {
+        let Some(peer_ik) = engine.bundle_info(&bundle).map(|info| info.ik).map(hex::encode) else {
             continue;
         };
         let explicitly_revoked =
@@ -1149,7 +1284,7 @@ fn indexed_event(
     meta: &std::collections::HashMap<i64, (String, String)>,
 ) -> Option<Value> {
     let ProcessOutcome::Indexed {
-        identity_id, conv_id, sender_xid, subject, snippet, app, unread, first_contact, sent_copy, pending, ..
+        identity_id, conv_id, sender_xid, subject, snippet, unread, first_contact, sent_copy, pending, ..
     } = outcome
     else {
         return None;
@@ -1165,7 +1300,7 @@ fn indexed_event(
         "identity_id": identity_id,
         "xid": xid,
         "auth": auth,
-        "app": app,
+        "app": DEFAULT_APP,
         "conv_id": conv_id,
         "from_xid": sender_xid,
         "subject": subject,
@@ -1183,53 +1318,53 @@ struct IndexProgress {
     deferred_sent_copy: bool,
 }
 
-/// Trial-decrypt a batch of records into the private index (the blocking core of
-/// [`index_batch`]); collect a `channelEvent` per newly-indexed message and whether
-/// a NEW session formed. One record can deliver to SEVERAL local identities (one
-/// slot each), so `process_record` returns a Vec.
+/// Try a batch of records of one pool against the local identities (the
+/// blocking core of [`index_batch`]); collect a `channelEvent` per message that
+/// was stored, and whether a NEW session formed. One record can deliver to
+/// SEVERAL local identities (one slot each).
+#[allow(clippy::too_many_arguments)]
 fn process_batch_blocking(
     db: &ChannelDb,
+    identity_db: &IdentityDb,
     engine: &dyn Engine,
-    identities: &[(i64, IdentitySecret, String)],
+    identities: &[epix_envelope::LocalIdentity],
+    channel: &str,
     records: &[Value],
     now: i64,
     bundles: &PublishedBundles,
     meta: &std::collections::HashMap<i64, (String, String)>,
 ) -> Result<(Vec<Value>, IndexProgress), String> {
-    let resolve = |xid: &str| -> Vec<Value> {
-        bundles
-            .active
-            .get(&norm_xid(xid))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let peer_active = |xid: &str, peer_ik: &str| -> Option<bool> {
-        let xid = norm_xid(xid);
-        if bundles.revoked_names.contains(&xid)
-            || bundles
-                .revoked_devices
-                .contains(&(xid.clone(), peer_ik.to_string()))
-        {
-            Some(false)
-        } else if bundles.confirmed_keys.contains(&(xid, peer_ik.to_string())) {
-            Some(true)
-        } else {
-            None
-        }
+    let ctx = epix_envelope::ProcessContext {
+        channel,
+        now_ms: now,
+        resolve_bundle: |xid: &str| -> Vec<Value> {
+            bundles
+                .active
+                .get(&norm_xid(xid))
+                .cloned()
+                .unwrap_or_default()
+        },
+        peer_active: |xid: &str, peer_ik: &str| -> Option<bool> {
+            let xid = norm_xid(xid);
+            if bundles.revoked_names.contains(&xid)
+                || bundles
+                    .revoked_devices
+                    .contains(&(xid.clone(), peer_ik.to_string()))
+            {
+                Some(false)
+            } else if bundles.confirmed_keys.contains(&(xid, peer_ik.to_string())) {
+                Some(true)
+            } else {
+                None
+            }
+        },
     };
     let mut events: Vec<Value> = Vec::new();
     let mut progress = IndexProgress::default();
     for rec in records {
-        let outcomes = epix_envelope::process_record_with_peer_status(
-            db,
-            engine,
-            identities,
-            rec,
-            now,
-            resolve,
-            peer_active,
-        )
-        .map_err(|error| error.to_string())?;
+        let outcomes =
+            epix_envelope::process_record(db, identity_db, engine, identities, rec, &ctx)
+                .map_err(|error| error.to_string())?;
         for outcome in outcomes {
             if matches!(outcome, ProcessOutcome::DeferredSentCopy) {
                 progress.deferred_sent_copy = true;
@@ -1241,36 +1376,59 @@ fn process_batch_blocking(
     Ok((events, progress))
 }
 
+/// The channel address of this node's pool: the address its class 2 pool rule
+/// is bound to. `None` while the xite is not on the node or declares no such
+/// pool; nothing can be sealed or opened then.
+pub(crate) async fn channel_address(state: &Arc<AppState>, ms: &ChannelState) -> Option<String> {
+    state
+        .pool_rules_for(&ms.xite)
+        .await
+        .into_iter()
+        .find(|rule| rule.is_class_2() && rule.is_bound())
+        .map(|rule| rule.channel)
+}
+
 async fn index_batch(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     records: Vec<Value>,
 ) -> Result<IndexProgress, String> {
-    let LocalIdentities { keys: identities, meta } = build_identities(state, &ms.db).await;
+    let LocalIdentities { keys: identities, meta } = build_identities(state, ms).await;
     if identities.is_empty() || records.is_empty() {
         return Ok(IndexProgress::default());
     }
+    let Some(channel) = channel_address(state, ms).await else {
+        return Ok(IndexProgress::default());
+    };
     let db = (*ms.db).clone();
+    let identity_db = (*ms.identity_db).clone();
     let engine = ms.engine.clone();
     let now = now_ms();
-    // Published bundles, so the first-contact anti-spoof check can resolve a
-    // sender_xid → bundle.ik synchronously inside spawn_blocking. Inbound reads
-    // the hub AND the legacy pools: a sender still on the old pool is real.
+    // Published bundles, so that the check of a first contact's sender can
+    // look a name up inside spawn_blocking.
     let bundles =
         match load_published_bundles(state, &ms.pool_xites(), ms.engine.as_ref(), &ms.db).await {
             Ok(bundles) => bundles,
             Err(e) => return Err(format!("channel revocation refresh failed closed: {e}")),
         };
 
-    // Serialize inbound ratchet advances against the SEND path: both do a
-    // read-modify-write of the same opaque session-ratchet blob, so without a
-    // shared lock a send could persist a ratchet computed from stale state over an
-    // inbound advance (or vice versa), desyncing the ratchet and expected-tag
-    // table. The send handler holds this same lock across its seal→persist section.
+    // Inbound ratchet advances and the send path both read, change and write
+    // the same session blob. Without one lock a send could store a ratchet
+    // computed from stale state over an inbound advance, or the reverse.
     let (events, progress) = {
         let _guard = ms.send_lock.lock().await;
         tokio::task::spawn_blocking(move || {
-            process_batch_blocking(&db, engine.as_ref(), &identities, &records, now, &bundles, &meta)
+            process_batch_blocking(
+                &db,
+                &identity_db,
+                engine.as_ref(),
+                &identities,
+                &channel,
+                &records,
+                now,
+                &bundles,
+                &meta,
+            )
         })
         .await
         .map_err(|error| format!("channel index task failed: {error}"))??
@@ -1484,61 +1642,55 @@ async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, records: V
 
 /// Choose the channel engine: the real X3DH + Double Ratchet engine by default;
 /// the INSECURE test engine only when explicitly opted into for development.
-async fn build_engine(state: &Arc<AppState>) -> Option<Arc<dyn Engine>> {
-    if state.config_bool("channel_allow_insecure_engine", false).await {
-        state
-            .log(
-                "WARNING",
-                "Channel messaging on the INSECURE FakeEngine (no confidentiality): dev only",
-            )
-            .await;
-        Some(Arc::new(FakeEngine))
-    } else {
-        Some(Arc::new(epix_pairwise_engine::PairwiseEngine))
-    }
+fn build_engine() -> Arc<dyn Engine> {
+    Arc::new(epix_pairwise_engine::PairwiseEngine)
 }
 
-async fn open_db(state: &Arc<AppState>) -> Option<Arc<ChannelDb>> {
-    // Opt-in at-rest encryption: seal message content + ratchet blobs under a
-    // key derived from the node master seed (recomputable across restarts /
-    // restore-from-seed, never leaves the node).
+/// The private files of the channel layer: `private/channels/<channel>.db`
+/// for the channel's threads, messages, sessions and outbox, and
+/// `private/channels/identity.db` for what belongs to an identity. The file
+/// of released nodes, `private/channels.db`, is not opened here: the cutover
+/// reads it.
+async fn open_db(
+    state: &Arc<AppState>,
+    channel: &str,
+) -> Result<(Arc<ChannelDb>, Arc<IdentityDb>), String> {
+    // Opt-in at-rest encryption: seal message content, ratchet blobs and
+    // prekeys under a key derived from the node master seed (the same key for
+    // every file, so a file keeps it when it is moved).
     let key = if state.config_bool("channel_encrypt_at_rest", false).await {
         Some(state.derive_consumer_seed("channel-at-rest", "channels.db").await)
     } else {
         None
     };
-    let db = match state.data_root_path() {
-        Some(root) => {
-            let path = root.join("private").join("channels.db");
-            let opened = match key {
-                Some(k) => ChannelDb::open_encrypted(&path, k),
-                None => ChannelDb::open(&path),
-            };
-            match opened {
-                Ok(db) => Some(db),
-                Err(e) => {
-                    // A memory fallback would make the ratchet and durable
-                    // outbox disappear on restart while pretending channels
-                    // were healthy. Refuse startup instead.
-                    state
-                        .log(
-                            "ERROR",
-                            &format!(
-                                "could not open persistent channel database {}: {e}",
-                                path.display()
-                            ),
-                        )
-                        .await;
-                    None
-                }
-            }
-        }
-        None => match key {
-            Some(k) => ChannelDb::memory_encrypted(k).ok(),
-            None => ChannelDb::memory().ok(),
-        },
+    let Some(root) = state.data_root_path() else {
+        // No data dir (tests): nothing is kept.
+        let (db, identity_db) = match key {
+            Some(k) => (ChannelDb::memory_encrypted(k), IdentityDb::memory_encrypted(k)),
+            None => (ChannelDb::memory(), IdentityDb::memory()),
+        };
+        return Ok((
+            Arc::new(db.map_err(|e| e.to_string())?),
+            Arc::new(identity_db.map_err(|e| e.to_string())?),
+        ));
     };
-    db.map(Arc::new)
+    // A memory fallback would make the ratchet, the prekeys and the durable
+    // outbox disappear on restart while channels looked healthy. Refuse
+    // instead.
+    let dir = root.join("private").join("channels");
+    let channel_path = dir.join(format!("{channel}.db"));
+    let identity_path = dir.join("identity.db");
+    let db = match key {
+        Some(k) => ChannelDb::open_encrypted(&channel_path, k),
+        None => ChannelDb::open(&channel_path),
+    }
+    .map_err(|e| format!("could not open {}: {e}", channel_path.display()))?;
+    let identity_db = match key {
+        Some(k) => IdentityDb::open_encrypted(&identity_path, k),
+        None => IdentityDb::open(&identity_path),
+    }
+    .map_err(|e| format!("could not open {}: {e}", identity_path.display()))?;
+    Ok((Arc::new(db), Arc::new(identity_db)))
 }
 
 /// Who a conversation went to, for a feed row: its members other than
@@ -1643,7 +1795,7 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                 let app = t
                     .get("app")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(epix_envelope::DEFAULT_APP);
+                    .unwrap_or(DEFAULT_APP);
                 let site = app_sites.get(app).cloned().unwrap_or_else(|| self.client_xite.clone());
                 // The row's headline opens the conversation: Mail routes
                 // `?Thread/<conv_id>`. Another app's client has its own
@@ -2105,16 +2257,27 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     }
     let xite = resolve_hub_xite(&state).await;
     let legacy_xites = configured_legacy_xites(state.config_get("channel_legacy_xites").await, &xite);
-    let Some(engine) = build_engine(&state).await else { return };
-    let Some(db) = open_db(&state).await else {
-        state.log("ERROR", "could not open the channel index").await;
-        return;
+    let engine = build_engine();
+    let (db, identity_db) = match open_db(&state, &xite).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            state
+                .log("ERROR", format!("could not open the channel index: {error}"))
+                .await;
+            return;
+        }
     };
 
     // Zero identities is a valid boot: browsing needs none. Rows are created
     // lazily per linked identity by the setup worker and by the first command
     // that acts as one.
-    let ms = Arc::new(ChannelState::new(db.clone(), engine.clone(), xite.clone(), legacy_xites));
+    let ms = Arc::new(ChannelState::new(
+        db.clone(),
+        identity_db,
+        engine.clone(),
+        xite.clone(),
+        legacy_xites,
+    ));
     if state.mobile_notifications_enabled(mail_xite()).await {
         let index = db.clone();
         if !matches!(tokio::task::spawn_blocking(move || index.init_mobile_mail()).await, Ok(Ok(()))) {
@@ -2455,12 +2618,14 @@ impl WsCommand for ChannelKeyBundlePublish {
             .find(|i| i.auth_address == ctx.auth)
             .ok_or_else(|| epix_user::XID_REQUIRED.to_string())?;
         let seed = s.state.derive_consumer_seed("channel", &ctx.auth).await;
-        let bundle = build_identity_bundle(
-            ms.engine.as_ref(),
+        let bundle = ensure_identity_bundle(
+            &ms,
+            ctx.identity_id,
             &ctx.auth,
             &ctx.xid,
             &identity.auth_privatekey,
             seed,
+            now_ms(),
         )?;
         ms.db
             .upsert_identity(&ctx.xid, &ctx.auth, 0, Some(&bundle.to_string()))
@@ -2551,7 +2716,7 @@ impl WsCommand for ChannelContacts {
 // A user who explicitly addresses their own name requested ordinary delivery.
 // The saved sent row remains eligible for a separate verified history copy.
 fn extend_send_to_siblings(request: &ChannelSendRequest, sender: &LocalChannelSender) -> bool {
-    request.app == epix_envelope::DEFAULT_APP && !request.recipients.contains(&norm_xid(&sender.xid))
+    request.app == DEFAULT_APP && !request.recipients.contains(&norm_xid(&sender.xid))
 }
 
 /// Resolve every recipient name to its active, verified device bundles, flattened
@@ -2591,11 +2756,84 @@ async fn resolve_destinations(
     // Use spare slots in the last record. Extra siblings are served by history
     // delivery, so adding a device cannot exhaust the recipients' RLN budget.
     let spare = destinations.len().next_multiple_of(epix_envelope::SLOTS) - destinations.len();
-    let existing: std::collections::HashSet<_> = destinations.iter().filter_map(|b| ms.engine.sender_ik(b)).collect();
+    let existing: std::collections::HashSet<_> = destinations.iter().filter_map(|b| ms.engine.bundle_info(b).map(|info| info.ik)).collect();
     destinations.extend(siblings.into_iter()
-        .filter(|bundle| ms.engine.sender_ik(bundle).is_some_and(|ik| !existing.contains(&ik)))
+        .filter(|bundle| ms.engine.bundle_info(bundle).map(|info| info.ik).is_some_and(|ik| !existing.contains(&ik)))
         .take(spare));
     Ok(destinations)
+}
+
+/// Apply the sender rules to the devices a send was resolved to.
+///
+/// For each device the node pins the bundle with the highest `pk_idx` it has
+/// seen. A device is written to when it has a session that may send (one made
+/// with the pinned incarnation), or when a thread may be opened with its
+/// published bundle: the bundle is the pinned one, the pin is not in
+/// conflict, and the bundle's `exp` allows the current week. Any other device
+/// is skipped. A recipient name left with no device at all fails the send
+/// with a message that names it.
+fn writable_destinations(
+    ms: &ChannelState,
+    sender: &LocalChannelSender,
+    conv: [u8; 16],
+    bundles: &[Value],
+    with_sent_copies: bool,
+    week: i64,
+) -> Result<Vec<epix_envelope::Dest>, String> {
+    let conv_hex = hex::encode(conv);
+    let mut wanted = std::collections::BTreeSet::new();
+    let mut reached = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(bundles.len());
+    for bundle in bundles {
+        let Some(info) = ms.engine.bundle_info(bundle) else {
+            continue;
+        };
+        let Some(xid) = bundle.get("xid").and_then(Value::as_str).map(norm_xid) else {
+            continue;
+        };
+        let sibling = xid == norm_xid(&sender.xid);
+        if !sibling {
+            wanted.insert(xid.clone());
+        }
+        let pin = ms
+            .identity_db
+            .observe_bundle(&xid, &info.ik, info.pk_idx, &info.inst, &info.hash)
+            .map_err(|e| e.to_string())?;
+        let incarnation = ms.engine.incarnation_tag(&pin.inst);
+        let may_open = !pin.conflict
+            && pin.bundle_hash == info.hash
+            && epix_pairwise_engine::bundle::may_open_in_week(info.exp, week);
+        let leg_conv = if sibling && with_sent_copies {
+            format!("{}{conv_hex}", epix_envelope::SENT_COPY_OUT)
+        } else {
+            conv_hex.clone()
+        };
+        let has_session = ms
+            .db
+            .sending_session(sender.identity_id, &leg_conv, &hex::encode(info.ik), &incarnation)
+            .map_err(|e| e.to_string())?
+            .is_some();
+        if !has_session && !may_open {
+            continue;
+        }
+        if !sibling {
+            reached.insert(xid);
+        }
+        out.push(epix_envelope::Dest {
+            bundle: bundle.clone(),
+            incarnation,
+            may_open,
+        });
+    }
+    if let Some(name) = wanted.difference(&reached).next() {
+        return Err(format!(
+            "{name} cannot be written to right now: its published channel keys have expired or are in conflict"
+        ));
+    }
+    if out.is_empty() {
+        return Err("no recipient device can be written to".into());
+    }
+    Ok(out)
 }
 
 /// Flatten recipient bundles while enforcing global identity-key ownership.
@@ -2610,7 +2848,7 @@ fn unique_destination_devices(
     let mut out = Vec::new();
     for (xid, bundles) in groups {
         for bundle in bundles {
-            let Some(ik) = engine.sender_ik(&bundle).map(hex::encode) else {
+            let Some(ik) = engine.bundle_info(&bundle).map(|info| info.ik).map(hex::encode) else {
                 continue;
             };
             if let Some(owner) = owners.get(&ik) {
@@ -3139,7 +3377,8 @@ struct ChannelSealContext {
     conv: [u8; 16],
     subject: String,
     body: String,
-    app: String,
+    /// The `inst` of this device's own published bundle.
+    inst: [u8; 16],
     rule: epix_content::pool::PoolRule,
     chunk_count: usize,
     rln: Option<ChannelRlnSendContext>,
@@ -3279,27 +3518,29 @@ async fn channel_rln_send_context(
 
 fn prepare_channel_seal(
     input: &ChannelChunkSeal,
-    prover: Option<&epix_envelope::multislot::RlnProver<'_>>,
+    prover: Option<&epix_envelope::RlnProver<'_>>,
 ) -> Result<epix_envelope::PreparedSend, String> {
     let context = &input.context;
-    epix_envelope::prepare_multi_with_origin(
+    epix_envelope::prepare_send(
         context.db.as_ref(),
         context.engine.as_ref(),
-        context.identity_id,
-        &context.secret,
-        &context.sender_xid,
-        &context.members,
-        &input.destinations,
-        context.conv,
-        &context.subject,
-        &context.body,
-        &context.app,
-        input.now_ms,
-        input.scheduled_ms,
-        &context.rule,
-        input.record_own,
-        context.mail_origin.as_ref(),
-        prover,
+        &epix_envelope::SendRequest {
+            identity_id: context.identity_id,
+            id_secret: &context.secret,
+            my_xid: &context.sender_xid,
+            my_inst: &context.inst,
+            members: &context.members,
+            dests: &input.destinations,
+            conv_id: context.conv,
+            subject: &context.subject,
+            body: &context.body,
+            now_ms: input.now_ms,
+            next_attempt_ms: input.scheduled_ms,
+            rule: &context.rule,
+            record_own: input.record_own,
+            mail_origin: context.mail_origin.as_ref(),
+            rln_prover: prover,
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -3356,16 +3597,11 @@ fn seal_channel_chunk_blocking(
 
 async fn prepare_channel_chunk(
     context: ChannelSealContext,
-    chunk: &[Value],
+    chunk: &[epix_envelope::Dest],
     record_own: bool,
     scheduled_ms: i64,
 ) -> Result<epix_envelope::PreparedSend, String> {
-    let destinations = chunk
-        .iter()
-        .map(|bundle| epix_envelope::Dest {
-            bundle: bundle.clone(),
-        })
-        .collect();
+    let destinations = chunk.to_vec();
     let input = ChannelChunkSeal {
         context,
         destinations,
@@ -3472,6 +3708,20 @@ async fn prepare_outbound_records(
     record_own: bool,
 ) -> Result<Vec<PendingOutbound>, String> {
     let _send_guard = ms.send_lock.lock().await;
+    let inst = local_keys(ms, sender.identity_id)?
+        .ok_or("this identity has not published its channel keys yet")?
+        .inst;
+    // The sender rules decide which devices are written to: under the send
+    // lock, so the sessions they look at are the ones the seal will use.
+    let destinations = writable_destinations(
+        ms,
+        &sender,
+        conv,
+        destinations,
+        mail_origin.is_some(),
+        week_of_ms(now_ms()),
+    )?;
+    let destinations = destinations.as_slice();
     let rln_batch = match &rln {
         Some(context) => Some(context.admission.reservation_batch(&ms.xite).await),
         None => None,
@@ -3487,7 +3737,7 @@ async fn prepare_outbound_records(
         conv,
         subject: request.subject.clone(),
         body: request.body.clone(),
-        app: request.app.clone(),
+        inst,
         rule: rule.clone(),
         chunk_count: destinations.len().div_ceil(epix_envelope::SLOTS),
         rln,
@@ -3563,7 +3813,7 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
         rand_u64_below(send_jitter + 1)
     };
     let next_attempt_ms = now_ms() + origin_delay.saturating_mul(1000) as i64;
-    let mail_origin = (extend_send_to_siblings(&request, &sender) && ms.engine.supports_sent_copies())
+    let mail_origin = extend_send_to_siblings(&request, &sender)
         .then(|| epix_envelope::MailOrigin {
             source_id: epix_crypt::new_seed(),
             sent_ms: now_ms(),
@@ -4051,7 +4301,7 @@ mod multi_device_tests {
         let devices = vec![phone.clone(), json!({"v": 3, "auth": phone_auth})];
         let mut request = super::ChannelSendRequest {
             recipients: vec!["bob.epix".into()], subject: String::new(), body: String::new(),
-            app: epix_envelope::DEFAULT_APP.into(), conv_hint: None,
+            app: DEFAULT_APP.into(), conv_hint: None,
         };
         assert!(super::extend_send_to_siblings(&request, &sender));
         request.recipients.push(name.into());
@@ -4803,7 +5053,7 @@ mod hardening_tests {
         // The victim: one local identity whose own device key is confirmed.
         let victim = random_identity();
         let victim_bundle = engine.publish_bundle(&victim, "victim.epix");
-        let victim_ik = hex::encode(engine.sender_ik(&victim_bundle).unwrap());
+        let victim_ik = hex::encode(engine.bundle_info(&victim_bundle).map(|info| info.ik).unwrap());
         let victim_db = ChannelDb::memory().unwrap();
         let victim_id = victim_db.upsert_identity("victim.epix", "epix1victim", 0, None).unwrap();
 

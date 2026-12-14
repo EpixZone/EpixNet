@@ -185,10 +185,7 @@ impl Node {
     ) -> SendResult {
         let dests: Vec<Dest> = dests
             .iter()
-            .map(|bundle| Dest {
-                bundle: (*bundle).clone(),
-                may_open: true,
-            })
+            .map(|bundle| Dest::open(&self.engine, bundle).unwrap())
             .collect();
         let members = vec![self.xid.clone()];
         epix_envelope::send(
@@ -665,10 +662,7 @@ fn one_record_reaches_several_devices_and_names() {
     let many: Vec<Node> = (0..SLOTS + 1).map(|i| Node::new(&format!("n{i}.epix"), &directory)).collect();
     let dests: Vec<Dest> = many
         .iter()
-        .map(|n| Dest {
-            bundle: n.bundle.clone(),
-            may_open: true,
-        })
+        .map(|n| Dest::open(&alice.engine, &n.bundle).unwrap())
         .collect();
     let members = vec!["alice.epix".to_string()];
     let request = SendRequest {
@@ -723,8 +717,8 @@ fn a_send_refuses_what_it_cannot_do_whole() {
     };
     let to_bob = |may_open| {
         vec![Dest {
-            bundle: bob.bundle.clone(),
             may_open,
+            ..Dest::open(&alice.engine, &bob.bundle).unwrap()
         }]
     };
 
@@ -736,6 +730,7 @@ fn a_send_refuses_what_it_cannot_do_whole() {
     // A bundle that is not a bundle.
     let broken = vec![Dest {
         bundle: json!({"v": 4, "xid": "bob.epix"}),
+        incarnation: [0u8; 8],
         may_open: true,
     }];
     assert!(request(&broken, "b", &rule).is_err());
@@ -768,10 +763,7 @@ fn an_opener_dated_far_ahead_of_its_record_is_refused() {
     // Alice's clock for the handshake is five days ahead of the day the
     // record is stamped with. The record's day is today's, so the pool
     // admits it; the handshake time is what is refused.
-    let dests = vec![Dest {
-        bundle: bob.bundle.clone(),
-        may_open: true,
-    }];
+    let dests = vec![Dest::open(&alice.engine, &bob.bundle).unwrap()];
     let members = vec!["alice.epix".to_string()];
     let ahead = NOW + 5 * MS_PER_DAY;
     let mut prepared = epix_envelope::prepare_send(

@@ -28,7 +28,7 @@
 //! explicit-publish onboarding).
 
 use crate::channel::{
-    build_identity_bundle, deliver_channel_event, device_bundle_file, ensure_identity_row,
+    ensure_identity_bundle, deliver_channel_event, device_bundle_file, ensure_identity_row,
     import_legacy_mail, norm_xid, now_ms, own_bundle_committed, ChannelState, IdentityCtx,
 };
 use async_trait::async_trait;
@@ -429,9 +429,18 @@ async fn publish_identity_bundle(
     let auth = identity.auth_address.as_str();
     let xid = identity.xid();
     let seed = state.derive_consumer_seed("channel", auth).await;
-    let bundle =
-        build_identity_bundle(ms.engine.as_ref(), auth, &xid, &identity.auth_privatekey, seed)
-            .map_err(SetupError::Definite)?;
+    let identity_id =
+        crate::channel::ensure_identity_row(&ms.db, identity).map_err(SetupError::Definite)?;
+    let bundle = ensure_identity_bundle(
+        ms,
+        identity_id,
+        auth,
+        &xid,
+        &identity.auth_privatekey,
+        seed,
+        now_ms(),
+    )
+    .map_err(SetupError::Definite)?;
 
     // Slot: the primary data.json when it is free or already ours, else this
     // device's own file - two devices of one name never clobber each other.

@@ -18,9 +18,6 @@ const PAGE_SIZE: usize = 4;
 const MAX_QUEUED: i64 = 16;
 
 pub(super) async fn run(state: Arc<AppState>, ms: Arc<ChannelState>) {
-    if !ms.engine.supports_sent_copies() {
-        return;
-    }
     loop {
         reconcile_sent_history(&state, &ms).await;
         tokio::time::sleep(INTERVAL).await;
@@ -104,7 +101,7 @@ async fn pending_siblings(
         else {
             continue;
         };
-        let Some(ik) = ms.engine.sender_ik(&bundle) else {
+        let Some(ik) = ms.engine.bundle_info(&bundle).map(|info| info.ik) else {
             continue;
         };
         if bundle["v"] == 3
@@ -129,7 +126,7 @@ async fn sync_sibling(
 ) -> Result<(), String> {
     let peer_ik = hex::encode(
         ms.engine
-            .sender_ik(sibling)
+            .bundle_info(sibling).map(|info| info.ik)
             .ok_or("missing sibling device key")?,
     );
     let name = norm_xid(&sender.xid);

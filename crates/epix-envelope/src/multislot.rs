@@ -330,13 +330,31 @@ pub fn unpack_ct(ct: &[u8]) -> Option<Unpacked> {
 // --- sending --------------------------------------------------------------------
 
 /// One recipient device of a send.
+#[derive(Debug, Clone)]
 pub struct Dest {
     /// The device's verified, published bundle.
     pub bundle: Value,
+    /// The incarnation tag of the bundle the sender has pinned for this
+    /// device. A session may send only while its peer incarnation equals it:
+    /// a session made with another incarnation belongs to state the device
+    /// has lost.
+    pub incarnation: [u8; 8],
     /// Whether the sender rules allow a new thread to be opened with this
     /// bundle now. A device that already has a session that may send is
     /// written to either way.
     pub may_open: bool,
+}
+
+impl Dest {
+    /// A device whose published bundle is the one to open a thread with: no
+    /// newer bundle is pinned and it has not expired.
+    pub fn open<E: Engine + ?Sized>(engine: &E, bundle: &Value) -> Option<Self> {
+        Some(Dest {
+            incarnation: engine.bundle_info(bundle)?.incarnation,
+            bundle: bundle.clone(),
+            may_open: true,
+        })
+    }
 }
 
 /// A sealed record whose session changes have not been stored yet. A caller
@@ -476,7 +494,7 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
             conv_hex.clone()
         };
         let existing =
-            store.sending_session(req.identity_id, &session_conv, &peer_ik, &info.incarnation)?;
+            store.sending_session(req.identity_id, &session_conv, &peer_ik, &dest.incarnation)?;
         let (session_id, session_blob, recv_tags, facts) = match existing {
             Some(sid) => (Some(sid), store.session_ratchet(sid)?, Vec::new(), None),
             None => {
