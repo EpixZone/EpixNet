@@ -16,6 +16,7 @@
 //! The plugin runs `epix_pairwise_engine::PairwiseEngine`: a hybrid handshake
 //! (X25519 with ML-KEM-1024) and a Double Ratchet. There is no other engine.
 
+mod cutover;
 mod sent_history;
 
 use async_trait::async_trait;
@@ -1776,11 +1777,7 @@ async fn open_db(
     // Opt-in at-rest encryption: seal message content, ratchet blobs and
     // prekeys under a key derived from the node master seed (the same key for
     // every file, so a file keeps it when it is moved).
-    let key = if state.config_bool("channel_encrypt_at_rest", false).await {
-        Some(state.derive_consumer_seed("channel-at-rest", "channels.db").await)
-    } else {
-        None
-    };
+    let key = cutover::at_rest_key(state).await;
     let Some(root) = state.data_root_path() else {
         // No data dir (tests): nothing is kept.
         let (db, identity_db) = match key {
@@ -2381,6 +2378,18 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     let directory = directory_xite().to_string();
     let xite = mail_xite().to_string();
     let engine = build_engine();
+    // A node of an earlier release is moved over here, once, with no prompt.
+    // If that fails the old mail is untouched and channels stay off, so that
+    // nothing is written beside a half-moved index.
+    if let Err(error) = cutover::migrate_files(&state, &xite).await {
+        state
+            .log(
+                "ERROR",
+                format!("channels are off: the private index could not be moved to its new place: {error}"),
+            )
+            .await;
+        return;
+    }
     let (db, identity_db) = match open_db(&state, &xite).await {
         Ok(opened) => opened,
         Err(error) => {
@@ -2401,6 +2410,12 @@ async fn run_channel_plugin(state: Arc<AppState>) {
         directory,
         xite.clone(),
     ));
+    if let Err(error) = cutover::finish(&state, &ms).await {
+        state
+            .log("ERROR", format!("channels are off: the cutover could not finish: {error}"))
+            .await;
+        return;
+    }
     if state.mobile_notifications_enabled(mail_xite()).await {
         let index = db.clone();
         if !matches!(tokio::task::spawn_blocking(move || index.init_mobile_mail()).await, Ok(Ok(()))) {
@@ -2463,6 +2478,7 @@ async fn run_channel_pool(state: Arc<AppState>, ms: Arc<ChannelState>) {
     if let Some(rln) = state.capability::<crate::rln::RlnAdmission>(crate::rln::RLN_CAP) {
         rln.refresh(&state, &ms.xite).await;
     }
+    cutover::remove_weeks_before_the_pool(&state, &ms).await;
 
     // A shard can have committed durably just before a crash, after its delta
     // was emitted but before the private index consumed it. No new delta is

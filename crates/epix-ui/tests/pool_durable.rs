@@ -888,3 +888,40 @@ async fn closed_week_push_cannot_evict_held_records() {
         }
     }
 }
+
+/// A pool this node has retired is no pool any more, whatever the xite's
+/// root still declares: nothing is appended, a peer's push is refused, the
+/// shard on disk is not served, and a root update does not bring it back.
+#[tokio::test]
+async fn a_retired_pool_is_not_written_accepted_or_served() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let shard = state
+        .append_pool_record(XITE, record(&key, 1, false))
+        .await
+        .unwrap();
+    assert_eq!(state.pool_all_records(XITE).await.len(), 1);
+    assert!(state.is_pool_shard(XITE, &shard).await);
+
+    state.retire_pool(XITE).await;
+    assert!(state.pool_rules_for(XITE).await.is_empty());
+    assert!(state.pool_all_records(XITE).await.is_empty());
+    assert!(state
+        .append_pool_record(XITE, record(&key, 2, false))
+        .await
+        .is_err());
+    let pushed = serde_json::to_vec(&v1_container(vec![record(&key, 3, false)])).unwrap();
+    assert!(state
+        .apply_inbound_pool_update(XITE, &shard, &pushed)
+        .await
+        .is_err());
+    assert!(!state.is_pool_shard(XITE, &shard).await);
+
+    // The owner's root still declares the pool; reading it again changes
+    // nothing on this node.
+    state.update_content(XITE, Some(descriptor(1_000_000))).await;
+    state.refresh_pool_rules(XITE).await;
+    assert!(state.pool_rules_for(XITE).await.is_empty());
+}

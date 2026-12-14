@@ -844,10 +844,40 @@ impl AppState {
         if let Some(rules) = self.pool_rules.read().await.get(address) {
             return rules.clone();
         }
-        let rules =
-            self.content(address).await.map(|c| pool::pool_rules_of(&c)).unwrap_or_default();
+        let rules = self.declared_pool_rules(self.content(address).await.as_ref(), address);
         self.pool_rules.write().await.insert(address.to_string(), rules.clone());
         rules
+    }
+
+    /// The pool rules a root declares, unless this node has retired the
+    /// xite's pool.
+    fn declared_pool_rules(&self, content: Option<&Value>, address: &str) -> Vec<PoolRule> {
+        if self.pool_is_retired(address) {
+            return Vec::new();
+        }
+        content.map(pool::pool_rules_of).unwrap_or_default()
+    }
+
+    fn pool_is_retired(&self, address: &str) -> bool {
+        self.pool_retired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(address)
+    }
+
+    /// Stop treating `address` as a pool on this node, whatever its root
+    /// declares. From then on its shards are not requested, not accepted and
+    /// not served, until the process ends.
+    ///
+    /// The channel plugin calls this for the directory. Earlier releases kept
+    /// the mail pool there; the cutover retires it, and the directory's owner
+    /// removes the declaration only later.
+    pub async fn retire_pool(&self, address: &str) {
+        self.pool_retired
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(address.to_string());
+        self.refresh_pool_rules(address).await;
     }
 
     pub async fn pool_rule_transaction(self: &Arc<Self>, address: &str) -> PoolRuleTransaction {
@@ -872,10 +902,7 @@ impl AppState {
 
     async fn refresh_pool_rules_locked(&self, address: &str) {
         let content = self.content(address).await;
-        let rules = content
-            .as_ref()
-            .map(pool::pool_rules_of)
-            .unwrap_or_default();
+        let rules = self.declared_pool_rules(content.as_ref(), address);
 
         // The same root content owns the RLN roster and allowance. Rebuild the
         // candidate gate before publishing the candidate rules. The refresh

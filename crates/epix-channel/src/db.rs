@@ -1283,6 +1283,40 @@ impl ChannelDb {
             .ok_or_else(|| Error::Db("identity upsert did not return id".into()))
     }
 
+    /// How many threads and messages the file holds.
+    pub fn thread_and_message_counts(&self) -> Result<(i64, i64)> {
+        let conn = self.db.conn()?;
+        let count = |table: &str| -> Result<i64> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .map_err(db_err)
+        };
+        Ok((count("thread")?, count("msg")?))
+    }
+
+    /// Remove every thread that is not `app`'s, with its messages. The
+    /// cutover calls this on Mail's file once those threads are in
+    /// `unclaimed.db`. Returns the threads removed.
+    pub fn delete_threads_outside_app(&self, app: &str) -> Result<usize> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM unsent WHERE msg_id IN (SELECT msg_id FROM msg WHERE thread_id IN
+                 (SELECT thread_id FROM thread WHERE app<>?1))",
+            rusqlite::params![app],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM msg WHERE thread_id IN (SELECT thread_id FROM thread WHERE app<>?1)",
+            rusqlite::params![app],
+        )
+        .map_err(db_err)?;
+        let removed = tx
+            .execute("DELETE FROM thread WHERE app<>?1", rusqlite::params![app])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(removed)
+    }
+
     /// Keep this file's copy of an identity that `identity.db` holds: the same
     /// id, its name and linked address, and whether its channels are on. The
     /// rows of this file refer to the identity by that id. An address that is
@@ -3261,6 +3295,73 @@ impl EnvelopeStore for ChannelDb {
     }
 }
 
+/// Files as released nodes leave them, for the tests of the cutover.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// The session table as released nodes have it, with one session per leg.
+    const OLD_SESSION_TABLE: &str = "CREATE TABLE session (
+        session_id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+        identity_id INTEGER NOT NULL, conv_id TEXT NOT NULL, peer_xid TEXT,
+        peer_ik TEXT NOT NULL DEFAULT '', peer_auth TEXT, role TEXT NOT NULL,
+        ratchet BLOB NOT NULL, enc INTEGER NOT NULL DEFAULT 0,
+        established_ms INTEGER NOT NULL, UNIQUE(identity_id, conv_id, peer_ik));";
+
+    /// A file as a released node leaves it: schema 8, one identity, a thread
+    /// with two own messages, sessions to two peer devices and to a sibling
+    /// device, and three queued records.
+    pub(crate) fn released_file(path: &std::path::Path) {
+        let raw = epix_db::Database::open(path).unwrap();
+        raw.execute_batch(OLD_SESSION_TABLE).unwrap();
+        raw.execute_batch(super::SCHEMA).unwrap();
+        raw.execute_batch(
+            "ALTER TABLE msg ADD COLUMN source_id TEXT;
+             CREATE TABLE mail_sync_cursor (identity_id INTEGER NOT NULL, xid TEXT NOT NULL,
+                 peer_ik TEXT NOT NULL, through_msg_id INTEGER NOT NULL,
+                 PRIMARY KEY(identity_id, xid, peer_ik));
+             CREATE TABLE mail_sync_staged (msg_id INTEGER NOT NULL, peer_ik TEXT NOT NULL,
+                 PRIMARY KEY(peer_ik, msg_id));
+             INSERT INTO identity (identity_id, xid, auth_address, derive_index)
+                 VALUES (1, 'me.epix', 'epix1me', 0);
+             INSERT INTO thread (thread_id, identity_id, conv_id, subject, last_ms)
+                 VALUES (1, 1, 'c1', 's', 20);
+             INSERT INTO msg (msg_id, identity_id, thread_id, conv_id, dir, sender_xid, subject,
+                              body, sent_ms)
+                 VALUES (1, 1, 1, 'c1', 'out', 'me.epix', 's', 'older', 10),
+                        (2, 1, 1, 'c1', 'out', 'me.epix', 's', 'newer', 20),
+                        (3, 1, 1, 'c1', 'out', 'me.epix', 's', 'after the row', 40);
+             INSERT INTO session (session_id, identity_id, conv_id, peer_xid, peer_ik, role,
+                                  ratchet, established_ms)
+                 VALUES (1, 1, 'c1', 'bob.epix', 'bob-phone', 'init', x'01', 1),
+                        (2, 1, 'c1', 'carol.epix', 'carol-laptop', 'init', x'02', 1),
+                        (3, 1, 'mail-copy-out:c1', 'me.epix', 'my-phone', 'init', x'03', 1);
+             INSERT INTO expected_tag (tag, session_id, n) VALUES (x'AA', 1, 0);
+             -- A record for bob and carol that never left the node.
+             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
+                                   next_attempt_ms)
+                 VALUES (1, 1, '{\"sign\":\"one\"}', 'pool/w0/00.json', 30, 30);
+             INSERT INTO outbound_dependency (outbox_id, dep_key) VALUES
+                 (1, '[\"conversation\",1,\"c1\"]'),
+                 (1, '[\"leg\",1,\"c1\",\"bob-phone\"]'),
+                 (1, '[\"leg\",1,\"c1\",\"carol-laptop\"]');
+             -- A record that only carries a copy for this identity's own phone.
+             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
+                                   next_attempt_ms)
+                 VALUES (2, 1, '{\"sign\":\"two\"}', 'pool/w0/01.json', 30, 30);
+             INSERT INTO outbound_dependency (outbox_id, dep_key) VALUES
+                 (2, '[\"conversation\",1,\"c1\"]'),
+                 (2, '[\"leg\",1,\"mail-copy-out:c1\",\"my-phone\"]');
+             -- A record written before dependency keys existed.
+             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
+                                   next_attempt_ms)
+                 VALUES (3, 1, '{\"sign\":\"three\"}', 'pool/w0/02.json', 5, 5);
+             INSERT INTO mail_sync_cursor VALUES (1, 'me.epix', 'my-phone', 2);
+             INSERT INTO mail_sync_staged VALUES (2, 'my-phone');
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4550,74 +4651,11 @@ mod tests {
         assert!(!due.iter().any(|row| row.outbox_id == older[127]));
     }
 
-    /// The session table as released nodes have it, with one session per leg.
-    const OLD_SESSION_TABLE: &str = "CREATE TABLE session (
-        session_id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-        identity_id INTEGER NOT NULL, conv_id TEXT NOT NULL, peer_xid TEXT,
-        peer_ik TEXT NOT NULL DEFAULT '', peer_auth TEXT, role TEXT NOT NULL,
-        ratchet BLOB NOT NULL, enc INTEGER NOT NULL DEFAULT 0,
-        established_ms INTEGER NOT NULL, UNIQUE(identity_id, conv_id, peer_ik));";
-
-    /// A file as a released node leaves it: schema 8, one identity, a thread
-    /// with two own messages, sessions to two peer devices and to a sibling
-    /// device, and three queued records.
-    fn released_file(path: &std::path::Path) {
-        let raw = epix_db::Database::open(path).unwrap();
-        raw.execute_batch(OLD_SESSION_TABLE).unwrap();
-        raw.execute_batch(SCHEMA).unwrap();
-        raw.execute_batch(
-            "ALTER TABLE msg ADD COLUMN source_id TEXT;
-             CREATE TABLE mail_sync_cursor (identity_id INTEGER NOT NULL, xid TEXT NOT NULL,
-                 peer_ik TEXT NOT NULL, through_msg_id INTEGER NOT NULL,
-                 PRIMARY KEY(identity_id, xid, peer_ik));
-             CREATE TABLE mail_sync_staged (msg_id INTEGER NOT NULL, peer_ik TEXT NOT NULL,
-                 PRIMARY KEY(peer_ik, msg_id));
-             INSERT INTO identity (identity_id, xid, auth_address, derive_index)
-                 VALUES (1, 'me.epix', 'epix1me', 0);
-             INSERT INTO thread (thread_id, identity_id, conv_id, subject, last_ms)
-                 VALUES (1, 1, 'c1', 's', 20);
-             INSERT INTO msg (msg_id, identity_id, thread_id, conv_id, dir, sender_xid, subject,
-                              body, sent_ms)
-                 VALUES (1, 1, 1, 'c1', 'out', 'me.epix', 's', 'older', 10),
-                        (2, 1, 1, 'c1', 'out', 'me.epix', 's', 'newer', 20),
-                        (3, 1, 1, 'c1', 'out', 'me.epix', 's', 'after the row', 40);
-             INSERT INTO session (session_id, identity_id, conv_id, peer_xid, peer_ik, role,
-                                  ratchet, established_ms)
-                 VALUES (1, 1, 'c1', 'bob.epix', 'bob-phone', 'init', x'01', 1),
-                        (2, 1, 'c1', 'carol.epix', 'carol-laptop', 'init', x'02', 1),
-                        (3, 1, 'mail-copy-out:c1', 'me.epix', 'my-phone', 'init', x'03', 1);
-             INSERT INTO expected_tag (tag, session_id, n) VALUES (x'AA', 1, 0);
-             -- A record for bob and carol that never left the node.
-             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
-                                   next_attempt_ms)
-                 VALUES (1, 1, '{\"sign\":\"one\"}', 'pool/w0/00.json', 30, 30);
-             INSERT INTO outbound_dependency (outbox_id, dep_key) VALUES
-                 (1, '[\"conversation\",1,\"c1\"]'),
-                 (1, '[\"leg\",1,\"c1\",\"bob-phone\"]'),
-                 (1, '[\"leg\",1,\"c1\",\"carol-laptop\"]');
-             -- A record that only carries a copy for this identity's own phone.
-             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
-                                   next_attempt_ms)
-                 VALUES (2, 1, '{\"sign\":\"two\"}', 'pool/w0/01.json', 30, 30);
-             INSERT INTO outbound_dependency (outbox_id, dep_key) VALUES
-                 (2, '[\"conversation\",1,\"c1\"]'),
-                 (2, '[\"leg\",1,\"mail-copy-out:c1\",\"my-phone\"]');
-             -- A record written before dependency keys existed.
-             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
-                                   next_attempt_ms)
-                 VALUES (3, 1, '{\"sign\":\"three\"}', 'pool/w0/02.json', 5, 5);
-             INSERT INTO mail_sync_cursor VALUES (1, 'me.epix', 'my-phone', 2);
-             INSERT INTO mail_sync_staged VALUES (2, 'my-phone');
-             PRAGMA user_version = 8;",
-        )
-        .unwrap();
-    }
-
     #[test]
     fn the_cutover_keeps_mail_and_removes_what_the_new_handshake_cannot_use() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mail.db");
-        released_file(&path);
+        super::fixtures::released_file(&path);
 
         for round in 0..2 {
             let d = ChannelDb::open(&path).unwrap();

@@ -55,6 +55,37 @@ pub fn write_directory(key: &str, address: &str, storage: &epix_xite::XiteStorag
     root
 }
 
+/// The directory as earlier releases knew it: the same xite, whose root also
+/// declares the mail pool of the old record class, with one shard of it on
+/// disk. Returns its root and the shard's path.
+pub fn write_directory_with_old_pool(
+    key: &str,
+    address: &str,
+    storage: &epix_xite::XiteStorage,
+) -> (Value, String) {
+    let mut root = write_directory(key, address, storage);
+    let object = root.as_object_mut().unwrap();
+    object.remove("signs");
+    object.insert(
+        "pool".into(),
+        json!({ "channels": {
+            "dir": "pool", "class": "epix-pool-1", "since_week": 0, "fanout": 16,
+            "pow_bits": 6, "pad_buckets": [8192, 32768], "max_record_bytes": 60000,
+            "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
+        }}),
+    );
+    object.insert("ignore".into(), json!("pool/.*"));
+    epix_content::sign(&mut root, key).unwrap();
+    storage
+        .write("content.json", &serde_json::to_vec(&root).unwrap())
+        .unwrap();
+    let shard = "pool/w2956/0a.json".to_string();
+    storage
+        .write(&shard, br#"{"record_format":"epix-pool-1","env":[]}"#)
+        .unwrap();
+    (root, shard)
+}
+
 /// Write and sign a channel xite: the channel declaration with its pool rule,
 /// and no user content. Returns its root.
 pub fn write_channel_xite(key: &str, address: &str, storage: &epix_xite::XiteStorage) -> Value {
