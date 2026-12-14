@@ -19,6 +19,7 @@
 mod cutover;
 pub(crate) mod prekeys;
 mod sent_history;
+pub(crate) mod siblings;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -163,6 +164,9 @@ pub struct ChannelState {
     pub channel_ready: std::sync::atomic::AtomicBool,
     /// Wakes the per-identity setup worker (see `channel_setup`).
     pub setup_wake: tokio::sync::Notify,
+    /// Per identity: when this device signs its name's folder again because a
+    /// sibling's bundle in it is one no sender can use (see [`siblings`]).
+    pub(crate) sibling_nudges: std::sync::Mutex<std::collections::HashMap<i64, siblings::Nudge>>,
     /// Client xites that receive `channelEvent`s: xite -> app scope (`None` =
     /// every app). Epix Mail is pre-seeded; other xites `channelSubscribe`.
     pub clients: tokio::sync::RwLock<std::collections::HashMap<String, Option<String>>>,
@@ -215,6 +219,7 @@ impl ChannelState {
             directory_ready_notify: tokio::sync::Notify::new(),
             channel_ready: std::sync::atomic::AtomicBool::new(false),
             setup_wake: tokio::sync::Notify::new(),
+            sibling_nudges: std::sync::Mutex::new(std::collections::HashMap::new()),
             clients: tokio::sync::RwLock::new(clients),
             send_lock: tokio::sync::Mutex::new(()),
             outbox_lock: tokio::sync::Mutex::new(()),
@@ -1367,8 +1372,9 @@ async fn classify_published_name(
 ///     active-signer set), drop a bundle whose own `auth` is absent from it; a
 ///     legacy bundle with no `auth`, or an empty/indeterminate `active`, is kept
 ///     (fail open — the name-level gate already handled full revocation);
-///   - dedup by identity key, keeping the FRESHEST (highest `spk_idx`) copy so a
-///     rotated prekey wins over a stale `data.json` left beside `data-<auth>.json`.
+///   - dedup by identity key, keeping the bundle of the newest generation
+///     (highest `pk_idx`), so that a new generation wins over an older bundle
+///     the device left in another file of the folder.
 pub fn refine_device_bundles(mut devs: Vec<Value>, active: &[String]) -> Vec<Value> {
     if !active.is_empty() {
         devs.retain(|b| match b.get("auth").and_then(|a| a.as_str()) {
@@ -1377,7 +1383,7 @@ pub fn refine_device_bundles(mut devs: Vec<Value>, active: &[String]) -> Vec<Val
         });
     }
     devs.sort_by(|a, b| {
-        let sk = |v: &Value| v.get("spk_idx").and_then(|x| x.as_u64()).unwrap_or(0);
+        let sk = |v: &Value| v.get("pk_idx").and_then(|x| x.as_u64()).unwrap_or(0);
         sk(b).cmp(&sk(a))
     });
     let mut seen = std::collections::HashSet::new();
@@ -4314,8 +4320,8 @@ mod multi_device_tests {
         assert!(!bundle_xid_matches_directory(&bundle, "alice.epix"));
     }
 
-    fn dev(auth: &str, ik: &str, spk_idx: u64) -> serde_json::Value {
-        json!({ "v": 2, "xid": "mud.epix", "auth": auth, "ik": ik, "spk": "s", "spk_idx": spk_idx })
+    fn dev(auth: &str, ik: &str, pk_idx: u64) -> serde_json::Value {
+        json!({ "v": 4, "xid": "mud.epix", "auth": auth, "ik": ik, "spk": "s", "pk_idx": pk_idx })
     }
 
     #[test]
@@ -4341,19 +4347,24 @@ mod multi_device_tests {
         // authenticated through PairwiseEngine. It deliberately does not repeat
         // v3 auth checks. An unsigned legacy value survives this narrow helper
         // but is rejected before reaching it in production.
-        let legacy = json!({ "v": 2, "xid": "mud.epix", "ik": "IKL", "spk": "s", "spk_idx": 3 });
+        let legacy = json!({ "v": 2, "xid": "mud.epix", "ik": "IKL", "spk": "s", "pk_idx": 3 });
         let out = refine_device_bundles(vec![legacy], &["epix1a".to_string()]);
         assert_eq!(out.len(), 1);
     }
 
     #[test]
-    fn dedups_same_ik_keeping_freshest_spk() {
-        // Same device published as legacy `data.json` (spk 1) and `data-<auth>.json`
-        // (spk 5). Collapse to one, keeping the newer prekey.
-        let devs = vec![dev("epix1a", "IKA", 1), dev("epix1a", "IKA", 5)];
-        let out = refine_device_bundles(devs, &[]);
-        assert_eq!(out.len(), 1, "duplicate IK collapsed");
-        assert_eq!(out[0]["spk_idx"], 5, "freshest prekey wins");
+    fn two_bundles_of_one_identity_key_leave_the_newer_generation() {
+        // One device left a bundle in `data.json` (generation 1) and one in
+        // `data-<auth>.json` (generation 5). Senders follow the newer one,
+        // whichever file is read first.
+        for devs in [
+            vec![dev("epix1a", "IKA", 1), dev("epix1a", "IKA", 5)],
+            vec![dev("epix1a", "IKA", 5), dev("epix1a", "IKA", 1)],
+        ] {
+            let out = refine_device_bundles(devs, &[]);
+            assert_eq!(out.len(), 1, "duplicate IK collapsed");
+            assert_eq!(out[0]["pk_idx"], 5, "the newer generation wins");
+        }
     }
 
     #[test]

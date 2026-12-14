@@ -29,6 +29,7 @@
 //! serves every channel.
 
 use crate::channel::prekeys::{self, OwnSlot, HOLD_OTHER_COMPUTER, HOLD_RETIRED};
+use crate::channel::siblings;
 use crate::channel::{
     deliver_channel_event, device_bundle_file, ensure_identity_bundle, ensure_identity_row,
     norm_xid, now_ms, own_committed_bundle, ChannelState,
@@ -374,9 +375,42 @@ async fn hold_for_other_computer(
     .await;
 }
 
+/// Whether to sign the name's folder again although this device's own bundle
+/// is current in it: a sibling's bundle in it is one no sender can use, which
+/// is what a device sees when two of them signed the folder in the same second
+/// and the network holds the other one's version (see
+/// [`crate::channel::siblings`]).
+async fn sibling_nudge(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    identity: &epix_user::Identity,
+    identity_id: i64,
+    now: i64,
+) -> bool {
+    let xid = identity.xid();
+    let Some(attempt) =
+        siblings::nudge_due(state, ms, identity_id, &identity.auth_address, &norm_xid(&xid), now)
+            .await
+    else {
+        return false;
+    };
+    state
+        .log(
+            "INFO",
+            format!(
+                "channels: this node's copy of {xid}'s folder holds a key bundle of another device that no sender can use; \
+                 signing the folder again so that device can repair it ({attempt} of {})",
+                siblings::NUDGES
+            ),
+        )
+        .await;
+    true
+}
+
 /// Whether the stored setup state calls for a publish attempt now. A published
 /// identity is left alone while the directory carries the bundle of its
-/// newest generation. It is republished, quietly, when the directory carries
+/// newest generation and usable bundles of its siblings. It is republished,
+/// quietly, when the directory carries
 /// nothing for it (a resync from a peer that never got it, a pruned folder)
 /// or one of its own older bundles (a sibling signed the folder over a stale
 /// copy, or a new generation was just made). Keys this computer never made
@@ -393,7 +427,7 @@ async fn needs_publish(
         STATE_FAILED => false,
         STATE_PENDING if row.setup.next_ms > now => false,
         STATE_PUBLISHED => match own_slot(state, ms, identity, row.identity_id).await {
-            OwnSlot::Newest => false,
+            OwnSlot::Newest => sibling_nudge(state, ms, identity, row.identity_id, now).await,
             OwnSlot::Missing | OwnSlot::Older | OwnSlot::Outranked(_) => true,
             OwnSlot::OtherComputer(_) => {
                 hold_for_other_computer(state, ms, identity, row.identity_id).await;
