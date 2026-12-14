@@ -737,6 +737,28 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_channel_file_makes_a_new_generation_under_a_new_incarnation() {
+        let key = epix_crypt::new_seed();
+        let (ms, id, _) = computer(&key);
+        let first = publish(&ms, id, &key, "alice.epix", 0);
+        // The channel's first file changes nothing.
+        assert!(!ms.identity_db.begin_channel_file(XITE, NOW).unwrap());
+        assert_eq!(publish(&ms, id, &key, "alice.epix", 0), first);
+        // A second file for it: the first was lost, with its sessions.
+        assert!(ms.identity_db.begin_channel_file(XITE, NOW).unwrap());
+        let replaced = publish(&ms, id, &key, "alice.epix", 0);
+        assert_eq!(held(&ms, id), [1, 2]);
+        assert_eq!(replaced["pk_idx"], 2);
+        assert_ne!(replaced["inst"], first["inst"], "a new incarnation");
+        // The directory still shows the bundle of the lost incarnation, so
+        // the new one is published.
+        assert_eq!(
+            classify_own_slot(&ms, id, Some(&first)).unwrap(),
+            OwnSlot::Older
+        );
+    }
+
+    #[test]
     fn the_directory_is_compared_with_what_this_computer_made() {
         let key = epix_crypt::new_seed();
         let (ms, id, _) = computer(&key);

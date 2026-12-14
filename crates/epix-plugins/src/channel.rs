@@ -1840,16 +1840,54 @@ async fn open_db(
     let dir = root.join("private").join("channels");
     let channel_path = dir.join(format!("{channel}.db"));
     let identity_path = dir.join("identity.db");
-    let db = match key {
-        Some(k) => ChannelDb::open_encrypted(&channel_path, k),
-        None => ChannelDb::open(&channel_path),
-    }
-    .map_err(|e| format!("could not open {}: {e}", channel_path.display()))?;
     let identity_db = match key {
         Some(k) => IdentityDb::open_encrypted(&identity_path, k),
         None => IdentityDb::open(&identity_path),
     }
     .map_err(|e| format!("could not open {}: {e}", identity_path.display()))?;
+    // A file that is not there is created below. `identity.db` hears of it
+    // first: a second file for one channel means the first was lost with its
+    // sessions, and the device starts a new incarnation.
+    let existed = channel_path.exists();
+    if !existed {
+        let lost = identity_db
+            .begin_channel_file(channel, now_ms())
+            .map_err(|e| format!("could not record the new file of {channel}: {e}"))?;
+        if lost {
+            state
+                .log(
+                    "WARNING",
+                    format!(
+                        "channels: the private file of {channel} is gone, with its conversations. \
+                         This computer publishes new keys, and mail sent to it before they arrive is lost"
+                    ),
+                )
+                .await;
+        }
+    }
+    let db = match key {
+        Some(k) => ChannelDb::open_encrypted(&channel_path, k),
+        None => ChannelDb::open(&channel_path),
+    }
+    .map_err(|e| format!("could not open {}: {e}", channel_path.display()))?;
+    if existed {
+        // A crash can leave an opener claimed. The processed mark of its
+        // record says whether its session was stored.
+        identity_db
+            .settle_claimed_openers(channel, |opener| {
+                db.is_processed(&opener.record_id, opener.identity_id)
+            })
+            .and_then(|()| identity_db.note_channel_file(channel, now_ms()))
+            .map_err(|e| format!("could not settle the openers of {channel}: {e}"))?;
+    }
+    // Revocations belong to the identities. An existing file hands over what
+    // it learned and a new file starts with a copy, so both hold every
+    // revocation on record.
+    db.revoked_devices()
+        .and_then(|learned| identity_db.remember_revoked_devices(&learned, now_ms()))
+        .and_then(|()| identity_db.revoked_devices())
+        .and_then(|on_record| db.remember_revoked_devices(&on_record, now_ms()))
+        .map_err(|e| format!("could not copy the revoked devices of {channel}: {e}"))?;
     Ok((Arc::new(db), Arc::new(identity_db)))
 }
 
@@ -5213,6 +5251,113 @@ mod hardening_tests {
     };
     use epix_pairwise_engine::PairwiseEngine;
     use serde_json::Value;
+
+    /// What opening a channel's file settles: a claim that a crash left on
+    /// an opener, and a file that was lost.
+    #[tokio::test]
+    async fn opening_a_channel_file_settles_claims_and_notices_a_lost_file() {
+        use epix_envelope::OpenerClaim;
+        let dir = tempfile::tempdir().unwrap();
+        let state = epix_ui::state::AppState::with_data_dir("lost-file", dir.path());
+        let channel = "epix1lostfile";
+        let (never_stored, stored) = ([1u8; 32], [2u8; 32]);
+
+        // The channel's first file.
+        let id = {
+            let (_db, identity_db) = super::open_db(&state, channel).await.unwrap();
+            let id = identity_db
+                .upsert_identity("alice.epix", "epix1alice", 0, None)
+                .unwrap();
+            identity_db.set_inst(id, &[1u8; 16]).unwrap();
+            id
+        };
+        // A crash after two openers were claimed: the session of the second
+        // was stored, with the processed mark of its record.
+        {
+            let (db, identity_db) = super::open_db(&state, channel).await.unwrap();
+            assert_eq!(identity_db.inst(id).unwrap(), Some([1u8; 16]));
+            identity_db
+                .claim_opener(&never_stored, id, 1, channel, &[1u8; 16])
+                .unwrap();
+            identity_db
+                .claim_opener(&stored, id, 1, channel, &[2u8; 16])
+                .unwrap();
+            db.mark_processed(&[2u8; 16], id).unwrap();
+        }
+        // The next start: the first opener can be accepted again, the second
+        // is done, and the device is the same incarnation.
+        {
+            let (_db, identity_db) = super::open_db(&state, channel).await.unwrap();
+            assert_eq!(
+                identity_db
+                    .claim_opener(&never_stored, id, 1, channel, &[1u8; 16])
+                    .unwrap(),
+                OpenerClaim::Claimed,
+                "a claim with no stored session is released"
+            );
+            assert_eq!(
+                identity_db
+                    .claim_opener(&stored, id, 1, channel, &[2u8; 16])
+                    .unwrap(),
+                OpenerClaim::Done
+            );
+            assert_eq!(identity_db.inst(id).unwrap(), Some([1u8; 16]));
+        }
+
+        // The file is lost, with every session in it.
+        let folder = dir.path().join("private").join("channels");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(folder.join(format!("{channel}.db{suffix}")));
+        }
+        assert!(!folder.join(format!("{channel}.db")).exists());
+        let (_db, identity_db) = super::open_db(&state, channel).await.unwrap();
+        let inst = identity_db.inst(id).unwrap().unwrap();
+        assert_ne!(inst, [1u8; 16], "a lost file starts a new incarnation");
+        assert_eq!(
+            identity_db.identity_by_id(id).unwrap().unwrap().setup.state,
+            "keys",
+            "which is published"
+        );
+        // The lost file may have held the session of the claimed opener.
+        assert_eq!(
+            identity_db
+                .claim_opener(&never_stored, id, 1, channel, &[1u8; 16])
+                .unwrap(),
+            OpenerClaim::Done
+        );
+        drop((_db, identity_db));
+        // The replacement is an ordinary file from then on.
+        let (_db, identity_db) = super::open_db(&state, channel).await.unwrap();
+        assert_eq!(identity_db.inst(id).unwrap(), Some(inst));
+    }
+
+    /// Revocations belong to the identities, so `identity.db` keeps them and
+    /// a channel file that replaces a lost one starts with a copy.
+    #[tokio::test]
+    async fn a_new_channel_file_starts_with_the_revocations_on_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = epix_ui::state::AppState::with_data_dir("revoked", dir.path());
+        let channel = "epix1revoked";
+        {
+            let (db, _identity_db) = super::open_db(&state, channel).await.unwrap();
+            db.remember_revoked_device("bob.epix", Some("epix1old"), "old-ik", 5)
+                .unwrap();
+        }
+        {
+            let (_db, identity_db) = super::open_db(&state, channel).await.unwrap();
+            let on_record = identity_db.revoked_devices().unwrap();
+            assert_eq!(on_record.len(), 1, "{on_record:?}");
+            assert_eq!(on_record[0].auth_address, "epix1old");
+        }
+        let folder = dir.path().join("private").join("channels");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(folder.join(format!("{channel}.db{suffix}")));
+        }
+        let (db, _identity_db) = super::open_db(&state, channel).await.unwrap();
+        assert!(db
+            .is_device_revoked("bob.epix", Some("epix1old"), "")
+            .unwrap());
+    }
 
     /// A scan does several X25519 exchanges for every slot of every record.
     /// The node is built with the engine's kept keys on AWS-LC where AWS-LC

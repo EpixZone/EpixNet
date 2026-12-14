@@ -832,6 +832,77 @@ impl IdentityDb {
         Ok(inserted == 0)
     }
 
+    /// Record that a file is about to be created for `channel`. This runs
+    /// before the file is created, so that a crash in between is seen as a
+    /// lost file on the next start and never as a file that was always there.
+    ///
+    /// Returns `true` when the channel was already on the list: the earlier
+    /// file was lost, with its sessions. Every identity that has an
+    /// incarnation then gets a new one and is set to publish again, and that
+    /// publish makes the new generation. A claim on an opener of the channel
+    /// becomes `done` without a check, because the lost file may have held
+    /// its session. All of it is one transaction.
+    pub fn begin_channel_file(&self, channel: &str, now_ms: i64) -> Result<bool> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO channel_file (channel, created_ms) VALUES (?1, ?2)",
+                rusqlite::params![channel, now_ms],
+            )
+            .map_err(db_err)?;
+        let lost = inserted == 0;
+        tx.execute(
+            "UPDATE consumed_opener SET state=1 WHERE channel=?1 AND state=0",
+            rusqlite::params![channel],
+        )
+        .map_err(db_err)?;
+        if lost {
+            let ids: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare("SELECT identity_id FROM identity WHERE inst IS NOT NULL")
+                    .map_err(db_err)?;
+                let rows = stmt.query_map([], |row| row.get(0)).map_err(db_err)?;
+                rows.collect::<std::result::Result<_, _>>().map_err(db_err)?
+            };
+            for identity_id in ids {
+                let mut inst = [0u8; 16];
+                getrandom::fill(&mut inst).map_err(|e| Error::Db(e.to_string()))?;
+                tx.execute(
+                    "UPDATE identity SET inst=?2,
+                         setup_state=CASE setup_state WHEN 'off' THEN 'off' ELSE 'keys' END,
+                         setup_error=NULL, setup_attempts=0, setup_next_ms=0
+                     WHERE identity_id=?1",
+                    rusqlite::params![identity_id, inst.as_slice()],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(lost)
+    }
+
+    /// Settle the claims a crash left on a channel's openers. This runs when
+    /// the channel's file is opened, before it is scanned or used for
+    /// sending. `stored` says whether the file holds the processed mark of
+    /// the claim's record and identity: with it the session was stored and
+    /// the claim becomes `done`; without it the claim is released and the
+    /// next pass accepts the opener.
+    pub fn settle_claimed_openers(
+        &self,
+        channel: &str,
+        stored: impl Fn(&ConsumedOpener) -> Result<bool>,
+    ) -> Result<()> {
+        for opener in self.claimed_openers(channel)? {
+            if stored(&opener)? {
+                self.finish_opener(&opener.tag)?;
+            } else {
+                self.release_opener(&opener.tag)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn channel_files(&self) -> Result<Vec<String>> {
         let conn = self.db.conn()?;
         let mut stmt = conn
@@ -1130,6 +1201,106 @@ mod tests {
         assert_eq!(
             db.claim_opener(&tag, id, 1, CHANNEL, &[4u8; 16]).unwrap(),
             OpenerClaim::Done
+        );
+    }
+
+    #[test]
+    fn a_replaced_channel_file_starts_a_new_incarnation() {
+        let (db, alice) = db_with_identity();
+        let off = db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
+        let unused = db.upsert_identity("carol.epix", "epix1carol", 0, None).unwrap();
+        let published = IdentitySetup {
+            state: "published".into(),
+            error: Some("an earlier error".into()),
+            attempts: 3,
+            next_ms: 99,
+            published_path: Some("data/users/alice.epix/data.json".into()),
+            published_ms: 5,
+            published_peers: 2,
+        };
+        db.set_identity_setup(alice, &published).unwrap();
+        db.set_identity_setup(
+            off,
+            &IdentitySetup {
+                state: "off".into(),
+                ..published.clone()
+            },
+        )
+        .unwrap();
+        db.set_identity_setup(unused, &published).unwrap();
+        db.set_inst(alice, &[1u8; 16]).unwrap();
+        db.set_inst(off, &[2u8; 16]).unwrap();
+
+        // The first file of a channel changes nothing.
+        assert!(!db.begin_channel_file(CHANNEL, 1).unwrap());
+        assert_eq!(db.inst(alice).unwrap(), Some([1u8; 16]));
+        assert_eq!(db.identity_by_id(alice).unwrap().unwrap().setup, published);
+
+        // The session of a claimed opener may have been in the file that is
+        // gone, so the opener is never accepted again.
+        let tag = [3u8; 32];
+        db.claim_opener(&tag, alice, 1, CHANNEL, &[4u8; 16]).unwrap();
+
+        // A second file for the same channel: the first one was lost.
+        assert!(db.begin_channel_file(CHANNEL, 2).unwrap());
+        let inst = db.inst(alice).unwrap().unwrap();
+        assert_ne!(inst, [1u8; 16], "a new incarnation");
+        let setup = db.identity_by_id(alice).unwrap().unwrap().setup;
+        assert_eq!(
+            (setup.state.as_str(), setup.error, setup.attempts, setup.next_ms),
+            ("keys", None, 0, 0),
+            "the new incarnation is published at once"
+        );
+        assert_eq!(setup.published_path, published.published_path);
+        // Channels that are off stay off, with a new incarnation for later.
+        let other = db.inst(off).unwrap().unwrap();
+        assert_ne!(other, [2u8; 16]);
+        assert_ne!(other, inst, "every identity gets its own");
+        assert_eq!(db.identity_by_id(off).unwrap().unwrap().setup.state, "off");
+        // An identity that never made an incarnation has no sessions to lose.
+        assert_eq!(db.inst(unused).unwrap(), None);
+        assert_eq!(db.identity_by_id(unused).unwrap().unwrap().setup, published);
+        assert_eq!(
+            db.claim_opener(&tag, alice, 1, CHANNEL, &[4u8; 16]).unwrap(),
+            OpenerClaim::Done
+        );
+        assert_eq!(db.channel_files().unwrap(), vec![CHANNEL.to_string()]);
+
+        // Another channel's first file changes nothing here.
+        assert!(!db.begin_channel_file("another", 3).unwrap());
+        assert_eq!(db.inst(alice).unwrap(), Some(inst));
+    }
+
+    #[test]
+    fn a_claim_left_by_a_crash_is_settled_when_the_file_opens() {
+        let (db, id) = db_with_identity();
+        let (never_stored, stored, elsewhere) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        db.claim_opener(&never_stored, id, 1, CHANNEL, &[1u8; 16]).unwrap();
+        db.claim_opener(&stored, id, 1, CHANNEL, &[2u8; 16]).unwrap();
+        db.claim_opener(&elsewhere, id, 1, "another", &[3u8; 16]).unwrap();
+
+        // The channel's file holds the processed mark of the second record
+        // only: its session was stored before the crash.
+        db.settle_claimed_openers(CHANNEL, |opener| {
+            assert_eq!(opener.identity_id, id);
+            Ok(opener.record_id == [2u8; 16])
+        })
+        .unwrap();
+
+        // The first opener can be accepted on the next pass.
+        assert_eq!(
+            db.claim_opener(&never_stored, id, 1, CHANNEL, &[1u8; 16]).unwrap(),
+            OpenerClaim::Claimed
+        );
+        // The second is done: its session is never derived again.
+        assert_eq!(
+            db.claim_opener(&stored, id, 1, CHANNEL, &[2u8; 16]).unwrap(),
+            OpenerClaim::Done
+        );
+        // Another channel's claim waits for its own file.
+        assert_eq!(
+            db.claim_opener(&elsewhere, id, 1, "another", &[3u8; 16]).unwrap(),
+            OpenerClaim::Pending
         );
     }
 
