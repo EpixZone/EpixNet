@@ -552,9 +552,36 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
     }
     // The inspections read files; decide at the time the decision is made.
     let now = now_unix().unwrap_or(now);
+    admit_due(service, app, &due, &facts, now, &mut hints, #[cfg(mobile_evx)] task).await;
+    // A job that became due during this tick was absent from `due`. Search
+    // from that original cutoff so it produces an immediate wake instead of
+    // disappearing between the due and future queries at a second boundary.
+    match next_job_wake(&service.state, due_cutoff, now) {
+        Ok(Some(wake)) => hints.push(wake),
+        Ok(None) => {}
+        Err(error) => {
+            app.log("ERROR", format!("EVX scheduler: next due: {error}")).await;
+            hints.push(now + RETRY_INTERVAL);
+        }
+    }
+    hints.into_iter().min()
+}
+
+/// Plan from the inspected rows in due order. Mobile may have to probe
+/// several candidates before it can admit one into the available worker.
+async fn admit_due(
+    service: &Arc<EvxService>,
+    app: &Arc<AppState>,
+    due: &[JobRow],
+    facts: &HashMap<String, XiteFacts>,
+    now: u64,
+    hints: &mut Vec<u64>,
+    #[cfg(mobile_evx)] task: &mut TaskState,
+) {
+    let scheduler = &service.scheduler;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut rows: HashMap<(String, String), JobRow> = HashMap::new();
-    for due_row in &due {
+    for due_row in due {
         let Some(xite) = facts.get(&due_row.xite) else { continue };
         let Some(row) = xite.rows.iter().find(|row| row.job == due_row.job) else { continue };
         if !row.enabled || row.paused_reason.is_some() || row.next_due_unix.is_none_or(|at| at > now) {
@@ -581,21 +608,20 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
     for decision in decisions {
         match decision {
             Decision::Admit { xite, job } => {
-                if let Some(row) = rows.remove(&(xite, job)) {
-                    #[cfg(mobile_evx)]
-                    if scheduler.busy() >= BACKGROUND_WORKERS || !service.mobile.valid(task.epoch) {
-                        break;
-                    }
-                    #[cfg(mobile_evx)]
-                    if !service.connected(app, &row.xite, task.epoch, probe_budget).await {
-                        task.offline = true;
-                        hints.push(now_unix().unwrap_or(now) + 60);
-                        continue;
-                    }
-                    #[cfg(mobile_evx)]
-                    let now = now_unix().unwrap_or(now);
-                    admit(service, app, row, now, &mut hints, #[cfg(mobile_evx)] task.epoch).await;
+                let Some(row) = rows.remove(&(xite, job)) else { continue };
+                #[cfg(mobile_evx)]
+                if scheduler.busy() >= BACKGROUND_WORKERS || !service.mobile.valid(task.epoch) {
+                    break;
                 }
+                #[cfg(mobile_evx)]
+                if !service.connected(app, &row.xite, task.epoch, probe_budget).await {
+                    task.offline = true;
+                    hints.push(now_unix().unwrap_or(now) + 60);
+                    continue;
+                }
+                #[cfg(mobile_evx)]
+                let now = now_unix().unwrap_or(now);
+                admit(service, app, row, now, hints, #[cfg(mobile_evx)] task.epoch).await;
             }
             Decision::Wait { reason: WaitReason::DailyBudget, .. } => {
                 hints.push((now / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY);
@@ -607,18 +633,6 @@ async fn tick(service: &Arc<EvxService>, app: &Arc<AppState>, now: u64, task: &m
             Decision::Wait { .. } => {}
         }
     }
-    // A job that became due during this tick was absent from `due`. Search
-    // from that original cutoff so it produces an immediate wake instead of
-    // disappearing between the due and future queries at a second boundary.
-    match next_job_wake(&service.state, due_cutoff, now) {
-        Ok(Some(wake)) => hints.push(wake),
-        Ok(None) => {}
-        Err(error) => {
-            app.log("ERROR", format!("EVX scheduler: next due: {error}")).await;
-            hints.push(now + RETRY_INTERVAL);
-        }
-    }
-    hints.into_iter().min()
 }
 
 fn next_job_wake(state: &DurableState, due_cutoff: u64, now: u64) -> evx_state::Result<Option<u64>> {

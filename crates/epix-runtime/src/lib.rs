@@ -1167,6 +1167,17 @@ impl PendingUpdates {
         let request = self.requests.remove(&address)?;
         Some((address, request))
     }
+
+    /// A mobile sweep may satisfy a normal request for the same registration.
+    /// Keep requests made after the xite was removed and added again.
+    fn coalesce(&mut self, address: &str, generation: u64) -> bool {
+        if self.requests.get(address).is_none_or(|request| request.generation != generation) {
+            return false;
+        }
+        self.requests.remove(address);
+        self.order.retain(|key| key != address);
+        true
+    }
 }
 
 /// Clear the UI phase even if a pass panics, is aborted at shutdown, or becomes
@@ -1248,6 +1259,24 @@ async fn update_xite(
     })
 }
 
+async fn resync_maintenance(
+    state: Arc<AppState>,
+    tor_always: bool,
+    shutdown: Arc<Notify>,
+    mut backoff: HashMap<(String, String), edx::VolunteerBackoff>,
+) -> HashMap<(String, String), edx::VolunteerBackoff> {
+    if await_tor_routed(&state, tor_always, &shutdown).await {
+        state.retry_pending_updates().await;
+        state.reverify_incomplete_indexes().await;
+        let freed = state.enforce_optional_limit().await;
+        if freed > 0 {
+            state.log("INFO", format!("Optional-file cleanup freed {freed} bytes")).await;
+        }
+        edx::volunteer_sweep(&state, &mut backoff).await;
+    }
+    backoff
+}
+
 /// Process startup/readiness/peer wakes and the periodic fallback through one
 /// coordinator. JoinSet owns every active task, so dropping or shutting down
 /// this loop cancels its work instead of leaving detached scans behind.
@@ -1293,14 +1322,8 @@ async fn resync_loop(
                     }
                     continue;
                 }
-                // Coalesce a matching normal update without giving this
-                // temporary OS request ownership of its cancellation.
-                let shared = owned && pending.requests.get(&address)
-                    .is_some_and(|p| p.generation == request.generation);
-                if shared {
-                    pending.requests.remove(&address);
-                    pending.order.retain(|key| *key != address);
-                }
+                // The OS may cancel the sweep, but not a shared update.
+                let shared = owned && pending.coalesce(&address, request.generation);
                 active.insert(address.clone());
                 let handle = jobs.spawn(update_xite(
                     state.clone(), address.clone(), request, owned, tor_always, shutdown.clone(),
@@ -1312,21 +1335,9 @@ async fn resync_loop(
             }
             if maintenance_due && maintenance.is_empty() {
                 maintenance_due = false;
-                let state = state.clone();
-                let shutdown = shutdown.clone();
-                let mut backoff = std::mem::take(&mut volunteer_backoff);
-                maintenance.spawn(async move {
-                    if await_tor_routed(&state, tor_always, &shutdown).await {
-                        state.retry_pending_updates().await;
-                        state.reverify_incomplete_indexes().await;
-                        let freed = state.enforce_optional_limit().await;
-                        if freed > 0 {
-                            state.log("INFO", format!("Optional-file cleanup freed {freed} bytes")).await;
-                        }
-                        crate::edx::volunteer_sweep(&state, &mut backoff).await;
-                    }
-                    backoff
-                });
+                maintenance.spawn(resync_maintenance(
+                    state.clone(), tor_always, shutdown.clone(), std::mem::take(&mut volunteer_backoff),
+                ));
             }
         }
         tokio::select! {
@@ -1385,6 +1396,24 @@ async fn resync_loop(
 mod update_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn mobile_sweep_coalesces_only_the_matching_registration() {
+        let mut queue = PendingUpdates::default();
+        let active = HashSet::new();
+        queue.add("shared".into(), 1, true, &active);
+        queue.add("readded".into(), 3, false, &active);
+        queue.add("waiting".into(), 2, true, &active);
+
+        assert!(!queue.coalesce("readded", 2));
+        assert!(queue.coalesce("shared", 1));
+        assert!(!queue.coalesce("shared", 1));
+        let (address, request) = queue.next(&active).unwrap();
+        assert_eq!(address, "readded");
+        assert_eq!(request.generation, 3);
+        assert_eq!(queue.next(&active).unwrap().0, "waiting");
+        assert!(queue.next(&active).is_none());
+    }
 
     #[test]
     fn pending_updates_keep_one_followup_and_replace_old_registration_policy() {

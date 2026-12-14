@@ -327,9 +327,17 @@ pub fn ui_port(value: &serde_json::Value) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
+/// Zero is the explicit off switch. Invalid persisted values also fail closed.
+pub fn mobile_sync_minutes(value: &serde_json::Value) -> Option<u64> {
+    let minutes = value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())?;
+    (minutes <= 10080).then_some(minutes)
+}
+
+pub const SYNC_INTERVAL_ERROR: &str = "Enter a whole number from 0 to 10080 minutes. Use 0 to turn off background sync.";
+
 #[cfg(test)]
 mod tests {
-    use super::CONFIG_SCHEMA;
+    use super::{mobile_sync_minutes, CONFIG_SCHEMA};
 
     /// The Config page's advertised bootstrap defaults must be EXACTLY the
     /// built-in list the node falls back to, or a user who never touches the
@@ -359,24 +367,15 @@ mod tests {
             epix_chain::DEFAULT_BOOTSTRAP_QUORUM
         );
     }
-}
 
-/// Zero is the explicit off switch. Invalid persisted values also fail closed.
-pub fn mobile_sync_minutes(value: &serde_json::Value) -> Option<u64> {
-    let minutes = value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())?;
-    (minutes <= 10080).then_some(minutes)
-}
-
-pub const SYNC_INTERVAL_ERROR: &str = "Enter a whole number from 0 to 10080 minutes. Use 0 to turn off background sync.";
-
-#[cfg(test)]
-#[test]
-fn sync_minutes_accept_form_and_json_values() {
-    use serde_json::json;
-    for (value, expected) in [(json!("0"), 0), (json!(1), 1), (json!(" 10080 "), 10080)] {
-        assert_eq!(mobile_sync_minutes(&value), Some(expected));
-    }
-    for value in [json!(-1), json!(""), json!(true), json!("1.5"), json!(10081), json!(u64::MAX)] {
-        assert_eq!(mobile_sync_minutes(&value), None);
+    #[test]
+    fn sync_minutes_accept_form_and_json_values() {
+        use serde_json::json;
+        for (value, expected) in [(json!("0"), 0), (json!(1), 1), (json!(" 10080 "), 10080)] {
+            assert_eq!(mobile_sync_minutes(&value), Some(expected));
+        }
+        for value in [json!(-1), json!(""), json!(true), json!("1.5"), json!(10081), json!(u64::MAX)] {
+            assert_eq!(mobile_sync_minutes(&value), None);
+        }
     }
 }

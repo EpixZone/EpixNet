@@ -9,6 +9,7 @@ use evx_activation::{
 use evx_api::{Denied, Grant, Limits, Request, Response, RunResult, Status, MAX_ENTRIES, MAX_FILE};
 use evx_workspace::{Dir, Kind, Lease};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -54,7 +55,7 @@ pub(crate) fn prepare(
         .map_err(|e| e.to_string())?;
     let name = path
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(OsStr::to_str)
         .ok_or("missing workspace name")?;
     if allocate {
         parent.create_private_dir(name).map_err(|e| e.to_string())?;
@@ -97,6 +98,28 @@ fn load(dir: &Dir) -> Result<Files, Denied> {
 
 fn bytes(files: &Files) -> u64 {
     files.values().map(|s| s.len() as u64).sum()
+}
+
+fn write_file(
+    files: &mut Files,
+    path: String,
+    text: String,
+    committed_bytes: u64,
+    storage_bytes: u64,
+) -> Response {
+    let size = text.len();
+    let previous = files.get(&path);
+    if (files.len() == MAX_ENTRIES && previous.is_none())
+        || committed_bytes + bytes(files) - previous.map_or(0, |s| s.len() as u64) + size as u64
+            > storage_bytes
+    {
+        return Response::error("workspace quota");
+    }
+    files.insert(path, text);
+    Response::Write {
+        ok: true,
+        bytes: size,
+    }
 }
 
 pub(crate) fn usage(dir: &Dir) -> Option<(u64, usize)> {
@@ -235,22 +258,15 @@ pub(crate) fn activate(
                     None => Response::error("file unavailable"),
                 },
                 Request::WorkspaceWrite { path, text } => {
-                    let size = text.len();
-                    if (files.len() == MAX_ENTRIES && !files.contains_key(&path))
-                        || committed_bytes + bytes(&files)
-                            - files.get(&path).map_or(0, |s| s.len() as u64)
-                            + size as u64
-                            > limits.storage_bytes
-                    {
-                        Response::error("workspace quota")
-                    } else {
-                        files.insert(path, text);
-                        dirty = true;
-                        Response::Write {
-                            ok: true,
-                            bytes: size,
-                        }
-                    }
+                    let response = write_file(
+                        &mut files,
+                        path,
+                        text,
+                        committed_bytes,
+                        limits.storage_bytes,
+                    );
+                    dirty |= response.is_ok();
+                    response
                 }
             })
         });
