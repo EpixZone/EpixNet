@@ -17,6 +17,7 @@ getrandom = "0.4"
 base64 = "0.23"
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
+zeroize = "1"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

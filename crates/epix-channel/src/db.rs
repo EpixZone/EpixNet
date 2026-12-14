@@ -352,7 +352,7 @@ fn outbound_dependency_keys(commit: &OutboundCommit) -> Result<std::collections:
     Ok(keys)
 }
 
-fn prepare_channel_db_path(path: &std::path::Path) -> Result<()> {
+pub(crate) fn prepare_channel_db_path(path: &std::path::Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
         #[cfg(unix)]
@@ -366,7 +366,7 @@ fn prepare_channel_db_path(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn harden_channel_db_files(path: &std::path::Path) -> Result<()> {
+pub(crate) fn harden_channel_db_files(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_os_string();
@@ -381,7 +381,7 @@ fn harden_channel_db_files(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn harden_channel_db_files(_path: &std::path::Path) -> Result<()> {
+pub(crate) fn harden_channel_db_files(_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 

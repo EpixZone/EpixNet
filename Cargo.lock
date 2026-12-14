@@ -2655,6 +2655,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
