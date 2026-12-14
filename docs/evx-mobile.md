@@ -206,7 +206,7 @@ on devices separately.
 
 The opt-in `mobile_sync_lab` integration test runs the same node sweep on
 a host. Use a dedicated EpixChain devnet with two linked test identities,
-a channel hub and peered EpixNet clients. Verify both bundles, send and
+the directory xite, a signed mail xite and peered EpixNet clients. Verify both bundles, send and
 read a control message, then shut down the recipient. Use a disposable
 copy of its data root, with all chain endpoints and peers set to the lab.
 The commands below provision a one-minute interval and a mail grant in

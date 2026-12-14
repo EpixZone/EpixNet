@@ -1,144 +1,110 @@
-# Multi-device channel delivery
+# One name on several devices
 
-**Status: landed** (node + site). A channel name (`mud.epix`) can have more than
-one **linked identity/device**, and a message sent to that name reaches *every*
-active device, so the recipient can read and reply on whichever one they use —
-the send seals a per-device slot for every device into ONE fixed-width record
-(see [`channel-count-privacy.md`](channel-count-privacy.md)), and the receiver's
-anti-spoof accepts a message sealed from **any** of the sender's linked keys.
+A name such as `mud.epix` can have more than one linked device. Mail sent to
+the name reaches every active device, and a reply written on one device shows
+up on the others. This page says how. The overview is
+[`channels.md`](channels.md); the protocol is
+[`channel-crypto-spec.md`](channel-crypto-spec.md).
 
-This closes the "adding a linked identity is cosmetic" half of the xID audit:
-before this, a name had exactly one channel identity (IK derived from a single
-node seed), a second device would clobber the first's `data.json`, and a send
-resolved only that one bundle.
+A **device** here is one node with its own seed and its own linked address.
+Two computers that run copies of one seed are not two devices; that case is
+"One identity on two computers" in `channels.md`.
 
 ## The model
 
-- **Each device publishes its own authenticated v3 bundle.** A device's channel identity key (IK)
-  is derived from *its own* node seed (`derive_consumer_seed("channel", auth)`),
-  so two devices already have distinct IKs. The bundle carries its cert-aware
-  linked address as `auth` plus `auth_sig`, a domain-separated signature by that
-  linked key over the full `(v, xid, auth, ik, spk, spk_idx)` tuple. Unsigned v2
-  bundles are rejected. Devices write to distinct files below.
-- **Send reaches every device — in ONE record.** `channelSend` resolves every
-  published bundle for each recipient name (grouped, active-filtered, deduped) and
-  packs them all into a single fixed-width **multi-slot** record via `send_multi`.
-  (The first cut sealed one record *per device*, which leaked the recipient's
-  device count to a peer counting the burst; that is now closed — see
-  [`channel-count-privacy.md`](channel-count-privacy.md).) The sender's own copy is
-  still recorded exactly once.
-- **Receive already handles multiplicity.** The indexer trial-decrypts against
-  every local identity, so a device opens its own leg with no change.
+- **Each device publishes its own bundle.** A device's identity key comes from
+  its own seed, so two devices have different keys. The bundle (version 4)
+  names the device's linked address in `auth` and is signed by it.
+- **A send reaches every device in one record.** `channelSend` reads every
+  published bundle of each recipient name, drops the ones the chain no longer
+  lists as active, and seals one slot per device into one record of 8 slots.
+  The record has the same size and shape whatever number of devices it reaches
+  (see [`channel-count-privacy.md`](channel-count-privacy.md)).
+- **Receiving needs nothing extra.** A node tries each record against every
+  identity it holds, so a device opens its own slot.
 
-## Sent Mail and older replies
+## Where the bundles are
 
-Mail stores an outgoing reply on its originating device and delivers encrypted
-sent copies to the sender's other verified active devices. The conversation's
-member list stays the same. A sibling displays the reply in the original
-conversation and in Sent, using its original timestamp. These copies do not
-raise an unread badge or a new-message notification.
+Bundles are in the directory xite, in the name's folder
+`data/users/<name>.epix/`:
 
-After a device links or upgrades, an online node that still holds original
-outgoing mail checks the active sibling's published bundle and queues missing
-copies in small batches. Each copy goes through the normal pool outbox with the
-current pool epoch and carries its original send time inside the encrypted
-body. The sending node records which copies it has queued for each device and
-resumes after a restart. The receiving node can catch up while those records
-are retained in the pool. A private message ID keeps retried copies from
-appearing twice. Only locally authored rows are eligible for this transfer.
+- `data.json` is the first device's bundle.
+- `data-<auth>.json` is the bundle of each further device, where `<auth>` is
+  its linked address.
 
-Both devices need a node version supporting sent copies. Historical recovery
-requires the original sending device to come online with the message still in
-its private channel index. Older channel rows store membership on the thread,
-so recovery uses the thread's saved members. The existing `channelMigrateLegacy`
-command can import retained files from the earlier `messages.json` format locally.
+A device takes `data.json` when it is free or already its own, and its
+`data-<auth>.json` only when another device holds `data.json`. A second device
+so never overwrites the first. The node chooses the file
+(`epix-plugins::channel_setup`) and checks again later that its file is still
+there, so two devices that publish for the first time at the same moment both
+end up published.
 
-## Bundle storage (cutover-safe)
+A reader takes both kinds of file, requires a valid signature, requires that a
+`data-<auth>.json` was signed by that `auth`, and requires that the folder
+belongs to the name in the bundle. When two files carry the same identity key,
+the one with the higher `pk_idx` is used.
 
-User directories are **name-keyed by cert** (`data/users/<name>.epix/`, cert
-authority `xid.epix`), and the site's `permission_rules` historically allowed a
-single `data.json`. Multi-device needs more than one bundle per name without two
-devices clobbering each other:
+## Revocation is per device
 
-- `permission_rules.files_allowed` now allows `data.json` **and**
-  `data-<auth>.json` (regex `data\.json|data-[0-9a-z]+\.json`; `epix1…` addresses
-  are bech32, so this is filesystem- and regex-safe). Updated in both
-  `data/users/content.json` and `data-default/users/content-default.json`
-  (owner-signed — takes effect when the site is re-signed, same step as the
-  cutover runbook).
-- **Slot selection** (node-side, `epix-plugins::channel_setup`; the Mail client
-  used to do this in `Channel.js publishKeyBundle`): a device takes the primary
-  `data.json` slot when it is free or already **its own**, and its per-device
-  `data-<auth>.json` slot only when a *different* device already holds the
-  primary. So single-device users stay on `data.json` — readable even by nodes
-  that only look at `data.json` — and a second device never overwrites the first.
-  The setup worker re-checks every 30 s that its slot is still committed, so a
-  race between two devices' first publishes heals on the next pass.
-- The node reads **both** `data.json` and every `data-<auth>.json`, requires a
-  valid v3 `auth_sig`, binds a secondary filename to that authenticated `auth`,
-  groups by the cert-gated directory name, and **dedups by IK keeping
-  the freshest `spk_idx`** — so a legacy `data.json` left beside a device file
-  cannot downgrade a valid device tuple.
+- A name with no active linked address at all loses every bundle.
+- When the chain lists the name's active addresses, a bundle whose `auth` is
+  not among them is dropped. The node remembers that exact device as revoked
+  (in `private/channels/identity.db`), so a later chain outage or a restart
+  does not bring it back while the name's other devices stay usable.
 
-## Revocation is per-device
+While the chain cannot be reached and the node has seen no revocation, bundles
+stay usable.
 
-`load_published_bundles` applies revocation at two granularities. Unknown chain
-status remains fail-open only until this node has observed a finalized
-revocation:
+## Who sent it: match, or wait
 
-- **name-level observation**: a name with no active linked identity drops every
-  currently known bundle/session tuple. It does not permanently block a future
-  newly linked auth/IK;
-- **per-device**: when the chain returns a **non-empty** active-address set
-  (`xid_active_addrs`), a bundle whose own `auth` is positively absent from it is
-  dropped. The exact `(xid, auth/IK)` tombstone is durable, so a later resolver
-  outage or restart cannot reopen it while a sibling/new device remains usable.
+A thread opener proves the sender's identity key. The body names the sender.
+The node looks up every bundle published for that name and accepts the message
+when one of them carries that key. When none does, there are two possible
+reasons that the node cannot tell apart at that moment:
 
-## Anti-spoof: match, or DEFER (never mis-attribute)
+1. a forgery, or
+2. a real message from a device whose bundle has not arrived here yet.
 
-The sealed-sender first-contact check (`open_first_contact`) resolves *all* of a
-claimed sender's published device bundles and trusts the message iff the
-transcript-bound `ik_a` equals **one** of them. If none match, the record is
-**deferred** (returned `NoMatch`, left *unprocessed*) rather than dropped
-for-good — because "no match" now has two causes that can't be told apart from
-the transcript alone:
+So the record gets no mark and is tried again later. A real message appears
+once the bundle arrives. A forgery never matches and is never shown.
 
-1. a **forgery** (the `ik_a` isn't any of the sender's keys), or
-2. a **genuine message from a device whose bundle hasn't synced here yet**.
+## Sent mail on the other devices
 
-Deferring makes case (2) index correctly once that device's bundle arrives, while
-case (1) is simply re-probed (a bounded, PoW-gated cost) and — since its IK never
-matches — can never be indexed. This is the one behavior change to the previous
-"non-matching bundle → mark processed, drop" rule; the change is required for
-multi-device correctness and does not weaken spoof protection (a forgery is still
-never trusted).
+A reply is stored on the device that wrote it. The send also carries a slot
+for each other active device of the sender's own name, marked as a sent copy.
+A sibling accepts a sent copy only from an active device of its own name. It
+shows the reply in the original conversation and in Sent, with the original
+time, as read, and without a notification.
 
-A first-contact **sent copy** (a keyslot carrying the sibling sent-copy marker)
-is the exception: it is retried on a backoff loop that rescans the whole pool,
-so it earns that only when its `ik_a` is a published bundle of the node's own
-xID that is still awaiting chain confirmation. A sent copy sealed under a key no
-own bundle carries is anyone's forgery and is left unprocessed like case (1).
+After a device is linked, a node that still holds the original outgoing mail
+queues the copies that the new sibling lacks, in small batches. Each copy goes
+through the normal outbox into the current week of the pool and carries its
+original send time inside the encrypted body. The sending node records which
+copies it queued for each device and continues after a restart. A private
+message id keeps a copy that was sent twice from appearing twice. Only mail
+that was written on that node is copied.
 
-## Residual / not done
+Older mail reaches a new device only while the device that wrote it comes
+online and still has it.
 
-- **Shared-directory write convergence.** Two active devices both write into the
-  same `data/users/<name>/` and its per-user `content.json` is single-signer, so
-  a simultaneous first-publish from two devices can race (last signer wins until
-  the other republishes; self-heals). Rare (device-adds), bounded, and documented
-  here. The robust upgrade is a per-user **signed-CRDT merge file** of device
-  bundles (union semantics, each device signs its own entry) — deferred; the node
-  read/fan-out path is already agnostic to how the bundles are stored.
-- **Read/unread state is per-device** (private index per node), as with the base
-  design.
+## Limits
+
+- **Two devices, one folder.** Both devices write into the same folder of the
+  directory, and that folder's `content.json` has one signer at a time. When
+  two devices publish at the same moment, the later signature wins until the
+  other publishes again, which it does on its next check.
+- **Read and unread** are kept per device.
+- **More than 8 devices and recipients** in one send take more than one
+  record; see `channel-count-privacy.md`.
 
 ## Tests
 
-- `epix-channel/tests/indexer.rs::multi_device_sender_any_linked_key_accepted` —
-  a send from device 2 is accepted when both device bundles are known; a node
-  that has only device 1's bundle **defers** (no thread, no mis-attribution) and
-  then indexes the same record once device 2's bundle syncs.
-- `epix-pairwise-engine::keys` rejects unsigned v2, swapped `auth`, malformed,
-  and noncanonical v3 signatures.
-- `epix-plugins` `multi_device_tests` covers per-device filtering, global IK
-  conflicts across the fixed-slot boundary, duplicate recipients, and filename
-  binding to authenticated `auth`.
+- `crates/epix-channel/tests/indexer.rs`:
+  `one_record_reaches_several_devices_and_names`,
+  `an_opener_waits_for_its_senders_bundle`,
+  `a_name_in_the_body_is_not_believed_without_its_key`.
+- `crates/epix-plugins/src/channel.rs`, `multi_device_tests`: filtering per
+  device, the same identity key in two files, and binding a file name to its
+  signer.
+- `crates/epix-plugins/tests/linked_mail_history.rs`: copies of earlier sent
+  mail reach a newly linked device.
