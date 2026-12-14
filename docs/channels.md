@@ -203,6 +203,42 @@ below them is not asked for, accepted, served or read, and the node logs a
 warning. `channelSessionInfo.channel_state` is then `below_floor`, with the
 reason. The floors also apply to the old record class.
 
+## How long a node keeps the pool
+
+The default is forever. The node's user may choose a shorter time on Epix
+Mail's Settings page: 10 years, 5 years, 1 year, 6 months, 3 months or 1
+month (523, 262, 54, 28, 15 or 6 weeks: the days divided by 7, rounded up,
+plus one, because a week can be 7 days old when it starts to count). A xite's
+owner can also set `retention_weeks` in the pool rule. The shorter of the two
+applies.
+
+A week older than that is removed from disk at the next sweep, and from then
+on the node does not ask for it, accept it, serve it or read it. A node keeps
+at least the weeks its rate-limit check still needs.
+
+- The choice affects this node's copy only. Mail for a recipient who is
+  offline is there as long as some other node keeps it.
+- The inbox is not touched: mail that was opened stays in the private files.
+- A computer that was off for longer than its own choice misses the mail sent
+  in the gap, and cannot open a conversation whose first message it never saw.
+
+`channelSetRetention([choice])` with `forever`, `10y`, `5y`, `1y`, `6m`, `3m`
+or `1m` sets it, from Mail's page or an admin session. `channelSessionInfo`
+reports it as `retention`, and the xite's settings hold
+`pool_retention_weeks`.
+
+## Backups
+
+- The private files of channels are in no backup component: mail keys, open
+  conversations and the inbox stay on the computer.
+- The xites component leaves out every pool folder. The node fetches the
+  pool again from other nodes. An archive made by an earlier release still
+  contains pool data; the node removes it again when it starts.
+- A restored identity makes new mail keys. A message that started a
+  conversation and was not opened on the old computer cannot be opened on the
+  new one. The restore page says so, and tells the user to link a new device
+  to the xID when the old computer is still in use.
+
 ## Limits to know
 
 - A name can be written to only when it has a bundle of the current format.

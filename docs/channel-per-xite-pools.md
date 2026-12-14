@@ -1752,6 +1752,17 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   3 times, with a growing delay, when it sees that a sibling's bundle in its
   copy is one no sender can use.
 
+- **Retention (7).** The floor is applied where a rule is loaded: the rule's
+  first week is raised to the later of the owner's floor and the user's, so
+  every path that reads the first week from the rule honours it. The table of
+  five paths in section 7 is met by that one change. The prune removes whole
+  week folders at the start of every sweep, with or without peers. The rule
+  cache is emptied when the week changes.
+- **Backups (10, 14.6, 14.8).** The xites component leaves out the pool
+  folders a xite's root declares, read from the file on disk. A restore does
+  not filter pool data out of an older archive; the node removes it when it
+  starts.
+
 ### 15.2 Not built yet
 
 - The pending table for a conversation opener whose sender's bundle has not
@@ -1761,7 +1772,6 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   file.
 - A view of `unclaimed.db` and of `below_floor` in the dashboard (8, 6.7).
 - A new prekey generation when a lost channel file is replaced (14.6).
-- Retention choices (7), the backup component that leaves out pool folders
-  (10), and the scanner changes of 14.7 (no send lock during a scan, shard
-  streaming).
+- The scanner changes of 14.7 (no send lock during a scan, shard streaming).
+- A backup component for the inbox (14.9).
 

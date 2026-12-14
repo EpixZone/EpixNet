@@ -1,7 +1,7 @@
 # RLN membership from the xID roster
 
 A pool that sets `rln_required` admits a record only with an RLN proof
-against its membership roster. The roster used to be a list the hub owner
+against its membership roster. The roster used to be a list the xite owner
 signs into the descriptor (`rln_roster`). A pool can now take it from the
 chain instead:
 
@@ -57,6 +57,6 @@ the operator may ask.
 
 The gate build scans every retained record of the active epochs and fails
 closed on one without an RLN proof ("invalid active RLN record ...:
-MissingRlnProof"). A hub that turns `rln_required` on for a pool that already
+MissingRlnProof"). A xite that turns `rln_required` on for a pool that already
 holds PoW-only records of the active epochs must start a new pool `dir` (or
 move `since_week` past them) in the same signed change.

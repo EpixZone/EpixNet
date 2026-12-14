@@ -258,14 +258,52 @@ pub fn rln_oldest_active_epoch(current_epoch: i64) -> i64 {
         .max(0)
 }
 
-fn retention_keep_from_for_rule(rule: &PoolRule, current_epoch: i64) -> Option<i64> {
+/// The oldest week of a pool this node keeps: the later of the owner's floor
+/// and the floor of the node's user (`local_weeks`), but never inside the
+/// window the RLN gate still needs.
+fn retention_keep_from_for_rule(
+    rule: &PoolRule,
+    local_weeks: Option<i64>,
+    current_epoch: i64,
+) -> Option<i64> {
     let current_week = pool::week_of(current_epoch);
-    let configured = pool::retention_keep_from(rule, current_week)?;
+    let configured = pool::effective_keep_from(rule, local_weeks, current_week)?;
     if rule.rln_required {
         Some(configured.min(pool::week_of(rln_oldest_active_epoch(current_epoch))))
     } else {
         Some(configured)
     }
+}
+
+/// `root/dir` when `dir` names a folder below `root` and nothing else: every
+/// part of it is a plain name.
+fn pool_folder(root: &std::path::Path, dir: &str) -> Option<std::path::PathBuf> {
+    let relative = std::path::Path::new(dir);
+    let plain = relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    (plain && relative.components().next().is_some()).then(|| root.join(relative))
+}
+
+/// The `w<week>` folders of a pool folder whose week is before `first_week`.
+/// Only a folder with the exact name a shard path uses counts.
+pub fn pool_weeks_before(dir: &std::path::Path, first_week: i64) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix('w'))
+                .and_then(|week| week.parse::<i64>().ok().filter(|n| n.to_string() == week))
+                .is_some_and(|week| week < first_week)
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 #[derive(Default)]
@@ -840,11 +878,21 @@ impl AppState {
     // --- descriptors ------------------------------------------------------
 
     /// The pool rules for a xite (parsed from its root content.json), cached.
+    /// Each rule starts at the week this node keeps the pool from (see
+    /// [`Self::declared_pool_rules`]).
     pub async fn pool_rules_for(&self, address: &str) -> Vec<PoolRule> {
+        // The retention floor moves with the week: rules cached in an earlier
+        // week are read again.
+        let week = pool::week_of(pool::epoch_now(now_ms()));
+        if self.pool_rules_week.swap(week, std::sync::atomic::Ordering::AcqRel) != week {
+            self.pool_rules.write().await.clear();
+        }
         if let Some(rules) = self.pool_rules.read().await.get(address) {
             return rules.clone();
         }
-        let rules = self.declared_pool_rules(self.content(address).await.as_ref(), address);
+        let local_weeks = self.pool_retention_weeks(address).await;
+        let rules =
+            self.declared_pool_rules(self.content(address).await.as_ref(), address, local_weeks);
         self.pool_rules.write().await.insert(address.to_string(), rules.clone());
         if !self.pool_is_retired(address) {
             if let Some(why) = self.pool_floor_refusal(address).await {
@@ -857,17 +905,51 @@ impl AppState {
 
     /// The pool rules a root declares that this node carries: none when the
     /// node has retired the xite's pool, and no rule below the node's floors.
-    fn declared_pool_rules(&self, content: Option<&Value>, address: &str) -> Vec<PoolRule> {
+    ///
+    /// A rule the node carries starts at the oldest week the node keeps: its
+    /// `since_week` is raised to the retention floor (the owner's
+    /// `retention_weeks` and `local_weeks`, the choice of the node's user).
+    /// Every path reads the first week from the rule, so a week before the
+    /// floor is not asked for, accepted, served or read, and the prune
+    /// removes it.
+    fn declared_pool_rules(
+        &self,
+        content: Option<&Value>,
+        address: &str,
+        local_weeks: Option<i64>,
+    ) -> Vec<PoolRule> {
         if self.pool_is_retired(address) {
             return Vec::new();
         }
         let floors = self.pool_floors();
+        let current_epoch = pool::epoch_now(now_ms());
         content
             .map(pool::pool_rules_of)
             .unwrap_or_default()
             .into_iter()
             .filter(|rule| floors.as_ref().and_then(|floors| floors.refusal(rule)).is_none())
+            .map(|mut rule| {
+                if let Some(keep_from) =
+                    retention_keep_from_for_rule(&rule, local_weeks, current_epoch)
+                {
+                    rule.since_week = rule.since_week.max(keep_from);
+                }
+                rule
+            })
             .collect()
+    }
+
+    /// Set how many weeks of the pool of `address` this node keeps (`None`
+    /// for everything), and remove the weeks that are older at once.
+    pub async fn set_pool_retention(
+        self: &Arc<Self>,
+        address: &str,
+        weeks: Option<i64>,
+    ) -> Result<(), String> {
+        self.store_pool_retention_weeks(address, weeks).await?;
+        self.refresh_pool_rules(address).await;
+        self.prune_expired_pool_shards(address).await;
+        Ok(())
     }
 
     fn pool_floors(&self) -> Option<pool::PoolFloors> {
@@ -942,7 +1024,8 @@ impl AppState {
 
     async fn refresh_pool_rules_locked(&self, address: &str) {
         let content = self.content(address).await;
-        let rules = self.declared_pool_rules(content.as_ref(), address);
+        let local_weeks = self.pool_retention_weeks(address).await;
+        let rules = self.declared_pool_rules(content.as_ref(), address, local_weeks);
 
         // The same root content owns the RLN roster and allowance. Rebuild the
         // candidate gate before publishing the candidate rules. The refresh
@@ -2015,6 +2098,9 @@ impl AppState {
     /// some peer served a shard this pass: the caller's evidence that the
     /// pool was actually synced, as opposed to asked into a void.
     pub async fn resync_pool_shards_for(self: &Arc<Self>, address: &str) -> bool {
+        // Reclaim disk first: removing the weeks this node no longer keeps
+        // needs no peer.
+        self.prune_expired_pool_shards(address).await;
         if !self.is_serving(address).await {
             return false;
         }
@@ -2033,9 +2119,6 @@ impl AppState {
         let mut pass = SweepPass::new(candidates);
         pass.sweep_paths(self, address, due, true).await;
         self.log_sweep_pass(address, total, &pass, skipped, started.elapsed()).await;
-
-        // Reclaim disk: drop shards past the owner-set retention window.
-        self.prune_expired_pool_shards(address).await;
         pass.served > 0
     }
 
@@ -2146,31 +2229,37 @@ impl AppState {
         }
     }
 
-    /// Delete pool shards older than the rule's retention window, set by the xite
-    /// owner in content.json (`retention_weeks`; absent or `0` = keep forever, so
-    /// this is a no-op then). Received messages live in each recipient's private
-    /// index, so pruning the SHARED pool never loses delivered mail — it only
-    /// reclaims disk. Also runs on the sweep tick.
+    /// Remove the week folders of each pool of `address` from before the
+    /// first week this node keeps: the rule's `since_week`, raised to the
+    /// retention floor (see [`Self::declared_pool_rules`]). Such a week is not
+    /// asked for, accepted, served or read any more, so it is not fetched
+    /// again. Received messages live in each recipient's private index, so
+    /// this never removes mail that was opened: it reclaims disk. Runs at the
+    /// start of every sweep tick, with or without peers.
     pub async fn prune_expired_pool_shards(self: &Arc<Self>, address: &str) {
-        let rules = self.pool_rules_for(address).await;
-        if rules.iter().all(|r| r.retention_weeks <= 0) {
-            return; // no rule sets retention -> keep everything
-        }
-        let Some(storage) = self.xite_storage(address).await else {
+        let Some(root) = self.xite_root(address).await else {
             return;
         };
-        let current_epoch = pool::epoch_now(now_ms());
-        let files = storage.list_files().unwrap_or_default();
-        for rule in &rules {
-            let Some(keep_from) = retention_keep_from_for_rule(rule, current_epoch) else {
+        for rule in self.pool_rules_for(address).await {
+            let Some(dir) = pool_folder(&root, &rule.dir) else {
                 continue;
             };
-            for path in &files {
-                if let Some((week, _sub)) = pool::parse_shard_path(rule, path) {
-                    if week < keep_from {
-                        let _ = storage.delete(path);
+            let first_week = rule.since_week;
+            let removed = tokio::task::spawn_blocking(move || {
+                let mut failed = Vec::new();
+                for week in pool_weeks_before(&dir, first_week) {
+                    if let Err(error) = std::fs::remove_dir_all(&week) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            failed.push(format!("could not remove {}: {error}", week.display()));
+                        }
                     }
                 }
+                failed
+            })
+            .await
+            .unwrap_or_default();
+            for error in removed {
+                self.log("WARNING", format!("pool: {error}")).await;
             }
         }
     }
@@ -2272,17 +2361,53 @@ mod tests {
     }
 
     #[test]
+    fn only_week_folders_before_the_first_week_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["w2956", "w2969", "w2970", "w2971", "notes", "w-old", "wx", "w02000", "w+12"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("w2000"), b"a file, not a week folder").unwrap();
+        let mut before: Vec<String> = pool_weeks_before(dir.path(), 2970)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        before.sort();
+        assert_eq!(before, ["w2956", "w2969"]);
+        assert!(pool_weeks_before(&dir.path().join("missing"), 2970).is_empty());
+        // A pool folder is a plain path below the xite's folder.
+        let root = std::path::Path::new("/data/xite");
+        assert_eq!(pool_folder(root, "pool"), Some(root.join("pool")));
+        assert_eq!(pool_folder(root, "a/pool"), Some(root.join("a/pool")));
+        for outside in ["", "..", "../other", "/etc", "pool/../.."] {
+            assert_eq!(pool_folder(root, outside), None, "{outside:?}");
+        }
+    }
+
+    #[test]
+    fn the_users_retention_moves_the_floor_but_not_into_the_rln_window() {
+        // Week 2 with an owner window of 1 week keeps from week 2. A user
+        // choice cannot go below what the RLN gate still needs.
+        let mut rule = retention_rule(false);
+        rule.retention_weeks = 0;
+        assert_eq!(retention_keep_from_for_rule(&rule, None, 14), None);
+        assert_eq!(retention_keep_from_for_rule(&rule, Some(1), 14), Some(2));
+        assert_eq!(retention_keep_from_for_rule(&rule, Some(2), 14), Some(1));
+        rule.rln_required = true;
+        assert_eq!(retention_keep_from_for_rule(&rule, Some(1), 14), Some(1));
+    }
+
+    #[test]
     fn rln_retention_keeps_every_week_touched_by_the_active_epoch_window() {
         assert_eq!(
-            retention_keep_from_for_rule(&retention_rule(false), 14),
+            retention_keep_from_for_rule(&retention_rule(false), None, 14),
             Some(2)
         );
         assert_eq!(
-            retention_keep_from_for_rule(&retention_rule(true), 14),
+            retention_keep_from_for_rule(&retention_rule(true), None, 14),
             Some(1)
         );
         assert_eq!(
-            retention_keep_from_for_rule(&retention_rule(true), 13),
+            retention_keep_from_for_rule(&retention_rule(true), None, 13),
             Some(0)
         );
     }

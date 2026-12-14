@@ -1925,6 +1925,7 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelSend),
             Arc::new(waiting::ChannelSendAgain),
             Arc::new(waiting::ChannelWaitingCancel),
+            Arc::new(ChannelSetRetention),
             Arc::new(ChannelThreads),
             Arc::new(ChannelSent),
             Arc::new(ChannelConversation),
@@ -2461,6 +2462,48 @@ pub(crate) async fn own_bundle_committed(
     own_committed_bundle(state, xite, engine, auth, dir).await.is_some()
 }
 
+/// The name of the retention choice in effect for the pool of `xite`. A
+/// stored value that is no choice (a settings file edited by hand) is
+/// reported as its number of weeks.
+async fn retention_choice(state: &Arc<AppState>, xite: &str) -> Value {
+    let weeks = state.pool_retention_weeks(xite).await;
+    match epix_content::pool::retention_choice_name(weeks) {
+        Some(name) => json!(name),
+        None => json!(weeks),
+    }
+}
+
+/// `channelSetRetention([choice])` - how long this node keeps the channel's
+/// pool of sealed records: `forever`, `10y`, `5y`, `1y`, `6m`, `3m` or `1m`.
+/// Older weeks are removed at once and are no longer asked for, accepted or
+/// served. It covers the pool only: the private inbox is not touched. The
+/// choice is this node's own and is stored with the xite's settings.
+struct ChannelSetRetention;
+#[async_trait]
+impl WsCommand for ChannelSetRetention {
+    fn name(&self) -> &'static str {
+        "channelSetRetention"
+    }
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let ms = channel_state(s).await?;
+        let choice = p
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v.get("retention").or(Some(v)))
+            .and_then(Value::as_str)
+            .ok_or("channelSetRetention: a retention choice is required")?;
+        let weeks = epix_content::pool::retention_choice_weeks(choice).ok_or_else(|| {
+            let known: Vec<&str> = epix_content::pool::RETENTION_CHOICES
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            format!("channelSetRetention: unknown choice {choice:?}; one of {}", known.join(", "))
+        })?;
+        s.state.set_pool_retention(&ms.xite, weeks).await?;
+        Ok(json!({ "ok": true, "retention": choice, "weeks": weeks }))
+    }
+}
+
 struct ChannelSessionInfo;
 #[async_trait]
 impl WsCommand for ChannelSessionInfo {
@@ -2496,6 +2539,9 @@ impl WsCommand for ChannelSessionInfo {
             "channel_state": channel_state,
             "reason": reason,
             "directory_ready": ms.directory_ready.load(std::sync::atomic::Ordering::Acquire),
+            // How long this node keeps the channel's pool: one of the
+            // retention choices (see `channelSetRetention`).
+            "retention": retention_choice(&s.state, &ms.xite).await,
             "identity": Value::Null,
             "identities": identities,
             // Flat legacy fields the current Mail client reads.

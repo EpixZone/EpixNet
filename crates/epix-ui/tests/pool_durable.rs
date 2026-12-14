@@ -966,3 +966,76 @@ async fn a_pool_below_the_node_floors_is_not_carried() {
     assert_eq!(state.pool_floor_refusal(XITE).await, None);
     assert!(state.is_pool_shard(XITE, &shard).await);
 }
+
+/// The node's user chooses to keep a pool for 6 weeks. A week before that is
+/// removed from disk and is no shard of the pool any more: the node refuses a
+/// push into it (so the pusher does not count it as stored), does not serve
+/// it and does not read it. A week inside the 6 weeks is untouched. The
+/// choice is a setting of the xite, and "forever" brings the older weeks
+/// back into the pool.
+#[tokio::test]
+async fn a_week_before_the_users_retention_is_not_kept() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let today = pool::epoch_now(now_ms());
+    let week = pool::week_of(today);
+    let shard = |week: i64| format!("pool/w{week}/00.json");
+    let push = |week: i64, marker: u8| {
+        let record = record_at(&key, marker, week * 7);
+        serde_json::to_vec(&v1_container(vec![record])).unwrap()
+    };
+
+    // With no choice made, a week from 10 weeks ago is part of the pool.
+    let old = week - 10;
+    let kept = week - 5;
+    for (target, marker) in [(old, 1), (kept, 2), (week, 3)] {
+        let pushed = push(target, marker);
+        state.apply_inbound_pool_update(XITE, &shard(target), &pushed).await.unwrap();
+    }
+    assert_eq!(state.pool_all_records(XITE).await.len(), 3);
+    assert_eq!(state.pool_retention_weeks(XITE).await, None);
+    assert!(root.join(shard(old)).exists());
+
+    state.set_pool_retention(XITE, Some(6)).await.unwrap();
+    assert!(!root.join(format!("pool/w{old}")).exists(), "the week folder is removed");
+    assert!(root.join(shard(kept)).exists(), "week 5 of 6 is kept");
+    assert!(root.join(shard(week)).exists());
+    // A path of a removed week is still under the pool folder, so it goes to
+    // the pool's own gates and not to the ordinary file paths.
+    assert!(state.is_pool_shard(XITE, &shard(old)).await);
+    // A push into the removed week is an error, and nothing is written.
+    let again = push(old, 4);
+    assert!(state.apply_inbound_pool_update(XITE, &shard(old), &again).await.is_err());
+    // 6 weeks are the current one and the 5 before it.
+    let edge = push(week - 6, 5);
+    assert!(state.apply_inbound_pool_update(XITE, &shard(week - 6), &edge).await.is_err());
+    assert!(!root.join(format!("pool/w{}", week - 6)).exists());
+    assert!(!root.join(format!("pool/w{old}")).exists(), "the week came back");
+    assert!(state.pool_shard_bytes_for_serve(XITE, &shard(old)).await.is_none());
+    assert!(state.pool_shard_bytes_for_serve(XITE, &shard(kept)).await.is_some());
+    assert_eq!(state.pool_all_records(XITE).await.len(), 2);
+    // A page of the xite can read the choice.
+    let info = state.xite_info(XITE).await;
+    assert_eq!(info["settings"]["pool_retention_weeks"], 6, "{}", info["settings"]);
+
+    // The choice survives a restart of the node.
+    let restarted = AppState::with_data_dir("pool-durable-test", home.path());
+    restarted.set_pool_floors(None).await;
+    restarted
+        .add_xite(
+            XITE,
+            XiteEntry { storage: XiteStorage::new(&root), content: Some(descriptor(1_000_000)) },
+        )
+        .await;
+    assert_eq!(restarted.pool_retention_weeks(XITE).await, Some(6));
+    assert!(restarted.apply_inbound_pool_update(XITE, &shard(old), &again).await.is_err());
+
+    // "Forever" again: the older week is part of the pool and is accepted.
+    state.set_pool_retention(XITE, None).await.unwrap();
+    assert_eq!(state.pool_retention_weeks(XITE).await, None);
+    state.apply_inbound_pool_update(XITE, &shard(old), &again).await.unwrap();
+    assert_eq!(state.pool_all_records(XITE).await.len(), 3);
+    assert!(state.set_pool_retention("epix1nosuchxite", Some(6)).await.is_err());
+}

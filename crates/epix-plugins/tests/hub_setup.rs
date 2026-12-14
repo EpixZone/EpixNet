@@ -190,13 +190,36 @@ async fn setup_end_to_end(
     // ignores it.
     assert!(threads.handle(&mail, &json!([{ "app": "mail" }])).await.is_ok());
 
+    // How long the node keeps Mail's pool is the user's choice, made on Mail's
+    // own page. It starts at "forever". Another xite cannot make it.
+    let retention = cmd("channelSetRetention");
+    let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
+    let info = info_cmd.handle(&mail_page, &json!([{}])).await.unwrap();
+    assert_eq!(info["retention"], "forever", "{info}");
+    let set = retention.handle(&mail_page, &json!(["3m"])).await.unwrap();
+    assert_eq!(set, json!({ "ok": true, "retention": "3m", "weeks": 15 }));
+    let info = info_cmd.handle(&mail_page, &json!([{}])).await.unwrap();
+    assert_eq!(info["retention"], "3m", "{info}");
+    assert_eq!(state.pool_retention_weeks(&mail_xite).await, Some(15));
+    assert_eq!(state.pool_retention_weeks(&directory).await, None, "only Mail's pool is set");
+    for bad in [json!(["2 weeks"]), json!([15]), json!([]), json!([""])] {
+        let err = retention.handle(&mail_page, &bad).await.unwrap_err();
+        assert!(err.contains("channelSetRetention"), "{bad}: {err}");
+    }
+    assert_eq!(state.pool_retention_weeks(&mail_xite).await, Some(15), "a refused choice changed it");
+    let err = retention.handle(&talk, &json!(["1m"])).await.unwrap_err();
+    assert!(err.contains("permission"), "{err}");
+    assert_eq!(state.pool_retention_weeks(&mail_xite).await, Some(15));
+    let set = retention.handle(&mail_page, &json!([{ "retention": "forever" }])).await.unwrap();
+    assert_eq!(set["weeks"], Value::Null, "{set}");
+    assert_eq!(info_cmd.handle(&mail_page, &json!([{}])).await.unwrap()["retention"], "forever");
+
     // Turning channels on or off is an operator action: a page without ADMIN
     // (Mail included) is refused at dispatch.
     let mut registry = CommandRegistry::empty();
     for c in ChannelPlugin.ws_commands() {
         registry.register(c);
     }
-    let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
     let err = registry
         .dispatch(&mail_page, "channelIdentitySetEnabled", &json!([bob, false]), 7)
         .await

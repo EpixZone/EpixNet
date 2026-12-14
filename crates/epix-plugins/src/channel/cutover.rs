@@ -290,48 +290,13 @@ async fn remove_kept_files(private: PathBuf) -> Result<(), String> {
     .map_err(|e| format!("removing the copy of the old private file failed: {e}"))?
 }
 
-/// Remove the weeks of the channel's pool from before its rule's
-/// `since_week`: the pool starts there, and nothing older is asked for,
+/// Remove the weeks of the channel's pool from before the first week this
+/// node keeps: the pool starts there, and nothing older is asked for,
 /// accepted or served. Epix Mail's folder holds such weeks from the time
-/// before the hub. Runs on every start, once the rule is known.
+/// before the hub. Runs on every start, once the rule is known; the sweep
+/// repeats it.
 pub(super) async fn remove_weeks_before_the_pool(state: &Arc<AppState>, ms: &ChannelState) {
-    let Some(root) = state.xite_root(&ms.xite).await else {
-        return;
-    };
-    for rule in state.pool_rules_for(&ms.xite).await {
-        let Some(dir) = folder_inside(&root, &rule.dir) else {
-            continue;
-        };
-        let since_week = rule.since_week;
-        let removed = tokio::task::spawn_blocking(move || stale_weeks(&dir, since_week))
-            .await
-            .unwrap_or_default();
-        for week in removed {
-            if let Err(error) = remove_dir(week).await {
-                state.log("WARNING", format!("channels: {error}")).await;
-            }
-        }
-    }
-}
-
-/// The `w<week>` folders of a pool folder whose week is before `since_week`.
-fn stale_weeks(dir: &Path, since_week: i64) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix('w'))
-                .and_then(|week| week.parse::<i64>().ok())
-                .is_some_and(|week| week < since_week)
-        })
-        .map(|entry| entry.path())
-        .collect()
+    state.prune_expired_pool_shards(&ms.xite).await;
 }
 
 #[cfg(test)]
@@ -370,21 +335,5 @@ mod tests {
         ] {
             assert_eq!(folder_inside(root, bad), None, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn only_weeks_before_the_pool_starts_are_stale() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["w2956", "w2969", "w2970", "w2971", "notes", "w-old", "wx"] {
-            std::fs::create_dir_all(dir.path().join(name)).unwrap();
-        }
-        std::fs::write(dir.path().join("w2000"), b"a file, not a week folder").unwrap();
-        let mut stale: Vec<String> = stale_weeks(dir.path(), 2970)
-            .iter()
-            .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
-            .collect();
-        stale.sort();
-        assert_eq!(stale, ["w2956", "w2969"]);
-        assert!(stale_weeks(&dir.path().join("missing"), 2970).is_empty());
     }
 }

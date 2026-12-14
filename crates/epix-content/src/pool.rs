@@ -367,6 +367,51 @@ pub fn retention_keep_from(rule: &PoolRule, cur_week: i64) -> Option<i64> {
     }
 }
 
+/// The choices a node's user has for how long the node keeps a pool, each
+/// with the weeks kept. `forever` keeps everything. Weeks are
+/// `ceil(days / 7) + 1`, because a week bucket can be up to 7 days old when it
+/// starts to count.
+pub const RETENTION_CHOICES: [(&str, Option<i64>); 7] = [
+    ("forever", None),
+    ("10y", Some(523)),
+    ("5y", Some(262)),
+    ("1y", Some(54)),
+    ("6m", Some(28)),
+    ("3m", Some(15)),
+    ("1m", Some(6)),
+];
+
+/// The weeks kept under the retention choice `name`: `Some(None)` for
+/// `forever`, `None` when there is no such choice.
+pub fn retention_choice_weeks(name: &str) -> Option<Option<i64>> {
+    RETENTION_CHOICES
+        .iter()
+        .find(|(choice, _)| *choice == name)
+        .map(|(_, weeks)| *weeks)
+}
+
+/// The name of the retention choice that keeps `weeks` weeks. A value that
+/// is no choice (a file edited by hand) has no name.
+pub fn retention_choice_name(weeks: Option<i64>) -> Option<&'static str> {
+    RETENTION_CHOICES
+        .iter()
+        .find(|(_, kept)| *kept == weeks)
+        .map(|(choice, _)| *choice)
+}
+
+/// The oldest week a node keeps of a pool: the later of the owner's floor
+/// (`retention_weeks` of the rule) and the floor of the node's user
+/// (`local_weeks`, the weeks kept). `None` when neither sets one. Weeks
+/// before it are not kept, asked for, accepted, served or read.
+pub fn effective_keep_from(rule: &PoolRule, local_weeks: Option<i64>, cur_week: i64) -> Option<i64> {
+    let owner = retention_keep_from(rule, cur_week);
+    let local = local_weeks.filter(|weeks| *weeks > 0).map(|weeks| cur_week - weeks + 1);
+    match (owner, local) {
+        (Some(owner), Some(local)) => Some(owner.max(local)),
+        (floor, None) | (None, floor) => floor,
+    }
+}
+
 /// The shard sub-index for a 32-byte `tag` under `fanout`.
 pub fn shard_sub(tag: &[u8], fanout: u16) -> u16 {
     let first = tag.first().copied().unwrap_or(0);
@@ -1404,6 +1449,46 @@ mod tests {
         let r0 = PoolRule::parse(&v).unwrap();
         assert_eq!(r0.retention_weeks, 0);
         assert_eq!(retention_keep_from(&r0, 100), None);
+    }
+
+    #[test]
+    fn the_later_of_the_owner_floor_and_the_users_floor_is_kept_from() {
+        let rule = |owner_weeks: i64| {
+            PoolRule::parse(&json!({
+                "dir": "pool", "class": POOL_RECORD_FORMAT, "since_week": 0, "fanout": 16,
+                "pow_bits": 8, "pad_buckets": [64], "max_record_bytes": 4096,
+                "max_shard_bytes": 1000, "retention_weeks": owner_weeks
+            }))
+            .unwrap()
+        };
+        // Neither sets a floor: everything is kept.
+        assert_eq!(effective_keep_from(&rule(0), None, 3000), None);
+        // One of them does.
+        assert_eq!(effective_keep_from(&rule(4), None, 3000), Some(2997));
+        assert_eq!(effective_keep_from(&rule(0), Some(6), 3000), Some(2995));
+        // Both do: the shorter time wins, whoever set it.
+        assert_eq!(effective_keep_from(&rule(4), Some(6), 3000), Some(2997));
+        assert_eq!(effective_keep_from(&rule(54), Some(6), 3000), Some(2995));
+        // A stored value that keeps no week at all is no choice.
+        assert_eq!(effective_keep_from(&rule(0), Some(0), 3000), None);
+        assert_eq!(effective_keep_from(&rule(0), Some(-3), 3000), None);
+    }
+
+    #[test]
+    fn every_retention_choice_has_its_weeks_and_its_name() {
+        let weeks = |days: i64| (days + 6) / 7 + 1;
+        for (name, days) in
+            [("10y", 3650), ("5y", 1825), ("1y", 365), ("6m", 183), ("3m", 92), ("1m", 31)]
+        {
+            assert_eq!(retention_choice_weeks(name), Some(Some(weeks(days))), "{name}");
+            assert_eq!(retention_choice_name(Some(weeks(days))), Some(name));
+        }
+        assert_eq!(retention_choice_weeks("forever"), Some(None));
+        assert_eq!(retention_choice_name(None), Some("forever"));
+        for unknown in ["", "2y", "FOREVER", "1m ", "0"] {
+            assert_eq!(retention_choice_weeks(unknown), None, "{unknown:?}");
+        }
+        assert_eq!(retention_choice_name(Some(7)), None);
     }
 
     #[test]
