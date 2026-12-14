@@ -20,5 +20,8 @@ pub mod identity_db;
 mod identity_rows;
 
 pub use cutover::{migrate_private_files, CutoverReport};
-pub use db::{ChannelDb, IdentityRow, IdentitySetup, RevokedDevice, SentHistoryRow, SessionPeer};
+pub use db::{
+    ChannelDb, FailedOpeners, IdentityRow, IdentitySetup, OutboxSummary, RevokedDevice,
+    SentHistoryRow, SessionPeer, StoredMessage,
+};
 pub use identity_db::{ConsumedOpener, CutoverStep, IdentityDb, PeerPin, PrekeyRow};

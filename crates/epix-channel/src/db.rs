@@ -26,6 +26,12 @@ const MAIL_APP: &str = "mail";
 
 #[path = "sent_history.rs"]
 mod sent_history;
+#[path = "outbox_fail.rs"]
+mod outbox_fail;
+pub use outbox_fail::FailedOpeners;
+#[path = "waiting.rs"]
+mod waiting;
+pub use waiting::{OutboxSummary, StoredMessage};
 use crate::identity_rows::{self, canonical_xid};
 pub use sent_history::SentHistoryRow;
 
@@ -177,6 +183,14 @@ CREATE TABLE IF NOT EXISTS unsent (
     peer_xid      TEXT NOT NULL,
     PRIMARY KEY(msg_id, peer_xid));
 
+-- An own message kept for a recipient name that has no device a thread can be
+-- opened with right now. It is sealed for the name when such a bundle appears.
+CREATE TABLE IF NOT EXISTS waiting (
+    msg_id        INTEGER NOT NULL,
+    peer_xid      TEXT NOT NULL,
+    created_ms    INTEGER NOT NULL,
+    PRIMARY KEY(msg_id, peer_xid));
+
 -- Exact signed records awaiting successful pool append. Session advances and
 -- the corresponding row are inserted in one transaction, so a crash can only
 -- leave an appendable record, never a stranded ratchet advance.
@@ -200,7 +214,9 @@ CREATE TABLE IF NOT EXISTS outbound (
     state         TEXT NOT NULL DEFAULT 'queued',
     -- For a record that carries a thread opener: the lowest `exp` week of the
     -- bundles it was sealed to. After that week it is not published any more.
-    opener_exp    INTEGER);
+    opener_exp    INTEGER,
+    -- The sender's own copy of the message this record carries, or NULL.
+    msg_id        INTEGER);
 CREATE INDEX IF NOT EXISTS outbound_due ON outbound(next_attempt_ms, outbox_id);
 
 -- Ordering is scoped to the ratchet legs touched by a row. A multi-recipient
@@ -607,7 +623,8 @@ impl ChannelDb {
     /// their ranking columns, the first-contact and unsent marks, outbox
     /// states. Old sessions and queued records cannot be used any more and are
     /// removed (see [`ChannelDb::migrate_to_v9`]).
-    const SCHEMA_VERSION: i64 = 9;
+    /// v10 = a queued record names the own message it carries.
+    const SCHEMA_VERSION: i64 = 10;
 
     fn open_inner(db: Database, enc_key: Option<[u8; 32]>) -> Result<Self> {
         let me = Self { db, enc_key };
@@ -636,6 +653,9 @@ impl ChannelDb {
         }
         if prior < 9 {
             me.migrate_to_v9()?;
+        }
+        if prior < 10 {
+            me.migrate_to_v10()?;
         }
         // Each migration advances user_version in the same transaction as its
         // schema mutation. This final assignment is only a no-op for current
@@ -1186,6 +1206,19 @@ impl ChannelDb {
         tx.commit().map_err(db_err)
     }
 
+    /// A queued record names the own message it carries, so that a record
+    /// that fails can mark that message and no other.
+    fn migrate_to_v10(&self) -> Result<()> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        if !Self::table_columns(&tx, "outbound")?.contains("msg_id") {
+            tx.execute_batch("ALTER TABLE outbound ADD COLUMN msg_id INTEGER")
+                .map_err(db_err)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 10").map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
     fn migrate_to_v7(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
         let identity_columns = Self::table_columns(&conn, "identity")?;
@@ -1367,6 +1400,12 @@ impl ChannelDb {
         )
         .map_err(db_err)?;
         tx.execute(
+            "DELETE FROM waiting WHERE msg_id IN (SELECT msg_id FROM msg WHERE thread_id IN
+                 (SELECT thread_id FROM thread WHERE app<>?1))",
+            rusqlite::params![app],
+        )
+        .map_err(db_err)?;
+        tx.execute(
             "DELETE FROM msg WHERE thread_id IN (SELECT thread_id FROM thread WHERE app<>?1)",
             rusqlite::params![app],
         )
@@ -1457,6 +1496,7 @@ impl ChannelDb {
             "DELETE FROM outbound_route_cleanup WHERE outbox_id IN (SELECT outbox_id FROM outbound WHERE identity_id=?1)",
             "DELETE FROM outbound WHERE identity_id=?1",
             "DELETE FROM unsent WHERE msg_id IN (SELECT msg_id FROM msg WHERE identity_id=?1)",
+            "DELETE FROM waiting WHERE msg_id IN (SELECT msg_id FROM msg WHERE identity_id=?1)",
             "DELETE FROM msg WHERE identity_id=?1",
             "DELETE FROM thread WHERE identity_id=?1",
             "DELETE FROM expected_tag WHERE session_id IN (SELECT session_id FROM session WHERE identity_id=?1)",
@@ -1845,6 +1885,16 @@ impl ChannelDb {
         let mut results = Vec::with_capacity(commits.len());
         for commit in commits {
             results.push(self.commit_outbound_tx(&tx, commit)?);
+        }
+        // Every chunk of the message names the one own copy.
+        if let Some(msg_id) = results.iter().map(|(_, msg_id)| *msg_id).find(|id| *id > 0) {
+            for (outbox_id, _) in &results {
+                tx.execute(
+                    "UPDATE outbound SET msg_id=?1 WHERE outbox_id=?2",
+                    rusqlite::params![msg_id, outbox_id],
+                )
+                .map_err(db_err)?;
+            }
         }
         sent_history::record_live_sibling_slots(&tx, commits, &results)?;
         tx.commit().map_err(db_err)?;
@@ -2917,7 +2967,7 @@ impl ChannelDb {
              ORDER BY m.sent_ms DESC, m.msg_id DESC LIMIT ? OFFSET ?"
         );
         let rows = self.db.query(&sql, &Self::app_page_params(identity_id, app, limit, offset))?;
-        self.decrypt_rows(rows, &["subject", "body"])
+        self.with_send_marks(self.decrypt_rows(rows, &["subject", "body"])?)
     }
 
     /// When peers last answered a sweep or backfill of `xite`'s pool (ms), if
@@ -2949,7 +2999,7 @@ impl ChannelDb {
              FROM msg WHERE identity_id=? AND conv_id=? ORDER BY sent_ms ASC, msg_id ASC",
             &[Value::from(identity_id), Value::from(conv_id)],
         )?;
-        self.decrypt_rows(rows, &["subject", "body"])
+        self.with_send_marks(self.decrypt_rows(rows, &["subject", "body"])?)
     }
 
     /// Full-text search over subjects+bodies for an identity, newest first. When
@@ -3208,6 +3258,16 @@ impl ChannelDb {
     pub fn delete_conversation(&self, identity_id: i64, conv_id: &str) -> Result<()> {
         let mut conn = self.db.conn()?;
         let tx = conn.transaction().map_err(db_err)?;
+        for marks in ["unsent", "waiting"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {marks} WHERE msg_id IN
+                         (SELECT msg_id FROM msg WHERE identity_id=?1 AND conv_id=?2)"
+                ),
+                rusqlite::params![identity_id, conv_id],
+            )
+            .map_err(db_err)?;
+        }
         tx.execute(
             "DELETE FROM msg WHERE identity_id=?1 AND conv_id=?2",
             rusqlite::params![identity_id, conv_id],
