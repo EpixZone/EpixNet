@@ -203,6 +203,27 @@ below them is not asked for, accepted, served or read, and the node logs a
 warning. `channelSessionInfo.channel_state` is then `below_floor`, with the
 reason. The floors also apply to the old record class.
 
+## How a node finds its mail
+
+A pool holds everyone's sealed records, so a node has to try each one. It
+reads the pool one shard file at a time and does this for every record:
+
+1. Does one of the record's 8 tags belong to a conversation this node holds?
+   That is a lookup.
+2. If not, could the record start a conversation with one of this node's
+   identities? There is no cheap test for that: each of the 8 slots is opened
+   with every key generation that covers the record's week. A record that
+   does not open is marked in the private file and is never tried again.
+
+Nearly every record is ruled out this way, and none of that holds the lock a
+send waits on, so mail can be sent while a long scan runs. Only a record that
+may hold something is opened and stored under that lock.
+
+A first scan of 100,000 records takes about 5 minutes of one desktop core,
+and a later scan of the same records about 20 seconds
+(`docs/scan-benchmark.md`). A scan keeps one shard file in memory, not the
+pool.
+
 ## How long a node keeps the pool
 
 The default is forever. The node's user may choose a shorter time on Epix
