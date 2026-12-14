@@ -16,12 +16,14 @@
 //! `curve25519-elligator2` crate. See `docs/channels.md` and the frozen vectors
 //! in `tests/vectors.rs`.
 
+pub mod bundle;
 pub mod crypto;
 pub mod curve;
 pub mod kemeleon;
 pub mod keys;
 pub mod pq;
 pub mod ratchet;
+pub mod session;
 
 use epix_envelope::{Begun, Engine, EngineError, IdentitySecret, Opened, Sealed};
 use serde_json::Value;
