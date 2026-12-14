@@ -1714,9 +1714,31 @@ async fn index_with_rescan(
 ) -> Result<IndexProgress, String> {
     let progress = index_batch(state, ms, records).await?;
     if progress.new_session {
+        // A new session may be a leg's fifth.
+        if let Err(error) = prune_sessions(ms).await {
+            state.log("WARNING", format!("channels: could not remove old sessions: {error}")).await;
+        }
         return rescan_coalesced(state, ms).await;
     }
     Ok(progress)
+}
+
+/// Remove the sessions the deletion rule lets go ([`ChannelDb::prune_sessions`]).
+/// Receiving and sending both change session rows, so it runs under the lock
+/// they share.
+pub(crate) async fn prune_sessions(ms: &Arc<ChannelState>) -> Result<usize, String> {
+    let _guard = ms.send_lock.lock().await;
+    let ms = ms.clone();
+    tokio::task::spawn_blocking(move || {
+        let pinned = |xid: &str, peer_ik: &str| -> Option<[u8; 8]> {
+            let ik: [u8; 32] = hex::decode(peer_ik).ok()?.try_into().ok()?;
+            let pin = ms.identity_db.pin(xid, &ik).ok()??;
+            Some(ms.engine.incarnation_tag(&pin.inst))
+        };
+        ms.db.prune_sessions(now_ms(), &pinned).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("session clean-up task failed: {error}"))?
 }
 
 /// One full rescan of the retained pool after a new session formed, at most

@@ -304,6 +304,25 @@ pub(crate) async fn run_prekey_worker(state: Arc<AppState>, ms: Arc<ChannelState
 
 async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker) {
     let now = now_ms();
+    match super::prune_sessions(ms).await {
+        Ok(0) => {}
+        Ok(removed) => {
+            state
+                .log(
+                    "INFO",
+                    format!("channels: removed {removed} old session(s) that a newer one replaced"),
+                )
+                .await;
+        }
+        Err(error) => {
+            state
+                .log(
+                    "WARNING",
+                    format!("channels: could not remove old sessions: {error}"),
+                )
+                .await;
+        }
+    }
     let mut identities = Vec::new();
     for identity in state.identities().await {
         let Ok(identity_id) = ensure_identity_row(ms, &identity) else {

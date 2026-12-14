@@ -301,6 +301,93 @@ fn db_err(e: rusqlite::Error) -> Error {
     Error::Db(e.to_string())
 }
 
+/// How long a higher-ranked session must have been settled, with nothing
+/// arriving on a lower one, before the lower one is deleted.
+pub const SESSION_KEEP_MS: i64 = 4 * 7 * 86_400_000;
+/// The most sessions one leg keeps.
+pub const MAX_SESSIONS_PER_LEG: usize = 4;
+
+/// What choosing the session to send on reads of one session: its id, whether
+/// this node opened it, whether the peer holds it for certain, and its rank
+/// (handshake time, initiator identity key).
+type SendCandidate = (i64, bool, bool, i64, String);
+
+/// Among sessions that may send, the highest-ranked one the peer holds for
+/// certain, or while there is none the newest one this node opened.
+fn choose_sending(sessions: &[SendCandidate]) -> Option<i64> {
+    let usable = sessions
+        .iter()
+        .filter(|s| s.2)
+        .max_by(|a, b| (a.3, &a.4).cmp(&(b.3, &b.4)));
+    let newest_mine = sessions
+        .iter()
+        .filter(|s| s.1)
+        .max_by(|a, b| (a.3, a.0).cmp(&(b.3, b.0)));
+    usable.or(newest_mine).map(|s| s.0)
+}
+
+/// One session of a leg, as the deletion rule reads it.
+struct LegSession {
+    peer_xid: String,
+    candidate: SendCandidate,
+    /// The peer's incarnation tag when the session was made.
+    peer_it: Vec<u8>,
+    settled_ms: Option<i64>,
+    /// When a record last arrived on it, or when it was made if none has.
+    last_ms: i64,
+}
+
+/// The sessions of one leg that the deletion rule lets go. `incarnation` is
+/// the tag of the peer device's pinned bundle.
+fn sessions_to_prune(
+    sessions: &mut [LegSession],
+    incarnation: Option<[u8; 8]>,
+    now_ms: i64,
+) -> Vec<i64> {
+    let current = |session: &LegSession| {
+        incarnation.is_some_and(|tag| session.peer_it.as_slice() == tag.as_slice())
+    };
+    let may_send: Vec<SendCandidate> = sessions
+        .iter()
+        .filter(|session| current(session))
+        .map(|session| session.candidate.clone())
+        .collect();
+    let sending = choose_sending(&may_send);
+    // Lowest rank first.
+    sessions.sort_by(|a, b| (a.candidate.3, &a.candidate.4).cmp(&(b.candidate.3, &b.candidate.4)));
+    let old_enough = now_ms - SESSION_KEEP_MS;
+    let mut doomed = Vec::new();
+    for (position, session) in sessions.iter().enumerate() {
+        let id = session.candidate.0;
+        if Some(id) == sending || session.last_ms > old_enough {
+            continue;
+        }
+        let higher_settled = sessions[position + 1..]
+            .iter()
+            .any(|higher| higher.settled_ms.is_some_and(|at| at <= old_enough));
+        if higher_settled {
+            doomed.push(id);
+        }
+    }
+    let mut left: Vec<&LegSession> = sessions
+        .iter()
+        .filter(|session| !doomed.contains(&session.candidate.0))
+        .collect();
+    // Beyond the limit: an old incarnation's sessions first, then by rank.
+    left.sort_by_key(|session| current(session));
+    let mut excess = left.len().saturating_sub(MAX_SESSIONS_PER_LEG);
+    for session in left {
+        if excess == 0 {
+            break;
+        }
+        if Some(session.candidate.0) != sending {
+            doomed.push(session.candidate.0);
+            excess -= 1;
+        }
+    }
+    doomed
+}
+
 fn decode_rln_reservation(
     first_unit: Option<i64>,
     weight: Option<i64>,
@@ -1655,17 +1742,88 @@ impl ChannelDb {
                 },
             )
             .map_err(db_err)?;
-        let sessions: Vec<(i64, bool, bool, i64, String)> =
+        let sessions: Vec<SendCandidate> =
             rows.collect::<std::result::Result<_, _>>().map_err(db_err)?;
-        let usable = sessions
-            .iter()
-            .filter(|s| s.2)
-            .max_by(|a, b| (a.3, &a.4).cmp(&(b.3, &b.4)));
-        let newest_mine = sessions
-            .iter()
-            .filter(|s| s.1)
-            .max_by(|a, b| (a.3, a.0).cmp(&(b.3, b.0)));
-        Ok(usable.or(newest_mine).map(|s| s.0))
+        Ok(choose_sending(&sessions))
+    }
+
+    /// Delete the sessions the rule of section 14.7 lets go, in every leg, and
+    /// return how many went.
+    ///
+    /// A session that is not the one its leg sends on is deleted when a
+    /// higher-ranked session of the leg has been settled for
+    /// [`SESSION_KEEP_MS`] and nothing arrived on it during that time. A leg
+    /// keeps at most [`MAX_SESSIONS_PER_LEG`]: beyond that the lowest-ranked
+    /// ones go, those of an old incarnation of the peer first, and never the
+    /// one the leg sends on.
+    ///
+    /// `pinned` gives the incarnation tag of the bundle pinned for a peer
+    /// device (its name and identity key), or `None` when no bundle of it was
+    /// ever seen: then no session of the leg may send.
+    pub fn prune_sessions(
+        &self,
+        now_ms: i64,
+        pinned: &dyn Fn(&str, &str) -> Option<[u8; 8]>,
+    ) -> Result<usize> {
+        let mut conn = self.db.conn()?;
+        let mut legs: std::collections::BTreeMap<(i64, String, String), Vec<LegSession>> =
+            std::collections::BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT session_id, identity_id, conv_id, peer_ik, COALESCE(peer_xid, ''),
+                            mine, usable, hs_ms, initiator_ik, peer_it, settled_ms,
+                            MAX(last_recv_ms, established_ms)
+                     FROM session",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?),
+                        LegSession {
+                            peer_xid: row.get(4)?,
+                            candidate: (
+                                row.get(0)?,
+                                row.get::<_, i64>(5)? != 0,
+                                row.get::<_, i64>(6)? != 0,
+                                row.get(7)?,
+                                row.get(8)?,
+                            ),
+                            peer_it: row.get(9)?,
+                            settled_ms: row.get(10)?,
+                            last_ms: row.get(11)?,
+                        },
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (leg, session) = row.map_err(db_err)?;
+                legs.entry(leg).or_default().push(session);
+            }
+        }
+        let mut doomed = Vec::new();
+        for ((_, _, peer_ik), sessions) in &mut legs {
+            if sessions.len() < 2 {
+                continue;
+            }
+            let incarnation = sessions
+                .first()
+                .and_then(|session| pinned(&session.peer_xid, peer_ik));
+            doomed.extend(sessions_to_prune(sessions, incarnation, now_ms));
+        }
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction().map_err(db_err)?;
+        for session_id in &doomed {
+            tx.execute("DELETE FROM expected_tag WHERE session_id=?1", rusqlite::params![session_id])
+                .map_err(db_err)?;
+            tx.execute("DELETE FROM session WHERE session_id=?1", rusqlite::params![session_id])
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(doomed.len())
     }
 
     /// Atomically advance all sessions used by one sealed record, insert the
@@ -4665,6 +4823,194 @@ mod tests {
         // Another leg is another matter.
         assert_eq!(d.sending_session(idn, "c2", "bob-ik", &here).unwrap(), None);
         assert_eq!(d.sending_session(idn, "c1", "carol-ik", &here).unwrap(), None);
+    }
+
+    /// A leg's sessions for the deletion rule: each with its rank and what the
+    /// rule reads. Returns the ids in the order given.
+    fn leg_for_pruning(d: &ChannelDb, sessions: &[(bool, i64, [u8; 8], Option<i64>, i64)]) -> Vec<i64> {
+        let idn = d.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        sessions
+            .iter()
+            .map(|(initiator, hs_ms, peer_it, settled_ms, last_recv_ms)| {
+                let mut conn = d.db.conn().unwrap();
+                let tx = conn.transaction().unwrap();
+                let id = ChannelDb::insert_session_tx(
+                    &tx,
+                    idn,
+                    "c1",
+                    Some("bob.epix"),
+                    "bob-ik",
+                    None,
+                    b"r".to_vec(),
+                    0,
+                    1,
+                    &SessionFacts {
+                        initiator: *initiator,
+                        hs_ms: *hs_ms,
+                        initiator_ik: [5; 32],
+                        peer_incarnation: *peer_it,
+                    },
+                    &[(0, vec![*hs_ms as u8; 32])],
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE session SET settled_ms=?1, last_recv_ms=?2 WHERE session_id=?3",
+                    rusqlite::params![settled_ms, last_recv_ms, id],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                id
+            })
+            .collect()
+    }
+
+    fn session_ids(d: &ChannelDb) -> Vec<i64> {
+        let conn = d.db.conn().unwrap();
+        let mut stmt = conn.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+        let ids = stmt.query_map([], |row| row.get(0)).unwrap();
+        ids.map(|id| id.unwrap()).collect()
+    }
+
+    const WEEK: i64 = 7 * 86_400_000;
+    const HERE: [u8; 8] = [1u8; 8];
+
+    #[test]
+    fn a_lower_session_goes_after_a_higher_one_was_settled_for_4_quiet_weeks() {
+        let now = 100 * WEEK;
+        let pinned = |_: &str, _: &str| Some(HERE);
+        let d = db();
+        // The higher session settled 4 weeks ago; nothing came on the lower
+        // one since.
+        let ids = leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, Some(now - 30 * WEEK), now - 4 * WEEK),
+                (false, 200, HERE, Some(now - 4 * WEEK), now),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &pinned).unwrap(), 1);
+        assert_eq!(session_ids(&d), [ids[1]]);
+        // Its expected tags went with it.
+        let tags: i64 = d
+            .db
+            .conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM expected_tag", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tags, 1);
+    }
+
+    #[test]
+    fn a_lower_session_stays_while_the_higher_one_is_new_or_mail_still_comes_on_it() {
+        let now = 100 * WEEK;
+        let pinned = |_: &str, _: &str| Some(HERE);
+        // The higher one settled less than 4 weeks ago.
+        let d = db();
+        leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, Some(now - 30 * WEEK), now - 20 * WEEK),
+                (false, 200, HERE, Some(now - 4 * WEEK + 1), now),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &pinned).unwrap(), 0);
+        // The higher one is not settled at all.
+        let d = db();
+        leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, Some(now - 30 * WEEK), now - 20 * WEEK),
+                (true, 200, HERE, None, 0),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &pinned).unwrap(), 0);
+        // A record came on the lower one 3 weeks ago.
+        let d = db();
+        leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, Some(now - 30 * WEEK), now - 3 * WEEK),
+                (false, 200, HERE, Some(now - 10 * WEEK), now),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &pinned).unwrap(), 0);
+        // A higher-ranked session never goes because of a lower one.
+        let d = db();
+        leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, Some(now - 30 * WEEK), now),
+                (false, 200, HERE, Some(now - 10 * WEEK), now - 9 * WEEK),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &pinned).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_session_the_leg_sends_on_is_never_deleted() {
+        let now = 100 * WEEK;
+        let other = [2u8; 8];
+        let d = db();
+        // The higher session belongs to an incarnation the peer no longer
+        // has, so the lower one is what the leg sends on.
+        let ids = leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, Some(now - 30 * WEEK), now - 20 * WEEK),
+                (false, 200, other, Some(now - 10 * WEEK), now - 10 * WEEK),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &|_: &str, _: &str| Some(HERE)).unwrap(), 0);
+        assert_eq!(session_ids(&d), ids);
+    }
+
+    #[test]
+    fn a_fifth_session_removes_the_lowest_one_of_an_old_incarnation_first() {
+        let now = 100 * WEEK;
+        let old = [2u8; 8];
+        let d = db();
+        // Nothing is 4 weeks old, so only the limit of 4 applies.
+        let ids = leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, None, now),
+                (false, 200, old, None, now),
+                (false, 300, HERE, None, now),
+                (false, 400, old, None, now),
+                (false, 500, HERE, None, now),
+            ],
+        );
+        assert_eq!(d.prune_sessions(now, &|_: &str, _: &str| Some(HERE)).unwrap(), 1);
+        assert_eq!(session_ids(&d), [ids[0], ids[2], ids[3], ids[4]]);
+
+        // With every session of the current incarnation, the lowest goes,
+        // unless it is the one the leg sends on.
+        let d = db();
+        let ids = leg_for_pruning(
+            &d,
+            &[
+                (false, 100, HERE, None, now),
+                (true, 200, HERE, None, now),
+                (true, 300, HERE, None, now),
+                (true, 400, HERE, None, now),
+                (true, 500, HERE, None, now),
+            ],
+        );
+        // The only session the peer holds for certain is the lowest: it sends.
+        assert_eq!(d.prune_sessions(now, &|_: &str, _: &str| Some(HERE)).unwrap(), 1);
+        assert_eq!(session_ids(&d), [ids[0], ids[2], ids[3], ids[4]]);
+    }
+
+    #[test]
+    fn four_sessions_and_other_legs_are_left_alone() {
+        let now = 100 * WEEK;
+        let d = db();
+        let ids = leg_for_pruning(
+            &d,
+            &[(false, 100, HERE, None, now), (false, 200, HERE, None, now), (false, 300, HERE, None, now), (false, 400, HERE, None, now)],
+        );
+        assert_eq!(d.prune_sessions(now, &|_: &str, _: &str| Some(HERE)).unwrap(), 0);
+        assert_eq!(session_ids(&d), ids);
     }
 
     #[test]
