@@ -163,11 +163,53 @@ What is still visible, or not protected:
 - Someone who takes a device gets what was sent to the generations it still
   holds: conversations opened to it in about the last 10 to 18 weeks.
 
+## What the node knows about a sent message
+
+A message of the user's own is in one of these states for each recipient
+name. The node never knows that a recipient got or opened a message, and no
+state says so.
+
+| state | meaning | what the page shows |
+|---|---|---|
+| queued | A record is sealed and no other node has stored it yet. The node retries with a growing delay | "waiting to go out" |
+| sent | One other node stored the record | nothing more |
+| waiting | No device of the name can be opened to now: each has keys that expired, or keys in conflict with the ones this node pinned. Nothing is sealed for the name. The node looks once a minute and seals the message when a usable bundle of the name has synced | "Waiting for <name>", with "Stop waiting" |
+| not sent | A record that starts a conversation was still queued when the keys it was sealed to expired. The recipient may have deleted them, so the record is never published. Or the user stopped a wait | "Not sent to <name>", with "Send again" |
+
+- A message to several names goes at once to the names that can be written
+  to, and waits only for the others. The answer of `channelSend` lists them in
+  `waiting`; its `delivery` is `"waiting"` when nothing was sealed.
+- A message that is sent later keeps the time it was written.
+- `channelSendAgain([msg_id])` makes the message wait for every name it was
+  not sent to, and seals it at once for the ones that can be written to.
+  `channelWaitingCancel([msg_id])` stops a wait. Both act only on a message of
+  the identity the page acts as.
+- `channelConversation` and `channelSent` give each such message a `waiting`
+  and an `unsent` list of names. `channelSessionInfo` has
+  `identity.outbox = {queued, parked, failed, waiting_bundle, error,
+  next_attempt_ms}`: `queued` counts records, `failed` and `waiting_bundle`
+  count messages, `parked` is always 0 in this release.
+- The node pushes `channelEvent {type: "outbox"}` to Mail's pages when one of
+  these states changed without a call from the page.
+- A wait has no time limit. A name that never publishes usable keys again
+  keeps the message waiting until the user stops the wait.
+
+## Which pools a node carries
+
+A node carries a pool only when its rule is at or above the node's floors:
+`pow_bits` of 16 or more, record sizes from 20480, 40960 and 131072 only, and
+at most 256 MiB of shards a week (`fanout` times `max_shard_bytes`). A pool
+below them is not asked for, accepted, served or read, and the node logs a
+warning. `channelSessionInfo.channel_state` is then `below_floor`, with the
+reason. The floors also apply to the old record class.
+
 ## Limits to know
 
 - A name can be written to only when it has a bundle of the current format.
   A name that has not started this release yet cannot be written to, and the
   sender is told.
+- A recipient can see a message twice when it is sent again after a record
+  that did reach another node without this node learning of it.
 - A conversation opener that takes more than 2 weeks to reach a device after
   the keys it was sealed to expired can be lost. Neither side is told.
 - A device restored from its seed cannot open conversation openers it had not

@@ -1,8 +1,11 @@
 # Per-xite channels: every xite owns its pool, xID keeps only identities
 
-Status: design, approved in outline on 2026-12-02, not implemented.
-Basis: code read at `54f612a7`. Nothing in this document has been compiled or
-run; section 13 lists what still has to be confirmed while building.
+Status: design, approved by the owner on 2026-12-14 and built on the branch
+`feat/ecx-upgrade`. The design was written from code read at `54f612a7`,
+before anything was built. Section 15 lists where the build differs from the
+text of sections 1 to 14 and what is not built yet. Where section 15 and an
+earlier section disagree, section 15 describes the node. `channels.md`
+describes the node as it runs.
 
 Section 14 (added 2026-12-03; the owner made its five decisions the same day)
 adds post-quantum protection. It changes the slot width, the bucket ladder and
@@ -1687,3 +1690,78 @@ should carry.
 - For the owner to decide: an outside review of the composed handshake
   (Elligator2 tag, masked Kemeleon cell, hybrid key schedule) before goal 2 in
   14.2 is described to users as a property and not as an aim.
+
+## 15. What the build does differently, and what it leaves out
+
+Written on 2026-12-14 from the code. Each item names the section it changes.
+
+### 15.1 Built differently
+
+- **One channel xite (6.2, 6.3, 6.7, 9).** This release has one channel xite,
+  Epix Mail, named by its address. A page of Epix Mail, a session with
+  `ADMIN`, and the operator's socket may call `channel*`. No other xite may.
+  There is no registry of channel xites, no `CHANNELS` grant (one that an
+  earlier release stored gives nothing, and none can be granted), and no
+  channel for a clone of Mail. `channelEvent` goes to Mail's pages only. A
+  page's `app` or `channel` parameter is ignored. No wire or file format
+  depends on this, so the registry can be added later.
+- **Floors (4).** `pow_bits` of 16 or more, record sizes from 20480, 40960
+  and 131072 only, and `fanout * max_shard_bytes` of at most 256 MiB a week.
+  The floors also apply to the old record class, so the old mail pool in the
+  xID xite is inert on a new node from its first start. A pool below the
+  floors is treated like a retired one: it has no rule on the node.
+- **No last pass over the old pool (11, 14.8 step 1).** The node does not
+  carry the old receive code. At the upgrade the old private file is copied to
+  `private/channels.db.pre-split` and the old pool folder is moved to
+  `private/channels/old-pool/`. Both are kept for 30 days and then removed.
+  Mail that was in the inbox is kept. Mail that sat unopened in the old pool
+  when the node was upgraded is not shown. The prompt that tells a later
+  release to "install the cutover release first" is not built, because there
+  is no last pass to miss.
+- **Outbox states (6.6).** `outbound` rows are only ever queued. A row that
+  fails is deleted, and the message it carried gets an `unsent` mark for each
+  name it did not reach. A message that waits for a name's keys has a row in
+  a `waiting` table and no outbox row. `outbox.failed` and
+  `outbox.waiting_bundle` in `channelSessionInfo` count messages with such a
+  mark; `outbox.queued` counts records. `parked` is not built and is always 0:
+  Mail is the only channel and it cannot be removed while the node runs it.
+- **Waiting messages (6.6).** The node looks at waiting messages once a
+  minute, not on a signal that a bundle synced. A wait has no time limit. A
+  name that is revoked or has no bundle left keeps the message waiting until
+  the user stops the wait. A message that is sent later keeps its first time
+  and its source id. The sender's other devices get it through the sent
+  history, never through a slot of the later record.
+- **Identity rows (8).** `identity.db` gives each identity its number and
+  holds its setup state and stored bundle. Each channel file has a mirror row
+  (number, name, linked address, enabled), so the integer keys in the channel
+  file stay.
+- **Two test seams (6.2).** `EPIX_LAB_MAIL_XITE` and `EPIX_LAB_DIRECTORY_XITE`
+  name another xite as Epix Mail or as the directory, for sealed test
+  networks. Each is read once at start, logged as a warning, and refused when
+  it is not a xite address. Neither moves trust: bundles are trusted through
+  the chain.
+- **The pass before a prekey generation is deleted (14.6).** The pass is a
+  full fetch of the pool's history answered by any peer, followed by a full
+  local scan. It does not yet tell "not found" apart from "busy" for each
+  shard path. A generation can therefore go 2 weeks after its `exp` although
+  one path was never really answered.
+- **Refreshing a name's folder before signing (14.6).** The node asks for an
+  update of the directory xite and waits one pass, at most 1 hour. It does not
+  compare file by file with peers. Two devices of one name that sign in the
+  same second can each miss the other's bundle. Each then signs again, up to
+  3 times, with a growing delay, when it sees that a sibling's bundle in its
+  copy is one no sender can use.
+
+### 15.2 Not built yet
+
+- The pending table for a conversation opener whose sender's bundle has not
+  synced (14.6). Such a record stays unsettled and holds back the deletion of
+  the generation until 6 weeks after its `exp`.
+- Revoked-device marks in `identity.db` (8). They are still in the channel
+  file.
+- A view of `unclaimed.db` and of `below_floor` in the dashboard (8, 6.7).
+- A new prekey generation when a lost channel file is replaced (14.6).
+- Retention choices (7), the backup component that leaves out pool folders
+  (10), and the scanner changes of 14.7 (no send lock during a scan, shard
+  streaming).
+
