@@ -20,6 +20,11 @@ use sha2::{Digest, Sha256};
 
 const XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
+/// A container of the old pool class, which every pool in this file uses.
+fn v1_container(records: Vec<Value>) -> Value {
+    pool::container_like(&json!({ "record_format": pool::POOL_RECORD_FORMAT }), records)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,10 +364,10 @@ async fn exact_outbound_rejected_by_capacity_leaves_live_shard_unchanged() {
     candidates.sort_by_key(work_id);
     let existing = candidates.first().unwrap().clone();
     let outbound = candidates.last().unwrap().clone();
-    let one_len = serde_json::to_vec(&pool::make_pool_container(vec![existing.clone()]))
+    let one_len = serde_json::to_vec(&v1_container(vec![existing.clone()]))
         .unwrap()
         .len();
-    let two_len = serde_json::to_vec(&pool::make_pool_container(vec![
+    let two_len = serde_json::to_vec(&v1_container(vec![
         existing.clone(),
         outbound.clone(),
     ]))
@@ -391,7 +396,7 @@ async fn exact_outbound_rejected_by_capacity_leaves_live_shard_unchanged() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![outbound])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![outbound])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -407,7 +412,7 @@ async fn exact_outbound_rejected_by_capacity_leaves_live_shard_unchanged() {
 async fn oversized_singleton_is_rejected_locally_and_inbound() {
     let key = epix_crypt::new_seed();
     let offered = record(&key, 90, false);
-    let singleton = serde_json::to_vec(&pool::make_pool_container(vec![offered.clone()]))
+    let singleton = serde_json::to_vec(&v1_container(vec![offered.clone()]))
         .unwrap()
         .len();
     let cap = singleton.saturating_sub(1);
@@ -430,7 +435,7 @@ async fn oversized_singleton_is_rejected_locally_and_inbound() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![offered])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![offered])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -511,7 +516,7 @@ async fn malformed_existing_shard_is_never_replaced_by_local_or_inbound_merge() 
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![offered])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![offered])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -543,7 +548,7 @@ async fn inbound_canonical_resigning_is_persisted_without_redelivery() {
     storage
         .write_atomic_durable(
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![local])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![local])).unwrap(),
         )
         .unwrap();
 
@@ -551,7 +556,7 @@ async fn inbound_canonical_resigning_is_persisted_without_redelivery() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![canonical.clone()])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![canonical.clone()])).unwrap(),
         )
         .await
         .unwrap();
@@ -598,7 +603,7 @@ async fn current_shard_quarantine_is_persisted_when_incoming_is_not_admitted() {
     storage
         .write_atomic_durable(
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![existing])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![existing])).unwrap(),
         )
         .unwrap();
 
@@ -606,7 +611,7 @@ async fn current_shard_quarantine_is_persisted_when_incoming_is_not_admitted() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![incoming])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![incoming])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -642,7 +647,7 @@ async fn cancelled_rln_admission_is_rebuilt_from_disk_before_retry() {
         .decode(incoming["tag"].as_str().unwrap())
         .unwrap();
     let shard = pool::shard_path(&rule, incoming["epoch"].as_i64().unwrap(), &tag);
-    let wire = serde_json::to_vec(&pool::make_pool_container(vec![incoming.clone()])).unwrap();
+    let wire = serde_json::to_vec(&v1_container(vec![incoming.clone()])).unwrap();
 
     let task = {
         let state = state.clone();
@@ -770,10 +775,10 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
     candidates.sort_by_key(work_id);
     let better = candidates.first().unwrap().clone();
     let outbound = candidates.last().unwrap().clone();
-    let one_len = serde_json::to_vec(&pool::make_pool_container(vec![outbound.clone()]))
+    let one_len = serde_json::to_vec(&v1_container(vec![outbound.clone()]))
         .unwrap()
         .len();
-    let two_len = serde_json::to_vec(&pool::make_pool_container(vec![
+    let two_len = serde_json::to_vec(&v1_container(vec![
         better.clone(),
         outbound.clone(),
     ]))
@@ -809,7 +814,7 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
         tokio::task::yield_now().await;
     }
 
-    let wire = serde_json::to_vec(&pool::make_pool_container(vec![better.clone()])).unwrap();
+    let wire = serde_json::to_vec(&v1_container(vec![better.clone()])).unwrap();
     assert!(state
         .apply_inbound_pool_update(XITE, &shard, &wire)
         .await
@@ -852,7 +857,7 @@ async fn closed_week_push_cannot_evict_held_records() {
         let flood: Vec<Value> = candidates[..2].to_vec();
         let held: Vec<Value> = candidates[candidates.len() - 2..].to_vec();
         // Room for about three records: the held two fit, two more do not.
-        let cap = serde_json::to_vec(&pool::make_pool_container(candidates[4..7].to_vec())).unwrap().len();
+        let cap = serde_json::to_vec(&v1_container(candidates[4..7].to_vec())).unwrap().len();
 
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("xite");
@@ -863,7 +868,7 @@ async fn closed_week_push_cannot_evict_held_records() {
             .unwrap();
         let shard = pool::shard_path(&rule, epoch, &tag);
         let push = |records: Vec<Value>| {
-            serde_json::to_vec(&pool::make_pool_container(records)).unwrap()
+            serde_json::to_vec(&v1_container(records)).unwrap()
         };
         state.apply_inbound_pool_update(XITE, &shard, &push(held.clone())).await.unwrap();
         let before = std::fs::read(root.join(&shard)).unwrap();

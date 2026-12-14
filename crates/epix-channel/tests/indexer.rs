@@ -12,6 +12,7 @@ fn rule() -> PoolRule {
     PoolRule {
         dir: "pool".into(),
         class: pool::POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
         since_week: 0,
         fanout: 16,
         pow_bits: 6, // cheap for tests

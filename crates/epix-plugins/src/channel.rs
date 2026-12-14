@@ -2792,17 +2792,18 @@ async fn refresh_recovered_rln(
 
 async fn solve_recovered_record(
     mut record: Value,
+    rule: epix_content::pool::PoolRule,
     target_work: u32,
     signing_key: String,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
         // A queued record already carries the work it was sealed with, and
         // re-solving from nonce 0 would only rediscover that same nonce.
-        if epix_content::pool::record_work_bits(&record) < target_work {
-            epix_content::pool::solve_pow(&mut record, target_work);
+        if epix_content::pool::record_work_bits(&record, &rule) < target_work {
+            epix_content::pool::solve_pow(&mut record, &rule, target_work);
         }
         record["sign"] = json!(epix_crypt::sign(
-            &epix_content::record_signed_data(&record),
+            &epix_content::pool::signed_data(&record, &rule),
             &signing_key,
         )?);
         Ok(record)
@@ -2847,7 +2848,7 @@ async fn recover_outbound_representation(
         .next()
         .ok_or("this xite has no pool configured")?;
     let mut record = pending.record.clone();
-    let original_work = epix_content::pool::record_work_bits(&record);
+    let original_work = epix_content::pool::record_work_bits(&record, &rule);
     let mut recovery = pending.recovery.clone();
     if recovery.author_private_key.is_empty() {
         validate_legacy_outbound(state, ms, pending, &record, &rule).await?;
@@ -2874,7 +2875,13 @@ async fn recover_outbound_representation(
     let target_work = rule
         .pow_bits
         .max(original_work.saturating_add(u32::from(strengthen)));
-    record = solve_recovered_record(record, target_work, recovery.author_private_key.clone()).await?;
+    record = solve_recovered_record(
+        record,
+        rule.clone(),
+        target_work,
+        recovery.author_private_key.clone(),
+    )
+    .await?;
 
     epix_content::pool::verify_pool_record(
         &record,
@@ -3373,13 +3380,14 @@ async fn prepare_channel_chunk(
 
 fn validate_prepared_record_sizes(
     prepared: &[epix_envelope::PreparedSend],
-    max_shard_bytes: usize,
+    rule: &epix_content::pool::PoolRule,
 ) -> Result<(), String> {
+    let max_shard_bytes = rule.max_shard_bytes;
     for prepared_record in prepared {
-        let singleton = epix_content::pool::make_pool_container(vec![prepared_record
-            .commit
-            .record
-            .clone()]);
+        let singleton = epix_content::pool::make_pool_container(
+            rule,
+            vec![prepared_record.commit.record.clone()],
+        );
         let encoded = serde_json::to_vec(&singleton)
             .map_err(|error| format!("could not size channel pool record: {error}"))?;
         if encoded.len() > max_shard_bytes {
@@ -3418,7 +3426,7 @@ async fn stage_prepared_outbound(
     prepared: Vec<epix_envelope::PreparedSend>,
     rln_batch: Option<&crate::rln::RlnReservationBatch>,
 ) -> Result<Vec<PendingOutbound>, String> {
-    validate_prepared_record_sizes(&prepared, rule.max_shard_bytes)?;
+    validate_prepared_record_sizes(&prepared, rule)?;
     let commits: Vec<_> = prepared.iter().map(|value| value.commit.clone()).collect();
     let staged = ms
         .db
@@ -4259,7 +4267,7 @@ mod multi_device_tests {
         drop(staging);
         drop(paused_delivery);
 
-        let original_work = pool::record_work_bits(&pending.record);
+        let original_work = pool::record_work_bits(&pending.record, &rule);
         channel
             .rln_usage_ready
             .store(false, std::sync::atomic::Ordering::Release);
@@ -4318,7 +4326,7 @@ mod multi_device_tests {
             .unwrap();
         assert_ne!(recovered.shard_path, shard);
         assert!(
-            pool::record_work_bits(&recovered.record) > original_work,
+            pool::record_work_bits(&recovered.record, &rule) > original_work,
             "a deterministic capacity loser is re-PoWed before retry"
         );
 
@@ -4780,6 +4788,7 @@ mod hardening_tests {
         let rule = epix_content::pool::PoolRule {
             dir: "pool".into(),
             class: epix_content::pool::POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
             since_week: 0,
             fanout: 16,
             pow_bits: 4,

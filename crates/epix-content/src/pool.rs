@@ -43,8 +43,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The container `record_format` marker for the pool class.
+/// The old pool class and its container `record_format` marker. A record of
+/// this class names no pool, so it can be copied from one xite's pool into
+/// another. It is read only for the last pass over the old pool.
 pub const POOL_RECORD_FORMAT: &str = "epix-pool-1";
+
+/// The pool class of a channel xite, and its container `record_format` marker.
+/// The channel address (the xite's signed content address) is part of the
+/// signed payload of a record and so of its proof of work, without being
+/// stored in the record: the verifier supplies it from the pool the record is
+/// in ([`PoolRule::channel`]). A record copied into another pool fails there.
+pub const POOL_RECORD_FORMAT_2: &str = "epix-pool-2";
 
 /// The records array key inside a pool container (`"env"` for *envelopes*, kept
 /// distinct from `epix-orset-1`'s `"post"` so the two classes never collide).
@@ -96,6 +105,9 @@ pub enum PoolError {
     BadSignature,
     /// The pool requires an RLN proof (`rln_required`) but the record has none.
     MissingRlnProof,
+    /// The pool is of class 2 and its rule carries no channel address, so no
+    /// record can be checked against it.
+    Unbound,
     /// The `rln` field is not valid base64, is empty, or exceeds the size cap.
     /// Only its shape is checked here; the zk proof is verified at the node's
     /// ingest seam, where the membership root and the RLN verifier are available.
@@ -110,8 +122,14 @@ pub enum PoolError {
 pub struct PoolRule {
     /// Directory the shards live under, relative to the xite root (e.g. `pool`).
     pub dir: String,
-    /// The record class marker (`epix-pool-1`).
+    /// The record class marker: [`POOL_RECORD_FORMAT`] or
+    /// [`POOL_RECORD_FORMAT_2`].
     pub class: String,
+    /// The channel address a class 2 pool is bound to: the `address` of the
+    /// root that declares it, lower case. Empty for the old class, and for a
+    /// class 2 rule that was parsed without its root ([`PoolRule::parse`]),
+    /// which admits nothing until [`PoolRule::bound_to`] names the address.
+    pub channel: String,
     /// The first week (see [`week_of`]) shards exist for; earlier epochs rejected.
     pub since_week: i64,
     /// Number of shards a week is split into by `tag[0] % fanout` (1..=256).
@@ -154,7 +172,7 @@ impl PoolRule {
             return None;
         }
         let class = obj.get("class")?.as_str()?.to_string();
-        if class != POOL_RECORD_FORMAT {
+        if class != POOL_RECORD_FORMAT && class != POOL_RECORD_FORMAT_2 {
             return None;
         }
         let since_week = obj.get("since_week")?.as_i64()?;
@@ -188,7 +206,7 @@ impl PoolRule {
         // owner declared. Mirrors `epix_edx::fetch::MAX_SIGNED_BYTES` (8 MiB).
         const MAX_SERVE_BYTES: usize = 8 << 20;
         let max_shard_bytes = declared_max_shard_bytes.min(MAX_SERVE_BYTES);
-        if max_shard_bytes < crate::canonical::dumps_sorted(&make_pool_container(Vec::new())).len()
+        if max_shard_bytes < crate::canonical::dumps_sorted(&container_of(&class, Vec::new())).len()
         {
             return None;
         }
@@ -204,6 +222,7 @@ impl PoolRule {
         Some(PoolRule {
             dir,
             class,
+            channel: String::new(),
             since_week,
             fanout: fanout as u16,
             pow_bits: pow_bits as u32,
@@ -217,14 +236,52 @@ impl PoolRule {
     }
 }
 
+impl PoolRule {
+    /// Whether records of this pool carry the pool's address in their signed
+    /// payload.
+    pub fn is_class_2(&self) -> bool {
+        self.class == POOL_RECORD_FORMAT_2
+    }
+
+    /// Bind a class 2 rule to the channel address of the root that declares
+    /// it. `None` when `address` is not a well-formed address. A rule of the
+    /// old class is returned as it is: its records name no pool.
+    pub fn bound_to(mut self, address: &str) -> Option<PoolRule> {
+        if !self.is_class_2() {
+            return Some(self);
+        }
+        let address = address.trim().to_ascii_lowercase();
+        if !epix_crypt::is_valid_address(&address) {
+            return None;
+        }
+        self.channel = address;
+        Some(self)
+    }
+
+    /// Whether this rule can admit a record at all: a class 2 rule needs its
+    /// channel address.
+    pub fn is_bound(&self) -> bool {
+        !self.is_class_2() || !self.channel.is_empty()
+    }
+}
+
 /// Parse the owner-signed `pool` descriptor of a (root) content.json into the
 /// pool rules it declares. Malformed entries are skipped (fail-closed). The
 /// descriptor shape is `"pool": { "<name>": { <PoolRule fields> }, … }`.
+///
+/// A class 2 rule is bound to the root's own `address`. Without a well-formed
+/// address there the rule is dropped.
 pub fn pool_rules_of(content: &Value) -> Vec<PoolRule> {
+    let address = content.get("address").and_then(Value::as_str).unwrap_or("");
     content
         .get("pool")
         .and_then(|v| v.as_object())
-        .map(|m| m.values().filter_map(PoolRule::parse).collect())
+        .map(|m| {
+            m.values()
+                .filter_map(PoolRule::parse)
+                .filter_map(|rule| rule.bound_to(address))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -354,8 +411,41 @@ pub fn pool_records_of(container: &Value) -> Vec<Value> {
 }
 
 /// Wrap records into a canonical pool container.
-pub fn make_pool_container(records: Vec<Value>) -> Value {
-    json!({ "record_format": POOL_RECORD_FORMAT, POOL_RECORDS_KEY: records })
+pub fn make_pool_container(rule: &PoolRule, records: Vec<Value>) -> Value {
+    container_of(&rule.class, records)
+}
+
+fn container_of(class: &str, records: Vec<Value>) -> Value {
+    json!({ "record_format": class, POOL_RECORDS_KEY: records })
+}
+
+/// A container of the same class as `like`, holding `records`: for rewriting
+/// a shard that was already read and checked.
+pub fn container_like(like: &Value, records: Vec<Value>) -> Value {
+    let class = like.get("record_format").and_then(Value::as_str).unwrap_or(POOL_RECORD_FORMAT);
+    container_of(class, records)
+}
+
+/// Whether `container` is marked as a container of this pool's class.
+pub fn is_pool_container(container: &Value, rule: &PoolRule) -> bool {
+    container.get("record_format").and_then(Value::as_str) == Some(rule.class.as_str())
+}
+
+/// The canonical signed payload of a pool record in the pool of `rule`: the
+/// record with only `sign` removed and, for a class 2 pool, the pool's channel
+/// address added under `channel`. The proof of work is a hash of the same
+/// bytes. Whoever signs, solves or verifies a pool record goes through this
+/// one function.
+pub fn signed_data(record: &Value, rule: &PoolRule) -> String {
+    if !rule.is_class_2() {
+        return record_signed_data(record);
+    }
+    let mut bound = record.clone();
+    if let Value::Object(map) = &mut bound {
+        map.remove("sign");
+        map.insert("channel".into(), json!(rule.channel));
+    }
+    crate::canonical::dumps_sorted(&bound)
 }
 
 fn sign_of(r: &Value) -> &str {
@@ -428,8 +518,8 @@ pub fn logical_record_data(record: &Value) -> String {
     }))
 }
 
-pub fn record_work_bits(record: &Value) -> u32 {
-    leading_zero_bits(&sha256d(record_signed_data(record).as_bytes()))
+pub fn record_work_bits(record: &Value, rule: &PoolRule) -> u32 {
+    leading_zero_bits(&sha256d(signed_data(record, rule).as_bytes()))
 }
 
 pub fn rln_reservation_id(epoch: i64, ct: &[u8]) -> [u8; 32] {
@@ -440,7 +530,7 @@ pub fn rln_reservation_id(epoch: i64, ct: &[u8]) -> [u8; 32] {
 }
 
 /// Solve the proof of work for a record in place: try `pow` nonces from 0 until
-/// `sha256d(record_signed_data(record))` clears `pow_bits`, set `record["pow"]`
+/// `sha256d(signed_data(record, rule))` clears `pow_bits`, set `record["pow"]`
 /// to the winning nonce, and return it. The caller signs AFTER this (the
 /// signature is excluded from the payload, so solving is stable).
 ///
@@ -449,9 +539,12 @@ pub fn rln_reservation_id(epoch: i64, ct: &[u8]) -> [u8; 32] {
 /// hashes only the nonce digits and the short suffix instead of re-serializing
 /// the padded ciphertext. The winning nonce is identical to
 /// [`solve_pow_reference`]'s.
-pub fn solve_pow(record: &mut Value, pow_bits: u32) -> u64 {
-    let Some((prefix, suffix)) = pow_payload_split(record) else {
-        return solve_pow_reference(record, pow_bits);
+///
+/// `pow_bits` is given apart from the rule because a sender may solve for more
+/// work than the pool asks for.
+pub fn solve_pow(record: &mut Value, rule: &PoolRule, pow_bits: u32) -> u64 {
+    let Some((prefix, suffix)) = pow_payload_split(record, rule) else {
+        return solve_pow_reference(record, rule, pow_bits);
     };
     let mut base = Sha256::new();
     base.update(prefix.as_bytes());
@@ -472,11 +565,11 @@ pub fn solve_pow(record: &mut Value, pow_bits: u32) -> u64 {
 
 /// Re-serialize the whole record for every nonce. Kept as the fallback when the
 /// payload cannot be split around a unique `pow` value.
-fn solve_pow_reference(record: &mut Value, pow_bits: u32) -> u64 {
+fn solve_pow_reference(record: &mut Value, rule: &PoolRule, pow_bits: u32) -> u64 {
     let mut nonce: u64 = 0;
     loop {
         record["pow"] = json!(nonce);
-        if meets_pow(&record_signed_data(record), pow_bits) {
+        if meets_pow(&signed_data(record, rule), pow_bits) {
             return nonce;
         }
         nonce += 1;
@@ -486,14 +579,14 @@ fn solve_pow_reference(record: &mut Value, pow_bits: u32) -> u64 {
 /// The canonical PoW payload with `pow = 0`, split into the bytes before and
 /// after that `0`. String values are escaped, so an unescaped `"pow": ` only
 /// occurs at the key itself; anything else returns `None`.
-fn pow_payload_split(record: &Value) -> Option<(String, String)> {
+fn pow_payload_split(record: &Value, rule: &PoolRule) -> Option<(String, String)> {
     const NEEDLE: &str = "\"pow\": 0";
     if !record.is_object() {
         return None;
     }
     let mut probe = record.clone();
     probe["pow"] = json!(0u64);
-    let payload = record_signed_data(&probe);
+    let payload = signed_data(&probe, rule);
     let mut hits = payload.match_indices(NEEDLE);
     let (at, _) = hits.next()?;
     if hits.next().is_some() {
@@ -602,6 +695,11 @@ pub fn verify_pool_record(
 ) -> Result<(), PoolError> {
     let obj = record.as_object().ok_or(PoolError::NotObject)?;
 
+    // 0. a class 2 pool that does not know its own address admits nothing.
+    if !rule.is_bound() {
+        return Err(PoolError::Unbound);
+    }
+
     // 1. exact field set — reject any covert extra key.
     check_field_set(obj, rule)?;
 
@@ -647,7 +745,7 @@ pub fn verify_pool_record(
 
     // 5. record size cap (canonical payload + the sign field's bytes are what
     //    lands on disk; bound the whole record to keep shards predictable).
-    let payload = record_signed_data(record);
+    let payload = signed_data(record, rule);
     if payload.len() > rule.max_record_bytes {
         return Err(PoolError::RecordTooLarge);
     }
@@ -680,8 +778,8 @@ pub fn verify_pool_record(
 
 /// The serialized byte length of a set of records as a canonical pool container
 /// (the measure the shard cap is enforced against).
-fn container_len(records: &[Value]) -> usize {
-    crate::canonical::dumps_sorted(&make_pool_container(records.to_vec())).len()
+fn container_len(rule: &PoolRule, records: &[Value]) -> usize {
+    crate::canonical::dumps_sorted(&make_pool_container(rule, records.to_vec())).len()
 }
 
 /// Merge two pool containers into the union of their VERIFIED records for
@@ -718,7 +816,7 @@ pub fn merge_pool(
     let mut records = collect_merge_records(local, inbound, rule, shard_week, shard_sub, now_ms);
 
     // Deterministic overflow eviction (rare): keep the highest-work records.
-    evict_overflow(&mut records, rule.max_shard_bytes);
+    evict_overflow(&mut records, rule);
 
     sort_records(&mut records);
 
@@ -728,7 +826,7 @@ pub fn merge_pool(
         .cloned()
         .collect();
 
-    (make_pool_container(records), delta)
+    (make_pool_container(rule, records), delta)
 }
 
 fn pool_payload_id(record: &Value) -> [u8; 32] {
@@ -799,8 +897,8 @@ fn collect_merge_records(
                 slot.insert(record);
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let candidate_work = sha256d(record_signed_data(&record).as_bytes());
-                let retained_work = sha256d(record_signed_data(slot.get()).as_bytes());
+                let candidate_work = sha256d(signed_data(&record, rule).as_bytes());
+                let retained_work = sha256d(signed_data(slot.get(), rule).as_bytes());
                 if candidate_work < retained_work
                     || (candidate_work == retained_work && sign_of(&record) < sign_of(slot.get()))
                 {
@@ -812,19 +910,20 @@ fn collect_merge_records(
     by_payload.into_values().collect()
 }
 
-fn evict_overflow(records: &mut Vec<Value>, max_shard_bytes: usize) {
-    if container_len(records) <= max_shard_bytes {
+fn evict_overflow(records: &mut Vec<Value>, rule: &PoolRule) {
+    let max_shard_bytes = rule.max_shard_bytes;
+    if container_len(rule, records) <= max_shard_bytes {
         return;
     }
     records.sort_by(|a, b| {
-        let ha = sha256d(record_signed_data(a).as_bytes());
-        let hb = sha256d(record_signed_data(b).as_bytes());
+        let ha = sha256d(signed_data(a, rule).as_bytes());
+        let hb = sha256d(signed_data(b, rule).as_bytes());
         ha.cmp(&hb).then_with(|| sign_of(a).cmp(sign_of(b)))
     });
     // A singleton is not exempt from the byte cap. Retaining an oversized
     // final record would let append report success while GetSigned refuses
     // the shard, which is especially dangerous for a durable outbox.
-    while !records.is_empty() && container_len(records) > max_shard_bytes {
+    while !records.is_empty() && container_len(rule, records) > max_shard_bytes {
         records.pop();
     }
 }
@@ -862,6 +961,7 @@ mod tests {
         PoolRule {
             dir: "pool".into(),
             class: POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
             since_week: 0,
             fanout: 16,
             pow_bits: 8, // cheap for tests
@@ -902,10 +1002,183 @@ mod tests {
             "pow": 0,
             "author": author,
         });
-        solve_pow(&mut rec, 8);
+        solve_pow(&mut rec, &rule(), 8);
         let sig = epix_crypt::sign(&record_signed_data(&rec), &pk).unwrap();
         rec["sign"] = json!(sig);
         rec
+    }
+
+    /// A class 2 rule bound to a fresh channel address.
+    fn rule2() -> PoolRule {
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        PoolRule {
+            class: POOL_RECORD_FORMAT_2.into(),
+            ..rule()
+        }
+        .bound_to(&address)
+        .unwrap()
+    }
+
+    /// A fully valid record for the pool of `rule`, of either class.
+    fn valid_record_in(rule: &PoolRule, epoch: i64, tag_seed: u8, ct_len: usize) -> Value {
+        let pk = epix_crypt::new_seed();
+        let author = epix_crypt::privatekey_to_address(&pk).unwrap();
+        let mut rec = json!({
+            "v": 1,
+            "epoch": epoch,
+            "tag": tag_b64(tag_seed),
+            "ct": ct_b64(ct_len, 7),
+            "pow": 0,
+            "author": author,
+        });
+        solve_pow(&mut rec, rule, rule.pow_bits);
+        let sig = epix_crypt::sign(&signed_data(&rec, rule), &pk).unwrap();
+        rec["sign"] = json!(sig);
+        rec
+    }
+
+    #[test]
+    fn a_class_2_record_is_admitted_only_by_its_own_pool() {
+        let (home, other) = (rule2(), rule2());
+        assert_ne!(home.channel, other.channel);
+        let record = valid_record_in(&home, 100, 1, 64);
+        let week = week_of(100);
+        let now = now_for(100);
+        assert_eq!(verify_pool_record(&record, &home, week, now), Ok(()));
+        // Copied into another xite's pool, the same bytes fail: the proof of
+        // work and the signature were made over the other address.
+        assert!(verify_pool_record(&record, &other, week, now).is_err());
+        // A record of the old class is not a record of the new one, and the
+        // other way round, even with the same difficulty and buckets.
+        let old_rule = rule();
+        let old = valid_record_in(&old_rule, 100, 2, 64);
+        assert_eq!(verify_pool_record(&old, &old_rule, week, now), Ok(()));
+        assert!(verify_pool_record(&old, &home, week, now).is_err());
+        assert!(verify_pool_record(&record, &old_rule, week, now).is_err());
+    }
+
+    #[test]
+    fn a_class_2_record_cannot_be_merged_into_another_pool() {
+        let (home, other) = (rule2(), rule2());
+        let record = valid_record_in(&home, 100, 1, 64);
+        let sub = shard_sub(
+            &base64::engine::general_purpose::STANDARD
+                .decode(record["tag"].as_str().unwrap())
+                .unwrap(),
+            home.fanout,
+        );
+        let (week, now) = (week_of(100), now_for(100));
+        let empty = make_pool_container(&other, Vec::new());
+        let offered = make_pool_container(&other, vec![record.clone()]);
+        let (merged, delta) = merge_pool(&empty, &offered, &other, week, sub, now);
+        assert!(delta.is_empty() && pool_records_of(&merged).is_empty());
+        // In its own pool it merges.
+        let empty = make_pool_container(&home, Vec::new());
+        let offered = make_pool_container(&home, vec![record]);
+        let (merged, delta) = merge_pool(&empty, &offered, &home, week, sub, now);
+        assert_eq!((delta.len(), pool_records_of(&merged).len()), (1, 1));
+    }
+
+    #[test]
+    fn the_channel_is_supplied_by_the_pool_and_never_stored_in_a_record() {
+        let home = rule2();
+        let record = valid_record_in(&home, 100, 1, 64);
+        assert!(record.get("channel").is_none());
+        assert!(signed_data(&record, &home).contains(&home.channel));
+        assert!(!record_signed_data(&record).contains(&home.channel));
+        // A record that carries the address itself is refused as a record
+        // with an unknown field.
+        let mut carrying = record.clone();
+        carrying["channel"] = json!(home.channel);
+        assert_eq!(
+            verify_pool_record(&carrying, &home, week_of(100), now_for(100)),
+            Err(PoolError::UnknownField("channel".into()))
+        );
+    }
+
+    #[test]
+    fn a_class_2_rule_with_no_address_admits_nothing() {
+        let bound = rule2();
+        let record = valid_record_in(&bound, 100, 1, 64);
+        let unbound = PoolRule {
+            channel: String::new(),
+            ..bound.clone()
+        };
+        assert!(bound.is_bound() && !unbound.is_bound());
+        assert_eq!(
+            verify_pool_record(&record, &unbound, week_of(100), now_for(100)),
+            Err(PoolError::Unbound)
+        );
+        // A record made with the empty address does not get in either.
+        let made_unbound = valid_record_in(&unbound, 100, 2, 64);
+        assert_eq!(
+            verify_pool_record(&made_unbound, &unbound, week_of(100), now_for(100)),
+            Err(PoolError::Unbound)
+        );
+        assert!(PoolRule { class: POOL_RECORD_FORMAT_2.into(), ..rule() }
+            .bound_to("not-an-address")
+            .is_none());
+    }
+
+    #[test]
+    fn pool_rules_of_binds_a_class_2_rule_to_the_root_address() {
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let descriptor = |class: &str| {
+            json!({
+                "dir": "pool", "class": class, "since_week": 0, "fanout": 16, "pow_bits": 20,
+                "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
+                "max_shard_bytes": 6000000
+            })
+        };
+        // The address is compared in its canonical lower case.
+        let root = json!({
+            "address": address.to_ascii_uppercase(),
+            "pool": { "channels": descriptor("epix-pool-2") }
+        });
+        let rules = pool_rules_of(&root);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].class, POOL_RECORD_FORMAT_2);
+        assert_eq!(rules[0].channel, address);
+        // No address, or a malformed one: no pool (fail closed).
+        for bad in [json!(null), json!("epix1nope"), json!(7)] {
+            let root = json!({ "address": bad, "pool": { "channels": descriptor("epix-pool-2") } });
+            assert!(pool_rules_of(&root).is_empty(), "{root}");
+        }
+        // The old class needs no address and gets none.
+        let root = json!({ "pool": { "channels": descriptor("epix-pool-1") } });
+        let rules = pool_rules_of(&root);
+        assert_eq!((rules.len(), rules[0].channel.as_str()), (1, ""));
+        // Any other class is still no pool.
+        let root = json!({ "address": address, "pool": { "channels": descriptor("epix-pool-3") } });
+        assert!(pool_rules_of(&root).is_empty());
+    }
+
+    #[test]
+    fn a_container_carries_the_class_of_its_pool() {
+        let (old, new) = (rule(), rule2());
+        assert_eq!(make_pool_container(&old, vec![])["record_format"], "epix-pool-1");
+        assert_eq!(make_pool_container(&new, vec![])["record_format"], "epix-pool-2");
+        assert!(is_pool_container(&make_pool_container(&new, vec![]), &new));
+        assert!(!is_pool_container(&make_pool_container(&old, vec![]), &new));
+        assert!(!is_pool_container(&make_pool_container(&new, vec![]), &old));
+        assert!(!is_pool_container(&json!({ "env": [] }), &new));
+    }
+
+    #[test]
+    fn midstate_solver_finds_the_reference_nonce_for_class_2() {
+        let home = rule2();
+        for seed in 0..4u8 {
+            let base = json!({
+                "v": 1, "epoch": 100, "tag": tag_b64(seed), "ct": ct_b64(64, seed),
+                "pow": 0, "author": "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c",
+            });
+            let (mut fast, mut slow) = (base.clone(), base);
+            let nonce = solve_pow(&mut fast, &home, 10);
+            assert_eq!(nonce, solve_pow_reference(&mut slow, &home, 10));
+            assert_eq!(fast, slow);
+            assert!(record_work_bits(&fast, &home) >= 10);
+            assert!(meets_pow(&signed_data(&fast, &home), 10));
+        }
     }
 
     // A 32-byte tag whose FIRST byte fixes the shard sub-index, the rest varied by
@@ -933,7 +1206,7 @@ mod tests {
             "pow": 0,
             "author": author,
         });
-        solve_pow(&mut rec, 8);
+        solve_pow(&mut rec, &rule(), 8);
         let sig = epix_crypt::sign(&record_signed_data(&rec), &pk).unwrap();
         rec["sign"] = json!(sig);
         rec
@@ -966,7 +1239,7 @@ mod tests {
             "author": author,
             "rln": base64::engine::general_purpose::STANDARD.encode(rln_bytes),
         });
-        solve_pow(&mut rec, 8);
+        solve_pow(&mut rec, &rule(), 8);
         let sig = epix_crypt::sign(&record_signed_data(&rec), &pk).unwrap();
         rec["sign"] = json!(sig);
         rec
@@ -1202,7 +1475,7 @@ mod tests {
             "ct": ct_b64(100, 3), // 100 ∉ {64,128,256}
             "pow": 0, "author": author,
         });
-        solve_pow(&mut rec, 8);
+        solve_pow(&mut rec, &rule(), 8);
         rec["sign"] = json!(epix_crypt::sign(&record_signed_data(&rec), &pk).unwrap());
         assert_eq!(
             verify_pool_record(&rec, &r, week_of(epoch), now_for(epoch)),
@@ -1311,8 +1584,8 @@ mod tests {
         let a = valid_record_at(epoch, sub as u8, 1, 128, 1);
         let b = valid_record_at(epoch, sub as u8, 2, 128, 2);
 
-        let local = make_pool_container(vec![a.clone()]);
-        let inbound = make_pool_container(vec![b.clone()]);
+        let local = make_pool_container(&rule(), vec![a.clone()]);
+        let inbound = make_pool_container(&rule(), vec![b.clone()]);
 
         let (ab, delta_ab) = merge_pool(&local, &inbound, &r, week, sub, now);
         let (ba, _) = merge_pool(&inbound, &local, &r, week, sub, now);
@@ -1353,8 +1626,8 @@ mod tests {
         );
         assert_ne!(sign_of(&record), sign_of(&alternate));
 
-        let left = make_pool_container(vec![record]);
-        let right = make_pool_container(vec![alternate]);
+        let left = make_pool_container(&rule(), vec![record]);
+        let right = make_pool_container(&rule(), vec![alternate]);
         let (lr, delta_lr) = merge_pool(&left, &right, &r, week, sub, now);
         let (rl, delta_rl) = merge_pool(&right, &left, &r, week, sub, now);
         assert_eq!(lr, rl, "both partitions choose the same canonical variant");
@@ -1393,8 +1666,8 @@ mod tests {
         let week = week_of(epoch);
         let now = now_for(epoch);
         let keep = valid_record_at(epoch, 3, 1, 128, 1);
-        let local = make_pool_container(vec![keep.clone()]);
-        let blank = make_pool_container(vec![]);
+        let local = make_pool_container(&rule(), vec![keep.clone()]);
+        let blank = make_pool_container(&rule(), vec![]);
         let (merged, delta) = merge_pool(&local, &blank, &r, week, 3, now);
         assert_eq!(pool_records_of(&merged).len(), 1, "blank inbound removes nothing");
         assert!(delta.is_empty());
@@ -1423,8 +1696,8 @@ mod tests {
         let weak_fails = !meets_pow(&record_signed_data(&weak), r.pow_bits);
 
         let (merged, _) = merge_pool(
-            &make_pool_container(vec![good.clone()]),
-            &make_pool_container(vec![weak]),
+            &make_pool_container(&rule(), vec![good.clone()]),
+            &make_pool_container(&rule(), vec![weak]),
             &r,
             week,
             3,
@@ -1446,18 +1719,18 @@ mod tests {
             (0..6).map(|i| valid_record_at(epoch, 3, i as u8 + 1, 64, i as u8)).collect();
 
         // Merge in two different orders; survivors must match byte-for-byte.
-        let mut c1 = make_pool_container(vec![]);
+        let mut c1 = make_pool_container(&rule(), vec![]);
         for rec in &recs {
-            let (m, _) = merge_pool(&c1, &make_pool_container(vec![rec.clone()]), &r, week, 3, now);
+            let (m, _) = merge_pool(&c1, &make_pool_container(&rule(), vec![rec.clone()]), &r, week, 3, now);
             c1 = m;
         }
-        let mut c2 = make_pool_container(vec![]);
+        let mut c2 = make_pool_container(&rule(), vec![]);
         for rec in recs.iter().rev() {
-            let (m, _) = merge_pool(&c2, &make_pool_container(vec![rec.clone()]), &r, week, 3, now);
+            let (m, _) = merge_pool(&c2, &make_pool_container(&rule(), vec![rec.clone()]), &r, week, 3, now);
             c2 = m;
         }
         assert_eq!(c1, c2, "eviction converges regardless of arrival order");
-        assert!(container_len(&pool_records_of(&c1)) <= r.max_shard_bytes);
+        assert!(container_len(&rule(), &pool_records_of(&c1)) <= r.max_shard_bytes);
         assert!(!pool_records_of(&c1).is_empty(), "keeps at least the highest-work record");
     }
 
@@ -1497,9 +1770,9 @@ mod tests {
                 }
             })
             .collect();
-        r.max_shard_bytes = container_len(&honest);
+        r.max_shard_bytes = container_len(&rule(), &honest);
         let (local, _) =
-            merge_pool(&make_pool_container(vec![]), &make_pool_container(honest.clone()), &r, week, 3, now);
+            merge_pool(&make_pool_container(&rule(), vec![]), &make_pool_container(&rule(), honest.clone()), &r, week, 3, now);
         assert_eq!(pool_records_of(&local).len(), 6, "the honest shard is exactly full");
 
         // The flooder: same size, same shard, 16 bits of work each.
@@ -1511,12 +1784,12 @@ mod tests {
                     "ct": ct_b64(64, 200 + i), "pow": 0,
                     "author": epix_crypt::privatekey_to_address(&pk).unwrap(),
                 });
-                solve_pow(&mut rec, 16);
+                solve_pow(&mut rec, &rule(), 16);
                 rec["sign"] = json!(epix_crypt::sign(&record_signed_data(&rec), &pk).unwrap());
                 rec
             })
             .collect();
-        let (merged, _) = merge_pool(&local, &make_pool_container(flood), &r, week, 3, now);
+        let (merged, _) = merge_pool(&local, &make_pool_container(&rule(), flood), &r, week, 3, now);
         let kept: Vec<String> = pool_records_of(&merged).iter().map(|x| sign_of(x).to_string()).collect();
         let survivors = honest.iter().filter(|h| kept.iter().any(|k| k == sign_of(h))).count();
         assert_eq!(survivors, 6, "{survivors} of 6 held honest records survived the flood");
@@ -1527,11 +1800,11 @@ mod tests {
         let mut r = rule();
         let epoch = 100;
         let record = valid_record_at(epoch, 3, 1, 128, 1);
-        r.max_shard_bytes = container_len(&[record.clone()]).saturating_sub(1);
+        r.max_shard_bytes = container_len(&rule(), &[record.clone()]).saturating_sub(1);
 
         let (merged, delta) = merge_pool(
-            &make_pool_container(Vec::new()),
-            &make_pool_container(vec![record]),
+            &make_pool_container(&rule(), Vec::new()),
+            &make_pool_container(&rule(), vec![record]),
             &r,
             week_of(epoch),
             3,
@@ -1540,7 +1813,7 @@ mod tests {
 
         assert!(pool_records_of(&merged).is_empty());
         assert!(delta.is_empty());
-        assert!(container_len(&pool_records_of(&merged)) <= r.max_shard_bytes);
+        assert!(container_len(&rule(), &pool_records_of(&merged)) <= r.max_shard_bytes);
     }
 
     #[test]
@@ -1552,9 +1825,9 @@ mod tests {
         let e2 = valid_record_at(100, 3, 1, 64, 2);
         let e3 = valid_record_at(101, 3, 3, 64, 3);
         let (merged, _) = {
-            let mut c = make_pool_container(vec![]);
+            let mut c = make_pool_container(&rule(), vec![]);
             for rec in [e3.clone(), e1.clone(), e2.clone()] {
-                let (m, _) = merge_pool(&c, &make_pool_container(vec![rec]), &r, week_of(100), 3, now);
+                let (m, _) = merge_pool(&c, &make_pool_container(&rule(), vec![rec]), &r, week_of(100), 3, now);
                 c = m;
             }
             (c, ())
@@ -1582,13 +1855,13 @@ mod tests {
 
         // Merged into sub 5 it is admitted...
         let (into5, _) =
-            merge_pool(&make_pool_container(vec![]), &make_pool_container(vec![rec.clone()]), &r, week, 5, now);
+            merge_pool(&make_pool_container(&rule(), vec![]), &make_pool_container(&rule(), vec![rec.clone()]), &r, week, 5, now);
         assert_eq!(pool_records_of(&into5).len(), 1, "record for sub 5 lands in sub 5");
 
         // ...but merged into a DIFFERENT sub it is rejected — no cross-sub piling,
         // even though the record is otherwise valid (real PoW + signature).
         let (into6, delta6) =
-            merge_pool(&make_pool_container(vec![]), &make_pool_container(vec![rec]), &r, week, 6, now);
+            merge_pool(&make_pool_container(&rule(), vec![]), &make_pool_container(&rule(), vec![rec]), &r, week, 6, now);
         assert!(pool_records_of(&into6).is_empty(), "record for sub 5 must not land in sub 6");
         assert!(delta6.is_empty());
     }
@@ -1610,14 +1883,14 @@ mod tests {
         for bits in [0, 1, 8, 12] {
             let mut fast = base.clone();
             let mut reference = base.clone();
-            let nonce = solve_pow(&mut fast, bits);
+            let nonce = solve_pow(&mut fast, &rule(), bits);
             assert_eq!(
                 nonce,
-                solve_pow_reference(&mut reference, bits),
+                solve_pow_reference(&mut reference, &rule(), bits),
                 "bits {bits}"
             );
             assert_eq!(fast, reference);
-            assert!(record_work_bits(&fast) >= bits);
+            assert!(record_work_bits(&fast, &rule()) >= bits);
         }
     }
 
@@ -1632,14 +1905,14 @@ mod tests {
             "author": "epix1author",
         });
         assert!(
-            pow_payload_split(&base).is_some(),
+            pow_payload_split(&base, &rule()).is_some(),
             "escaped quotes never match the key"
         );
         let mut fast = base.clone();
         let mut reference = base.clone();
         assert_eq!(
-            solve_pow(&mut fast, 10),
-            solve_pow_reference(&mut reference, 10)
+            solve_pow(&mut fast, &rule(), 10),
+            solve_pow_reference(&mut reference, &rule(), 10)
         );
     }
 

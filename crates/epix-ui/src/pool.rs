@@ -336,6 +336,7 @@ fn apply_pool_admission_decision(
 fn apply_pool_admission_batch(
     admission: Arc<dyn PoolAdmission>,
     address: String,
+    rule: &PoolRule,
     candidates: Vec<PoolAdmissionCandidate>,
 ) -> FilteredRlnAdmission {
     let admission_records: Vec<PoolAdmissionRecord> = candidates
@@ -365,6 +366,7 @@ fn apply_pool_admission_batch(
     suppress_delivery.retain(|id| !evicted.contains(id));
     FilteredRlnAdmission {
         container: pool::make_pool_container(
+            rule,
             kept.into_iter().map(|(_, record)| record).collect(),
         ),
         evicted: evicted.into_iter().collect(),
@@ -460,7 +462,7 @@ fn remove_evicted_pool_records(
         .collect();
     let removed = filtered.len() != before.len();
     if removed {
-        (pool::make_pool_container(filtered), true)
+        (pool::container_like(&existing, filtered), true)
     } else {
         (existing, false)
     }
@@ -473,7 +475,7 @@ fn merge_outbound_pool_shard(
     incoming: &Value,
     evicted: &[PoolRecordId],
 ) -> Result<PoolWriteOutcome, String> {
-    let existing = read_pool_container(storage, &route.shard)?;
+    let existing = read_pool_container(storage, rule, &route.shard)?;
     let already_present = route.record_id.is_some_and(|id| {
         pool::pool_records_of(&existing)
             .iter()
@@ -517,7 +519,7 @@ fn inbound_offer_is_well_formed(
     offered_ids: &BTreeSet<PoolRecordId>,
 ) -> bool {
     let offered = pool::pool_records_of(incoming);
-    incoming.get("record_format").and_then(Value::as_str) == Some(pool::POOL_RECORD_FORMAT)
+    pool::is_pool_container(incoming, rule)
         && incoming
             .get(pool::POOL_RECORDS_KEY)
             .is_some_and(Value::is_array)
@@ -536,7 +538,7 @@ fn merge_inbound_pool_shard(
     storage: &epix_xite::XiteStorage,
     merge: &InboundPoolMerge<'_>,
 ) -> Result<PoolWriteOutcome, String> {
-    let existing = read_pool_container(storage, merge.inner_path)?;
+    let existing = read_pool_container(storage, merge.rule, merge.inner_path)?;
     let (existing, removed_here) = remove_evicted_pool_records(existing, merge.evicted);
     let (merged, delta) = pool::merge_pool(
         &existing,
@@ -741,7 +743,7 @@ fn collect_pool_admission_shard(
     cutoff: i64,
 ) -> Result<Vec<PoolAdmissionRecord>, String> {
     let path = format!("{}/w{week}/{sub:02x}.json", rule.dir);
-    let container = read_pool_container(storage, &path)?;
+    let container = read_pool_container(storage, rule, &path)?;
     let mut records = Vec::new();
     for record in pool::pool_records_of(&container) {
         let epoch = record.get("epoch").and_then(Value::as_i64).unwrap_or(-1);
@@ -807,20 +809,24 @@ fn filter_container_to_sub(container: Value, rule: &PoolRule, sub: u16) -> Value
                 .collect()
         })
         .unwrap_or_default();
-    pool::make_pool_container(kept)
+    pool::make_pool_container(rule, kept)
 }
 
-fn read_pool_container(storage: &epix_xite::XiteStorage, path: &str) -> Result<Value, String> {
+fn read_pool_container(
+    storage: &epix_xite::XiteStorage,
+    rule: &PoolRule,
+    path: &str,
+) -> Result<Value, String> {
     let bytes = match storage.read(path) {
         Ok(bytes) => bytes,
         Err(epix_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(pool::make_pool_container(Vec::new()));
+            return Ok(pool::make_pool_container(rule, Vec::new()));
         }
         Err(error) => return Err(format!("could not read pool shard {path}: {error}")),
     };
     let container: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid pool shard {path}: {error}"))?;
-    if container.get("record_format").and_then(Value::as_str) != Some(pool::POOL_RECORD_FORMAT)
+    if !pool::is_pool_container(&container, rule)
         || !container
             .get(pool::POOL_RECORDS_KEY)
             .is_some_and(Value::is_array)
@@ -1022,7 +1028,7 @@ impl AppState {
         self.release_pool_shard_lock(address, inner_path);
         let bytes = bytes.ok()?;
         let container = serde_json::from_slice::<Value>(&bytes).ok()?;
-        if container.get("record_format").and_then(Value::as_str) != Some(pool::POOL_RECORD_FORMAT)
+        if !pool::is_pool_container(&container, rule)
             || !container
                 .get(pool::POOL_RECORDS_KEY)
                 .is_some_and(Value::is_array)
@@ -1067,7 +1073,7 @@ impl AppState {
                     .filter_map(|((record, _), allowed)| allowed.then_some(record)),
             );
         }
-        serde_json::to_vec(&pool::make_pool_container(records)).ok()
+        serde_json::to_vec(&pool::make_pool_container(rule, records)).ok()
     }
 
     /// The lock serializing one shard's read-merge-write cycle (created on first
@@ -1161,18 +1167,30 @@ impl AppState {
             .await
     }
 
+    /// The pool rule of `address` that the shard at `shard_path` belongs to.
+    async fn pool_rule_for_shard(&self, address: &str, shard_path: &str) -> Option<PoolRule> {
+        self.pool_rules_for(address)
+            .await
+            .into_iter()
+            .find(|rule| pool::parse_shard_path(rule, shard_path).is_some())
+    }
+
     async fn remove_pool_record_from_exact_shard(
         &self,
         address: &str,
         shard_path: &str,
         record_id: PoolRecordId,
     ) -> Result<(), String> {
+        let rule = self
+            .pool_rule_for_shard(address, shard_path)
+            .await
+            .ok_or("no pool rule covers this shard")?;
         let storage = self.xite_storage(address).await.ok_or("unknown xite")?;
         let shard_lock = self.pool_shard_lock(address, shard_path);
         let outcome = {
             let _guard = shard_lock.lock().await;
             (|| -> Result<(), String> {
-                let existing = read_pool_container(&storage, shard_path)?;
+                let existing = read_pool_container(&storage, &rule, shard_path)?;
                 let before = pool::pool_records_of(&existing);
                 let after: Vec<Value> = before
                     .iter()
@@ -1182,7 +1200,7 @@ impl AppState {
                 if after.len() == before.len() {
                     return Ok(());
                 }
-                let bytes = serde_json::to_vec(&pool::make_pool_container(after))
+                let bytes = serde_json::to_vec(&pool::container_like(&existing, after))
                     .map_err(|error| error.to_string())?;
                 storage
                     .write_atomic_durable(shard_path, &bytes)
@@ -1200,11 +1218,15 @@ impl AppState {
         shard_path: &str,
         record_id: PoolRecordId,
     ) -> Result<bool, String> {
+        let rule = self
+            .pool_rule_for_shard(address, shard_path)
+            .await
+            .ok_or("no pool rule covers this shard")?;
         let storage = self.xite_storage(address).await.ok_or("unknown xite")?;
         let shard_lock = self.pool_shard_lock(address, shard_path);
         let survived = {
             let _guard = shard_lock.lock().await;
-            read_pool_container(&storage, shard_path).map(|container| {
+            read_pool_container(&storage, &rule, shard_path).map(|container| {
                 pool::pool_records_of(&container)
                     .iter()
                     .any(|record| pool_record_id(record) == Some(record_id))
@@ -1255,7 +1277,7 @@ impl AppState {
                     if after.len() == before.len() {
                         Ok(())
                     } else {
-                        let bytes = serde_json::to_vec(&pool::make_pool_container(after))
+                        let bytes = serde_json::to_vec(&pool::container_like(&container, after))
                             .map_err(|e| e.to_string())?;
                         storage
                             .write_atomic_durable(&path, &bytes)
@@ -1357,7 +1379,7 @@ impl AppState {
     ) -> FilteredRlnAdmission {
         let Some(admission) = self.pool_admission.read().await.clone() else {
             return FilteredRlnAdmission {
-                container: pool::make_pool_container(vec![]),
+                container: pool::make_pool_container(rule, vec![]),
                 ..FilteredRlnAdmission::default()
             };
         };
@@ -1367,6 +1389,7 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         let address = address.to_string();
+        let empty_rule = rule.clone();
         let rule = rule.clone();
         let now = now_ms();
         let oldest_epoch = rln_oldest_active_epoch(pool::epoch_now(now));
@@ -1383,11 +1406,11 @@ impl AppState {
             // Stable order ensures opposite-first replicas pick the same survivor.
             let candidates =
                 pool_admission_candidates(records, &rule, week, now, oldest_epoch);
-            apply_pool_admission_batch(admission, address, candidates)
+            apply_pool_admission_batch(admission, address, &rule, candidates)
         })
         .await
         .unwrap_or_else(|_| FilteredRlnAdmission {
-            container: pool::make_pool_container(Vec::new()),
+            container: pool::make_pool_container(&empty_rule, Vec::new()),
             ..FilteredRlnAdmission::default()
         })
     }
@@ -1731,7 +1754,7 @@ impl AppState {
                 address,
                 &rule,
                 pool::week_of(route.epoch),
-                pool::make_pool_container(vec![record]),
+                pool::make_pool_container(&rule, vec![record]),
             )
             .await?;
         let admission_permit = filtered.permit.take();
@@ -2168,6 +2191,7 @@ mod tests {
         PoolRule {
             dir: "pool".into(),
             class: pool::POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
             since_week: 0,
             fanout: 1,
             pow_bits: 0,

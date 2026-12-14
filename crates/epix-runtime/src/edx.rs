@@ -6745,7 +6745,7 @@ mod tests {
         storage
             .write(
                 &shard,
-                &serde_json::to_vec(&epix_content::pool::make_pool_container(vec![record]))
+                &serde_json::to_vec(&epix_content::pool::make_pool_container(&rule, vec![record]))
                     .unwrap(),
             )
             .unwrap();

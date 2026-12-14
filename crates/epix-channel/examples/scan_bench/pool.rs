@@ -63,6 +63,7 @@ pub fn rule_today(pow_bits: u32) -> PoolRule {
     PoolRule {
         dir: "pool".into(),
         class: pool::POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
         since_week: 0,
         fanout: FANOUT,
         pow_bits,

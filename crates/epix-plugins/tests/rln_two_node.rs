@@ -197,7 +197,7 @@ fn wire_record(rule: &content_pool::PoolRule, record: &Value) -> (String, Vec<u8
     let epoch = record.get("epoch").and_then(Value::as_i64).unwrap();
     let path = content_pool::shard_path(rule, epoch, &tag);
     let bytes =
-        serde_json::to_vec(&content_pool::make_pool_container(vec![record.clone()])).unwrap();
+        serde_json::to_vec(&content_pool::make_pool_container(rule, vec![record.clone()])).unwrap();
     (path, bytes)
 }
 
@@ -209,7 +209,7 @@ fn rewrap_same_proof(rule: &content_pool::PoolRule, source: &Value, tag_fill: u8
     record["author"] = json!(author);
     record["pow"] = json!(0);
     record.as_object_mut().unwrap().remove("sign");
-    content_pool::solve_pow(&mut record, rule.pow_bits);
+    content_pool::solve_pow(&mut record, rule, rule.pow_bits);
     record["sign"] =
         json!(epix_crypt::sign(&epix_content::record_signed_data(&record), &private_key).unwrap());
     record
@@ -233,7 +233,7 @@ fn signed_rln_record(
         "author": author,
         "rln": base64::engine::general_purpose::STANDARD.encode(proof),
     });
-    content_pool::solve_pow(&mut record, rule.pow_bits);
+    content_pool::solve_pow(&mut record, rule, rule.pow_bits);
     record["sign"] =
         json!(epix_crypt::sign(&epix_content::record_signed_data(&record), &private_key).unwrap());
     record

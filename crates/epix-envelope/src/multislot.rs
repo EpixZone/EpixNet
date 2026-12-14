@@ -33,7 +33,6 @@ use epix_core::{Error, Result};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use epix_content::pool::{self, PoolRule};
-use epix_content::record::record_signed_data;
 use serde_json::{json, Value};
 
 /// Fixed number of slots every record carries. Hides device+recipient counts up
@@ -534,8 +533,8 @@ pub fn prepare_multi_with_origin<E: Engine + ?Sized, S: EnvelopeStore>(
         rln_reservation = material.reservation;
     }
 
-    pool::solve_pow(&mut record, rule.pow_bits);
-    let sig = epix_crypt::sign(&record_signed_data(&record), &author_pk).map_err(Error::Crypt)?;
+    pool::solve_pow(&mut record, rule, rule.pow_bits);
+    let sig = epix_crypt::sign(&pool::signed_data(&record, rule), &author_pk).map_err(Error::Crypt)?;
     record["sign"] = json!(sig);
 
     let shard_path = pool::shard_path(rule, epoch, &route_tag);
@@ -999,6 +998,7 @@ mod tests {
         PoolRule {
             dir: "pool".into(),
             class: pool::POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
             since_week: 0,
             fanout: 16,
             pow_bits: 0,
