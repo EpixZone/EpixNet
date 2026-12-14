@@ -1,997 +1,813 @@
-//! End-to-end indexer tests: the generic `epix-envelope` send/receive path
-//! operating over the concrete `epix_channel::ChannelDb` store, with the FakeEngine.
+//! Nodes that exchange real pool records: the send path, the receive path,
+//! the per-channel file and the identity file together, on the real engine.
+//!
+//! A node here is one device of one name. Records travel as the JSON a pool
+//! holds; nothing else passes between nodes except the bundles in a shared
+//! directory.
 
+use epix_channel::{ChannelDb, IdentityDb};
 use epix_content::pool::{self, PoolRule};
 use epix_envelope::{
-    process_record, process_record_one, process_record_with_peer_status, send_message, send_multi,
-    send_multi_with_rln, Dest, Engine, FakeEngine, IdentitySecret, ProcessOutcome, SLOTS,
+    process_record, record_id, Dest, Engine, FirstContactScan, HeldPrekey, IdentitySecret,
+    LocalIdentity, OpenedFirst, OpenerLedger, ProcessContext, ProcessOutcome, SendRequest,
+    SendResult, BODY_OVERHEAD, SLOTS,
 };
-use epix_channel::ChannelDb;
+use epix_pairwise_engine::PairwiseEngine;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-fn rule() -> PoolRule {
-    PoolRule {
-        dir: "pool".into(),
-        class: pool::POOL_RECORD_FORMAT.into(),
-            channel: String::new(),
-        since_week: 0,
-        fanout: 16,
-        pow_bits: 6, // cheap for tests
-        pad_buckets: vec![8192, 32768],
-        max_record_bytes: 60000,
-        max_shard_bytes: 6_000_000,
-        newest_first: true,
-        rln_required: false,
-        retention_weeks: 0,
-    }
+const MS_PER_DAY: i64 = 86_400_000;
+/// A fixed clock: day 21,000, in week 3,000.
+const NOW: i64 = 21_000 * MS_PER_DAY + 1;
+
+fn rand32() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).unwrap();
+    b
 }
 
-fn rand_id() -> IdentitySecret {
-    let v = hex::decode(epix_crypt::new_seed()).unwrap();
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&v[..32]);
-    IdentitySecret::new(seed)
+fn channel_address() -> String {
+    epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap()
 }
 
-fn conv16() -> [u8; 16] {
-    let v = hex::decode(epix_crypt::new_seed()).unwrap();
-    let mut c = [0u8; 16];
-    c.copy_from_slice(&v[..16]);
-    c
-}
-
-#[test]
-fn end_to_end_first_contact_and_reply() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-
-    // Two nodes, two private indexes.
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-
-    let alice = rand_id();
-    let bob = rand_id();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-
-    // The node's sealed-sender anti-spoof oracle: resolve a sender's published
-    // bundle so process_record can bind the transcript ik_a to a name.
-    let resolve = |xid: &str| -> Vec<serde_json::Value> {
-        match xid {
-            "alice.epix" => vec![alice_bundle.clone()],
-            "bob.epix" => vec![bob_bundle.clone()],
-            _ => Vec::new(),
-        }
-    };
-
-    // Alice sends to Bob.
-    let conv = conv16();
-    let sent = send_message(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &[], &bob_bundle, conv, "Dinner?",
-        "pizza at eight ZXQ1", now, &r, true,
-    )
-    .unwrap();
-
-    // The record verifies as a real pool record for its shard.
-    let (week, _sub) = pool::parse_shard_path(&r, &sent.shard_path).unwrap();
-    assert_eq!(
-        pool::verify_pool_record(&sent.record, &r, week, now),
-        Ok(()),
-        "posted record passes pool admission"
-    );
-    // No plaintext / xid leaks into the record.
-    let raw = serde_json::to_string(&sent.record).unwrap();
-    assert!(!raw.contains("ZXQ1"), "no plaintext body in the pool record");
-    assert!(!raw.contains(".epix"), "no xid in the pool record");
-    assert!(!raw.contains("Dinner"), "no subject in the pool record");
-
-    // Alice sees her sent copy.
-    assert_eq!(alice_db.messages(alice_id, &hex::encode(conv)).unwrap().len(), 1);
-
-    // Bob processes the record → first contact indexed.
-    let out = process_record_one(
-        &bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &sent.record, now + 10,
-        &resolve,
-    )
-    .unwrap();
-    let (bob_conv, first) = match out {
-        ProcessOutcome::Indexed { conv_id, first_contact, sender_xid, subject, unread, .. } => {
-            assert!(first_contact);
-            assert_eq!(sender_xid.as_deref(), Some("alice.epix"));
-            assert_eq!(subject, "Dinner?");
-            assert_eq!(unread, 1);
-            (conv_id, first_contact)
-        }
-        other => panic!("expected Indexed, got {other:?}"),
-    };
-    assert!(first);
-    // Bob's decrypted body is in his private index (and searchable).
-    let msgs = bob_db.messages(bob_id, &bob_conv).unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0]["body"].as_str(), Some("pizza at eight ZXQ1"));
-    assert_eq!(bob_db.search(bob_id, "pizza", 10).unwrap().len(), 1);
-
-    // Reprocessing is idempotent: the record is `processed` for bob's identity, so
-    // a rescan delivers nothing new (empty → NoMatch) and no duplicate row appears.
-    assert_eq!(
-        process_record_one(&bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &sent.record, now, &resolve)
-            .unwrap(),
-        ProcessOutcome::NoMatch
-    );
-    assert_eq!(bob_db.messages(bob_id, &bob_conv).unwrap().len(), 1, "no duplicate on rescan");
-
-    // Bob replies; Alice detects it via Tier-1 (her begin tags).
-    let conv_arr: [u8; 16] = hex::decode(&bob_conv).unwrap().try_into().unwrap();
-    let reply = send_message(
-        &bob_db, &e, bob_id, &bob, "bob.epix", &[], &alice_bundle, conv_arr, "Re: Dinner?",
-        "sounds good", now + 100, &r, true,
-    )
-    .unwrap();
-    let out2 = process_record_one(
-        &alice_db, &e, &[(alice_id, alice.clone(), "alice.epix".into())], &reply.record, now + 110,
-        &resolve,
-    )
-    .unwrap();
-    match out2 {
-        ProcessOutcome::Indexed { first_contact, sender_xid, .. } => {
-            assert!(!first_contact, "reply is an established-session message");
-            assert_eq!(sender_xid.as_deref(), Some("bob.epix"));
-        }
-        other => panic!("expected Indexed reply, got {other:?}"),
-    }
-    // Alice's thread now has her sent + Bob's reply.
-    assert_eq!(alice_db.messages(alice_id, &hex::encode(conv)).unwrap().len(), 2);
-}
-
-#[test]
-fn failed_seal_does_not_advance_or_strand_first_contact() {
-    let e = FakeEngine;
-    let now = 1_780_000_000_000i64;
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-    let alice = rand_id();
-    let bob = rand_id();
-    let alice_id = alice_db
-        .upsert_identity("alice.epix", "epix1alice", 0, None)
-        .unwrap();
-    let bob_id = bob_db
-        .upsert_identity("bob.epix", "epix1bob", 0, None)
-        .unwrap();
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let peer_ik = hex::encode(e.sender_ik(&bob_bundle).unwrap());
-    let conv = conv16();
-
-    let mut too_small = rule();
-    too_small.pad_buckets = vec![1024];
-    assert!(send_message(
-        &alice_db,
-        &e,
-        alice_id,
-        &alice,
-        "alice.epix",
-        &[],
-        &bob_bundle,
-        conv,
-        "oversize",
-        "body",
-        now,
-        &too_small,
-        true,
-    )
-    .is_err());
-    assert!(
-        alice_db
-            .session_id_for_leg(alice_id, &hex::encode(conv), &peer_ik)
-            .unwrap()
-            .is_none(),
-        "packing failure must not create or advance a session"
-    );
-    assert!(alice_db.pending_outbound(10).unwrap().is_empty());
-    assert!(alice_db
-        .messages(alice_id, &hex::encode(conv))
-        .unwrap()
-        .is_empty());
-
-    let mut rln_rule = rule();
-    rln_rule.rln_required = true;
-    let denied = |_: &[u8], _: i64| Err("allowance exhausted".to_string());
-    assert!(send_multi_with_rln(
-        &alice_db,
-        &e,
-        alice_id,
-        &alice,
-        "alice.epix",
-        &[],
-        &[Dest {
-            bundle: bob_bundle.clone()
-        }],
-        conv,
-        "rln",
-        "body",
-        now,
-        &rln_rule,
-        true,
-        &denied,
-    )
-    .is_err());
-    assert!(
-        alice_db
-            .session_id_for_leg(alice_id, &hex::encode(conv), &peer_ik)
-            .unwrap()
-            .is_none(),
-        "RLN failure must not create or advance a session"
-    );
-    assert!(alice_db.pending_outbound(10).unwrap().is_empty());
-
-    // A normal retry is still a genuine first contact and is decryptable.
-    let sent = send_message(
-        &alice_db,
-        &e,
-        alice_id,
-        &alice,
-        "alice.epix",
-        &[],
-        &bob_bundle,
-        conv,
-        "retry",
-        "delivered",
-        now,
-        &rule(),
-        true,
-    )
-    .unwrap();
-    let out = process_record_one(
-        &bob_db,
-        &e,
-        &[(bob_id, bob, "bob.epix".into())],
-        &sent.record,
-        now + 1,
-        |xid| {
-            if xid == "alice.epix" {
-                vec![alice_bundle.clone()]
-            } else {
-                Vec::new()
-            }
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        out,
-        ProcessOutcome::Indexed {
-            first_contact: true,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn durable_outbox_survives_restart_until_acknowledged() {
-    let e = FakeEngine;
-    let now = 1_780_000_000_000i64;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("channels.db");
-    let alice = rand_id();
-    let bob = rand_id();
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let conv = conv16();
-
-    let sent = {
-        let db = ChannelDb::open(&path).unwrap();
-        let id = db
-            .upsert_identity("alice.epix", "epix1alice", 0, None)
-            .unwrap();
-        let sent = send_message(
-            &db,
-            &e,
-            id,
-            &alice,
-            "alice.epix",
-            &[],
-            &bob_bundle,
-            conv,
-            "durable",
-            "exact record",
-            now,
-            &rule(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(db.pending_outbound(10).unwrap().len(), 1);
-        sent
-    }; // simulated process shutdown before append/ack
-
-    let reopened = ChannelDb::open(&path).unwrap();
-    let pending = reopened.pending_outbound(10).unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].outbox_id, sent.outbox_id);
-    assert_eq!(
-        pending[0].record, sent.record,
-        "retry uses the exact signed record"
-    );
-    assert_eq!(pending[0].shard_path, sent.shard_path);
-    reopened.ack_outbound(sent.outbox_id).unwrap();
-    assert!(reopened.pending_outbound(10).unwrap().is_empty());
-}
-
-#[test]
-fn established_records_from_revoked_name_or_deleted_device_are_dropped() {
-    let e = FakeEngine;
-    let now = 1_780_000_000_000i64;
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_name_db = ChannelDb::memory().unwrap();
-    let bob_device_db = ChannelDb::memory().unwrap();
-    let alice = rand_id();
-    let bob = rand_id();
-    let alice_id = alice_db
-        .upsert_identity("alice.epix", "epix1alice", 0, None)
-        .unwrap();
-    let bob_name_id = bob_name_db
-        .upsert_identity("bob.epix", "epix1bob", 0, None)
-        .unwrap();
-    let bob_device_id = bob_device_db
-        .upsert_identity("bob.epix", "epix1bob", 0, None)
-        .unwrap();
-    let mut alice_bundle = e.publish_bundle(&alice, "alice.epix");
-    alice_bundle["auth"] = serde_json::json!("epix1alice");
-    let mut bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    bob_bundle["auth"] = serde_json::json!("epix1bob");
-    let alice_ik = hex::encode(e.sender_ik(&alice_bundle).unwrap());
-    let conv = conv16();
-
-    let first = send_message(
-        &alice_db,
-        &e,
-        alice_id,
-        &alice,
-        "alice.epix",
-        &[],
-        &bob_bundle,
-        conv,
-        "first",
-        "establish",
-        now,
-        &rule(),
-        true,
-    )
-    .unwrap();
-    for (db, id) in [(&bob_name_db, bob_name_id), (&bob_device_db, bob_device_id)] {
-        let out = process_record_one(
-            db,
-            &e,
-            &[(id, bob.clone(), "bob.epix".into())],
-            &first.record,
-            now + 1,
-            |_| vec![alice_bundle.clone()],
-        )
-        .unwrap();
-        assert!(matches!(
-            out,
-            ProcessOutcome::Indexed {
-                first_contact: true,
-                ..
-            }
-        ));
-        let peers = db.session_peers().unwrap();
-        assert_eq!(peers[0].peer_auth.as_deref(), Some("epix1alice"));
-        assert_eq!(peers[0].peer_ik, alice_ik);
-    }
-
-    let followup = send_message(
-        &alice_db,
-        &e,
-        alice_id,
-        &alice,
-        "alice.epix",
-        &[],
-        &bob_bundle,
-        conv,
-        "second",
-        "must be dropped",
-        now + 10,
-        &rule(),
-        false,
-    )
-    .unwrap();
-
-    // The current bundle file is absent in both checks. A definite name-level
-    // revocation still blocks the stored session.
-    let by_name = process_record_with_peer_status(
-        &bob_name_db,
-        &e,
-        &[(bob_name_id, bob.clone(), "bob.epix".into())],
-        &followup.record,
-        now + 11,
-        |_| Vec::new(),
-        |xid, _| (xid == "alice.epix").then_some(false),
-    )
-    .unwrap();
-    assert!(by_name.is_empty());
-
-    // The device bundle is also absent here. The retained peer identity key and
-    // auth link allow the caller's active-signer view to revoke only this leg.
-    let by_device = process_record_with_peer_status(
-        &bob_device_db,
-        &e,
-        &[(bob_device_id, bob, "bob.epix".into())],
-        &followup.record,
-        now + 11,
-        |_| Vec::new(),
-        |_, peer_ik| (peer_ik == alice_ik).then_some(false),
-    )
-    .unwrap();
-    assert!(by_device.is_empty());
-    assert_eq!(
-        bob_name_db
-            .messages(bob_name_id, &hex::encode(conv))
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        bob_device_db
-            .messages(bob_device_id, &hex::encode(conv))
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[test]
-fn record_addressed_to_someone_else_does_not_match() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-    let alice = rand_id();
-    let bob = rand_id();
-    let eve = rand_id();
-    let alice_db = ChannelDb::memory().unwrap();
-    let eve_db = ChannelDb::memory().unwrap();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
-    let eve_id = eve_db.upsert_identity("eve.epix", "epix1eve", 0, None).unwrap();
-
-    let sent = send_message(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &[], &e.publish_bundle(&bob, "bob.epix"),
-        conv16(), "s", "b", now, &r, true,
-    )
-    .unwrap();
-
-    // Eve cannot open a record addressed to Bob.
-    let out = process_record_one(
-        &eve_db, &e, &[(eve_id, eve, "eve.epix".into())], &sent.record, now,
-        |_: &str| Vec::<serde_json::Value>::new(),
-    )
-    .unwrap();
-    assert_eq!(out, ProcessOutcome::NoMatch);
-    assert!(eve_db.threads(eve_id, "all", 0, 10).unwrap().is_empty());
-}
-
-#[test]
-fn group_thread_fans_out_with_shared_conv_and_members() {
-    // An N-person mail thread: Alice sends ONE message to Bob AND Carol. It fans
-    // out as two unlinkable pairwise envelopes that share a conv id and carry the
-    // full member list, and Alice records her own copy exactly once.
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-    let carol_db = ChannelDb::memory().unwrap();
-    let alice = rand_id();
-    let bob = rand_id();
-    let carol = rand_id();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1a", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1b", 0, None).unwrap();
-    let carol_id = carol_db.upsert_identity("carol.epix", "epix1c", 0, None).unwrap();
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let carol_bundle = e.publish_bundle(&carol, "carol.epix");
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-
-    let conv = conv16();
-    let members: Vec<String> =
-        vec!["alice.epix".into(), "bob.epix".into(), "carol.epix".into()];
-
-    // Leg to Bob records the own copy; leg to Carol does not.
-    let to_bob = send_message(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &members, &bob_bundle, conv, "Party",
-        "at 8 ZXQ1", now, &r, true,
-    )
-    .unwrap();
-    let to_carol = send_message(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &members, &carol_bundle, conv, "Party",
-        "at 8 ZXQ1", now, &r, false,
-    )
-    .unwrap();
-
-    // The two fan-out records are unlinkable from outside (different tags).
-    assert_ne!(to_bob.record["tag"], to_carol.record["tag"]);
-    // Alice recorded her sent copy exactly ONCE (one leg, not two).
-    assert_eq!(alice_db.messages(alice_id, &hex::encode(conv)).unwrap().len(), 1);
-
-    // Bob and Carol each open THEIR leg → same conv, and the thread carries the
-    // full member list so either can reply-all.
-    let recips: [(&ChannelDb, i64, IdentitySecret, &str, &serde_json::Value); 2] = [
-        (&bob_db, bob_id, bob, "bob.epix", &to_bob.record),
-        (&carol_db, carol_id, carol, "carol.epix", &to_carol.record),
-    ];
-    for (db, id, secret, my_xid, rec) in recips {
-        let resolve = |xid: &str| -> Vec<serde_json::Value> { if xid == "alice.epix" { vec![alice_bundle.clone()] } else { Vec::new() } };
-        let out = process_record_one(db, &e, &[(id, secret, my_xid.into())], rec, now + 10, &resolve)
-            .unwrap();
-        match out {
-            ProcessOutcome::Indexed { conv_id, subject, .. } => {
-                assert_eq!(subject, "Party");
-                assert_eq!(conv_id, hex::encode(conv));
-                let threads = db.threads(id, "all", 0, 10).unwrap();
-                let m = threads[0]["members"].as_str().unwrap_or("");
-                assert!(
-                    m.contains("alice.epix") && m.contains("bob.epix") && m.contains("carol.epix"),
-                    "thread carries the full member list for reply-all: {m}"
-                );
-            }
-            other => panic!("expected {my_xid} to index the group message, got {other:?}"),
-        }
-    }
-}
-
-/// M1 regression: a first-contact record whose claimed `sender_xid` does NOT
-/// match the transcript-bound `ik_a` (i.e. an impersonation of a real, published
-/// user) MUST be rejected — not indexed as if it came from that user.
-#[test]
-fn first_contact_sender_spoof_is_rejected() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-
-    let mallory_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-    let mallory = rand_id();
-    let alice = rand_id();
-    let bob = rand_id();
-    let mallory_id = mallory_db.upsert_identity("mallory.epix", "epix1m", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-
-    // Mallory seals a first-contact to Bob but CLAIMS to be Alice.
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let sent = send_message(
-        &mallory_db, &e, mallory_id, &mallory,
-        "alice.epix", // <-- the lie: Mallory's transcript ik != Alice's published ik
-        &[], &bob_bundle, conv16(), "s", "spoofed body", now, &r, true,
-    )
-    .unwrap();
-
-    // Alice IS a real, published user (so her bundle resolves and its ik differs
-    // from Mallory's transcript ik_a) — the check must catch the mismatch.
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-    let resolve = |xid: &str| -> Vec<serde_json::Value> { if xid == "alice.epix" { vec![alice_bundle.clone()] } else { Vec::new() } };
-    let out = process_record_one(
-        &bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &sent.record, now + 10, &resolve,
-    )
-    .unwrap();
-    assert_eq!(out, ProcessOutcome::NoMatch, "spoofed sender must not be indexed");
-    assert!(bob_db.threads(bob_id, "all", 0, 10).unwrap().is_empty(), "no thread from a spoof");
-
-    // Control: a FRESH spoof whose claimed sender has NO published bundle is
-    // deferred (NoMatch, and left unprocessed so it becomes indexable if a
-    // matching bundle ever syncs) rather than trusted.
-    let sent2 = send_message(
-        &mallory_db, &e, mallory_id, &mallory, "ghost.epix", &[], &bob_bundle, conv16(), "s",
-        "unverifiable", now, &r, true,
-    )
-    .unwrap();
-    let out2 = process_record_one(
-        &bob_db, &e, &[(bob_id, bob, "bob.epix".into())], &sent2.record, now + 10,
-        |_: &str| Vec::<serde_json::Value>::new(),
-    )
-    .unwrap();
-    assert_eq!(out2, ProcessOutcome::NoMatch, "unverifiable sender is deferred, not trusted");
-    assert!(bob_db.threads(bob_id, "all", 0, 10).unwrap().is_empty(), "still no thread");
-}
-
-/// Multi-device delivery: a sender with MORE THAN ONE linked identity/device may
-/// seal from any of them, and the receiver's anti-spoof must accept the message
-/// as long as the transcript key matches ONE of the sender's published bundles
-/// (not only the first). It must still refuse a device whose bundle it hasn't
-/// seen — deferring (never falsely attributing), so the message indexes once
-/// that device's bundle syncs.
-#[test]
-fn multi_device_sender_any_linked_key_accepted() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-
-    // Alice's TWO devices: distinct secrets → distinct identity keys, same name.
-    let alice_d1 = rand_id();
-    let alice_d2 = rand_id();
-    let bob = rand_id();
-    let alice_d2_id = alice_db.upsert_identity("alice.epix", "epix1a2", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let d1_bundle = e.publish_bundle(&alice_d1, "alice.epix");
-    let d2_bundle = e.publish_bundle(&alice_d2, "alice.epix");
-    // FakeEngine carries the identity key as `pub`; the real engine uses `ik`.
-    assert_ne!(d1_bundle["pub"], d2_bundle["pub"], "two devices have distinct IKs");
-
-    // Alice sends to Bob FROM DEVICE 2.
-    let sent = send_message(
-        &alice_db, &e, alice_d2_id, &alice_d2, "alice.epix", &[], &bob_bundle, conv16(),
-        "hi", "from my second device ZXQ2", now, &r, true,
-    )
-    .unwrap();
-
-    // Bob has synced BOTH of Alice's device bundles → the device-2 message is
-    // accepted even though device 1 is listed first.
-    let resolve_both = |xid: &str| -> Vec<serde_json::Value> {
-        if xid == "alice.epix" { vec![d1_bundle.clone(), d2_bundle.clone()] } else { Vec::new() }
-    };
-    let out = process_record_one(
-        &bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &sent.record, now + 10,
-        &resolve_both,
-    )
-    .unwrap();
-    match out {
-        ProcessOutcome::Indexed { sender_xid, conv_id, .. } => {
-            assert_eq!(sender_xid.as_deref(), Some("alice.epix"));
-            let msgs = bob_db.messages(bob_id, &conv_id).unwrap();
-            assert_eq!(msgs[0]["body"].as_str(), Some("from my second device ZXQ2"));
-        }
-        other => panic!("device-2 message must be accepted, got {other:?}"),
-    }
-
-    // A DIFFERENT node that has synced ONLY device 1's bundle must NOT index the
-    // device-2 message (it can't yet prove the key) — and must DEFER, not drop:
-    // no thread now, but re-probeable once device 2's bundle arrives.
-    let bob2_db = ChannelDb::memory().unwrap();
-    let bob2_id = bob2_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-    let bob2 = rand_id();
-    // Re-seal to bob2's bundle so it's addressed to this node.
-    let bob2_bundle = e.publish_bundle(&bob2, "bob.epix");
-    let sent2 = send_message(
-        &alice_db, &e, alice_d2_id, &alice_d2, "alice.epix", &[], &bob2_bundle, conv16(),
-        "hi", "second device again ZXQ3", now, &r, false,
-    )
-    .unwrap();
-    let resolve_d1_only = |xid: &str| -> Vec<serde_json::Value> {
-        if xid == "alice.epix" { vec![d1_bundle.clone()] } else { Vec::new() }
-    };
-    let deferred = process_record_one(
-        &bob2_db, &e, &[(bob2_id, bob2.clone(), "bob.epix".into())], &sent2.record, now + 10,
-        &resolve_d1_only,
-    )
-    .unwrap();
-    assert_eq!(deferred, ProcessOutcome::NoMatch, "unseen device is deferred, not attributed");
-    assert!(bob2_db.threads(bob2_id, "all", 0, 10).unwrap().is_empty(), "no thread while unproven");
-
-    // Once device 2's bundle syncs, the SAME record indexes (deferred, not dropped).
-    let now_indexed = process_record_one(
-        &bob2_db, &e, &[(bob2_id, bob2, "bob.epix".into())], &sent2.record, now + 20,
-        &resolve_both,
-    )
-    .unwrap();
-    match now_indexed {
-        ProcessOutcome::Indexed { sender_xid, .. } => {
-            assert_eq!(sender_xid.as_deref(), Some("alice.epix"), "indexed after bundle syncs");
-        }
-        other => panic!("deferred message must index once the device bundle syncs, got {other:?}"),
-    }
-}
-
-/// The count-hiding property: a send that reaches 1 destination and a send that
-/// reaches 3 destinations produce ONE pool record each, of the SAME public size
-/// (same pad bucket) with the SAME fixed number of slots — so a peer counting
-/// records or measuring sizes cannot recover the recipient/device count.
-#[test]
-fn multislot_hides_destination_count() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-    let alice_db = ChannelDb::memory().unwrap();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1a", 0, None).unwrap();
-    let alice = rand_id();
-
-    let d1 = e.publish_bundle(&rand_id(), "bob.epix");
-    let d2 = e.publish_bundle(&rand_id(), "bob.epix");
-    let d3 = e.publish_bundle(&rand_id(), "bob.epix");
-
-    let one = send_multi(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &[], &[Dest { bundle: d1.clone() }],
-        conv16(), "s", "hi ZXQ", now, &r, true,
-    )
-    .unwrap();
-    let three = send_multi(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &[],
-        &[Dest { bundle: d1 }, Dest { bundle: d2 }, Dest { bundle: d3 }],
-        conv16(), "s", "hi ZXQ", now, &r, false,
-    )
-    .unwrap();
-
-    // Each send is exactly ONE record...
-    let ct_one = one.record["ct"].as_str().unwrap();
-    let ct_three = three.record["ct"].as_str().unwrap();
-    // ...of identical public size (same pad bucket) — the 3-device send is
-    // byte-indistinguishable in width from the 1-device send.
-    assert_eq!(ct_one.len(), ct_three.len(), "1-dest and 3-dest records are the same size");
-
-    // And every record always carries the full fixed slot count (reals + dummies).
-    let bytes = |s: &str| base64_decode(s);
-    let u1 = epix_envelope::multislot::unpack_ct(&bytes(ct_one)).unwrap();
-    let u3 = epix_envelope::multislot::unpack_ct(&bytes(ct_three)).unwrap();
-    assert_eq!(u1.tags.len(), SLOTS);
-    assert_eq!(u3.tags.len(), SLOTS);
-    assert_eq!(u1.keyslots.len(), SLOTS);
-    assert_eq!(u3.keyslots.len(), SLOTS);
-    // Every keyslot is the same fixed length (real seals padded == random dummies).
-    let lens1: std::collections::HashSet<usize> = u1.keyslots.iter().map(|k| k.len()).collect();
-    assert_eq!(lens1.len(), 1, "all keyslots (real + dummy) are one fixed size");
-}
-
-/// ONE record reaches MULTIPLE recipients: alice sends to bob AND carol in a
-/// single pool record; each of their nodes processes the SAME record and indexes
-/// its own message. This is the mechanism that hides recipient count too.
-#[test]
-fn multislot_one_record_reaches_multiple_recipients() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-    let carol_db = ChannelDb::memory().unwrap();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1a", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1b", 0, None).unwrap();
-    let carol_id = carol_db.upsert_identity("carol.epix", "epix1c", 0, None).unwrap();
-    let alice = rand_id();
-    let bob = rand_id();
-    let carol = rand_id();
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let carol_bundle = e.publish_bundle(&carol, "carol.epix");
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-
-    let members = vec!["alice.epix".to_string(), "bob.epix".into(), "carol.epix".into()];
-    let sent = send_multi(
-        &alice_db, &e, alice_id, &alice, "alice.epix", &members,
-        &[Dest { bundle: bob_bundle }, Dest { bundle: carol_bundle }],
-        conv16(), "Party", "at 8 ZXQ", now, &r, true,
-    )
-    .unwrap();
-
-    let resolve = |xid: &str| -> Vec<serde_json::Value> {
-        if xid == "alice.epix" { vec![alice_bundle.clone()] } else { Vec::new() }
-    };
-    // Bob opens HIS slot in the shared record.
-    let ob = process_record_one(&bob_db, &e, &[(bob_id, bob, "bob.epix".into())], &sent.record, now + 10, &resolve).unwrap();
-    match ob {
-        ProcessOutcome::Indexed { sender_xid, conv_id, .. } => {
-            assert_eq!(sender_xid.as_deref(), Some("alice.epix"));
-            assert_eq!(bob_db.messages(bob_id, &conv_id).unwrap()[0]["body"].as_str(), Some("at 8 ZXQ"));
-        }
-        other => panic!("bob must index his slot of the shared record, got {other:?}"),
-    }
-    // Carol opens HER slot in the SAME record.
-    let oc = process_record_one(&carol_db, &e, &[(carol_id, carol, "carol.epix".into())], &sent.record, now + 10, &resolve).unwrap();
-    match oc {
-        ProcessOutcome::Indexed { sender_xid, conv_id, .. } => {
-            assert_eq!(sender_xid.as_deref(), Some("alice.epix"));
-            assert_eq!(carol_db.messages(carol_id, &conv_id).unwrap()[0]["body"].as_str(), Some("at 8 ZXQ"));
-        }
-        other => panic!("carol must index her slot of the shared record, got {other:?}"),
-    }
-}
-
-fn base64_decode(s: &str) -> Vec<u8> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.decode(s).unwrap()
-}
-
-/// Re-wrap dedup: two first-contact-openable records for the SAME conversation leg
-/// (a send retry, or a second opener that raced the first before this node had the
-/// session) must NOT create a second session or double-index the opener. The first
-/// is indexed; the second is dropped idempotently (`AlreadyProcessed`).
-#[test]
-fn first_contact_rewrap_does_not_duplicate_session() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-
-    let bob_db = ChannelDb::memory().unwrap();
-    let bob = rand_id();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-
-    // Alice's identity is fixed (same secret/name/bundle), but each opener is sealed
-    // from a FRESH sender store with no persisted session — so both are first-contact
-    // openers for the SAME conversation id, exactly as a resend / raced opener is.
-    let alice = rand_id();
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-    let conv = conv16();
-    let seal_opener = || {
-        let a_db = ChannelDb::memory().unwrap();
-        let a_id = a_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
-        send_message(
-            &a_db, &e, a_id, &alice, "alice.epix", &[], &bob_bundle, conv, "Hi",
-            "first message ZXQ", now, &r, false,
-        )
-        .unwrap()
-    };
-    let r1 = seal_opener();
-    let r2 = seal_opener();
-
-    let resolve = |xid: &str| -> Vec<serde_json::Value> {
-        if xid == "alice.epix" { vec![alice_bundle.clone()] } else { Vec::new() }
-    };
-
-    // First opener → a new first-contact conversation.
-    let o1 = process_record_one(
-        &bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &r1.record, now + 10, &resolve,
-    )
-    .unwrap();
-    let conv_hex = match o1 {
-        ProcessOutcome::Indexed { first_contact, conv_id, .. } => {
-            assert!(first_contact, "the first opener is a first contact");
-            conv_id
-        }
-        other => panic!("expected the first opener to index, got {other:?}"),
-    };
-    assert_eq!(bob_db.messages(bob_id, &conv_hex).unwrap().len(), 1);
-    let threads_before = bob_db.threads(bob_id, "all", 0, 10).unwrap().len();
-
-    // Second opener for the SAME leg → deduped: no new session, no duplicate row.
-    let o2 = process_record_one(
-        &bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &r2.record, now + 20, &resolve,
-    )
-    .unwrap();
-    assert_eq!(
-        o2,
-        ProcessOutcome::AlreadyProcessed,
-        "a re-wrap opener for an existing leg is deduped, not re-indexed"
-    );
-    assert_eq!(
-        bob_db.messages(bob_id, &conv_hex).unwrap().len(),
-        1,
-        "no duplicate message from the re-wrap opener"
-    );
-    assert_eq!(
-        bob_db.threads(bob_id, "all", 0, 10).unwrap().len(),
-        threads_before,
-        "no duplicate thread/session from the re-wrap opener"
-    );
-
-    // And it stays deduped on a rescan (marked processed, not re-probed).
-    let o3 = process_record_one(
-        &bob_db, &e, &[(bob_id, bob, "bob.epix".into())], &r2.record, now + 30, &resolve,
-    )
-    .unwrap();
-    assert_eq!(o3, ProcessOutcome::NoMatch, "the re-wrap opener is skipped on rescan");
-    assert_eq!(bob_db.messages(bob_id, &conv_hex).unwrap().len(), 1);
-}
-
-/// The Defect-A fix: a node hosting TWO channel identities, both addressed in the
-/// SAME count-hiding record, delivers the message to BOTH (one inbox row each) —
-/// not just the first. Idempotency is per (record, identity), so a rescan adds no
-/// duplicates and doesn't lose the second identity.
-#[test]
-fn one_record_delivers_to_two_local_identities() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-
-    // One node, ONE private index, TWO channel identities (two personas).
-    let node_db = ChannelDb::memory().unwrap();
-    let id_mud = node_db.upsert_identity("mud.epix", "epix1mud", 0, None).unwrap();
-    let id_work = node_db.upsert_identity("work.epix", "epix1work", 0, None).unwrap();
-    let mud = rand_id();
-    let work = rand_id();
-    let mud_bundle = e.publish_bundle(&mud, "mud.epix");
-    let work_bundle = e.publish_bundle(&work, "work.epix");
-
-    // Bob (separate node) sends ONE record addressed to BOTH of the node's identities.
-    let bob_db = ChannelDb::memory().unwrap();
-    let bob = rand_id();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let members = vec!["bob.epix".to_string(), "mud.epix".into(), "work.epix".into()];
-    let conv = conv16();
-    let conv_hex = hex::encode(conv);
-    let sent = send_multi(
-        &bob_db, &e, bob_id, &bob, "bob.epix", &members,
-        &[Dest { bundle: mud_bundle }, Dest { bundle: work_bundle }],
-        conv, "Hi", "for both personas ZXQ", now, &r, true,
-    )
-    .unwrap();
-
-    let resolve = |xid: &str| -> Vec<serde_json::Value> {
-        if xid == "bob.epix" { vec![bob_bundle.clone()] } else { Vec::new() }
-    };
-    let identities = [
-        (id_mud, mud, "mud.epix".to_string()),
-        (id_work, work, "work.epix".to_string()),
-    ];
-    let outcomes = process_record(&node_db, &e, &identities, &sent.record, now + 10, &resolve).unwrap();
-
-    // BOTH identities got the message — one outcome each.
-    assert_eq!(outcomes.len(), 2, "one record delivers to both local identities");
-    let mut got: Vec<i64> = outcomes
-        .iter()
-        .map(|o| match o {
-            ProcessOutcome::Indexed { identity_id, .. } => *identity_id,
-            other => panic!("expected Indexed, got {other:?}"),
-        })
-        .collect();
-    got.sort();
-    let mut want = vec![id_mud, id_work];
-    want.sort();
-    assert_eq!(got, want, "both mud and work identities delivered");
-    assert_eq!(node_db.messages(id_mud, &conv_hex).unwrap().len(), 1);
-    assert_eq!(node_db.messages(id_work, &conv_hex).unwrap().len(), 1);
-
-    // Rescan is idempotent for BOTH identities — no duplicates, none lost.
-    let again = process_record(&node_db, &e, &identities, &sent.record, now + 20, &resolve).unwrap();
-    assert!(again.is_empty(), "rescan delivers nothing new to either identity");
-    assert_eq!(node_db.messages(id_mud, &conv_hex).unwrap().len(), 1);
-    assert_eq!(node_db.messages(id_work, &conv_hex).unwrap().len(), 1);
-}
-
-/// The client app tag rides inside the sealed body: the sender's own copy and the
-/// recipient's thread both carry it, a mail-scoped read does not see it, and the
-/// pool record never shows it.
-#[test]
-fn app_tag_travels_inside_the_sealed_body() {
-    let e = FakeEngine;
-    let r = rule();
-    let now = 1_780_000_000_000i64;
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-    let alice = rand_id();
-    let bob = rand_id();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-    let bob_bundle = e.publish_bundle(&bob, "bob.epix");
-    let alice_bundle = e.publish_bundle(&alice, "alice.epix");
-    let resolve = |xid: &str| -> Vec<serde_json::Value> {
-        if xid == "alice.epix" { vec![alice_bundle.clone()] } else { Vec::new() }
-    };
-
-    let conv = conv16();
-    let conv_hex = hex::encode(conv);
-    let prepared = epix_envelope::prepare_multi_scheduled(
-        &alice_db, &e, alice_id, &alice, "alice.epix",
-        &["alice.epix".into(), "bob.epix".into()], &[Dest { bundle: bob_bundle }],
-        conv, "dm", "hey ZXQ", "talk", now, now, &r, true,
-    )
-    .unwrap();
-    let record = prepared.commit.record.clone();
-    alice_db.commit_outbound(&prepared.commit).unwrap();
-
-    // The sender's own copy is a talk thread, invisible to a mail-scoped read.
-    assert_eq!(alice_db.thread_app(alice_id, &conv_hex).unwrap().as_deref(), Some("talk"));
-    assert!(alice_db.threads_in_app(alice_id, Some("mail"), "all", 0, 10).unwrap().is_empty());
-    assert_eq!(alice_db.threads_in_app(alice_id, Some("talk"), "all", 0, 10).unwrap().len(), 1);
-    // The public record carries the tag only inside the ciphertext.
-    assert!(!record.to_string().contains("\"a\":\"talk\""));
-
-    match process_record_one(
-        &bob_db, &e, &[(bob_id, bob.clone(), "bob.epix".into())], &record, now + 1, resolve,
-    )
+/// The pool of a channel xite.
+fn rule_for(channel: &str) -> PoolRule {
+    PoolRule::parse(&json!({
+        "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16, "pow_bits": 4,
+        "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
+        "max_shard_bytes": 6000000
+    }))
     .unwrap()
-    {
-        ProcessOutcome::Indexed { app, conv_id, .. } => {
-            assert_eq!(app, "talk");
-            assert_eq!(conv_id, conv_hex);
+    .bound_to(channel)
+    .unwrap()
+}
+
+/// The bundles every node can see, by name.
+#[derive(Default)]
+struct Directory {
+    bundles: RefCell<HashMap<String, Vec<Value>>>,
+}
+
+impl Directory {
+    fn publish(&self, xid: &str, bundle: &Value) {
+        let mut bundles = self.bundles.borrow_mut();
+        let list = bundles.entry(xid.to_string()).or_default();
+        let ik = bundle["ik"].clone();
+        list.retain(|b| b["ik"] != ik);
+        list.push(bundle.clone());
+    }
+
+    fn of(&self, xid: &str) -> Vec<Value> {
+        self.bundles.borrow().get(xid).cloned().unwrap_or_default()
+    }
+}
+
+/// Counts how many slots were tried as a thread opener.
+struct CountingScan {
+    inner: Box<dyn FirstContactScan>,
+    probes: Arc<AtomicUsize>,
+}
+
+impl FirstContactScan for CountingScan {
+    fn open(
+        &self,
+        channel: &str,
+        tag: &[u8; 32],
+        slot: &[u8],
+        generations: &[u32],
+    ) -> Option<OpenedFirst> {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        self.inner.open(channel, tag, slot, generations)
+    }
+}
+
+/// One device of one name.
+struct Node {
+    engine: PairwiseEngine,
+    db: ChannelDb,
+    identity_db: IdentityDb,
+    identity_id: i64,
+    secret: IdentitySecret,
+    xid: String,
+    inst: [u8; 16],
+    /// (generation, exp week)
+    held: Vec<(HeldPrekey, i64)>,
+    bundle: Value,
+    probes: Arc<AtomicUsize>,
+}
+
+impl Node {
+    fn new(xid: &str, directory: &Directory) -> Self {
+        Self::with_seed(xid, rand32(), directory)
+    }
+
+    fn with_seed(xid: &str, seed: [u8; 32], directory: &Directory) -> Self {
+        let engine = PairwiseEngine;
+        let secret = IdentitySecret::new(seed);
+        let db = ChannelDb::memory().unwrap();
+        let identity_db = IdentityDb::memory().unwrap();
+        let auth = format!("epix1{}", &hex::encode(rand32())[..38]);
+        let identity_id = identity_db.upsert_identity(xid, &auth, 0, None).unwrap();
+        db.upsert_identity(xid, &auth, 0, None).unwrap();
+        let mut inst = [0u8; 16];
+        inst.copy_from_slice(&rand32()[..16]);
+        let mut node = Node {
+            engine,
+            db,
+            identity_db,
+            identity_id,
+            secret,
+            xid: xid.to_string(),
+            inst,
+            held: Vec::new(),
+            bundle: Value::Null,
+            probes: Arc::new(AtomicUsize::new(0)),
+        };
+        node.rotate(1, 3_016, directory);
+        node
+    }
+
+    /// Make a generation and publish its bundle.
+    fn rotate(&mut self, pk_idx: u32, exp_week: i64, directory: &Directory) {
+        let secret = self.engine.new_prekey(&self.secret, &rand32(), pk_idx);
+        let mut bundle =
+            self.engine
+                .build_bundle(&self.secret, &self.xid, &secret, pk_idx, exp_week, &self.inst);
+        let key = epix_crypt::new_seed();
+        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
+        let payload = self.engine.bundle_auth_payload(&bundle).unwrap();
+        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        assert!(self.engine.verify_bundle(&bundle));
+        let info = self.engine.bundle_info(&bundle).unwrap();
+        self.held.push((
+            HeldPrekey {
+                pk_idx,
+                secret,
+                bundle_hash: info.hash,
+            },
+            exp_week,
+        ));
+        directory.publish(&self.xid, &bundle);
+        self.bundle = bundle;
+    }
+
+    fn local(&self) -> Vec<LocalIdentity> {
+        let mut identity = LocalIdentity::new(
+            &self.engine,
+            self.identity_id,
+            self.secret.clone(),
+            &self.xid,
+            &self.held,
+        );
+        identity.scan = Box::new(CountingScan {
+            inner: identity.scan,
+            probes: self.probes.clone(),
+        });
+        vec![identity]
+    }
+
+    fn probes(&self) -> usize {
+        self.probes.load(Ordering::Relaxed)
+    }
+
+    /// Send one record to the given devices.
+    fn send_to(
+        &self,
+        rule: &PoolRule,
+        dests: &[&Value],
+        conv: [u8; 16],
+        subject: &str,
+        body: &str,
+        now_ms: i64,
+    ) -> SendResult {
+        let dests: Vec<Dest> = dests
+            .iter()
+            .map(|bundle| Dest {
+                bundle: (*bundle).clone(),
+                may_open: true,
+            })
+            .collect();
+        let members = vec![self.xid.clone()];
+        epix_envelope::send(
+            &self.db,
+            &self.engine,
+            &SendRequest {
+                identity_id: self.identity_id,
+                id_secret: &self.secret,
+                my_xid: &self.xid,
+                my_inst: &self.inst,
+                members: &members,
+                dests: &dests,
+                conv_id: conv,
+                subject,
+                body,
+                now_ms,
+                next_attempt_ms: now_ms,
+                rule,
+                record_own: true,
+                mail_origin: None,
+                rln_prover: None,
+            },
+        )
+        .unwrap()
+    }
+
+    /// Take one record in from the pool of `rule`.
+    fn receive(&self, rule: &PoolRule, record: &Value, directory: &Directory) -> Vec<ProcessOutcome> {
+        self.receive_at(rule, record, directory, NOW)
+    }
+
+    fn receive_at(
+        &self,
+        rule: &PoolRule,
+        record: &Value,
+        directory: &Directory,
+        now_ms: i64,
+    ) -> Vec<ProcessOutcome> {
+        let epoch = record["epoch"].as_i64().unwrap();
+        pool::verify_pool_record(record, rule, pool::week_of(epoch), now_ms)
+            .expect("the record is admitted by its pool");
+        let ctx = ProcessContext {
+            channel: &rule.channel,
+            now_ms,
+            resolve_bundle: |xid: &str| directory.of(xid),
+            peer_active: |_: &str, _: &str| Some(true),
+        };
+        process_record(
+            &self.db,
+            &self.identity_db,
+            &self.engine,
+            &self.local(),
+            record,
+            &ctx,
+        )
+        .unwrap()
+    }
+
+    fn bodies(&self, conv: [u8; 16]) -> Vec<String> {
+        self.db
+            .messages(self.identity_id, &hex::encode(conv))
+            .unwrap()
+            .iter()
+            .map(|m| m["body"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn sessions(&self, conv: [u8; 16], peer: &Node) -> Vec<i64> {
+        let peer_ik = hex::encode(self.engine.identity_key(&peer.secret));
+        self.db
+            .sessions_for_leg(self.identity_id, &hex::encode(conv), &peer_ik)
+            .unwrap()
+    }
+
+    /// The session this node would send on to `peer`, as (handshake time,
+    /// initiator key).
+    fn sending_on(&self, conv: [u8; 16], peer: &Node) -> Option<(i64, [u8; 32])> {
+        let peer_ik = hex::encode(self.engine.identity_key(&peer.secret));
+        let incarnation = self.engine.incarnation_tag(&peer.inst);
+        let id = self
+            .db
+            .sending_session(self.identity_id, &hex::encode(conv), &peer_ik, &incarnation)
+            .unwrap()?;
+        let facts = self
+            .engine
+            .session_facts(&self.db.session_ratchet(id).unwrap())
+            .unwrap();
+        Some((facts.hs_ms, facts.initiator_ik))
+    }
+}
+
+fn indexed(outcomes: &[ProcessOutcome]) -> Option<(&str, bool)> {
+    outcomes.iter().find_map(|o| match o {
+        ProcessOutcome::Indexed {
+            subject,
+            first_contact,
+            ..
+        } => Some((subject.as_str(), *first_contact)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_thread_opens_and_continues_in_both_directions() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [9u8; 16];
+
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "meet at ZXQ1", NOW);
+    // The record fills its pad bucket exactly and shows nothing of the body.
+    let ct = base64_decode(first.record["ct"].as_str().unwrap());
+    assert_eq!(ct.len(), 20_480);
+    assert!(!ct.windows(4).any(|w| w == b"ZXQ1"));
+    assert_eq!(first.record.as_object().unwrap().len(), 7);
+
+    let outcomes = bob.receive(&rule, &first.record, &directory);
+    assert_eq!(indexed(&outcomes), Some(("Hi", true)));
+    assert_eq!(bob.bodies(conv), ["meet at ZXQ1"]);
+    assert_eq!(bob.db.unread_count(bob.identity_id).unwrap(), 1);
+    // The sender is the name the matching bundle was published under.
+    match &outcomes[0] {
+        ProcessOutcome::Indexed { sender_xid, .. } => {
+            assert_eq!(sender_xid.as_deref(), Some("alice.epix"))
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(bob_db.thread_app(bob_id, &conv_hex).unwrap().as_deref(), Some("talk"));
-    assert_eq!(bob_db.threads_in_app(bob_id, Some("talk"), "all", 0, 10).unwrap().len(), 1);
-    assert!(bob_db.threads_in_app(bob_id, Some("mail"), "all", 0, 10).unwrap().is_empty());
-    assert_eq!(bob_db.unread_count_in_app(bob_id, Some("talk")).unwrap(), 1);
-    assert_eq!(bob_db.unread_count_in_app(bob_id, Some("mail")).unwrap(), 0);
-    assert_eq!(bob_db.search_in_app(bob_id, Some("mail"), "ZXQ", 10).unwrap().len(), 0);
-    assert_eq!(bob_db.search_in_app(bob_id, Some("talk"), "ZXQ", 10).unwrap().len(), 1);
+
+    // Bob answers on the session Alice opened; Alice answers back.
+    let reply = bob.send_to(&rule, &[&alice.bundle], conv, "re", "sounds good", NOW + 1);
+    assert_eq!(indexed(&alice.receive(&rule, &reply.record, &directory)), Some(("re", false)));
+    let third = alice.send_to(&rule, &[&bob.bundle], conv, "re2", "on my way", NOW + 2);
+    assert_eq!(indexed(&bob.receive(&rule, &third.record, &directory)), Some(("re2", false)));
+    // Each side holds the whole thread: what it received and its own copies.
+    assert_eq!(bob.bodies(conv), ["meet at ZXQ1", "sounds good", "on my way"]);
+    assert_eq!(alice.bodies(conv), ["meet at ZXQ1", "sounds good", "on my way"]);
+
+    // One session on each side, and no second thread opener was ever sent.
+    assert_eq!(alice.sessions(conv, &bob).len(), 1);
+    assert_eq!(bob.sessions(conv, &alice).len(), 1);
+    assert_eq!(alice.sending_on(conv, &bob), bob.sending_on(conv, &alice));
+
+    // A record a node has already taken in changes nothing the second time.
+    assert_eq!(bob.receive(&rule, &third.record, &directory), []);
+    assert_eq!(bob.bodies(conv).len(), 3);
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+}
+
+/// Re-wrap the sealed `ct` of a record in a new record of the same pool: a new
+/// throwaway author, a new proof of work, a new signature.
+fn rewrap(record: &Value, rule: &PoolRule) -> Value {
+    let key = epix_crypt::new_seed();
+    let mut copy = json!({
+        "v": 1,
+        "epoch": record["epoch"],
+        "tag": record["tag"],
+        "ct": record["ct"],
+        "pow": 0,
+        "author": epix_crypt::privatekey_to_address(&key).unwrap(),
+    });
+    pool::solve_pow(&mut copy, rule, rule.pow_bits);
+    copy["sign"] = json!(epix_crypt::sign(&pool::signed_data(&copy, rule), &key).unwrap());
+    copy
+}
+
+#[test]
+fn a_replayed_opener_is_accepted_once() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [1u8; 16];
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "once", NOW);
+    assert_eq!(indexed(&bob.receive(&rule, &first.record, &directory)), Some(("Hi", true)));
+
+    // The same sealed bytes in a new record: a different record id, so the
+    // record itself is new to Bob, but the opener inside is not.
+    let replay = rewrap(&first.record, &rule);
+    assert_ne!(replay["sign"], first.record["sign"]);
+    assert_eq!(
+        bob.receive(&rule, &replay, &directory),
+        [ProcessOutcome::AlreadyProcessed]
+    );
+    assert_eq!(bob.bodies(conv), ["once"]);
+    assert_eq!(bob.sessions(conv, &alice).len(), 1);
+    // And it is settled: a third look does not probe it again.
+    let before = bob.probes();
+    assert_eq!(bob.receive(&rule, &replay, &directory), []);
+    assert_eq!(bob.probes(), before);
+}
+
+#[test]
+fn an_opener_is_single_use_even_when_the_channel_file_is_lost() {
+    let directory = Directory::default();
+    let (alice, mut bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [2u8; 16];
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "once", NOW);
+    assert_eq!(indexed(&bob.receive(&rule, &first.record, &directory)), Some(("Hi", true)));
+
+    // Bob's channel file is gone, with its sessions, its messages and its
+    // marks. The consumed-opener set is in the identity file and stays.
+    bob.db = ChannelDb::memory().unwrap();
+    let auth = bob
+        .identity_db
+        .identity_by_id(bob.identity_id)
+        .unwrap()
+        .unwrap()
+        .auth_address;
+    bob.db.upsert_identity("bob.epix", &auth, 0, None).unwrap();
+    assert_eq!(
+        bob.receive(&rule, &first.record, &directory),
+        [ProcessOutcome::AlreadyProcessed]
+    );
+    assert!(bob.sessions(conv, &alice).is_empty(), "no session is derived a second time");
+    assert!(bob.bodies(conv).is_empty());
+}
+
+#[test]
+fn both_sides_opening_at_once_lose_nothing_and_agree_on_one_session() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [3u8; 16];
+
+    // Each writes before it has seen the other's record.
+    let from_alice = alice.send_to(&rule, &[&bob.bundle], conv, "a1", "from alice", NOW);
+    let from_bob = bob.send_to(&rule, &[&alice.bundle], conv, "b1", "from bob", NOW + 5);
+    assert_eq!(indexed(&bob.receive(&rule, &from_alice.record, &directory)), Some(("a1", true)));
+    assert_eq!(indexed(&alice.receive(&rule, &from_bob.record, &directory)), Some(("b1", true)));
+
+    // Each message arrived once, and each side holds both sessions.
+    assert_eq!(bob.bodies(conv), ["from alice", "from bob"]);
+    assert_eq!(alice.bodies(conv), ["from alice", "from bob"]);
+    assert_eq!(alice.sessions(conv, &bob).len(), 2);
+    assert_eq!(bob.sessions(conv, &alice).len(), 2);
+
+    // Both now send on the session the other one opened (the one each is
+    // certain the other holds). The next exchange settles the ranking: the
+    // session with the later handshake wins on both sides.
+    let a2 = alice.send_to(&rule, &[&bob.bundle], conv, "a2", "second from alice", NOW + 10);
+    let b2 = bob.send_to(&rule, &[&alice.bundle], conv, "b2", "second from bob", NOW + 11);
+    assert_eq!(indexed(&bob.receive(&rule, &a2.record, &directory)), Some(("a2", false)));
+    assert_eq!(indexed(&alice.receive(&rule, &b2.record, &directory)), Some(("b2", false)));
+    let a3 = alice.send_to(&rule, &[&bob.bundle], conv, "a3", "third from alice", NOW + 20);
+    let b3 = bob.send_to(&rule, &[&alice.bundle], conv, "b3", "third from bob", NOW + 21);
+    assert_eq!(indexed(&bob.receive(&rule, &a3.record, &directory)), Some(("a3", false)));
+    assert_eq!(indexed(&alice.receive(&rule, &b3.record, &directory)), Some(("b3", false)));
+
+    let (on_alice, on_bob) = (alice.sending_on(conv, &bob), bob.sending_on(conv, &alice));
+    assert_eq!(on_alice, on_bob, "both sides send on the same session");
+    assert_eq!(on_alice.unwrap().0, NOW + 5, "the session with the later handshake");
+    assert_eq!(alice.bodies(conv).len(), 6);
+    assert_eq!(bob.bodies(conv).len(), 6);
+    // No further thread opener was sent after the first two.
+    assert_eq!(alice.sessions(conv, &bob).len(), 2);
+    assert_eq!(bob.sessions(conv, &alice).len(), 2);
+}
+
+#[test]
+fn a_record_for_someone_else_is_probed_once() {
+    let directory = Directory::default();
+    let (alice, bob, carol) = (
+        Node::new("alice.epix", &directory),
+        Node::new("bob.epix", &directory),
+        Node::new("carol.epix", &directory),
+    );
+    let rule = rule_for(&channel_address());
+    let record = alice
+        .send_to(&rule, &[&bob.bundle], [4u8; 16], "Hi", "for bob", NOW)
+        .record;
+
+    assert_eq!(carol.receive(&rule, &record, &directory), []);
+    assert_eq!(carol.probes(), SLOTS, "every slot was tried once");
+    let id = record_id(record["sign"].as_str().unwrap());
+    assert!(carol.db.no_first_contact(&id, carol.identity_id).unwrap());
+    assert!(!carol.db.is_processed(&id, carol.identity_id).unwrap());
+
+    // The mark is final: no further probe, also after a new generation.
+    assert_eq!(carol.receive(&rule, &record, &directory), []);
+    assert_eq!(carol.probes(), SLOTS);
+
+    // Bob, whom it is for, stops at the slot that opens.
+    assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
+    assert!(bob.probes() <= SLOTS);
+    assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap());
+}
+
+#[test]
+fn only_generations_that_cover_the_records_week_are_tried() {
+    let directory = Directory::default();
+    let (alice, mut bob, carol) = (
+        Node::new("alice.epix", &directory),
+        Node::new("bob.epix", &directory),
+        Node::new("carol.epix", &directory),
+    );
+    let rule = rule_for(&channel_address());
+    // Week 3,000. Carol holds one generation that expired in week 2,990 and
+    // one that expires in 3,020, more than 17 weeks ahead: neither covers it.
+    let mut carol = carol;
+    carol.held.clear();
+    carol.rotate(1, 2_990, &directory);
+    carol.rotate(2, 3_020, &directory);
+    let record = alice
+        .send_to(&rule, &[&bob.bundle], [5u8; 16], "Hi", "for bob", NOW)
+        .record;
+    assert_eq!(carol.receive(&rule, &record, &directory), []);
+    assert_eq!(carol.probes(), 0, "no key Carol holds could open an opener of this week");
+    let id = record_id(record["sign"].as_str().unwrap());
+    assert!(carol.db.no_first_contact(&id, carol.identity_id).unwrap());
+
+    // Bob holds the generation the opener was sealed to and a newer one. The
+    // opener opens with the right one, whichever is tried first.
+    bob.rotate(2, 3_017, &directory);
+    assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
+}
+
+#[test]
+fn an_opener_waits_for_its_senders_bundle() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [6u8; 16];
+    let record = alice
+        .send_to(&rule, &[&bob.bundle], conv, "Hi", "who am I", NOW)
+        .record;
+
+    // Bob has not synced Alice's bundle yet: he cannot tell her message from
+    // one that only claims her name.
+    let alices = directory.bundles.borrow_mut().remove("alice.epix").unwrap();
+    assert_eq!(bob.receive(&rule, &record, &directory), []);
+    let id = record_id(record["sign"].as_str().unwrap());
+    assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap(), "not settled");
+    assert!(!bob.db.is_processed(&id, bob.identity_id).unwrap());
+    assert!(bob.bodies(conv).is_empty());
+    assert!(bob.sessions(conv, &alice).is_empty());
+
+    // Someone else's bundle under Alice's name does not help.
+    let mallory = Node::new("mallory.epix", &directory);
+    directory
+        .bundles
+        .borrow_mut()
+        .insert("alice.epix".into(), vec![mallory.bundle.clone()]);
+    assert_eq!(bob.receive(&rule, &record, &directory), []);
+    assert!(bob.bodies(conv).is_empty());
+
+    // The real bundle arrives.
+    directory.bundles.borrow_mut().insert("alice.epix".into(), alices);
+    assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
+    assert_eq!(bob.bodies(conv), ["who am I"]);
+}
+
+#[test]
+fn a_name_in_the_body_is_not_believed_without_its_key() {
+    let directory = Directory::default();
+    let (alice, bob, mallory) = (
+        Node::new("alice.epix", &directory),
+        Node::new("bob.epix", &directory),
+        Node::new("mallory.epix", &directory),
+    );
+    let rule = rule_for(&channel_address());
+    let conv = [7u8; 16];
+    // Mallory writes Alice's name into the body of her own record.
+    let mut forger = mallory;
+    forger.xid = "alice.epix".into();
+    let record = forger
+        .send_to(&rule, &[&bob.bundle], conv, "urgent", "send money", NOW)
+        .record;
+    assert_eq!(bob.receive(&rule, &record, &directory), []);
+    assert!(bob.bodies(conv).is_empty());
+    let _ = alice;
+}
+
+#[test]
+fn a_claim_another_pass_holds_leaves_the_record_for_later() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [8u8; 16];
+    let record = alice
+        .send_to(&rule, &[&bob.bundle], conv, "Hi", "later", NOW)
+        .record;
+    let id = record_id(record["sign"].as_str().unwrap());
+
+    // Find the opener's tag and claim it, as a pass that crashed between its
+    // first and second step would have left it.
+    let ct = base64_decode(record["ct"].as_str().unwrap());
+    let scan = bob.engine.first_contact_scan(
+        &bob.secret,
+        &bob.held.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>(),
+    );
+    let tag: [u8; 32] = (0..SLOTS)
+        .map(|j| <[u8; 32]>::try_from(&ct[j * 32..(j + 1) * 32]).unwrap())
+        .enumerate()
+        .find(|(j, tag)| {
+            let at = SLOTS * 32 + j * epix_envelope::SLOT_LEN;
+            scan.open(&rule.channel, tag, &ct[at..at + epix_envelope::SLOT_LEN], &[1])
+                .is_some()
+        })
+        .map(|(_, tag)| tag)
+        .unwrap();
+    bob.identity_db
+        .claim(&tag, bob.identity_id, 1, &rule.channel, &id)
+        .unwrap();
+
+    assert_eq!(bob.receive(&rule, &record, &directory), []);
+    assert!(bob.bodies(conv).is_empty());
+    assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap(), "no mark while claimed");
+    assert!(!bob.db.is_processed(&id, bob.identity_id).unwrap());
+
+    // The check finds no processed mark for the claimed record, so the claim
+    // is released and the opener is accepted on the next pass.
+    bob.identity_db.release(&tag).unwrap();
+    assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
+    assert_eq!(bob.bodies(conv), ["later"]);
+}
+
+#[test]
+fn a_record_opens_only_in_the_channel_it_was_sealed_for() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let (mail, clone) = (rule_for(&channel_address()), rule_for(&channel_address()));
+    let conv = [10u8; 16];
+    let record = alice
+        .send_to(&mail, &[&bob.bundle], conv, "Hi", "in mail", NOW)
+        .record;
+
+    // The record is not admitted by another pool.
+    let week = pool::week_of(record["epoch"].as_i64().unwrap());
+    assert!(pool::verify_pool_record(&record, &clone, week, NOW).is_err());
+    // And its sealed bytes, re-wrapped as a valid record of the other pool,
+    // open for nobody there.
+    let lifted = rewrap(&record, &clone);
+    assert!(pool::verify_pool_record(&lifted, &clone, week, NOW).is_ok());
+    assert_eq!(bob.receive(&clone, &lifted, &directory), []);
+    assert!(bob.bodies(conv).is_empty());
+    // In its own channel it opens.
+    assert_eq!(indexed(&bob.receive(&mail, &record, &directory)), Some(("Hi", true)));
+}
+
+#[test]
+fn one_record_reaches_several_devices_and_names() {
+    let directory = Directory::default();
+    let alice = Node::new("alice.epix", &directory);
+    let (bob_laptop, bob_phone) = (Node::new("bob.epix", &directory), Node::new("bob.epix", &directory));
+    let carol = Node::new("carol.epix", &directory);
+    let rule = rule_for(&channel_address());
+    let conv = [11u8; 16];
+    let record = alice
+        .send_to(
+            &rule,
+            &[&bob_laptop.bundle, &bob_phone.bundle, &carol.bundle],
+            conv,
+            "all",
+            "to three devices",
+            NOW,
+        )
+        .record;
+    for node in [&bob_laptop, &bob_phone, &carol] {
+        assert_eq!(indexed(&node.receive(&rule, &record, &directory)), Some(("all", true)));
+        assert_eq!(node.bodies(conv), ["to three devices"]);
+    }
+    // Alice holds one session per device, not per name.
+    assert_eq!(alice.sessions(conv, &bob_laptop).len(), 1);
+    assert_eq!(alice.sessions(conv, &bob_phone).len(), 1);
+    // Each device answers on its own session.
+    let reply = bob_phone.send_to(&rule, &[&alice.bundle], conv, "re", "from the phone", NOW + 1);
+    assert_eq!(indexed(&alice.receive(&rule, &reply.record, &directory)), Some(("re", false)));
+
+    // More devices than a record has slots is refused, not cut short.
+    let many: Vec<Node> = (0..SLOTS + 1).map(|i| Node::new(&format!("n{i}.epix"), &directory)).collect();
+    let dests: Vec<Dest> = many
+        .iter()
+        .map(|n| Dest {
+            bundle: n.bundle.clone(),
+            may_open: true,
+        })
+        .collect();
+    let members = vec!["alice.epix".to_string()];
+    let request = SendRequest {
+        identity_id: alice.identity_id,
+        id_secret: &alice.secret,
+        my_xid: "alice.epix",
+        my_inst: &alice.inst,
+        members: &members,
+        dests: &dests,
+        conv_id: conv,
+        subject: "s",
+        body: "b",
+        now_ms: NOW,
+        next_attempt_ms: NOW,
+        rule: &rule,
+        record_own: false,
+        mail_origin: None,
+        rln_prover: None,
+    };
+    assert!(epix_envelope::prepare_send(&alice.db, &alice.engine, &request).is_err());
+}
+
+#[test]
+fn a_send_refuses_what_it_cannot_do_whole() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let members = vec!["alice.epix".to_string()];
+    let request = |dests: &[Dest], body: &str, rule: &PoolRule| {
+        epix_envelope::prepare_send(
+            &alice.db,
+            &alice.engine,
+            &SendRequest {
+                identity_id: alice.identity_id,
+                id_secret: &alice.secret,
+                my_xid: "alice.epix",
+                my_inst: &alice.inst,
+                members: &members,
+                dests,
+                conv_id: [12u8; 16],
+                subject: "s",
+                body,
+                now_ms: NOW,
+                next_attempt_ms: NOW,
+                rule,
+                record_own: false,
+                mail_origin: None,
+                rln_prover: None,
+            },
+        )
+        .map(|prepared| prepared.commit.record)
+    };
+    let to_bob = |may_open| {
+        vec![Dest {
+            bundle: bob.bundle.clone(),
+            may_open,
+        }]
+    };
+
+    // A body above the largest bucket.
+    let too_long = "x".repeat(131_072 - BODY_OVERHEAD);
+    assert!(request(&to_bob(true), &too_long, &rule).is_err());
+    // No destinations.
+    assert!(request(&[], "b", &rule).is_err());
+    // A bundle that is not a bundle.
+    let broken = vec![Dest {
+        bundle: json!({"v": 4, "xid": "bob.epix"}),
+        may_open: true,
+    }];
+    assert!(request(&broken, "b", &rule).is_err());
+    // A device with no session whose bundle may not open a thread.
+    assert!(request(&to_bob(false), "b", &rule).is_err());
+    // A pool of the old class, or one that does not know its address.
+    let old = PoolRule {
+        class: pool::POOL_RECORD_FORMAT.into(),
+        ..rule.clone()
+    };
+    assert!(request(&to_bob(true), "b", &old).is_err());
+    let unbound = PoolRule {
+        channel: String::new(),
+        ..rule.clone()
+    };
+    assert!(request(&to_bob(true), "b", &unbound).is_err());
+    // Nothing above stored a session or a record.
+    assert!(alice.sessions([12u8; 16], &bob).is_empty());
+    assert!(alice.db.pending_outbound(usize::MAX).unwrap().is_empty());
+    // And the same request, allowed, works.
+    assert!(request(&to_bob(true), "b", &rule).is_ok());
+}
+
+#[test]
+fn an_opener_dated_far_ahead_of_its_record_is_refused() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [13u8; 16];
+    // Alice's clock for the handshake is five days ahead of the day the
+    // record is stamped with. The record's day is today's, so the pool
+    // admits it; the handshake time is what is refused.
+    let dests = vec![Dest {
+        bundle: bob.bundle.clone(),
+        may_open: true,
+    }];
+    let members = vec!["alice.epix".to_string()];
+    let ahead = NOW + 5 * MS_PER_DAY;
+    let mut prepared = epix_envelope::prepare_send(
+        &alice.db,
+        &alice.engine,
+        &SendRequest {
+            identity_id: alice.identity_id,
+            id_secret: &alice.secret,
+            my_xid: "alice.epix",
+            my_inst: &alice.inst,
+            members: &members,
+            dests: &dests,
+            conv_id: conv,
+            subject: "s",
+            body: "from the future",
+            now_ms: ahead,
+            next_attempt_ms: ahead,
+            rule: &rule,
+            record_own: false,
+            mail_origin: None,
+            rln_prover: None,
+        },
+    )
+    .unwrap();
+    // Re-stamp the record with today's day, as a sender with a wrong
+    // handshake clock but a right calendar would produce it.
+    let key = epix_crypt::new_seed();
+    let record = prepared.commit.record.as_object_mut().unwrap();
+    record.insert("epoch".into(), json!(pool::epoch_now(NOW)));
+    record.insert("author".into(), json!(epix_crypt::privatekey_to_address(&key).unwrap()));
+    record.remove("sign");
+    let mut record = Value::Object(record.clone());
+    pool::solve_pow(&mut record, &rule, rule.pow_bits);
+    record["sign"] = json!(epix_crypt::sign(&pool::signed_data(&record, &rule), &key).unwrap());
+
+    assert_eq!(bob.receive(&rule, &record, &directory), []);
+    assert!(bob.bodies(conv).is_empty());
+    assert!(bob.sessions(conv, &alice).is_empty());
 }

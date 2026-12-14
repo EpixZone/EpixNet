@@ -14,11 +14,15 @@
 use epix_core::{Error, Result};
 use epix_db::Database;
 use epix_envelope::{
-    EnvelopeStore, InboundCommit, NewSession, OutboundCommit, OutboundMessage, OutboundRecovery,
-    OutboundSession, PendingOutbound, RlnReservation, SessionMatch,
+    EnvelopeStore, InboundCommit, OutboundCommit, OutboundMessage, OutboundRecovery,
+    OutboundSession, PendingOutbound, RlnReservation, SessionFacts, SessionMatch,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
+
+/// Every thread of a channel file belongs to that channel. The `app` column
+/// predates one file per channel and always holds this value now.
+const MAIL_APP: &str = "mail";
 
 #[path = "sent_history.rs"]
 mod sent_history;
@@ -61,21 +65,34 @@ CREATE TABLE IF NOT EXISTS session (
     identity_id   INTEGER NOT NULL REFERENCES identity(identity_id),
     conv_id       TEXT NOT NULL,
     peer_xid      TEXT,
-    -- The peer DEVICE's identity key (leg key). One human `peer_xid` may have
-    -- several devices, each a distinct pairwise ratchet, so the leg is keyed by
-    -- the device key, NOT the human name. NOT NULL (a device always has an ik;
-    -- '' only for legacy pre-v3 rows) so the UNIQUE below actually fires — SQLite
-    -- treats NULLs as distinct, which previously let NULL-peer sessions duplicate.
+    -- The peer DEVICE's identity key (leg key). One name may have several
+    -- devices, each with its own pairwise sessions.
     peer_ik       TEXT NOT NULL DEFAULT '',
-    -- Linked-identity address that published peer_ik. Retained even if the
-    -- bundle file is later removed, so device revocation remains enforceable.
+    -- Linked-identity address that published peer_ik. Kept even if the bundle
+    -- file is later removed, so device revocation stays enforceable.
     peer_auth     TEXT,
-    role          TEXT NOT NULL,
     ratchet       BLOB NOT NULL,
     enc           INTEGER NOT NULL DEFAULT 0,
     established_ms INTEGER NOT NULL,
-    -- One pairwise session PER peer DEVICE in a (possibly group) conversation.
-    UNIQUE(identity_id, conv_id, peer_ik));
+    -- What sessions of one leg are ranked by: the initiator's handshake time
+    -- and identity key. Both come from the handshake, so both sides rank
+    -- alike.
+    hs_ms         INTEGER NOT NULL DEFAULT 0,
+    initiator_ik  TEXT NOT NULL DEFAULT '',
+    -- The peer's incarnation tag when the session was made. A session may
+    -- send only while this equals the tag of the peer's pinned bundle.
+    peer_it       BLOB NOT NULL DEFAULT x'',
+    -- Whether this node opened the session.
+    mine          INTEGER NOT NULL DEFAULT 0,
+    -- Whether the peer holds the session for certain: it opened it, or a
+    -- record of the peer has arrived on it.
+    usable        INTEGER NOT NULL DEFAULT 0,
+    -- When both sides became known to hold it, or NULL.
+    settled_ms    INTEGER,
+    -- When a record last arrived on it.
+    last_recv_ms  INTEGER NOT NULL DEFAULT 0);
+-- A leg (identity, conversation, peer device) may hold several sessions.
+CREATE INDEX IF NOT EXISTS session_leg ON session(identity_id, conv_id, peer_ik);
 
 CREATE TABLE IF NOT EXISTS expected_tag (
     tag           BLOB PRIMARY KEY NOT NULL,
@@ -145,6 +162,20 @@ CREATE TABLE IF NOT EXISTS processed (
     identity_id   INTEGER NOT NULL,
     PRIMARY KEY(sign_h, identity_id));
 
+-- A record whose slots were all tried as a thread opener to an identity and
+-- did not open. The mark is final and names no prekey generation.
+CREATE TABLE IF NOT EXISTS no_first_contact (
+    record_id     BLOB NOT NULL,
+    identity_id   INTEGER NOT NULL,
+    PRIMARY KEY(record_id, identity_id));
+
+-- An own message that did not reach a recipient name: it is shown as not
+-- sent to that name, never as sent.
+CREATE TABLE IF NOT EXISTS unsent (
+    msg_id        INTEGER NOT NULL,
+    peer_xid      TEXT NOT NULL,
+    PRIMARY KEY(msg_id, peer_xid));
+
 -- Exact signed records awaiting successful pool append. Session advances and
 -- the corresponding row are inserted in one transaction, so a crash can only
 -- leave an appendable record, never a stranded ratchet advance.
@@ -163,7 +194,12 @@ CREATE TABLE IF NOT EXISTS outbound (
     rln_first_unit INTEGER,
     rln_weight    INTEGER,
     rln_root      BLOB,
-    last_error    TEXT);
+    last_error    TEXT,
+    -- queued, parked, failed or waiting_bundle.
+    state         TEXT NOT NULL DEFAULT 'queued',
+    -- For a record that carries a thread opener: the lowest `exp` week of the
+    -- bundles it was sealed to. After that week it is not published any more.
+    opener_exp    INTEGER);
 CREATE INDEX IF NOT EXISTS outbound_due ON outbound(next_attempt_ms, outbox_id);
 
 -- Ordering is scoped to the ratchet legs touched by a row. A multi-recipient
@@ -488,7 +524,11 @@ impl ChannelDb {
     /// v5/v6 = durable outbox recovery and per-leg ordering. v7 = per-identity
     /// setup columns, `outbound.identity_id`, `thread.app`.
     /// v8 = stable sent-message IDs and per-device mail delivery progress.
-    const SCHEMA_VERSION: i64 = 8;
+    /// v9 = the cutover to the hybrid handshake: several sessions per leg with
+    /// their ranking columns, the first-contact and unsent marks, outbox
+    /// states. Old sessions and queued records cannot be used any more and are
+    /// removed (see [`ChannelDb::migrate_to_v9`]).
+    const SCHEMA_VERSION: i64 = 9;
 
     fn open_inner(db: Database, enc_key: Option<[u8; 32]>) -> Result<Self> {
         let me = Self { db, enc_key };
@@ -514,6 +554,9 @@ impl ChannelDb {
         }
         if prior < 8 {
             me.migrate_sent_history()?;
+        }
+        if prior < 9 {
+            me.migrate_to_v9()?;
         }
         // Each migration advances user_version in the same transaction as its
         // schema mutation. This final assignment is only a no-op for current
@@ -922,6 +965,146 @@ impl ChannelDb {
             .query_map([], |row| row.get::<_, String>(1))
             .map_err(db_err)?;
         rows.map(|row| row.map_err(db_err)).collect()
+    }
+
+    /// The cutover to the hybrid handshake. Old sessions rest on classical
+    /// keys only and old queued records are sealed in a format nothing can
+    /// open any more, so both go. Messages and threads stay.
+    ///
+    /// A queued record that never left this node must not leave its message
+    /// looking sent. Before the rows are deleted, each one leaves an `unsent`
+    /// mark for every recipient name it had a slot for: the conversation comes
+    /// from the row's `conversation` dependency key, the names from the
+    /// sessions of its `leg` keys, and the message is the newest own message
+    /// of that conversation written no later than the row. A row that only
+    /// carried copies for this identity's own other devices leaves no mark.
+    ///
+    /// Sent-copy progress is cleared, so every device sends its sent history
+    /// to its sibling devices again; duplicates are dropped by source id.
+    ///
+    /// This runs when a file of schema 8 is opened, which the node only does
+    /// in the cutover, after its last pass over the old pool.
+    fn migrate_to_v9(&self) -> Result<()> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+
+        let queued: Vec<(i64, i64)> = {
+            let mut stmt = tx
+                .prepare("SELECT outbox_id, created_ms FROM outbound")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db_err)?;
+            rows.collect::<std::result::Result<_, _>>().map_err(db_err)?
+        };
+        for (outbox_id, created_ms) in queued {
+            let keys: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT dep_key FROM outbound_dependency WHERE outbox_id=?1")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([outbox_id], |row| row.get(0))
+                    .map_err(db_err)?;
+                rows.collect::<std::result::Result<_, _>>().map_err(db_err)?
+            };
+            let mut conversation: Option<(i64, String)> = None;
+            let mut names = std::collections::BTreeSet::new();
+            for key in &keys {
+                let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(key) else {
+                    continue;
+                };
+                match parts.as_slice() {
+                    [kind, identity, conv] if kind == "conversation" => {
+                        if let (Some(identity), Some(conv)) = (identity.as_i64(), conv.as_str()) {
+                            conversation = Some((identity, conv.to_string()));
+                        }
+                    }
+                    [kind, identity, conv, peer_ik] if kind == "leg" => {
+                        let (Some(identity), Some(conv), Some(peer_ik)) =
+                            (identity.as_i64(), conv.as_str(), peer_ik.as_str())
+                        else {
+                            continue;
+                        };
+                        if conv.starts_with(epix_envelope::SENT_COPY_OUT) {
+                            continue;
+                        }
+                        let name: Option<String> = tx
+                            .query_row(
+                                "SELECT peer_xid FROM session
+                                 WHERE identity_id=?1 AND conv_id=?2 AND peer_ik=?3",
+                                rusqlite::params![identity, conv, peer_ik],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(db_err)?
+                            .flatten();
+                        if let Some(name) = name.filter(|n| !n.is_empty()) {
+                            names.insert(name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some((identity, conv)) = conversation else {
+                continue;
+            };
+            if names.is_empty() {
+                continue;
+            }
+            let msg_id: Option<i64> = tx
+                .query_row(
+                    "SELECT msg_id FROM msg
+                     WHERE identity_id=?1 AND conv_id=?2 AND dir='out' AND sign_h IS NULL
+                       AND sent_ms<=?3
+                     ORDER BY sent_ms DESC, msg_id DESC LIMIT 1",
+                    rusqlite::params![identity, conv, created_ms],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(msg_id) = msg_id else {
+                continue;
+            };
+            for name in names {
+                tx.execute(
+                    "INSERT OR IGNORE INTO unsent (msg_id, peer_xid) VALUES (?1, ?2)",
+                    rusqlite::params![msg_id, name],
+                )
+                .map_err(db_err)?;
+            }
+        }
+
+        tx.execute_batch(
+            "DELETE FROM outbound_dependency;
+             DELETE FROM outbound_route_cleanup;
+             DELETE FROM outbound;
+             DROP TABLE IF EXISTS expected_tag;
+             DROP TABLE IF EXISTS session;
+             DELETE FROM mail_sync_retry_position;",
+        )
+        .map_err(db_err)?;
+        for table in ["mail_sync_cursor", "mail_sync_staged"] {
+            if !Self::table_columns(&tx, table)?.is_empty() {
+                tx.execute_batch(&format!("DELETE FROM {table};"))
+                    .map_err(db_err)?;
+            }
+        }
+        let outbound = Self::table_columns(&tx, "outbound")?;
+        for (column, sql) in [
+            (
+                "state",
+                "ALTER TABLE outbound ADD COLUMN state TEXT NOT NULL DEFAULT 'queued'",
+            ),
+            ("opener_exp", "ALTER TABLE outbound ADD COLUMN opener_exp INTEGER"),
+        ] {
+            if !outbound.contains(column) {
+                tx.execute_batch(sql).map_err(db_err)?;
+            }
+        }
+        // The session tables come back in their new shape.
+        tx.execute_batch(SCHEMA).map_err(db_err)?;
+        tx.execute_batch("PRAGMA user_version = 9").map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     fn migrate_to_v7(&self) -> Result<()> {
@@ -1390,6 +1573,38 @@ impl ChannelDb {
         Ok(())
     }
 
+    /// Whether every slot of this record was already tried as a thread
+    /// opener to this identity and none opened.
+    pub fn no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<bool> {
+        let conn = self.db.conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM no_first_contact WHERE record_id=?1 AND identity_id=?2)",
+            rusqlite::params![record_id, identity_id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    pub fn mark_no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<()> {
+        let conn = self.db.conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO no_first_contact (record_id, identity_id) VALUES (?1, ?2)",
+            rusqlite::params![record_id, identity_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The recipient names an own message did not reach.
+    pub fn unsent_to(&self, msg_id: i64) -> Result<Vec<String>> {
+        let conn = self.db.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT peer_xid FROM unsent WHERE msg_id=?1 ORDER BY peer_xid")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([msg_id], |row| row.get(0)).map_err(db_err)?;
+        rows.map(|row| row.map_err(db_err)).collect()
+    }
+
     // --- tag matching -----------------------------------------------------
 
     /// Find the session an inbound `tag` is expected by (Tier-1 O(1) lookup).
@@ -1448,74 +1663,55 @@ impl ChannelDb {
         self.dec_blob(&blob, enc)
     }
 
-    // --- session creation (for the send/first-contact paths) --------------
+    // --- choosing the session of a leg to send on --------------------------
 
-    /// Create a session and register its initial expected receive tags in one
-    /// transaction. Returns the new `session_id`.
-    pub fn create_session(&self, session: NewSession<'_>) -> Result<i64> {
-        let NewSession {
-            identity_id,
-            conv_id,
-            peer_xid,
-            peer_ik,
-            peer_auth,
-            role,
-            ratchet,
-            established_ms,
-            recv_tags,
-        } = session;
-        let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
-        let (ratchet_stored, enc) = self.enc_blob(ratchet);
-        tx.execute(
-            "INSERT INTO session
-                (identity_id, conv_id, peer_xid, peer_ik, peer_auth, role, ratchet, enc, established_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(identity_id, conv_id, peer_ik)
-               DO UPDATE SET ratchet=excluded.ratchet, enc=excluded.enc,
-                 peer_xid=excluded.peer_xid,
-                 peer_auth=COALESCE(excluded.peer_auth, session.peer_auth)",
-            rusqlite::params![
-                identity_id,
-                conv_id,
-                peer_xid,
-                peer_ik,
-                peer_auth,
-                role,
-                ratchet_stored,
-                enc,
-                established_ms,
-            ],
-        )
-        .map_err(db_err)?;
-        let session_id: i64 = tx
-            .query_row(
-                "SELECT session_id FROM session WHERE identity_id=? AND conv_id=? AND peer_ik=?",
-                rusqlite::params![identity_id, conv_id, peer_ik],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        for (n, tag) in recv_tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO expected_tag (tag, session_id, n) VALUES (?1, ?2, ?3)",
-                rusqlite::params![tag, session_id, *n as i64],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(session_id)
-    }
-
-    /// Persist an advanced ratchet for an existing session (own send path).
-    pub fn update_session_ratchet(&self, session_id: i64, ratchet: &[u8]) -> Result<()> {
+    /// The session of a leg to send on, or `None` when the next send must
+    /// open a first contact.
+    ///
+    /// Only a session whose peer incarnation equals `incarnation` may send: a
+    /// session made with another incarnation of the peer device belongs to
+    /// state that device has lost. Among those, the highest-ranked one the
+    /// peer holds for certain is chosen, by (handshake time, initiator
+    /// identity key). While there is none, the newest one this node opened is.
+    pub fn sending_session(
+        &self,
+        identity_id: i64,
+        conv_id: &str,
+        peer_ik: &str,
+        incarnation: &[u8; 8],
+    ) -> Result<Option<i64>> {
         let conn = self.db.conn()?;
-        let (ratchet_stored, enc) = self.enc_blob(ratchet);
-        conn.execute(
-            "UPDATE session SET ratchet=?1, enc=?2 WHERE session_id=?3",
-            rusqlite::params![ratchet_stored, enc, session_id],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, mine, usable, hs_ms, initiator_ik FROM session
+                 WHERE identity_id=?1 AND conv_id=?2 AND peer_ik=?3 AND peer_it=?4",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![identity_id, conv_id, peer_ik, incarnation.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .map_err(db_err)?;
+        let sessions: Vec<(i64, bool, bool, i64, String)> =
+            rows.collect::<std::result::Result<_, _>>().map_err(db_err)?;
+        let usable = sessions
+            .iter()
+            .filter(|s| s.2)
+            .max_by(|a, b| (a.3, &a.4).cmp(&(b.3, &b.4)));
+        let newest_mine = sessions
+            .iter()
+            .filter(|s| s.1)
+            .max_by(|a, b| (a.3, a.0).cmp(&(b.3, b.0)));
+        Ok(usable.or(newest_mine).map(|s| s.0))
     }
 
     /// Atomically advance all sessions used by one sealed record, insert the
@@ -1637,12 +1833,19 @@ impl ChannelDb {
             .map(|sent| sent.identity_id)
             .or_else(|| commit.sessions.first().map(|session| session.identity_id))
             .unwrap_or(0);
+        // A record that carries thread openers is not published after the
+        // first of their bundles has expired.
+        let opener_exp = commit
+            .sessions
+            .iter()
+            .filter_map(|session| session.opener_exp)
+            .min();
         tx.execute(
             "INSERT INTO outbound
                 (record_json, shard_path, created_ms, next_attempt_ms,
                  author_key, key_enc, rln_first_unit, rln_weight, rln_root, last_error,
-                 identity_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+                 identity_id, opener_exp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
             rusqlite::params![
                 record_json,
                 commit.shard_path,
@@ -1654,6 +1857,7 @@ impl ChannelDb {
                 rln_weight,
                 rln_root,
                 identity_id,
+                opener_exp,
             ],
         )
         .map_err(db_err)?;
@@ -1681,7 +1885,23 @@ impl ChannelDb {
         )?;
         let (ratchet_stored, enc) = self.enc_blob(&session.ratchet_after);
         let Some(session_id) = session.session_id else {
-            return Self::insert_outbound_session_tx(tx, session, ratchet_stored, enc).map(|_| ());
+            let facts = session.facts.as_ref().ok_or_else(|| {
+                Error::Db("a new outbound session is missing its handshake facts".into())
+            })?;
+            return Self::insert_session_tx(
+                tx,
+                session.identity_id,
+                &session.conv_id,
+                session.peer_xid.as_deref(),
+                &session.peer_ik,
+                session.peer_auth.as_deref(),
+                ratchet_stored,
+                enc,
+                session.established_ms,
+                facts,
+                &session.recv_tags,
+            )
+            .map(|_| ());
         };
 
         let current = tx
@@ -1740,35 +1960,48 @@ impl ChannelDb {
         Ok(())
     }
 
-    /// Insert a session row plus its expected receive tags; returns the new
-    /// `session_id`. Shared by the outbound commit and the first-contact
-    /// inbound commit, which stage the same session shape.
-    fn insert_outbound_session_tx(
+    /// Insert a session row with its expected receive tags. Returns the new
+    /// `session_id`.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_session_tx(
         tx: &rusqlite::Transaction<'_>,
-        session: &OutboundSession,
+        identity_id: i64,
+        conv_id: &str,
+        peer_xid: Option<&str>,
+        peer_ik: &str,
+        peer_auth: Option<&str>,
         ratchet_stored: Vec<u8>,
         enc: i64,
+        established_ms: i64,
+        facts: &SessionFacts,
+        recv_tags: &[(u32, Vec<u8>)],
     ) -> Result<i64> {
+        // A session the peer opened is one the peer holds for certain.
+        let usable = !facts.initiator;
         tx.execute(
             "INSERT INTO session
-                (identity_id, conv_id, peer_xid, peer_ik, peer_auth, role,
-                 ratchet, enc, established_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (identity_id, conv_id, peer_xid, peer_ik, peer_auth, ratchet, enc,
+                 established_ms, hs_ms, initiator_ik, peer_it, mine, usable)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             rusqlite::params![
-                session.identity_id,
-                session.conv_id,
-                session.peer_xid,
-                session.peer_ik,
-                session.peer_auth,
-                session.role,
+                identity_id,
+                conv_id,
+                peer_xid,
+                peer_ik,
+                peer_auth,
                 ratchet_stored,
                 enc,
-                session.established_ms,
+                established_ms,
+                facts.hs_ms,
+                hex::encode(facts.initiator_ik),
+                facts.peer_incarnation.as_slice(),
+                facts.initiator as i64,
+                usable as i64,
             ],
         )
         .map_err(db_err)?;
         let session_id = tx.last_insert_rowid();
-        for (n, tag) in &session.recv_tags {
+        for (n, tag) in recv_tags {
             tx.execute(
                 "INSERT OR IGNORE INTO expected_tag (tag, session_id, n) VALUES (?1, ?2, ?3)",
                 rusqlite::params![tag, session_id, *n as i64],
@@ -1786,7 +2019,7 @@ impl ChannelDb {
         let Some(sent) = sent else {
             return Ok(0);
         };
-        if conversation_in_other_app(tx, sent.identity_id, &sent.conv_id, &sent.app)? {
+        if conversation_in_other_app(tx, sent.identity_id, &sent.conv_id, MAIL_APP)? {
             return Err(Error::Db("conversation belongs to another app".into()));
         }
         let members_json = if sent.members.is_empty() {
@@ -1808,7 +2041,7 @@ impl ChannelDb {
             sent.sent_ms,
             0,
             1,
-            &sent.app,
+            MAIL_APP,
             false,
         )?;
         tx.execute(
@@ -2145,21 +2378,25 @@ impl ChannelDb {
         Ok(())
     }
 
-    /// Look up an existing session id for one leg `(identity, conv, peer_ik)`.
-    pub fn session_id_for_leg(
+    /// The sessions of one leg, highest-ranked first.
+    pub fn sessions_for_leg(
         &self,
         identity_id: i64,
         conv_id: &str,
         peer_ik: &str,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Vec<i64>> {
         let conn = self.db.conn()?;
-        conn.query_row(
-                "SELECT session_id FROM session WHERE identity_id=? AND conv_id=? AND peer_ik=?",
-                rusqlite::params![identity_id, conv_id, peer_ik],
-                |row| row.get::<_, i64>(0),
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id FROM session
+                 WHERE identity_id=?1 AND conv_id=?2 AND peer_ik=?3
+                 ORDER BY hs_ms DESC, initiator_ik DESC",
             )
-        .optional()
-        .map_err(db_err)
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params![identity_id, conv_id, peer_ik], |row| row.get(0))
+            .map_err(db_err)?;
+        rows.map(|row| row.map_err(db_err)).collect()
     }
 
     // --- inbound commit (the atomic index write) --------------------------
@@ -2179,7 +2416,7 @@ impl ChannelDb {
         let already_processed = tx
             .query_row(
                 "SELECT 1 FROM processed WHERE sign_h=? AND identity_id=?",
-                rusqlite::params![c.sign_h, c.identity_id],
+                rusqlite::params![c.record_id, c.identity_id],
                 |_| Ok(()),
             )
             .optional()
@@ -2197,7 +2434,7 @@ impl ChannelDb {
             // same count-hiding record can still index.
             tx.execute(
                 "INSERT OR IGNORE INTO processed (sign_h, identity_id) VALUES (?1, ?2)",
-                rusqlite::params![c.sign_h, c.identity_id],
+                rusqlite::params![c.record_id, c.identity_id],
             )
             .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
@@ -2230,7 +2467,7 @@ impl ChannelDb {
             } else {
                 Some(session.conv_id.as_str())
             };
-            if session.identity_id != c.identity_id || original_conv != Some(c.conv_id.as_str()) {
+            if original_conv != Some(c.conv_id.as_str()) {
                 return Err(Error::Db(
                     "first-contact session does not match its inbound message".into(),
                 ));
@@ -2241,39 +2478,43 @@ impl ChannelDb {
                 session.peer_auth.as_deref(),
                 &session.peer_ik,
             )?;
-
-            // A concurrent opener for the same leg wins. This later opener is a
-            // replay/race, not a second message or a forked ratchet.
-            if tx
-                .query_row(
-                    "SELECT session_id FROM session
-                     WHERE identity_id=?1 AND conv_id=?2 AND peer_ik=?3",
-                    rusqlite::params![session.identity_id, session.conv_id, session.peer_ik],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(db_err)?
-                .is_some()
-            {
-                tx.execute(
-                    "INSERT OR IGNORE INTO processed (sign_h, identity_id) VALUES (?1, ?2)",
-                    rusqlite::params![c.sign_h, c.identity_id],
-                )
-                .map_err(db_err)?;
-                tx.commit().map_err(db_err)?;
-                return Ok(None);
-            }
-
-            let (ratchet_stored, enc) = self.enc_blob(&session.ratchet_after);
-            Self::insert_outbound_session_tx(&tx, session, ratchet_stored, enc)?
+            // Every authentic opener that was not accepted before makes a
+            // session, also on a leg that already has one: both sides may
+            // open at once, and a device that lost its state opens again.
+            // The consumed-opener set keeps one opener from doing it twice.
+            let (ratchet_stored, enc) = self.enc_blob(&session.ratchet);
+            Self::insert_session_tx(
+                &tx,
+                c.identity_id,
+                &session.conv_id,
+                session.peer_xid.as_deref(),
+                &session.peer_ik,
+                session.peer_auth.as_deref(),
+                ratchet_stored,
+                enc,
+                session.established_ms,
+                &session.facts,
+                &session.recv_tags,
+            )?
         };
 
         let msg_id = self.insert_received_message_tx(&tx, c)?;
 
         let (ratchet_stored, renc) = self.enc_blob(&c.ratchet_after);
         tx.execute(
-            "UPDATE session SET ratchet=?1, enc=?2, peer_xid=COALESCE(peer_xid, ?3) WHERE session_id=?4",
-            rusqlite::params![ratchet_stored, renc, c.peer_xid, session_id],
+            "UPDATE session SET ratchet=?1, enc=?2, peer_xid=COALESCE(peer_xid, ?3),
+                    last_recv_ms=?5,
+                    usable=CASE WHEN ?6 THEN 1 ELSE usable END,
+                    settled_ms=CASE WHEN ?6 THEN COALESCE(settled_ms, ?5) ELSE settled_ms END
+             WHERE session_id=?4",
+            rusqlite::params![
+                ratchet_stored,
+                renc,
+                c.peer_xid,
+                session_id,
+                c.received_ms,
+                c.peer_holds_session,
+            ],
         )
         .map_err(db_err)?;
 
@@ -2292,7 +2533,7 @@ impl ChannelDb {
 
         tx.execute(
             "INSERT OR IGNORE INTO processed (sign_h, identity_id) VALUES (?1, ?2)",
-            rusqlite::params![c.sign_h, c.identity_id],
+            rusqlite::params![c.record_id, c.identity_id],
         )
         .map_err(db_err)?;
 
@@ -2307,8 +2548,7 @@ impl ChannelDb {
     ) -> Result<Option<i64>> {
         let sent_copy = c.sent_copy_id.is_some();
         if let Some(source_id) = &c.sent_copy_id {
-            if c.app != epix_envelope::DEFAULT_APP
-                || conversation_in_other_app(tx, c.identity_id, &c.conv_id, &c.app)?
+            if conversation_in_other_app(tx, c.identity_id, &c.conv_id, MAIL_APP)?
             {
                 return Ok(None);
             }
@@ -2346,7 +2586,7 @@ impl ChannelDb {
             c.sent_ms,
             i64::from(!sent_copy),
             /*incr_count=*/ 1,
-            &c.app,
+            MAIL_APP,
             sent_copy,
         )?;
 
@@ -2367,7 +2607,7 @@ impl ChannelDb {
                     c.sent_ms,
                     c.received_ms,
                     c.epoch,
-                    c.sign_h,
+                    c.record_id,
                     if sent_copy { "out" } else { "in" },
                     sent_copy,
                     c.sent_copy_id,
@@ -2401,7 +2641,7 @@ impl ChannelDb {
         let (subject_stored, body_stored, snippet_stored, enc) = self.seal_content(subject, body);
         let thread_id = upsert_thread_tx(
             &tx, identity_id, conv_id, peer_xid, members_json.as_deref(), &subject_stored,
-            &snippet_stored, enc, sent_ms, /*unread=*/ 0, /*count=*/ 1, epix_envelope::DEFAULT_APP, false,
+            &snippet_stored, enc, sent_ms, /*unread=*/ 0, /*count=*/ 1, MAIL_APP, false,
         )?;
         tx.execute(
             "INSERT INTO msg
@@ -2461,7 +2701,7 @@ impl ChannelDb {
         let (subject_stored, body_stored, snippet_stored, enc) = self.seal_content(subject, body);
         let thread_id = upsert_thread_tx(
             &tx, identity_id, conv_id, peer_xid, members_json.as_deref(), &subject_stored,
-            &snippet_stored, enc, sent_ms, /*unread=*/ 0, /*count=*/ 1, epix_envelope::DEFAULT_APP, false,
+            &snippet_stored, enc, sent_ms, /*unread=*/ 0, /*count=*/ 1, MAIL_APP, false,
         )?;
         let dir = if is_out { "out" } else { "in" };
         tx.execute(
@@ -2936,11 +3176,17 @@ fn upsert_thread_tx(
 /// The methods forward to the inherent ones above; the app-specific reads
 /// (threads/messages/search/…) are NOT part of the trait and stay inherent.
 impl EnvelopeStore for ChannelDb {
-    fn is_processed(&self, sign_h: &[u8], identity_id: i64) -> Result<bool> {
-        ChannelDb::is_processed(self, sign_h, identity_id)
+    fn is_processed(&self, record_id: &[u8], identity_id: i64) -> Result<bool> {
+        ChannelDb::is_processed(self, record_id, identity_id)
     }
-    fn mark_processed(&self, sign_h: &[u8], identity_id: i64) -> Result<()> {
-        ChannelDb::mark_processed(self, sign_h, identity_id)
+    fn mark_processed(&self, record_id: &[u8], identity_id: i64) -> Result<()> {
+        ChannelDb::mark_processed(self, record_id, identity_id)
+    }
+    fn no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<bool> {
+        ChannelDb::no_first_contact(self, record_id, identity_id)
+    }
+    fn mark_no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<()> {
+        ChannelDb::mark_no_first_contact(self, record_id, identity_id)
     }
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>> {
         ChannelDb::session_for_tag(self, tag)
@@ -2948,19 +3194,14 @@ impl EnvelopeStore for ChannelDb {
     fn session_ratchet(&self, session_id: i64) -> Result<Vec<u8>> {
         ChannelDb::session_ratchet(self, session_id)
     }
-    fn session_id_for_leg(
+    fn sending_session(
         &self,
         identity_id: i64,
         conv_id: &str,
         peer_ik: &str,
+        incarnation: &[u8; 8],
     ) -> Result<Option<i64>> {
-        ChannelDb::session_id_for_leg(self, identity_id, conv_id, peer_ik)
-    }
-    fn create_session(&self, session: NewSession<'_>) -> Result<i64> {
-        ChannelDb::create_session(self, session)
-    }
-    fn update_session_ratchet(&self, session_id: i64, ratchet: &[u8]) -> Result<()> {
-        ChannelDb::update_session_ratchet(self, session_id, ratchet)
+        ChannelDb::sending_session(self, identity_id, conv_id, peer_ik, incarnation)
     }
     fn commit_outbound(&self, commit: &OutboundCommit) -> Result<(i64, i64)> {
         ChannelDb::commit_outbound(self, commit)
@@ -2971,21 +3212,6 @@ impl EnvelopeStore for ChannelDb {
     fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>> {
         ChannelDb::commit_inbound(self, c)
     }
-    fn insert_sent(
-        &self,
-        identity_id: i64,
-        conv_id: &str,
-        peer_xid: Option<&str>,
-        members: &[String],
-        sender_xid: &str,
-        subject: &str,
-        body: &str,
-        sent_ms: i64,
-    ) -> Result<i64> {
-        ChannelDb::insert_sent(
-            self, identity_id, conv_id, peer_xid, members, sender_xid, subject, body, sent_ms,
-        )
-    }
     fn unread_count(&self, identity_id: i64) -> Result<i64> {
         ChannelDb::unread_count(self, identity_id)
     }
@@ -2994,6 +3220,74 @@ impl EnvelopeStore for ChannelDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session as these tests make one: in one call, with a role.
+    struct NewSession<'a> {
+        identity_id: i64,
+        conv_id: &'a str,
+        peer_xid: Option<&'a str>,
+        peer_ik: &'a str,
+        peer_auth: Option<&'a str>,
+        role: &'a str,
+        ratchet: &'a [u8],
+        established_ms: i64,
+        recv_tags: &'a [(u32, Vec<u8>)],
+    }
+
+    fn facts(initiator: bool) -> SessionFacts {
+        SessionFacts {
+            initiator,
+            hs_ms: 1,
+            initiator_ik: [7u8; 32],
+            peer_incarnation: [0u8; 8],
+        }
+    }
+
+    impl ChannelDb {
+        fn create_session(&self, s: NewSession<'_>) -> Result<i64> {
+            let mut conn = self.db.conn()?;
+            let tx = conn.transaction().map_err(db_err)?;
+            let (ratchet, enc) = self.enc_blob(s.ratchet);
+            let id = Self::insert_session_tx(
+                &tx,
+                s.identity_id,
+                s.conv_id,
+                s.peer_xid,
+                s.peer_ik,
+                s.peer_auth,
+                ratchet,
+                enc,
+                s.established_ms,
+                &facts(s.role == "init"),
+                s.recv_tags,
+            )?;
+            tx.commit().map_err(db_err)?;
+            Ok(id)
+        }
+
+        fn update_session_ratchet(&self, session_id: i64, ratchet: &[u8]) -> Result<()> {
+            let conn = self.db.conn()?;
+            let (ratchet, enc) = self.enc_blob(ratchet);
+            conn.execute(
+                "UPDATE session SET ratchet=?1, enc=?2 WHERE session_id=?3",
+                rusqlite::params![ratchet, enc, session_id],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        }
+
+        fn session_id_for_leg(
+            &self,
+            identity_id: i64,
+            conv_id: &str,
+            peer_ik: &str,
+        ) -> Result<Option<i64>> {
+            Ok(self
+                .sessions_for_leg(identity_id, conv_id, peer_ik)?
+                .into_iter()
+                .next())
+        }
+    }
 
     fn db() -> ChannelDb {
         ChannelDb::memory().unwrap()
@@ -3092,98 +3386,6 @@ mod tests {
     }
 
     #[test]
-    fn thread_app_follows_the_sealed_body_tag() {
-        let d = db();
-        let idn = d.upsert_identity("mud.epix", "epix1mud", 0, None).unwrap();
-        let sid = d
-            .create_session(NewSession {
-                identity_id: idn,
-                conv_id: "dm1",
-                peer_xid: Some("dice.epix"),
-                peer_ik: "ik-dice",
-                peer_auth: None,
-                role: "resp",
-                ratchet: b"r0",
-                established_ms: 1,
-                recv_tags: &[],
-            })
-            .unwrap();
-        let inbound = |sign: u8, app: &str, sent_ms: i64| InboundCommit {
-            sent_copy_id: None,
-            identity_id: idn,
-            session_id: Some(sid),
-            new_session: None,
-            conv_id: "dm1".into(),
-            peer_xid: Some("dice.epix".into()),
-            sender_xid: Some("dice.epix".into()),
-            members: vec![],
-            app: app.into(),
-            subject: "ping".into(),
-            body: "you there ZQ7".into(),
-            sent_ms,
-            received_ms: sent_ms + 1,
-            epoch: 0,
-            sign_h: vec![sign; 16],
-            ratchet_after: b"r1".to_vec(),
-            consumed_tag: vec![],
-            new_tags: vec![],
-        };
-        // A talk DM lands beside a plain mail thread.
-        d.commit_inbound(&inbound(1, "talk", 5)).unwrap();
-        let copy = InboundCommit {
-            sent_copy_id: Some("03".repeat(32)),
-            ..inbound(3, "mail", 9)
-        };
-        assert_eq!(d.commit_inbound(&copy).unwrap(), None);
-        assert!(d.is_processed(&copy.sign_h, idn).unwrap());
-        assert_eq!(d.messages(idn, "dm1").unwrap().len(), 1);
-        let conflicting_send = OutboundCommit {
-            sessions: Vec::new(),
-            record: serde_json::json!({"sign": "wrong-app"}),
-            shard_path: "pool/w0/00.json".into(),
-            created_ms: 10,
-            next_attempt_ms: 10,
-            recovery: recovery(),
-            sent: Some(epix_envelope::OutboundMessage {
-                source_id: Some("04".repeat(32)),
-                app: "mail".into(),
-                identity_id: idn,
-                conv_id: "dm1".into(),
-                peer_xid: None,
-                members: Vec::new(),
-                sender_xid: "mud.epix".into(),
-                subject: "Private subject".into(),
-                body: "Private body".into(),
-                sent_ms: 10,
-            }),
-        };
-        assert!(d.commit_outbound(&conflicting_send).is_err());
-        assert!(d.pending_outbound(10).unwrap().is_empty());
-        assert_eq!(d.messages(idn, "dm1").unwrap().len(), 1);
-        d.insert_sent(idn, "m1", Some("dice.epix"), &[], "mud.epix", "Dinner", "pizza ZQ7", 7)
-            .unwrap();
-
-        assert_eq!(d.thread_app(idn, "dm1").unwrap().as_deref(), Some("talk"));
-        assert_eq!(d.thread_app(idn, "m1").unwrap().as_deref(), Some("mail"));
-        assert!(d.thread_app(idn, "nope").unwrap().is_none());
-        assert_eq!(d.threads_in_app(idn, Some("talk"), "all", 0, 10).unwrap()[0]["conv_id"], "dm1");
-        assert_eq!(d.threads_in_app(idn, Some("mail"), "all", 0, 10).unwrap()[0]["conv_id"], "m1");
-        // Search and unread counts honour the same scope.
-        assert_eq!(d.search_in_app(idn, Some("talk"), "ZQ7", 10).unwrap().len(), 1);
-        assert_eq!(d.search_in_app(idn, Some("mail"), "ZQ7", 10).unwrap().len(), 1);
-        assert_eq!(d.search_in_app(idn, None, "ZQ7", 10).unwrap().len(), 2);
-        assert_eq!(d.unread_count_in_app(idn, Some("talk")).unwrap(), 1);
-        assert_eq!(d.unread_count_in_app(idn, Some("mail")).unwrap(), 0);
-        assert_eq!(d.unread_count_in_app(idn, None).unwrap(), 1);
-        assert_eq!(d.unread_count_outside_apps(idn, &["talk".into()]).unwrap(), 0);
-        assert_eq!(d.unread_count_outside_apps(idn, &[]).unwrap(), 1);
-        // A follow-up in the same conversation keeps the thread's app.
-        d.commit_inbound(&inbound(2, "mail", 8)).unwrap();
-        assert_eq!(d.thread_app(idn, "dm1").unwrap().as_deref(), Some("talk"));
-        assert_eq!(d.threads_in_app(idn, Some("talk"), "all", 0, 10).unwrap()[0]["msg_count"], 2);
-    }
-
-    #[test]
     fn identity_upsert_is_idempotent() {
         let d = db();
         let a = d.upsert_identity("mud.epix", "epix1mud", 0, Some("{\"ik\":\"x\"}")).unwrap();
@@ -3227,7 +3429,6 @@ mod tests {
 
         let c = InboundCommit {
             sent_copy_id: None,
-            app: "mail".into(),
             identity_id: idn,
             session_id: Some(sid),
             new_session: None,
@@ -3240,10 +3441,11 @@ mod tests {
             sent_ms: 2000,
             received_ms: 2100,
             epoch: 20678,
-            sign_h: vec![9u8; 16],
+            record_id: vec![9u8; 16],
             ratchet_after: b"ratchet-v1".to_vec(),
             consumed_tag: vec![],
             new_tags: vec![(1, vec![7u8; 32])],
+            peer_holds_session: false,
         };
         let m1 = d.commit_inbound(&c).unwrap();
         assert!(m1.is_some());
@@ -3298,7 +3500,6 @@ mod tests {
             .unwrap();
         d.commit_inbound(&InboundCommit {
             sent_copy_id: None,
-            app: "mail".into(),
             identity_id: idn,
             session_id: Some(sid),
             new_session: None,
@@ -3311,10 +3512,11 @@ mod tests {
             sent_ms: 10,
             received_ms: 11,
             epoch: 1,
-            sign_h: vec![3u8; 16],
+            record_id: vec![3u8; 16],
             ratchet_after: b"r2".to_vec(),
             consumed_tag: vec![],
             new_tags: vec![],
+            peer_holds_session: false,
         })
         .unwrap();
         assert_eq!(d.unread_count(idn).unwrap(), 1);
@@ -3388,7 +3590,6 @@ mod tests {
             .unwrap();
         d.commit_inbound(&InboundCommit {
             sent_copy_id: None,
-            app: "mail".into(),
             identity_id: idn,
             session_id: Some(sid),
             new_session: None,
@@ -3401,10 +3602,11 @@ mod tests {
             sent_ms: 10,
             received_ms: 11,
             epoch: 1,
-            sign_h: vec![7u8; 16],
+            record_id: vec![7u8; 16],
             ratchet_after: b"r2".to_vec(),
             consumed_tag: vec![],
             new_tags: vec![],
+            peer_holds_session: false,
         })
         .unwrap();
         // Starts in the default (non-archived) folder, not starred/archived.
@@ -3884,22 +4086,17 @@ mod tests {
         let sign_h = vec![42u8; 16];
         let commit = InboundCommit {
             sent_copy_id: None,
-            app: "mail".into(),
             identity_id: idn,
             session_id: None,
-            new_session: Some(epix_envelope::OutboundSession {
-                sent_copy: false,
-                session_id: None,
-                identity_id: idn,
+            new_session: Some(epix_envelope::InboundSession {
                 conv_id: "new-conv".into(),
                 peer_xid: Some("b.epix".into()),
                 peer_ik: "b-ik".into(),
                 peer_auth: Some("epix1b".into()),
-                role: "resp".into(),
-                ratchet_before: None,
-                ratchet_after: b"after".to_vec(),
+                ratchet: b"after".to_vec(),
                 established_ms: 1,
                 recv_tags: vec![(0, vec![1u8; 32])],
+                facts: facts(false),
             }),
             conv_id: "new-conv".into(),
             peer_xid: Some("b.epix".into()),
@@ -3910,10 +4107,11 @@ mod tests {
             sent_ms: 1,
             received_ms: 2,
             epoch: 0,
-            sign_h: sign_h.clone(),
+            record_id: sign_h.clone(),
             ratchet_after: b"after".to_vec(),
             consumed_tag: Vec::new(),
             new_tags: Vec::new(),
+            peer_holds_session: false,
         };
         assert!(d.commit_inbound(&commit).is_err());
         assert!(d
@@ -3945,7 +4143,6 @@ mod tests {
             .unwrap();
         let inbound = InboundCommit {
             sent_copy_id: None,
-            app: "mail".into(),
             identity_id: idn,
             session_id: Some(sid),
             new_session: None,
@@ -3958,10 +4155,11 @@ mod tests {
             sent_ms: 3,
             received_ms: 3,
             epoch: 0,
-            sign_h: vec![3u8; 16],
+            record_id: vec![3u8; 16],
             ratchet_after: b"after".to_vec(),
             consumed_tag: vec![9u8; 32],
             new_tags: Vec::new(),
+            peer_holds_session: false,
         };
         assert!(d.commit_inbound(&inbound).is_err());
         assert_eq!(d.session_ratchet(sid).unwrap(), b"before");
@@ -3977,11 +4175,13 @@ mod tests {
                 peer_xid: Some("b.epix".into()),
                 peer_ik: "b-ik".into(),
                 peer_auth: Some("epix1b".into()),
-                role: "init".into(),
                 ratchet_before: Some(b"before".to_vec()),
                 ratchet_after: b"out".to_vec(),
                 established_ms: 1,
                 recv_tags: Vec::new(),
+                facts: Some(facts(true)),
+                first_contact: false,
+                opener_exp: None,
             }],
             record: serde_json::json!({"sign":"blocked"}),
             shard_path: "pool/w0/00.json".into(),
@@ -4005,22 +4205,17 @@ mod tests {
             .unwrap();
         let make_commit = |identity_id: i64, suffix: &str| InboundCommit {
             sent_copy_id: None,
-            app: "mail".into(),
             identity_id,
             session_id: None,
-            new_session: Some(epix_envelope::OutboundSession {
-                sent_copy: false,
-                session_id: None,
-                identity_id,
+            new_session: Some(epix_envelope::InboundSession {
                 conv_id: format!("conv-{suffix}"),
                 peer_xid: Some("peer.epix".into()),
                 peer_ik: format!("peer-ik-{suffix}"),
                 peer_auth: Some("epix1peer".into()),
-                role: "resp".into(),
-                ratchet_before: None,
-                ratchet_after: b"after".to_vec(),
+                ratchet: b"after".to_vec(),
                 established_ms: 1,
                 recv_tags: Vec::new(),
+                facts: facts(false),
             }),
             conv_id: format!("conv-{suffix}"),
             peer_xid: Some("peer.epix".into()),
@@ -4031,10 +4226,11 @@ mod tests {
             sent_ms: 1,
             received_ms: 2,
             epoch: 0,
-            sign_h: vec![77u8; 16],
+            record_id: vec![77u8; 16],
             ratchet_after: b"after".to_vec(),
             consumed_tag: Vec::new(),
             new_tags: Vec::new(),
+            peer_holds_session: false,
         };
         d.remember_revoked_device("mine.epix", Some("epix1revoked"), "", 3)
             .unwrap();
@@ -4066,11 +4262,13 @@ mod tests {
             peer_xid: Some("b.epix".into()),
             peer_ik: "same-device-key".into(),
             peer_auth: Some("epix1b".into()),
-            role: "init".into(),
             ratchet_before: None,
             ratchet_after: ratchet.to_vec(),
             established_ms: 10,
             recv_tags: Vec::new(),
+            facts: Some(facts(true)),
+            first_contact: false,
+            opener_exp: None,
         };
         let commit = OutboundCommit {
             // The second insert violates the per-leg UNIQUE constraint after
@@ -4109,11 +4307,13 @@ mod tests {
                 peer_xid: Some("b.epix".into()),
                 peer_ik: peer_ik.into(),
                 peer_auth: Some("epix1b".into()),
-                role: "init".into(),
                 ratchet_before: None,
                 ratchet_after: b"after".to_vec(),
                 established_ms: 1,
                 recv_tags: Vec::new(),
+                facts: Some(facts(true)),
+                first_contact: false,
+                opener_exp: None,
             }],
             record: serde_json::json!({"sign": peer_ik}),
             shard_path: "pool/w0/00.json".into(),
@@ -4122,7 +4322,6 @@ mod tests {
             recovery: recovery(),
             sent: own.then(|| epix_envelope::OutboundMessage {
                 source_id: None,
-                app: "mail".into(),
                 identity_id: idn,
                 conv_id: "group".into(),
                 peer_xid: None,
@@ -4170,11 +4369,13 @@ mod tests {
                 peer_xid: Some("b.epix".into()),
                 peer_ik: "ik-b".into(),
                 peer_auth: Some("epix1b".into()),
-                role: "init".into(),
                 ratchet_before: Some(before.to_vec()),
                 ratchet_after: format!("after-{suffix}").into_bytes(),
                 established_ms: 1,
                 recv_tags: Vec::new(),
+                facts: Some(facts(true)),
+                first_contact: false,
+                opener_exp: None,
             }],
             record: serde_json::json!({"sign": suffix}),
             shard_path: "pool/w0/00.json".into(),
@@ -4207,7 +4408,6 @@ mod tests {
             recovery: recovery(),
             sent: Some(epix_envelope::OutboundMessage {
                 source_id: None,
-                app: "mail".into(),
                 identity_id,
                 conv_id: conv.into(),
                 peer_xid: None,
@@ -4255,7 +4455,6 @@ mod tests {
             recovery: recovery(),
             sent: Some(epix_envelope::OutboundMessage {
                 source_id: None,
-                app: "mail".into(),
                 identity_id,
                 conv_id: conv.clone(),
                 peer_xid: None,
@@ -4283,40 +4482,204 @@ mod tests {
         assert!(!due.iter().any(|row| row.outbox_id == older[127]));
     }
 
+    /// The session table as released nodes have it, with one session per leg.
+    const OLD_SESSION_TABLE: &str = "CREATE TABLE session (
+        session_id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+        identity_id INTEGER NOT NULL, conv_id TEXT NOT NULL, peer_xid TEXT,
+        peer_ik TEXT NOT NULL DEFAULT '', peer_auth TEXT, role TEXT NOT NULL,
+        ratchet BLOB NOT NULL, enc INTEGER NOT NULL DEFAULT 0,
+        established_ms INTEGER NOT NULL, UNIQUE(identity_id, conv_id, peer_ik));";
+
+    /// A file as a released node leaves it: schema 8, one identity, a thread
+    /// with two own messages, sessions to two peer devices and to a sibling
+    /// device, and three queued records.
+    fn released_file(path: &std::path::Path) {
+        let raw = epix_db::Database::open(path).unwrap();
+        raw.execute_batch(OLD_SESSION_TABLE).unwrap();
+        raw.execute_batch(SCHEMA).unwrap();
+        raw.execute_batch(
+            "ALTER TABLE msg ADD COLUMN source_id TEXT;
+             CREATE TABLE mail_sync_cursor (identity_id INTEGER NOT NULL, xid TEXT NOT NULL,
+                 peer_ik TEXT NOT NULL, through_msg_id INTEGER NOT NULL,
+                 PRIMARY KEY(identity_id, xid, peer_ik));
+             CREATE TABLE mail_sync_staged (msg_id INTEGER NOT NULL, peer_ik TEXT NOT NULL,
+                 PRIMARY KEY(peer_ik, msg_id));
+             INSERT INTO identity (identity_id, xid, auth_address, derive_index)
+                 VALUES (1, 'me.epix', 'epix1me', 0);
+             INSERT INTO thread (thread_id, identity_id, conv_id, subject, last_ms)
+                 VALUES (1, 1, 'c1', 's', 20);
+             INSERT INTO msg (msg_id, identity_id, thread_id, conv_id, dir, sender_xid, subject,
+                              body, sent_ms)
+                 VALUES (1, 1, 1, 'c1', 'out', 'me.epix', 's', 'older', 10),
+                        (2, 1, 1, 'c1', 'out', 'me.epix', 's', 'newer', 20),
+                        (3, 1, 1, 'c1', 'out', 'me.epix', 's', 'after the row', 40);
+             INSERT INTO session (session_id, identity_id, conv_id, peer_xid, peer_ik, role,
+                                  ratchet, established_ms)
+                 VALUES (1, 1, 'c1', 'bob.epix', 'bob-phone', 'init', x'01', 1),
+                        (2, 1, 'c1', 'carol.epix', 'carol-laptop', 'init', x'02', 1),
+                        (3, 1, 'mail-copy-out:c1', 'me.epix', 'my-phone', 'init', x'03', 1);
+             INSERT INTO expected_tag (tag, session_id, n) VALUES (x'AA', 1, 0);
+             -- A record for bob and carol that never left the node.
+             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
+                                   next_attempt_ms)
+                 VALUES (1, 1, '{\"sign\":\"one\"}', 'pool/w0/00.json', 30, 30);
+             INSERT INTO outbound_dependency (outbox_id, dep_key) VALUES
+                 (1, '[\"conversation\",1,\"c1\"]'),
+                 (1, '[\"leg\",1,\"c1\",\"bob-phone\"]'),
+                 (1, '[\"leg\",1,\"c1\",\"carol-laptop\"]');
+             -- A record that only carries a copy for this identity's own phone.
+             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
+                                   next_attempt_ms)
+                 VALUES (2, 1, '{\"sign\":\"two\"}', 'pool/w0/01.json', 30, 30);
+             INSERT INTO outbound_dependency (outbox_id, dep_key) VALUES
+                 (2, '[\"conversation\",1,\"c1\"]'),
+                 (2, '[\"leg\",1,\"mail-copy-out:c1\",\"my-phone\"]');
+             -- A record written before dependency keys existed.
+             INSERT INTO outbound (outbox_id, identity_id, record_json, shard_path, created_ms,
+                                   next_attempt_ms)
+                 VALUES (3, 1, '{\"sign\":\"three\"}', 'pool/w0/02.json', 5, 5);
+             INSERT INTO mail_sync_cursor VALUES (1, 'me.epix', 'my-phone', 2);
+             INSERT INTO mail_sync_staged VALUES (2, 'my-phone');
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn v5_pending_row_is_a_finite_universal_migration_barrier() {
+    fn the_cutover_keeps_mail_and_removes_what_the_new_handshake_cannot_use() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("channels.db");
-        {
-            let raw = epix_db::Database::open(&path).unwrap();
-            raw.execute_batch(SCHEMA).unwrap();
-            raw.execute_batch(
-                "INSERT INTO outbound
-                    (record_json, shard_path, created_ms, next_attempt_ms,
-                     author_key, key_enc)
-                 VALUES ('{\"sign\":\"legacy\"}', 'pool/w0/00.json', 1, 200, '', 0);
-                 PRAGMA user_version = 5;",
+        let path = dir.path().join("mail.db");
+        released_file(&path);
+
+        for round in 0..2 {
+            let d = ChannelDb::open(&path).unwrap();
+            assert_eq!(d.user_version().unwrap(), ChannelDb::SCHEMA_VERSION, "round {round}");
+            // Mail stays.
+            let bodies: Vec<String> = d
+                .messages(1, "c1")
+                .unwrap()
+                .iter()
+                .map(|m| m["body"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(bodies.len(), 3, "{bodies:?}");
+            // Queued records and old sessions are gone.
+            assert!(d.pending_outbound(usize::MAX).unwrap().is_empty());
+            let conn = d.db.conn().unwrap();
+            let count = |table: &str| -> i64 {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                    .unwrap()
+            };
+            for table in [
+                "session",
+                "expected_tag",
+                "outbound",
+                "outbound_dependency",
+                "mail_sync_cursor",
+                "mail_sync_staged",
+            ] {
+                assert_eq!(count(table), 0, "{table}");
+            }
+            // The message the unsent record carried is marked for each name it
+            // did not reach: the newest own message written no later than the
+            // record. The sibling copy and the record with no keys leave none.
+            assert_eq!(d.unsent_to(2).unwrap(), vec!["bob.epix", "carol.epix"]);
+            assert!(d.unsent_to(1).unwrap().is_empty());
+            assert!(d.unsent_to(3).unwrap().is_empty());
+            assert_eq!(count("unsent"), 2);
+        }
+
+        // The session table has its new shape: a leg can hold two sessions.
+        let d = ChannelDb::open(&path).unwrap();
+        let make = |ratchet: &[u8]| {
+            d.create_session(NewSession {
+                identity_id: 1,
+                conv_id: "c1",
+                peer_xid: Some("bob.epix"),
+                peer_ik: "bob-phone",
+                peer_auth: None,
+                role: "resp",
+                ratchet,
+                established_ms: 1,
+                recv_tags: &[],
+            })
+            .unwrap()
+        };
+        assert_ne!(make(b"a"), make(b"b"));
+        assert_eq!(d.sessions_for_leg(1, "c1", "bob-phone").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_new_file_starts_empty_at_the_current_schema() {
+        let d = db();
+        assert_eq!(d.user_version().unwrap(), ChannelDb::SCHEMA_VERSION);
+        assert!(d.pending_outbound(usize::MAX).unwrap().is_empty());
+        let idn = d.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        assert!(!d.no_first_contact(&[1u8; 16], idn).unwrap());
+        d.mark_no_first_contact(&[1u8; 16], idn).unwrap();
+        d.mark_no_first_contact(&[1u8; 16], idn).unwrap();
+        assert!(d.no_first_contact(&[1u8; 16], idn).unwrap());
+        // The mark is per identity and per record.
+        assert!(!d.no_first_contact(&[2u8; 16], idn).unwrap());
+        assert!(!d.no_first_contact(&[1u8; 16], idn + 1).unwrap());
+    }
+
+    /// Which session of a leg is sent on.
+    #[test]
+    fn a_leg_sends_on_its_highest_session_the_peer_holds() {
+        let d = db();
+        let idn = d.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        let here = [1u8; 8];
+        let insert = |initiator: bool, hs_ms: i64, initiator_ik: u8, peer_it: [u8; 8]| -> i64 {
+            let mut conn = d.db.conn().unwrap();
+            let tx = conn.transaction().unwrap();
+            let id = ChannelDb::insert_session_tx(
+                &tx,
+                idn,
+                "c1",
+                Some("bob.epix"),
+                "bob-ik",
+                None,
+                b"r".to_vec(),
+                0,
+                1,
+                &SessionFacts {
+                    initiator,
+                    hs_ms,
+                    initiator_ik: [initiator_ik; 32],
+                    peer_incarnation: peer_it,
+                },
+                &[],
             )
             .unwrap();
-        }
-        let d = ChannelDb::open(&path).unwrap();
-        let legacy = d.pending_outbound(1).unwrap()[0].outbox_id;
-        let (newer, _) = d
-            .commit_outbound(&OutboundCommit {
-                sessions: Vec::new(),
-                record: serde_json::json!({"sign": "new"}),
-                shard_path: "pool/w0/00.json".into(),
-                created_ms: 2,
-                next_attempt_ms: 100,
-                recovery: recovery(),
-                sent: None,
-            })
-            .unwrap();
-        assert!(d.due_outbound_prefix(150, 10).unwrap().is_empty());
-        d.reschedule_outbound(legacy, 50).unwrap();
-        assert_eq!(d.due_outbound_prefix(150, 10).unwrap()[0].outbox_id, legacy);
-        d.ack_outbound(legacy).unwrap();
-        assert_eq!(d.due_outbound_prefix(150, 10).unwrap()[0].outbox_id, newer);
+            tx.commit().unwrap();
+            id
+        };
+        let pick = |it: &[u8; 8]| d.sending_session(idn, "c1", "bob-ik", it).unwrap();
+
+        assert_eq!(pick(&here), None, "no session: the next send opens a thread");
+        // Sessions this node opened, with no answer yet: the newest one.
+        let mine_old = insert(true, 100, 5, here);
+        assert_eq!(pick(&here), Some(mine_old));
+        let mine_new = insert(true, 200, 5, here);
+        assert_eq!(pick(&here), Some(mine_new));
+        // A session the peer opened is held by the peer for certain, so it is
+        // sent on even though its handshake is older.
+        let theirs = insert(false, 150, 9, here);
+        assert_eq!(pick(&here), Some(theirs));
+        // Among sessions the peer holds, the highest (time, initiator key).
+        let theirs_later = insert(false, 300, 2, here);
+        assert_eq!(pick(&here), Some(theirs_later));
+        let same_time_higher_key = insert(false, 300, 3, here);
+        assert_eq!(pick(&here), Some(same_time_higher_key));
+        // A session made with another incarnation of the peer never sends.
+        let other = [2u8; 8];
+        let old_incarnation = insert(false, 900, 9, other);
+        assert_eq!(pick(&here), Some(same_time_higher_key));
+        assert_eq!(pick(&other), Some(old_incarnation));
+        assert_eq!(pick(&[3u8; 8]), None);
+        // Another leg is another matter.
+        assert_eq!(d.sending_session(idn, "c2", "bob-ik", &here).unwrap(), None);
+        assert_eq!(d.sending_session(idn, "c1", "carol-ik", &here).unwrap(), None);
     }
 
     #[test]
@@ -4368,7 +4731,7 @@ mod tests {
     fn migrates_v1_db_preserving_data_and_gaining_per_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("channels.db");
-        // Seed a v1-shaped db: record-wide `msg.sign_h UNIQUE` + `processed(sign_h PK)`,
+        // Seed a v1-shaped db: record-wide `msg.record_id UNIQUE` + `processed(sign_h PK)`,
         // one indexed message, user_version 0.
         {
             let raw = epix_db::Database::open(&path).unwrap();

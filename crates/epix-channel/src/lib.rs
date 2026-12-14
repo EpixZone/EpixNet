@@ -16,6 +16,4 @@ pub mod identity_db;
 pub mod legacy;
 
 pub use db::{ChannelDb, IdentityRow, IdentitySetup, RevokedDevice, SentHistoryRow, SessionPeer};
-pub use identity_db::{
-    ConsumedOpener, CutoverStep, IdentityDb, OpenerClaim, PeerPin, PrekeyRow,
-};
+pub use identity_db::{ConsumedOpener, CutoverStep, IdentityDb, PeerPin, PrekeyRow};

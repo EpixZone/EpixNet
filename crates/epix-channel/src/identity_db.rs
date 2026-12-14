@@ -24,6 +24,7 @@
 use crate::db::{IdentityRow, IdentitySetup, RevokedDevice};
 use epix_core::{Error, Result};
 use epix_db::Database;
+use epix_envelope::{OpenerClaim, OpenerLedger};
 use serde_json::Value;
 
 const SCHEMA: &str = "\
@@ -182,19 +183,6 @@ pub struct PeerPin {
     /// Two different bundles were seen with this `pk_idx`. No thread is
     /// started to the device until a bundle with a higher one appears.
     pub conflict: bool,
-}
-
-/// The result of claiming an opener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenerClaim {
-    /// The tag was not in the set. It is now, as `claimed`.
-    Claimed,
-    /// The opener was accepted before: deliver nothing, mark the record
-    /// processed.
-    Done,
-    /// Another pass claimed it and has not finished: leave the record for a
-    /// later pass, with no mark.
-    Pending,
 }
 
 /// A row of the consumed-opener set.
@@ -1013,6 +1001,27 @@ impl IdentityDb {
         )
         .map_err(db_err)?;
         Ok(())
+    }
+}
+
+impl OpenerLedger for IdentityDb {
+    fn claim(
+        &self,
+        tag: &[u8; 32],
+        identity_id: i64,
+        pk_idx: u32,
+        channel: &str,
+        record_id: &[u8; 16],
+    ) -> Result<OpenerClaim> {
+        self.claim_opener(tag, identity_id, pk_idx, channel, record_id)
+    }
+
+    fn finish(&self, tag: &[u8; 32]) -> Result<()> {
+        self.finish_opener(tag)
+    }
+
+    fn release(&self, tag: &[u8; 32]) -> Result<()> {
+        self.release_opener(tag)
     }
 }
 
