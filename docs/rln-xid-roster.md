@@ -50,7 +50,7 @@ refused, and the gate stays closed.
 address this node holds, including one `identityLinkStart` minted that is not
 linked yet (`RlnIdentity::from_seed(derive_consumer_seed("rln",
 auth_address))`, the same identity the send path proves with). Only the
-pages that may see every identity (the xID xite, Mail, ADMIN, CHANNELS) and
+pages that may see every identity (the xID xite, Mail, ADMIN) and
 the operator may ask.
 
 ## Switching a live pool to RLN

@@ -226,7 +226,6 @@ async fn stage_history_row(
         recipients: Vec::new(),
         subject,
         body,
-        app: "mail".into(),
         conv_hint: Some(conv),
     };
     let jitter = send_jitter_max_secs(state).await;

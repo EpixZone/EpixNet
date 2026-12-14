@@ -166,7 +166,8 @@ async fn setup_end_to_end(
     let info = info_cmd.handle(&mail, &json!([{ "xid": "alice.epix" }])).await.unwrap();
     assert_eq!(info["identity"]["xid"], "alice.epix");
 
-    // A xite without a channel grant is refused; one with CHANNELS is not.
+    // Only Epix Mail has a channel: another xite is refused, whatever channel
+    // grant an older node stored for it. ADMIN opens the commands.
     state
         .add_xite("epix1talk", XiteEntry {
             storage: XiteStorage::new(home.path().join("data/epix1talk")),
@@ -176,46 +177,18 @@ async fn setup_end_to_end(
     let talk = WsSession::new(state.clone(), Some("epix1talk".into()));
     let err = threads.handle(&talk, &json!([{}])).await.unwrap_err();
     assert!(err.contains("permission"), "{err}");
-    state.add_permission("epix1talk", "CHANNELS").await;
-    assert!(threads.handle(&talk, &json!([{}])).await.is_ok());
-
-    // A scoped grant (`Channels:talk`) is confined to its own app: it cannot
-    // subscribe to, list, search or send as another app.
-    for (addr, grant) in [("epix1dm", "Channels:talk")] {
-        state
-            .add_xite(addr, XiteEntry {
-                storage: XiteStorage::new(home.path().join("data").join(addr)),
-                content: Some(json!({ "address": addr, "files": {} })),
-            })
-            .await;
-        state.add_permission(addr, grant).await;
+    for grant in ["CHANNELS", "Channels:talk"] {
+        state.add_permission("epix1talk", grant).await;
+        let err = threads.handle(&talk, &json!([{}])).await.unwrap_err();
+        assert!(err.contains("permission"), "{grant}: {err}");
     }
-    let dm = WsSession::new(state.clone(), Some("epix1dm".into()));
-    let subscribe = cmd("channelSubscribe");
-    assert_eq!(subscribe.handle(&dm, &json!([{}])).await.unwrap()["app"], "talk");
-    let err = subscribe.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    let err = threads.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    assert_eq!(threads.handle(&dm, &json!([{}])).await.unwrap(), json!({ "threads": [] }));
-    // A scoped client acts only as its own xite's identity (here the node
-    // default, alice): naming another identity the node holds is refused.
-    let err = threads.handle(&dm, &json!([{ "xid": "bob.epix" }])).await.unwrap_err();
-    assert!(err.contains("cannot act as identity"), "{err}");
-    let err = info_cmd.handle(&dm, &json!([{ "auth_address": bob }])).await.unwrap_err();
-    assert!(err.contains("cannot act as identity"), "{err}");
-    assert!(threads.handle(&dm, &json!([{ "xid": "alice.epix" }])).await.is_ok());
-    let send = cmd("channelSend");
-    let err = send
-        .handle(&dm, &json!([["bob.epix"], "hi", "body", { "app": "mail" }]))
-        .await
-        .unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    let err = send
-        .handle(&mail, &json!([["bob.epix"], "hi", "body", { "app": "Not Valid" }]))
-        .await
-        .unwrap_err();
-    assert!(err.contains("invalid app name"), "{err}");
+    assert!(
+        !ChannelPlugin.ws_commands().iter().any(|c| c.name() == "channelSubscribe"),
+        "a xite can still subscribe to channel events"
+    );
+    // The Mail page of the last release names its app on every call; the node
+    // ignores it.
+    assert!(threads.handle(&mail, &json!([{ "app": "mail" }])).await.is_ok());
 
     // Turning channels on or off is an operator action: a page without ADMIN
     // (Mail included) is refused at dispatch.
@@ -230,7 +203,7 @@ async fn setup_end_to_end(
         .unwrap_err();
     assert!(err.contains("permission"), "{err}");
     let err = registry
-        .dispatch(&dm, "channelIdentitySetEnabled", &json!([bob, false]), 8)
+        .dispatch(&talk, "channelIdentitySetEnabled", &json!([bob, false]), 8)
         .await
         .unwrap_err();
     assert!(err.contains("permission"), "{err}");
@@ -273,7 +246,7 @@ async fn setup_end_to_end(
     // visitor acts as the gateway node's identity; the operator socket is not.
     state.config_set("ui_restrict", json!(true)).await;
     let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
-    for (session, who) in [(&mail_page, "mail"), (&dm, "talk")] {
+    for (session, who) in [(&mail_page, "mail"), (&talk, "talk")] {
         let err = info_cmd.handle(session, &json!([{}])).await.unwrap_err();
         assert!(err.contains("public gateways"), "{who}: {err}");
         let err = threads.handle(session, &json!([{}])).await.unwrap_err();

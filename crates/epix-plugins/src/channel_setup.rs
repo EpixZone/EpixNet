@@ -362,7 +362,6 @@ async fn hold_for_other_computer(
         .await;
     deliver_channel_event(
         state,
-        ms,
         json!({
             "type": "setup",
             "identity_id": identity_id,
@@ -464,7 +463,6 @@ async fn record_publish_outcome(
                 .await;
             deliver_channel_event(
                 state,
-                ms,
                 json!({
                     "type": "setup",
                     "identity_id": identity_id,

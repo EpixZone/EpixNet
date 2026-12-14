@@ -11,7 +11,7 @@ mod common;
 
 use epix_plugin::Plugin;
 use epix_plugins::channel::{
-    directory_xite, mail_xite, ChannelPlugin, ChannelState, DIRECTORY_XITE_ENV, EPIX_MAIL_XITE,
+    directory_xite, mail_xite, ChannelPlugin, DIRECTORY_XITE_ENV, EPIX_MAIL_XITE,
     MAIL_XITE_ENV,
 };
 use epix_ui::state::{AppState, XiteEntry};
@@ -103,15 +103,6 @@ async fn pages_and_operator(
         started,
         "the channel plugin did not start within 30 seconds"
     );
-
-    // Channel events go to the named xite without a subscription, and no
-    // longer to the real Mail address.
-    let channels = state
-        .capability::<ChannelState>("channel")
-        .expect("the plugin installed its state");
-    let clients = channels.clients.read().await.clone();
-    assert_eq!(clients.get(&lab_mail), Some(&None), "{clients:?}");
-    assert!(!clients.contains_key(EPIX_MAIL_XITE), "{clients:?}");
 
     // A page of the named xite needs no grant.
     let lab_page = WsSession::new(state.clone(), Some(lab_mail.clone()));

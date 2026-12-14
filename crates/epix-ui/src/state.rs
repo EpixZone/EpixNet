@@ -16170,8 +16170,8 @@ impl AppState {
     /// content is public on every hub, so showing a xite the whole list links
     /// all of the user's personas, even on a xite browsed anonymously. Only
     /// the identity manager (the xID xite), the mail client, and xites the
-    /// user granted ADMIN or the whole inbox (`CHANNELS`) see the full list:
-    /// each of them already acts across identities.
+    /// user granted ADMIN see the full list: each of them already acts across
+    /// identities.
     pub async fn xite_sees_all_identities(&self, xite: &str) -> bool {
         if xite == XID_XITE_ADDRESS || xite == EPIX_MAIL_XITE_ADDRESS {
             return true;
@@ -16179,7 +16179,7 @@ impl AppState {
         self.xite_permissions(xite)
             .await
             .iter()
-            .any(|p| p == "ADMIN" || p == "CHANNELS")
+            .any(|p| p == "ADMIN")
     }
 
     /// The identity rows a page of `xite` may see: every linked identity for

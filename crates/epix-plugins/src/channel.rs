@@ -61,9 +61,9 @@ pub const EPIX_MAIL_XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 /// treats the copy as the mail client: no permission prompt, the feed and the
 /// dashboard link to it, and `channelSessionInfo` names it.
 ///
-/// It grants nothing that the operator of the node cannot already grant: the
-/// `CHANNELS` permission on any xite gives a page the same access. Whoever
-/// can set the node's environment can also replace its data directory.
+/// It gives nothing that the operator of the node cannot already give: the
+/// `ADMIN` permission on any xite gives a page the same access. Whoever can
+/// set the node's environment can also replace its data directory.
 pub const MAIL_XITE_ENV: &str = "EPIX_LAB_MAIL_XITE";
 
 /// Environment variable that names another xite as the directory, for test
@@ -167,9 +167,6 @@ pub struct ChannelState {
     /// Per identity: when this device signs its name's folder again because a
     /// sibling's bundle in it is one no sender can use (see [`siblings`]).
     pub(crate) sibling_nudges: std::sync::Mutex<std::collections::HashMap<i64, siblings::Nudge>>,
-    /// Client xites that receive `channelEvent`s: xite -> app scope (`None` =
-    /// every app). Epix Mail is pre-seeded; other xites `channelSubscribe`.
-    pub clients: tokio::sync::RwLock<std::collections::HashMap<String, Option<String>>>,
     /// Serializes the send path. Detection tags and AEAD nonces are a pure
     /// deterministic function of ratchet state, so two concurrent sends that read
     /// the SAME session before either persists would seal from identical state —
@@ -207,8 +204,6 @@ impl ChannelState {
         directory: String,
         xite: String,
     ) -> Self {
-        let mut clients = std::collections::HashMap::new();
-        clients.insert(mail_xite().to_string(), None);
         Self {
             db,
             identity_db,
@@ -220,7 +215,6 @@ impl ChannelState {
             channel_ready: std::sync::atomic::AtomicBool::new(false),
             setup_wake: tokio::sync::Notify::new(),
             sibling_nudges: std::sync::Mutex::new(std::collections::HashMap::new()),
-            clients: tokio::sync::RwLock::new(clients),
             send_lock: tokio::sync::Mutex::new(()),
             outbox_lock: tokio::sync::Mutex::new(()),
             delivery_lock: tokio::sync::Mutex::new(()),
@@ -395,9 +389,9 @@ fn normalized_recipients(values: &[Value]) -> Vec<String> {
 }
 
 /// The plugin state, after the client gate: the calling xite must be a channel
-/// client. Epix Mail is one by default; a trusted operator session and any xite
-/// holding ADMIN, `CHANNELS` (the whole inbox) or `Channels:<app>` (one app)
-/// qualify. Nothing else may read the inbox or send.
+/// client. Epix Mail is the one xite with a channel in this release; a trusted
+/// operator session and a xite the user gave ADMIN qualify too. Nothing else
+/// may read the inbox or send.
 pub(crate) async fn channel_state(s: &WsSession) -> Result<Arc<ChannelState>, String> {
     let ms = s
         .state
@@ -422,99 +416,12 @@ async fn channel_client_ok(s: &WsSession) -> Result<(), String> {
     if xite == mail_xite() {
         return Ok(());
     }
-    let granted = s.state.xite_permissions(xite).await;
-    if granted
-        .iter()
-        .any(|p| p == "ADMIN" || p == "CHANNELS" || scoped_grant_app(p).is_some())
-    {
+    // Only Epix Mail has a channel in this release. A grant an older node
+    // stored for another xite (`CHANNELS`, `Channels:<app>`) opens nothing.
+    if s.state.xite_permissions(xite).await.iter().any(|p| p == "ADMIN") {
         return Ok(());
     }
     Err("channels: this xite has no channel permission".to_string())
-}
-
-/// The app of a scoped `Channels:<app>` grant. `Channels:mail` never counts:
-/// mail is the app of every Mail thread, so it would be the whole inbox behind
-/// a prompt that promises one app channel. The node refuses to grant it; one
-/// stored before that is ignored here.
-fn scoped_grant_app(permission: &str) -> Option<&str> {
-    permission
-        .strip_prefix("Channels:")
-        .filter(|app| *app != DEFAULT_APP)
-}
-
-/// The app scope a client xite may see: `None` for a full grant (Mail, ADMIN,
-/// `CHANNELS`, trusted), else the app named by its `Channels:<app>` grant.
-pub(crate) async fn client_app_scope(s: &WsSession) -> Option<String> {
-    if s.trusted {
-        return None;
-    }
-    let Ok(xite) = s.address() else { return None };
-    if xite == mail_xite() {
-        return None;
-    }
-    let granted = s.state.xite_permissions(xite).await;
-    if granted.iter().any(|p| p == "ADMIN" || p == "CHANNELS") {
-        return None;
-    }
-    granted
-        .iter()
-        .find_map(|p| scoped_grant_app(p).map(str::to_string))
-}
-
-/// The app filter a read acts in: `None` = every app (a full grant with no
-/// explicit `app`), else one app. A scoped grant cannot widen or switch.
-pub(crate) fn resolve_app_filter(
-    scope: Option<String>,
-    requested: Option<&str>,
-) -> Result<Option<String>, String> {
-    if let Some(app) = requested {
-        if !valid_app_name(app) {
-            return Err(format!("channels: invalid app name {app:?}"));
-        }
-    }
-    match (scope, requested) {
-        (Some(granted), Some(wanted)) if granted != wanted => {
-            Err(format!("channels: this xite is scoped to app {granted}"))
-        }
-        (Some(granted), _) => Ok(Some(granted)),
-        (None, wanted) => Ok(wanted.map(str::to_string)),
-    }
-}
-
-/// The app a send goes out in: a scoped grant fixes it; a full grant takes the
-/// requested app, default mail. The name is sealed into the message body.
-pub(crate) fn resolve_send_app(
-    scope: Option<String>,
-    requested: Option<&str>,
-) -> Result<String, String> {
-    Ok(resolve_app_filter(scope, requested)?
-        .unwrap_or_else(|| DEFAULT_APP.to_string()))
-}
-
-/// App names are short lowercase tokens: they travel inside every sealed body
-/// and name a permission (`Channels:<app>`). The rule lives with the grant
-/// validation so the two can never disagree.
-fn valid_app_name(app: &str) -> bool {
-    epix_ui::command::valid_channel_app_name(app)
-}
-
-/// A scoped client may only touch conversations of its own app. A conversation
-/// this identity does not hold passes (there is nothing to reach).
-async fn ensure_conv_in_scope(
-    s: &WsSession,
-    ms: &ChannelState,
-    identity_id: i64,
-    conv_id: &str,
-) -> Result<(), String> {
-    let Some(scope) = client_app_scope(s).await else { return Ok(()) };
-    match ms.db.thread_app(identity_id, conv_id).map_err(|e| e.to_string())? {
-        Some(app) if app != scope => Err(format!("channels: conversation belongs to app {app}")),
-        _ => Ok(()),
-    }
-}
-
-fn requested_app(o: Option<&Value>) -> Option<&str> {
-    o.and_then(|v| v.get("app")).and_then(Value::as_str)
 }
 
 /// The identity a command acts as: its private-index row, linked address,
@@ -549,7 +456,6 @@ pub(crate) async fn resolve_identity(
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
     });
-    let bound = s.state.identity_for(s.address().unwrap_or("")).await;
     let identity = match explicit {
         Some(key) => {
             let key = key.trim().to_lowercase();
@@ -561,17 +467,9 @@ pub(crate) async fn resolve_identity(
                 .into_iter()
                 .find(|i| i.auth_address == key || i.name == bare)
                 .ok_or_else(|| format!("unknown identity {key}"))?;
-            // A `Channels:<app>` client acts only as the identity its own xite
-            // uses (its selection, else the node default); it cannot name
-            // another persona the node holds. Full grants may switch.
-            if client_app_scope(s).await.is_some()
-                && bound.as_ref().map(|b| b.auth_address.as_str()) != Some(named.auth_address.as_str())
-            {
-                return Err(format!("channels: this xite cannot act as identity {key}"));
-            }
             Some(named)
         }
-        None => bound,
+        None => s.state.identity_for(s.address().unwrap_or("")).await,
     };
     match identity {
         Some(identity) => identity_ctx_for(&s.state, ms, &identity).await.map(Some),
@@ -1578,73 +1476,41 @@ async fn index_batch(
     };
 
     for ev in events {
-        deliver_channel_event(state, ms, ev).await;
+        deliver_channel_event(state, ev).await;
     }
     Ok(progress)
 }
 
-/// Push a `channelEvent` to every client xite whose effective identity is the
-/// one the event names (an event without `auth` reaches every client), within
-/// the client's app scope (an event without `app`, such as an identity's setup
-/// landing, concerns every app). Nothing is ever pushed to the hub: no app is
-/// bound to it.
-pub(crate) async fn deliver_channel_event(state: &Arc<AppState>, ms: &ChannelState, ev: Value) {
-    let auth = ev.get("auth").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_string);
-    let app = ev.get("app").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_string);
+/// Push a `channelEvent` to Epix Mail's pages when the identity Mail acts as
+/// is the one the event names (an event without `auth` always goes out).
+/// Nothing is ever pushed to the directory xite: no page of it reads mail.
+pub(crate) async fn deliver_channel_event(state: &Arc<AppState>, ev: Value) {
+    let client = mail_xite();
+    let auth = ev.get("auth").and_then(Value::as_str).filter(|a| !a.is_empty());
+    let for_this_identity = match auth {
+        Some(auth) => state
+            .identity_for(client)
+            .await
+            .is_some_and(|identity| identity.auth_address == auth),
+        None => true,
+    };
     // A public gateway's pages belong to its visitors, so the node's own
     // messages are never pushed to them (the commands refuse them too).
-    let clients: Vec<(String, Option<String>)> = if state.ui_restrict().await {
-        Vec::new()
-    } else {
-        ms.clients.read().await.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    };
-    for (xite, scope) in clients {
-        if let (Some(scope), Some(app)) = (&scope, &app) {
-            if scope != app {
-                continue;
-            }
-        }
-        if let Some(auth) = &auth {
-            match state.identity_for(&xite).await {
-                Some(identity) if identity.auth_address == *auth => {}
-                _ => continue,
-            }
-        }
-        state.push_site_event(&xite, "channelEvent", ev.clone());
+    if for_this_identity && !state.ui_restrict().await {
+        state.push_site_event(client, "channelEvent", ev.clone());
     }
-    // A message that landed is activity on its client xite even though the
-    // bytes live in the hub's pool and no content.json changed. Advance that
-    // xite's "last updated" so its dashboard row says "just now" instead of
-    // the age of its last signed release, and push its siteInfo so an open
-    // dashboard redraws without a reload.
+    // A message that landed is activity on Epix Mail even though no
+    // content.json of it changed. Advance its "last updated" so its dashboard
+    // row says "just now" instead of the age of its last signed release, and
+    // push its siteInfo so an open dashboard redraws without a reload.
     if ev.get("type").and_then(Value::as_str) == Some("new_message") {
-        let client = {
-            let clients = ms.clients.read().await;
-            client_xite_for_app(&clients, app.as_deref())
-        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        state.bump_modified(&client, now).await;
-        state.push_xite_info(&client).await;
+        state.bump_modified(client, now).await;
+        state.push_xite_info(client).await;
     }
-}
-
-/// The client xite a message of `app` belongs to on the dashboard: the xite
-/// that subscribed for that app, else Epix Mail, which holds the whole inbox.
-/// Never the hub: no app is bound to it.
-fn client_xite_for_app(
-    clients: &std::collections::HashMap<String, Option<String>>,
-    app: Option<&str>,
-) -> String {
-    app.and_then(|app| {
-        clients
-            .iter()
-            .find(|(_, scope)| scope.as_deref() == Some(app))
-            .map(|(xite, _)| xite.clone())
-    })
-    .unwrap_or_else(|| mail_xite().to_string())
 }
 
 #[cfg(not(test))]
@@ -1875,9 +1741,6 @@ fn recipients_of(thread: &Value, own_xid: &str) -> String {
 /// returns is ever shared — it is computed and rendered only on this node.
 struct ChannelFeedSource {
     db: Arc<ChannelDb>,
-    /// For the subscribed client xites: a row of another app deep-links to the
-    /// xite that subscribed for that app.
-    ms: Arc<ChannelState>,
     /// The mail CLIENT xite the rows deep-link to (never the hub).
     client_xite: String,
     snippets: bool,
@@ -1916,17 +1779,6 @@ impl ChannelFeedSource {
         }
         accounts
     }
-
-    /// app -> the client xite subscribed for it (scoped grants only).
-    async fn app_sites(&self) -> std::collections::HashMap<String, String> {
-        self.ms
-            .clients
-            .read()
-            .await
-            .iter()
-            .filter_map(|(xite, scope)| scope.clone().map(|app| (app, xite.clone())))
-            .collect()
-    }
 }
 
 #[async_trait]
@@ -1935,7 +1787,6 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         let mut rows = Vec::new();
         let accounts = self.accounts();
         let several = accounts.len() > 1;
-        let app_sites = self.app_sites().await;
         for (xid, ids) in &accounts {
             // Each key of the account holds its own copy of a conversation;
             // list it once, from the copy with the latest activity.
@@ -1953,20 +1804,14 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                 let peer = t.get("peer_xid").and_then(|v| v.as_str()).unwrap_or("someone");
                 let subject = t.get("subject").and_then(|v| v.as_str()).unwrap_or("");
                 let last_ms = t.get("last_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-                let app = t
-                    .get("app")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(DEFAULT_APP);
-                let site = app_sites.get(app).cloned().unwrap_or_else(|| self.client_xite.clone());
                 // The row's headline opens the conversation: Mail routes
-                // `?Thread/<conv_id>`. Another app's client has its own
-                // routing, so its rows open the xite itself. Without a url
-                // the dashboard links to `<xite>/undefined`.
+                // `?Thread/<conv_id>`. Without a url the dashboard links to
+                // `<xite>/undefined`.
                 let conv_id = t.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
-                let url = if site == self.client_xite && !conv_id.is_empty() {
-                    format!("?Thread/{conv_id}")
-                } else {
+                let url = if conv_id.is_empty() {
                     String::new()
+                } else {
+                    format!("?Thread/{conv_id}")
                 };
                 // When the latest message is the user's own, say who it went
                 // to rather than announcing a new message from "someone".
@@ -1987,10 +1832,10 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                     "title": title,
                     "body": body,
                     "date_added": last_ms as f64 / 1000.0,
-                    "site": site,
+                    "site": self.client_xite,
                     "url": url,
                     "feed_name": "channel",
-                    "app": app,
+                    "app": DEFAULT_APP,
                 }));
             }
         }
@@ -2001,11 +1846,9 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         if self.client_xite.is_empty() {
             return None;
         }
-        let app_sites = self.app_sites().await;
-        let claimed: Vec<String> = app_sites.keys().cloned().collect();
         let mut total = 0i64;
         for (_, ids) in self.accounts() {
-            total += self.db.unread_conversations(&ids, None, &claimed).unwrap_or(0);
+            total += self.db.unread_conversations(&ids, None, &[]).unwrap_or(0);
         }
         Some(json!({
             "site": self.client_xite,
@@ -2016,13 +1859,10 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         }))
     }
 
-    /// The mail badge (one per xID when the node holds several and
-    /// `channel_feed_per_identity` is on) counts every app without a client of
-    /// its own; each subscribed app xite gets its own badge.
+    /// The mail badge: one per xID when the node holds several and
+    /// `channel_feed_per_identity` is on, else one for all of them.
     async fn notification_entries(&self) -> Vec<Value> {
         let accounts = self.accounts();
-        let app_sites = self.app_sites().await;
-        let claimed: Vec<String> = app_sites.keys().cloned().collect();
         let mut out: Vec<Value> = Vec::new();
         if !self.client_xite.is_empty() {
             if !self.per_identity || accounts.len() < 2 {
@@ -2033,26 +1873,11 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                         "site": self.client_xite,
                         "title": format!("Messages ({xid})"),
                         "name": format!("channel:{xid}"),
-                        "count": self.db.unread_conversations(ids, None, &claimed).unwrap_or(0),
+                        "count": self.db.unread_conversations(ids, None, &[]).unwrap_or(0),
                         "last_seen": 0,
                     }));
                 }
             }
-        }
-        let mut apps: Vec<(&String, &String)> = app_sites.iter().collect();
-        apps.sort();
-        for (app, site) in apps {
-            let mut count = 0i64;
-            for (_, ids) in &accounts {
-                count += self.db.unread_conversations(ids, Some(app), &[]).unwrap_or(0);
-            }
-            out.push(json!({
-                "site": site,
-                "title": format!("Messages ({app})"),
-                "name": format!("channel:{app}"),
-                "count": count,
-                "last_seen": 0,
-            }));
         }
         out
     }
@@ -2085,7 +1910,6 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelDeleteLocal),
             Arc::new(ChannelRlnStatus),
             Arc::new(IdentityRlnCommitment),
-            Arc::new(ChannelSubscribe),
             Arc::new(crate::channel_setup::ChannelIdentitySetup),
             Arc::new(crate::channel_setup::ChannelIdentitySetEnabled),
             Arc::new(crate::channel_setup::ChannelIdentityUseThisComputer),
@@ -2494,7 +2318,6 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     state
         .register_local_source(Arc::new(ChannelFeedSource {
             db: db.clone(),
-            ms: ms.clone(),
             client_xite: mail_xite().to_string(),
             snippets,
             per_identity,
@@ -2622,30 +2445,25 @@ impl WsCommand for ChannelSessionInfo {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let ms = channel_state(s).await?;
         let identity = resolve_identity(s, &ms, p).await?;
-        let scope = client_app_scope(s).await;
-        // Every identity's state, for the account switcher (full grants only;
-        // a scoped client learns nothing about the other personas).
-        let identities: Vec<Value> = if scope.is_none() {
-            ms.identity_db
-                .identities()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|row| {
-                    json!({
-                        "auth": row.auth_address,
-                        "xid": row.xid,
-                        "enabled": row.enabled,
-                        "state": crate::channel_setup::effective_state(
-                            &row,
-                            crate::channel_setup::hold_of(&ms, row.identity_id).as_deref(),
-                        ),
-                        "unread": ms.db.unread_count(row.identity_id).unwrap_or(0),
-                    })
+        // Every identity's state, for the account switcher.
+        let identities: Vec<Value> = ms
+            .identity_db
+            .identities()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "auth": row.auth_address,
+                    "xid": row.xid,
+                    "enabled": row.enabled,
+                    "state": crate::channel_setup::effective_state(
+                        &row,
+                        crate::channel_setup::hold_of(&ms, row.identity_id).as_deref(),
+                    ),
+                    "unread": ms.db.unread_count(row.identity_id).unwrap_or(0),
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+            })
+            .collect();
         let (channel_state, reason) = channel_readiness(&s.state, &ms).await;
         let mut info = json!({
             "enabled": true,
@@ -2670,8 +2488,7 @@ impl WsCommand for ChannelSessionInfo {
         let key_bundle_published =
             own_bundle_committed(&s.state, &ms.directory, ms.engine.as_ref(), &ctx.auth, &norm_xid(&ctx.xid))
                 .await;
-        let app = resolve_app_filter(scope.clone(), requested_app(first_param_object(p)))?;
-        let unread = ms.db.unread_count_in_app(ctx.identity_id, app.as_deref()).unwrap_or(0);
+        let unread = ms.db.unread_count(ctx.identity_id).unwrap_or(0);
         let (outbox_pending, outbox_error) =
             ms.db.outbox_status(Some(ctx.identity_id)).map_err(|e| e.to_string())?;
         info["identity"] = json!({
@@ -2692,34 +2509,13 @@ impl WsCommand for ChannelSessionInfo {
     }
 }
 
-/// `channelSubscribe([{app?}])` - receive `channelEvent`s on this xite for the
-/// identity it acts as, within its app scope (a scoped grant cannot widen).
-struct ChannelSubscribe;
-#[async_trait]
-impl WsCommand for ChannelSubscribe {
-    fn name(&self) -> &'static str {
-        "channelSubscribe"
-    }
-    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
-        let xite = s.address()?.to_string();
-        let requested = first_param_object(p)
-            .and_then(|o| o.get("app"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let scope = resolve_app_filter(client_app_scope(s).await, requested.as_deref())?;
-        ms.clients.write().await.insert(xite, scope.clone());
-        Ok(json!({ "ok": true, "app": scope }))
-    }
-}
-
 /// `identityRlnCommitment {auth_address}` - the RLN membership commitment of
 /// an identity address this node holds, linked or minted for a link not made
 /// yet (64 hex, the encoding the chain's xID RLN roster stores). The xID xite
 /// passes it to `linkIdentity` when it links the identity,
 /// so the identity can post to pools whose roster is the xID roster. Only the
-/// pages that may see every identity (the xID xite, Mail, ADMIN, CHANNELS)
-/// and trusted sessions may ask: the commitment ties an identity address to
+/// pages that may see every identity (the xID xite, Mail, ADMIN) and
+/// trusted sessions may ask: the commitment ties an identity address to
 /// its anonymous posting key.
 struct IdentityRlnCommitment;
 #[async_trait]
@@ -2892,12 +2688,9 @@ impl WsCommand for ChannelContacts {
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!([]));
         };
-        // Scoped like `channelThreads`: a `Channels:<app>` client learns only
-        // the peers of its own app.
-        let app = resolve_app_filter(client_app_scope(s).await, requested_app(first_param_object(p)))?;
         let threads = ms
             .db
-            .threads_in_app(ctx.identity_id, app.as_deref(), "all", 0, 500)
+            .threads(ctx.identity_id, "all", 0, 500)
             .map_err(|e| e.to_string())?;
         let mut seen = std::collections::BTreeSet::new();
         for t in threads {
@@ -2912,7 +2705,7 @@ impl WsCommand for ChannelContacts {
 // A user who explicitly addresses their own name requested ordinary delivery.
 // The saved sent row remains eligible for a separate verified history copy.
 fn extend_send_to_siblings(request: &ChannelSendRequest, sender: &LocalChannelSender) -> bool {
-    request.app == DEFAULT_APP && !request.recipients.contains(&norm_xid(&sender.xid))
+    !request.recipients.contains(&norm_xid(&sender.xid))
 }
 
 /// Resolve every recipient name to its active, verified device bundles, flattened
@@ -3542,8 +3335,6 @@ struct ChannelSendRequest {
     subject: String,
     body: String,
     conv_hint: Option<[u8; 16]>,
-    /// The client app the message belongs to, sealed into its body.
-    app: String,
 }
 
 #[derive(Clone)]
@@ -3590,14 +3381,11 @@ struct ChannelChunkSeal {
     scheduled_ms: i64,
 }
 
-/// `channelSend([recipients, subject, body, conv_id? | {conv_id?, app?}])`. The
-/// options after the body are a hex `conv_id` string (a reply) and/or an object
-/// naming the reply conversation and the client app; `scope` is the caller's
-/// grant (a scoped xite cannot send as another app).
-fn parse_channel_send_request(
-    p: &Value,
-    scope: Option<String>,
-) -> Result<ChannelSendRequest, String> {
+/// `channelSend([recipients, subject, body, conv_id? | {conv_id?}])`. The
+/// option after the body is a hex `conv_id` string (a reply) or an object
+/// naming the reply conversation. An `app` in that object is ignored: the
+/// Mail page of the last release still sends one.
+fn parse_channel_send_request(p: &Value) -> Result<ChannelSendRequest, String> {
     let values = p
         .as_array()
         .ok_or("channelSend: [recipients, subject, body, conv_id?]")?;
@@ -3616,13 +3404,11 @@ fn parse_channel_send_request(
         .or_else(|| opts.and_then(|o| o.get("conv_id")).and_then(Value::as_str))
         .and_then(|value| hex::decode(value).ok())
         .and_then(|bytes| bytes.try_into().ok());
-    let app = resolve_send_app(scope, requested_app(opts))?;
     Ok(ChannelSendRequest {
         recipients,
         subject: values.get(1).and_then(Value::as_str).unwrap_or("").to_string(),
         body: values.get(2).and_then(Value::as_str).unwrap_or("").to_string(),
         conv_hint,
-        app,
     })
 }
 
@@ -3975,15 +3761,9 @@ async fn immediate_channel_delivery(
 
 async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String> {
     let ms = channel_state(s).await?;
-    let request = parse_channel_send_request(p, client_app_scope(s).await)?;
+    let request = parse_channel_send_request(p)?;
     let ctx = require_identity(s, &ms, p).await?;
     let sender = validated_local_sender(&s.state, &ms, ctx).await?;
-    if let Some(conv) = request.conv_hint {
-        let app = ms.db.thread_app(sender.identity_id, &hex::encode(conv)).map_err(|e| e.to_string())?;
-        if app.as_ref().is_some_and(|app| app != &request.app) {
-            return Err("channels: conversation belongs to another app".into());
-        }
-    }
     let conv = request.conv_hint.unwrap_or_else(epix_envelope::new_conv_id);
     let members = channel_conversation_members(&request.recipients, &sender.xid);
     // Destinations come from the hub only: that is where every send lands.
@@ -4069,19 +3849,17 @@ impl WsCommand for ChannelThreads {
         let folder = o.and_then(|v| v.get("folder")).and_then(|v| v.as_str()).unwrap_or("all");
         let offset = o.and_then(|v| v.get("offset")).and_then(|v| v.as_i64()).unwrap_or(0);
         let limit = o.and_then(|v| v.get("limit")).and_then(|v| v.as_i64()).unwrap_or(50);
-        let app = resolve_app_filter(client_app_scope(s).await, requested_app(o))?;
         let rows = ms
             .db
-            .threads_in_app(ctx.identity_id, app.as_deref(), folder, offset, limit)
+            .threads(ctx.identity_id, folder, offset, limit)
             .map_err(|e| e.to_string())?;
         Ok(json!({ "threads": rows }))
     }
 }
 
-/// `channelSent([{app?, offset?, limit?}])` - the acting identity's own sent
+/// `channelSent([{offset?, limit?}])` - the acting identity's own sent
 /// messages, newest first, as flat per-message rows (`msg_id`, `conv_id`,
-/// `subject`, `body`, `sent_ms`, `members`, `peer_xid`, `app`). Scoped like
-/// `channelThreads`: a `Channels:<app>` client sees only its app.
+/// `subject`, `body`, `sent_ms`, `members`, `peer_xid`, `app`).
 struct ChannelSent;
 #[async_trait]
 impl WsCommand for ChannelSent {
@@ -4096,10 +3874,9 @@ impl WsCommand for ChannelSent {
         let o = p.as_array().and_then(|a| a.first());
         let offset = o.and_then(|v| v.get("offset")).and_then(|v| v.as_i64()).unwrap_or(0);
         let limit = o.and_then(|v| v.get("limit")).and_then(|v| v.as_i64()).unwrap_or(50);
-        let app = resolve_app_filter(client_app_scope(s).await, requested_app(o))?;
         let rows = ms
             .db
-            .sent_messages_in_app(ctx.identity_id, app.as_deref(), offset, limit)
+            .sent_messages_in_app(ctx.identity_id, None, offset, limit)
             .map_err(|e| e.to_string())?;
         Ok(json!({ "messages": rows }))
     }
@@ -4122,7 +3899,6 @@ impl WsCommand for ChannelConversation {
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!({ "messages": [] }));
         };
-        ensure_conv_in_scope(s, &ms, ctx.identity_id, conv).await?;
         let rows = ms.db.messages(ctx.identity_id, conv).map_err(|e| e.to_string())?;
         Ok(json!({ "messages": rows }))
     }
@@ -4139,13 +3915,12 @@ impl WsCommand for ChannelSearch {
         let a = p.as_array();
         let query = a.and_then(|a| a.first()).and_then(|v| v.as_str()).ok_or("channelSearch: query required")?;
         let limit = a.and_then(|a| a.get(1)).and_then(|v| v.as_i64()).unwrap_or(100);
-        let app = resolve_app_filter(client_app_scope(s).await, requested_app(a.and_then(|a| a.get(2))))?;
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!({ "results": [] }));
         };
         let rows = ms
             .db
-            .search_in_app(ctx.identity_id, app.as_deref(), query, limit)
+            .search(ctx.identity_id, query, limit)
             .map_err(|e| e.to_string())?;
         Ok(json!({ "results": rows }))
     }
@@ -4163,7 +3938,6 @@ impl WsCommand for ChannelMarkRead {
         let conv = a.and_then(|a| a.first()).and_then(|v| v.as_str()).ok_or("channelMarkRead: conv_id required")?;
         let read = a.and_then(|a| a.get(1)).and_then(|v| v.as_bool()).unwrap_or(true);
         let ctx = require_identity(s, &ms, p).await?;
-        ensure_conv_in_scope(s, &ms, ctx.identity_id, conv).await?;
         ms.db.mark_read(ctx.identity_id, conv, read).map_err(|e| e.to_string())?;
         Ok(json!({ "ok": true }))
     }
@@ -4183,7 +3957,6 @@ impl WsCommand for ChannelSetConvState {
         let starred = opts.and_then(|v| v.get("starred")).and_then(|v| v.as_bool());
         let archived = opts.and_then(|v| v.get("archived")).and_then(|v| v.as_bool());
         let ctx = require_identity(s, &ms, p).await?;
-        ensure_conv_in_scope(s, &ms, ctx.identity_id, conv).await?;
         ms.db.set_conv_state(ctx.identity_id, conv, starred, archived).map_err(|e| e.to_string())?;
         Ok(json!({ "ok": true }))
     }
@@ -4199,7 +3972,6 @@ impl WsCommand for ChannelDeleteLocal {
         let ms = channel_state(s).await?;
         let conv = p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).ok_or("channelDeleteLocal: conv_id required")?;
         let ctx = require_identity(s, &ms, p).await?;
-        ensure_conv_in_scope(s, &ms, ctx.identity_id, conv).await?;
         ms.db.delete_conversation(ctx.identity_id, conv).map_err(|e| e.to_string())?;
         Ok(json!({ "ok": true }))
     }
@@ -4396,7 +4168,7 @@ mod multi_device_tests {
         let devices = vec![phone.clone(), json!({"v": 4, "auth": phone_auth})];
         let mut request = super::ChannelSendRequest {
             recipients: vec!["bob.epix".into()], subject: String::new(), body: String::new(),
-            app: super::DEFAULT_APP.into(), conv_hint: None,
+            conv_hint: None,
         };
         assert!(super::extend_send_to_siblings(&request, &sender));
         request.recipients.push(name.into());
@@ -4767,7 +4539,7 @@ mod multi_device_tests {
 
 #[cfg(test)]
 mod feed_row_tests {
-    use super::{ChannelFeedSource, ChannelState, EPIX_MAIL_XITE};
+    use super::{ChannelFeedSource, EPIX_MAIL_XITE};
     use epix_channel::ChannelDb;
     use epix_ui::local_feed::LocalFeedSource as _;
     use std::sync::Arc;
@@ -4780,10 +4552,8 @@ mod feed_row_tests {
         let db = Arc::new(ChannelDb::memory().unwrap());
         let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
         db.insert_sent(idn, "cv1", Some("b.epix"), &[], "a.epix", "hi", "body", 10).unwrap();
-        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into()));
         let source = ChannelFeedSource {
             db: db.clone(),
-            ms,
             client_xite: EPIX_MAIL_XITE.to_string(),
             snippets: false,
             per_identity: true,
@@ -4804,10 +4574,8 @@ mod feed_row_tests {
         let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
         let members = ["a.epix".to_string(), "b.epix".to_string(), "c.epix".to_string()];
         db.insert_sent(idn, "cv1", None, &members, "a.epix", "hi", "body", 10).unwrap();
-        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into()));
         let source = |snippets| ChannelFeedSource {
             db: db.clone(),
-            ms: ms.clone(),
             client_xite: EPIX_MAIL_XITE.to_string(),
             snippets,
             per_identity: true,
@@ -4843,10 +4611,8 @@ mod feed_row_tests {
         unread(first, "cv2", 20);
         unread(second, "cv2", 20);
         unread(other, "cv3", 30);
-        let ms = Arc::new(ChannelState::for_test(db.clone(), Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into()));
         let source = ChannelFeedSource {
             db: db.clone(),
-            ms,
             client_xite: EPIX_MAIL_XITE.to_string(),
             snippets: false,
             per_identity: true,
@@ -4963,33 +4729,31 @@ mod mail_seam_tests {
 
 #[cfg(test)]
 mod client_xite_tests {
-    use super::{client_xite_for_app, EPIX_MAIL_XITE};
-    use std::collections::HashMap;
+    /// A channel event goes to Epix Mail's pages and to no other xite, with
+    /// the app name the Mail page checks for.
+    #[tokio::test]
+    async fn a_channel_event_goes_to_mails_pages_only() {
+        use super::{deliver_channel_event, EPIX_MAIL_XITE};
+        use serde_json::json;
 
-    /// A landed message bumps the dashboard row of the xite that will show
-    /// it: the app's subscribed client, else Mail. Never the hub.
-    #[test]
-    fn message_activity_lands_on_the_apps_client_xite_else_mail() {
-        let mut clients: HashMap<String, Option<String>> = HashMap::new();
-        clients.insert(EPIX_MAIL_XITE.to_string(), None);
-        clients.insert("epix1talk".to_string(), Some("talk".to_string()));
-        assert_eq!(client_xite_for_app(&clients, Some("talk")), "epix1talk");
-        assert_eq!(client_xite_for_app(&clients, Some("mail")), EPIX_MAIL_XITE);
-        assert_eq!(client_xite_for_app(&clients, Some("forum")), EPIX_MAIL_XITE);
-        assert_eq!(client_xite_for_app(&clients, None), EPIX_MAIL_XITE);
+        let state = epix_ui::state::AppState::new("test");
+        let mut events = state.subscribe_events();
+        let ev = json!({ "type": "new_message", "app": "mail", "conv_id": "cv1" });
+        deliver_channel_event(&state, ev).await;
+        let targets: Vec<Option<String>> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|ev| ev.payload.contains("\"channelEvent\""))
+            .map(|ev| ev.target)
+            .collect();
+        assert_eq!(targets, [Some(EPIX_MAIL_XITE.to_string())]);
     }
 
     /// On a public gateway the node's channel events never reach a page.
     #[tokio::test]
     async fn a_gateway_pushes_no_channel_events_to_pages() {
-        use super::{deliver_channel_event, ChannelState};
-        use epix_channel::ChannelDb;
+        use super::deliver_channel_event;
         use serde_json::json;
-        use std::sync::Arc;
 
         let state = epix_ui::state::AppState::new("test");
-        let db = Arc::new(ChannelDb::memory().unwrap());
-        let ms = ChannelState::for_test(db, Arc::new(epix_pairwise_engine::PairwiseEngine), "epix1hub".into());
         let mut events = state.subscribe_events();
         let channel_events = |events: &mut tokio::sync::broadcast::Receiver<epix_ui::state::UiEvent>| {
             std::iter::from_fn(|| events.try_recv().ok())
@@ -4998,11 +4762,11 @@ mod client_xite_tests {
         };
         let ev = json!({ "type": "setup", "xid": "a.epix", "state": "published" });
 
-        deliver_channel_event(&state, &ms, ev.clone()).await;
+        deliver_channel_event(&state, ev.clone()).await;
         assert_eq!(channel_events(&mut events), 1, "Mail gets it on a normal node");
 
         state.config_set("ui_restrict", json!(true)).await;
-        deliver_channel_event(&state, &ms, ev).await;
+        deliver_channel_event(&state, ev).await;
         assert_eq!(channel_events(&mut events), 0, "no page gets it on a gateway");
     }
 }
@@ -5092,7 +4856,7 @@ mod default_config_tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::{
-        channel_client_ok, client_app_scope, process_batch_blocking, rescan_coalesced,
+        channel_client_ok, process_batch_blocking, rescan_coalesced,
         ChannelState, PublishedBundles, RESCAN_MIN_GAP,
     };
 
@@ -5242,12 +5006,12 @@ mod hardening_tests {
         assert!(progress.deferred_sent_copy, "the slot opens and is held for the sibling check");
     }
 
-    /// `mail` is the Mail inbox's own app, so a `Channels:mail`
-    /// grant is a whole-mailbox grant while the prompt promises the xite
-    /// "cannot see your mail". A stored `Channels:mail` grant (made before the
-    /// grant was refused) must not open the channel commands.
+    /// Only Epix Mail has a channel in this release, so only its pages, a
+    /// xite the user gave ADMIN and the operator's own session reach the
+    /// channel commands. The grants an older node stored for other xites
+    /// (`CHANNELS`, `Channels:<app>`) open nothing.
     #[tokio::test]
-    async fn channels_mail_grant_does_not_reach_the_mailbox() {
+    async fn a_channel_grant_from_an_older_node_opens_nothing() {
         use epix_ui::state::{AppState, XiteEntry};
         use epix_xite::XiteStorage;
         let dir = tempfile::tempdir().unwrap();
@@ -5256,20 +5020,20 @@ mod hardening_tests {
         state
             .add_xite(addr, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
             .await;
-        state.add_permission(addr, "Channels:mail").await;
-        assert_eq!(state.xite_permissions(addr).await, vec!["Channels:mail".to_string()]);
-        let session = epix_ui::WsSession::new(state.clone(), Some(addr.into()));
-        assert!(
-            channel_client_ok(&session).await.is_err(),
-            "Channels:mail opened the channel commands (scope {:?})",
-            client_app_scope(&session).await
-        );
+        for grant in ["Channels:mail", "Channels:talk", "CHANNELS"] {
+            state.add_permission(addr, grant).await;
+            let session = epix_ui::WsSession::new(state.clone(), Some(addr.into()));
+            assert!(
+                channel_client_ok(&session).await.is_err(),
+                "{grant} opened the channel commands"
+            );
+        }
 
-        // Next to a real app grant, the stored mail grant must not become
-        // the scope either.
-        state.add_permission(addr, "Channels:talk").await;
+        state.add_permission(addr, "ADMIN").await;
         let session = epix_ui::WsSession::new(state.clone(), Some(addr.into()));
-        assert!(channel_client_ok(&session).await.is_ok());
-        assert_eq!(client_app_scope(&session).await.as_deref(), Some("talk"));
+        assert!(channel_client_ok(&session).await.is_ok(), "ADMIN is refused");
+
+        let mail = epix_ui::WsSession::new(state.clone(), Some(super::mail_xite().to_string()));
+        assert!(channel_client_ok(&mail).await.is_ok(), "Epix Mail is refused");
     }
 }

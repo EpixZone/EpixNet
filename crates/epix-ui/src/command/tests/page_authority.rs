@@ -48,7 +48,7 @@ async fn page_of_an_unowned_xite_cannot_rewrite_its_root_and_inherit_grants() {
         .dispatch(&page, "fileWrite", &json!(["content.json", b64(&spoof)]), 1)
         .await;
     // Later in the same run the user grants the impersonated xite a permission.
-    state.add_permission(&v, "CHANNELS").await;
+    state.add_permission(&v, "LOCAL_PROFILE").await;
     let adopted = state.content(&x).await.unwrap()["address"].clone();
     let leaked = state.xite_permissions(&x).await;
     eprintln!("root spoof: fileWrite -> {write:?}; managed root address of {x} is now {adopted}; permissions of {x}: {leaked:?}");
@@ -56,7 +56,7 @@ async fn page_of_an_unowned_xite_cannot_rewrite_its_root_and_inherit_grants() {
     assert!(write.is_err(), "a page rewrote the root of a xite the node does not own: {write:?}");
     assert_eq!(x_storage.read("content.json").unwrap(), original, "the root on disk changed");
     assert_eq!(adopted, json!(x), "the node adopted a page-written root");
-    assert!(!leaked.contains(&"CHANNELS".to_string()), "the grant to {v} leaked to {x}: {leaked:?}");
+    assert!(!leaked.contains(&"LOCAL_PROFILE".to_string()), "the grant to {v} leaked to {x}: {leaked:?}");
 }
 
 /// Second half: even a page that may write its root (the node owns the
@@ -379,13 +379,20 @@ async fn page_of_an_anonymous_xite_cannot_list_the_users_identities() {
     let list = registry.dispatch(&operator, "identityList", &json!({}), 8).await.unwrap();
     assert_eq!(rows(&list).len(), 2, "the operator acting for {m}: {list}");
 
+    // A channel grant an older node stored for a xite shows it nothing more.
+    let old_grant = new_address();
+    served(&state, dir.path(), json!({ "address": old_grant, "files": {} })).await;
+    state.add_permission(&old_grant, "CHANNELS").await;
+    let old_page = WsSession::new(state.clone(), Some(old_grant.clone()));
+    let list = registry.dispatch(&old_page, "identityList", &json!({}), 9).await.unwrap();
+    assert!(rows(&list).len() < 2, "a stored CHANNELS grant lists every identity: {list}");
+
     // The identity manager, the mail client and xites the user granted ADMIN
-    // or the whole inbox keep the full list (they act across identities).
+    // keep the full list (they act across identities).
     for (address, grant) in [
         (crate::state::XID_XITE_ADDRESS.to_string(), None),
         (crate::state::EPIX_MAIL_XITE_ADDRESS.to_string(), None),
         (new_address(), Some("ADMIN")),
-        (new_address(), Some("CHANNELS")),
     ] {
         served(&state, dir.path(), json!({ "address": address, "files": {} })).await;
         if let Some(grant) = grant {

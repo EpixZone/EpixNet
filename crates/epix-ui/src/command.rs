@@ -45,31 +45,10 @@ pub fn validate_grantable_permission(permission: &str) -> Result<(), String> {
             && suffix.as_bytes()[0].is_ascii_alphanumeric()
     }
     match permission {
-        "ADMIN" | "NOSANDBOX" | "CHANNELS" | "LOCAL_PROFILE" => Ok(()),
+        "ADMIN" | "NOSANDBOX" | "LOCAL_PROFILE" => Ok(()),
         p if p.starts_with("Merger:") && suffix_ok(&p["Merger:".len()..]) => Ok(()),
-        // `mail` is the app of every Mail thread, so `Channels:mail` would be
-        // the whole inbox behind an app-scope prompt; the whole inbox is
-        // `CHANNELS`, whose prompt says so.
-        p if p.starts_with("Channels:")
-            && p != "Channels:mail"
-            && valid_channel_app_name(&p["Channels:".len()..]) =>
-        {
-            Ok(())
-        }
         _ => Err(format!("Unknown or malformed permission: {}", permission.chars().take(64).filter(|c| !c.is_control()).collect::<String>())),
     }
-}
-
-/// A channel app name: the suffix of a `Channels:<app>` grant and the `app`
-/// the channel commands accept. Short lowercase tokens, since they travel
-/// inside every sealed body. Grant validation and the channel commands share
-/// this one rule, so a grant can never name an app the commands refuse.
-pub fn valid_channel_app_name(app: &str) -> bool {
-    !app.is_empty()
-        && app.len() <= 32
-        && app
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 /// Commands that require the ADMIN permission, mirroring EpixNet's
@@ -4033,27 +4012,6 @@ impl WsCommand for PermissionDetails {
                 <span style='color: red'>(Make sure you trust the xite developer before accepting!)</span>"
                 .to_string(),
             "LOCAL_PROFILE" => "Allow this xite to create a local profile, publish public messages, and read and send private group messages for this xite. Your signing and encryption keys stay in EpixNet.".to_string(),
-            "CHANNELS" => "Allow this xite to read your whole private message inbox (every app) \
-                and to send private messages as your identity"
-                .to_string(),
-            // Not grantable (see `validate_grantable_permission`): never
-            // describe it as the one-app channel it is not.
-            "Channels:mail" => "This permission cannot be granted: <b>mail</b> is your whole \
-                Mail inbox, not an app channel."
-                .to_string(),
-            p if p.starts_with("Channels:") => {
-                // The app name comes from the xite; it is rendered as HTML.
-                let app = p["Channels:".len()..]
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
-                    .replace('"', "&quot;");
-                format!(
-                    "Allow this xite to read and send private messages in the app channel \
-                    <b>{app}</b> as your identity. Every xite granted this same app name shares \
-                    that channel; it cannot see your mail or other apps."
-                )
-            }
             p if p.starts_with("Merger:") => {
                 "Allow this xite to read and list other xites of a given type".to_string()
             }
@@ -6235,7 +6193,7 @@ mod tests {
         let session = WsSession::new(state.clone(), Some(addr.into()));
 
         // The forwarded inner-page shape: small id, no prompt happened.
-        for permission in ["ADMIN", "Merger:EpixPost", "Channels:talk", "NOSANDBOX"] {
+        for permission in ["ADMIN", "Merger:EpixPost", "LOCAL_PROFILE", "NOSANDBOX"] {
             let denied = registry.dispatch(&session, "permissionAdd", &json!(permission), 7).await;
             assert!(denied.is_err(), "{permission}: a page granted itself a permission");
             assert!(denied.unwrap_err().contains("prompt"));
@@ -6475,27 +6433,17 @@ mod tests {
 
     #[tokio::test]
     async fn only_known_well_formed_permissions_can_be_granted() {
-        for ok in ["ADMIN", "NOSANDBOX", "CHANNELS", "LOCAL_PROFILE", "Merger:EpixPost", "Merger:a.b-c_1", "Channels:talk", "Channels:dm_2-x"] {
+        for ok in ["ADMIN", "NOSANDBOX", "LOCAL_PROFILE", "Merger:EpixPost", "Merger:a.b-c_1"] {
             assert!(validate_grantable_permission(ok).is_ok(), "{ok}");
         }
         let long = format!("Merger:{}", "x".repeat(129));
         for bad in [
             "", "admin", "ADMIN ", "ADMIN\n", "Merger:", "Channels:", "Channels:<img src=x>",
             "Merger:../x", "Cors:1Target", "EVX", "Merger:a b", long.as_str(),
-            // App names the channel commands refuse: uppercase, dots, > 32.
-            "Channels:Talk", "Channels:a.b", "Channels:a.b-c_1",
+            // Only Epix Mail has a channel: no xite can be granted one.
+            "CHANNELS", "Channels:talk", "Channels:mail",
         ] {
             assert!(validate_grantable_permission(bad).is_err(), "accepted {bad:?}");
-        }
-        // A Channels grant is accepted exactly when its app name is one the
-        // channel commands accept.
-        let (max_app, long_app) = ("x".repeat(32), "x".repeat(33));
-        for app in ["talk", "dm_2-x", "-x", "Talk", "a.b", "", "a b", max_app.as_str(), long_app.as_str()] {
-            assert_eq!(
-                validate_grantable_permission(&format!("Channels:{app}")).is_ok(),
-                valid_channel_app_name(app),
-                "{app:?}"
-            );
         }
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new("test");
@@ -7169,39 +7117,20 @@ mod tests {
         assert_eq!(xid_param(&json!({}), "address"), None);
     }
 
+    /// Only Epix Mail has a channel, so there is no channel grant to prompt
+    /// for: the prompt text for the grants of older nodes is gone.
     #[tokio::test]
-    async fn permission_details_describe_channel_grants() {
+    async fn permission_details_offer_no_channel_grant() {
         let state = AppState::new("test");
         let session = WsSession::new(state, Some("talk.epix".into()));
-        let whole = PermissionDetails.handle(&session, &json!("CHANNELS")).await.unwrap();
-        assert!(whole.as_str().unwrap().contains("whole private message inbox"), "{whole}");
-        let scoped = PermissionDetails.handle(&session, &json!(["Channels:talk"])).await.unwrap();
-        let text = scoped.as_str().unwrap();
-        assert!(text.contains("<b>talk</b>") && text.contains("cannot see your mail"), "{text}");
-        // The app name is xite-supplied and rendered as HTML: it is escaped.
-        let hostile =
-            PermissionDetails.handle(&session, &json!("Channels:<img src=x>")).await.unwrap();
-        assert!(!hostile.as_str().unwrap().contains("<img"), "{hostile}");
+        for removed in ["CHANNELS", "Channels:talk", "Channels:mail", "Channels:<img src=x>"] {
+            assert_eq!(
+                PermissionDetails.handle(&session, &json!(removed)).await.unwrap(),
+                json!(""),
+                "{removed}"
+            );
+        }
         assert_eq!(PermissionDetails.handle(&session, &json!("Nope")).await.unwrap(), json!(""));
-    }
-
-    /// `mail` is the app of every Mail thread, so `Channels:mail`
-    /// would be a whole-mailbox grant. It must not be grantable, and the prompt
-    /// must not tell the user that the xite "cannot see your mail".
-    #[tokio::test]
-    async fn channels_mail_is_not_grantable_as_an_app_scope() {
-        assert!(
-            validate_grantable_permission("Channels:mail").is_err(),
-            "Channels:mail is grantable"
-        );
-        assert!(validate_grantable_permission("Channels:talk").is_ok());
-        let state = AppState::new("test");
-        let session = WsSession::new(state, Some("chat.epix".into()));
-        let details = PermissionDetails.handle(&session, &json!(["Channels:mail"])).await.unwrap();
-        assert!(
-            !details.as_str().unwrap().contains("cannot see your mail"),
-            "the prompt for Channels:mail says: {details}"
-        );
     }
 
     #[test]
