@@ -26,6 +26,7 @@ const MAIL_APP: &str = "mail";
 
 #[path = "sent_history.rs"]
 mod sent_history;
+use crate::identity_rows::{self, canonical_xid};
 pub use sent_history::SentHistoryRow;
 
 const SCHEMA: &str = "\
@@ -298,15 +299,6 @@ pub struct ChannelDb {
 
 fn db_err(e: rusqlite::Error) -> Error {
     Error::Db(e.to_string())
-}
-
-fn canonical_xid(xid: &str) -> String {
-    let xid = xid.trim().trim_end_matches('.');
-    if xid.ends_with(".epix") {
-        xid.to_string()
-    } else {
-        format!("{xid}.epix")
-    }
 }
 
 fn decode_rln_reservation(
@@ -1262,25 +1254,7 @@ impl ChannelDb {
         derive_index: i64,
         bundle_json: Option<&str>,
     ) -> Result<i64> {
-        self.db.execute(
-            "INSERT INTO identity (xid, auth_address, derive_index, bundle_json)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(auth_address, derive_index)
-             DO UPDATE SET xid=excluded.xid, bundle_json=excluded.bundle_json",
-            &[
-                Value::from(xid),
-                Value::from(auth_address),
-                Value::from(derive_index),
-                bundle_json.map(Value::from).unwrap_or(Value::Null),
-            ],
-        )?;
-        let rows = self.db.query(
-            "SELECT identity_id FROM identity WHERE auth_address=? AND derive_index=?",
-            &[Value::from(auth_address), Value::from(derive_index)],
-        )?;
-        rows.first()
-            .and_then(|r| r.get("identity_id").and_then(|v| v.as_i64()))
-            .ok_or_else(|| Error::Db("identity upsert did not return id".into()))
+        identity_rows::upsert(&self.db, xid, auth_address, derive_index, bundle_json)
     }
 
     /// How many threads and messages the file holds.
@@ -1356,93 +1330,29 @@ impl ChannelDb {
         Ok(())
     }
 
-    const IDENTITY_COLUMNS: &str = "identity_id, xid, auth_address, derive_index, bundle_json, \
-         enabled, setup_state, setup_error, setup_attempts, setup_next_ms, published_path, \
-         published_ms, published_peers";
-
-    fn identity_rows(&self, where_sql: &str, params: &[Value]) -> Result<Vec<IdentityRow>> {
-        let rows = self.db.query(
-            &format!(
-                "SELECT {} FROM identity {where_sql} ORDER BY identity_id DESC",
-                Self::IDENTITY_COLUMNS
-            ),
-            params,
-        )?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let text = |key: &str| r.get(key).and_then(|v| v.as_str()).map(String::from);
-                let int = |key: &str| r.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
-                Some(IdentityRow {
-                    identity_id: r.get("identity_id")?.as_i64()?,
-                    xid: r.get("xid")?.as_str()?.to_string(),
-                    auth_address: r.get("auth_address")?.as_str()?.to_string(),
-                    derive_index: r.get("derive_index")?.as_i64()?,
-                    bundle_json: text("bundle_json"),
-                    enabled: int("enabled") != 0,
-                    setup: IdentitySetup {
-                        state: text("setup_state").unwrap_or_else(|| "keys".to_string()),
-                        error: text("setup_error"),
-                        attempts: int("setup_attempts"),
-                        next_ms: int("setup_next_ms"),
-                        published_path: text("published_path"),
-                        published_ms: int("published_ms"),
-                        published_peers: int("published_peers"),
-                    },
-                })
-            })
-            .collect())
-    }
-
-    /// All identities (the indexer trial-matches every inbound record against
-    /// each ENABLED one; setup and the Config page see them all).
+    /// The identities this file keeps a copy of.
     pub fn identities(&self) -> Result<Vec<IdentityRow>> {
-        self.identity_rows("", &[])
+        identity_rows::select(&self.db, "", &[])
     }
 
     /// One identity by its row id.
     pub fn identity_by_id(&self, identity_id: i64) -> Result<Option<IdentityRow>> {
-        Ok(self
-            .identity_rows("WHERE identity_id=?", &[Value::from(identity_id)])?
-            .into_iter()
-            .next())
+        identity_rows::by_id(&self.db, identity_id)
     }
 
     /// One identity by its linked address (any derive index; the first wins).
     pub fn identity_by_auth(&self, auth_address: &str) -> Result<Option<IdentityRow>> {
-        Ok(self
-            .identity_rows("WHERE auth_address=?", &[Value::from(auth_address)])?
-            .into_iter()
-            .next())
+        identity_rows::by_auth(&self.db, auth_address)
     }
 
     /// Turn channels on or off for one identity.
     pub fn set_identity_enabled(&self, identity_id: i64, enabled: bool) -> Result<()> {
-        self.db.execute(
-            "UPDATE identity SET enabled=? WHERE identity_id=?",
-            &[Value::from(enabled as i64), Value::from(identity_id)],
-        )?;
-        Ok(())
+        identity_rows::set_enabled(&self.db, identity_id, enabled)
     }
 
     /// Persist one identity's setup-job state.
     pub fn set_identity_setup(&self, identity_id: i64, setup: &IdentitySetup) -> Result<()> {
-        self.db.execute(
-            "UPDATE identity SET setup_state=?, setup_error=?, setup_attempts=?, setup_next_ms=?,
-                    published_path=?, published_ms=?, published_peers=?
-             WHERE identity_id=?",
-            &[
-                Value::from(setup.state.as_str()),
-                setup.error.as_deref().map(Value::from).unwrap_or(Value::Null),
-                Value::from(setup.attempts),
-                Value::from(setup.next_ms),
-                setup.published_path.as_deref().map(Value::from).unwrap_or(Value::Null),
-                Value::from(setup.published_ms),
-                Value::from(setup.published_peers),
-                Value::from(identity_id),
-            ],
-        )?;
-        Ok(())
+        identity_rows::set_setup(&self.db, identity_id, setup)
     }
 
     /// Forget an identity and everything indexed for it: its queued outbound
@@ -1522,25 +1432,7 @@ impl ChannelDb {
         devices: &[RevokedDevice],
         observed_ms: i64,
     ) -> Result<()> {
-        if devices.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
-        for device in devices {
-            tx.execute(
-                "INSERT OR IGNORE INTO revoked_device
-                    (xid, auth_address, peer_ik, observed_ms) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![
-                    canonical_xid(&device.xid),
-                    device.auth_address,
-                    device.peer_ik,
-                    observed_ms,
-                ],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        identity_rows::remember_revoked(&self.db, devices, observed_ms)
     }
 
     /// Bind upgraded v3 sessions to authenticated v3 bundles before a bundle
@@ -1601,20 +1493,7 @@ impl ChannelDb {
     }
 
     pub fn revoked_devices(&self) -> Result<Vec<RevokedDevice>> {
-        let conn = self.db.conn()?;
-        let mut stmt = conn
-            .prepare("SELECT xid, auth_address, peer_ik FROM revoked_device")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(RevokedDevice {
-                    xid: row.get(0)?,
-                    auth_address: row.get(1)?,
-                    peer_ik: row.get(2)?,
-                })
-            })
-            .map_err(db_err)?;
-        rows.map(|row| row.map_err(db_err)).collect()
+        identity_rows::revoked(&self.db)
     }
 
     // --- processed set ----------------------------------------------------
