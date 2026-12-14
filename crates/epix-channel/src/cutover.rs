@@ -167,7 +167,12 @@ fn migrate(
         unclaimed_messages: unclaimed.other_messages,
         identities: identities.len(),
     };
-    let kept = (threads, messages, unclaimed.other_threads, unclaimed.other_messages);
+    let kept = (
+        threads,
+        messages,
+        unclaimed.other_threads,
+        unclaimed.other_messages,
+    );
     let expected = (
         before.mail_threads,
         before.mail_messages,
@@ -205,11 +210,9 @@ impl Counts {
     /// Count without opening the file as a channel file, which would move
     /// its schema.
     fn read(path: &Path) -> Result<Self> {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(db_err)?;
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_err)?;
         let count = |sql: &str| -> Result<i64> {
             conn.query_row(sql, [], |row| row.get(0)).map_err(db_err)
         };
@@ -329,7 +332,8 @@ fn build_unclaimed(copy: &Path, unclaimed: &Path) -> Result<()> {
             "mail_sync_retry_position",
         ] {
             if has_table(&tx, table)? {
-                tx.execute_batch(&format!("DELETE FROM {table}")).map_err(db_err)?;
+                tx.execute_batch(&format!("DELETE FROM {table}"))
+                    .map_err(db_err)?;
             }
         }
         tx.commit().map_err(db_err)?;
@@ -389,10 +393,17 @@ mod tests {
     #[test]
     fn the_old_file_becomes_mails_file_and_the_identity_file() {
         let (_home, private) = released_node();
-        let report = migrate_private_files(&private, MAIL, None).unwrap().unwrap();
+        let report = migrate_private_files(&private, MAIL, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             report,
-            CutoverReport { threads: 1, messages: 3, identities: 1, ..Default::default() }
+            CutoverReport {
+                threads: 1,
+                messages: 3,
+                identities: 1,
+                ..Default::default()
+            }
         );
 
         // The old file is gone; its copy stays for a later start to remove.
@@ -417,7 +428,10 @@ mod tests {
         let identity_db = IdentityDb::open(private.join("channels/identity.db")).unwrap();
         let row = identity_db.identity_by_auth("epix1me").unwrap().unwrap();
         assert_eq!((row.identity_id, row.xid.as_str()), (1, "me.epix"));
-        assert_eq!(identity_db.cutover_step().unwrap(), Some(CutoverStep::Cleanup));
+        assert_eq!(
+            identity_db.cutover_step().unwrap(),
+            Some(CutoverStep::Cleanup)
+        );
         assert_eq!(identity_db.channel_files().unwrap(), vec![MAIL.to_string()]);
 
         // A second start has nothing left to do here.
@@ -428,7 +442,9 @@ mod tests {
     fn threads_of_other_apps_are_set_aside_where_no_page_can_open_them() {
         let (_home, private) = released_node();
         add_talk_thread(&private);
-        let report = migrate_private_files(&private, MAIL, None).unwrap().unwrap();
+        let report = migrate_private_files(&private, MAIL, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             report,
             CutoverReport {
@@ -453,10 +469,15 @@ mod tests {
             rows.map(|row| row.unwrap()).collect()
         };
         assert_eq!(text("SELECT app FROM thread"), ["talk"]);
-        assert_eq!(text("SELECT body FROM msg ORDER BY msg_id"), ["talk body one", "talk body two"]);
+        assert_eq!(
+            text("SELECT body FROM msg ORDER BY msg_id"),
+            ["talk body one", "talk body two"]
+        );
         for table in ["session", "expected_tag", "outbound", "outbound_dependency"] {
             let n: i64 = unclaimed
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
                 .unwrap();
             assert_eq!(n, 0, "{table}");
         }
@@ -485,16 +506,23 @@ mod tests {
         // the real one.
         std::fs::write(sidecar(&files.mail, ".partial"), b"half").unwrap();
 
-        let report = migrate_private_files(&private, MAIL, None).unwrap().unwrap();
+        let report = migrate_private_files(&private, MAIL, None)
+            .unwrap()
+            .unwrap();
         assert_eq!((report.threads, report.messages), (1, 3));
-        assert_eq!((report.unclaimed_threads, report.unclaimed_messages), (1, 2));
+        assert_eq!(
+            (report.unclaimed_threads, report.unclaimed_messages),
+            (1, 2)
+        );
 
         // Stopped after everything but the progress value.
         IdentityDb::open(&files.identity)
             .unwrap()
             .set_cutover_step(CutoverStep::Migrate)
             .unwrap();
-        let again = migrate_private_files(&private, MAIL, None).unwrap().unwrap();
+        let again = migrate_private_files(&private, MAIL, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(again, report);
     }
 
@@ -503,7 +531,9 @@ mod tests {
     #[test]
     fn an_old_file_that_comes_back_never_replaces_mails_file() {
         let (_home, private) = released_node();
-        migrate_private_files(&private, MAIL, None).unwrap().unwrap();
+        migrate_private_files(&private, MAIL, None)
+            .unwrap()
+            .unwrap();
         let files = Files::new(&private, MAIL);
         let identity_db = IdentityDb::open(&files.identity).unwrap();
         identity_db.set_cutover_step(CutoverStep::Done).unwrap();
@@ -536,12 +566,22 @@ mod tests {
             .set_cutover_step(CutoverStep::Migrate)
             .unwrap();
         std::fs::copy(&files.old, &files.mail).unwrap();
-        raw(&files.mail).execute("DELETE FROM msg WHERE msg_id=3", []).unwrap();
+        raw(&files.mail)
+            .execute("DELETE FROM msg WHERE msg_id=3", [])
+            .unwrap();
 
         let error = migrate_private_files(&private, MAIL, None).unwrap_err();
-        assert!(error.to_string().contains("do not hold what the old file held"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("do not hold what the old file held"),
+            "{error}"
+        );
         let identity_db = IdentityDb::open(&files.identity).unwrap();
-        assert_eq!(identity_db.cutover_step().unwrap(), Some(CutoverStep::Migrate));
+        assert_eq!(
+            identity_db.cutover_step().unwrap(),
+            Some(CutoverStep::Migrate)
+        );
         assert_eq!(Counts::read(&files.copy).unwrap().mail_messages, 3);
     }
 
@@ -555,11 +595,25 @@ mod tests {
         {
             let old = ChannelDb::open_encrypted(private.join("channels.db"), key).unwrap();
             let id = old.upsert_identity("me.epix", "epix1me", 0, None).unwrap();
-            old.insert_sent(id, "c1", Some("bob.epix"), &[], "me.epix", "s", "sealed body", 10)
-                .unwrap();
+            old.insert_sent(
+                id,
+                "c1",
+                Some("bob.epix"),
+                &[],
+                "me.epix",
+                "s",
+                "sealed body",
+                10,
+            )
+            .unwrap();
         }
-        let report = migrate_private_files(&private, MAIL, Some(key)).unwrap().unwrap();
-        assert_eq!((report.threads, report.messages, report.identities), (1, 1, 1));
+        let report = migrate_private_files(&private, MAIL, Some(key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (report.threads, report.messages, report.identities),
+            (1, 1, 1)
+        );
         let mail =
             ChannelDb::open_encrypted(private.join("channels").join(format!("{MAIL}.db")), key)
                 .unwrap();

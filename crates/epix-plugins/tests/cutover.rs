@@ -57,20 +57,32 @@ fn command(name: &str) -> Arc<dyn WsCommand> {
 }
 
 /// A node on `home` holding both xites, with channels started.
-async fn start_node(home: &Path, xites: &Xites, first: bool) -> (Arc<AppState>, XiteStorage, XiteStorage) {
+async fn start_node(
+    home: &Path,
+    xites: &Xites,
+    first: bool,
+) -> (Arc<AppState>, XiteStorage, XiteStorage) {
     let state = AppState::with_data_dir("test", home);
     let directory_files = XiteStorage::new(home.join("data").join(&xites.directory));
     let directory_root = if first {
         // What a released node holds: the xID xite still declares the pool
         // and a shard of it is on disk.
-        common::write_directory_with_old_pool(&xites.directory_key, &xites.directory, &directory_files).0
+        common::write_directory_with_old_pool(
+            &xites.directory_key,
+            &xites.directory,
+            &directory_files,
+        )
+        .0
     } else {
         serde_json::from_slice(&directory_files.read("content.json").unwrap()).unwrap()
     };
     state
         .add_xite(
             &xites.directory,
-            XiteEntry { storage: directory_files.clone(), content: Some(directory_root) },
+            XiteEntry {
+                storage: directory_files.clone(),
+                content: Some(directory_root),
+            },
         )
         .await;
     let mail_files = XiteStorage::new(home.join("data").join(&xites.mail));
@@ -82,7 +94,13 @@ async fn start_node(home: &Path, xites: &Xites, first: bool) -> (Arc<AppState>, 
         serde_json::from_slice(&mail_files.read("content.json").unwrap()).unwrap()
     };
     state
-        .add_xite(&xites.mail, XiteEntry { storage: mail_files.clone(), content: Some(mail_root) })
+        .add_xite(
+            &xites.mail,
+            XiteEntry {
+                storage: mail_files.clone(),
+                content: Some(mail_root),
+            },
+        )
         .await;
     (state, directory_files, mail_files)
 }
@@ -113,7 +131,12 @@ async fn first_and_second_start(xites: Xites) {
     {
         let old = ChannelDb::open(private.join("channels.db")).unwrap();
         let id = old
-            .upsert_identity("alice.epix", &alice, 0, Some(r#"{"v":3,"xid":"alice.epix"}"#))
+            .upsert_identity(
+                "alice.epix",
+                &alice,
+                0,
+                Some(r#"{"v":3,"xid":"alice.epix"}"#),
+            )
             .unwrap();
         old.set_identity_setup(
             id,
@@ -127,15 +150,38 @@ async fn first_and_second_start(xites: Xites) {
         )
         .unwrap();
         let members = vec!["alice.epix".to_string(), "bob.epix".to_string()];
-        old.insert_sent(id, CONVERSATION, Some("bob.epix"), &members, "alice.epix", "Plans", "sent before the upgrade", 1_700_000_000_000)
-            .unwrap();
-        old.import_legacy(id, CONVERSATION, "bob.epix", false, &members, "Plans", "received before the upgrade", 1_700_000_100_000, &[9u8; 16])
-            .unwrap();
+        old.insert_sent(
+            id,
+            CONVERSATION,
+            Some("bob.epix"),
+            &members,
+            "alice.epix",
+            "Plans",
+            "sent before the upgrade",
+            1_700_000_000_000,
+        )
+        .unwrap();
+        old.import_legacy(
+            id,
+            CONVERSATION,
+            "bob.epix",
+            false,
+            &members,
+            "Plans",
+            "received before the upgrade",
+            1_700_000_100_000,
+            &[9u8; 16],
+        )
+        .unwrap();
     }
     // The old bundle in the directory, in alice's own folder.
-    let old_bundle = json!({ "v": 3, "xid": "alice.epix", "auth": alice, "ik": "old", "spk": "old" });
+    let old_bundle =
+        json!({ "v": 3, "xid": "alice.epix", "auth": alice, "ik": "old", "spk": "old" });
     directory_files
-        .write("data/users/alice.epix/data.json", &serde_json::to_vec(&old_bundle).unwrap())
+        .write(
+            "data/users/alice.epix/data.json",
+            &serde_json::to_vec(&old_bundle).unwrap(),
+        )
         .unwrap();
     let old_shard = "pool/w2956/0a.json";
     assert!(directory_files.read(old_shard).is_ok());
@@ -172,24 +218,44 @@ async fn first_and_second_start(xites: Xites) {
     assert_eq!(
         rows,
         [
-            ("sent before the upgrade".to_string(), "out".to_string(), 1_700_000_000_000),
-            ("received before the upgrade".to_string(), "in".to_string(), 1_700_000_100_000),
+            (
+                "sent before the upgrade".to_string(),
+                "out".to_string(),
+                1_700_000_000_000
+            ),
+            (
+                "received before the upgrade".to_string(),
+                "in".to_string(),
+                1_700_000_100_000
+            ),
         ]
     );
-    let threads = command("channelThreads").handle(&mail_page, &json!([{}])).await.unwrap();
+    let threads = command("channelThreads")
+        .handle(&mail_page, &json!([{}]))
+        .await
+        .unwrap();
     assert_eq!(threads["threads"].as_array().unwrap().len(), 1, "{threads}");
 
     // The private files are in their new place; the old one is kept as a copy.
     assert!(!private.join("channels.db").exists());
     assert!(private.join("channels.db.pre-split").is_file());
-    assert!(private.join("channels").join(format!("{}.db", xites.mail)).is_file());
+    assert!(private
+        .join("channels")
+        .join(format!("{}.db", xites.mail))
+        .is_file());
     assert!(private.join("channels/identity.db").is_file());
 
     // The old pool is retired: parked where the node serves nothing from,
     // gone from the xID xite, and no pool of this node any more.
     assert!(directory_files.read(old_shard).is_err());
-    assert!(!home.join("data").join(&xites.directory).join("pool").exists());
-    assert!(private.join("channels/old-pool/directory/w2956/0a.json").is_file());
+    assert!(!home
+        .join("data")
+        .join(&xites.directory)
+        .join("pool")
+        .exists());
+    assert!(private
+        .join("channels/old-pool/directory/w2956/0a.json")
+        .is_file());
     assert!(state.pool_rules_for(&xites.directory).await.is_empty());
     assert!(!state.is_pool_shard(&xites.directory, old_shard).await);
 
@@ -202,11 +268,18 @@ async fn first_and_second_start(xites: Xites) {
             .any(|r| r["xid"] == "alice.epix" && r["status"]["Channels"]["state"] == "published")
     })
     .await;
-    let bundle: Value =
-        serde_json::from_slice(&directory_files.read("data/users/alice.epix/data.json").unwrap()).unwrap();
+    let bundle: Value = serde_json::from_slice(
+        &directory_files
+            .read("data/users/alice.epix/data.json")
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(bundle["v"], 4, "{bundle}");
     assert_eq!(bundle["auth"], alice);
-    assert!(bundle["pqk"].is_string(), "the bundle carries a post-quantum key: {bundle}");
+    assert!(
+        bundle["pqk"].is_string(),
+        "the bundle carries a post-quantum key: {bundle}"
+    );
 
     // The cutover is recorded as finished, and Mail's own old weeks go once
     // its pool rule is known.
@@ -221,7 +294,10 @@ async fn first_and_second_start(xites: Xites) {
     .await;
 
     // A message alice writes now goes into Mail's pool, never the directory's.
-    let info = command("channelSessionInfo").handle(&mail_page, &json!([{}])).await.unwrap();
+    let info = command("channelSessionInfo")
+        .handle(&mail_page, &json!([{}]))
+        .await
+        .unwrap();
     assert_eq!(info["channel"], xites.mail, "{info}");
     assert_eq!(info["channel_state"], "ready", "{info}");
 
@@ -234,7 +310,10 @@ async fn first_and_second_start(xites: Xites) {
     ChannelPlugin.start(&again);
     let page = WsSession::new(again.clone(), Some(xites.mail.clone()));
     wait_for("the channel plugin after a restart", || async {
-        conversation.handle(&page, &json!([{ "conv_id": CONVERSATION }])).await.is_ok()
+        conversation
+            .handle(&page, &json!([{ "conv_id": CONVERSATION }]))
+            .await
+            .is_ok()
     })
     .await;
     let shown = conversation
@@ -242,7 +321,10 @@ async fn first_and_second_start(xites: Xites) {
         .await
         .unwrap();
     assert_eq!(shown["messages"].as_array().unwrap().len(), 2, "{shown}");
-    assert_eq!(std::fs::read(private.join("channels.db.pre-split")).unwrap(), before);
+    assert_eq!(
+        std::fs::read(private.join("channels.db.pre-split")).unwrap(),
+        before
+    );
     assert!(!private.join("channels.db").exists());
     assert!(again.pool_rules_for(&xites.directory).await.is_empty());
     assert!(directory_files.read(old_shard).is_err());

@@ -41,7 +41,11 @@ const DAY_MS: i64 = 86_400_000;
 /// The seed-derived key of the private files when at-rest encryption is on.
 pub(super) async fn at_rest_key(state: &Arc<AppState>) -> Option<[u8; 32]> {
     if state.config_bool("channel_encrypt_at_rest", false).await {
-        Some(state.derive_consumer_seed("channel-at-rest", "channels.db").await)
+        Some(
+            state
+                .derive_consumer_seed("channel-at-rest", "channels.db")
+                .await,
+        )
     } else {
         None
     }
@@ -116,10 +120,15 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
                 park_dir(dir.clone(), parked.join("directory")).await?;
             }
         }
-        ms.identity_db.set_cutover_step(CutoverStep::Keys).map_err(db_err)?;
+        ms.identity_db
+            .set_cutover_step(CutoverStep::Keys)
+            .map_err(db_err)?;
         step = Some(CutoverStep::Keys);
         state
-            .log("INFO", "channels: the old mail pool in the xID xite is retired on this node")
+            .log(
+                "INFO",
+                "channels: the old mail pool in the xID xite is retired on this node",
+            )
             .await;
     }
     // On every start: the directory holds no pool here.
@@ -131,7 +140,9 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
         // device starts again from "keys": its first prekey generation is
         // made and a new bundle is published by the setup worker.
         for row in ms.identity_db.identities().map_err(db_err)? {
-            ms.identity_db.set_identity_bundle(row.identity_id, None).map_err(db_err)?;
+            ms.identity_db
+                .set_identity_bundle(row.identity_id, None)
+                .map_err(db_err)?;
             let state_name = if row.enabled {
                 crate::channel_setup::STATE_KEYS
             } else {
@@ -140,14 +151,19 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
             ms.identity_db
                 .set_identity_setup(
                     row.identity_id,
-                    &IdentitySetup { state: state_name.to_string(), ..IdentitySetup::default() },
+                    &IdentitySetup {
+                        state: state_name.to_string(),
+                        ..IdentitySetup::default()
+                    },
                 )
                 .map_err(db_err)?;
         }
         ms.identity_db
             .set_meta(DONE_MS_KEY, &now_ms().to_string())
             .map_err(db_err)?;
-        ms.identity_db.set_cutover_step(CutoverStep::Done).map_err(db_err)?;
+        ms.identity_db
+            .set_cutover_step(CutoverStep::Done)
+            .map_err(db_err)?;
         step = Some(CutoverStep::Done);
         state
             .log(
@@ -204,7 +220,9 @@ async fn directory_pool_dirs(state: &Arc<AppState>, directory: &str) -> Vec<Path
 /// part of it is a plain name.
 fn folder_inside(root: &Path, dir: &str) -> Option<PathBuf> {
     let relative = Path::new(dir);
-    let plain = relative.components().all(|part| matches!(part, Component::Normal(_)));
+    let plain = relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
     (plain && relative.components().next().is_some()).then(|| root.join(relative))
 }
 
@@ -324,7 +342,10 @@ mod tests {
     fn what_the_cutover_kept_goes_after_thirty_days_and_not_before() {
         let done = 1_800_000_000_000;
         assert!(!kept_long_enough(Some(done), done));
-        assert!(!kept_long_enough(Some(done), done + KEEP_OLD_DAYS * DAY_MS - 1));
+        assert!(!kept_long_enough(
+            Some(done),
+            done + KEEP_OLD_DAYS * DAY_MS - 1
+        ));
         assert!(kept_long_enough(Some(done), done + KEEP_OLD_DAYS * DAY_MS));
         // No recorded time, or a clock that went backwards: keep.
         assert!(!kept_long_enough(None, done));
@@ -338,7 +359,15 @@ mod tests {
         assert_eq!(folder_inside(root, "a/pool"), Some(root.join("a/pool")));
         // A `.` inside a path names the same folder and is dropped.
         assert_eq!(folder_inside(root, "a/./pool"), Some(root.join("a/pool")));
-        for bad in ["", "..", "../other", "a/../../other", "a/..", "/etc", "./pool"] {
+        for bad in [
+            "",
+            "..",
+            "../other",
+            "a/../../other",
+            "a/..",
+            "/etc",
+            "./pool",
+        ] {
             assert_eq!(folder_inside(root, bad), None, "{bad:?}");
         }
     }

@@ -141,7 +141,11 @@ pub(crate) fn classify_own_slot(
     if newest.is_some_and(|row| row.bundle_hash == Some(info.hash)) {
         return Ok(OwnSlot::Newest);
     }
-    if ms.identity_db.is_own_bundle(identity_id, &info.hash).map_err(db_err)? {
+    if ms
+        .identity_db
+        .is_own_bundle(identity_id, &info.hash)
+        .map_err(db_err)?
+    {
         return Ok(OwnSlot::Older);
     }
     Ok(match newest {
@@ -288,7 +292,9 @@ pub(crate) async fn run_prekey_worker(state: Arc<AppState>, ms: Arc<ChannelState
     tokio::time::sleep(FIRST_PASS_DELAY).await;
     loop {
         if state.config_bool("channel_enabled", true).await
-            && ms.directory_ready.load(std::sync::atomic::Ordering::Acquire)
+            && ms
+                .directory_ready
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             pass(&state, &ms, &mut worker).await;
         }
@@ -331,7 +337,9 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
     } else {
         worker.refreshed = false;
         for (identity_id, identity) in due {
-            let seed = state.derive_consumer_seed("channel", &identity.auth_address).await;
+            let seed = state
+                .derive_consumer_seed("channel", &identity.auth_address)
+                .await;
             match add_generation(ms, *identity_id, &IdentitySecret::new(seed), 0, now) {
                 Ok(pk_idx) => {
                     state
@@ -348,7 +356,10 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
                     state
                         .log(
                             "ERROR",
-                            format!("channels: could not make new channel keys for {}: {error}", identity.xid()),
+                            format!(
+                                "channels: could not make new channel keys for {}: {error}",
+                                identity.xid()
+                            ),
                         )
                         .await;
                 }
@@ -360,7 +371,10 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
     }
 
     let week = week_of_ms(now);
-    if !identities.iter().any(|(identity_id, _)| deletion_pending(ms, *identity_id, week)) {
+    if !identities
+        .iter()
+        .any(|(identity_id, _)| deletion_pending(ms, *identity_id, week))
+    {
         worker.catching_up_since = None;
         return;
     }
@@ -373,7 +387,10 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
         Ok(_) => true,
         Err(error) => {
             state
-                .log("WARNING", format!("channels: the scan before deleting old channel keys failed: {error}"))
+                .log(
+                    "WARNING",
+                    format!("channels: the scan before deleting old channel keys failed: {error}"),
+                )
                 .await;
             false
         }
@@ -400,12 +417,18 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
             Ok(_) => {}
             Err(error) => {
                 state
-                    .log("ERROR", format!("channels: could not delete old channel keys: {error}"))
+                    .log(
+                        "ERROR",
+                        format!("channels: could not delete old channel keys: {error}"),
+                    )
                     .await;
             }
         }
     }
-    if !identities.iter().any(|(identity_id, _)| deletion_pending(ms, *identity_id, week)) {
+    if !identities
+        .iter()
+        .any(|(identity_id, _)| deletion_pending(ms, *identity_id, week))
+    {
         worker.catching_up_since = None;
     }
 }
@@ -425,13 +448,23 @@ mod tests {
             Arc::new(PairwiseEngine),
             XITE.to_string(),
         );
-        let id = ms.identity_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
-        ms.db.mirror_identity(id, "alice.epix", "epix1alice", true).unwrap();
+        let id = ms
+            .identity_db
+            .upsert_identity("alice.epix", "epix1alice", 0, None)
+            .unwrap();
+        ms.db
+            .mirror_identity(id, "alice.epix", "epix1alice", true)
+            .unwrap();
         (ms, id, IdentitySecret::new([7u8; 32]))
     }
 
     fn held(ms: &ChannelState, id: i64) -> Vec<u32> {
-        ms.identity_db.prekeys(id).unwrap().iter().map(|row| row.pk_idx).collect()
+        ms.identity_db
+            .prekeys(id)
+            .unwrap()
+            .iter()
+            .map(|row| row.pk_idx)
+            .collect()
     }
 
     /// A pool record of a week, as the scanner sees it.
@@ -439,7 +472,11 @@ mod tests {
         serde_json::json!({ "sign": sign, "epoch": week * 7 })
     }
 
-    const ALL_DONE: CatchUp = CatchUp { answered: true, scanned: true, gave_up: false };
+    const ALL_DONE: CatchUp = CatchUp {
+        answered: true,
+        scanned: true,
+        gave_up: false,
+    };
 
     #[test]
     fn a_generation_is_replaced_between_8_and_9_weeks() {
@@ -501,9 +538,14 @@ mod tests {
     fn an_expired_generation_is_deleted_once_the_pool_was_looked_at() {
         let (ms, id, _) = two_generations();
         let too_early = NOW + 17 * WEEK_MS;
-        assert!(delete_due(&ms, id, &[], ALL_DONE, too_early).unwrap().is_empty());
+        assert!(delete_due(&ms, id, &[], ALL_DONE, too_early)
+            .unwrap()
+            .is_empty());
         let after_two_weeks = NOW + 18 * WEEK_MS;
-        assert_eq!(delete_due(&ms, id, &[], ALL_DONE, after_two_weeks).unwrap(), [1]);
+        assert_eq!(
+            delete_due(&ms, id, &[], ALL_DONE, after_two_weeks).unwrap(),
+            [1]
+        );
         assert_eq!(held(&ms, id), [2]);
         // Its bundle is still recognised as this device's own.
         assert_eq!(ms.identity_db.highest_own_pk_idx(id).unwrap(), Some(2));
@@ -514,8 +556,14 @@ mod tests {
         let (ms, id, secret) = state_with_identity();
         add_generation(&ms, id, &secret, 0, NOW).unwrap();
         let long_after = NOW + 60 * WEEK_MS;
-        let gave_up = CatchUp { answered: false, scanned: true, gave_up: true };
-        assert!(delete_due(&ms, id, &[], gave_up, long_after).unwrap().is_empty());
+        let gave_up = CatchUp {
+            answered: false,
+            scanned: true,
+            gave_up: true,
+        };
+        assert!(delete_due(&ms, id, &[], gave_up, long_after)
+            .unwrap()
+            .is_empty());
         assert_eq!(held(&ms, id), [1]);
     }
 
@@ -525,7 +573,9 @@ mod tests {
         let now = NOW + 18 * WEEK_MS;
         let inside = record("c2lnbi1pbnNpZGU=", week + 3);
         let records = [inside.clone()];
-        assert!(delete_due(&ms, id, &records, ALL_DONE, now).unwrap().is_empty());
+        assert!(delete_due(&ms, id, &records, ALL_DONE, now)
+            .unwrap()
+            .is_empty());
         // Ruled out for this identity: it no longer blocks.
         let record_id = epix_envelope::record_id(inside["sign"].as_str().unwrap());
         ms.db.mark_no_first_contact(&record_id, id).unwrap();
@@ -545,14 +595,18 @@ mod tests {
         let (ms, id, week) = two_generations();
         let now = NOW + 18 * WEEK_MS;
         let records = [record("d2Vlay1iZWZvcmU=", week - 1)];
-        assert!(delete_due(&ms, id, &records, ALL_DONE, now).unwrap().is_empty());
+        assert!(delete_due(&ms, id, &records, ALL_DONE, now)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn an_opener_still_being_accepted_blocks_the_deletion() {
         let (ms, id, _) = two_generations();
         let now = NOW + 18 * WEEK_MS;
-        ms.identity_db.claim_opener(&[9u8; 32], id, 1, XITE, &[1u8; 16]).unwrap();
+        ms.identity_db
+            .claim_opener(&[9u8; 32], id, 1, XITE, &[1u8; 16])
+            .unwrap();
         assert!(delete_due(&ms, id, &[], ALL_DONE, now).unwrap().is_empty());
         ms.identity_db.finish_opener(&[9u8; 32]).unwrap();
         assert_eq!(delete_due(&ms, id, &[], ALL_DONE, now).unwrap(), [1]);
@@ -562,12 +616,26 @@ mod tests {
     fn a_pass_no_peer_answered_or_a_failed_scan_blocks_the_deletion() {
         let (ms, id, _) = two_generations();
         let now = NOW + 18 * WEEK_MS;
-        let unanswered = CatchUp { answered: false, scanned: true, gave_up: false };
-        assert!(delete_due(&ms, id, &[], unanswered, now).unwrap().is_empty());
-        let unscanned = CatchUp { answered: true, scanned: false, gave_up: false };
+        let unanswered = CatchUp {
+            answered: false,
+            scanned: true,
+            gave_up: false,
+        };
+        assert!(delete_due(&ms, id, &[], unanswered, now)
+            .unwrap()
+            .is_empty());
+        let unscanned = CatchUp {
+            answered: true,
+            scanned: false,
+            gave_up: false,
+        };
         assert!(delete_due(&ms, id, &[], unscanned, now).unwrap().is_empty());
         // After 24 hours of running time an unreachable pool stops delaying.
-        let unreachable = CatchUp { answered: false, scanned: true, gave_up: true };
+        let unreachable = CatchUp {
+            answered: false,
+            scanned: true,
+            gave_up: true,
+        };
         assert_eq!(delete_due(&ms, id, &[], unreachable, now).unwrap(), [1]);
     }
 
@@ -577,9 +645,19 @@ mod tests {
         let now = NOW + 22 * WEEK_MS;
         let records = [record("bmV2ZXItbG9va2VkLWF0", week + 3)];
         // A node that starts past the limit still makes one catch-up first.
-        let not_yet = CatchUp { answered: false, scanned: false, gave_up: false };
-        assert!(delete_due(&ms, id, &records, not_yet, now).unwrap().is_empty());
-        let scanned = CatchUp { answered: false, scanned: true, gave_up: false };
+        let not_yet = CatchUp {
+            answered: false,
+            scanned: false,
+            gave_up: false,
+        };
+        assert!(delete_due(&ms, id, &records, not_yet, now)
+            .unwrap()
+            .is_empty());
+        let scanned = CatchUp {
+            answered: false,
+            scanned: true,
+            gave_up: false,
+        };
         assert_eq!(delete_due(&ms, id, &records, scanned, now).unwrap(), [1]);
     }
 
@@ -587,7 +665,11 @@ mod tests {
     fn at_6_weeks_a_catch_up_that_never_finishes_is_given_up() {
         let (ms, id, _) = two_generations();
         let now = NOW + 22 * WEEK_MS;
-        let gave_up = CatchUp { answered: false, scanned: false, gave_up: true };
+        let gave_up = CatchUp {
+            answered: false,
+            scanned: false,
+            gave_up: true,
+        };
         assert_eq!(delete_due(&ms, id, &[], gave_up, now).unwrap(), [1]);
     }
 
@@ -604,7 +686,8 @@ mod tests {
 
     fn publish(ms: &ChannelState, id: i64, auth_key: &str, xid: &str, at_least: u32) -> Value {
         let auth = epix_crypt::privatekey_to_address(auth_key).unwrap();
-        super::super::ensure_identity_bundle(ms, id, &auth, xid, auth_key, SEED, at_least, NOW).unwrap()
+        super::super::ensure_identity_bundle(ms, id, &auth, xid, auth_key, SEED, at_least, NOW)
+            .unwrap()
     }
 
     #[test]
@@ -630,8 +713,14 @@ mod tests {
         // The first generation still answers to the bundle it was published
         // under: an opener sealed to it needs that hash.
         let rows = ms.identity_db.prekeys(id).unwrap();
-        assert_eq!(rows[0].bundle_hash, Some(ms.engine.bundle_info(&first).unwrap().hash));
-        assert_eq!(rows[1].bundle_hash, Some(ms.engine.bundle_info(&renamed).unwrap().hash));
+        assert_eq!(
+            rows[0].bundle_hash,
+            Some(ms.engine.bundle_info(&first).unwrap().hash)
+        );
+        assert_eq!(
+            rows[1].bundle_hash,
+            Some(ms.engine.bundle_info(&renamed).unwrap().hash)
+        );
     }
 
     #[test]
@@ -640,13 +729,22 @@ mod tests {
         let (ms, id, _) = computer(&key);
         assert_eq!(classify_own_slot(&ms, id, None).unwrap(), OwnSlot::Missing);
         let first = publish(&ms, id, &key, "alice.epix", 0);
-        assert_eq!(classify_own_slot(&ms, id, Some(&first)).unwrap(), OwnSlot::Newest);
+        assert_eq!(
+            classify_own_slot(&ms, id, Some(&first)).unwrap(),
+            OwnSlot::Newest
+        );
         // After a rotation the directory still shows the older bundle.
         add_generation(&ms, id, &IdentitySecret::new(SEED), 0, NOW).unwrap();
-        assert_eq!(classify_own_slot(&ms, id, Some(&first)).unwrap(), OwnSlot::Older);
+        assert_eq!(
+            classify_own_slot(&ms, id, Some(&first)).unwrap(),
+            OwnSlot::Older
+        );
         // A deleted generation's bundle is still recognised as its own.
         ms.identity_db.delete_prekey(id, 1, NOW).unwrap();
-        assert_eq!(classify_own_slot(&ms, id, Some(&first)).unwrap(), OwnSlot::Older);
+        assert_eq!(
+            classify_own_slot(&ms, id, Some(&first)).unwrap(),
+            OwnSlot::Older
+        );
     }
 
     #[test]
@@ -660,16 +758,28 @@ mod tests {
         assert_eq!(ours["pk_idx"], theirs["pk_idx"]);
         assert_eq!(ours["ik"], theirs["ik"]);
         assert_ne!(ours["spk"], theirs["spk"]);
-        assert_eq!(classify_own_slot(&here, id, Some(&theirs)).unwrap(), OwnSlot::OtherComputer(1));
-        assert_eq!(classify_own_slot(&there, there_id, Some(&ours)).unwrap(), OwnSlot::OtherComputer(1));
+        assert_eq!(
+            classify_own_slot(&here, id, Some(&theirs)).unwrap(),
+            OwnSlot::OtherComputer(1)
+        );
+        assert_eq!(
+            classify_own_slot(&there, there_id, Some(&ours)).unwrap(),
+            OwnSlot::OtherComputer(1)
+        );
 
         // "Use this computer" makes a generation above what was seen.
         add_generation(&here, id, &IdentitySecret::new(SEED), 2, NOW).unwrap();
-        assert_eq!(classify_own_slot(&here, id, Some(&theirs)).unwrap(), OwnSlot::Outranked(1));
+        assert_eq!(
+            classify_own_slot(&here, id, Some(&theirs)).unwrap(),
+            OwnSlot::Outranked(1)
+        );
         let chosen = publish(&here, id, &key, "alice.epix", 0);
         assert_eq!(chosen["pk_idx"], 2);
         // The other computer now sees keys it never made, above its own.
-        assert_eq!(classify_own_slot(&there, there_id, Some(&chosen)).unwrap(), OwnSlot::OtherComputer(2));
+        assert_eq!(
+            classify_own_slot(&there, there_id, Some(&chosen)).unwrap(),
+            OwnSlot::OtherComputer(2)
+        );
     }
 
     #[test]
@@ -680,10 +790,16 @@ mod tests {
         assert_eq!(published["pk_idx"], 4);
         // A restore: the same identity, nothing held.
         let (restored, id, _) = computer(&key);
-        assert_eq!(classify_own_slot(&restored, id, Some(&published)).unwrap(), OwnSlot::Outranked(4));
+        assert_eq!(
+            classify_own_slot(&restored, id, Some(&published)).unwrap(),
+            OwnSlot::Outranked(4)
+        );
         let first = publish(&restored, id, &key, "alice.epix", 5);
         assert_eq!(first["pk_idx"], 5);
-        assert_ne!(first["inst"], published["inst"], "a restore starts a new incarnation");
+        assert_ne!(
+            first["inst"], published["inst"],
+            "a restore starts a new incarnation"
+        );
     }
 
     #[test]
@@ -696,7 +812,9 @@ mod tests {
         assert!(!rotates(&ms, id), "nothing is published yet");
         ms.identity_db.set_identity_setup(id, &published).unwrap();
         assert!(rotates(&ms, id));
-        ms.identity_db.set_publish_hold(id, Some(HOLD_OTHER_COMPUTER)).unwrap();
+        ms.identity_db
+            .set_publish_hold(id, Some(HOLD_OTHER_COMPUTER))
+            .unwrap();
         assert!(!rotates(&ms, id));
         ms.identity_db.set_publish_hold(id, None).unwrap();
         ms.identity_db.set_identity_enabled(id, false).unwrap();
