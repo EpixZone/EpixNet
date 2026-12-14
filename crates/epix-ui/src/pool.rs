@@ -679,29 +679,26 @@ fn scan_pool_shard(
     }
 }
 
-fn scan_all_pool_records(
+/// The records of one shard file that its rule admits today: the plain ones,
+/// and the ones that still need the RLN gate's word.
+fn scan_one_pool_shard(
     storage: &epix_xite::XiteStorage,
-    rules: &[PoolRule],
+    rule: &PoolRule,
+    path: &str,
     now: i64,
 ) -> (Vec<Value>, Vec<(Value, PoolAdmissionRecord)>) {
-    let current_epoch = pool::epoch_now(now);
-    let oldest_rln_epoch = rln_oldest_active_epoch(current_epoch);
-    let current_week = pool::week_of(current_epoch);
+    let oldest_rln_epoch = rln_oldest_active_epoch(pool::epoch_now(now));
     let mut records = Vec::new();
     let mut rln_records = Vec::new();
-    for rule in rules {
-        for path in pool::sync_shard_paths(rule, current_week) {
-            scan_pool_shard(
-                storage,
-                rule,
-                &path,
-                now,
-                oldest_rln_epoch,
-                &mut records,
-                &mut rln_records,
-            );
-        }
-    }
+    scan_pool_shard(
+        storage,
+        rule,
+        path,
+        now,
+        oldest_rln_epoch,
+        &mut records,
+        &mut rln_records,
+    );
     (records, rln_records)
 }
 
@@ -2304,15 +2301,48 @@ impl AppState {
         pass.served > 0
     }
 
-    /// Read every on-disk shard of `address` and return all records — the source
-    /// consumers rescan from when a late-arriving record needs a second pass.
-    pub async fn pool_all_records(self: &Arc<Self>, address: &str) -> Vec<Value> {
-        let _rule_transaction = self.pool_rule_transaction(address).await;
+    /// The shard files of `address`'s pools that are on disk, in the order
+    /// the pool syncs them. A scan takes them one at a time with
+    /// [`Self::pool_shard_records`], so it never holds more than one file's
+    /// records in memory.
+    pub async fn pool_scan_paths(self: &Arc<Self>, address: &str) -> Vec<String> {
         let rules = self.pool_rules_for(address).await;
         let Some(storage) = self.xite_storage(address).await else {
             return Vec::new();
         };
-        let (mut records, rln_records) = scan_all_pool_records(&storage, &rules, now_ms());
+        tokio::task::spawn_blocking(move || {
+            let current_week = pool::week_of(pool::epoch_now(now_ms()));
+            rules
+                .iter()
+                .flat_map(|rule| pool::sync_shard_paths(rule, current_week))
+                .filter(|path| storage.exists(path))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The records of one shard file that the pool admits today. Nothing for
+    /// a path that is no shard of a pool `address` declares, or for a file
+    /// that is gone.
+    pub async fn pool_shard_records(self: &Arc<Self>, address: &str, path: &str) -> Vec<Value> {
+        let _rule_transaction = self.pool_rule_transaction(address).await;
+        let rules = self.pool_rules_for(address).await;
+        let Some(rule) = rules
+            .into_iter()
+            .find(|rule| pool::parse_shard_path(rule, path).is_some())
+        else {
+            return Vec::new();
+        };
+        let Some(storage) = self.xite_storage(address).await else {
+            return Vec::new();
+        };
+        let shard = path.to_string();
+        let (mut records, rln_records) = tokio::task::spawn_blocking(move || {
+            scan_one_pool_shard(&storage, &rule, &shard, now_ms())
+        })
+        .await
+        .unwrap_or_default();
         if rln_records.is_empty() {
             return records;
         }
@@ -2335,6 +2365,17 @@ impl AppState {
                 .zip(allowed)
                 .filter_map(|((record, _), allowed)| allowed.then_some(record)),
         );
+        records
+    }
+
+    /// Every record the pools of `address` hold, in one list. For a small
+    /// pool and for tests: a scan reads one shard at a time instead
+    /// ([`Self::pool_scan_paths`]).
+    pub async fn pool_all_records(self: &Arc<Self>, address: &str) -> Vec<Value> {
+        let mut records = Vec::new();
+        for path in self.pool_scan_paths(address).await {
+            records.extend(self.pool_shard_records(address, &path).await);
+        }
         records
     }
 }

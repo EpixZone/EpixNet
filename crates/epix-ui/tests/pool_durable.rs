@@ -967,6 +967,32 @@ async fn a_pool_below_the_node_floors_is_not_carried() {
     assert!(state.is_pool_shard(XITE, &shard).await);
 }
 
+/// A scan reads the pool one shard file at a time: the files that are on
+/// disk, newest week first, each with its own records. Together they are what
+/// the pool holds. A path that is no shard of the pool gives nothing.
+#[tokio::test]
+async fn a_scan_reads_the_pool_one_shard_file_at_a_time() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let week = pool::week_of(pool::epoch_now(now_ms()));
+    let shard = |week: i64| format!("pool/w{week}/00.json");
+    for (target, markers) in [(week - 2, vec![1u8]), (week, vec![2, 3])] {
+        let records = markers.iter().map(|m| record_at(&key, *m, target * 7)).collect();
+        let pushed = serde_json::to_vec(&v1_container(records)).unwrap();
+        state.apply_inbound_pool_update(XITE, &shard(target), &pushed).await.unwrap();
+    }
+
+    assert_eq!(state.pool_scan_paths(XITE).await, [shard(week), shard(week - 2)]);
+    assert_eq!(state.pool_shard_records(XITE, &shard(week)).await.len(), 2);
+    assert_eq!(state.pool_shard_records(XITE, &shard(week - 2)).await.len(), 1);
+    assert!(state.pool_shard_records(XITE, &shard(week - 1)).await.is_empty());
+    assert!(state.pool_shard_records(XITE, "content.json").await.is_empty());
+    assert!(state.pool_scan_paths("epix1nosuchxite").await.is_empty());
+    assert_eq!(state.pool_all_records(XITE).await.len(), 3);
+}
+
 /// The node's user chooses to keep a pool for 6 weeks. A week before that is
 /// removed from disk and is no shard of the pool any more: the node refuses a
 /// push into it (so the pusher does not count it as stored), does not serve

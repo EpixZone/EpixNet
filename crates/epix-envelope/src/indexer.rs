@@ -169,6 +169,93 @@ struct Record<'a> {
     epoch: i64,
 }
 
+/// The slots, the index key and the day of a pool record. `None` for a record
+/// whose `ct` is not a well-formed set of slots: it is nobody's, and it gets
+/// no mark, because a truncated copy may be replaced by a whole one.
+fn record_parts(record: &Value) -> Option<(Unpacked, [u8; 16], i64)> {
+    let sign = record.get("sign")?.as_str()?;
+    let ct = record.get("ct").and_then(|v| v.as_str()).and_then(b64d)?;
+    let unpacked = crate::multislot::unpack_ct(&ct)?;
+    let epoch = record.get("epoch").and_then(|v| v.as_i64()).unwrap_or(0);
+    Some((unpacked, record_id(sign), epoch))
+}
+
+/// The generations of an identity that an honest opener in a record of `week`
+/// can be sealed to.
+fn covering(identity: &LocalIdentity, week: i64) -> Vec<u32> {
+    identity
+        .generations
+        .iter()
+        .filter(|g| g.covers(week))
+        .map(|g| g.pk_idx)
+        .collect()
+}
+
+/// Whether a record may hold something for a local identity. A scan asks
+/// this first, without the lock that sending waits on, and gives only the
+/// records it says yes to to [`process_record`].
+///
+/// It reads keys and marks and never changes a session. A record whose slots
+/// were all tried as a thread opener and did not open gets the "no first
+/// contact for me" mark here, as in [`process_record`]. A yes settles
+/// nothing: the pass that holds the lock opens the record again and decides.
+///
+/// `identities` must have been read after the record was. A generation made
+/// later cannot have sealed a record that was already there, so the mark
+/// stays true whatever is published afterwards.
+pub fn probe_record<S: EnvelopeStore>(
+    store: &S,
+    identities: &[LocalIdentity],
+    record: &Value,
+    channel: &str,
+) -> Result<bool> {
+    let mut marks = Vec::new();
+    let mine = probe_into(store, identities, record, channel, &mut marks)?;
+    store.mark_no_first_contact_many(&marks)?;
+    Ok(mine)
+}
+
+/// [`probe_record`] that does not write its marks: it adds them to `marks`,
+/// as (record id, identity), for the caller to write together.
+fn probe_into<S: EnvelopeStore>(
+    store: &S,
+    identities: &[LocalIdentity],
+    record: &Value,
+    channel: &str,
+    marks: &mut Vec<([u8; 16], i64)>,
+) -> Result<bool> {
+    let Some((unpacked, id, epoch)) = record_parts(record) else {
+        return Ok(false);
+    };
+    // A tag of a held session, for an identity the record is not settled for.
+    for tag in &unpacked.tags {
+        if let Some(sm) = store.session_for_tag(tag)? {
+            if !store.is_processed(&id, sm.identity_id)? {
+                return Ok(true);
+            }
+        }
+    }
+    let week = pool::week_of(epoch);
+    for identity in identities {
+        let identity_id = identity.identity_id;
+        if store.is_processed(&id, identity_id)? || store.no_first_contact(&id, identity_id)? {
+            continue;
+        }
+        let generations = covering(identity, week);
+        let opens = !generations.is_empty()
+            && unpacked
+                .tags
+                .iter()
+                .zip(&unpacked.slots)
+                .any(|(tag, slot)| identity.scan.open(channel, tag, slot, &generations).is_some());
+        if opens {
+            return Ok(true);
+        }
+        marks.push((id, identity_id));
+    }
+    Ok(false)
+}
+
 /// Try one inbound pool record against every local identity. The record has
 /// already passed `pool::verify_pool_record` at the node's ingest seam; this
 /// only opens and stores.
@@ -191,21 +278,13 @@ where
     R: Fn(&str) -> Vec<Value>,
     A: Fn(&str, &str) -> Option<bool>,
 {
-    let Some(sign) = record.get("sign").and_then(|v| v.as_str()) else {
-        return Ok(Vec::new());
-    };
-    // A record whose `ct` is not a well-formed set of slots is nobody's. It
-    // gets no mark: a truncated copy may be replaced by a whole one.
-    let Some(ct) = record.get("ct").and_then(|v| v.as_str()).and_then(b64d) else {
-        return Ok(Vec::new());
-    };
-    let Some(unpacked) = crate::multislot::unpack_ct(&ct) else {
+    let Some((unpacked, id, epoch)) = record_parts(record) else {
         return Ok(Vec::new());
     };
     let rec = Record {
         unpacked: &unpacked,
-        id: record_id(sign),
-        epoch: record.get("epoch").and_then(|v| v.as_i64()).unwrap_or(0),
+        id,
+        epoch,
     };
 
     let mut outcomes = Vec::new();
@@ -253,6 +332,68 @@ where
             .next()
             .unwrap_or(ProcessOutcome::NoMatch),
     )
+}
+
+/// One pass over a batch of records, in rounds of two steps.
+///
+/// First every record is tried as [`probe_record`] tries it, without the lock
+/// that sending waits on. That is where a scan spends its time, and nearly every
+/// record is ruled out there. Then `lock` is taken, and the few records that
+/// may hold something are opened and stored with [`process_record`]. A stored
+/// message can move a session on, so the batch is tried once more (a record
+/// that was ruled out costs a lookup for each tag) until a round stores
+/// nothing. The order of the records does not matter for that reason.
+///
+/// Inbound ratchet steps and the send path read, change and write the same
+/// session state, which is why storing needs the lock and probing does not.
+///
+/// `identities` must have been read after `records` were, as for
+/// [`probe_record`].
+pub fn scan_batch<E, S, L, R, A, G>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identities: &[LocalIdentity],
+    records: &[Value],
+    ctx: &ProcessContext<'_, R, A>,
+    mut lock: impl FnMut() -> G,
+) -> Result<Vec<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let mut outcomes = Vec::new();
+    loop {
+        let mut mine = Vec::new();
+        let mut marks = Vec::new();
+        for record in records {
+            if probe_into(store, identities, record, ctx.channel, &mut marks)? {
+                mine.push(record);
+            }
+        }
+        // One write for the batch, and before the lock: the pass that stores
+        // then finds every identity that was ruled out already marked.
+        store.mark_no_first_contact_many(&marks)?;
+        if mine.is_empty() {
+            return Ok(outcomes);
+        }
+        let before = outcomes.len();
+        {
+            let _held = lock();
+            for record in mine {
+                outcomes.extend(process_record(store, ledger, engine, identities, record, ctx)?);
+            }
+        }
+        let stored = outcomes[before..]
+            .iter()
+            .any(|outcome| matches!(outcome, ProcessOutcome::Indexed { .. }));
+        if !stored {
+            return Ok(outcomes);
+        }
+    }
 }
 
 /// Whether this node's own device and the sibling that sent a copy are both
@@ -471,13 +612,7 @@ where
     if store.is_processed(&rec.id, id)? || store.no_first_contact(&rec.id, id)? {
         return Ok(None);
     }
-    let week = pool::week_of(rec.epoch);
-    let generations: Vec<u32> = identity
-        .generations
-        .iter()
-        .filter(|g| g.covers(week))
-        .map(|g| g.pk_idx)
-        .collect();
+    let generations = covering(identity, pool::week_of(rec.epoch));
     if generations.is_empty() {
         // No held generation covers the record's week: no key this identity
         // has could open an opener in it. It is settled without a probe.

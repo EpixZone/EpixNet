@@ -175,6 +175,15 @@ pub trait EnvelopeStore {
     /// no generation.
     fn no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<bool>;
     fn mark_no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<()>;
+    /// [`Self::mark_no_first_contact`] for many records at once, as
+    /// (record id, identity). A scan rules out nearly every record it reads,
+    /// so a store that can writes them in one transaction.
+    fn mark_no_first_contact_many(&self, marks: &[([u8; 16], i64)]) -> Result<()> {
+        for (record_id, identity_id) in marks {
+            self.mark_no_first_contact(record_id, *identity_id)?;
+        }
+        Ok(())
+    }
 
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>>;
     fn session_ratchet(&self, session_id: i64) -> Result<Vec<u8>>;

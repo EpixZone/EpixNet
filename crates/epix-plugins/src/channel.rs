@@ -37,7 +37,7 @@ use std::sync::Arc;
 const DEFAULT_APP: &str = "mail";
 
 /// Capability-registry key under which this plugin stashes [`ChannelState`].
-const CHANNEL_CAP: &str = "channel";
+pub const CHANNEL_CAP: &str = "channel";
 /// Anti-entropy sweep cadence for the current-week pool shards.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Failed durable-outbox appends are retried after this delay.
@@ -1350,10 +1350,51 @@ struct IndexProgress {
     deferred_sent_copy: bool,
 }
 
+impl IndexProgress {
+    fn add(&mut self, step: &IndexProgress) {
+        self.new_session |= step.new_session;
+        self.deferred_sent_copy |= step.deferred_sent_copy;
+    }
+}
+
+/// What a scan of the pool keeps of each record it read: the key the private
+/// index files it under, and its day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScannedRecord {
+    pub id: [u8; 16],
+    pub epoch: i64,
+}
+
+impl ScannedRecord {
+    pub(crate) fn of(record: &Value) -> Option<Self> {
+        Some(ScannedRecord {
+            id: epix_envelope::record_id(record.get("sign")?.as_str()?),
+            epoch: record.get("epoch")?.as_i64()?,
+        })
+    }
+}
+
+/// What an indexing pass reads: records that just arrived, or the whole
+/// retained pool, one shard file at a time.
+enum Scan {
+    Records(Vec<Value>),
+    Pool,
+}
+
+/// What a pass needs besides records and identities: the channel the pool is
+/// bound to, and the bundles the directory holds.
+struct IndexContext {
+    channel: String,
+    bundles: PublishedBundles,
+}
+
 /// Try a batch of records of one pool against the local identities (the
-/// blocking core of [`index_batch`]); collect a `channelEvent` per message that
-/// was stored, and whether a NEW session formed. One record can deliver to
-/// SEVERAL local identities (one slot each).
+/// blocking core of a pass, [`epix_envelope::scan_batch`]): records are ruled
+/// out without `send_lock`, and what opens is stored under it. Collects a
+/// `channelEvent` per message that was stored, and whether a NEW session
+/// formed. One record can deliver to SEVERAL local identities (one slot each).
+///
+/// Runs on a blocking thread: it waits for the lock there.
 #[allow(clippy::too_many_arguments)]
 fn process_batch_blocking(
     db: &ChannelDb,
@@ -1365,6 +1406,7 @@ fn process_batch_blocking(
     now: i64,
     bundles: &PublishedBundles,
     meta: &std::collections::HashMap<i64, (String, String)>,
+    send_lock: &tokio::sync::Mutex<()>,
 ) -> Result<(Vec<Value>, IndexProgress), String> {
     let ctx = epix_envelope::ProcessContext {
         channel,
@@ -1391,18 +1433,18 @@ fn process_batch_blocking(
             }
         },
     };
+    let outcomes =
+        epix_envelope::scan_batch(db, identity_db, engine, identities, records, &ctx, || {
+            send_lock.blocking_lock()
+        })
+        .map_err(|error| error.to_string())?;
     let mut events: Vec<Value> = Vec::new();
     let mut progress = IndexProgress::default();
-    for rec in records {
-        let outcomes =
-            epix_envelope::process_record(db, identity_db, engine, identities, rec, &ctx)
-                .map_err(|error| error.to_string())?;
-        for outcome in outcomes {
-            if matches!(outcome, ProcessOutcome::DeferredSentCopy) {
-                progress.deferred_sent_copy = true;
-            } else if let Some(ev) = indexed_event(outcome, &mut progress.new_session, meta) {
-                events.push(ev);
-            }
+    for outcome in outcomes {
+        if matches!(outcome, ProcessOutcome::DeferredSentCopy) {
+            progress.deferred_sent_copy = true;
+        } else if let Some(ev) = indexed_event(outcome, &mut progress.new_session, meta) {
+            events.push(ev);
         }
     }
     Ok((events, progress))
@@ -1451,52 +1493,123 @@ pub(crate) async fn channel_readiness(
     )
 }
 
+/// The channel and the directory's bundles, for a pass. `None` while the
+/// channel xite declares no pool.
+async fn index_context(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+) -> Result<Option<Arc<IndexContext>>, String> {
+    let Some(channel) = channel_address(state, ms).await else {
+        return Ok(None);
+    };
+    // Published bundles, so that the check of a first contact's sender can
+    // look a name up inside spawn_blocking.
+    let bundles =
+        load_published_bundles(state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db)
+            .await
+            .map_err(|e| format!("channel revocation refresh failed closed: {e}"))?;
+    Ok(Some(Arc::new(IndexContext { channel, bundles })))
+}
+
+/// Index records that are already on this node.
 async fn index_batch(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     records: Vec<Value>,
 ) -> Result<IndexProgress, String> {
-    let LocalIdentities { keys: identities, meta } = build_identities(state, ms).await;
-    if identities.is_empty() || records.is_empty() {
+    if records.is_empty() {
         return Ok(IndexProgress::default());
     }
-    let Some(channel) = channel_address(state, ms).await else {
+    // Read after the records were: see `index_with`.
+    let identities = build_identities(state, ms).await;
+    if identities.keys.is_empty() {
+        return Ok(IndexProgress::default());
+    }
+    let Some(context) = index_context(state, ms).await? else {
         return Ok(IndexProgress::default());
     };
-    let db = (*ms.db).clone();
-    let identity_db = (*ms.identity_db).clone();
-    let engine = ms.engine.clone();
-    let now = now_ms();
-    // Published bundles, so that the check of a first contact's sender can
-    // look a name up inside spawn_blocking.
-    let bundles =
-        match load_published_bundles(state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await {
-            Ok(bundles) => bundles,
-            Err(e) => return Err(format!("channel revocation refresh failed closed: {e}")),
-        };
+    index_with(state, ms, &context, identities, records).await
+}
 
-    // Inbound ratchet advances and the send path both read, change and write
-    // the same session blob. Without one lock a send could store a ratchet
-    // computed from stale state over an inbound advance, or the reverse.
+/// Index the whole retained pool, one shard file at a time, so that a pass
+/// holds one file's records in memory and not the pool. `seen` receives what
+/// the pass read, for a caller that must know it afterwards.
+async fn index_pool(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    mut seen: Option<&mut Vec<ScannedRecord>>,
+) -> Result<IndexProgress, String> {
+    let mut total = IndexProgress::default();
+    let mut context = None;
+    for path in state.pool_scan_paths(&ms.xite).await {
+        let records = state.pool_shard_records(&ms.xite, &path).await;
+        if let Some(seen) = seen.as_deref_mut() {
+            seen.extend(records.iter().filter_map(ScannedRecord::of));
+        }
+        if records.is_empty() {
+            continue;
+        }
+        // Read after this file was: see `index_with`.
+        let identities = build_identities(state, ms).await;
+        if identities.keys.is_empty() {
+            continue;
+        }
+        if context.is_none() {
+            context = index_context(state, ms).await?;
+        }
+        let Some(context) = &context else {
+            return Ok(total);
+        };
+        total.add(&index_with(state, ms, context, identities, records).await?);
+    }
+    Ok(total)
+}
+
+async fn index_scan(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    scan: Scan,
+) -> Result<IndexProgress, String> {
+    match scan {
+        Scan::Records(records) => index_batch(state, ms, records).await,
+        Scan::Pool => index_pool(state, ms, None).await,
+    }
+}
+
+/// One pass over `records`: ruled out without the lock that sending waits
+/// on, stored under it ([`process_batch_blocking`]).
+///
+/// `identities` must have been read after `records` were. A record that is
+/// ruled out is never tried as a thread opener again, and that is only right
+/// for the generations that existed when the record was on this node: one
+/// made later cannot have sealed it.
+async fn index_with(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    context: &Arc<IndexContext>,
+    identities: LocalIdentities,
+    records: Vec<Value>,
+) -> Result<IndexProgress, String> {
+    let now = now_ms();
     let (events, progress) = {
-        let _guard = ms.send_lock.lock().await;
+        let (ms, context) = (ms.clone(), context.clone());
         tokio::task::spawn_blocking(move || {
             process_batch_blocking(
-                &db,
-                &identity_db,
-                engine.as_ref(),
-                &identities,
-                &channel,
+                &ms.db,
+                &ms.identity_db,
+                ms.engine.as_ref(),
+                &identities.keys,
+                &context.channel,
                 &records,
                 now,
-                &bundles,
-                &meta,
+                &context.bundles,
+                &identities.meta,
+                &ms.send_lock,
             )
         })
         .await
         .map_err(|error| format!("channel index task failed: {error}"))??
     };
-
     for ev in events {
         deliver_channel_event(state, ev).await;
     }
@@ -1570,8 +1683,7 @@ async fn retry_index_records(state: Arc<AppState>, ms: Arc<ChannelState>) {
                 if !state.config_bool("channel_enabled", true).await {
                     return true;
                 }
-                let all = state.pool_all_records(&ms.xite).await;
-                match index_with_rescan(&state, &ms, all).await {
+                match index_with_rescan(&state, &ms, Scan::Pool).await {
                     Ok(progress) => !progress.deferred_sent_copy,
                     Err(error) => {
                         state
@@ -1604,9 +1716,9 @@ const RESCAN_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(300
 async fn index_with_rescan(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
-    records: Vec<Value>,
+    scan: Scan,
 ) -> Result<IndexProgress, String> {
-    let progress = index_batch(state, ms, records).await?;
+    let progress = index_scan(state, ms, scan).await?;
     if progress.new_session {
         // A new session may be a leg's fifth.
         if let Err(error) = prune_sessions(ms).await {
@@ -1658,8 +1770,7 @@ async fn rescan_coalesced(
     let Some(delay) = wait else {
         #[cfg(test)]
         ms.full_rescans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let retained = state.pool_all_records(&ms.xite).await;
-        return index_batch(state, ms, retained).await;
+        return index_pool(state, ms, None).await;
     };
     if !ms.rescan_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
         let (state, ms) = (state.clone(), ms.clone());
@@ -1669,8 +1780,7 @@ async fn rescan_coalesced(
             *ms.rescan_last.lock().expect("rescan_last") = Some(std::time::Instant::now());
             #[cfg(test)]
             ms.full_rescans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let retained = state.pool_all_records(&ms.xite).await;
-            match index_batch(&state, &ms, retained).await {
+            match index_pool(&state, &ms, None).await {
                 Ok(progress) if progress.deferred_sent_copy => ms.index_retry.notify_one(),
                 Ok(_) => {}
                 Err(error) => {
@@ -1682,8 +1792,8 @@ async fn rescan_coalesced(
     Ok(IndexProgress::default())
 }
 
-async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, records: Vec<Value>) {
-    match index_with_rescan(state, ms, records).await {
+async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, scan: Scan) {
+    match index_with_rescan(state, ms, scan).await {
         Ok(progress) if !progress.deferred_sent_copy => return,
         Ok(_) => {}
         Err(error) => state.log("ERROR", &format!("channel index failed: {error}")).await,
@@ -2124,12 +2234,11 @@ async fn run_channel_indexer(
         };
         match event {
             Ok(delta) if delta.address == ms.xite => {
-                index_records(state, ms, delta.records.as_ref().clone()).await;
+                index_records(state, ms, Scan::Records(delta.records.as_ref().clone())).await;
             }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                let all = state.pool_all_records(&ms.xite).await;
-                index_records(state, ms, all).await;
+                index_records(state, ms, Scan::Pool).await;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
@@ -2382,8 +2491,7 @@ async fn run_channel_pool(state: Arc<AppState>, ms: Arc<ChannelState>) {
     // was emitted but before the private index consumed it. No new delta is
     // generated on restart, so scan the verified local pool once before
     // waiting for network activity.
-    let retained = state.pool_all_records(&ms.xite).await;
-    index_records(&state, &ms, retained).await;
+    index_records(&state, &ms, Scan::Pool).await;
 
     // Newest-first historical backfill and the periodic anti-entropy sweep.
     let weeks = state
@@ -5100,6 +5208,16 @@ mod hardening_tests {
     use epix_pairwise_engine::PairwiseEngine;
     use serde_json::Value;
 
+    /// A scan does several X25519 exchanges for every slot of every record.
+    /// The node is built with the engine's kept keys on AWS-LC where AWS-LC
+    /// has an assembly X25519, which is less than half the time of the
+    /// engine's own.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_nodes_scan_runs_its_key_exchanges_on_the_fast_x25519() {
+        assert_eq!(epix_pairwise_engine::curve::DhSecret::backend(), "aws-lc");
+    }
+
     fn random_identity() -> IdentitySecret {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&hex::decode(epix_crypt::new_seed()).unwrap()[..32]);
@@ -5198,6 +5316,7 @@ mod hardening_tests {
                 now + 1000,
                 bundles,
                 &Default::default(),
+                &tokio::sync::Mutex::new(()),
             )
             .unwrap()
         };

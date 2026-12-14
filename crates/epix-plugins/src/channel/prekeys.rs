@@ -9,7 +9,8 @@
 //! The rules are section 14.6 of `docs/channel-per-xite-pools.md`.
 
 use super::{
-    ensure_identity_row, index_batch, now_ms, random_bytes, week_of_ms, ChannelState,
+    ensure_identity_row, index_pool, now_ms, random_bytes, week_of_ms, ChannelState,
+    ScannedRecord,
     PREKEY_LIFETIME_WEEKS,
 };
 use epix_channel::PrekeyRow;
@@ -192,23 +193,16 @@ fn has_unsettled_record(
     ms: &ChannelState,
     identity_id: i64,
     row: &PrekeyRow,
-    records: &[Value],
+    records: &[ScannedRecord],
 ) -> Result<bool, String> {
     let db_err = |e: epix_core::Error| e.to_string();
     for record in records {
-        let Some(sign) = record.get("sign").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(epoch) = record.get("epoch").and_then(Value::as_i64) else {
-            continue;
-        };
-        let week = epix_content::pool::week_of(epoch);
+        let week = epix_content::pool::week_of(record.epoch);
         if week < row.created_week - 1 || week > row.exp_week {
             continue;
         }
-        let id = epix_envelope::record_id(sign);
-        if !ms.db.is_processed(&id, identity_id).map_err(db_err)?
-            && !ms.db.no_first_contact(&id, identity_id).map_err(db_err)?
+        if !ms.db.is_processed(&record.id, identity_id).map_err(db_err)?
+            && !ms.db.no_first_contact(&record.id, identity_id).map_err(db_err)?
         {
             return Ok(true);
         }
@@ -222,7 +216,7 @@ fn has_unsettled_record(
 pub(crate) fn delete_due(
     ms: &ChannelState,
     identity_id: i64,
-    records: &[Value],
+    records: &[ScannedRecord],
     catch_up: CatchUp,
     now_ms: i64,
 ) -> Result<Vec<u32>, String> {
@@ -401,8 +395,8 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
     // The last look: ask peers for every week the pool keeps, then scan the
     // local copy to the end.
     let answered = state.backfill_pool_shards(&ms.xite, 0).await;
-    let records = state.pool_all_records(&ms.xite).await;
-    let scanned = match index_batch(state, ms, records.clone()).await {
+    let mut records = Vec::new();
+    let scanned = match index_pool(state, ms, Some(&mut records)).await {
         Ok(_) => true,
         Err(error) => {
             state
@@ -487,8 +481,9 @@ mod tests {
     }
 
     /// A pool record of a week, as the scanner sees it.
-    fn record(sign: &str, week: i64) -> Value {
-        serde_json::json!({ "sign": sign, "epoch": week * 7 })
+    fn record(sign: &str, week: i64) -> ScannedRecord {
+        ScannedRecord::of(&serde_json::json!({ "sign": sign, "epoch": week * 7 }))
+            .expect("a record with a signature and a day")
     }
 
     const ALL_DONE: CatchUp = CatchUp {
@@ -591,13 +586,12 @@ mod tests {
         let (ms, id, week) = two_generations();
         let now = NOW + 18 * WEEK_MS;
         let inside = record("c2lnbi1pbnNpZGU=", week + 3);
-        let records = [inside.clone()];
+        let records = [inside];
         assert!(delete_due(&ms, id, &records, ALL_DONE, now)
             .unwrap()
             .is_empty());
         // Ruled out for this identity: it no longer blocks.
-        let record_id = epix_envelope::record_id(inside["sign"].as_str().unwrap());
-        ms.db.mark_no_first_contact(&record_id, id).unwrap();
+        ms.db.mark_no_first_contact(&inside.id, id).unwrap();
         assert_eq!(delete_due(&ms, id, &records, ALL_DONE, now).unwrap(), [1]);
     }
 

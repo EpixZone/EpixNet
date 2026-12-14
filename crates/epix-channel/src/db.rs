@@ -1676,6 +1676,30 @@ impl ChannelDb {
         Ok(())
     }
 
+    /// [`Self::mark_no_first_contact`] for many records in one transaction:
+    /// one write to disk for a whole shard instead of one for each record.
+    pub fn mark_no_first_contact_many(&self, marks: &[([u8; 16], i64)]) -> Result<()> {
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO no_first_contact (record_id, identity_id) \
+                     VALUES (?1, ?2)",
+                )
+                .map_err(db_err)?;
+            for (record_id, identity_id) in marks {
+                insert
+                    .execute(rusqlite::params![&record_id[..], identity_id])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
     /// The recipient names an own message did not reach.
     pub fn unsent_to(&self, msg_id: i64) -> Result<Vec<String>> {
         let conn = self.db.conn()?;
@@ -3362,6 +3386,9 @@ impl EnvelopeStore for ChannelDb {
     }
     fn mark_no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<()> {
         ChannelDb::mark_no_first_contact(self, record_id, identity_id)
+    }
+    fn mark_no_first_contact_many(&self, marks: &[([u8; 16], i64)]) -> Result<()> {
+        ChannelDb::mark_no_first_contact_many(self, marks)
     }
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>> {
         ChannelDb::session_for_tag(self, tag)

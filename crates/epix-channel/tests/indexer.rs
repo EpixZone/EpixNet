@@ -14,7 +14,7 @@ use epix_envelope::{
 };
 use epix_pairwise_engine::PairwiseEngine;
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -240,6 +240,51 @@ impl Node {
             &self.local(),
             record,
             &ctx,
+        )
+        .unwrap()
+    }
+
+    /// Look at one record as a scan does before it takes the send lock.
+    fn probe(&self, rule: &PoolRule, record: &Value) -> bool {
+        epix_envelope::probe_record(&self.db, &self.local(), record, &rule.channel).unwrap()
+    }
+
+    /// Take a batch in as a scan does. `locks` counts how often the lock
+    /// that sending waits on was taken.
+    fn scan(
+        &self,
+        rule: &PoolRule,
+        records: &[Value],
+        directory: &Directory,
+        locks: &Cell<usize>,
+    ) -> Vec<ProcessOutcome> {
+        self.scan_as(rule, records, directory, locks, Some(true))
+    }
+
+    /// [`Node::scan`] with what the chain says of every peer device:
+    /// active, revoked, or not known.
+    fn scan_as(
+        &self,
+        rule: &PoolRule,
+        records: &[Value],
+        directory: &Directory,
+        locks: &Cell<usize>,
+        active: Option<bool>,
+    ) -> Vec<ProcessOutcome> {
+        let ctx = ProcessContext {
+            channel: &rule.channel,
+            now_ms: NOW,
+            resolve_bundle: |xid: &str| directory.of(xid),
+            peer_active: |_: &str, _: &str| active,
+        };
+        epix_envelope::scan_batch(
+            &self.db,
+            &self.identity_db,
+            &self.engine,
+            &self.local(),
+            records,
+            &ctx,
+            || locks.set(locks.get() + 1),
         )
         .unwrap()
     }
@@ -475,6 +520,160 @@ fn a_record_for_someone_else_is_probed_once() {
     assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
     assert!(bob.probes() <= SLOTS);
     assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap());
+}
+
+#[test]
+fn a_probe_rules_a_record_out_or_leaves_it_to_the_pass_that_stores() {
+    let directory = Directory::default();
+    let (alice, bob, carol) = (
+        Node::new("alice.epix", &directory),
+        Node::new("bob.epix", &directory),
+        Node::new("carol.epix", &directory),
+    );
+    let rule = rule_for(&channel_address());
+    let conv = [4u8; 16];
+    let record = alice
+        .send_to(&rule, &[&bob.bundle], conv, "Hi", "for bob", NOW)
+        .record;
+    let id = record_id(record["sign"].as_str().unwrap());
+
+    // Not Carol's: ruled out for good, with the mark the receive path writes.
+    assert!(!carol.probe(&rule, &record));
+    assert_eq!(carol.probes(), SLOTS, "every slot was tried once");
+    assert!(carol.db.no_first_contact(&id, carol.identity_id).unwrap());
+    assert!(!carol.probe(&rule, &record));
+    assert_eq!(carol.probes(), SLOTS, "a marked record is not tried again");
+    assert_eq!(carol.receive(&rule, &record, &directory), []);
+    assert_eq!(carol.probes(), SLOTS);
+
+    // Bob's: the probe says so, and stores nothing.
+    assert!(bob.probe(&rule, &record));
+    assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap());
+    assert!(!bob.db.is_processed(&id, bob.identity_id).unwrap());
+    assert!(bob.sessions(conv, &alice).is_empty());
+    assert!(bob.bodies(conv).is_empty());
+    assert!(bob.probe(&rule, &record), "it stays his until it is stored");
+
+    assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
+    assert!(!bob.probe(&rule, &record), "a stored record needs no second pass");
+}
+
+#[test]
+fn a_probe_finds_a_record_of_a_held_session_by_its_tag_alone() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [5u8; 16];
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "one", NOW);
+    assert_eq!(indexed(&bob.receive(&rule, &first.record, &directory)), Some(("Hi", true)));
+    let reply = bob.send_to(&rule, &[&alice.bundle], conv, "re", "two", NOW + 1);
+
+    // Alice holds the session the reply travels on. The tag says so; no slot
+    // is tried as a thread opener, and the session does not move.
+    let tried = alice.probes();
+    let session = alice.sessions(conv, &bob)[0];
+    let ratchet = alice.db.session_ratchet(session).unwrap();
+    assert!(alice.probe(&rule, &reply.record));
+    assert_eq!(alice.probes(), tried);
+    assert_eq!(alice.db.session_ratchet(session).unwrap(), ratchet);
+    assert!(alice.bodies(conv).iter().all(|body| body != "two"));
+
+    assert_eq!(indexed(&alice.receive(&rule, &reply.record, &directory)), Some(("re", false)));
+    assert!(!alice.probe(&rule, &reply.record));
+}
+
+#[test]
+fn a_scan_takes_the_lock_only_to_store_and_reads_a_batch_in_any_order() {
+    let directory = Directory::default();
+    let (alice, bob, carol) = (
+        Node::new("alice.epix", &directory),
+        Node::new("bob.epix", &directory),
+        Node::new("carol.epix", &directory),
+    );
+    let rule = rule_for(&channel_address());
+    let conv = [6u8; 16];
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "one", NOW).record;
+    let second = alice.send_to(&rule, &[&bob.bundle], conv, "re", "two", NOW + 1).record;
+    // Newest first, as a pool syncs: the second record travels on the
+    // session that the first one opens.
+    let batch = [second, first];
+
+    // Nothing is Carol's. Every record is ruled out without the lock.
+    let locks = Cell::new(0);
+    assert_eq!(carol.scan(&rule, &batch, &directory, &locks), []);
+    assert_eq!(locks.get(), 0);
+    assert_eq!(carol.probes(), 2 * SLOTS);
+    for record in &batch {
+        let id = record_id(record["sign"].as_str().unwrap());
+        assert!(carol.db.no_first_contact(&id, carol.identity_id).unwrap());
+    }
+    assert_eq!(carol.scan(&rule, &batch, &directory, &locks), []);
+    assert_eq!(carol.probes(), 2 * SLOTS, "marked records are not tried again");
+
+    // Bob gets both: the opener in the first round, and in the second round
+    // the record that the new session makes readable.
+    let outcomes = bob.scan(&rule, &batch, &directory, &locks);
+    let subjects: Vec<_> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            ProcessOutcome::Indexed {
+                subject,
+                first_contact,
+                ..
+            } => Some((subject.as_str(), *first_contact)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(subjects, [("Hi", true), ("re", false)]);
+    assert_eq!(bob.bodies(conv), ["one", "two"]);
+    assert_eq!(locks.get(), 2, "one round for each record, and none after");
+
+    // A batch that is already stored takes no lock.
+    assert_eq!(bob.scan(&rule, &batch, &directory, &locks), []);
+    assert_eq!(locks.get(), 2);
+}
+
+#[test]
+fn a_record_from_a_revoked_device_is_dropped_once() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [8u8; 16];
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "one", NOW).record;
+    assert_eq!(indexed(&bob.receive(&rule, &first, &directory)), Some(("Hi", true)));
+    let second = alice.send_to(&rule, &[&bob.bundle], conv, "re", "two", NOW + 1).record;
+    let id = record_id(second["sign"].as_str().unwrap());
+
+    // Alice's device is revoked before her second record is scanned. Its tag
+    // names her session, so it is dropped for good and nothing is opened.
+    let locks = Cell::new(0);
+    let batch = [second];
+    assert_eq!(bob.scan_as(&rule, &batch, &directory, &locks, Some(false)), []);
+    assert_eq!(locks.get(), 1);
+    assert!(bob.db.is_processed(&id, bob.identity_id).unwrap());
+    assert_eq!(bob.bodies(conv), ["one"]);
+
+    // It is settled: a later pass does not take the lock for it again.
+    assert_eq!(bob.scan_as(&rule, &batch, &directory, &locks, Some(false)), []);
+    assert_eq!(locks.get(), 1);
+}
+
+/// A scan rules out nearly every record of a shard. Their marks are written
+/// together, so that a shard costs one write to disk and not one per record.
+#[test]
+fn the_marks_of_a_batch_are_written_together() {
+    let directory = Directory::default();
+    let carol = Node::new("carol.epix", &directory);
+    let id = carol.identity_id;
+    carol.db.mark_no_first_contact_many(&[]).unwrap();
+    carol
+        .db
+        .mark_no_first_contact_many(&[([1u8; 16], id), ([2u8; 16], id), ([1u8; 16], id)])
+        .unwrap();
+    assert!(carol.db.no_first_contact(&[1u8; 16], id).unwrap());
+    assert!(carol.db.no_first_contact(&[2u8; 16], id).unwrap());
+    assert!(!carol.db.no_first_contact(&[3u8; 16], id).unwrap());
+    assert!(!carol.db.no_first_contact(&[1u8; 16], id + 1).unwrap());
 }
 
 #[test]

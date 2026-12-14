@@ -4,10 +4,13 @@
 //!
 //! This file holds ONE test on purpose: the two lab variables are read once
 //! per process.
+mod common;
 #[path = "support/mail_fair_history.rs"]
 mod mail_fair_history;
 #[path = "support/mail_finality.rs"]
 mod mail_finality;
+#[path = "support/scan_lock.rs"]
+mod scan_lock;
 
 use epix_channel::ChannelDb;
 use epix_core::PeerAddr;
@@ -512,6 +515,7 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
     }
     check_retained_recovery(&laptop, &phone, &bob, &hub, &attestations).await;
     mail_fair_history::check(&laptop, &phone, &hub, &laptop_home).await;
+    scan_lock::check(&laptop, &bob, &hub).await;
 
     // Each xite holds its own kind of data: records in Mail's pool, bundles
     // in the directory, and the private files are named for the channel.

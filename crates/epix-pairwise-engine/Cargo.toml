@@ -35,10 +35,9 @@ libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["m
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 
 [features]
-# curve::DhSecret runs on AWS-LC where that is faster. Off by default: the
-# desktop node does not link AWS-LC, and nothing in it uses DhSecret yet. The
-# scan benchmark in epix-channel turns it on. On Windows the feature changes
-# nothing.
+# curve::DhSecret runs on AWS-LC where that is faster. Off by default. The
+# node turns it on (epix-plugins), and so does the scan benchmark in
+# epix-channel. On Windows the feature changes nothing.
 kept-dh = ["dep:aws-lc-rs"]
 
 [dev-dependencies]
