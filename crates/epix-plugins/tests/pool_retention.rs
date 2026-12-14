@@ -46,6 +46,8 @@ async fn retention_prunes_expired_shards_keeps_recent() {
 
     // A 2-week retention pool.
     let state = AppState::with_data_dir("test", home.path());
+    // A cheap pool for a fast test, below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -69,6 +71,8 @@ async fn zero_retention_keeps_everything() {
 
     // retention_weeks: 0 => indefinite; nothing is pruned.
     let state = AppState::with_data_dir("test", home.path());
+    // A cheap pool for a fast test, below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,

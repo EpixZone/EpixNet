@@ -28,6 +28,8 @@ fn pool_descriptor() -> Value {
 async fn node(data_root: &Path, xite_root: &Path) -> Arc<AppState> {
     std::fs::create_dir_all(xite_root).unwrap();
     let state = AppState::with_data_dir("test", data_root);
+    // A cheap pool for a fast test, below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,

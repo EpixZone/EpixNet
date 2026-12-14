@@ -4362,6 +4362,9 @@ pub struct AppState {
     pub(crate) pool_rules: RwLock<HashMap<String, Vec<epix_content::PoolRule>>>,
     /// Xites whose pool this node has retired (see `AppState::retire_pool`).
     pub(crate) pool_retired: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// The least a pool must ask for to be carried by this node (see
+    /// `AppState::set_pool_floors`). `None` lifts the floors.
+    pub(crate) pool_floors: std::sync::RwLock<Option<epix_content::PoolFloors>>,
     /// Per-shard locks serializing the read-merge-write cycle for one pool shard,
     /// keyed by "address\0inner_path". A local append and a concurrent inbound
     /// merge on the SAME shard would otherwise lose-update each other (the
@@ -6152,6 +6155,7 @@ impl AppState {
             edx_fetcher: RwLock::new(None),
             pool_rules: RwLock::new(HashMap::new()),
             pool_retired: std::sync::RwLock::new(std::collections::HashSet::new()),
+            pool_floors: std::sync::RwLock::new(Some(epix_content::PoolFloors::NODE)),
             pool_shard_locks: std::sync::Mutex::new(HashMap::new()),
             pool_sweep_backoff: std::sync::Mutex::new(HashMap::new()),
             pool_events: tokio::sync::broadcast::channel(1024).0,
@@ -45103,6 +45107,8 @@ mod tests {
             .write("content.json", &serde_json::to_vec(&old).unwrap())
             .unwrap();
         let state = AppState::new("test");
+        // A cheap pool for a fast test, below what a node carries.
+        state.set_pool_floors(None).await;
         state
             .add_xite(
                 &addr,

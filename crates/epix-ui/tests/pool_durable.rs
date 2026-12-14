@@ -52,6 +52,9 @@ fn rln_descriptor() -> Value {
 async fn node(home: &Path, root: &Path, max_shard_bytes: usize) -> Arc<AppState> {
     std::fs::create_dir_all(root).unwrap();
     let state = AppState::with_data_dir("pool-durable-test", home);
+    // The pools of this file are cheap on purpose (no proof of work, 64 byte
+    // records), which is below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -582,6 +585,7 @@ async fn current_shard_quarantine_is_persisted_when_incoming_is_not_admitted() {
     let root = home.path().join("xite");
     std::fs::create_dir_all(&root).unwrap();
     let state = AppState::with_data_dir("pool-quarantine-test", home.path());
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -631,6 +635,7 @@ async fn cancelled_rln_admission_is_rebuilt_from_disk_before_retry() {
     let root = home.path().join("xite");
     std::fs::create_dir_all(&root).unwrap();
     let state = AppState::with_data_dir("pool-cancel-test", home.path());
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -924,4 +929,40 @@ async fn a_retired_pool_is_not_written_accepted_or_served() {
     state.update_content(XITE, Some(descriptor(1_000_000))).await;
     state.refresh_pool_rules(XITE).await;
     assert!(state.pool_rules_for(XITE).await.is_empty());
+}
+
+/// A xite the user only visits can declare a pool. One that asks for less
+/// than the node's floors is no pool on this node: nothing is written to it,
+/// accepted for it or served from it, and the node says why.
+#[tokio::test]
+async fn a_pool_below_the_node_floors_is_not_carried() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = AppState::with_data_dir("pool-floor-test", home.path());
+    let entry = |content: Value| XiteEntry { storage: XiteStorage::new(&root), content: Some(content) };
+    state.add_xite(XITE, entry(descriptor(1_000_000))).await;
+
+    assert!(state.pool_rules_for(XITE).await.is_empty());
+    let reason = state.pool_floor_refusal(XITE).await.expect("a pool without proof of work passed");
+    assert!(reason.contains("pow_bits 0"), "{reason}");
+    assert!(state.append_pool_record(XITE, record(&key, 1, false)).await.is_err());
+    let shard = format!("pool/w{}/00.json", pool::week_of(pool::epoch_now(now_ms())));
+    let pushed = serde_json::to_vec(&v1_container(vec![record(&key, 2, false)])).unwrap();
+    assert!(state.apply_inbound_pool_update(XITE, &shard, &pushed).await.is_err());
+    assert!(!state.is_pool_shard(XITE, &shard).await);
+
+    // The rule Epix Mail declares is carried.
+    let mut mail = descriptor(6_000_000);
+    mail["pool"]["channels"] = json!({
+        "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+        "pow_bits": 20, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
+        "max_shard_bytes": 6000000
+    });
+    state.update_content(XITE, Some(mail)).await;
+    state.refresh_pool_rules(XITE).await;
+    assert_eq!(state.pool_rules_for(XITE).await.len(), 1);
+    assert_eq!(state.pool_floor_refusal(XITE).await, None);
+    assert!(state.is_pool_shard(XITE, &shard).await);
 }

@@ -846,16 +846,56 @@ impl AppState {
         }
         let rules = self.declared_pool_rules(self.content(address).await.as_ref(), address);
         self.pool_rules.write().await.insert(address.to_string(), rules.clone());
+        if !self.pool_is_retired(address) {
+            if let Some(why) = self.pool_floor_refusal(address).await {
+                self.log("WARN", &format!("the pool of {address} is not carried by this node: {why}"))
+                    .await;
+            }
+        }
         rules
     }
 
-    /// The pool rules a root declares, unless this node has retired the
-    /// xite's pool.
+    /// The pool rules a root declares that this node carries: none when the
+    /// node has retired the xite's pool, and no rule below the node's floors.
     fn declared_pool_rules(&self, content: Option<&Value>, address: &str) -> Vec<PoolRule> {
         if self.pool_is_retired(address) {
             return Vec::new();
         }
-        content.map(pool::pool_rules_of).unwrap_or_default()
+        let floors = self.pool_floors();
+        content
+            .map(pool::pool_rules_of)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rule| floors.as_ref().and_then(|floors| floors.refusal(rule)).is_none())
+            .collect()
+    }
+
+    fn pool_floors(&self) -> Option<pool::PoolFloors> {
+        self.pool_floors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the floors a pool must pass to be carried, or lift them with
+    /// `None`. A node keeps [`pool::PoolFloors::NODE`]. Tests lift the floors
+    /// to drive a pool with no proof of work and small records.
+    pub async fn set_pool_floors(&self, floors: Option<pool::PoolFloors>) {
+        *self
+            .pool_floors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = floors;
+        self.pool_rules.write().await.clear();
+    }
+
+    /// Why this node does not carry a pool that the root of `address`
+    /// declares, or `None` when it carries every pool declared there.
+    pub async fn pool_floor_refusal(&self, address: &str) -> Option<String> {
+        let floors = self.pool_floors()?;
+        let content = self.content(address).await?;
+        pool::pool_rules_of(&content)
+            .iter()
+            .find_map(|rule| floors.refusal(rule))
     }
 
     fn pool_is_retired(&self, address: &str) -> bool {

@@ -1404,9 +1404,9 @@ pub(crate) async fn channel_address(state: &Arc<AppState>, ms: &ChannelState) ->
         .map(|rule| rule.channel)
 }
 
-/// Where the channel xite stands, for a page: `absent`, `downloading`,
-/// `no_channel_declared` or `ready`, with a sentence saying why it is not
-/// ready.
+/// Where the channel xite stands, for a page: `absent`, `below_floor`,
+/// `downloading`, `no_channel_declared` or `ready`, with a sentence saying why
+/// it is not ready.
 pub(crate) async fn channel_readiness(
     state: &Arc<AppState>,
     ms: &ChannelState,
@@ -1416,6 +1416,12 @@ pub(crate) async fn channel_readiness(
     }
     if !state.has_xite(&ms.xite).await {
         return ("absent", Some(format!("{} is not on this node yet", ms.xite)));
+    }
+    if let Some(why) = state.pool_floor_refusal(&ms.xite).await {
+        return (
+            "below_floor",
+            Some(format!("this node does not carry the pool of {}: {why}", ms.xite)),
+        );
     }
     if state.content(&ms.xite).await.is_none() || !state.xite_core_complete(&ms.xite).await {
         return ("downloading", Some(format!("{} is still downloading", ms.xite)));
@@ -4287,6 +4293,8 @@ mod multi_device_tests {
         let root = home.path().join("xite");
         std::fs::create_dir_all(&root).unwrap();
         let state = AppState::with_data_dir("channel-outbox-test", home.path());
+        // A cheap pool, below what a node carries.
+        state.set_pool_floors(None).await;
         state
             .add_xite(
                 XITE,
@@ -4534,6 +4542,49 @@ mod multi_device_tests {
         );
         restarted_channel.db.ack_outbound(legacy_id).unwrap();
         assert!(!restarted_channel.db.outbound_pending(legacy_id).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::{channel_readiness, ChannelState};
+    use epix_channel::ChannelDb;
+    use epix_ui::state::{AppState, XiteEntry};
+    use epix_xite::XiteStorage;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// A channel pool that asks for less than the node's floors is not
+    /// carried, and the page is told so with the reason, not left with "no
+    /// channel declared".
+    #[tokio::test]
+    async fn a_channel_pool_below_the_node_floors_is_reported_with_its_reason() {
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let root = |pow_bits: u32| {
+            json!({
+                "address": address, "files": {},
+                "pool": { "channels": {
+                    "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+                    "pow_bits": pow_bits, "pad_buckets": [20480, 40960, 131072],
+                    "max_record_bytes": 200000, "max_shard_bytes": 6000000
+                }}
+            })
+        };
+        state
+            .add_xite(&address, XiteEntry { storage: XiteStorage::new(dir.path()), content: Some(root(8)) })
+            .await;
+        let db = Arc::new(ChannelDb::memory().unwrap());
+        let ms = ChannelState::for_test(db, Arc::new(epix_pairwise_engine::PairwiseEngine), address.clone());
+
+        let (state_name, reason) = channel_readiness(&state, &ms).await;
+        assert_eq!(state_name, "below_floor", "{reason:?}");
+        assert!(reason.unwrap().contains("pow_bits 8"));
+
+        state.update_content(&address, Some(root(20))).await;
+        state.refresh_pool_rules(&address).await;
+        assert_eq!(channel_readiness(&state, &ms).await, ("ready", None));
     }
 }
 

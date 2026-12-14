@@ -265,6 +265,56 @@ impl PoolRule {
     }
 }
 
+/// The least a node asks of a pool before it carries it. A xite the user only
+/// visits can declare a pool, and the node then requests, stores and serves
+/// its shards, so the declaration alone must not be able to make that cheap
+/// to abuse or large.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolFloors {
+    /// The least proof of work a record must carry.
+    pub min_pow_bits: u32,
+    /// The only record sizes a pool may take.
+    pub pad_buckets: &'static [usize],
+    /// The most a pool may hold for one week: `fanout * max_shard_bytes`.
+    pub max_week_bytes: u64,
+}
+
+impl PoolFloors {
+    /// The floors of a node. The sizes are the three a channel record has
+    /// (its fixed part alone is 15,360 bytes). Epix Mail's rule holds 96 MB a
+    /// week; without a ceiling a rule could ask for 2 GiB.
+    pub const NODE: PoolFloors = PoolFloors {
+        min_pow_bits: 16,
+        pad_buckets: &[20480, 40960, 131072],
+        max_week_bytes: 256 << 20,
+    };
+
+    /// Why the node does not carry the pool of `rule`, or `None` when the
+    /// rule is at or above every floor.
+    pub fn refusal(&self, rule: &PoolRule) -> Option<String> {
+        if rule.pow_bits < self.min_pow_bits {
+            return Some(format!(
+                "pow_bits {} is below the {} this node asks for",
+                rule.pow_bits, self.min_pow_bits
+            ));
+        }
+        if let Some(size) = rule.pad_buckets.iter().find(|size| !self.pad_buckets.contains(size)) {
+            return Some(format!(
+                "a record size of {size} bytes is not one of {:?}",
+                self.pad_buckets
+            ));
+        }
+        let week_bytes = u64::from(rule.fanout) * rule.max_shard_bytes as u64;
+        if week_bytes > self.max_week_bytes {
+            return Some(format!(
+                "the pool may hold {week_bytes} bytes a week, above the {} this node carries",
+                self.max_week_bytes
+            ));
+        }
+        None
+    }
+}
+
 /// Parse the owner-signed `pool` descriptor of a (root) content.json into the
 /// pool rules it declares. Malformed entries are skipped (fail-closed). The
 /// descriptor shape is `"pool": { "<name>": { <PoolRule fields> }, … }`.
@@ -1118,6 +1168,49 @@ mod tests {
         assert!(PoolRule { class: POOL_RECORD_FORMAT_2.into(), ..rule() }
             .bound_to("not-an-address")
             .is_none());
+    }
+
+    /// The rule Epix Mail declares passes the node's floors. A pool that
+    /// costs too little to write to, that takes record sizes no channel
+    /// record has, or that could grow past the weekly ceiling does not, and
+    /// the node says which.
+    #[test]
+    fn a_pool_below_the_node_floors_is_named_with_its_reason() {
+        let mail = PoolRule {
+            fanout: 16,
+            pow_bits: 20,
+            pad_buckets: vec![20480, 40960, 131072],
+            max_record_bytes: 200_000,
+            max_shard_bytes: 6_000_000,
+            ..rule2()
+        };
+        assert_eq!(PoolFloors::NODE.refusal(&mail), None);
+        // The floors are the least a pool may ask, and a subset of the sizes
+        // is still the sizes.
+        let least = PoolRule { pow_bits: 16, pad_buckets: vec![20480], ..mail.clone() };
+        assert_eq!(PoolFloors::NODE.refusal(&least), None);
+
+        let cheap = PoolRule { pow_bits: 15, ..mail.clone() };
+        let reason = PoolFloors::NODE.refusal(&cheap).expect("15 bits passed");
+        assert!(reason.contains("pow_bits 15") && reason.contains("16"), "{reason}");
+
+        let small = PoolRule { pad_buckets: vec![8192, 20480], ..mail.clone() };
+        let reason = PoolFloors::NODE.refusal(&small).expect("an 8192 byte record size passed");
+        assert!(reason.contains("8192"), "{reason}");
+
+        // 16 shards of 6 MB are 96 MB a week. 256 shards of 8 MiB are 2 GiB.
+        let huge = PoolRule { fanout: 256, max_shard_bytes: 8 << 20, ..mail.clone() };
+        let reason = PoolFloors::NODE.refusal(&huge).expect("2 GiB a week passed");
+        assert!(reason.contains("a week"), "{reason}");
+        let edge = PoolRule { fanout: 32, max_shard_bytes: 8 << 20, ..mail.clone() };
+        assert_eq!(PoolFloors::NODE.refusal(&edge), None, "exactly the ceiling passes");
+        let over = PoolRule { fanout: 33, max_shard_bytes: 8 << 20, ..mail.clone() };
+        assert!(PoolFloors::NODE.refusal(&over).is_some());
+
+        // The old class is held to the same floors: a pool is no cheaper to
+        // carry because its records name no channel.
+        let old = PoolRule { class: POOL_RECORD_FORMAT.into(), channel: String::new(), ..cheap };
+        assert!(PoolFloors::NODE.refusal(&old).is_some());
     }
 
     #[test]

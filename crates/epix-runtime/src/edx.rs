@@ -6751,6 +6751,8 @@ mod tests {
             .unwrap();
 
         let state = AppState::new("provider");
+        // A cheap pool for a fast test, below what a node carries.
+        state.set_pool_floors(None).await;
         state
             .add_xite(
                 &address,
