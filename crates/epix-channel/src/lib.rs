@@ -19,7 +19,9 @@ pub mod enc;
 pub mod identity_db;
 mod identity_rows;
 
-pub use cutover::{migrate_private_files, CutoverReport};
+pub use cutover::{
+    delete_unclaimed, migrate_private_files, unclaimed_apps, CutoverReport, UnclaimedApp,
+};
 pub use db::{
     ChannelDb, FailedOpeners, IdentityRow, IdentitySetup, OutboxSummary, RevokedDevice,
     SentHistoryRow, SessionPeer, StoredMessage,

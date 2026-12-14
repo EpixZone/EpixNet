@@ -20,6 +20,7 @@ mod cutover;
 pub(crate) mod prekeys;
 mod sent_history;
 pub(crate) mod siblings;
+pub(crate) mod unclaimed;
 mod waiting;
 
 use async_trait::async_trait;
@@ -2036,6 +2037,8 @@ impl Plugin for ChannelPlugin {
             Arc::new(waiting::ChannelSendAgain),
             Arc::new(waiting::ChannelWaitingCancel),
             Arc::new(ChannelSetRetention),
+            Arc::new(unclaimed::ChannelUnclaimed),
+            Arc::new(unclaimed::ChannelUnclaimedDelete),
             Arc::new(ChannelThreads),
             Arc::new(ChannelSent),
             Arc::new(ChannelConversation),
@@ -2434,7 +2437,10 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     state.install_capability(CHANNEL_CAP, ms.clone());
     state.register_identity_status_provider(
         "channels",
-        Arc::new(crate::channel_setup::ChannelIdentityStatusProvider { ms: ms.clone() }),
+        Arc::new(crate::channel_setup::ChannelIdentityStatusProvider {
+            ms: ms.clone(),
+            state: Arc::downgrade(&state),
+        }),
     );
     {
         let s = state.clone();

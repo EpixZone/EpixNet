@@ -216,6 +216,9 @@ pub(crate) fn request_setup(ms: &ChannelState, identity_id: i64) -> Result<(), S
 /// The Config page's per-identity "Channels" column.
 pub struct ChannelIdentityStatusProvider {
     pub ms: Arc<ChannelState>,
+    /// The node, for what is true of the channel and not of one identity.
+    /// Weak, because the node holds this provider.
+    pub state: std::sync::Weak<AppState>,
 }
 
 #[async_trait]
@@ -225,7 +228,16 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
     }
     async fn status(&self, auth_address: &str) -> Option<Value> {
         let row = self.ms.identity_db.identity_by_auth(auth_address).ok()??;
-        Some(status_value(&row, hold_of(&self.ms, row.identity_id).as_deref()))
+        let mut status = status_value(&row, hold_of(&self.ms, row.identity_id).as_deref());
+        if let Some(state) = self.state.upgrade() {
+            let refusal = match crate::channel::channel_readiness(&state, &self.ms).await {
+                ("below_floor", why) => why,
+                _ => None,
+            };
+            let set_aside = crate::channel::unclaimed::set_aside(&state).await;
+            crate::channel::unclaimed::add_node_notes(&mut status, refusal.as_deref(), &set_aside);
+        }
+        Some(status)
     }
 }
 

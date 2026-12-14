@@ -301,6 +301,54 @@ fn remove_database(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What one app left in `unclaimed.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnclaimedApp {
+    pub app: String,
+    pub threads: i64,
+    pub messages: i64,
+}
+
+/// The conversations the cutover set aside, counted per app. Empty when
+/// nothing was set aside or the file was deleted. `private` is the node's
+/// private folder.
+pub fn unclaimed_apps(private: &Path) -> Result<Vec<UnclaimedApp>> {
+    let path = private.join("channels").join("unclaimed.db");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_err)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT app, COUNT(*),
+                    (SELECT COUNT(*) FROM msg WHERE thread_id IN
+                        (SELECT thread_id FROM thread AS inner_thread
+                         WHERE inner_thread.app=thread.app))
+             FROM thread GROUP BY app ORDER BY app",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(UnclaimedApp {
+                app: row.get(0)?,
+                threads: row.get(1)?,
+                messages: row.get(2)?,
+            })
+        })
+        .map_err(db_err)?;
+    rows.collect::<std::result::Result<_, _>>().map_err(db_err)
+}
+
+/// Delete `unclaimed.db`. Returns whether there was one.
+pub fn delete_unclaimed(private: &Path) -> Result<bool> {
+    let path = private.join("channels").join("unclaimed.db");
+    let existed = path.exists();
+    remove_database(&path)?;
+    Ok(existed)
+}
+
 /// Build `unclaimed.db` from the copy of the old file: the threads of every
 /// app other than mail with their messages, and no session, queued record or
 /// bundle. The `app` value of each thread is kept.
@@ -484,6 +532,23 @@ mod tests {
         // The removed mail is not left in the file's free pages.
         let bytes = std::fs::read(private.join("channels/unclaimed.db")).unwrap();
         assert!(!bytes.windows(13).any(|w| w == b"after the row"));
+
+        // What the operator is shown, and what deleting the file leaves.
+        drop(unclaimed);
+        assert_eq!(
+            unclaimed_apps(&private).unwrap(),
+            vec![UnclaimedApp {
+                app: "talk".into(),
+                threads: 1,
+                messages: 2
+            }]
+        );
+        assert!(delete_unclaimed(&private).unwrap());
+        assert!(!private.join("channels/unclaimed.db").exists());
+        assert!(unclaimed_apps(&private).unwrap().is_empty());
+        assert!(!delete_unclaimed(&private).unwrap(), "nothing was there");
+        // Mail's own file is not touched.
+        assert_eq!(mail.thread_and_message_counts().unwrap(), (1, 3));
     }
 
     /// Stopped at any point, the step runs again and ends in the same state.
