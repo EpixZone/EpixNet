@@ -22,7 +22,8 @@ type HmacSha256 = Hmac<Sha256>;
 /// may be any length up to 255·32 = 8160 bytes (KDF chains take 32/44/64 at once).
 pub fn kdf(context: &str, salt: &[u8], ikm: &[u8], out: &mut [u8]) {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
-    hk.expand(context.as_bytes(), out).expect("HKDF output length within 255*32 bytes");
+    hk.expand(context.as_bytes(), out)
+        .expect("HKDF output length within 255*32 bytes");
 }
 
 /// A fixed 32-byte KDF output.
@@ -52,7 +53,9 @@ pub fn aead_seal(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], pt: &[u8]) -> Vec<
 /// authentication failure — the primary "is this record for me / intact" signal.
 pub fn aead_open(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new(&Key::from(*key));
-    cipher.decrypt(&Nonce::from(*nonce), Payload { msg: ct, aad: ad }).ok()
+    cipher
+        .decrypt(&Nonce::from(*nonce), Payload { msg: ct, aad: ad })
+        .ok()
 }
 
 #[cfg(test)]
@@ -75,7 +78,10 @@ mod tests {
         let key = [7u8; 32];
         let nonce = [3u8; 12];
         let ct = aead_seal(&key, &nonce, b"ad", b"secret ZXQ1");
-        assert!(!ct.windows(4).any(|w| w == b"ZXQ1"), "plaintext not in ciphertext");
+        assert!(
+            !ct.windows(4).any(|w| w == b"ZXQ1"),
+            "plaintext not in ciphertext"
+        );
         assert_eq!(aead_open(&key, &nonce, b"ad", &ct).unwrap(), b"secret ZXQ1");
         // Wrong AD, wrong key, and tampered ct all fail to open.
         assert!(aead_open(&key, &nonce, b"other", &ct).is_none());
