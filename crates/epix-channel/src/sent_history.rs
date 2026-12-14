@@ -304,7 +304,7 @@ fn record_delivery(
     Ok(())
 }
 
-fn assign_source_id(tx: &Transaction<'_>, msg_id: i64) -> Result<String> {
+pub(super) fn assign_source_id(tx: &Transaction<'_>, msg_id: i64) -> Result<String> {
     // Older messages have no logical ID. Allocate once before returning their
     // plaintext, so every sibling and every restart uses the same identifier.
     let mut bytes = [0; 32];

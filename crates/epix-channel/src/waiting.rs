@@ -26,6 +26,8 @@ pub struct StoredMessage {
     pub subject: String,
     pub body: String,
     pub sent_ms: i64,
+    /// The id every copy of this message carries.
+    pub source_id: String,
 }
 
 /// Where the outbox of one identity stands.
@@ -57,11 +59,13 @@ impl ChannelDb {
     /// An own message of `identity_id`, or `None` when there is no such
     /// message (it was deleted, or it is not this identity's).
     pub fn stored_message(&self, identity_id: i64, msg_id: i64) -> Result<Option<StoredMessage>> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
         let row = {
-            let conn = self.db.conn()?;
-            conn.query_row(
+            tx.query_row(
                 "SELECT m.conv_id, COALESCE(m.sender_xid, ''), COALESCE(m.subject, ''),
-                        COALESCE(m.body, ''), m.enc, m.sent_ms, t.members, t.peer_xid
+                        COALESCE(m.body, ''), m.enc, m.sent_ms, t.members, t.peer_xid,
+                        m.source_id
                  FROM msg m JOIN thread t ON t.thread_id=m.thread_id
                  WHERE m.msg_id=?1 AND m.identity_id=?2 AND m.dir='out'",
                 params![msg_id, identity_id],
@@ -75,16 +79,24 @@ impl ChannelDb {
                         row.get::<_, i64>(5)?,
                         row.get::<_, Option<String>>(6)?,
                         row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
                     ))
                 },
             )
             .optional()
             .map_err(db_err)?
         };
-        let Some((conv_id, sender_xid, subject, body, enc, sent_ms, members, peer_xid)) = row
+        let Some((conv_id, sender_xid, subject, body, enc, sent_ms, members, peer_xid, source_id)) =
+            row
         else {
             return Ok(None);
         };
+        // A message written before messages had ids gets one now, once.
+        let source_id = match source_id.filter(|id| !id.is_empty()) {
+            Some(id) => id,
+            None => super::sent_history::assign_source_id(&tx, msg_id)?,
+        };
+        tx.commit().map_err(db_err)?;
         let (subject, body) = if enc != 0 {
             (self.dec_text(&subject, enc)?, self.dec_text(&body, enc)?)
         } else {
@@ -106,7 +118,19 @@ impl ChannelDb {
             subject,
             body,
             sent_ms,
+            source_id,
         }))
+    }
+
+    /// Store the sender's own copy of a message that no record carries yet,
+    /// because every recipient name is waited for. Returns the message.
+    pub fn store_own_message(&self, sent: &epix_envelope::OutboundMessage) -> Result<i64> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        super::reject_revoked_local_identity(&tx, sent.identity_id)?;
+        let msg_id = self.insert_outbound_message_tx(&tx, Some(sent))?;
+        tx.commit().map_err(db_err)?;
+        Ok(msg_id)
     }
 
     /// Keep an own message for these names until a bundle that may start a
@@ -358,6 +382,31 @@ mod tests {
             ("cv", "hello", "the body", 10)
         );
         assert_eq!(stored.members, members);
+        // The id it is given is kept.
+        assert_eq!(stored.source_id.len(), 64);
+        assert_eq!(
+            d.stored_message(idn, msg).unwrap().unwrap().source_id,
+            stored.source_id
+        );
+
+        // A message whose every name waits is stored like one a record carries.
+        let whole = d
+            .store_own_message(&epix_envelope::OutboundMessage {
+                source_id: Some("ab".repeat(32)),
+                identity_id: idn,
+                conv_id: "cv3".into(),
+                peer_xid: None,
+                members: members.clone(),
+                sender_xid: "a.epix".into(),
+                subject: "later".into(),
+                body: "when the keys come".into(),
+                sent_ms: 12,
+            })
+            .unwrap();
+        let stored_whole = d.stored_message(idn, whole).unwrap().unwrap();
+        assert_eq!(stored_whole.source_id, "ab".repeat(32));
+        assert_eq!(stored_whole.body, "when the keys come");
+        assert_eq!(d.messages(idn, "cv3").unwrap().len(), 1);
         // Another identity cannot read it, stop it or ask for it again.
         assert_eq!(d.stored_message(other, msg).unwrap(), None);
         assert!(d.cancel_waiting(other, msg).unwrap().is_empty());

@@ -244,7 +244,7 @@ async fn stage_history_row(
         0,
         scheduled,
         Some(epix_envelope::MailOrigin { source_id, sent_ms }),
-        false,
+        super::OwnCopy::None,
     )
     .await?;
     Ok(())

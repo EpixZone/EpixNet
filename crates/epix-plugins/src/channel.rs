@@ -20,6 +20,7 @@ mod cutover;
 pub(crate) mod prekeys;
 mod sent_history;
 pub(crate) mod siblings;
+mod waiting;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -180,6 +181,9 @@ pub struct ChannelState {
     /// Coalesces immediate and background delivery attempts without blocking a
     /// new logical send from sealing and staging while a peer dial is slow.
     pub delivery_lock: tokio::sync::Mutex<()>,
+    /// When the outbox worker last tried the messages that wait for a
+    /// recipient's keys (ms since the epoch).
+    pub(crate) waiting_retry_ms: std::sync::atomic::AtomicI64,
     /// False while provisional RLN usage has not been durably reconciled. No
     /// queued record may become externally visible and be acknowledged then.
     pub rln_usage_ready: std::sync::atomic::AtomicBool,
@@ -218,6 +222,7 @@ impl ChannelState {
             send_lock: tokio::sync::Mutex::new(()),
             outbox_lock: tokio::sync::Mutex::new(()),
             delivery_lock: tokio::sync::Mutex::new(()),
+            waiting_retry_ms: std::sync::atomic::AtomicI64::new(0),
             rln_usage_ready: std::sync::atomic::AtomicBool::new(false),
             index_retry: tokio::sync::Notify::new(),
             rescan_last: std::sync::Mutex::new(None),
@@ -724,9 +729,20 @@ pub(crate) mod test_support {
         auth_key: &str,
         pk_idx: u32,
     ) -> (Value, epix_envelope::HeldPrekey, i64) {
+        let exp = super::week_of_ms(super::now_ms()) + super::PREKEY_LIFETIME_WEEKS;
+        signed_bundle_until(seed, xid, auth_key, pk_idx, exp)
+    }
+
+    /// [`signed_bundle_with_key`] with the week the bundle expires in.
+    pub(crate) fn signed_bundle_until(
+        seed: [u8; 32],
+        xid: &str,
+        auth_key: &str,
+        pk_idx: u32,
+        exp: i64,
+    ) -> (Value, epix_envelope::HeldPrekey, i64) {
         let engine = PairwiseEngine;
         let id = IdentitySecret::new(seed);
-        let exp = super::week_of_ms(super::now_ms()) + super::PREKEY_LIFETIME_WEEKS;
         let random: [u8; 32] = super::random_bytes().unwrap();
         let secret = engine.new_prekey(&id, &random, pk_idx);
         let mut inst = [0u8; 16];
@@ -1907,6 +1923,8 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelKeyLookup),
             Arc::new(ChannelContacts),
             Arc::new(ChannelSend),
+            Arc::new(waiting::ChannelSendAgain),
+            Arc::new(waiting::ChannelWaitingCancel),
             Arc::new(ChannelThreads),
             Arc::new(ChannelSent),
             Arc::new(ChannelConversation),
@@ -1967,6 +1985,7 @@ async fn install_channel_rln(
 fn spawn_channel_outbox_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
     tokio::spawn(async move {
         loop {
+            waiting::settle(&state, &ms).await;
             if let Err(error) = deliver_due_outbox(&state, &ms).await {
                 state
                     .log(
@@ -2495,8 +2514,8 @@ impl WsCommand for ChannelSessionInfo {
             own_bundle_committed(&s.state, &ms.directory, ms.engine.as_ref(), &ctx.auth, &norm_xid(&ctx.xid))
                 .await;
         let unread = ms.db.unread_count(ctx.identity_id).unwrap_or(0);
-        let (outbox_pending, outbox_error) =
-            ms.db.outbox_status(Some(ctx.identity_id)).map_err(|e| e.to_string())?;
+        let outbox = ms.db.outbox_summary(ctx.identity_id).map_err(|e| e.to_string())?;
+        let (outbox_pending, outbox_error) = (outbox.queued, outbox.error.clone());
         info["identity"] = json!({
             "auth": ctx.auth,
             "xid": ctx.xid,
@@ -2506,6 +2525,17 @@ impl WsCommand for ChannelSessionInfo {
             "unread": unread,
             "outbox_pending": outbox_pending,
             "outbox_error": outbox_error,
+            // `failed` and `waiting_bundle` count own messages, `queued`
+            // counts records.
+            "outbox": {
+                "queued": outbox.queued,
+                // Only Epix Mail has a channel, and it cannot be removed.
+                "parked": 0,
+                "failed": outbox.failed,
+                "waiting_bundle": outbox.waiting_bundle,
+                "error": outbox.error,
+                "next_attempt_ms": outbox.next_attempt_ms,
+            },
         });
         info["key_bundle_published"] = json!(key_bundle_published);
         info["unread"] = json!(unread);
@@ -2765,8 +2795,8 @@ async fn resolve_destinations(
 /// with the pinned incarnation), or when a thread may be opened with its
 /// published bundle: the bundle is the pinned one, the pin is not in
 /// conflict, and the bundle's `exp` allows the current week. Any other device
-/// is skipped. A recipient name left with no device at all fails the send
-/// with a message that names it.
+/// is skipped. A recipient name left with no device at all is waited for: the
+/// message is sealed for it when a bundle that may start a thread appears.
 fn writable_destinations(
     ms: &ChannelState,
     sender: &LocalChannelSender,
@@ -2774,7 +2804,7 @@ fn writable_destinations(
     bundles: &[Value],
     with_sent_copies: bool,
     week: i64,
-) -> Result<Vec<epix_envelope::Dest>, String> {
+) -> Result<Writable, String> {
     let conv_hex = hex::encode(conv);
     let mut wanted = std::collections::BTreeSet::new();
     let mut reached = std::collections::BTreeSet::new();
@@ -2820,15 +2850,47 @@ fn writable_destinations(
             may_open,
         });
     }
-    if let Some(name) = wanted.difference(&reached).next() {
-        return Err(format!(
-            "{name} cannot be written to right now: its published channel keys have expired or are in conflict"
-        ));
-    }
-    if out.is_empty() {
+    let waiting: Vec<String> = wanted.difference(&reached).cloned().collect();
+    if out.is_empty() && waiting.is_empty() {
         return Err("no recipient device can be written to".into());
     }
-    Ok(out)
+    Ok(Writable {
+        dests: out,
+        reached: reached.into_iter().collect(),
+        waiting,
+    })
+}
+
+/// What [`writable_destinations`] found for one send.
+struct Writable {
+    /// The devices the record gets a slot for.
+    dests: Vec<epix_envelope::Dest>,
+    /// The recipient names with at least one such device.
+    reached: Vec<String>,
+    /// The recipient names with none: every device of the name has an
+    /// expired bundle or one in conflict with its pin.
+    waiting: Vec<String>,
+}
+
+/// What a send does about the sender's own copy of the message.
+#[derive(Clone, Copy)]
+pub(crate) enum OwnCopy {
+    /// A new message: store its own copy.
+    Write,
+    /// A copy for one of the sender's other devices: there is none to store.
+    None,
+    /// A message stored earlier that is sealed for more of its names.
+    Stored(i64),
+}
+
+/// The outcome of [`prepare_outbound_records`].
+pub(crate) struct StagedSend {
+    /// The records queued, none when every name is waited for.
+    pub records: Vec<PendingOutbound>,
+    /// The sender's own copy of the message.
+    pub msg_id: Option<i64>,
+    /// The recipient names the message waits for.
+    pub waiting: Vec<String>,
 }
 
 /// Flatten recipient bundles while enforcing global identity-key ownership.
@@ -3693,15 +3755,15 @@ async fn prepare_outbound_records(
     burst_jitter: u64,
     mut next_attempt_ms: i64,
     mail_origin: Option<epix_envelope::MailOrigin>,
-    record_own: bool,
-) -> Result<Vec<PendingOutbound>, String> {
+    own: OwnCopy,
+) -> Result<StagedSend, String> {
     let _send_guard = ms.send_lock.lock().await;
     let inst = local_keys(ms, sender.identity_id)?
         .ok_or("this identity has not published its channel keys yet")?
         .inst;
     // The sender rules decide which devices are written to: under the send
     // lock, so the sessions they look at are the ones the seal will use.
-    let destinations = writable_destinations(
+    let Writable { dests, reached, waiting } = writable_destinations(
         ms,
         &sender,
         conv,
@@ -3709,7 +3771,34 @@ async fn prepare_outbound_records(
         mail_origin.is_some(),
         week_of_ms(now_ms()),
     )?;
-    let destinations = destinations.as_slice();
+    let db_err = |error: epix_core::Error| error.to_string();
+    if dests.is_empty() {
+        // Every name waits: nothing is sealed, the message is kept.
+        let msg_id = match own {
+            OwnCopy::Write => Some(
+                ms.db
+                    .store_own_message(&epix_envelope::OutboundMessage {
+                        source_id: mail_origin.as_ref().map(|origin| origin.source_id.clone()),
+                        identity_id: sender.identity_id,
+                        conv_id: hex::encode(conv),
+                        peer_xid: None,
+                        members,
+                        sender_xid: sender.xid.clone(),
+                        subject: request.subject.clone(),
+                        body: request.body.clone(),
+                        sent_ms: mail_origin.as_ref().map_or_else(now_ms, |origin| origin.sent_ms),
+                    })
+                    .map_err(db_err)?,
+            ),
+            OwnCopy::Stored(msg_id) => Some(msg_id),
+            OwnCopy::None => None,
+        };
+        if let Some(msg_id) = msg_id {
+            ms.db.hold_for_bundle(msg_id, &waiting, now_ms()).map_err(db_err)?;
+        }
+        return Ok(StagedSend { records: Vec::new(), msg_id, waiting });
+    }
+    let destinations = dests.as_slice();
     let rln_batch = match &rln {
         Some(context) => Some(context.admission.reservation_batch(&ms.xite).await),
         None => None,
@@ -3741,13 +3830,32 @@ async fn prepare_outbound_records(
             prepare_channel_chunk(
                 context.clone(),
                 chunk,
-                record_own && chunk_index == 0,
+                matches!(own, OwnCopy::Write) && chunk_index == 0,
                 next_attempt_ms,
             )
             .await?,
         );
     }
-    stage_prepared_outbound(state, ms, &rule, prepared, rln_batch.as_ref()).await
+    let records = stage_prepared_outbound(state, ms, &rule, prepared, rln_batch.as_ref()).await?;
+    let msg_id = match own {
+        OwnCopy::Write => match records.first() {
+            Some(first) => ms.db.outbound_message(first.outbox_id).map_err(db_err)?,
+            None => None,
+        },
+        OwnCopy::Stored(msg_id) => {
+            // The records name the message they carry, and the names they
+            // have a slot for are waited for no longer.
+            let rows: Vec<i64> = records.iter().map(|record| record.outbox_id).collect();
+            ms.db.name_outbound_message(&rows, msg_id).map_err(db_err)?;
+            ms.db.settle_waiting(msg_id, &reached).map_err(db_err)?;
+            Some(msg_id)
+        }
+        OwnCopy::None => None,
+    };
+    if let Some(msg_id) = msg_id {
+        ms.db.hold_for_bundle(msg_id, &waiting, now_ms()).map_err(db_err)?;
+    }
+    Ok(StagedSend { records, msg_id, waiting })
 }
 
 async fn immediate_channel_delivery(
@@ -3800,7 +3908,7 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
             source_id: epix_crypt::new_seed(),
             sent_ms: now_ms(),
         });
-    let records = prepare_outbound_records(
+    let StagedSend { records, msg_id, waiting } = prepare_outbound_records(
         &s.state,
         &ms,
         sender,
@@ -3813,19 +3921,27 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
         burst_jitter,
         next_attempt_ms,
         mail_origin,
-        true,
+        OwnCopy::Write,
     )
     .await?;
     drop(_rule_transaction);
     drop(_staging_outbox_guard);
 
-    let delivery = immediate_channel_delivery(&s.state, &ms, &records, send_jitter).await;
+    // A message no record carries yet is neither queued nor published: it
+    // waits for a recipient's keys.
+    let delivery = if records.is_empty() {
+        "waiting"
+    } else {
+        immediate_channel_delivery(&s.state, &ms, &records, send_jitter).await
+    };
     Ok(json!({
         "ok": true,
         "conv_id": hex::encode(conv),
+        "msg_id": msg_id,
         "recipients": request.recipients.len(),
         "envelopes": records.len(),
         "delivery": delivery,
+        "waiting": waiting,
     }))
 }
 
