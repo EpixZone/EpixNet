@@ -40,8 +40,8 @@ impl Hub {
         epix_content::sign(&mut users, &key).unwrap();
         let mut root = json!({
             "address":address,"modified":1.0,"files":{},"includes":{"data/users/content.json":{}},
-            "pool":{"channels":{"dir":"pool","class":"epix-pool-1","since_week":0,"fanout":16,
-                "pow_bits":6,"pad_buckets":[8192,32768],"max_record_bytes":60000,"max_shard_bytes":6000000,"sync_order":"newest_first"}}
+            "pool":{"channels":{"dir":"pool","class":"epix-pool-2","since_week":0,"fanout":16,
+                "pow_bits":6,"pad_buckets":[20480,40960,131072],"max_record_bytes":200000,"max_shard_bytes":6000000,"sync_order":"newest_first"}}
         });
         epix_content::sign(&mut root, &key).unwrap();
         Self {
@@ -339,7 +339,11 @@ async fn linked_devices_receive_live_and_preupgrade_sent_mail() {
     // support. Only the original laptop has its message or channel record.
     let members = vec![laptop.xid.clone(), bob.xid.clone()];
     {
-        let db = ChannelDb::open(&laptop_home.join("private/channels.db")).unwrap();
+        let path = laptop_home
+            .join("private/channels")
+            .join(format!("{}.db", hub.address));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = ChannelDb::open(&path).unwrap();
         let id = db
             .upsert_identity(&laptop.xid, &laptop.auth, 0, None)
             .unwrap();

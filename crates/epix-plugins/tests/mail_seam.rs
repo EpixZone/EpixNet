@@ -25,8 +25,8 @@ fn write_hub(hub_key: &str, hub: &str, storage: &XiteStorage) -> Value {
         "modified": 1.0,
         "files": {},
         "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-1", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [8192, 32768], "max_record_bytes": 60000,
+            "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+            "pow_bits": 6, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
             "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
         }}
     });

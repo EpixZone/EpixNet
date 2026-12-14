@@ -104,8 +104,8 @@ async fn pending_siblings(
         let Some(ik) = ms.engine.bundle_info(&bundle).map(|info| info.ik) else {
             continue;
         };
-        if bundle["v"] == 3
-            && bundle["auth"].as_str() != Some(auth)
+        // `bundle_info` reads the current bundle version only.
+        if bundle["auth"].as_str() != Some(auth)
             && seen.insert(ik.to_vec())
             && ms
                 .db

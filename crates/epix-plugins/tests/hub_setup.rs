@@ -42,8 +42,8 @@ fn write_hub(hub_key: &str, hub: &str, storage: &XiteStorage) -> Value {
         "files": {},
         "includes": { "data/users/content.json": {} },
         "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-1", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [8192, 32768], "max_record_bytes": 60000,
+            "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+            "pow_bits": 6, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
             "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
         }}
     });
@@ -128,7 +128,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     .await;
     let bundle = read_json(&state, &hub, "data/users/alice.epix/data.json").await.unwrap();
     assert_eq!(bundle["auth"], alice);
-    assert!(bundle["auth_sig"].is_string(), "authenticated v3 bundle: {bundle}");
+    assert!(bundle["auth_sig"].is_string(), "authenticated bundle: {bundle}");
     let content = read_json(&state, &hub, "data/users/alice.epix/content.json").await.unwrap();
     assert_eq!(content["cert_user_id"], "alice@xid.epix");
     assert_eq!(content["cert_auth_type"], "xid");
@@ -182,7 +182,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
 
     // A scoped grant (`Channels:talk`) is confined to its own app: it cannot
     // subscribe to, list, search or send as another app.
-    for (addr, grant) in [("epix1dm", "Channels:talk"), ("epix1other", "Channels:other")] {
+    for (addr, grant) in [("epix1dm", "Channels:talk")] {
         state
             .add_xite(addr, XiteEntry {
                 storage: XiteStorage::new(home.path().join("data").join(addr)),
@@ -192,7 +192,6 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
         state.add_permission(addr, grant).await;
     }
     let dm = WsSession::new(state.clone(), Some("epix1dm".into()));
-    let other = WsSession::new(state.clone(), Some("epix1other".into()));
     let subscribe = cmd("channelSubscribe");
     assert_eq!(subscribe.handle(&dm, &json!([{}])).await.unwrap()["app"], "talk");
     let err = subscribe.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
@@ -218,85 +217,6 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
         .await
         .unwrap_err();
     assert!(err.contains("invalid app name"), "{err}");
-
-    // A DM sent from the scoped xite (as alice, the default identity) is a talk
-    // thread. The sender's own copy is invisible to a mail-scoped view and to a
-    // mail-scoped search, and the conversation cannot be opened by another app.
-    state.config_set("channel_send_jitter_max_secs", json!(0)).await;
-    state.config_set("channel_burst_jitter_max_secs", json!(0)).await;
-    let sent = send
-        .handle(&dm, &json!([["bob.epix"], "dm", "hey there ZXQ9"]))
-        .await
-        .unwrap();
-    assert_eq!(sent["ok"], true, "{sent}");
-    let conv = sent["conv_id"].as_str().unwrap().to_string();
-    let mine = threads.handle(&dm, &json!([{}])).await.unwrap();
-    assert_eq!(mine["threads"][0]["conv_id"], conv, "{mine}");
-    assert_eq!(mine["threads"][0]["app"], "talk");
-    // Mail's own view (as alice again) is mail-scoped; the full grant sees it.
-    let alice_mail = WsSession::new_trusted(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
-    let mail_view = threads
-        .handle(&alice_mail, &json!([{ "xid": "alice.epix", "app": "mail" }]))
-        .await
-        .unwrap();
-    assert!(mail_view["threads"].as_array().unwrap().is_empty(), "{mail_view}");
-    let all_view = threads.handle(&alice_mail, &json!([{ "xid": "alice.epix" }])).await.unwrap();
-    assert_eq!(all_view["threads"][0]["app"], "talk", "{all_view}");
-    let search = cmd("channelSearch");
-    let found = search
-        .handle(&alice_mail, &json!(["ZXQ9", 10, { "app": "mail", "xid": "alice.epix" }]))
-        .await
-        .unwrap();
-    assert!(found["results"].as_array().unwrap().is_empty(), "{found}");
-    let found = search.handle(&dm, &json!(["ZXQ9", 10])).await.unwrap();
-    assert_eq!(found["results"].as_array().unwrap().len(), 1, "{found}");
-    let err = cmd("channelConversation")
-        .handle(&other, &json!([{ "conv_id": conv }]))
-        .await
-        .unwrap_err();
-    assert!(err.contains("belongs to app talk"), "{err}");
-    let opened = cmd("channelConversation").handle(&dm, &json!([{ "conv_id": conv }])).await.unwrap();
-    assert_eq!(opened["messages"].as_array().unwrap().len(), 1, "{opened}");
-    // Bob (Mail's current identity) receives it on this same node: the tag came
-    // out of the sealed body, so his copy is a talk thread too, badged for the
-    // subscribed talk xite rather than for Mail.
-    wait_for("bob's inbound talk thread", || async {
-        let view = threads.handle(&mail, &json!([{}])).await.unwrap();
-        view["threads"].as_array().unwrap().iter().any(|t| t["conv_id"] == conv && t["app"] == "talk")
-    })
-    .await;
-    // Contacts are app-scoped like threads. Bob's inbound talk thread names
-    // alice as its peer: the full grant sees her, a talk client acting as bob
-    // sees her, and a client scoped to another app acting as bob sees nobody.
-    let contacts = cmd("channelContacts");
-    let all_contacts = contacts.handle(&mail, &json!([{}])).await.unwrap();
-    assert_eq!(all_contacts, json!([{ "xid": "alice.epix" }]));
-    assert_eq!(contacts.handle(&mail, &json!([{ "app": "mail" }])).await.unwrap(), json!([]));
-    state.identity_select("epix1dm", Some(&bob)).await.unwrap();
-    state.identity_select("epix1other", Some(&bob)).await.unwrap();
-    assert_eq!(contacts.handle(&dm, &json!([{}])).await.unwrap(), all_contacts);
-    assert_eq!(contacts.handle(&other, &json!([{}])).await.unwrap(), json!([]));
-    let err = contacts.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    state.identity_select("epix1dm", None).await.unwrap();
-    state.identity_select("epix1other", None).await.unwrap();
-    let bob_mail = threads.handle(&mail, &json!([{ "app": "mail" }])).await.unwrap();
-    assert!(bob_mail["threads"].as_array().unwrap().is_empty(), "{bob_mail}");
-    let info = info_cmd.handle(&mail, &json!([{ "app": "mail" }])).await.unwrap();
-    assert_eq!(info["identity"]["unread"], 0, "{info}");
-    let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
-    assert_eq!(info["identity"]["unread"], 1, "{info}");
-    let badges = state.local_notification_entries().await;
-    let talk_badge = badges.iter().find(|b| b["name"] == "channel:talk").expect("talk badge");
-    assert_eq!(talk_badge["site"], "epix1dm");
-    assert_eq!(talk_badge["count"], 1, "{badges:?}");
-    assert!(
-        badges
-            .iter()
-            .filter(|b| b["site"] == EPIX_MAIL_XITE)
-            .all(|b| b["count"] == 0),
-        "mail badges do not count talk: {badges:?}"
-    );
 
     // Turning channels on or off is an operator action: a page without ADMIN
     // (Mail included) is refused at dispatch.

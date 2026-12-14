@@ -5,10 +5,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) async fn check(source: &Device, phone: &Device, hub: &Hub, source_home: &Path) {
-    let db = ChannelDb::open(&source_home.join("private/channels.db")).unwrap();
+    let path = source_home
+        .join("private/channels")
+        .join(format!("{}.db", hub.address));
+    let db = ChannelDb::open(&path).unwrap();
     let identity = db.identity_by_auth(&source.auth).unwrap().unwrap();
     let members = vec![source.xid.clone(), "bob.epix".into()];
-    let oversized = "x".repeat(40_000);
+    // The largest bucket holds 115,692 bytes of body.
+    let oversized = "x".repeat(120_000);
     let deliverable = "small reply after oversized mail";
     for body in [oversized.as_str(), deliverable] {
         db.insert_sent(
