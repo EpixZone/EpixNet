@@ -107,7 +107,8 @@
   (and budget (not capacity-rejected) (<= 0 age) (< age 86400000) (= ciphertext bytes)))
 (push)
 (assert (and retry (or (< age 0) (>= age 86400000) capacity-rejected rln
-                       (> bits 20) (> ciphertext 20480))))
+                       (> bits 20) (< ciphertext 15380) (> ciphertext 20480)
+                       (distinct ciphertext bytes))))
 (check-sat) ; expected: unsat
 (pop)
 (push)

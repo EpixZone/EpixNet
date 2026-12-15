@@ -72,8 +72,8 @@ generation**: an X25519 key and an ML-KEM-1024 key, numbered by `pk_idx`.
   one last time and scanned its copy to the end, and no later than 6 weeks
   after `exp`.
 - A device holds at most four generations.
-- Generations are random and are never part of a backup. Once one is deleted,
-  nothing on the device can open a conversation opener that was sealed to it.
+- The seed backup omits the random generation secrets. Deleting them
+  limits exposure only if no copies survive in storage or other backups.
 
 ### One identity on two computers
 
@@ -122,8 +122,8 @@ Mail page of v0.7.0 does); the node ignores it.
 3. **Engine** (`epix-pairwise-engine`). A hybrid handshake (X25519 with
    ML-KEM-1024) to a prekey generation, then a Triple Ratchet that also
    refreshes header keys and detection tags in each direction. Every slot is
-   1888 bytes and looks like random bytes, whether it starts a conversation or
-   continues one.
+   1888 bytes. The encodings aim to hide whether a slot starts a conversation
+   or continues one. This privacy property remains unproved.
 
 ## Private files
 
@@ -217,8 +217,11 @@ cooldown, proof work and publication jitter can delay delivery further.
 The worker attempts at most one control per minute per channel. Ordinary
 sends supersede pending requests. The worker checks a 24-hour local
 freshness window. Controls use the smallest fitting Mail bucket up to
-20 KiB, at most 20 proof-of-work bits and no RLN allowance. A retry cannot
-escalate the work or switch buckets.
+20 KiB, at most 20 proof-of-work bits and no RLN allowance. Retries must
+meet the current limits. The existing ciphertext must match the current
+smallest fitting bucket. The worker drops controls rejected for capacity
+without bidding for more space.
+
 An offline peer, dropped records or a suspended mobile app can delay the
 next key change. The exchange can continue on later mail.
 

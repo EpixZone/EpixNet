@@ -48,17 +48,21 @@ concurrent generations, substitution, delay and replay. It checks selection
 of an issued bundle and that an accepted opener has a matching send on the
 same channel, bundle, transcript, root secret and encrypted body.
 
-The model treats the complete signed fields as one canonical tuple and
-represents the sender's representative by its DH public key. It exposes the
-assembled KEM ciphertext and abstracts encoding and masking. It assumes
-collision-free transcripts, valid group elements and signatures, and correct
-directory authentication. It does not prove uniqueness of JSON encodings,
-the chain's finality, name resolution, or the anonymity of the opening tag.
+The signed tuple models the version, recipient, three public keys and a
+fresh generation identifier. The verification key is fixed separately.
+The model abstracts expiry, incarnation and address checks. It uses the
+sender's DH public key in place of the Elligator2 representative and exposes
+the assembled KEM ciphertext. It assumes collision-free transcripts, valid
+group elements and signatures, and correct directory authentication. It
+does not prove uniqueness of JSON encodings, the chain's finality, name
+resolution, or the anonymity of the opening tag.
 
 Separate output-only experiments publish the ciphertext and transcript
 digest and later disclose either all classical private inputs or the KEM
 private key. In the model the body and a secret header field remain
-unavailable in either case. Disclosing both makes both fields readable.
+unavailable in either case. The experiment publishes the sender's identity
+and ratchet public keys, so it makes no claim about hiding the sender.
+Disclosing both sets of private inputs makes both fields readable.
 The absence of single-use prekeys matters. Compromise of the retained
 recipient generation and identity keys can expose recorded openers from
 that generation. The replay ledger prevents another acceptance of a

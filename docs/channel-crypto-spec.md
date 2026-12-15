@@ -75,10 +75,10 @@ node's master seed never reaches the engine.
   pq_seed  = out[32..96]          the ML-KEM seed d | z
   ```
 
-  The seed is mixed in only as a hedge against a weak random source. Without
-  `r`, which is stored with the generation and deleted with it, nothing can be
-  computed again. So a stolen seed opens no thread opener, and a stolen device
-  opens only the openers of the generations it still holds.
+  The seed is mixed in as a hedge against a weak random source. The device
+  stores `r` with the generation. If `r` was unpredictable and all copies of
+  it and the derived private keys are erased, the seed alone should not
+  reconstruct that generation. A copied prekey database changes this premise.
 - **No one-time prekeys.** There is no server that could hand each one out
   once. Section 6 covers what replaces them: a generation that is deleted, and
   an opener that can be used only once.
@@ -158,14 +158,14 @@ th2    = SHA-256(th1 | IK_A | ratchet_pub_A | hs_ms_le64 | it_A | 0x03)
 SK     = HKDF(salt = 0xFF^32, ikm = DH1 | DH2 | DH3 | ss | th2, info = "epix-channel/pqx3dh/v3", 32)
 ```
 
-- `ss` enters both the header key and the session secret. The header names the
-  sender, so a handshake that protected only the session secret would leave
-  "who wrote to whom" to a later quantum computer.
+- `ss` enters both the header key and the session secret. This protects the
+  encrypted sender field against later disclosure of the DH secrets under
+  the hybrid construction's assumptions. Traffic analysis is a separate risk.
 - `DH3` enters the header key too. Without it the header would rest on ML-KEM
   alone against someone who later steals the seed, because `IK` never changes.
 - `ctx` names the channel and the recipient's whole signed bundle. An opener
-  works in one channel and under one generation, and a name cannot publish
-  another name's keys as its own.
+  binds to those values. The directory still has to authenticate the
+  association between the name and the keys.
 - `mk` is used for one cell, so the fixed nonce is sound.
 - `ratchet_pub_A` is A's first ratchet key, made from fresh randomness.
 - `hs_ms` is A's clock at the handshake. It only orders sessions (section 6).
@@ -375,9 +375,9 @@ decode, the zero rule on the last 160 bytes, and how the encoder's seed is
 expanded) are defined in
 [`channel-per-xite-pools.md`](channel-per-xite-pools.md), section 14.5, and
 pinned by the vectors in `crates/epix-pairwise-engine/tests/data`. The mask
-alone hides the ciphertext only from someone who cannot compute `DH2`. The
-encoding is what keeps a first-contact slot looking random to someone who
-later gets a device's identity key.
+alone hides the ciphertext only from someone who cannot compute `DH2`. Protection
+against identifying an opener after identity-key disclosure also depends
+on the encoding.
 
 A first-contact slot, an established slot and a dummy slot have the same
 width. Concealing how many devices a send reaches and whether it opens a
@@ -416,23 +416,25 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
   shown.
 - **Deleting a generation.** A generation's private half is deleted 2 weeks
   after its `exp`, when no record of its weeks is left unscanned, and 6 weeks
-  after `exp` at the latest. From then on nobody, the device included, can open
-  an opener that was sealed to it.
+  after `exp` at the latest. This is a logical deletion. Backups, storage
+  snapshots and old device images may retain the private keys.
 
 ---
 
 ## 7. What is claimed
 
-- **Content** is protected by `SK`, which needs `DH1`, `DH2`, `DH3` and `ss`.
-  Someone who stores the pool today and breaks X25519 later still lacks `ss`.
-  Someone who breaks ML-KEM alone still lacks the three exchanges.
-- **Who wrote to whom** has the same protection: the first-contact header is
-  under `fc_key`, which needs `DH2`, `DH3` and `ss`, and established headers
-  are under keys that descend from `SK`.
-- **Forward secrecy of a first message.** After the generation is deleted, the
-  first message of a thread cannot be opened again, not with the seed and not
-  with the device. Before that, a stolen device opens the openers of the
-  generations it holds.
+- **Content.** The opening key schedule uses `DH1`, `DH2`, `DH3` and `ss`.
+  In the symbolic disclosure experiments the recorded body remains secret
+  after disclosure of either the classical secrets or the ML-KEM private
+  key. Disclosure of both exposes it.
+- **Header confidentiality.** The first-contact header key combines `DH2`,
+  `DH3` and `ss`. Established headers use keys from the routing chain.
+  The experiments protect a fresh secret field. They do not prove that an
+  observer cannot link a sender to a recipient.
+- **Forward secrecy of a first message.** A copied device can expose openers
+  for generations it still holds. Protection after deletion requires
+  effective erasure of the generation secrets, no prior leak and no other
+  readable copy of the message or its keys.
 - **Forward secrecy in a session.** Chain keys and tag chain keys are advanced
   and dropped. A session's state is random and cannot be computed again from
   the seed.
@@ -465,11 +467,11 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
   and open headers until a fresh PQ epoch takes effect. Control traffic
   adds records. An authenticated peer can infer that a device processed
   traffic even though replies say nothing about a human reading mail.
-- **The seed.** A stolen seed gives the identity key. That lets the thief
-  compute `DH2` for every opener ever sent to the device, which removes the
-  mask. What is left is a Kemeleon cell that looks random, so the thief still
-  cannot tell which records were openers, and cannot open them without the
-  deleted generation.
+- **The seed.** A stolen seed gives the identity key. This lets an observer
+  compute `DH2` and remove the mask from an opener. Hiding which records
+  were openers then depends on the encodings being indistinguishable from
+  random bytes and on the absence of identifying side information. Neither
+  condition has been proved.
 - **A device that is offline too long.** An opener sealed to a generation that
   was deleted before the device scanned it is lost, and the recipient cannot
   tell the sender so. The 6 week limit after `exp` is the longest a device can
@@ -503,11 +505,11 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
 
 1. No one-time prekeys and no last-resort key: one X25519 prekey and one
    ML-KEM key per generation, deleted together.
-2. `ss` and `DH3` also key an encrypted first-contact header. Signal has no
-   hidden header.
+2. ECX includes `ss` and `DH3` in a separate key for the encrypted
+   first-contact header.
 3. The ML-KEM ciphertext is Kemeleon-encoded and masked, and the sender's
-   ephemeral key is sent as an Elligator2 representative, so that an opener
-   looks like random bytes.
+   ephemeral key is sent as an Elligator2 representative. These encodings
+   aim to conceal the opening exchange.
 4. The transcript (`th1`, `th2`) binds the channel, the recipient's signed
    bundle, the sender's identity key, first ratchet key, handshake time and
    incarnation into `SK`.

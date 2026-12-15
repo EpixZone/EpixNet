@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn a_control_retry_cannot_escalate_work_spend_allowance_or_outlive_one_day() {
+    fn a_control_retry_obeys_the_current_budget_bucket_and_age_limit() {
         let mut rule = PoolRule::parse(&mail_rule())
             .unwrap()
             .bound_to(mail_xite())
@@ -554,6 +554,12 @@ mod tests {
         assert!(!may_retry(&rule, 20_480, 86_400_000, false));
         assert!(!may_retry(&rule, 20_480, 0, true));
         assert!(!may_retry(&rule, 40_960, 0, false));
+        // The queued size is still listed and within the cap, but no
+        // longer the smallest fitting bucket under the current rule.
+        rule.pad_buckets = vec![18_432, 20_480, 40_960];
+        assert!(!may_retry(&rule, 20_480, 0, false));
+        assert!(may_retry(&rule, 18_432, 0, false));
+        rule.pad_buckets = vec![20_480, 40_960];
         rule.pow_bits = 21;
         assert!(!may_retry(&rule, 20_480, 0, false));
         rule.pow_bits = 20;
