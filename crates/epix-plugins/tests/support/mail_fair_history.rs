@@ -1,10 +1,20 @@
 //! A source can retain mail larger than the hub's current record limits.
 use super::{Device, Hub, CONVERSATION, OLD_TIME};
 use epix_channel::ChannelDb;
+use epix_plugins::channel::{ChannelState, CHANNEL_CAP};
+use serde_json::json;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) async fn check(source: &Device, phone: &Device, hub: &Hub, source_home: &Path) {
+    // Capture a real historical copy before the relay can acknowledge it.
+    // The sync worker stages independently of the delivery lock.
+    source.wait_for_delivery().await;
+    let channel = source
+        .state
+        .capability::<ChannelState>(CHANNEL_CAP)
+        .unwrap();
+    let delivery = channel.delivery_lock.lock().await;
     let path = source_home
         .join("private/channels")
         .join(format!("{}.db", hub.address));
@@ -28,6 +38,24 @@ pub(super) async fn check(source: &Device, phone: &Device, hub: &Hub, source_hom
         .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(80);
+    loop {
+        let info = source.command("channelSessionInfo", json!([])).await;
+        let outbox = &info["identity"]["outbox"];
+        assert_eq!(outbox["pending_messages"], 0, "{info}");
+        if outbox["device_sync"] == 1 && outbox["queued"].as_u64().unwrap() >= 1 {
+            assert_eq!(info["outbox_pending"], outbox["queued"]);
+            assert_eq!(info["identity"]["outbox_pending"], outbox["queued"]);
+            let pending = source.command("channelOutbox", json!([])).await;
+            assert_eq!(pending["messages"], json!([]));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no linked-device copy staged: {info}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    drop(delivery);
     loop {
         source.relay(hub, &[phone]).await;
         let received = phone.messages().await;

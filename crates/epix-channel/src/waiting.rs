@@ -8,11 +8,11 @@
 //!   more about it until the user sends it again.
 //!
 //! A name is in at most one of the two for one message.
-use super::{db_err, ChannelDb};
+use super::{db_err, ChannelDb, MAIL_APP};
 use epix_core::Result;
+use epix_envelope::SENT_COPY_OUT;
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 /// An own message as it is stored, to seal it again for some of its names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,10 @@ pub struct StoredMessage {
 pub struct OutboxSummary {
     /// Sealed records no peer has stored yet.
     pub queued: i64,
+    /// Locally authored messages awaiting recipient delivery or keys, counted once.
+    pub pending_messages: i64,
+    /// Queued records carrying only copies for this identity's linked devices.
+    pub device_sync: i64,
     /// Own messages with a name they did not reach.
     pub failed: i64,
     /// Own messages that wait for a recipient's bundle.
@@ -44,6 +48,48 @@ pub struct OutboxSummary {
     /// When the next queued record is tried.
     pub next_attempt_ms: Option<i64>,
 }
+
+// Each transport chunk has its own leg dependencies. All chunks of one
+// send can share a msg_id, and sent-history copies can have no msg_id.
+// Classify by the actual legs before grouping by message. A mixed chunk
+// still carries recipient mail. Old non-JSON dependency keys have no legs.
+const DELIVERY: &str = "
+    WITH records AS (
+        SELECT o.outbox_id, o.msg_id,
+               MAX(instr(json_extract(d.dep_key,'$[2]'),?2) <> 1) AS recipient
+        FROM outbound o JOIN outbound_dependency d USING(outbox_id)
+        WHERE o.identity_id=?1 AND o.state='queued'
+          AND NOT EXISTS (SELECT 1 FROM outbound_control c WHERE c.outbox_id=o.outbox_id)
+          AND CASE WHEN json_valid(d.dep_key) THEN
+              json_array_length(d.dep_key)=4
+              AND json_extract(d.dep_key,'$[0]')='leg'
+              AND json_type(d.dep_key,'$[1]')='integer'
+              AND json_extract(d.dep_key,'$[1]')=o.identity_id
+              AND json_type(d.dep_key,'$[2]')='text'
+              AND json_type(d.dep_key,'$[3]')='text'
+          END
+        GROUP BY o.outbox_id
+    ),
+    pending AS (
+        SELECT m.msg_id, MAX(source.queued) AS queued
+        FROM (
+            SELECT msg_id, 1 AS queued FROM records WHERE recipient=1
+            UNION ALL
+            SELECT msg_id, 0 FROM waiting
+        ) source
+        JOIN msg m ON m.msg_id=source.msg_id
+        JOIN thread t ON t.thread_id=m.thread_id
+        WHERE m.identity_id=?1 AND m.dir='out' AND m.sign_h IS NULL
+          AND t.identity_id=?1 AND t.app=?3
+        GROUP BY m.msg_id
+    )";
+
+// Read the marks in the same SQLite snapshot as the page. A worker may
+// replace a wait with a delivery, or acknowledge the last record at any time.
+const MARKS: &str = "
+    p.queued,
+    (SELECT json_group_array(peer_xid ORDER BY peer_xid) FROM waiting WHERE msg_id=m.msg_id) AS waiting,
+    (SELECT json_group_array(peer_xid ORDER BY peer_xid) FROM unsent WHERE msg_id=m.msg_id) AS unsent";
 
 fn names_of(conn: &rusqlite::Connection, table: &str, msg_id: i64) -> Result<Vec<String>> {
     let mut stmt = conn
@@ -280,58 +326,129 @@ impl ChannelDb {
 
     /// Where the outbox of `identity_id` stands.
     pub fn outbox_summary(&self, identity_id: i64) -> Result<OutboxSummary> {
-        let (queued, error) = self.outbox_status(Some(identity_id))?;
-        let conn = self.db.conn()?;
-        let next_attempt_ms: Option<i64> = conn
-            .query_row(
-                "SELECT MIN(next_attempt_ms) FROM outbound WHERE identity_id IN (?1, 0)",
-                [identity_id],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        let marked = |table: &str| -> Result<i64> {
-            conn.query_row(
-                &format!(
-                    "SELECT COUNT(DISTINCT w.msg_id) FROM {table} w
-                     JOIN msg m ON m.msg_id=w.msg_id WHERE m.identity_id=?1"
-                ),
-                [identity_id],
-                |row| row.get(0),
-            )
+        // Acknowledgements and changes to marks may happen between reads.
+        // Keep raw transport status and all message counts in one snapshot.
+        let sql = format!(
+            "{DELIVERY}
+             SELECT COUNT(*), MIN(next_attempt_ms),
+                    (SELECT last_error FROM outbound
+                     WHERE identity_id IN (?1, 0) ORDER BY outbox_id LIMIT 1),
+                    (SELECT COUNT(*) FROM pending),
+                    (SELECT COUNT(*) FROM records WHERE recipient=0),
+                    (SELECT COUNT(DISTINCT u.msg_id) FROM unsent u
+                     JOIN msg m ON m.msg_id=u.msg_id WHERE m.identity_id=?1),
+                    (SELECT COUNT(DISTINCT w.msg_id) FROM waiting w
+                     JOIN msg m ON m.msg_id=w.msg_id WHERE m.identity_id=?1)
+             FROM outbound WHERE identity_id IN (?1, 0)"
+        );
+        self.db
+            .conn()?
+            .query_row(&sql, params![identity_id, SENT_COPY_OUT, MAIL_APP], |row| {
+                Ok(OutboxSummary {
+                    queued: row.get(0)?,
+                    next_attempt_ms: row.get(1)?,
+                    error: row.get(2)?,
+                    pending_messages: row.get(3)?,
+                    device_sync: row.get(4)?,
+                    failed: row.get(5)?,
+                    waiting_bundle: row.get(6)?,
+                })
+            })
             .map_err(db_err)
-        };
-        Ok(OutboxSummary {
-            queued,
-            failed: marked("unsent")?,
-            waiting_bundle: marked("waiting")?,
-            error,
-            next_attempt_ms,
-        })
     }
 
-    /// Add `unsent` and `waiting` (lists of names) to each message row that
-    /// has such marks. Rows without marks are left as they are.
-    pub(super) fn with_send_marks(&self, mut rows: Vec<Value>) -> Result<Vec<Value>> {
-        let conn = self.db.conn()?;
-        let mut marks: BTreeMap<(i64, &str), Vec<String>> = BTreeMap::new();
-        for table in ["unsent", "waiting"] {
-            for row in &rows {
-                let Some(msg_id) = row.get("msg_id").and_then(Value::as_i64) else {
-                    continue;
-                };
-                let names = names_of(&conn, table, msg_id)?;
-                if !names.is_empty() {
-                    marks.insert((msg_id, table), names);
-                }
-            }
-        }
-        for row in rows.iter_mut() {
-            let Some(msg_id) = row.get("msg_id").and_then(Value::as_i64) else {
+    /// Pending original mail, newest first. A waiting-only message has
+    /// `queued: false` even if its linked-device copies are in flight.
+    pub fn outbox_messages(&self, identity_id: i64, offset: i64, limit: i64) -> Result<Vec<Value>> {
+        self.sent_page(
+            identity_id,
+            Some(MAIL_APP),
+            offset.max(0),
+            limit.max(0),
+            true,
+        )
+    }
+
+    /// Sent mail across conversations, newest first, with the thread's
+    /// members and peer. The optional app filter scopes the caller's view.
+    pub fn sent_messages_in_app(
+        &self,
+        identity_id: i64,
+        app: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Value>> {
+        self.sent_page(identity_id, app, offset, limit, false)
+    }
+
+    fn sent_page(
+        &self,
+        identity_id: i64,
+        app: Option<&str>,
+        offset: i64,
+        limit: i64,
+        outbox_only: bool,
+    ) -> Result<Vec<Value>> {
+        let join = if outbox_only { "JOIN" } else { "LEFT JOIN" };
+        let sql = format!(
+            "{DELIVERY}
+             SELECT m.msg_id, m.conv_id, m.subject, m.body, m.sent_ms, m.enc,
+                    t.members, t.peer_xid, t.app, {MARKS}
+             FROM msg m JOIN thread t ON t.thread_id=m.thread_id
+             {join} pending p ON p.msg_id=m.msg_id
+             WHERE m.identity_id=?1 AND m.dir='out' AND (?4 IS NULL OR t.app=?4)
+             ORDER BY m.sent_ms DESC, m.msg_id DESC LIMIT ?5 OFFSET ?6"
+        );
+        let rows = self.db.query(
+            &sql,
+            &[
+                identity_id.into(),
+                SENT_COPY_OUT.into(),
+                MAIL_APP.into(),
+                app.into(),
+                limit.into(),
+                offset.into(),
+            ],
+        )?;
+        self.message_rows(rows, outbox_only)
+    }
+
+    /// Messages of a conversation, oldest first.
+    pub fn messages(&self, identity_id: i64, conv_id: &str) -> Result<Vec<Value>> {
+        let sql = format!(
+            "{DELIVERY}
+             SELECT m.msg_id, m.dir, m.sender_xid, m.subject, m.body, m.sent_ms,
+                    m.received_ms, m.read, m.enc, {MARKS}
+             FROM msg m LEFT JOIN pending p ON p.msg_id=m.msg_id
+             WHERE m.identity_id=?1 AND m.conv_id=?4 ORDER BY m.sent_ms ASC, m.msg_id ASC"
+        );
+        let rows = self.db.query(
+            &sql,
+            &[
+                identity_id.into(),
+                SENT_COPY_OUT.into(),
+                MAIL_APP.into(),
+                conv_id.into(),
+            ],
+        )?;
+        self.message_rows(rows, false)
+    }
+
+    fn message_rows(&self, rows: Vec<Value>, outbox_only: bool) -> Result<Vec<Value>> {
+        let mut rows = self.decrypt_rows(rows, &["subject", "body"])?;
+        for row in &mut rows {
+            let Some(obj) = row.as_object_mut() else {
                 continue;
             };
-            for table in ["unsent", "waiting"] {
-                if let Some(names) = marks.remove(&(msg_id, table)) {
-                    row[table] = Value::from(names);
+            let queued = obj.remove("queued").and_then(|v| v.as_i64()) == Some(1);
+            if outbox_only || queued {
+                obj.insert("queued".into(), Value::Bool(queued));
+            }
+            for key in ["waiting", "unsent"] {
+                if let Some(Value::String(names)) = obj.remove(key) {
+                    if names != "[]" {
+                        obj.insert(key.into(), serde_json::from_str(&names)?);
+                    }
                 }
             }
         }
@@ -343,9 +460,162 @@ impl ChannelDb {
 mod tests {
     use super::OutboxSummary;
     use crate::ChannelDb;
+    use rusqlite::params;
+    use serde_json::json;
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn queue(db: &ChannelDb, owner: i64, msg: i64, conv: &str) -> i64 {
+        let conn = db.db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO outbound(identity_id,msg_id,record_json,shard_path,created_ms,next_attempt_ms)
+             VALUES(?1,?2,'{}','pool/w0/00.json',10,20)",
+            params![owner, msg],
+        ).unwrap();
+        let row = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO outbound_dependency(outbox_id,dep_key) VALUES(?1,?2)",
+            params![row, json!(["leg", owner, conv, "device"]).to_string()],
+        )
+        .unwrap();
+        row
+    }
+
+    #[test]
+    fn outbox_pages_count_each_message_once_and_preserve_its_marks() {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).unwrap();
+        let db = ChannelDb::memory_encrypted(key).unwrap();
+        let id = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        let members = names(&["a.epix", "bob.epix", "carol.epix", "dora.epix", "eve.epix"]);
+        let send = |subject: &str, ms| {
+            db.insert_sent(id, "cv", None, &members, "a.epix", subject, "private", ms)
+                .unwrap()
+        };
+        let mixed = send("mixed", 10);
+        let waiting = send("waiting", 10);
+        let failed = send("failed", 20);
+        for msg in [mixed, failed] {
+            db.hold_for_bundle(msg, &names(&["carol.epix"]), 10)
+                .unwrap();
+            db.cancel_waiting(id, msg).unwrap();
+        }
+        db.hold_for_bundle(mixed, &names(&["eve.epix", "dora.epix"]), 10)
+            .unwrap();
+        db.hold_for_bundle(waiting, &names(&["bob.epix"]), 10)
+            .unwrap();
+        let record = queue(&db, id, mixed, "cv");
+        db.reschedule_outbound_error(record, 50, Some("offline"))
+            .unwrap();
+        let summary = db.outbox_summary(id).unwrap();
+        assert_eq!(
+            summary,
+            OutboxSummary {
+                queued: 1,
+                pending_messages: 2,
+                device_sync: 0,
+                failed: 2,
+                waiting_bundle: 2,
+                error: Some("offline".into()),
+                next_attempt_ms: Some(50),
+            }
+        );
+        // Equal timestamps break ties by descending message ID. The newer
+        // failed-only message belongs in Sent, outside both Outbox pages.
+        let first = db.outbox_messages(id, 0, 1).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["msg_id"], waiting);
+        assert_eq!(first[0]["queued"], false);
+        assert_eq!(first[0]["waiting"], json!(["bob.epix"]));
+        let second = db.outbox_messages(id, 1, 1).unwrap();
+        assert_eq!(second.len(), 1);
+        let row = &second[0];
+        assert_eq!(row["msg_id"], mixed);
+        assert_eq!(row["queued"], true);
+        assert_eq!(row["waiting"], json!(["dora.epix", "eve.epix"]));
+        assert_eq!(row["unsent"], json!(["carol.epix"]));
+        assert_eq!(row["subject"], "mixed");
+        assert_eq!(row["body"], "private");
+        assert_eq!(row["app"], "mail");
+        assert_eq!(row["members"], serde_json::to_string(&members).unwrap());
+        assert!(db.outbox_messages(id, 2, 1).unwrap().is_empty());
+        assert!(db.outbox_messages(id, 0, 0).unwrap().is_empty());
+        assert!(db.outbox_messages(id, 0, -1).unwrap().is_empty());
+        let sent = db.sent_messages_in_app(id, Some("mail"), 0, 10).unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(&sent[2], row);
+        assert_eq!(sent[0]["msg_id"], failed);
+        assert!(sent[1].get("queued").is_none());
+        assert_eq!(db.messages(id, "cv").unwrap()[0]["queued"], true);
+        db.ack_outbound(record).unwrap();
+        let row = &db.outbox_messages(id, 1, 1).unwrap()[0];
+        assert_eq!(row["queued"], false);
+        db.settle_waiting(mixed, &names(&["eve.epix", "dora.epix"]))
+            .unwrap();
+        assert_eq!(db.outbox_summary(id).unwrap().pending_messages, 1);
+        assert_eq!(db.outbox_messages(id, 0, 10).unwrap(), first);
+    }
+
+    #[test]
+    fn outbox_scopes_originals_and_ignores_controls_legacy_keys_and_deleted_mail() {
+        let db = ChannelDb::memory().unwrap();
+        let a = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        let z = db.upsert_identity("z.epix", "epix1z", 1, None).unwrap();
+        let own = db
+            .insert_sent(a, "cv", None, &[], "a.epix", "own", "", 10)
+            .unwrap();
+        let other = db
+            .insert_sent(z, "cv", None, &[], "z.epix", "other", "", 10)
+            .unwrap();
+        // Pre-v7 records still contribute to raw status for every identity.
+        let global = queue(&db, 0, own, "cv");
+        db.reschedule_outbound_error(global, 5, Some("retry"))
+            .unwrap();
+        let control = queue(&db, a, own, "cv");
+        let sync_control = queue(&db, a, own, &format!("{}cv", super::SENT_COPY_OUT));
+        let legacy = queue(&db, a, own, "cv");
+        {
+            let conn = db.db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO outbound_control(outbox_id) VALUES(?1),(?2)",
+                params![control, sync_control],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE outbound_dependency SET dep_key='legacy-global' WHERE outbox_id IN (?1,?2)",
+                [legacy, global],
+            )
+            .unwrap();
+        }
+        queue(&db, z, other, "cv");
+        queue(&db, a, other, "cv");
+        queue(&db, z, own, "cv");
+        let summary = db.outbox_summary(a).unwrap();
+        assert_eq!(
+            (
+                summary.queued,
+                summary.pending_messages,
+                summary.device_sync
+            ),
+            (5, 0, 0)
+        );
+        assert_eq!(summary.next_attempt_ms, Some(5));
+        assert_eq!(summary.error.as_deref(), Some("retry"));
+        assert_eq!(
+            (summary.queued, summary.error),
+            db.outbox_status(Some(a)).unwrap()
+        );
+        assert!(db.outbox_messages(a, 0, 10).unwrap().is_empty());
+        let items = db.outbox_messages(z, 0, 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["msg_id"], other);
+        assert_eq!(db.outbox_summary(z).unwrap().pending_messages, 1);
+        db.delete_conversation(z, "cv").unwrap();
+        assert!(db.outbox_messages(z, 0, 10).unwrap().is_empty());
+        assert_eq!(db.outbox_summary(z).unwrap().queued, 3);
+        assert_eq!(db.outbox_summary(z).unwrap().pending_messages, 0);
     }
 
     /// A message waits for the names it could not be sealed to, the user can
@@ -418,6 +688,7 @@ mod tests {
         assert_eq!(
             d.outbox_summary(idn).unwrap(),
             OutboxSummary {
+                pending_messages: 1,
                 waiting_bundle: 1,
                 ..OutboxSummary::default()
             }

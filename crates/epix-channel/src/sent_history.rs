@@ -405,7 +405,18 @@ mod tests {
             },
             sent: None,
         };
-        let mut chunks = [make_chunk("bob-phone", false), make_chunk("phone", true)];
+        let mut chunks = [
+            make_chunk("bob-phone", false),
+            make_chunk("phone", true),
+            make_chunk("bob-tablet", false),
+        ];
+        // A mixed recipient/copy chunk and a copy-only chunk with two devices.
+        chunks[2]
+            .sessions
+            .extend(make_chunk("tablet", true).sessions);
+        chunks[1]
+            .sessions
+            .extend(make_chunk("desktop", true).sessions);
         chunks[0].sent = Some(OutboundMessage {
             identity_id: id,
             conv_id: "conversation".into(),
@@ -436,7 +447,44 @@ mod tests {
         assert!(db.pending_outbound(10).unwrap().is_empty());
         assert!(db.messages(id, "conversation").unwrap().is_empty());
         db.db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
-        db.commit_outbound_batch(&chunks).unwrap();
+        let batch = db.commit_outbound_batch(&chunks).unwrap();
+        let msg = batch[0].1;
+        for (outbox_id, _) in &batch {
+            assert_eq!(db.outbound_message(*outbox_id).unwrap(), Some(msg));
+        }
+        let summary = db.outbox_summary(id).unwrap();
+        assert_eq!(
+            (
+                summary.queued,
+                summary.pending_messages,
+                summary.device_sync
+            ),
+            (3, 1, 1)
+        );
+        let pending = db.outbox_messages(id, 0, 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["msg_id"], msg);
+        assert_eq!(pending[0]["queued"], true);
+        db.ack_outbound(batch[0].0).unwrap();
+        assert_eq!(db.outbox_messages(id, 0, 10).unwrap(), pending);
+        db.ack_outbound(batch[2].0).unwrap();
+        assert!(db.outbox_messages(id, 0, 10).unwrap().is_empty());
+        assert!(db.messages(id, "conversation").unwrap()[0]
+            .get("queued")
+            .is_none());
+        let (history, _) = db
+            .commit_outbound(&make_chunk("history-only", true))
+            .unwrap();
+        assert_eq!(db.outbound_message(history).unwrap(), None);
+        let summary = db.outbox_summary(id).unwrap();
+        assert_eq!(
+            (
+                summary.queued,
+                summary.pending_messages,
+                summary.device_sync
+            ),
+            (2, 0, 2)
+        );
         let page = db.next_sent_history(id, "phone", 5).unwrap();
         assert_eq!(page.iter().map(|r| r.msg_id).collect::<Vec<_>>(), [earlier]);
         assert_eq!(

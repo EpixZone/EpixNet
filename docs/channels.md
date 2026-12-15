@@ -244,7 +244,7 @@ acknowledgement only confirms delivery to a pool peer.
 
 | state | meaning | what the page shows |
 |---|---|---|
-| queued | A record is sealed and the node is waiting for a peer to confirm storage. It retries failed offers after 10 seconds | "waiting to go out" |
+| queued | A record is sealed and the node is waiting for a peer to confirm storage. It retries failed offers after 10 seconds | "Queued" in Outbox |
 | sent | One other node stored the record | nothing more |
 | waiting | No device of the name can be opened to now: each has keys that expired, or keys in conflict with the ones this node pinned. Nothing is sealed for the name. The node retries when a bundle arrives and once a minute while it waits | "Waiting for <name>", with "Stop waiting" |
 | not sent | A record that starts a conversation was still queued when the keys it was sealed to expired. The recipient may have deleted them, so the record is never published. Or the user stopped a wait | "Not sent to <name>", with "Send again" |
@@ -257,11 +257,18 @@ acknowledgement only confirms delivery to a pool peer.
   not sent to, and seals it at once for the ones that can be written to.
   `channelWaitingCancel([msg_id])` stops a wait. Both act only on a message of
   the identity the page acts as.
-- `channelConversation` and `channelSent` give each such message a `waiting`
-  and an `unsent` list of names. `channelSessionInfo` has
-  `identity.outbox = {queued, parked, failed, waiting_bundle, error,
-  next_attempt_ms}`: `queued` counts records, `failed` and `waiting_bundle`
-  count messages, `parked` is always 0 in this release.
+- `channelOutbox([{offset, limit}])` lists the current identity's pending
+  messages newest first, with the same fields as `channelSent`. The default
+  page size is 50 and the maximum is 100. A queued message that also waits
+  for keys appears once. Messages with only failed recipients stay in Sent.
+- `channelConversation`, `channelSent` and `channelOutbox` include a
+  `queued` flag for pending recipient records and lists of `waiting` and
+  `unsent` names when applicable.
+- In `channelSessionInfo`, use `identity.outbox.pending_messages` for the
+  Outbox badge. `device_sync` counts separate records for linked devices.
+  The legacy `queued` and `outbox_pending` totals include all records,
+  including sync copies and automatic key updates. `failed` and
+  `waiting_bundle` count messages and can overlap. `parked` is always 0.
 - The node pushes `channelEvent {type: "outbox"}` to Mail's pages when one of
   these states changed without a call from the page.
 - A wait has no time limit. A name that never publishes usable keys again
