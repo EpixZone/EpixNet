@@ -271,10 +271,11 @@ works even if the pool week or the prekey has since been removed. Each
 channel holds up to 256 such messages or 16 MiB, whichever comes first,
 for up to 30 days. An expired or evicted message can be lost.
 
-A first scan of 100,000 records takes about 5 minutes of one desktop core,
-and a later scan of the same records about 20 seconds
-(`docs/scan-benchmark.md`). A scan keeps one shard file in memory, not the
-pool.
+A scan holds one shard file in memory at a time. Each later pass checks
+the eight tags together in one database query and uses the stored marks
+to skip first-contact probes it has already completed. The desktop target
+for a first scan of 100,000 records is six minutes on one core. See the
+[benchmark measurements](scan-benchmark.md#measured).
 
 ## How long a node keeps the pool
 

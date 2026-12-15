@@ -96,10 +96,21 @@ disk:
 | `next`, second scan with the same index, four generations | 0.3 |
 | `next-model`, cold | 4.7 |
 
-The desktop limit of the gate is 6 minutes. Peak memory of the `next` scan was
-26 MB. Before the marks of a shard were written in one transaction, the same
-cold scan took 8.8 minutes: every mark was its own write to disk. The phone
-run is still open.
+These figures extrapolate from 10,000 records. Peak memory of the `next`
+scan was 26 MB. Before the marks of a shard were written in one transaction,
+the estimated cold scan time was 8.8 minutes.
+
+On the same machine with Rust builds in progress, a full scan of 100,000
+records in 624 shards took 538.3 seconds before the tag lookup change. The
+scanner shared a physical core with other work. It exceeded the desktop
+limit of 360 seconds. Peak memory was 27 MB.
+
+To compare rescans, the two versions ran against the same 100,000 records
+and the same index, with four generations. The original scanner took 35.4
+and 60.8 seconds. Checking eight tags together in one indexed query took
+26.6 and 26.1 seconds. The runs alternated in the order original, batched,
+batched, original. All four reused 100,000 marks. CPU load varied during
+these measurements. The phone run is still open.
 
 ## What it does not measure
 
