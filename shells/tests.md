@@ -225,3 +225,23 @@ with the app PID. The wallet must use an extension child process. Logcat should
 show `GeckoView:AndroidPermission` when Android permission is needed, followed
 by `GeckoView:MediaPermission` for the wallet page. Device enumeration and a
 rendered preview alone do not establish that QR decoding or import succeeded.
+
+### Dense wallet transfer QR codes (#818)
+
+Use the same desktop export and camera position to compare builds. For a local
+wallet change, set `EPIX_WALLET_DIST` to the absolute path of the wallet's
+`apps/extension/build/firefox` directory when building Android. Check that the
+APK contains that build. The default build uses `shells/wallet-ext.rev`.
+
+1. Show a transfer from a disposable 24-word wallet on a desktop display.
+   Keep the white border visible. Start with the QR centered, occupying about a
+   quarter of the camera frame's shorter side. Hold it still and straight on.
+   A virtual scene with a fixed poster and camera position works for this test.
+2. Check that the scanner advances to **Transfer password** and releases the
+   camera. Use **Scan again** and repeat with a larger code and a slight tilt.
+3. Start with an empty view, rotate the phone, then bring the code into the
+   newly visible part of the frame. Repeat after briefly blurring the image.
+   The scanner should read the code as it sharpens without reopening the camera.
+4. Check optical focus on a phone as well. The emulator can reproduce sampling
+   and framing errors but has no moving lens. Finish the import and compare
+   public addresses as described above. Keep recovery data out of test logs.
