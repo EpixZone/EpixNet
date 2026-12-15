@@ -591,23 +591,64 @@ impl ChannelDb {
     /// Open (creating if needed) the file-backed index, plaintext at rest.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref();
-        prepare_channel_db_path(path)?;
-        let db = Database::open(path)?;
-        harden_channel_db_files(path)?;
-        let opened = Self::open_inner(db, None)?;
-        harden_channel_db_files(path)?;
-        Ok(opened)
+        Self::initialize_file(path, Self::prepare_file(path)?, None)
     }
 
     /// Open the file-backed index with at-rest encryption under `key`.
     pub fn open_encrypted(path: impl AsRef<std::path::Path>, key: [u8; 32]) -> Result<Self> {
         let path = path.as_ref();
+        Self::initialize_file(path, Self::prepare_file(path)?, Some(key))
+    }
+
+    fn prepare_file(path: &std::path::Path) -> Result<Database> {
         prepare_channel_db_path(path)?;
         let db = Database::open(path)?;
         harden_channel_db_files(path)?;
-        let opened = Self::open_inner(db, Some(key))?;
+        Ok(db)
+    }
+
+    fn initialize_file(path: &std::path::Path, db: Database, key: Option<[u8; 32]>) -> Result<Self> {
+        let opened = Self::open_inner(db, key)?;
         harden_channel_db_files(path)?;
         Ok(opened)
+    }
+
+    /// Open the node's channel index and reconcile the identity ledger.
+    /// Returns whether a lost index required a new device incarnation.
+    pub fn open_tracked(
+        path: &std::path::Path,
+        key: Option<[u8; 32]>,
+        identities: &crate::IdentityDb,
+        channel: &str,
+        now_ms: i64,
+    ) -> Result<(Self, bool)> {
+        // Record a missing file before creating it, even across a crash.
+        let existed = path.try_exists()?;
+        let mut lost = !existed && identities.begin_channel_file(channel, now_ms)?;
+        let db = Self::prepare_file(path)?;
+        // A delayed SQLite open can leave a valid but empty replacement.
+        // Inspect the actual database before creating any missing tables.
+        let initialized = existed
+            && db
+                .conn()?
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db_err)?;
+        if existed && !initialized {
+            lost = identities.begin_channel_file(channel, now_ms)?;
+        }
+        let opened = Self::initialize_file(path, db, key)?;
+        if initialized {
+            // Only an intact index can tell which claimed sessions were stored.
+            identities.settle_claimed_openers(channel, |opener| {
+                opened.is_processed(&opener.record_id, opener.identity_id)
+            })?;
+            identities.note_channel_file(channel, now_ms)?;
+        }
+        Ok((opened, lost))
     }
 
     /// An in-memory index (tests, and nodes with no data dir).
@@ -3556,6 +3597,29 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_sqlite_replacement_starts_a_new_incarnation_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel.db");
+        let identities = crate::IdentityDb::memory().unwrap();
+        let id = identities
+            .upsert_identity("alice.epix", "epix1alice", 0, None)
+            .unwrap();
+        let open = || ChannelDb::open_tracked(&path, None, &identities, "chat", 1).unwrap();
+        assert!(!open().1);
+        let inst = [1u8; 16];
+        identities.set_inst(id, &inst).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Recreate just the SQLite header, as an old pool worker could do.
+        drop(Database::open(&path).unwrap());
+        assert!(path.metadata().unwrap().len() > 0);
+        assert!(open().1);
+        let next = identities.inst(id).unwrap().unwrap();
+        assert_ne!(inst, next);
+        assert!(!open().1);
+        assert_eq!(identities.inst(id).unwrap(), Some(next));
+    }
 
     /// A session as these tests make one: in one call, with a role.
     struct NewSession<'a> {

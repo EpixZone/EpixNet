@@ -162,8 +162,18 @@ impl Database {
     /// Open (creating if needed) a file-backed database.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mgr = SqliteConnectionManager::file(path);
-        Self::from_manager(mgr, 8, None, journal_mode(path))
+        Self::from_manager(Self::file_manager(path)?, 8, None, journal_mode(path))
+    }
+
+    // Only an explicit open may create the file. A pool worker can outlive
+    // its last caller and must never recreate a removed database.
+    fn file_manager(path: &std::path::Path) -> Result<SqliteConnectionManager> {
+        use rusqlite::OpenFlags;
+        if !path.try_exists()? {
+            rusqlite::Connection::open(path).map_err(|e| Error::Db(e.to_string()))?;
+        }
+        let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
+        Ok(SqliteConnectionManager::file(path).with_flags(flags))
     }
 
     /// A private in-memory database (pool size 1 so the single connection - and
@@ -175,7 +185,7 @@ impl Database {
     pub(crate) fn open_derived(lease: Arc<cache::CacheLease>) -> Result<Self> {
         let journal = journal_mode(lease.path());
         Self::from_manager(
-            SqliteConnectionManager::file(lease.path()),
+            Self::file_manager(lease.path())?,
             8,
             Some(lease),
             journal,
@@ -206,11 +216,13 @@ impl Database {
         };
         let pool = Pool::builder()
             .max_size(max_size)
-            // Let the first connection set the journal mode on a new file
-            // before other connections try to acquire the same SQLite lock.
-            .min_idle(Some(1))
+            // A positive idle minimum starts a background replacement even
+            // on the first checkout. Grow only when a caller needs a handle.
+            .min_idle(Some(0))
             .build(mgr)
             .map_err(|e| Error::Db(e.to_string()))?;
+        // Initialize the journal and surface open errors before returning.
+        drop(pool.get().map_err(|e| Error::Db(e.to_string()))?);
         Ok(Self { pool, lease })
     }
 
@@ -520,6 +532,21 @@ mod tests {
     fn journal_of(conn: &rusqlite::Connection) -> String {
         conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn a_late_pool_connection_cannot_recreate_a_removed_database() {
+        use r2d2::ManageConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("removed.db");
+        let manager = Database::file_manager(&path).unwrap();
+        drop(manager.connect().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(manager.connect().is_err());
+        assert!(!path.exists());
+        // A new, explicit open can still create a replacement.
+        drop(Database::open(&path).unwrap());
+        assert!(path.is_file());
     }
 
     #[test]

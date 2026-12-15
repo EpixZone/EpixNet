@@ -1830,8 +1830,8 @@ async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, scan: Scan
     ms.index_retry.notify_one();
 }
 
-/// Choose the channel engine: the real X3DH + Double Ratchet engine by default;
-/// the INSECURE test engine only when explicitly opted into for development.
+/// The node always uses the hybrid X25519 and ML-KEM-1024 handshake
+/// followed by the Double Ratchet.
 fn build_engine() -> Arc<dyn Engine> {
     Arc::new(epix_pairwise_engine::PairwiseEngine)
 }
@@ -1871,40 +1871,18 @@ async fn open_db(
         None => IdentityDb::open(&identity_path),
     }
     .map_err(|e| format!("could not open {}: {e}", identity_path.display()))?;
-    // A file that is not there is created below. `identity.db` hears of it
-    // first: a second file for one channel means the first was lost with its
-    // sessions, and the device starts a new incarnation.
-    let existed = channel_path.exists();
-    if !existed {
-        let lost = identity_db
-            .begin_channel_file(channel, now_ms())
-            .map_err(|e| format!("could not record the new file of {channel}: {e}"))?;
-        if lost {
-            state
-                .log(
-                    "WARNING",
-                    format!(
-                        "channels: the private file of {channel} is gone, with its conversations. \
-                         This computer publishes new keys, and mail sent to it before they arrive is lost"
-                    ),
-                )
-                .await;
-        }
-    }
-    let db = match key {
-        Some(k) => ChannelDb::open_encrypted(&channel_path, k),
-        None => ChannelDb::open(&channel_path),
-    }
-    .map_err(|e| format!("could not open {}: {e}", channel_path.display()))?;
-    if existed {
-        // A crash can leave an opener claimed. The processed mark of its
-        // record says whether its session was stored.
-        identity_db
-            .settle_claimed_openers(channel, |opener| {
-                db.is_processed(&opener.record_id, opener.identity_id)
-            })
-            .and_then(|()| identity_db.note_channel_file(channel, now_ms()))
-            .map_err(|e| format!("could not settle the openers of {channel}: {e}"))?;
+    let (db, lost) = ChannelDb::open_tracked(&channel_path, key, &identity_db, channel, now_ms())
+        .map_err(|e| format!("could not open {}: {e}", channel_path.display()))?;
+    if lost {
+        state
+            .log(
+                "WARNING",
+                format!(
+                    "channels: the private file of {channel} is gone, with its conversations. \
+                     This computer publishes new keys, and mail sent to it before they arrive is lost"
+                ),
+            )
+            .await;
     }
     // Revocations belong to the identities. An existing file hands over what
     // it learned and a new file starts with a copy, so both hold every
