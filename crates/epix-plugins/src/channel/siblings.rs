@@ -31,7 +31,7 @@ pub(crate) const NUDGES: u32 = 3;
 /// The wait before the first of them, and the unit the later waits grow by.
 /// A publish reaches the peers of the directory within seconds, so a sibling
 /// bundle that is still old after this long is not on its way.
-pub(crate) const NUDGE_AFTER_MS: i64 = 3 * 60 * 1000;
+pub(crate) const NUDGE_AFTER_MS: i64 = 15 * 1000;
 
 /// The bundle files in one name's folder that belong to another device and
 /// that no sender can use in `week`: of a version this build does not read,
@@ -106,6 +106,18 @@ impl Nudge {
     pub(crate) fn attempts(&self) -> u32 {
         self.attempts
     }
+}
+
+/// Wake at the earliest scheduled repair. Rounding every device's jitter
+/// to the 30-second setup tick can make simultaneous publishers tie again.
+/// Ignore stale deadlines of disabled or held identities.
+pub(crate) fn next_repair(ms: &ChannelState, now_ms: i64) -> Option<std::time::Duration> {
+    let nudges = ms.sibling_nudges.lock().ok()?;
+    nudges
+        .values()
+        .filter(|nudge| nudge.attempts < NUDGES && nudge.next_ms > now_ms)
+        .map(|nudge| std::time::Duration::from_millis((nudge.next_ms - now_ms) as u64))
+        .min()
 }
 
 /// The bundle files of the folder `data/users/<dir>/`, as this node holds
@@ -245,6 +257,24 @@ mod tests {
             ("data-x.json".to_string(), b"not json".to_vec()),
         ];
         assert_eq!(find(week, &noise), "");
+    }
+
+    #[test]
+    fn setup_honours_the_earliest_jittered_repair_deadline() {
+        let ms = ChannelState::for_test(
+            Arc::new(epix_channel::ChannelDb::memory().unwrap()),
+            Arc::new(PairwiseEngine),
+            "lab".into(),
+        );
+        let now = 100_000;
+        let mut nudge = Nudge::default();
+        assert!(!nudge.due("old", now, 1234));
+        let mut later = Nudge::default();
+        assert!(!later.due("other", now, 5000));
+        ms.sibling_nudges.lock().unwrap().extend([(1, nudge), (2, later)]);
+        let wait = next_repair(&ms, now).unwrap();
+        assert_eq!(wait.as_millis(), 16_234);
+        assert!(next_repair(&ms, now + 30_000).is_none());
     }
 
     #[test]

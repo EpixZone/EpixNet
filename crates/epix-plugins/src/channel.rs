@@ -961,8 +961,7 @@ struct PublishedBundleSources<'a> {
     sessions_by_name: &'a SessionPeerMap,
 }
 
-/// Every user's published key bundles on `xites` (the hub, or the hub plus the
-/// legacy pools for the inbound anti-spoof union), classified against the chain.
+/// Published device bundles from the directory, classified against the chain.
 async fn load_published_bundles(
     state: &Arc<AppState>,
     xites: &[String],
@@ -1349,6 +1348,7 @@ fn indexed_event(
 struct IndexProgress {
     new_session: bool,
     deferred_sent_copy: bool,
+    pending_errors: Vec<String>,
 }
 
 impl IndexProgress {
@@ -1375,10 +1375,15 @@ impl ScannedRecord {
     }
 }
 
-/// What an indexing pass reads: records that just arrived, or the whole
-/// retained pool, one shard file at a time.
-enum Scan {
+/// The inputs that can be checked against a single directory snapshot.
+enum IndexBatch {
     Records(Vec<Value>),
+    PendingOpeners,
+}
+
+/// A full scan reads the retained pool one shard file at a time.
+enum Scan {
+    Batch(IndexBatch),
     Pool,
 }
 
@@ -1403,7 +1408,7 @@ fn process_batch_blocking(
     engine: &dyn Engine,
     identities: &[epix_envelope::LocalIdentity],
     channel: &str,
-    records: &[Value],
+    batch: &IndexBatch,
     now: i64,
     bundles: &PublishedBundles,
     meta: &std::collections::HashMap<i64, (String, String)>,
@@ -1434,16 +1439,26 @@ fn process_batch_blocking(
             }
         },
     };
-    let outcomes =
-        epix_envelope::scan_batch(db, identity_db, engine, identities, records, &ctx, || {
-            send_lock.blocking_lock()
-        })
-        .map_err(|error| error.to_string())?;
+    let (outcomes, pending_errors) = match batch {
+        IndexBatch::Records(records) => {
+            epix_envelope::scan_batch(db, identity_db, engine, identities, records, &ctx, || {
+                send_lock.blocking_lock()
+            })
+            .map(|outcomes| (outcomes, Vec::new()))
+        }
+        IndexBatch::PendingOpeners => {
+            let _guard = send_lock.blocking_lock();
+            epix_envelope::retry_pending_openers(db, engine, identities, &ctx)
+        }
+    }
+    .map_err(|error| error.to_string())?;
     let mut events: Vec<Value> = Vec::new();
-    let mut progress = IndexProgress::default();
+    let mut progress = IndexProgress { pending_errors, ..Default::default() };
     for outcome in outcomes {
         if matches!(outcome, ProcessOutcome::DeferredSentCopy) {
-            progress.deferred_sent_copy = true;
+            // A staged copy has its own retry. Only an unprocessed pool
+            // record needs to keep the retained-shard retry loop running.
+            progress.deferred_sent_copy = matches!(batch, IndexBatch::Records(_));
         } else if let Some(ev) = indexed_event(outcome, &mut progress.new_session, meta) {
             events.push(ev);
         }
@@ -1516,9 +1531,19 @@ async fn index_context(
 async fn index_batch(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
-    records: Vec<Value>,
+    batch: IndexBatch,
 ) -> Result<IndexProgress, String> {
-    if records.is_empty() {
+    let has_work = match &batch {
+        IndexBatch::Records(records) => !records.is_empty(),
+        IndexBatch::PendingOpeners => {
+            let db = ms.db.clone();
+            tokio::task::spawn_blocking(move || db.prune_and_check_pending(now_ms()))
+                .await
+                .map_err(|e| format!("pending mail cleanup task failed: {e}"))?
+                .map_err(|e| e.to_string())?
+        }
+    };
+    if !has_work {
         return Ok(IndexProgress::default());
     }
     // Read after the records were: see `index_with`.
@@ -1529,7 +1554,7 @@ async fn index_batch(
     let Some(context) = index_context(state, ms).await? else {
         return Ok(IndexProgress::default());
     };
-    index_with(state, ms, &context, identities, records).await
+    index_with(state, ms, &context, identities, batch).await
 }
 
 /// Index the whole retained pool, one shard file at a time, so that a pass
@@ -1561,7 +1586,8 @@ async fn index_pool(
         let Some(context) = &context else {
             return Ok(total);
         };
-        total.add(&index_with(state, ms, context, identities, records).await?);
+        let batch = IndexBatch::Records(records);
+        total.add(&index_with(state, ms, context, identities, batch).await?);
     }
     Ok(total)
 }
@@ -1572,7 +1598,7 @@ async fn index_scan(
     scan: Scan,
 ) -> Result<IndexProgress, String> {
     match scan {
-        Scan::Records(records) => index_batch(state, ms, records).await,
+        Scan::Batch(batch) => index_batch(state, ms, batch).await,
         Scan::Pool => index_pool(state, ms, None).await,
     }
 }
@@ -1589,7 +1615,7 @@ async fn index_with(
     ms: &Arc<ChannelState>,
     context: &Arc<IndexContext>,
     identities: LocalIdentities,
-    records: Vec<Value>,
+    batch: IndexBatch,
 ) -> Result<IndexProgress, String> {
     let now = now_ms();
     let (events, progress) = {
@@ -1601,7 +1627,7 @@ async fn index_with(
                 ms.engine.as_ref(),
                 &identities.keys,
                 &context.channel,
-                &records,
+                &batch,
                 now,
                 &context.bundles,
                 &identities.meta,
@@ -1611,6 +1637,12 @@ async fn index_with(
         .await
         .map_err(|error| format!("channel index task failed: {error}"))??
     };
+    if let Some(error) = progress.pending_errors.first() {
+        let count = progress.pending_errors.len();
+        state
+            .log("WARN", format!("channels: {count} pending opener(s) failed, retrying: {error}"))
+            .await;
+    }
     for ev in events {
         deliver_channel_event(state, ev).await;
     }
@@ -2258,24 +2290,74 @@ pub async fn acknowledge_mobile_mail(state: &AppState, through: u64) {
     }
 }
 
+/// File notifications are hints. The next pass reads and verifies the actual
+/// directory files and checks the devices against the chain as usual.
+fn bundle_arrived(event: &epix_ui::state::UiEvent, directory: &str) -> bool {
+    if event.target.as_deref() != Some(directory) {
+        return false;
+    }
+    let Ok(message) = serde_json::from_str::<Value>(&event.payload) else {
+        return false;
+    };
+    let change = &message["params"]["event"];
+    message["cmd"] == "setSiteInfo"
+        && change[0] == "file_done"
+        && change[1].as_str().and_then(bundle_path_parts).is_some()
+}
+
 async fn run_channel_indexer(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     mut rx: tokio::sync::broadcast::Receiver<epix_ui::pool::PoolDelta>,
     mut barriers: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
 ) {
+    // Recheck at boot and after a batch of bundle arrivals. The periodic
+    // tick also covers missed notifications and changes in chain finality.
+    let mut changes = state.subscribe_events();
+    let mut bundles_changed = false;
+    let mut earliest_bundle_retry = tokio::time::Instant::now();
+    let mut retry = tokio::time::interval(std::time::Duration::from_secs(60));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let event = tokio::select! {
             biased;
+            _ = retry.tick() => {
+                let prompted = std::mem::take(&mut bundles_changed);
+                if prompted {
+                    // The outbox worker checks this timestamp before retrying
+                    // messages that waited for a recipient's keys.
+                    ms.waiting_retry_ms.store(0, std::sync::atomic::Ordering::Release);
+                }
+                index_records(state, ms, Scan::Batch(IndexBatch::PendingOpeners)).await;
+                if prompted {
+                    // Checking a sender can require a full directory refresh.
+                    // Bound that work even during continuous unrelated sync.
+                    earliest_bundle_retry = tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(15);
+                }
+                continue;
+            }
             event = rx.recv() => event,
             Some(reply) = barriers.recv() => {
+                // A mobile wake can end before the coalesced retry fires.
+                // Check any keys that arrived in this sync before acknowledging.
+                index_records(state, ms, Scan::Batch(IndexBatch::PendingOpeners)).await;
                 let _ = reply.send(());
+                continue;
+            }
+            Ok(change) = changes.recv() => {
+                if !bundles_changed && bundle_arrived(&change, &ms.directory) {
+                    bundles_changed = true;
+                    let batch = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                    retry.reset_at(batch.max(earliest_bundle_retry));
+                }
                 continue;
             }
         };
         match event {
             Ok(delta) if delta.address == ms.xite => {
-                index_records(state, ms, Scan::Records(delta.records.as_ref().clone())).await;
+                let batch = IndexBatch::Records(delta.records.as_ref().clone());
+                index_records(state, ms, Scan::Batch(batch)).await;
             }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -4078,7 +4160,7 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
     let sender = validated_local_sender(&s.state, &ms, ctx).await?;
     let conv = request.conv_hint.unwrap_or_else(epix_envelope::new_conv_id);
     let members = channel_conversation_members(&request.recipients, &sender.xid);
-    // Destinations come from the hub only: that is where every send lands.
+    // The directory holds the device bundles. The sealed record goes to Mail.
     let published =
         load_published_bundles(&s.state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await?;
     let destinations = resolve_destinations(&ms, &request, &sender, &published).await?;
@@ -5094,6 +5176,30 @@ mod mail_seam_tests {
 
 #[cfg(test)]
 mod client_xite_tests {
+    #[tokio::test]
+    async fn only_completed_directory_bundles_wake_waiting_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = epix_ui::state::AppState::new("test");
+        for site in ["directory", "other"] {
+            let entry = epix_ui::state::XiteEntry {
+                storage: epix_xite::XiteStorage::new(dir.path().join(site)),
+                content: None,
+            };
+            state.add_xite(site, entry).await;
+        }
+        let mut events = state.subscribe_events();
+        for (site, path, expected) in [
+            ("directory", "data/users/bob.epix/data.json", true),
+            ("directory", "data/users/bob.epix/data-epix1second.json", true),
+            ("directory", "data/users/bob.epix/content.json", false),
+            ("other", "data/users/bob.epix/data.json", false),
+        ] {
+            state.push_xite_info_file_done(site, path, None).await;
+            let event = events.try_recv().unwrap();
+            assert_eq!(super::bundle_arrived(&event, "directory"), expected);
+        }
+    }
+
     /// A channel event goes to Epix Mail's pages and to no other xite, with
     /// the app name the Mail page checks for.
     #[tokio::test]
@@ -5456,14 +5562,14 @@ mod hardening_tests {
             "victim.epix",
             &[(victim_prekey, victim_exp)],
         )];
-        let run = |bundles: &PublishedBundles| {
+        let run = |bundles: &PublishedBundles, batch: &super::IndexBatch| {
             process_batch_blocking(
                 &victim_db,
                 &victim_identity_db,
                 &engine,
                 &identities,
                 &channel,
-                std::slice::from_ref(&record),
+                batch,
                 now + 1000,
                 bundles,
                 &Default::default(),
@@ -5471,8 +5577,9 @@ mod hardening_tests {
             )
             .unwrap()
         };
+        let records = super::IndexBatch::Records(vec![record]);
         for pass in 0..3 {
-            let (events, progress) = run(&bundles);
+            let (events, progress) = run(&bundles, &records);
             assert!(events.is_empty(), "pass {pass}: the forgery was indexed");
             assert!(
                 !progress.deferred_sent_copy,
@@ -5483,10 +5590,25 @@ mod hardening_tests {
         // The control: the same record does reach the sent-copy rule. Once
         // the attacker's key is published under the victim's name (a sibling
         // whose chain status is still unknown), the record waits for it.
+        assert!(victim_db.has_pending_openers().unwrap());
+        let sibling_ik = hex::encode(engine.bundle_info(&attacker_bundle).unwrap().ik);
         bundles.active.insert("victim.epix".into(), vec![victim_bundle, attacker_bundle]);
-        let (events, progress) = run(&bundles);
+        let pending = super::IndexBatch::PendingOpeners;
+        let (events, progress) = run(&bundles, &pending);
         assert!(events.is_empty());
-        assert!(progress.deferred_sent_copy, "the slot opens and is held for the sibling check");
+        assert!(!progress.deferred_sent_copy);
+        assert!(victim_db.has_pending_openers().unwrap());
+
+        // Once both devices are confirmed, the staged copy reaches the page
+        // exactly once, even if the original pool week has disappeared.
+        bundles.confirmed_keys.insert(("victim.epix".into(), sibling_ik));
+        let (events, progress) = run(&bundles, &pending);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "sent_copy");
+        assert!(progress.new_session);
+        assert!(!victim_db.has_pending_openers().unwrap());
+        assert!(run(&bundles, &pending).0.is_empty());
+        assert!(run(&bundles, &records).0.is_empty());
     }
 
     /// Only Epix Mail has a channel in this release, so only its pages, a

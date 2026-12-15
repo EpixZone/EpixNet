@@ -23,9 +23,8 @@ use epix_ui::state::AppState;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// How long the outbox worker lets pass between two looks at the waiting
-/// messages. A bundle reaches a node within a pass of the directory's sync,
-/// so nothing is gained by asking every second.
+/// Fallback interval for waiting messages. A completed directory bundle
+/// wakes them sooner through the channel indexer.
 pub(crate) const RETRY_EVERY_MS: i64 = 60 * 1000;
 
 /// Fail the queued thread openers whose bundle has expired, with what
@@ -228,7 +227,7 @@ pub(crate) async fn retry_waiting(state: &Arc<AppState>, ms: &ChannelState) -> b
 }
 
 /// One pass of the outbox worker over the messages that did not reach every
-/// name: fail what expired, and at most once a minute try what waits.
+/// name: fail what expired, then retry after bundle updates or a minute.
 pub(crate) async fn settle(state: &Arc<AppState>, ms: &ChannelState) {
     let mut changed = fail_expired_openers(state, ms).await;
     let now = now_ms();

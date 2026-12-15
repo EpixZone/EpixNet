@@ -246,10 +246,11 @@ pub(crate) async fn run_setup_worker(state: Arc<AppState>, ms: Arc<ChannelState>
     let mut events = state.subscribe_identity_events();
     loop {
         reconcile_identities(&state, &ms).await;
+        let wait = siblings::next_repair(&ms, now_ms()).unwrap_or(TICK).min(TICK);
         tokio::select! {
             _ = ms.setup_wake.notified() => {}
             _ = ms.directory_ready_notify.notified() => {}
-            _ = tokio::time::sleep(TICK) => {}
+            _ = tokio::time::sleep(wait) => {}
             event = events.recv() => {
                 if let Ok(IdentityEvent::Removed(auth)) = event {
                     forget_identity(&ms, &auth);
