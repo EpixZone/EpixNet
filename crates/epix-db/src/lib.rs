@@ -206,6 +206,9 @@ impl Database {
         };
         let pool = Pool::builder()
             .max_size(max_size)
+            // Let the first connection set the journal mode on a new file
+            // before other connections try to acquire the same SQLite lock.
+            .min_idle(Some(1))
             .build(mgr)
             .map_err(|e| Error::Db(e.to_string()))?;
         Ok(Self { pool, lease })
@@ -517,6 +520,21 @@ mod tests {
     fn journal_of(conn: &rusqlite::Connection) -> String {
         conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn one_connection_initializes_a_new_file_before_the_pool_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("new.db")).unwrap();
+        assert_eq!(db.pool.state().connections, 1);
+
+        let connections: Vec<_> = (0..8).map(|_| db.conn().unwrap()).collect();
+        for conn in &connections {
+            assert_eq!(journal_of(conn), "wal");
+            assert!(conn
+                .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))
+                .unwrap());
+        }
     }
 
     #[test]
