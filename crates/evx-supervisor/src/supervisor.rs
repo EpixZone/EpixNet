@@ -486,25 +486,8 @@ impl<'a> Loop<'a> {
             if let Some(outcome) = self.check_helper_deadline(&limits, now)? {
                 return Ok(Some(outcome));
             }
-            if let Some((deadline, replies)) = &self.exchange {
-                if now >= *deadline {
-                    return Ok(Some((
-                        Status::Timeout,
-                        None,
-                        Some("interactive call deadline".into()),
-                    )));
-                }
-                match replies.try_recv() {
-                    Ok(response) => {
-                        self.exchange = None;
-                        self.reply(response)?;
-                        self.worker.flush_input()?;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        return Err(Denied::new("terminal closed"))
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                }
+            if let Some(outcome) = self.poll_interactive_reply(now)? {
+                return Ok(Some(outcome));
             }
             let event = match rx.recv_timeout(POLL) {
                 Ok(event) => {
@@ -646,6 +629,29 @@ impl<'a> Loop<'a> {
             }
         }
 
+        Ok(None)
+    }
+
+    fn poll_interactive_reply(&mut self, now: Instant) -> LoopOutcome {
+        let Some((deadline, replies)) = &self.exchange else {
+            return Ok(None);
+        };
+        if now >= *deadline {
+            return Ok(Some((
+                Status::Timeout,
+                None,
+                Some("interactive call deadline".into()),
+            )));
+        }
+        match replies.try_recv() {
+            Ok(response) => {
+                self.exchange = None;
+                self.reply(response)?;
+                self.worker.flush_input()?;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return Err(Denied::new("terminal closed")),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
         Ok(None)
     }
 
