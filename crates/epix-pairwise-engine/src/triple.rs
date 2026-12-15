@@ -145,6 +145,37 @@ impl Triple {
         )
     }
 
+    /// Check the structural assumptions of the epoch and receive-window
+    /// models on restore. This cannot detect a consistent database rollback.
+    pub(super) fn consistent(&self, initiator: bool, pending_opener: bool) -> bool {
+        let Some(issued) = self.braid.issued(!initiator) else {
+            return false;
+        };
+        // Either this direction has used the latest output, or it has
+        // exactly one unconsumed successor waiting at counter zero.
+        let installed = |active: &Chain, staged: &Option<Chain>| match staged {
+            Some(next) => {
+                active.epoch.checked_add(1) == Some(issued) && next.epoch == issued && next.n == 0
+            }
+            None => active.epoch == issued,
+        };
+        let opener_due = initiator && self.tx.epoch == 0 && self.tx.n == 0;
+        self.initiator == initiator
+            && pending_opener == opener_due
+            && installed(&self.tx, &self.next_tx)
+            && installed(&self.rx, &self.next_rx)
+            && self.skipped.len() <= MAX_SKIP as usize
+            && self.skipped.iter().all(|key| {
+                key.n < u32::MAX
+                    && key.epoch >= self.rx.epoch.saturating_sub(1)
+                    && (key.epoch, key.n) < (self.rx.epoch, self.rx.n)
+            })
+            && self
+                .skipped
+                .windows(2)
+                .all(|w| (w[0].epoch, w[0].n) < (w[1].epoch, w[1].n))
+    }
+
     pub fn opener(&mut self) -> Option<Message> {
         let chain = if self.initiator {
             &mut self.tx

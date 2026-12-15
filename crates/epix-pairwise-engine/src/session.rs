@@ -47,7 +47,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Width of every slot of a record.
 pub const SLOT_LEN: usize = 1888;
@@ -166,12 +166,29 @@ fn arr32(s: &[u8]) -> [u8; 32] {
     a
 }
 
-fn to_bytes(s: &Session) -> Vec<u8> {
-    serde_json::to_vec(s).unwrap_or_default()
+// No operation should accept or commit a state outside the two ratchets'
+// shared invariants. In particular, a missing first-contact block cannot
+// silently turn an unsent opener into an established message.
+fn consistent(s: &Session) -> bool {
+    s.role <= 1
+        && (s.role == 1) == s.opener_dh.is_some()
+        && s.fc
+            .as_ref()
+            .is_none_or(|fc| fc.cell.len() == CELL && fc.ik_a == s.initiator_ik)
+        && s.skipped_mk.len() == s.triple.pending()
+        && s.triple.consistent(s.role == 0, s.fc.is_some())
+}
+
+fn to_bytes(s: &Session) -> Option<Vec<u8>> {
+    if !consistent(s) {
+        return None;
+    }
+    serde_json::to_vec(s).ok()
 }
 
 fn from_bytes(b: &[u8]) -> Option<Session> {
-    serde_json::from_slice(b).ok()
+    let s = serde_json::from_slice(b).ok()?;
+    consistent(&s).then_some(s)
 }
 
 // --- key schedule -----------------------------------------------------------
@@ -250,8 +267,8 @@ fn sk_of(
 // --- KDF chains -------------------------------------------------------------
 
 fn kdf_rk(rk: &[u8; 32], dh_out: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let mut out = [0u8; 64];
-    kdf(RK_INFO, rk, dh_out, &mut out);
+    let mut out = Zeroizing::new([0u8; 64]);
+    kdf(RK_INFO, rk, dh_out, &mut out[..]);
     (arr32(&out[..32]), arr32(&out[32..]))
 }
 
@@ -259,12 +276,12 @@ fn kdf_ck(ck: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     (mac(ck, &[2]), mac(ck, &[1])) // (ck', mk)
 }
 
-fn mk_keynonce(mk: &[u8; 32]) -> ([u8; 32], [u8; 12]) {
-    let mut kn = [0u8; 44];
-    kdf(MK_INFO, mk, &[], &mut kn);
+fn mk_keynonce(mk: &[u8; 32]) -> (Zeroizing<[u8; 32]>, [u8; 12]) {
+    let mut kn = Zeroizing::new([0u8; 44]);
+    kdf(MK_INFO, mk, &[], &mut kn[..]);
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&kn[32..44]);
-    (arr32(&kn[..32]), nonce)
+    (Zeroizing::new(arr32(&kn[..32])), nonce)
 }
 
 /// The nonce of an established header: a hash of the slot's public tag. Each
@@ -382,12 +399,10 @@ pub struct Begun {
 /// operating system, for ML-KEM and for the encoder, and wipes it.
 fn encapsulate_encodable(pqk: &[u8; pq::PK_LEN]) -> Option<([u8; CELL], [u8; pq::SS_LEN])> {
     loop {
-        let mut m = rand32();
-        let mut encoder_seed = rand32();
+        let m = Zeroizing::new(rand32());
+        let encoder_seed = Zeroizing::new(rand32());
         let (ct, mut ss) = pq::encaps(pqk, &m)?;
         let cell = kemeleon::encode(&ct, &encoder_seed);
-        m.zeroize();
-        encoder_seed.zeroize();
         if let Some(cell) = cell {
             return Some((cell, ss));
         }
@@ -407,17 +422,17 @@ pub fn begin(
 ) -> Option<Begun> {
     // A key whose Elligator2 representative is the slot's tag.
     let (mut eph, tag) = loop {
-        let e = rand32();
+        let e = Zeroizing::new(rand32());
         if let Some(t) = curve::elligator_encode(&e, rand32()[0]) {
             break (e, t);
         }
     };
 
-    let mut ik_a_priv = bundle::ik_priv(seed);
+    let mut ik_a_priv = Zeroizing::new(bundle::ik_priv(seed));
     let ik_a = curve::public_key(&ik_a_priv);
-    let mut dh1 = curve::dh_checked(&ik_a_priv, &bundle.spk)?;
-    let mut dh2 = curve::dh_checked(&eph, &bundle.ik)?;
-    let mut dh3 = curve::dh_checked(&eph, &bundle.spk)?;
+    let mut dh1 = Zeroizing::new(curve::dh_checked(&ik_a_priv, &bundle.spk)?);
+    let mut dh2 = Zeroizing::new(curve::dh_checked(&eph, &bundle.ik)?);
+    let mut dh3 = Zeroizing::new(curve::dh_checked(&eph, &bundle.spk)?);
     ik_a_priv.zeroize();
     eph.zeroize();
 
@@ -473,7 +488,7 @@ pub fn begin(
         skipped_mk: Vec::new(),
     };
     Some(Begun {
-        session: to_bytes(&session),
+        session: to_bytes(&session)?,
         recv_tags,
         peer_it,
         initiator_ik: ik_a,
@@ -494,11 +509,11 @@ pub struct SealedSlot {
     pub first_contact: bool,
 }
 
-fn padded(payload: &[u8], width: usize) -> Option<Vec<u8>> {
+fn padded(payload: &[u8], width: usize) -> Option<Zeroizing<Vec<u8>>> {
     if payload.len() > SLOT_PAYLOAD {
         return None;
     }
-    let mut out = vec![0u8; width];
+    let mut out = Zeroizing::new(vec![0u8; width]);
     out[..payload.len()].copy_from_slice(payload);
     Some(out)
 }
@@ -511,43 +526,43 @@ pub fn seal(session_bytes: &[u8], payload: &[u8]) -> Option<SealedSlot> {
     let mut slot = Vec::with_capacity(SLOT_LEN);
 
     if let Some(fc) = s.fc.take() {
-        let (dhs_pub, _pn, _ns, mut mk) = ratchet_encrypt_key(&mut s)?; // n = 0
-        let mut header = [0u8; FC_HDR_PLAIN];
+        let (dhs_pub, _pn, _ns, mk) = ratchet_encrypt_key(&mut s)?; // n = 0
+        let mk = Zeroizing::new(mk);
+        let mut header = Zeroizing::new([0u8; FC_HDR_PLAIN]);
         header[..32].copy_from_slice(&fc.ik_a);
         header[32..64].copy_from_slice(&dhs_pub);
         header[64..72].copy_from_slice(&s.hs_ms.to_le_bytes());
         header[72..].copy_from_slice(&fc.it_a);
-        let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &s.triple.opener()?.mk));
+        let (mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &s.triple.opener()?.mk));
         slot.extend_from_slice(&fc.cell);
-        slot.extend_from_slice(&aead_seal(&fc.fc_key, &[0u8; 12], &fc.th1, &header));
+        slot.extend_from_slice(&aead_seal(&fc.fc_key, &[0u8; 12], &fc.th1, &header[..]));
         slot.extend_from_slice(&aead_seal(
             &mk_key,
             &mk_nonce,
             &fc.th2,
             &padded(payload, SLOT_PAYLOAD)?,
         ));
-        mk.zeroize();
-        mk_key.zeroize();
         if slot.len() != SLOT_LEN {
             return None;
         }
         return Some(SealedSlot {
             tag: fc.tag,
             slot,
-            session_after: to_bytes(&s),
+            session_after: to_bytes(&s)?,
             recv_tags: s.triple.tags(),
             first_contact: true,
         });
     }
 
-    let (dhs_pub, pn, ns, mut mk) = ratchet_encrypt_key(&mut s)?;
-    let mut header = vec![0u8; EST_HDR_PLAIN];
+    let (dhs_pub, pn, ns, mk) = ratchet_encrypt_key(&mut s)?;
+    let mk = Zeroizing::new(mk);
+    let mut header = Zeroizing::new(vec![0u8; EST_HDR_PLAIN]);
     header[..32].copy_from_slice(&dhs_pub);
     header[32..36].copy_from_slice(&pn.to_le_bytes());
     header[36..40].copy_from_slice(&ns.to_le_bytes());
     let (pq, window_changed) = s.triple.send(&mut header[40..])?;
     let tag = pq.tag;
-    let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &pq.mk));
+    let (mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &pq.mk));
     slot.extend_from_slice(&aead_seal(&pq.hk, &est_nonce(&tag), &tag, &header));
     let ad = [&tag[..], &slot[..]].concat();
     slot.extend_from_slice(&aead_seal(
@@ -556,15 +571,13 @@ pub fn seal(session_bytes: &[u8], payload: &[u8]) -> Option<SealedSlot> {
         &ad,
         &padded(payload, EST_PAYLOAD_PLAIN)?,
     ));
-    mk.zeroize();
-    mk_key.zeroize();
     if slot.len() != SLOT_LEN {
         return None;
     }
     Some(SealedSlot {
         tag,
         slot,
-        session_after: to_bytes(&s),
+        session_after: to_bytes(&s)?,
         // Only a locally emitted KEM key can change the receive window on send.
         recv_tags: if window_changed {
             s.triple.tags()
@@ -699,7 +712,7 @@ pub fn open_first(
     let ctx = ctx_of(channel, &prekey.bundle_hash);
     let th1 = th1_of(&ctx, tag, cell);
     let mut fc_key = fc_key_of(&th1, &probe.dh2, &dh3, &ss);
-    let header = aead_open(&fc_key, &[0u8; 12], &th1, header_block);
+    let header = aead_open(&fc_key, &[0u8; 12], &th1, header_block).map(Zeroizing::new);
     fc_key.zeroize();
     let Some(header) = header.filter(|h| h.len() == FC_HDR_PLAIN) else {
         dh3.zeroize();
@@ -748,18 +761,16 @@ pub fn open_first(
         skipped_mk: Vec::new(),
     };
     sk.zeroize();
-    let mut mk = ratchet_decrypt_key(&mut s, ratchet_pub_a, 0, 0)?;
-    let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &s.triple.opener()?.mk));
-    let plain = aead_open(&mk_key, &mk_nonce, &th2, payload_block);
-    mk.zeroize();
-    mk_key.zeroize();
+    let mk = Zeroizing::new(ratchet_decrypt_key(&mut s, ratchet_pub_a, 0, 0)?);
+    let (mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &s.triple.opener()?.mk));
+    let plain = aead_open(&mk_key, &mk_nonce, &th2, payload_block).map(Zeroizing::new);
     let plain = plain.filter(|p| p.len() == SLOT_PAYLOAD)?;
     let mut payload = [0u8; SLOT_PAYLOAD];
     payload.copy_from_slice(&plain);
 
     let next_recv_tags = s.triple.tags();
     Some(OpenedFirst {
-        session: to_bytes(&s),
+        session: to_bytes(&s)?,
         ik_a,
         hs_ms,
         it_a,
@@ -790,17 +801,20 @@ pub fn open(session_bytes: &[u8], n: u32, tag: &[u8; 32], slot: &[u8]) -> Option
         return None;
     }
     let hk = s.triple.header_key(n, tag)?;
-    let header = aead_open(&hk, &est_nonce(tag), tag, &slot[..EST_HDR_BLOCK])?;
+    let header = Zeroizing::new(aead_open(
+        &hk,
+        &est_nonce(tag),
+        tag,
+        &slot[..EST_HDR_BLOCK],
+    )?);
     let pq = s.triple.receive(n, tag, &header[40..])?;
     let dh = arr32(&header[..32]);
     let pn = u32::from_le_bytes(header[32..36].try_into().ok()?);
     let ns = u32::from_le_bytes(header[36..40].try_into().ok()?);
-    let mut mk = ratchet_decrypt_key(&mut s, dh, pn, ns)?;
-    let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &pq.mk));
+    let mk = Zeroizing::new(ratchet_decrypt_key(&mut s, dh, pn, ns)?);
+    let (mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &pq.mk));
     let ad = [&tag[..], &slot[..EST_HDR_BLOCK]].concat();
-    let plain = aead_open(&mk_key, &mk_nonce, &ad, &slot[EST_HDR_BLOCK..]);
-    mk.zeroize();
-    mk_key.zeroize();
+    let plain = aead_open(&mk_key, &mk_nonce, &ad, &slot[EST_HDR_BLOCK..]).map(Zeroizing::new);
     let plain = plain
         .filter(|p| p.len() == EST_PAYLOAD_PLAIN && p[SLOT_PAYLOAD..].iter().all(|&b| b == 0))?;
     s.triple.authenticate_frame(&header[40..])?;
@@ -816,7 +830,7 @@ pub fn open(session_bytes: &[u8], n: u32, tag: &[u8; 32], slot: &[u8]) -> Option
     let pending = pending as u32;
     let next_recv_tags = s.triple.tags();
     Some(Opened {
-        session_after: to_bytes(&s),
+        session_after: to_bytes(&s)?,
         payload,
         next_recv_tags,
         pending,

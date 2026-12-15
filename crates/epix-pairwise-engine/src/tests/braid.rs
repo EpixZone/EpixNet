@@ -349,7 +349,15 @@ fn real_steps_match_every_delivery_in_the_bounded_model() {
             Step::Last { sent: false, .. } => Stage::HaveVector,
             Step::Last { sent: true, .. } => Stage::LastSent,
         };
-        Local(b.epoch().try_into().unwrap(), phase)
+        let point = Local(b.epoch().try_into().unwrap(), phase);
+        let offerer = matches!(
+            phase,
+            Stage::Ready | Stage::HeaderSent | Stage::HaveFirst | Stage::VectorSent
+        );
+        let starts = (point.0 % 2 == 1) == offerer;
+        assert_eq!(b.issued(starts), Some(u64::from(point.produced())));
+        assert!(b.issued(!starts).is_none());
+        point
     }
 
     fn wire(f: &Frame) -> Wire {

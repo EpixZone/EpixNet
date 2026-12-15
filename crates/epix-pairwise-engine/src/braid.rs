@@ -209,6 +209,26 @@ impl Braid {
         self.epoch
     }
 
+    /// Project a restored state onto the role and output count used by
+    /// verification/ecx/braid.smt2. A partial component is never durable.
+    pub(super) fn issued(&self, starts: bool) -> Option<u64> {
+        let previous = self.epoch.checked_sub(1)?;
+        let (offering, complete, issued) = match &self.step {
+            Step::Ready | Step::Offering { .. } => (true, true, previous),
+            Step::Vector { ct1, .. } => (true, ct1.len() == CT1_LEN, previous),
+            Step::Listening => (false, true, previous),
+            Step::Received { header } => (false, header.len() == HEADER_LEN + MAC_LEN, previous),
+            Step::First { header, .. } => (false, header.len() == HEADER_LEN + MAC_LEN, self.epoch),
+            Step::Last { header, data, .. } => (
+                false,
+                header.len() == HEADER_LEN + MAC_LEN && data.len() == CT2_LEN + MAC_LEN,
+                self.epoch,
+            ),
+        };
+        let expected = if self.epoch % 2 == 1 { starts } else { !starts };
+        (complete && offering == expected).then_some(issued)
+    }
+
     pub(crate) fn send(&mut self) -> Option<Frame> {
         let epoch = self.epoch();
         if epoch == 0 || epoch == u64::MAX {

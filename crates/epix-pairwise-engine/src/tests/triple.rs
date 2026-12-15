@@ -28,13 +28,13 @@ fn a_snapshot_including_the_first_braid_private_key_expires() {
         let state = if turn % 2 == 1 {
             let sent = deliver(&mut a, &mut b, turn);
             let n = find_n(&fork.triple.tags(), &sent.tag).unwrap();
-            open(&to_bytes(&fork), n, &sent.tag, &sent.slot)
+            open(&to_bytes(&fork).unwrap(), n, &sent.tag, &sent.slot)
                 .unwrap()
                 .session_after
         } else {
             let sent = deliver(&mut b, &mut a, turn);
             // This trial state stays in the test. No fork is ever published.
-            let trial = seal(&to_bytes(&fork), &payload(turn)).unwrap();
+            let trial = seal(&to_bytes(&fork).unwrap(), &payload(turn)).unwrap();
             assert_eq!(sent.tag, trial.tag);
             if turn <= 4 {
                 assert_eq!(sent.slot, trial.slot);
@@ -198,8 +198,114 @@ fn there_is_no_legacy_session_or_wrapping_counter_fallback() {
     assert!(seal(&serde_json::to_vec(&blob).unwrap(), &payload(1)).is_none());
     let mut s = from_bytes(&a).unwrap();
     s.ns = u32::MAX;
-    assert!(seal(&to_bytes(&s), &payload(2)).is_none());
+    assert!(seal(&to_bytes(&s).unwrap(), &payload(2)).is_none());
     let mut blob: serde_json::Value = serde_json::from_slice(&a).unwrap();
     blob["triple"]["tx"]["n"] = serde_json::json!(u32::MAX);
     assert!(seal(&serde_json::to_vec(&blob).unwrap(), &payload(3)).is_none());
+}
+
+#[test]
+fn restored_sessions_must_match_the_role_braid_and_window_invariants() {
+    use serde_json::{json, Value};
+
+    fn refused(state: &Value) {
+        let encoded = serde_json::to_vec(state).unwrap();
+        let decoded: Session = serde_json::from_slice(&encoded).expect("well-typed test fixture");
+        assert!(to_bytes(&decoded).is_none());
+        assert!(facts(&encoded).is_none());
+        assert!(seal(&encoded, &payload(9)).is_none());
+    }
+
+    let (mut a, begun, _, opened) =
+        first_contact(&device("alice.epix", 1), &device("bob.epix", 1), 1);
+    let mut b = opened.session;
+    let mut unsent: Value = serde_json::from_slice(&begun.session).unwrap();
+    unsent["fc"] = Value::Null;
+    refused(&unsent);
+
+    let mut role: Value = serde_json::from_slice(&a).unwrap();
+    role["triple"]["initiator"] = json!(false);
+    refused(&role);
+    let mut impossible: Value = serde_json::from_slice(&b).unwrap();
+    impossible["triple"]["braid"]["epoch"] = json!(0);
+    refused(&impossible);
+
+    let first = seal(&b, &payload(2)).unwrap();
+    let second = seal(&first.session_after, &payload(3)).unwrap();
+    b = second.session_after;
+    deliver(&mut b, &mut a, 4);
+    let ready: Value = serde_json::from_slice(&a).unwrap();
+    let mut partial = ready.clone();
+    partial["triple"]["braid"]["step"]["Received"]["header"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    refused(&partial);
+    let mut reordered = ready.clone();
+    reordered["triple"]["skipped"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    refused(&reordered);
+    let mut missing = ready;
+    missing["skipped_mk"].as_array_mut().unwrap().pop();
+    refused(&missing);
+
+    deliver(&mut a, &mut b, 5);
+    let mut staged: Value = serde_json::from_slice(&a).unwrap();
+    staged["triple"]["next_tx"]["n"] = json!(1);
+    refused(&staged);
+    let mut unpaired: Value = serde_json::from_slice(&a).unwrap();
+    unpaired["triple"]["next_rx"] = Value::Null;
+    refused(&unpaired);
+    // Untouched states still accept a late record and complete the exchange.
+    let i = find_n(&from_bytes(&a).unwrap().triple.tags(), &first.tag).unwrap();
+    a = open(&a, i, &first.tag, &first.slot).unwrap().session_after;
+    for i in 1..=3 {
+        deliver(&mut b, &mut a, i);
+        deliver(&mut a, &mut b, i);
+    }
+}
+
+#[test]
+fn a_full_old_gap_and_long_new_prefix_keep_the_same_keys_in_both_ratchets() {
+    // The cut = 63 witness in verification/ecx/window.smt2, translated
+    // to the first rotation. Check the actual DH and PQ caches together.
+    let (mut a, _, _, opened) = first_contact(&device("alice.epix", 1), &device("bob.epix", 1), 1);
+    let mut b = opened.session;
+    deliver(&mut b, &mut a, 2);
+    deliver(&mut a, &mut b, 3);
+    deliver(&mut b, &mut a, 4);
+    let burst = |sender: &mut Vec<u8>, base: u8| -> Vec<_> {
+        (0..64)
+            .map(|i| {
+                let packet = seal(sender, &payload(base + i)).unwrap();
+                *sender = packet.session_after.clone();
+                packet
+            })
+            .collect()
+    };
+    let old = burst(&mut b, 10);
+    deliver(&mut a, &mut b, 5);
+    let new = burst(&mut b, 100);
+    let receive = |state: &[u8], packet: &SealedSlot| {
+        let n = find_n(&from_bytes(state)?.triple.tags(), &packet.tag)?;
+        open(state, n, &packet.tag, &packet.slot)
+    };
+    let mut got = receive(&a, &new[63]).unwrap();
+    assert_eq!(got.pending, 64);
+    assert_eq!(got.payload, payload(163));
+    for dropped in &old[..63] {
+        assert!(find_n(&got.next_recv_tags, &dropped.tag).is_none());
+    }
+    got = receive(&got.session_after, &old[63]).unwrap();
+    assert_eq!(got.payload, payload(73));
+    for (i, packet) in new[..63].iter().enumerate().rev() {
+        got = receive(&got.session_after, packet).unwrap();
+        assert_eq!(got.payload, payload(100 + i as u8));
+        assert_eq!(got.pending as usize, i);
+    }
+    assert!(receive(&got.session_after, &old[63]).is_none());
+    assert!(receive(&got.session_after, &new[63]).is_none());
+    deliver(&mut got.session_after, &mut b, 6);
 }
