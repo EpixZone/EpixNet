@@ -65,6 +65,21 @@ impl AppState {
         active.contains_key(canonical) || keys.iter().any(|key| active.contains_key(key))
     }
 
+    /// A lock timeout also reports Deferred but leaves nothing to fetch.
+    /// Only a staged manifest with a complete merge can replace a retry.
+    pub fn has_staged_child(&self, address: &str, path: &str) -> bool {
+        self.pending_child_relays
+            .lock()
+            .unwrap()
+            .values()
+            .any(|relay| {
+                relay.inner_path == path
+                    && relay.staged_bytes.is_some()
+                    && !relay.merge_pending
+                    && relay.keys.iter().any(|key| key == address)
+            })
+    }
+
     // Snapshot keys only. Pending payloads can contain large merge deltas.
     fn pending_keys_for(&self, aliases: &[String]) -> Vec<String> {
         self.pending_child_relays

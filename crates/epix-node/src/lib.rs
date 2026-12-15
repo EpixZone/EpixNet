@@ -2224,9 +2224,13 @@ async fn apply_child_manifest_results(
                 current.push(path);
             }
             Some((Ok(epix_ui::state::InboundUpdate::NotChanged), _)) => current.push(path),
-            // Staged for the post-level batch fetch: not on disk yet, and not
-            // a failure - the pending relay commits it once its files land.
-            Some((Ok(epix_ui::state::InboundUpdate::Deferred), _)) => deferred += 1,
+            // Lock contention can also defer a manifest. Only skip a
+            // fallback walk if the batch can actually complete the work.
+            Some((Ok(epix_ui::state::InboundUpdate::Deferred), _)) => {
+                if state.has_staged_child(address, &path) {
+                    deferred += 1;
+                }
+            }
             Some((Err(error), legacy)) => {
                 report_child_manifest_failure(state, address, &path, &error, &legacy).await;
                 if has_old_disk {

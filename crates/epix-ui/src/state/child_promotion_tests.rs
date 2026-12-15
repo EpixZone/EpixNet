@@ -37,8 +37,10 @@ async fn stage_author_update(
 #[tokio::test]
 async fn ready_author_commits_while_another_file_is_still_in_flight() {
     let (_dir, state, address, storage, fast, _, key) = inline_merge_fixture().await;
+    assert!(!state.has_staged_child(&address, &fast));
     let fast_file = fast.replace("content.json", "data.json");
     let expected = stage_author_update(&state, &address, &fast, &key, b"fast").await;
+    assert!(state.has_staged_child(&address, &fast));
     let second = epix_crypt::new_seed();
     let user = epix_crypt::privatekey_to_address(&second).unwrap();
     let slow = format!("data/users/{user}/content.json");
