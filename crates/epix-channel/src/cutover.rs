@@ -281,7 +281,9 @@ fn copy_into_place(from: &Path, to: &Path) -> Result<()> {
     let partial = sidecar(to, ".partial");
     let _ = std::fs::remove_file(&partial);
     std::fs::copy(from, &partial).map_err(Error::Io)?;
-    std::fs::File::open(&partial)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
         .and_then(|file| file.sync_all())
         .map_err(Error::Io)?;
     harden_channel_db_files(&partial)?;
@@ -395,7 +397,9 @@ fn build_unclaimed(copy: &Path, unclaimed: &Path) -> Result<()> {
         conn.execute_batch("VACUUM").map_err(db_err)?;
     }
     remove_database(&sidecar(&partial, "-journal"))?;
-    std::fs::File::open(&partial)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
         .and_then(|file| file.sync_all())
         .map_err(Error::Io)?;
     std::fs::rename(&partial, unclaimed).map_err(Error::Io)?;
