@@ -174,6 +174,7 @@ class Mark { fun clearAnimation() {} }
 class Presentation { fun reset() {} }
 enum class SplashStage { PREPARING, CONNECTING, OPENING }
 class GeckoSession {
+    class SessionState
     class PermissionDelegate { class ContentPermission }
     var opened = false
     val urls = mutableListOf<String>()
@@ -715,6 +716,18 @@ fun main() {
             "ready new intent navigates directly without a startup or readiness repeat")
         verify(ready.currentTab.session.urls.last() == encodedUrl && ready.currentIntent === encodedIntent,
             "ready intent preserves the complete encoded link and Activity intent")
+    }
+    scenario { lost ->
+        lost.bootAndOpen("old.epix"); Scheduler.drain()
+        EmbeddedNodeHost.complete(NodeState.SERVING); Scheduler.drain()
+        lost.splashOverlay = null
+        lost.currentTab.needsRestore = true
+        lost.currentTab.sessionState = GeckoSession.SessionState()
+        val loads = lost.currentTab.session.urls.size
+        lost.onNewIntent(encodedIntent)
+        verify(lost.currentTab.url == encodedUrl && lost.currentTab.sessionState == null &&
+            lost.currentTab.session.urls.size == loads,
+            "a new deep link before resume supersedes the lost page without loading into the closed session")
     }
     scenario { rejected ->
         rejected.bootAndOpen("old.epix"); Scheduler.drain()

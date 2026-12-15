@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production fullscreen ownership and navigation with native UI doubles."""
+"""Exercise fullscreen ownership, navigation and renderer recovery with native UI doubles."""
 import os
 from pathlib import Path
 import re
@@ -41,12 +41,18 @@ class CompositorController {
 class GeckoSession {
     val compositorController = CompositorController()
     var isOpen = true
+    class Entry(val uri: String)
+    class SessionState(val currentIndex: Int, vararg entries: Entry) : List<Entry> by entries.toList()
+    var restored: SessionState? = null
+    fun restoreState(state: SessionState) { check(isOpen); restored = state }
+    var opens = 0
     var exits = 0
     var backs = 0
     val loads = mutableListOf<String>()
+    fun open(runtime: Any) { check(!isOpen); isOpen = true; opens++ }
     fun exitFullScreen() { check(isOpen); exits++ }
     fun goBack() { backs++ }
-    fun loadUri(url: String) { loads.add(url) }
+    fun loadUri(url: String) { check(isOpen); loads.add(url) }
 }
 object VerifiedAddonManager {
     var activeSession: GeckoSession? = null
@@ -54,10 +60,18 @@ object VerifiedAddonManager {
 }
 class GeckoView(private var attached: GeckoSession?) {
     val session get() = attached
+    var attachments = 0
     fun releaseSession() { attached = null }
-    fun setSession(value: GeckoSession) { attached = value }
+    fun setSession(value: GeckoSession) {
+        if (value === attached) return
+        attached = value
+        attachments++
+    }
 }
-class Tab(val session: GeckoSession, var canGoBack: Boolean = false, var canGoForward: Boolean = false, var url: String = "fixture", var title: String = "Fixture")
+// INSERT_PRODUCTION_TAB
+class BootResult(val error: String?)
+object EvxJobService { fun visibilityChanged(activity: Activity, active: Boolean) {} }
+object NearbyMeshService { fun resumeIfWanted(activity: Activity) {} }
 class TabSwitcherDouble { var resizes = 0; fun resize() { resizes++ } }
 class Dialog(var isShowing: Boolean)
 class Window { val decorView = View(); var fits = true; val controller = WindowInsetsControllerCompat() }
@@ -79,6 +93,7 @@ object ViewCompat { var insetRequests = 0; fun requestApplyInsets(view: View) { 
 class BackCallback { var isEnabled = false }
 class Configuration
 open class Activity {
+    open fun onResume() {}
     var isTaskRoot = false
     var backgroundMoves = 0
     fun moveTaskToBack(nonRoot: Boolean): Boolean {
@@ -100,8 +115,17 @@ class FixbuttonScrollDouble {
 }
 class Shell : Activity() {
     val fixbuttonScroll = FixbuttonScrollDouble()
+    val runtime = Any()
+    var splashAnimationsActive = true
+    val localUiReady = true
+    val bootResult: BootResult? = null
+    fun errorPage(error: String?) = "error"
+    fun animateSplashMark() {}
+    fun wakeNodeForForeground() {}
     var disposed = false
-    private val pendingOperations = PendingOperations()
+    var reloadOffers = 0
+    fun offerTabReload(tab: Tab) { reloadOffers++ }
+    fun cancelSessionRequests(session: GeckoSession) {}
     val ownedSessions = mutableSetOf<GeckoSession>()
     val tabs = mutableListOf<Tab>()
     var currentTabIndex = 0
@@ -126,7 +150,7 @@ class Shell : Activity() {
     var positionUpdates = 0
     var currentDisplay = "fixture"
     var startupSession: GeckoSession? = null
-    var startupPageUrl = ""
+    var startupPageUrl: String? = null
     var startupPageStarted = false
     var splashOverlay: Any? = null
     var lastTouchY = 0f
@@ -144,17 +168,25 @@ class Shell : Activity() {
     fun dp(value: Int) = value
     fun add(): GeckoSession { val session=GeckoSession(); ownedSessions.add(session); tabs.add(Tab(session)); return session }
 '''
-names = ("handleFullScreen", "leaveFullScreen", "applyFullScreenPresentation", "setChromeHidden",
+tab_class = re.search(r"^    private class Tab\(.*?^    }", source, re.M | re.S)
+kotlin = kotlin.replace("// INSERT_PRODUCTION_TAB", tab_class[0].replace("private class", "class", 1))
+kotlin += re.search(r"^    private fun restorableUrl\(.*\n        .*", source, re.M)[0] + "\n"
+names = ("onTabContentLost", "restoreTab", "loadStartupPage", "onResume",
+         "handleFullScreen", "leaveFullScreen", "applyFullScreenPresentation", "setChromeHidden",
          "refreshBackNavigation", "handleBrowserBack", "goBackInCurrentTab", "showTab", "closeTab",
          "refreshTabControls",
          "onConfigurationChanged", "onWindowFocusChanged", "dispatchTouchEvent")
 for name in names:
     body = method(name)
-    if name in ("onConfigurationChanged", "onWindowFocusChanged", "dispatchTouchEvent"):
+    if name in ("onResume", "onConfigurationChanged", "onWindowFocusChanged", "dispatchTouchEvent"):
         body = body.replace("fun " + name, "override fun " + name, 1)
     kotlin += body + "\n"
-kotlin += "\n".join(method(name, 12, method("newTab"))
-                    for name in ("onFullScreen", "onPageStart", "onCrash", "onKill")) + "\n}\n"
+new_tab = method("newTab")
+kotlin += "\n".join(method(name, 12, new_tab)
+                    for name in ("onFullScreen", "onPageStart", "onCrash", "onKill"))
+kotlin += "\n    inner class Callbacks(val tab: Tab) {\n"
+kotlin += "\n".join(method(name, 12, new_tab) for name in ("onSessionStateChange", "onFirstContentfulPaint"))
+kotlin += "\n    }\n}\n"
 kotlin += r'''
 fun main() {
     var checks=0
@@ -223,6 +255,79 @@ fun main() {
     val killed=Shell();val killedOwner=killed.add();killed.showTab(0);killed.onFullScreen(killedOwner,true)
     killedOwner.isOpen=false;killed.onKill(killedOwner)
     verify(killed.fullScreenSession==null && !killed.chromeHidden && killedOwner.exits==0,"owner kill releases fullscreen without a DOM exit event")
+
+    // Gecko closes the session before delivering onKill. A swipe can leave
+    // both native rows hidden even when the page never entered fullscreen.
+    val wake = Shell()
+    val visible = wake.add()
+    val other = wake.add()
+    val url = "http://127.0.0.1:42222/chronotone.epix/track?item=3#player"
+    val otherUrl = "https://example.org/notes"
+    wake.tabs[0].url = url
+    wake.tabs[1].url = otherUrl
+    wake.showTab(0)
+    wake.dispatchTouchEvent(android.view.MotionEvent(0, 200f))
+    wake.dispatchTouchEvent(android.view.MotionEvent(2, 0f))
+    verify(wake.chromeHidden && wake.fullScreenSession == null, "scroll hides controls independently of fullscreen")
+    wake.splashAnimationsActive = false
+    visible.isOpen = false
+    wake.onKill(visible)
+    verify(!visible.isOpen && wake.geckoView.session == null, "a sleeping tab releases the dead surface and waits for resume")
+    wake.onResume()
+    wake.onResume()
+    verify(visible.isOpen && visible.opens == 1, "a killed visible tab reopens without restarting the app")
+    verify(wake.geckoView.session === visible && wake.geckoView.attachments == 2,
+        "recovery reattaches the selected tab's display")
+    verify(visible.loads == listOf(url) && !wake.chromeHidden, "recovery restores the exact URL and browser controls")
+
+    val callbacks = wake.Callbacks(wake.tabs[1])
+    callbacks.onSessionStateChange(other, GeckoSession.SessionState(0, GeckoSession.Entry(url)))
+    other.isOpen = false
+    wake.onKill(other)
+    verify(!other.isOpen && other.loads.isEmpty() && wake.currentTab.session === visible &&
+        wake.geckoView.session === visible && wake.geckoView.attachments == 2,
+        "a killed background tab waits without disturbing the selected tab")
+    wake.showTab(1)
+    verify(other.isOpen && other.opens == 1 && other.loads == listOf(otherUrl) && wake.geckoView.session === other,
+        "selecting a killed background tab reopens and restores it")
+    wake.showTab(0)
+    wake.showTab(1)
+    verify(visible.opens == 1 && other.opens == 1 && visible.loads == listOf(url) && other.loads == listOf(otherUrl),
+        "switching healthy tabs does not reopen or reload them")
+    wake.currentTab.hasNonBlankLocation = true
+    callbacks.onFirstContentfulPaint(other)
+    val snapshot = GeckoSession.SessionState(1, GeckoSession.Entry(url), GeckoSession.Entry(otherUrl))
+    callbacks.onSessionStateChange(other, snapshot)
+    other.isOpen = false
+    wake.onCrash(other)
+    verify(other.isOpen && other.restored === snapshot && other.loads == listOf(otherUrl),
+        "a foreground crash restores matching history without a second load")
+    other.isOpen = false
+    other.restored = null
+    wake.onCrash(other)
+    verify(wake.reloadOffers == 1 && other.restored == null && other.loads == listOf(otherUrl),
+        "a repeated crash before first paint waits for a manual reload")
+    val pending = wake.add().apply { isOpen = false }
+    wake.showTab(2)
+    verify(!pending.isOpen && pending.opens == 0 && pending.loads.isEmpty(),
+        "an initially closed window.open tab is still Gecko's to open")
+    wake.showTab(0)
+    wake.disposed = true
+    visible.isOpen = false
+    wake.onKill(visible)
+    verify(!visible.isOpen && visible.opens == 1 && visible.loads == listOf(url),
+        "a late kill cannot reopen a disposed activity's tab")
+
+    val starting = Shell()
+    val startup = starting.add()
+    starting.showTab(0)
+    starting.loadStartupPage(startup, url)
+    starting.onPageStart(startup, url)
+    startup.isOpen = false
+    starting.onKill(startup)
+    verify(startup.loads == listOf(url, url) && !starting.startupPageStarted && starting.startupSession === startup,
+        "a lost initial page waits for the new navigation before completing startup")
+
     val root=Shell();root.isTaskRoot=true;val rootPage=root.add();root.showTab(0)
     verify(root.browserBackCallback.isEnabled && root.backButton.alpha==root.DISABLED_ALPHA,"root system Back is handled while the toolbar still reflects page history")
     root.handleBrowserBack()

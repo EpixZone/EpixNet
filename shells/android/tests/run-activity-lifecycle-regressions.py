@@ -43,7 +43,7 @@ replacements = {
     "// INSERT_PRODUCTION_DECLARATIONS": "\n".join(declaration(name) for name in (
         "activityJob", "scope", "ownsSession")),
     "// INSERT_PRODUCTION_METHODS": "\n".join(method(name) for name in (
-        "watchConnectivity", "onDestroy", "disposeSession", "showOwnedDialog",
+        "watchConnectivity", "onDestroy", "disposeSession", "cancelSessionRequests", "showOwnedDialog",
         "registerPrompt", "dismissFilePrompt")),
     "// INSERT_PRODUCTION_TOR_POLLER": polls[0],
 }
