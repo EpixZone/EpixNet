@@ -533,7 +533,9 @@ async fn publish_identity_bundle(
     // A generation made now must outrank whatever is published for this
     // device, or senders would keep following the other bundle.
     let at_least = match own_slot(state, ms, identity, identity_id).await {
-        OwnSlot::OtherComputer(pk_idx) | OwnSlot::Outranked(pk_idx) => pk_idx + 1,
+        OwnSlot::OtherComputer(pk_idx) | OwnSlot::Outranked(pk_idx) => {
+            prekeys::next_generation(pk_idx).map_err(SetupError::Definite)?
+        }
         _ => 0,
     };
     let bundle = ensure_identity_bundle(ms, &ctx, &identity.auth_privatekey, at_least, now_ms())
@@ -643,7 +645,7 @@ impl WsCommand for ChannelIdentityUseThisComputer {
             &ms,
             identity_id,
             &epix_envelope::IdentitySecret::new(seed),
-            seen + 1,
+            prekeys::next_generation(seen)?,
             now_ms(),
         )?;
         ms.identity_db.set_publish_hold(identity_id, None).map_err(|e| e.to_string())?;

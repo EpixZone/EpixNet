@@ -124,7 +124,8 @@ async fn setup_end_to_end(
     let bundle = read_json(&state, &directory, "data/users/alice.epix/data.json").await.unwrap();
     assert_eq!(bundle["auth"], alice);
     assert!(bundle["auth_sig"].is_string(), "authenticated bundle: {bundle}");
-    assert_eq!(bundle["v"], 4, "{bundle}");
+    assert_eq!(bundle["v"], 5, "{bundle}");
+    assert!(epix_pairwise_engine::bundle::verify_bundle(&bundle));
     // A bundle names no xite and lives in the directory only.
     assert!(read_json(&state, &mail_xite, "data/users/alice.epix/data.json").await.is_none());
     assert!(mail_storage.list_files().unwrap().iter().all(|path| !path.starts_with("data/")));

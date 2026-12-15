@@ -11,8 +11,10 @@ class of the pool is in `crates/epix-content/src/pool.rs`. The design reasons
 are in [`channel-per-xite-pools.md`](channel-per-xite-pools.md), section 14;
 the overview is [`channels.md`](channels.md).
 
-There is one protocol version. A node reads and writes bundle version 4 and
-handshake version 2 and nothing older.
+This version requires a signed version 5 bundle, handshake 3 and encrypted
+payload 2. A device publishes a new incarnation before starting new sessions.
+A version 4 signature cannot authenticate the new profile. An incompatible
+peer must upgrade before mail can resume.
 
 ---
 
@@ -49,9 +51,8 @@ Keys are 32 bytes unless stated. Code: `curve.rs`, `crypto.rs`, `pq.rs`,
 - **SHA-256** for transcript hashes, **BLAKE3** for the hash that binds a slot
   to the record body.
 
-Every label is an ASCII string that starts with `epix-channel/` and ends with
-`/v2`, except the identity key label, which is `/v1` so that a name's identity
-key did not change with this protocol.
+The key schedule below gives the exact ASCII labels. The identity key
+continues to use its original label so the device keeps its identity.
 
 ---
 
@@ -85,7 +86,7 @@ node's master seed never reaches the engine.
 under the name's folder:
 
 ```json
-{"v":4,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
+{"v":5,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
  "pk_idx":7,"exp":2986,"inst":"<16 bytes, base64>","auth":"...","auth_sig":"..."}
 ```
 
@@ -99,11 +100,11 @@ under the name's folder:
 
 A reader accepts a bundle only when all of this holds:
 
-- It has exactly these 10 fields and `v` is 4.
+- It has exactly these 10 fields and `v` is 5.
 - `ik` and `spk` are not points of small order, and `pqk` is a valid ML-KEM-1024
   key.
 - `auth_sig` is a valid signature by `auth` over the line
-  `epix-channel/bundle-auth/v2`, a newline, and the nine other fields as JSON,
+  `epix-channel/bundle-auth/v3`, a newline, and the nine other fields as JSON,
   rebuilt field by field in sorted order. Neither the order of the stored JSON
   nor an added field can change what was signed.
 - The chain says that `auth` is an active linked address of the name `xid`
@@ -152,8 +153,8 @@ W      = Kemeleon(c) XOR mask
 th1    = SHA-256(ctx | tag | W)
 fc_key = HKDF(salt = th1, ikm = DH2 | DH3 | ss, info = "epix-channel/fc-hdr/v2", 32)
 it_A   = SHA-256("epix-channel/inst/v2" | inst_A)[0..8]
-th2    = SHA-256(th1 | IK_A | ratchet_pub_A | hs_ms_le64 | it_A | 0x02)
-SK     = HKDF(salt = 0xFF^32, ikm = DH1 | DH2 | DH3 | ss | th2, info = "epix-channel/pqx3dh/v2", 32)
+th2    = SHA-256(th1 | IK_A | ratchet_pub_A | hs_ms_le64 | it_A | 0x03)
+SK     = HKDF(salt = 0xFF^32, ikm = DH1 | DH2 | DH3 | ss | th2, info = "epix-channel/pqx3dh/v3", 32)
 ```
 
 - `ss` enters both the header key and the session secret. The header names the
@@ -169,7 +170,7 @@ SK     = HKDF(salt = 0xFF^32, ikm = DH1 | DH2 | DH3 | ss | th2, info = "epix-cha
 - `hs_ms` is A's clock at the handshake. It only orders sessions (section 6).
 - `it_A` is A's incarnation tag. `ctx` names B's incarnation through the bundle
   hash; `it_A` names A's, so B needs no bundle of A to compute `th2`.
-- `0x02` is the handshake version. It is in the transcript and not on the wire.
+- `0x03` is the handshake version. It is in the transcript and not on the wire.
 - Each encapsulation attempt takes 64 fresh bytes from the operating system: 32
   for ML-KEM and a 32-byte seed for the Kemeleon encoder. About 57% of
   ciphertexts have an encoding. A rejected attempt starts again from a new
@@ -205,48 +206,96 @@ bundle of the name the body claims before it shows that name (section 6).
 
 ## 4. Sessions
 
-After the handshake the Double Ratchet runs with header encryption and a
-forward-secure tag chain per direction. Code: `session.rs`.
+The ECX Triple Ratchet follows [Signal's specification, sections 5–7](https://signal.org/docs/specifications/doubleratchet/)
+and [ML-KEM Braid, section 2](https://signal.org/docs/specifications/mlkembraid/).
+ECX has its own wire format, with ML-KEM-1024, one chunk per component,
+encrypted headers, extra routing keys and an opener with no Braid frame.
+See `session.rs`, `triple.rs` and `braid.rs`.
 
-- Root step: `(rk', ck) = split(HKDF(salt = rk, ikm = dh_out, info = "epix-channel/rk/v2", 64))`.
-- Chain step: `ck' = MAC(ck, 0x02)`, `mk = MAC(ck, 0x01)`.
-- Message key: `(key, nonce) = split(HKDF(salt = mk, ikm = empty, info = "epix-channel/mk/v2", 44))`, 32 and 12 bytes.
+### 4.1 Initialization and message keys
 
-**Start.** A: a fresh ratchet key pair, `dhr = SPK_B`,
-`(rk, cks) = root(SK, DH(ratchet_priv_A, SPK_B))`. B: its ratchet key is the
-prekey itself, `rk = SK`, no chains; reading the opener is B's first ratchet
-step, which gives the same receiving chain and moves B to a fresh ratchet key.
-From then on the session no longer depends on the prekey.
-
-**Ratchet step** on a header with a new peer key: remember the old sending
-count as `pn`, derive the receiving chain from `DH(own ratchet key, new peer
-key)`, make a fresh ratchet key, derive the sending chain. A peer key of small
-order is refused before any state changes.
-
-**Tag chain.** Each direction has a chain key `tck`:
+HKDF arguments are salt, input key material, info and output length.
+Split outputs into consecutive 32-byte keys and a 12-byte nonce where shown.
 
 ```
-tck_a2b = HKDF(salt = SK, ikm = "a2b", info = "epix-channel/tck/v2", 32)
-tck_b2a = HKDF(salt = SK, ikm = "b2a", info = "epix-channel/tck/v2", 32)
-tag_i   = MAC(tck_i, "tag")       the slot's public tag
-hk_i    = MAC(tck_i, "hdr")       the header key of that slot
-tck_i+1 = MAC(tck_i, "chain")     then tck_i is dropped
+EC | BA | PQ = HKDF(empty, SK, "epix-channel/triple-init/v1", 96)
+SPQR = "epix-channel/spqr/v1 "
+RK | A_ck | A_tck | B_ck | B_tck = HKDF(empty, PQ, SPQR | "Chain Start", 160)
 ```
 
-A session registers its next 64 receive tags (`LOOKAHEAD`). Finding a slot for
-a session is an exact lookup of its tag. A session's first slot uses the
-Elligator2 tag of section 3 and not `tag_0`; the chain starts with the second
-slot the initiator sends.
+A sends on A's chains and receives on B's. B does the reverse. The opener
+consumes A's first symmetric keys, including a routing step, but uses the
+Elligator2 representative as its tag. Both sides initialize Braid from `BA`.
+B makes the first offer on its first established send.
 
-**Out of order.** Up to 64 skipped message keys and 64 skipped header keys are
-kept per session (`MAX_SKIP`), oldest dropped first. A jump of more than 64 is
-refused, and the record stays unopened. `LOOKAHEAD` equals `MAX_SKIP`, so a
-record whose tag is registered can also be opened.
+The X25519 Double Ratchet starts with root `EC`. A performs a root step
+against B's prekey using the fresh ratchet pair in the opener. B starts
+on its prekey and performs a DH ratchet when it reads the opener. On each
+new peer key, save the previous sending count, derive a receiving chain,
+generate a new local key pair and derive a sending chain. Reject zero DH
+outputs. The parallel symmetric chains advance once per slot.
 
-**Reserved.** An established header carries `kem_kind` (1 byte, 0) and
-`kem_obj` (1568 bytes, zeros). They hold one ML-KEM-1024 key or ciphertext and
-are reserved for a post-quantum ratchet, so that adding one later does not
-change the record format. Today nothing reads them.
+```
+ec_root' | ec_ck = HKDF(ec_root, dh, "epix-channel/rk/v2", 64)
+ec_ck' | ec_mk   = MAC(ec_ck, 0x02) | MAC(ec_ck, 0x01)
+pq_ck' | pq_mk   = HKDF(empty, pq_ck, SPQR | "Chain Step", 64)
+mk               = HKDF(pq_mk, ec_mk, "epix-channel/triple-hybrid/v1", 32)
+key | nonce      = HKDF(mk, empty, "epix-channel/mk/v2", 44)
+tag | hk | tck'  = MAC(tck, "tag") | MAC(tck, "hdr") | MAC(tck, "chain")
+```
+
+The ECX chain step uses its own label. Each step replaces the prior key.
+Neither ratchet takes the combined message key as input.
+
+### 4.2 Sparse exchange and recovery
+
+Wire epoch `e` starts at 1. A frame for `e` travels under symmetric epoch
+`e − 1`. The Braid protocol identifier is
+`EpixNet-ECX-Braid-v1_MLKEM1024_HMAC-SHA256`. The incremental API produces
+the same key and assembled ciphertext as ordinary ML-KEM-1024. Unused bytes
+in the fixed 1568-byte component field must be zero.
+
+| Kind | Component | Used bytes |
+|---|---|---:|
+| 0 | waiting or acknowledging the new epoch | 0 |
+| 1 | public key header and authenticator | 96 |
+| 5 | first ciphertext part | 1408 |
+| 3 | public key vector acknowledging the complete first part | 1536 |
+| 6 | final ciphertext part and authenticator | 192 |
+
+The encapsulator emits key `e` when it first sends kind 5. The other side
+emits it after verifying kind 6. Each side expands this output exactly once.
+
+```
+RK' | A_ck | A_tck | B_ck | B_tck = HKDF(RK, output, SPQR | "Chain Add Epoch", 160)
+```
+
+The encapsulator pre-registers the next receive window while still sending
+under the old keys. The decapsulator sends kind 0 in wire epoch `e + 1`.
+Receipt of this acknowledgement lets the encapsulator switch sending keys
+and make the next offer. Roles alternate. Repeated sends retransmit the
+current component under fresh message keys. Stale authenticated frames
+can deliver skipped mail without moving Braid backwards. Invalid padding,
+unexpected transitions, key validation failures and authentication failures
+discard the trial state.
+
+### 4.3 Ordering and storage
+
+Each direction counts messages from zero in each symmetric epoch. The
+encrypted header carries the previous epoch's final sending count. On
+transition, keep only the individual skipped keys up to that count and
+discard the old receiving chain. The private index contains the next 64
+tags of each receivable chain and up to 64 skipped tags in total. The full
+tag distinguishes equal counter values in different epochs. At receive
+epoch `n`, retire skipped key pairs from epochs older than `n − 1`. Messages
+delayed beyond these limits may be unreadable.
+
+The payload authenticates the complete encrypted header and public tag.
+Only an authenticated slot can advance Braid. A transaction checks the
+stored session against the state used to seal or open, installs the new
+state and replacement tags, and records the outbox entry or processed mark.
+A retry reuses the committed ciphertext. A restored or forked live session
+can repeat keys and nonces. Recovery requires a fresh incarnation.
 
 ---
 
@@ -273,20 +322,21 @@ Every slot is 1888 bytes:
 | First contact | the masked cell `W` | 1658 |
 | | `SEAL(fc_key, 0^12, th1, IK_A 32 \| ratchet key 32 \| hs_ms 8 \| it_A 8)` | 96 |
 | | `SEAL(message key, th2, payload 118)` | 134 |
-| Established | `SEAL(hk_i, nonce, tag, ratchet key 32 \| pn 4 \| ns 4 \| kem_kind 1 \| kem_obj 1568)` | 1625 |
-| | `SEAL(message key, tag, payload 247)` | 263 |
+| Established | `SEAL(hk_i, nonce, tag, DH 32 \| pn 4 \| ns 4 \| kind 1 \| e 8 \| n 4 \| previous 4 \| component 1568)` | 1641 |
+| | `SEAL(message key, message nonce, tag \| sealed header, padded payload 231)` | 247 |
 | Dummy | random bytes with a random tag | 1888 |
 
-The nonce of an established header is
+The DH counters are little-endian. Wire epoch, PQ counter and previous
+PQ sending count are big-endian. The nonce of an established header is
 `HKDF(salt = empty, ikm = tag, info = "epix-channel/est-hdr-nonce/v2", 12)`.
 Each header key belongs to one tag index, so a key and a nonce never repeat
 together. `fc_key` seals one header only.
 
-The payload of a slot, 114 bytes used, the rest zeros:
+Ordinary mail and sent copies use 114 payload bytes and zero padding.
 
 | Bytes | Contents |
 |---|---|
-| 0 | version, 1 |
+| 0 | version, 2 |
 | 1 | kind: 0 a message, 1 a copy of the sender's own sent mail for a sibling device |
 | 2 to 33 | `K_msg` |
 | 34 to 65 | BLAKE3 of `body_ct` |
@@ -296,6 +346,14 @@ The payload of a slot, 114 bytes used, the rest zeros:
 A receiver checks the body hash before it opens the body, so a slot cannot be
 moved to another record. The body JSON is
 `{"f": sender name, "m": [members], "s": subject, "b": body, "t": sent_ms}`.
+
+**Automatic controls.** Kind 2 is valid only on an established session.
+Byte 2 gives the remaining reply budget (0–9), bytes 3 through 34 hold
+BLAKE3 of a random cover body, and the rest are zero. The envelope uses
+the same smallest bucket, one real slot, seven dummies and ordinary proof
+and signing rules. Each reply decrements the budget. An ordinary send
+supersedes a queued request for a reply on that session. See
+[the scheduling rules](channels.md#automatic-ratchet-replies).
 
 **The cell.** `W` before masking is the Kemeleon rejection encoding of the
 ML-KEM ciphertext, 1658 bytes. Its exact bytes (integer in little-endian, 3
@@ -364,9 +422,12 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
 - **Forward secrecy in a session.** Chain keys and tag chain keys are advanced
   and dropped. A session's state is random and cannot be computed again from
   the seed.
-- **Healing after a compromise.** The DH ratchet brings fresh X25519 secrets
-  with every round trip. It brings no fresh post-quantum secret: see the
-  limits below.
+- **Recovery from a snapshot.** The DH ratchet introduces fresh classical
+  secrets. When a Braid exchange uses fresh secret material from both peers
+  after the compromise, subsequent epochs also refresh the post-quantum
+  message, tag and header chains. An in-flight exchange can still depend on
+  stolen randomness. Recovery requires bidirectional delivery and secure
+  deletion of old state. It has no fixed time bound.
 - **Deniability.** Nothing in a message is signed by the sender's identity.
   The pool record is signed by a throwaway key that is made for that record.
 - **What an observer sees.** How many records a pool gets, on which day, and
@@ -382,14 +443,14 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
   can forge a bundle and take a name's place in new threads. Mail that was
   already sent stays protected. The signed payload is versioned so the
   signature scheme can change with the chain.
-- **The ratchet is not post-quantum.** `ss` enters once, at the handshake. All
-  later keys descend from `SK`, so they keep its protection against a recorded
-  pool. But a session that was compromised once heals only through X25519; an
-  attacker who took a session's state and later breaks X25519 can follow that
-  session. The reserved header fields are where a post-quantum ratchet goes.
-- **The tag chain does not heal.** It is separate from the DH ratchet. Someone
-  who takes a session's tag chain key can recognise that direction's later
-  records and read their headers, though not their content.
+- **Ongoing compromise.** A persistent attacker, an active impersonator,
+  compromised randomness, rollback of a device image or indefinite packet
+  loss can prevent recovery. Access to local mail or backups is outside
+  the transport guarantee. Each device leg must recover independently.
+- **Metadata.** An observer with a copied routing chain can track messages
+  and open headers until a fresh PQ epoch takes effect. Control traffic
+  adds records. An authenticated peer can infer that a device processed
+  traffic even though replies say nothing about a human reading mail.
 - **The seed.** A stolen seed gives the identity key. That lets the thief
   compute `DH2` for every opener ever sent to the device, which removes the
   mask. What is left is a Kemeleon cell that looks random, so the thief still
@@ -424,11 +485,7 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
 | Generation deleted | 2 weeks after `exp` when settled, 6 weeks at the latest |
 | Generations kept | 4 |
 
-Labels: `epix-channel/ik/v1`, and with `/v2`: `prekey`, `bundle-auth`, `inst`,
-`ctx`, `fc-mask`, `fc-hdr`, `pqx3dh`, `rk`, `mk`, `tck`, `est-hdr-nonce`,
-`kemeleon-rand`. MAC inputs: `"tag"`, `"hdr"`, `"chain"`, `0x01`, `0x02`.
-
-## 10. Differences from Signal's PQXDH and Double Ratchet
+## 10. Differences from Signal's protocols
 
 1. No one-time prekeys and no last-resort key: one X25519 prekey and one
    ML-KEM key per generation, deleted together.
@@ -445,8 +502,21 @@ Labels: `epix-channel/ik/v1`, and with `/v2`: `prekey`, `bundle-auth`, `inst`,
    in a replicated pool by exact lookup, and its keys encrypt the headers.
 7. Nonces of established headers are derived from the public tag.
 8. ML-KEM-1024, where PQXDH names Kyber-1024 as one of its options.
+9. This ECX profile encrypts a whole Braid component in each established
+   slot and derives extra per-epoch routing keys. It has its own KDF labels,
+   framing, padding, replay ledger, control policy and AEAD.
 
 ## 11. For a reviewer
+
+The bounded model in `src/tests/braid_model.rs` covers four epochs and
+ideal authenticated components. It checks reachability of progress given
+eventual two-way delivery and compares the real transitions with the model.
+It does not establish cryptographic security or cover arbitrary histories.
+
+- [ ] Review key separation, Braid authentication, the complete header
+      binding, epoch changes, delayed delivery and skipped-key expiry.
+- [ ] Check crash consistency, nonce reuse under rollback, traffic
+      amplification, cover traffic and the limits of device authentication.
 
 - [ ] The hybrid combiner: `SK` and `fc_key` from the concatenation of the
       exchanges and `ss` under HKDF, with the transcript in the salt or input.

@@ -120,8 +120,8 @@ Mail page of v0.7.0 does); the node ignores it.
    the bus, tries each record against the local identities, stores what opens
    in the private files, and serves the `channel*` commands.
 3. **Engine** (`epix-pairwise-engine`). A hybrid handshake (X25519 with
-   ML-KEM-1024) to a prekey generation, then a Double Ratchet with header
-   encryption and a forward-secure detection tag per direction. Every slot is
+   ML-KEM-1024) to a prekey generation, then a Triple Ratchet that also
+   refreshes header keys and detection tags in each direction. Every slot is
    1888 bytes and looks like random bytes, whether it starts a conversation or
    continues one.
 
@@ -179,16 +179,39 @@ session was stored is done, and any other is accepted on the next scan.
 A pool record carries a fresh throwaway signing key. It has no public
 sender, recipient or thread identifier. Nodes scan the replicated pool locally.
 
-Every new device session requires both X25519 and ML-KEM-1024. The first
-header and the session secret depend on both. Later messages use fresh
-symmetric keys derived from that session. This design aims to keep recorded
-mail confidential even if an observer can break X25519 in the future.
+Each new session starts with X25519 and ML-KEM-1024. After the handshake,
+each message combines a Double Ratchet key and an independent post-quantum
+chain key. Fresh ML-KEM exchanges also replace the keys that locate and
+open headers. Recovery after a one-time session leak requires both devices
+to contribute fresh randomness and exchange enough traffic. A stolen
+identity key, a device that stays compromised or an active attacker can
+defeat recovery. Device signatures still use classical secp256k1. The
+[protocol and limits](channel-crypto-spec.md#8-limits) await external review.
 
-The distinction matters after a compromise. Only the handshake adds an
-ML-KEM secret. The Double Ratchet adds fresh X25519 secrets as the parties
-exchange messages. Someone who copies live session state and later breaks
-X25519 can follow that session. Device bundles also rely on classical
-secp256k1 signatures for authentication. See the [protocol limits](channel-crypto-spec.md#8-limits).
+Upgrading retires earlier sessions. Indexed conversations stay readable.
+Unpublished version 4 ciphertext cannot be sent to a version 5 session.
+Check mail marked **Not sent** and resend as needed after peers upgrade.
+Old mail that a device had never indexed may be missed. The original
+single-hub migration's 30-day retention policy is unchanged.
+
+### Automatic ratchet replies
+
+Each ordinary message carries the next exchange component. During a quiet
+period the device can send up to ten encrypted control records on that leg.
+This allows two exchanges under normal alternating delivery. A reply is
+permitted only on a session the local user has already sent on or a verified
+linked-device leg. Strangers who send an opener cannot solicit a reply.
+The name, current keys, active device status and local send policy are
+checked before the reply is committed.
+
+Controls do not create mail, notifications or read receipts. A peer can
+infer that a device processed traffic. Replies are delayed 30–90 seconds,
+limited to one per session per five minutes and one attempt per channel
+per minute. Ordinary sends supersede pending replies. Requests expire after
+24 hours. Automatic sends require an eligible ordinary Mail pool, with at
+most a 20 KiB bucket, 20 proof-of-work bits and no RLN requirement.
+An offline peer, dropped records or a suspended mobile app can delay the
+next key change. The exchange can continue on later mail.
 
 ### Limits on privacy
 
@@ -204,8 +227,8 @@ secp256k1 signatures for authentication. See the [protocol limits](channel-crypt
 ## What the node knows about a sent message
 
 A message of the user's own is in one of these states for each recipient
-name. The node never knows that a recipient got or opened a message, and no
-state says so.
+name. No state reports that a recipient read a message. A storage
+acknowledgement only confirms delivery to a pool peer.
 
 | state | meaning | what the page shows |
 |---|---|---|

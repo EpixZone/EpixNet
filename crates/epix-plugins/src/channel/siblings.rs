@@ -58,7 +58,7 @@ pub(crate) fn unusable_siblings(
             let usable = engine.verify_bundle(&bundle)
                 && engine
                     .bundle_info(&bundle)
-                    .is_some_and(|info| info.exp >= week);
+                    .is_some_and(|info| epix_pairwise_engine::bundle::may_open_in_week(info.exp, week));
             (!usable).then(|| {
                 let digest = hex::encode(sha2::Sha256::digest(bytes));
                 format!("{name}:{}", &digest[..16])
@@ -189,7 +189,7 @@ mod tests {
         (name.to_string(), serde_json::to_vec(bundle).unwrap())
     }
 
-    /// A bundle as the release before this one published it.
+    /// A legacy bundle from before the hybrid handshake.
     fn old_bundle(auth: &str, spk_idx: u64) -> Value {
         json!({
             "v": 3, "xid": "alice.epix", "auth": auth, "ik": "aWs=", "spk": "c3Br",
@@ -215,7 +215,17 @@ mod tests {
         let whole = [file("data.json", &mine), file(&sibling_file, &sibling)];
         assert_eq!(find(week, &whole), "");
 
-        // The sibling's file is still the one of the release before.
+        // The sibling still advertises the retired version of the handshake.
+        let mut previous = sibling.clone();
+        previous["v"] = json!(4);
+        previous.as_object_mut().unwrap().remove("auth_sig");
+        previous.as_object_mut().unwrap().sort_keys();
+        let payload = format!("epix-channel/bundle-auth/v2\n{previous}");
+        previous["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &sibling_key).unwrap());
+        assert!(!find(week, &[file(&sibling_file, &previous)]).is_empty());
+        assert!(!find(exp - 18, &whole).is_empty(), "too far ahead");
+
+        // The sibling still has a pre-hybrid bundle.
         let split = [
             file("data.json", &mine),
             file(&sibling_file, &old_bundle(&sibling_auth, 5)),
