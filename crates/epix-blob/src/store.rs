@@ -3681,62 +3681,71 @@ impl Store {
         Ok(rec.refcount)
     }
 
+    /// Whether a manifest already holds `id`. A read transaction: no commit.
+    pub fn manifest_claimed(&self, id: ObjId) -> io::Result<bool> {
+        self.manifests_claimed(&[id])
+    }
+
+    fn manifests_claimed(&self, ids: &[ObjId]) -> io::Result<bool> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        // A store that has never had a manifest claim has no table yet; that
+        // is "not claimed", not an error.
+        let Ok(owners) = txn.open_table(MANIFEST_OWNERS) else { return Ok(false) };
+        for id in ids {
+            if owners.get(id.0.as_slice()).map_err(db_err)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Install this Store's one persistent accepted-manifest reference.
     ///
     /// A legacy idempotent `pin` with no typed feed owner is migrated into
     /// manifest ownership without inflation. If the persistent feed marker is
     /// present, this atomically adds a distinct manifest reference instead.
-    /// Whether a manifest already holds `id`. A read transaction: no commit.
-    pub fn manifest_claimed(&self, id: ObjId) -> io::Result<bool> {
-        let txn = self.db.begin_read().map_err(db_err)?;
-        // A store that has never had a manifest claim has no table yet; that
-        // is "not claimed", not an error.
-        let Ok(owners) = txn.open_table(MANIFEST_OWNERS) else { return Ok(false) };
-        let claimed = owners.get(id.0.as_slice()).map_err(db_err)?.is_some();
-        Ok(claimed)
+    pub fn claim_manifest(&self, id: ObjId) -> io::Result<bool> {
+        Ok(self.claim_manifests(&[id])? != 0)
     }
 
-    pub fn claim_manifest(&self, id: ObjId) -> io::Result<bool> {
+    /// Claim a group of verified objects in a single durable transaction.
+    /// Returns the number of new claims. A missing or incomplete unowned
+    /// object aborts the group before any new claim becomes visible.
+    pub fn claim_manifests(&self, ids: &[ObjId]) -> io::Result<usize> {
         // Already owned: nothing to record, so no write transaction. Every
         // sign of a user manifest re-registers every declared object of the
         // xite, and each redb commit is a durable fsync, so a held claim
         // answers from a read transaction instead.
-        if self.manifest_claimed(id)? {
-            return Ok(false);
+        if ids.is_empty() || self.manifests_claimed(ids)? {
+            return Ok(0);
         }
         let txn = self.db.begin_write().map_err(db_err)?;
-        let claimed = {
+        let mut claimed = 0;
+        {
             let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
-            let mut record: ObjRecord = objects
-                .get(id.0.as_slice())
-                .map_err(db_err)?
-                .map(|guard| dec(guard.value()))
-                .transpose()?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("object {id}")))?;
             let mut owners = txn.open_table(MANIFEST_OWNERS).map_err(db_err)?;
-            if owners
-                .get(id.0.as_slice())
-                .map_err(db_err)?
-                .is_some()
-            {
+            let feeds = txn.open_table(FEED_OWNERS).map_err(db_err)?;
+            for id in ids {
                 // Already owned: idempotent, even for an incomplete record -
                 // revalidate deliberately converts a torn slab to an empty
                 // sparse target WHILE preserving its owner markers, and a
                 // re-claim of that preserved owner must not error.
-                false
-            } else {
+                if owners.get(id.0.as_slice()).map_err(db_err)?.is_some() {
+                    continue;
+                }
+                let mut record: ObjRecord = objects
+                    .get(id.0.as_slice())
+                    .map_err(db_err)?
+                    .map(|guard| dec(guard.value()))
+                    .transpose()?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("object {id}")))?;
                 if !record.is_complete() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("object {id} is incomplete"),
                     ));
                 }
-                let feed_owned = txn
-                    .open_table(FEED_OWNERS)
-                    .map_err(db_err)?
-                    .get(id.0.as_slice())
-                    .map_err(db_err)?
-                    .is_some();
+                let feed_owned = feeds.get(id.0.as_slice()).map_err(db_err)?.is_some();
                 if feed_owned || record.refcount == 0 {
                     record.refcount = record.refcount.checked_add(1).ok_or_else(|| {
                         io::Error::new(
@@ -3749,9 +3758,9 @@ impl Store {
                         .map_err(db_err)?;
                 }
                 owners.insert(id.0.as_slice(), 1).map_err(db_err)?;
-                true
+                claimed += 1;
             }
-        };
+        }
         txn.commit().map_err(db_err)?;
         Ok(claimed)
     }
@@ -6585,6 +6594,43 @@ mod tests {
         let _store = Store::open(store_dir.path()).unwrap();
         assert!(!abandoned.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn manifest_claim_batch_is_atomic_idempotent_and_preserves_other_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let feed = ObjId::of(b"feed");
+        let pin = ObjId::of(b"pin");
+        let missing = ObjId::of(b"missing");
+        store.insert_bytes(feed, Ns::Plain, b"feed", 1).unwrap();
+        store.insert_bytes(pin, Ns::Plain, b"pin", 1).unwrap();
+        store.claim_feed(feed).unwrap();
+        store.pin(pin).unwrap();
+
+        assert_eq!(store.claim_manifests(&[]).unwrap(), 0);
+        let group = [feed, pin, missing];
+        assert_eq!(
+            store.claim_manifests(&group).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        store.ensure_sparse(missing, Ns::Plain, 7, 1).unwrap();
+        assert_eq!(
+            store.claim_manifests(&group).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(store.manifest_owned_ids().unwrap().is_empty());
+        assert_eq!(store.required(feed).unwrap().refcount, 1);
+
+        assert_eq!(store.claim_manifests(&[feed, pin, feed]).unwrap(), 2);
+        assert_eq!(store.claim_manifests(&[pin, feed]).unwrap(), 0);
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.manifest_owned_ids().unwrap().len(), 2);
+        assert_eq!(store.required(feed).unwrap().refcount, 2);
+        assert_eq!(store.required(pin).unwrap().refcount, 1);
+        assert!(store.release_manifest(feed).unwrap());
+        assert_eq!(store.required(feed).unwrap().refcount, 1);
     }
 
     #[test]

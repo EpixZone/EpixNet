@@ -67,7 +67,7 @@ PLATFORM_NAME=iphoneos        ios/build-rust.sh
 ## Notes
 
 - **Features.** The iOS build deliberately leaves out the `bittorrent` feature (the media engine and tracker discovery); do not add it there. `bridges` adds Tor Snowflake bridges for censored networks: its library is downloaded from a pinned release and checked against a recorded digest during the build, and if it is unavailable the node falls back to a direct Tor connection.
-- **Offline transports.** `mesh` (a Reticulum mesh) and `local-discovery` (peer discovery over LAN broadcast) work with no internet at all. Both ship switched off: the `mesh` and `local_discovery` settings default to off, and while they are off the node starts no task and opens no socket for either. LAN discovery also needs `NSLocalNetworkUsageDescription` in `Info.plist` (already present); without it iOS drops the broadcasts without an error.
-- **Ports.** The app serves its UI on `127.0.0.1:43210` and its file server on `26553`, not the desktop defaults, because the simulator shares the Mac's network and would otherwise collide with a desktop node.
-- **Foreground only.** iOS suspends the app shortly after it goes to the background, so the node syncs and seeds only while the app is open.
+- **Offline transports.** Enable Reticulum over TCP or LAN discovery in Config. Both default to off. The iOS app includes the local network usage description needed for LAN discovery. Direct Bluetooth and Wi-Fi Aware links currently require two compatible Android devices. See [offline networking](../mesh-offline.md).
+- **UI port.** The app requests `127.0.0.1:42222` and retries on a system-assigned port if that address is busy.
+- **Background work.** Set a sync interval in Config to check active xites. Approve scheduled EVX programs separately for each xite. iOS decides when to run a task and can end it early. The app releases the task when work finishes. See [background sync and EVX](../evx-mobile.md) and [device testing](../../ios/README.md#test-evx-on-ios).
 - The embedded I2P router builds with no extra system libraries. Contributor notes for all the shells live in [`shells/README.md`](../../shells/README.md).

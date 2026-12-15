@@ -1,5 +1,5 @@
 //! Multi-peer fetch scheduler: a sliding window of rarest-first batches
-//! with progress-based (stall-only) failure and duplication.
+//! with progress-based failure and bounded duplication.
 //!
 //! The driver ([`Swarm`]) fetches an object's missing chunk groups from
 //! many peers at once — torrent-style striping — so a hot object comes
@@ -13,10 +13,10 @@
 //! - **sliding window**: up to [`PIPELINE_DEPTH`] batches stay in flight
 //!   per healthy peer, each slot refilled the moment its batch completes.
 //!   There is no round barrier for one slow batch to hold up.
-//! - **stall-only failure/duplication**: a batch fails (or is raced onto
-//!   another peer) only when NO new bytes arrive for a transport-aware
-//!   stall window — an onion circuit moving 1 MiB at 100 KB/s is slow,
-//!   not dead, and must never be cut down by an elapsed-time deadline.
+//! - **stall-based failure/duplication**: a batch normally races another
+//!   peer only after a transport-specific window with no incoming bytes.
+//!   A xite download can also use one idle peer for its last outstanding
+//!   range. The moving primary stays live and incurs no strike if it loses.
 //!   Duplicates go to equal-or-lower-latency classes only and are capped,
 //!   so a stall can't fan out unboundedly.
 //! - **durable progress**: a failed batch keeps the groups its streamed
@@ -610,10 +610,70 @@ pub struct Swarm {
     peer_stats: Mutex<PeerStats>,
     /// Live reporting sink, when the caller wants one.
     observer: Option<Arc<dyn FetchObserver>>,
+    tail: Option<TailRescue>,
     /// Freeze the peer set at fetch entry (never admit joiners),
     /// overriding the `EPIX_EDX_FROZEN_SESSION` env default. Tests pin it
     /// so they are immune to the process environment.
     frozen_session: Option<bool>,
+}
+
+/// Only an outstanding range covering all remaining groups may be raced.
+/// The window publishes eligible peers again when a new link joins.
+struct TailRescue {
+    last_file: tokio::sync::watch::Receiver<bool>,
+    candidates: tokio::sync::watch::Sender<Vec<usize>>,
+}
+
+impl TailRescue {
+    fn update(&self, window: &Window<'_>, remaining: u64) {
+        if window.futs.len() == 1 && window.inflight.count() == remaining {
+            let now = tokio::time::Instant::now();
+            let idle = (0..window.load.len())
+                .filter(|&i| window.load[i] == 0 && window.schedulable(i, now))
+                .collect();
+            self.candidates.send_replace(idle);
+        } else if !self.candidates.borrow().is_empty() {
+            self.candidates.send_replace(Vec::new());
+        }
+    }
+
+    async fn target(
+        &self,
+        roster: &Roster,
+        prim: &PeerHandle,
+        groups: &[u64],
+        stats: &Mutex<ClassStats>,
+    ) -> usize {
+        let mut last = self.last_file.clone();
+        if last.wait_for(|last| *last).await.is_err() {
+            return std::future::pending().await;
+        }
+        let mut candidates = self.candidates.subscribe();
+        // Give the primary a head start even if this was the only file.
+        // A peer may join or finish its other transfers during the grace.
+        loop {
+            let _ = candidates.wait_for(|peers| !peers.is_empty()).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let stats = stats.lock().expect("stats");
+            let peers = roster.snapshot();
+            if let Some(target) = candidates
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let p = &peers[i];
+                    p.label != prim.label
+                        && stats.rtt(p.class) <= stats.rtt(prim.class)
+                        && !p.conn.is_closed()
+                        && p.conn.queued_fetch_requests() == 0
+                        && groups.iter().all(|g| p.bits.contains(*g))
+                })
+                .min_by_key(|&i| stats.rtt(peers[i].class))
+            {
+                return target;
+            }
+        }
+    }
 }
 
 /// What a completed fetch produced (for metrics/tests).
@@ -964,6 +1024,7 @@ impl Swarm {
             stats: Mutex::new(ClassStats::default()),
             peer_stats: Mutex::new(PeerStats::default()),
             observer: None,
+            tail: None,
             frozen_session: None,
         }
     }
@@ -971,6 +1032,17 @@ impl Swarm {
     /// Report this fetch's per-peer progress to `observer` as it runs.
     pub fn with_observer(mut self, observer: Arc<dyn FetchObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Allow an idle peer to race the final range once this object is the
+    /// last file in a xite download tier. Media and bulk swarms opt out by
+    /// default so ordinary transfers that keep moving are never duplicated.
+    pub fn with_tail_rescue(mut self, last_file: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.tail = Some(TailRescue {
+            last_file,
+            candidates: tokio::sync::watch::Sender::new(Vec::new()),
+        });
         self
     }
 
@@ -1037,6 +1109,7 @@ impl Swarm {
     ) -> std::io::Result<FetchReport> {
         let mut report = FetchReport::default();
         let mut remaining = needed.clone();
+        let wanted = needed.count();
         if let Some(obs) = &self.observer {
             obs.on_fetch_wanted(needed);
         }
@@ -1095,6 +1168,9 @@ impl Swarm {
                 batch_groups,
                 &mut report,
             );
+            if let Some(tail) = &self.tail {
+                tail.update(&window, wanted.saturating_sub(report.groups_fetched));
+            }
             if window.futs.is_empty() {
                 let idle = IdleCtx {
                     joiners: &mut joiners,
@@ -1310,8 +1386,8 @@ impl Swarm {
 
     /// Fetch `batch` from peer `primary` (a roster index), progress-based:
     /// the primary is duplicated onto up to MAX_DUPLICATES faster-or-equal
-    /// peers only when it STALLS (no new bytes for its class's stall
-    /// window), never merely for being slow; the batch fails only when
+    /// peers on a stall, or one idle peer for the last range of a xite
+    /// download (see `with_tail_rescue`). The batch fails only when
     /// nobody moves bytes for a stall window or the absolute cap runs out.
     /// First success wins; the object store's idempotent verified writes
     /// make a late duplicate harmless, and a failed batch keeps the groups
@@ -1370,6 +1446,7 @@ impl Swarm {
         // server's own comeback hint, which sizes that cooldown.
         let mut primary_busy = false;
         let mut primary_retry: Option<Duration> = None;
+        let mut tail_target = None;
         let primary_errored = tokio::select! {
             res = &mut primary_fut => match res {
                 Ok(_) => {
@@ -1385,6 +1462,15 @@ impl Swarm {
                 }
             },
             _ = stalled(&progress, stall) => false,
+            target = async {
+                match &self.tail {
+                    Some(tail) => tail.target(roster, &prim, &groups, &self.stats).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tail_target = Some(target);
+                false
+            }
             _ = tokio::time::sleep(cap) => {
                 // Absolute cap with the primary mid-flight: abandon it (the
                 // cancel-on-abandon guard stops the peer; the streamed
@@ -1403,7 +1489,8 @@ impl Swarm {
             .iter()
             .enumerate()
             .filter(|(i, p)| {
-                *i != primary
+                tail_target.is_none_or(|target| target == *i)
+                    && *i != primary
                     && p.label != prim.label
                     && ok_classes.contains(&p.class)
                     && groups.iter().all(|g| p.bits.contains(*g))
@@ -1437,7 +1524,11 @@ impl Swarm {
         let mut racers: Vec<BoxFut<'_>> = Vec::new();
         for &t in &targets {
             let handle = peers[t].clone();
-            racers.push(Box::pin(async move { fetch_from(handle).await.map(|_| t) }));
+            let charge = handle.conn.charge_fetch(batch.end - batch.start);
+            racers.push(Box::pin(async move {
+                let _charge = charge;
+                fetch_from(handle).await.map(|_| t)
+            }));
         }
         // Only re-race the primary if it is still pending; a completed
         // (errored) primary must not be polled again.
@@ -1455,6 +1546,9 @@ impl Swarm {
             .chain((!primary_errored).then(|| stall_timeout(prim.class)))
             .max()
             .unwrap_or(stall);
+        // Starting a speculative request must not shorten the original
+        // peer's queue-adjusted stall window.
+        let race_stall = if tail_target.is_some() { stall } else { race_stall };
         let winner = tokio::select! {
             w = select_first_ok(racers) => w,
             _ = stalled(&progress, race_stall) => None,
@@ -1466,15 +1560,15 @@ impl Swarm {
                 let mut out = BatchOutcome::won(
                     groups, primary, w, peers[w].label.clone(), dups, cls, start.elapsed(),
                 );
-                // A rescue is a strike against the primary: it stalled (or
-                // errored) its way into this race and somebody else had to
-                // deliver its batch. Without the strike its fail count
+                // A speculative race carries no strike. Only penalize the
+                // primary if it stalled or errored and somebody else had to
+                // deliver its batch. Without that strike its fail count
                 // never moves, pick_peer keeps assigning it, and every one
                 // of its batches eats a stall window plus a duplicate —
                 // PEER_FAIL_LIMIT exhaustion would never engage against a
                 // peer that accepts requests but sends nothing. A primary
                 // that REFUSED (BUSY) gets a cooldown instead of the strike.
-                if w != primary {
+                if w != primary && tail_target.is_none() {
                     if primary_busy {
                         out.busy_peer = Some(primary);
                         out.retry_after = primary_retry;
@@ -2518,6 +2612,39 @@ mod tests {
             .await;
         assert_eq!(outcome.duplicates, 0, "a moving transfer is never raced");
         assert_eq!(outcome.winner_label.as_deref(), Some("trickle"));
+    }
+
+    #[tokio::test]
+    async fn a_bad_tail_alternate_does_not_cancel_a_valid_moving_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let data = vec![7u8; 120_000];
+        let id = ObjId::of(&data);
+        let size = data.len() as u64;
+        let attempts = Arc::new(AtomicU64::new(0));
+        let peers = [
+            PeerHandle {
+                conn: trickle_conn(&data, Duration::from_millis(500)),
+                class: Class::Clearnet,
+                bits: GroupBits::complete(size),
+                label: "moving".into(),
+            },
+            PeerHandle {
+                conn: counting_serving_conn(&vec![9u8; data.len()], attempts.clone()),
+                class: Class::Clearnet,
+                bits: GroupBits::complete(size),
+                label: "wrong-root".into(),
+            },
+        ];
+        let mut swarm = Swarm::new(store.clone(), id, size)
+            .with_tail_rescue(tokio::sync::watch::channel(true).1);
+        let needed = needed_groups(&store, id, size).unwrap();
+        let report = swarm.fetch(&needed, &peers, Deadline::background(), 2).await.unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(report.requests_issued, 1, "no primary restart");
+        assert_eq!(report.duplicates_issued, 1);
+        assert_eq!(report.by_peer.get("moving"), Some(&needed.count()));
+        assert_eq!(store.read_bytes(id, 2).unwrap(), data);
     }
 
     // Real (not paused) time: race_batch measures its budget with

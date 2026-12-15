@@ -327,8 +327,7 @@ pub async fn fetch_ranges(
 
 /// [`fetch_ranges`], reporting liveness: `progress` is bumped by every
 /// received byte (and by the incremental commits decoding them), so the
-/// scheduler can tell a slow-but-moving transfer from a stalled one
-/// (`sched::race_batch`'s stall-only duplication).
+/// scheduler can tell a slow-but-moving transfer from a stalled one.
 ///
 /// Progress is durable: every FLUSH_BYTES the buffered slice prefix is
 /// verified-decoded into the store, and abandonment salvages the tail

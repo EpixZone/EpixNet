@@ -3985,6 +3985,9 @@ impl RuntimeEdxFetcher {
         // took 22s of a 52s core download that way. A sliding window keeps the
         // links busy; materializing stays on this task, which owns `batch`.
         const LARGE_FILE_CONCURRENCY: usize = 4;
+        // One range can hold this entire tier open even when other peers
+        // are idle. Signal the surviving swarm, regardless of start order.
+        let (last_tx, last_rx) = tokio::sync::watch::channel(remaining.len() == 1);
         let mut queue = remaining.into_iter();
         let mut fetching: tokio::task::JoinSet<(Res, bool)> = tokio::task::JoinSet::new();
         let mut spawn_next = |fetching: &mut tokio::task::JoinSet<(Res, bool)>| {
@@ -3996,11 +3999,12 @@ impl RuntimeEdxFetcher {
             // that began on one link widens as the rest arrive.
             let (store, session) = (store.clone(), session.clone());
             let serving = progress.serving.clone();
+            let last_file = last_rx.clone();
             let address = address.to_string();
             fetching.spawn(async move {
                 let complete = this
                     .fetch_one_over_session(
-                        &address, &store, r.id, r.size, &session, deadline, now, &serving,
+                        &address, &store, r.id, r.size, &session, deadline, now, &serving, last_file,
                     )
                     .await;
                 (r, complete)
@@ -4014,6 +4018,9 @@ impl RuntimeEdxFetcher {
         }
         while let Some(joined) = fetching.join_next().await {
             spawn_next(&mut fetching);
+            if fetching.len() == 1 {
+                last_tx.send_replace(true);
+            }
             let Ok((r, complete)) = joined else { continue };
             let done = complete
                 && self.materialize_into_batch(address, &r, store, progress, batch).await;
@@ -4206,6 +4213,7 @@ impl RuntimeEdxFetcher {
         deadline: Deadline,
         now: u64,
         serving: &Arc<Mutex<HashSet<String>>>,
+        last_file: tokio::sync::watch::Receiver<bool>,
     ) -> bool {
         if store.is_complete(id).unwrap_or(false) {
             return true;
@@ -4232,8 +4240,9 @@ impl RuntimeEdxFetcher {
             return false;
         };
         let Ok(needed) = needed_groups(store, id, size) else { return false };
-        let mut swarm =
-            Swarm::new(store.clone(), id, size).with_observer(self.xfer.scope(id, address));
+        let mut swarm = Swarm::new(store.clone(), id, size)
+            .with_observer(self.xfer.scope(id, address))
+            .with_tail_rescue(last_file);
         if let Ok(report) = swarm.fetch_growable(&needed, vec![first], joiners, deadline, now).await {
             for (label, _) in report.by_peer.iter().filter(|(_, groups)| **groups > 0) {
                 BatchProgress::note_peer(serving, label);

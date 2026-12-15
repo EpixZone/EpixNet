@@ -1815,8 +1815,18 @@ async fn clone_xite_with_progress(
     // Shortening the hold means teaching the staged-promotion machinery to
     // release and revalidate the guard around the download - a design change,
     // not a patch. Bounded to a xite's first clone.
-    let transaction =
-        begin_clone_root_transaction(progress, address, staged_bytes.as_deref()).await?;
+    let transaction = match begin_clone_root_transaction(progress, address, staged_bytes.as_deref()).await {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            // A concurrent resync may have committed the root while this
+            // clone waited for the manifest lock. Reuse only a complete,
+            // verified local copy, just as at clone entry.
+            if let Ok((local, true)) = load_clone_xite(address, data_dir).await {
+                return Ok((local.content, 0, Vec::new()));
+            }
+            return Err(error);
+        }
+    };
     discovery.forward_late(peer_count);
 
     let emit = clone_file_progress(&xite, progress, address, peer_count);
@@ -3191,6 +3201,7 @@ impl Drop for ResolveSlot {
 /// string is the last Tor status seen.
 enum TorWait {
     Up,
+    CoreReady,
     Failed(String),
     TimedOut(String),
 }
@@ -3639,7 +3650,7 @@ impl OnDemand {
             )
             .await;
         let status = match self.poll_tor_bootstrap(address).await {
-            TorWait::Up => return true,
+            TorWait::Up | TorWait::CoreReady => return true,
             TorWait::Failed(status) | TorWait::TimedOut(status) => status,
         };
         // Tor failed or dragged past the cap: proceed over clearnet only when
@@ -3671,10 +3682,21 @@ impl OnDemand {
     /// joins mid-wait must still hear about it.
     async fn poll_tor_bootstrap(&self, address: Option<&str>) -> TorWait {
         let mut last_status = String::new();
+        let local = address.filter(|_| !self.tor_always.load(std::sync::atomic::Ordering::Relaxed));
         for tick in 0..240 {
             let (up, status) = self.state.tor_status().await;
             if up {
                 return TorWait::Up;
+            }
+            // A concurrent sync can finish the whole core over a local
+            // link while Tor is still starting. Let the normal clone path
+            // verify and finalize it. Always mode still requires Tor.
+            if let Some(key) = local {
+                if self.state.xite_file_exists(key, "content.json").await
+                    && self.state.xite_core_complete(key).await
+                {
+                    return TorWait::CoreReady;
+                }
             }
             if status != last_status || tick % 10 == 0 {
                 self.tell_tor(address, "waiting_tor", &status);
@@ -4019,6 +4041,10 @@ impl OnDemand {
             }
             grant_dashboard_admin(&self.state, address).await;
         }
+        // The resolver returns once the entry is registered. Keep the
+        // document request attached to this clone during transport startup
+        // too, or it can receive a 503 and wait 30s to reload.
+        self.state.begin_clone(address);
         // Onion-seeded xites are only reachable once Tor is up. On a cold
         // start the plain TCP transport is still installed, so wait for the
         // onion-capable transport before dialing - otherwise a fresh
@@ -4027,6 +4053,7 @@ impl OnDemand {
         // Always mode, if Tor never comes up, abort rather than clone over
         // clearnet and leak the real IP.
         if !self.await_tor_ready(Some(address)).await {
+            self.state.end_clone(address);
             let (_, tor_status) = self.state.tor_status().await;
             self.state.push_clone_event(
                 address,
@@ -4039,9 +4066,7 @@ impl OnDemand {
                     .to_string(),
             );
         }
-        // Mark the download in flight: the html serving gate holds the
-        // page document back until the core set is on disk.
-        self.state.begin_clone(address);
+        self.state.set_clone_status(address, "discovering", None, None);
         let cloned = self.clone_with_retries(address, data_dir).await;
         self.state.end_clone(address);
         let (content, bytes, user_files) = match cloned {
@@ -7652,6 +7677,53 @@ mod tests {
 
         assert!(error.contains("invalid node config"), "{error}");
         assert!(!route_armed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn clone_retry_local_core_finishes_during_tor_startup_unless_always_required() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let key = "01".repeat(32);
+        let address = address_for_privatekey(&key);
+        let path = dir.path().join("data").join(&address);
+        let storage = XiteStorage::new(&path);
+        state.add_xite(&address, XiteEntry {
+            storage: storage.clone(), content: None,
+        }).await;
+        let resolver = OnDemand {
+            state: state.clone(), data_root: dir.path().to_path_buf(), trackers: vec![],
+            network_disabled: false, me: std::sync::Weak::new(),
+            in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            in_flight_token: AtomicU64::new(0),
+            tor_expected: AtomicBool::new(true),
+            tor_always: AtomicBool::new(false),
+            resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            verifier_wake: tokio::sync::Notify::new(),
+        };
+        state.set_tor_status(false, "Bootstrapping").await;
+        let root = signed_manifest(serde_json::json!({
+            "address": address, "modified": 1,
+            "files": {"index.html": {"size": 5, "sha512": XiteStorage::hash_bytes(b"ready")}}
+        }), &key);
+        storage.write("content.json", &root).unwrap();
+        let clone = resolver.clone_or_resume(&address, &address, &path, true, true);
+        tokio::pin!(clone);
+        assert!(timeout(Duration::from_millis(100), &mut clone).await.is_err());
+        assert!(state.is_cloning(&address), "the document must wait for the active attempt");
+        storage.write("index.html", b"ready").unwrap();
+        timeout(Duration::from_secs(3), &mut clone).await.unwrap().unwrap();
+        assert!(!state.is_cloning(&address));
+        assert_eq!(state.clone_status(&address)["state"], "complete");
+        assert!(state.content(&address).await.is_some());
+
+        resolver.tor_always.store(true, Ordering::Relaxed);
+        state.set_tor_status(false, "Failed").await;
+        let result = resolver.clone_or_resume(&address, &address, &path, true, true).await;
+        assert!(result.unwrap_err().contains("Always mode"));
+        assert!(!state.is_cloning(&address), "failed transport startup must release the attempt");
     }
 
     #[tokio::test]

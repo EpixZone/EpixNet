@@ -56,7 +56,6 @@ function wrapper(windowOverrides) {
       screen_visible: true,
       noteProgress() {}, printLine() {}, setStage() {},
     },
-    noteContentSync() {},
     displayConfirm(message, label, accept, id, dismiss) { prompts.push({ message, label, accept, dismiss }); },
     ws: {
       cmd(command, params, callback) { commands.push({ command, params }); callback("ok"); },

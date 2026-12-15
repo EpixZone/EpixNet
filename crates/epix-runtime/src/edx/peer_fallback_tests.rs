@@ -50,6 +50,14 @@ impl PeerWire {
         (incoming.stream, objs)
     }
 
+    async fn send_chunk(&self, stream: u64, data: &[u8], last: bool) {
+        let body = FrameBody::Data {
+            last,
+            bytes: data.to_vec(),
+        };
+        self.conn.send(Frame { stream, body }).await.unwrap();
+    }
+
     async fn answer(&self, stream: u64, items: Vec<(ObjId, Vec<u8>)>) {
         self.conn
             .send(Frame {
@@ -226,6 +234,7 @@ async fn range_batch_uses_late_holder_after_a_missing_or_silent_bitfield() {
             Deadline::background(),
             2,
             &serving,
+            watch::channel(true).1,
         );
         tokio::pin!(fetch);
         let query = tokio::select! {
@@ -290,4 +299,122 @@ async fn range_batch_uses_late_holder_after_a_missing_or_silent_bitfield() {
         );
         server.abort();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_xite_range_can_finish_on_an_idle_peer_while_the_first_still_sends() {
+    use epix_blob::bitfield::GroupBits;
+    use epix_blob::verified::{encode_slice, OutboardBytes};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("last file", root.path());
+    let fetcher = RuntimeEdxFetcher::new(state, epix_crypt::new_seed(), None);
+    let store = Arc::new(Store::open(root.path().join("store")).unwrap());
+    // A first-paint script above the GetMany cutoff, but small enough that
+    // the first positive bitfield can claim its entire range in one request.
+    let bytes = vec![23u8; 505_826];
+    let id = ObjId::of(&bytes);
+    let size = bytes.len() as u64;
+    let mut slice = Vec::new();
+    encode_slice(
+        &bytes,
+        &OutboardBytes::from_slice(&bytes),
+        std::slice::from_ref(&(0..size)),
+        &mut slice,
+    )
+    .unwrap();
+    let (first, mut slow) = duplex_peer("slow");
+    let (sibling, mut other_lane) = duplex_peer("slow");
+    let (occupied, mut busy) = duplex_peer("busy");
+    let charge = occupied.conn.charge_fetch(size);
+    let (second, mut fast) = duplex_peer("fast");
+    let (session, growth) = session(vec![first, sibling, occupied, second]);
+    drop(growth);
+    let serving = Arc::new(Mutex::new(HashSet::new()));
+    let (last_tx, last_rx) = watch::channel(false);
+    let fetch = fetcher.fetch_one_over_session(
+        "range-test",
+        &store,
+        id,
+        size,
+        &session,
+        Deadline::tight(),
+        2,
+        &serving,
+        last_rx,
+    );
+    let advertise = async |peer: &mut PeerWire| {
+        let runs = GroupBits::complete(size).to_wire();
+        let probe = peer.incoming.recv().await.unwrap();
+        assert!(matches!(probe.req, Req::GetBitfield { obj } if obj == id));
+        peer.conn
+            .respond(probe.stream, Resp::Bitfield { size, runs })
+            .await
+            .unwrap();
+    };
+    let observe = async {
+        advertise(&mut slow).await;
+        let primary = slow.incoming.recv().await.unwrap();
+        assert!(matches!(primary.req, Req::GetRange { obj, .. } if obj == id));
+        advertise(&mut other_lane).await;
+        advertise(&mut busy).await;
+        advertise(&mut fast).await;
+        // Trickle valid data every second. This resets the stall detector,
+        // even though the idle peer could already finish the whole request.
+        let start = tokio::time::Instant::now();
+        for (i, chunk) in slice.chunks(20_000).take(9).enumerate() {
+            if i == 3 {
+                // The other files in the tier just finished.
+                last_tx.send_replace(true);
+            }
+            slow.send_chunk(primary.stream, chunk, false).await;
+            if let Ok(rescue) =
+                tokio::time::timeout(Duration::from_secs(1), fast.incoming.recv()).await
+            {
+                assert!(
+                    start.elapsed() >= Duration::from_secs(5),
+                    "no race before the last file's grace"
+                );
+                let rescue = rescue.unwrap();
+                assert!(matches!(rescue.req, Req::GetRange { obj, .. } if obj == id));
+                tokio::time::resume(); // The store verifies on real blocking threads.
+                for (i, chunk) in slice.chunks(60_000).enumerate() {
+                    let last = (i + 1) * 60_000 >= slice.len();
+                    fast.send_chunk(rescue.stream, chunk, last).await;
+                }
+                return primary.stream;
+            }
+        }
+        panic!("the last file stayed pinned to a trickling link for six seconds");
+    };
+    let (complete, primary) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(fetch, observe)
+    })
+    .await
+    .unwrap();
+    assert!(complete);
+    assert_eq!(store.read_bytes(id, 2).unwrap(), bytes);
+    assert_eq!(
+        *serving.lock().unwrap(),
+        HashSet::from(["fast".to_string()])
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !slow.conn.take_cancelled(primary) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop the losing stream promptly");
+    assert!(
+        other_lane.incoming.try_recv().is_err(),
+        "skip the same peer's other lane"
+    );
+    assert!(busy.incoming.try_recv().is_err(), "skip a busy link");
+    drop(charge);
+    assert!(fast.incoming.try_recv().is_err());
+    assert!(slow.incoming.try_recv().is_err());
+    assert!(session
+        .peers()
+        .iter()
+        .all(|p| p.conn.queued_fetch_requests() == 0));
 }

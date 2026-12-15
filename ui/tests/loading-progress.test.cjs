@@ -52,7 +52,7 @@ function fixture() {
   vm.runInContext(loading + '\nvar Wrapper=function(){};\n' + ['setXiteInfo', 'onPageLoad', 'reloadXiteInfo', 'startResolvePoll', 'pollResolveStatus', 'setResolveStatus', 'newInnerDocument', 'innerIsReady', 'probeInner', 'announceWebsocket', 'clearIframeReload', 'loadingDocumentReady', 'setInnerLoadState', 'expectedInnerOrigin', 'onMessageInner', 'handleMessage', 'onOpenWebsocket', 'handleMessageWebsocket'].map(method).join('\n'), context);
   const wrapper = Object.assign(Object.create(context.Wrapper.prototype), {
     xite_info: null, inner, inner_loaded: false, inner_ready: false,
-    event_xite_info: { resolve() {} }, noteContentSync() {}, log() {}, reloadXiteInfo() {},
+    event_xite_info: { resolve() {} }, log() {}, reloadXiteInfo() {},
     sendInner() {}, updateProgress() {}, pollNotificationCount() {}, setAnnouncerInfo() {}, ws: { connected: true, ws: { readyState: 1 }, cmd() {} },
   });
   const load = new context.window.Loading(wrapper);
@@ -80,6 +80,56 @@ function info(event, extra = {}) {
     size_limit: 10, started_task_num: 4, tasks: 2, bad_files: 2, peers: 1,
     event, ...extra };
 }
+
+test('background post sync reaches the open page without a download notification', () => {
+  const f = fixture();
+  f.context.window.address = 'test.epix';
+  f.context.window.show_loadingscreen = false;
+  f.load.screen_visible = false;
+  f.wrapper.xite_info = info(null);
+  const notices = [], received = [];
+  f.wrapper.notifications = { add: (...args) => notices.push(args) };
+  f.wrapper.sendInner = message => received.push(message.params.event);
+  for (const event of ['file_added', 'file_done']) {
+    f.wrapper.handleMessageWebsocket({
+      cmd: 'setSiteInfo', params: info([event, 'data/users/author.epix/post.json']),
+    });
+    assert.deepEqual(notices, []);
+  }
+  assert.deepEqual(received, [
+    ['file_added', 'data/users/author.epix/post.json'],
+    ['file_done', 'data/users/author.epix/post.json'],
+  ]);
+  f.wrapper.handleMessageWebsocket({ cmd: 'setSiteInfo', params: info(['file_done', 'index.html']) });
+  assert.equal(notices[0][0], 'modified', 'an updated page still offers a reload');
+});
+
+test('full file count waits for registration without claiming a peer outage or opening early', () => {
+  for (const status of [
+    { state: 'downloading' }, { state: 'waiting' },
+    { state: 'waiting', reason: 'tor_bootstrapping' },
+  ]) {
+    const f = fixture();
+    f.wrapper.setXiteInfo(info(null, {
+      started_task_num: 84, tasks: 0, bad_files: 0, clone_status: { ...status, attempt: 1 },
+    }));
+    assert.equal(f.stages.at(-1).label, 'Finishing the download');
+    assert.equal(f.load.screen_visible, true);
+    assert.equal(f.reloaded(), 0);
+    f.load.showCloneStatus({ state: 'waiting', attempt: 1, reason: 'content_unverified', next_retry_at: 1010 });
+    assert.match(f.stages.at(-1).detail, /verify/);
+    assert.match(f.context.$('.loading-retry-note').text(), /10s/);
+    f.load.showCloneStatus({ state: 'complete', attempt: 2 });
+    assert.equal(f.stages.at(-1).label, 'Opening your xite');
+  }
+});
+
+test('a Tor bootstrap snapshot keeps the connection stage during a partial transfer', () => {
+  const f = fixture();
+  f.load.setTransfer(2, 84, 0);
+  f.load.showCloneStatus({ state: 'waiting', reason: 'tor_bootstrapping', attempt: 1 });
+  assert.equal(f.stages.at(-1).label, 'Connecting to Tor');
+});
 
 test('blank manifest titles preserve the wrapper title on load and siteInfo updates', () => {
   for (const title of ['', '  ', 'My xite']) {
