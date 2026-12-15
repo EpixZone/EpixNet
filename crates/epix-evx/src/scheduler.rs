@@ -1208,6 +1208,7 @@ mod tests {
         let grant = XiteGrant {
             xite: xite.into(),
             tracker_signer: None,
+            network_digest: None,
             tracker_urls: None,
             publisher: xite.into(),
             enabled: true,

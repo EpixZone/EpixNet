@@ -62,7 +62,7 @@ impl Limits {
         }
         range_u64("memory_bytes", self.memory_bytes, 65_536, 256 * 1024 * 1024)?;
         range_u64("fuel", self.fuel, 1, 1_000_000_000_000)?;
-        range_u64("host_calls", u64::from(self.host_calls), 1, 1024)?;
+        range_u64("host_calls", u64::from(self.host_calls), 1, 16_384)?;
         range_u64("storage_bytes", self.storage_bytes, 0, 1024 * 1024 * 1024)?;
         range_u64(
             "process_rss_bytes",

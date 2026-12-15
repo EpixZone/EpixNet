@@ -143,6 +143,9 @@ pub struct Program {
     pub allow_run_once: bool,
     /// Capabilities requested, each one a member of the closed set.
     pub capabilities: BTreeSet<evx_api::Capability>,
+    /// Signed exact destinations per network capability.
+    #[serde(default)]
+    pub destinations: BTreeMap<evx_api::Capability, BTreeSet<String>>,
     /// Requested limits, host defaults overlaid with the declared values,
     /// already validated by [`evx_api::Limits::validate`].
     pub limits: evx_api::Limits,

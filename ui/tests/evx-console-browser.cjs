@@ -11,7 +11,7 @@ const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,w
 
 // Use the shipped wrapper link and consent renderers in both routing modes.
 const wrapperSource = fs.readFileSync(path.resolve(__dirname,"../media/all.js"),"utf8");
-const methods = ["canonicalXiteLink","evxDeclaration","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice"].map(name => {
+const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxSessionHtml","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice"].map(name => {
   const start = wrapperSource.indexOf("Wrapper.prototype."+name+" = function");
   const end = wrapperSource.indexOf("\n    };",start);
   assert.ok(start>0 && end>start);
@@ -198,6 +198,36 @@ async function main() {
     assert.equal(await feeds.locator("script").count(),0);
     assert.equal(await page.getByRole("button",{name:"Review and run once"}).count(),0);
     assert.equal(await page.getByRole("button",{name:"Review changes"}).count(),0);
+    const longHost=("a".repeat(58)+".").repeat(4)+"example.org:443";
+    const scopes=[longHost,"example.org:53","<img/src=x>"];
+    await page.evaluate(scopes=>{
+      delete fixture.data.tracker_signer;
+      delete fixture.data.tracker_feeds;
+      delete fixture.data.tracker_feeds_error;
+      fixture.data.grant=null;
+      const program=fixture.data.declaration.programs.pull;
+      program.capabilities=["session.binary","network.http","network.udp"];
+      program.destinations={"network.http":[scopes[0]],"network.udp":scopes.slice(1)};
+      fixture.data.declaration.jobs={};
+      fixture.data.effective.allow_background=false;
+      fixture.view.show();
+      document.body.append(fixture.wrapper.notifications.elem[0]);
+      fixture.wrapper.notifications.elem.empty();
+      const prompt=fixture.wrapper.evxPromptBody(fixture.data,"pull",true);
+      fixture.wrapper.displayChoice("evx-session-test",prompt,[{caption:"Start session",value:"start"},{caption:"Cancel",value:"deny",safe:true}],()=>{});
+    },scopes);
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Cancel");
+    assert.equal(await page.getByRole("button",{name:"Review and run once"}).count(),0);
+    for (const parent of [".evx-console-site",".notifications"]) {
+      const panel=page.locator(parent+" .evx-session-consent");
+      assert.deepEqual((await panel.locator(".evx-session-target").allTextContents()).sort(),[...scopes].sort());
+      assert.equal(await panel.locator("a,img,iframe,script").count(),0);
+      assert.match(await panel.innerText(),/binary data/);
+    }
+    await page.setViewportSize({width:320,height:700});
+    assert.ok(await page.locator(".notifications").evaluate(node=>node.scrollTop<32));
+    assert.ok(await page.locator(".notifications .evx-session-target").evaluateAll(nodes=>nodes.every(node=>node.scrollWidth<=node.clientWidth+1)));
+    await page.evaluate(()=>document.querySelector(".notifications").remove());
     await page.evaluate(()=>{fixture.uiState="absent";fixture.view.show();});
     assert.match(await page.locator("main").innerText(),/no EVX declaration/);
     assert.equal(await page.getByRole("button",{name:"Review and enable EVX"}).count(),0);

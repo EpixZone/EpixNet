@@ -15,6 +15,7 @@ fn grant(xite: &str) -> XiteGrant {
     XiteGrant {
         tracker_signer: None,
         tracker_urls: None,
+        network_digest: None,
         xite: xite.into(),
         publisher: "fixture-publisher".into(),
         enabled: true,

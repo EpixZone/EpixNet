@@ -241,6 +241,10 @@ pub(crate) fn activate(
                 return Ok(Response::error("capability denied"));
             }
             Ok(match request {
+                Request::TerminalIo { .. } | Request::SessionBinary { .. } | Request::ProgramRead { .. }
+                | Request::NetworkPing { .. } | Request::NetworkTcp(_) | Request::NetworkUdp(_)
+                | Request::NetworkHttp { .. } | Request::EpixConnect(_) =>
+                    Response::error("interactive EVX requires a desktop worker"),
                 Request::GameScoreGet => Response::Score {
                     ok: true,
                     score: 42,

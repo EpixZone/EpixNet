@@ -66,6 +66,15 @@ pub struct ObservationUnavailable;
 pub(crate) const STDERR_RETAINED: usize = 4096;
 pub(crate) const OUTPUT_QUOTA: usize = 256 * 1024;
 pub(crate) const MAX_FRAMES: u32 = 130;
+
+// Apply the same bounded quota in the pipe reader and in the supervisor.
+pub(crate) fn output_limits(role: Role, interactive: bool) -> (u32, usize) {
+    if role == Role::Guest && interactive {
+        (16_385, 8 * 1024 * 1024)
+    } else {
+        (MAX_FRAMES, OUTPUT_QUOTA)
+    }
+}
 pub(crate) const EVENT_CAPACITY: usize = 8;
 
 pub(crate) static CHILD_ADMISSION_STOPPED: Mutex<bool> = Mutex::new(false);
@@ -199,8 +208,15 @@ pub(crate) fn frame_limit(role: Role) -> usize {
     }
 }
 
-pub(crate) fn read_frames(role: Role, id: u64, mut stdout: impl Read, tx: SyncSender<Event>) {
+pub(crate) fn read_frames(
+    role: Role,
+    id: u64,
+    mut stdout: impl Read,
+    tx: SyncSender<Event>,
+    interactive: bool,
+) {
     let frame_limit = frame_limit(role);
+    let (max_frames, quota) = output_limits(role, interactive);
     let mut bytes = 0usize;
     let mut frames = 0u32;
     loop {
@@ -234,10 +250,7 @@ pub(crate) fn read_frames(role: Role, id: u64, mut stdout: impl Read, tx: SyncSe
         }
         let len = u32::from_be_bytes(len) as usize;
         frames += 1;
-        if len == 0
-            || len > frame_limit
-            || frames > MAX_FRAMES
-            || len > OUTPUT_QUOTA.saturating_sub(bytes)
+        if len == 0 || len > frame_limit || frames > max_frames || len > quota.saturating_sub(bytes)
         {
             let _ = tx.send(Event::Closed(
                 role,
@@ -316,7 +329,7 @@ mod tests {
         bytes.resize(len + 4, b' ');
         for role in [Role::Guest, Role::File, Role::Compiler] {
             let (tx, rx) = std::sync::mpsc::sync_channel(8);
-            read_frames(role, 0, std::io::Cursor::new(&bytes), tx);
+            read_frames(role, 0, std::io::Cursor::new(&bytes), tx, false);
             let events: Vec<_> = rx.try_iter().collect();
             assert_eq!(
                 matches!(events.first(), Some(Event::Frame(..))),
@@ -328,7 +341,7 @@ mod tests {
         let mut twice = bytes.clone();
         twice.extend_from_slice(&bytes);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        read_frames(Role::Compiler, 0, std::io::Cursor::new(twice), tx);
+        read_frames(Role::Compiler, 0, std::io::Cursor::new(twice), tx, false);
         let events: Vec<_> = rx.try_iter().collect();
         assert_eq!(
             events
@@ -347,7 +360,7 @@ mod tests {
     fn compiler_artifact_prefix_above_cap_is_rejected_before_body() {
         let bytes = ((MAX_ARTIFACT_FRAME + 1) as u32).to_be_bytes();
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        read_frames(Role::Compiler, 0, std::io::Cursor::new(bytes), tx);
+        read_frames(Role::Compiler, 0, std::io::Cursor::new(bytes), tx, false);
         assert!(matches!(
             rx.recv().unwrap(),
             Event::Closed(_, _, _, Some("worker frame quota"))
@@ -362,7 +375,7 @@ mod tests {
             bytes.extend_from_slice(b"{}");
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-        read_frames(Role::Guest, 0, std::io::Cursor::new(bytes), tx);
+        read_frames(Role::Guest, 0, std::io::Cursor::new(bytes), tx, false);
         let events: Vec<_> = rx.try_iter().collect();
         assert!(
             events.len() <= 131,

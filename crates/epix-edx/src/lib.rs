@@ -17,6 +17,7 @@
 
 pub mod choke;
 pub mod conn;
+pub mod evx;
 pub mod fetch;
 pub mod frame;
 pub mod link;

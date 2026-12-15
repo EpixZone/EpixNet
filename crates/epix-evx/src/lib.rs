@@ -6,7 +6,7 @@
 //! opens the durable EVX state at `<data_root>/private/evx/state.sqlite`,
 //! creates `<data_root>/private/evx/workspaces/`, installs the grant reader
 //! the `/list` inspection panel uses, starts the scheduler task, and shares
-//! its [`EvxService`] with its eleven WebSocket commands through the node's
+//! its [`EvxService`] with its WebSocket commands through the node's
 //! capability map:
 //!
 //! | Command | Who | Effect |
@@ -14,6 +14,7 @@
 //! | `evxInspect` | the bound xite's page, the wrapper | registers the jobs of a granted xite |
 //! | `evxStatus` | the bound xite's page, the wrapper | none |
 //! | `evxRequest` | the bound xite's page | records the ask |
+//! | `evxTerminal` | opening socket and xite only | exchange bytes with an approved terminal or stop it |
 //! | `evxActivity` | local wrapper / operator only | reads recent, running, queued and scheduled activity |
 //! | `evxWorkspaceUsage` | local wrapper / operator only | counts the xite’s private workspace bytes and entries |
 //! | `evxGrant` | wrapper / operator only | stores consent or mints a token |
@@ -83,6 +84,8 @@ pub mod limits;
 pub mod scheduler;
 pub mod service;
 mod trackers;
+#[cfg(not(mobile_evx))]
+mod terminal;
 #[cfg(test)]
 mod tracker_fixture;
 #[cfg(all(test, mobile_evx))]
@@ -180,6 +183,24 @@ impl Plugin for EvxPlugin {
         };
         let reader = Arc::clone(&service);
         state.set_evx_grant_summary_source(Box::new(move |address| reader.grant_summary(address)));
+        #[cfg(not(mobile_evx))]
+        {
+            let reader = Arc::downgrade(&service);
+            let delivery = reader.clone();
+            let check = reader.clone();
+            state.set_evx_connect_responder(
+                move |target, source| check.upgrade().is_some_and(|service| {
+                    service.terminals.accepts_peer(target, source)
+                }),
+                move |target, source, data| {
+                    let service = delivery.upgrade();
+                    async move { service?.terminals.deliver(&target, source, data).await }
+                },
+            );
+            state.set_evx_ping_responder(move |address| {
+                reader.upgrade().is_some_and(|service| service.terminals.can_answer(address))
+            });
+        }
         state.install_capability(CAPABILITY_KEY, service.clone());
         let host = match service.execution_ready() {
             Ok(()) => "execution enabled with configured backend".to_string(),

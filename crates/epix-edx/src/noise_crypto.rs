@@ -123,7 +123,12 @@ impl Dh for X25519 {
     fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
         let mut theirs = [0u8; KEY_LEN];
         theirs.copy_from_slice(&pubkey[..KEY_LEN]);
-        out[..KEY_LEN].copy_from_slice(&x25519(self.secret, theirs));
+        let shared = x25519(self.secret, theirs);
+        // A low-order public key yields a shared secret known to everyone.
+        if shared == [0; KEY_LEN] {
+            return Err(snow::Error::Dh);
+        }
+        out[..KEY_LEN].copy_from_slice(&shared);
         Ok(())
     }
 }

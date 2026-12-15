@@ -59,6 +59,7 @@ pub fn summary(decl: &Declaration) -> Value {
                 "dependencies": program.dependencies,
                 "allow_run_once": program.allow_run_once,
                 "capabilities": program.capabilities.iter().map(|c| c.name()).collect::<Vec<_>>(),
+                "destinations": program.destinations,
                 "limits": serde_json::to_value(&program.limits).unwrap_or(Value::Null),
                 "reasons": [],
             }),

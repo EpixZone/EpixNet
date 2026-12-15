@@ -297,9 +297,7 @@ fn file_confined(
                     };
                 staged.commit(after)
             }
-            Request::GameScoreGet | Request::TrackersRefresh => {
-                Err(evx_api::Denied::new("not a file operation"))
-            }
+            _ => Err(evx_api::Denied::new("not a file operation")),
         }
     })();
     let response = match response {

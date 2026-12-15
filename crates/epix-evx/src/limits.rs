@@ -2,10 +2,9 @@
 //!
 //! A declaration *requests* limits and the wrapper may *propose* them; what a
 //! grant stores and a broker enforces is the host's own ceiling applied on
-//! top. The ceiling is a constant of this crate rather than a configuration
-//! value so that no command, page or stored row can raise it: the only way
-//! to run a xite with more than [`HOST_CEILING`] allows is a new build of the
-//! node. Within the ceiling the publisher's request is honoured as asked,
+//! top. Ordinary programs use [`HOST_CEILING`]. Interactive desktop terminals
+//! have a separate ceiling for the lifetime of one foreground session.
+//! Within the ceiling the publisher's request is honoured as asked,
 //! because a program tuned for a 2 MiB heap does not become safer by being
 //! given 64 MiB it never touches.
 //!
@@ -14,9 +13,31 @@
 //! ceiling here is narrower and is the production policy the `evx-api`
 //! comment leaves to the host.
 
-use evx_api::Limits;
+use evx_api::{Capability, Limits};
+use std::collections::BTreeSet;
 
-/// The most any effective limit may be on this host. Each field caps the
+/// Interactive runs keep one guest alive for keyboard input. Only a
+/// foreground grant with no file helpers can use these higher limits.
+#[cfg(not(mobile_evx))]
+const TERMINAL_CEILING: Limits = Limits {
+    fuel: 300_000_000_000,
+    host_calls: 16_000,
+    wall_seconds: 300.0,
+    process_cpu_seconds: 60.0,
+    storage_bytes: 0,
+    ..HOST_CEILING
+};
+
+pub(crate) fn ceiling(caps: &BTreeSet<Capability>) -> Limits {
+    #[cfg(not(mobile_evx))]
+    if caps.iter().any(|cap| cap.is_channel()) && caps.iter().all(|cap| cap.is_interactive()) {
+        return TERMINAL_CEILING;
+    }
+    let _ = caps;
+    HOST_CEILING
+}
+
+/// Ordinary desktop execution ceiling. Each field caps the
 /// same field of a requested [`Limits`]; see [`clamp`].
 ///
 /// The values are a desktop node's: a worker may hold 64 MiB of linear
@@ -67,8 +88,8 @@ pub const BACKGROUND_RUNS_PER_DAY: u32 = 288;
 /// one, so this is also the most xites running in the background at once.
 pub const BACKGROUND_WORKERS: usize = if cfg!(mobile_evx) { 1 } else { 2 };
 
-/// The limits a grant stores for `requested`: every field is the smaller of
-/// the request and [`HOST_CEILING`].
+/// Apply the ordinary host ceiling. For a terminal, use `clamp_for`
+/// with the capabilities approved for that grant.
 ///
 /// A request that does not pass `Limits::validate` is refused, not repaired:
 /// a `wall_seconds` of zero or a NaN deadline is not a request for the
@@ -77,24 +98,29 @@ pub const BACKGROUND_WORKERS: usize = if cfg!(mobile_evx) { 1 } else { 2 };
 /// policy that must itself be a legal limits object; a build whose ceiling
 /// is not would refuse every grant rather than store one it cannot enforce.
 pub fn clamp(requested: &Limits) -> Result<Limits, String> {
+    clamp_for(requested, &BTreeSet::new())
+}
+
+pub(crate) fn clamp_for(requested: &Limits, caps: &BTreeSet<Capability>) -> Result<Limits, String> {
+    let ceiling = ceiling(caps);
     requested
         .validate()
         .map_err(|denied| format!("requested limits refused: {denied}"))?;
     let clamped = Limits {
-        memory_bytes: requested.memory_bytes.min(HOST_CEILING.memory_bytes),
-        fuel: requested.fuel.min(HOST_CEILING.fuel),
-        host_calls: requested.host_calls.min(HOST_CEILING.host_calls),
-        storage_bytes: requested.storage_bytes.min(HOST_CEILING.storage_bytes),
-        wall_seconds: requested.wall_seconds.min(HOST_CEILING.wall_seconds),
+        memory_bytes: requested.memory_bytes.min(ceiling.memory_bytes),
+        fuel: requested.fuel.min(ceiling.fuel),
+        host_calls: requested.host_calls.min(ceiling.host_calls),
+        storage_bytes: requested.storage_bytes.min(ceiling.storage_bytes),
+        wall_seconds: requested.wall_seconds.min(ceiling.wall_seconds),
         host_call_seconds: requested
             .host_call_seconds
-            .min(HOST_CEILING.host_call_seconds),
+            .min(ceiling.host_call_seconds),
         process_cpu_seconds: requested
             .process_cpu_seconds
-            .min(HOST_CEILING.process_cpu_seconds),
+            .min(ceiling.process_cpu_seconds),
         process_rss_bytes: requested
             .process_rss_bytes
-            .min(HOST_CEILING.process_rss_bytes),
+            .min(ceiling.process_rss_bytes),
     };
     clamped
         .validate()

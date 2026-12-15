@@ -100,7 +100,7 @@ ALTER TABLE runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'once';
 
 const XITE_GRANT_COLUMNS: &str = "xite, publisher, enabled, capabilities, runtime_profiles, \
                                   limits, allow_run_once, allow_background, created_unix, \
-                                  expires_unix, label, tracker_signer, tracker_urls";
+                                  expires_unix, label, tracker_signer, tracker_urls, network_digest";
 const RUN_COLUMNS: &str = "started_unix, finished_unix, program, declaration_digest, \
                            artifact_sha256, input_digest, status, message, cpu_seconds, peak_rss, \
                            occurrence, trigger";
@@ -130,6 +130,10 @@ pub struct XiteGrant {
     /// rows and grants without tracker authority; neither permits a fetch.
     #[serde(default)]
     pub tracker_urls: Option<BTreeSet<String>>,
+    /// Signed declaration containing all approved network destinations.
+    /// A legacy or missing digest authorizes no interactive networking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_digest: Option<String>,
     /// Whether the xite may activate and run at all.
     pub enabled: bool,
     /// Capabilities the xite's programs may hold.
@@ -225,6 +229,12 @@ fn decode<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
 
 fn validate_grant(grant: &XiteGrant) -> Result<()> {
     identifier(&grant.xite)?;
+    if let Some(digest) = &grant.network_digest {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || !grant.capabilities.iter().any(|cap| cap.is_network()) {
+            return Err(Error::invalid("invalid network declaration digest"));
+        }
+    }
     if let Some(signer) = &grant.tracker_signer {
         identifier(signer).map_err(|_| Error::invalid("invalid tracker signer"))?;
     }
@@ -301,6 +311,7 @@ fn xite_grant_row(row: &rusqlite::Row<'_>) -> Result<XiteGrant> {
         expires_unix: row.get(9)?,
         label: row.get(10)?,
         tracker_signer: row.get(11)?,
+        network_digest: row.get(13)?,
         tracker_urls: row.get::<_, Option<String>>(12)?.as_deref().map(decode).transpose()?,
     })
 }
@@ -450,7 +461,8 @@ impl DurableState {
                                     || prev.runtime_profiles != grant.runtime_profiles
                                     || prev.publisher != grant.publisher
                                     || prev.tracker_signer != grant.tracker_signer
-                                    || prev.tracker_urls != grant.tracker_urls,
+                                    || prev.tracker_urls != grant.tracker_urls
+                                    || prev.network_digest != grant.network_digest,
                                 prev.limits != grant.limits,
                             ),
                         };
@@ -489,14 +501,15 @@ impl DurableState {
             conn.execute(
                 &format!(
                     "INSERT INTO xite_grants ({XITE_GRANT_COLUMNS}) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) \
                      ON CONFLICT(xite) DO UPDATE SET publisher=excluded.publisher, \
                      enabled=excluded.enabled, capabilities=excluded.capabilities, \
                      runtime_profiles=excluded.runtime_profiles, limits=excluded.limits, \
                      allow_run_once=excluded.allow_run_once, \
                      allow_background=excluded.allow_background, \
                      created_unix=excluded.created_unix, expires_unix=excluded.expires_unix, \
-                     label=excluded.label, tracker_signer=excluded.tracker_signer, tracker_urls=excluded.tracker_urls"
+                     label=excluded.label, tracker_signer=excluded.tracker_signer, tracker_urls=excluded.tracker_urls, \
+                     network_digest=excluded.network_digest"
                 ),
                 params![
                     grant.xite,
@@ -512,6 +525,7 @@ impl DurableState {
                     grant.label,
                     grant.tracker_signer,
                     grant.tracker_urls.as_ref().map(encode).transpose()?,
+                    grant.network_digest,
                 ],
             )?;
             Ok(Generations {

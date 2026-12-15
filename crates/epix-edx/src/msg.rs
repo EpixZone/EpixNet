@@ -49,6 +49,12 @@ pub mod caps {
     /// Acknowledgement means every offered record survived the durable merge.
     pub const POOL_OBJECT: u32 = 1 << 5;
 
+    /// Understands an EVX host challenge. This advertises the protocol only.
+    /// Each xite must independently consent to answering.
+    pub const EVX_PING: u32 = 1 << 6;
+    /// Understands one-use EVX request channels. No guest is advertised.
+    pub const EVX_CONNECT: u32 = 1 << 7;
+
     /// Whether every bit in `required` was advertised by the peer.
     pub const fn supports(advertised: u32, required: u32) -> bool {
         advertised & required == required
@@ -178,6 +184,11 @@ pub enum Req {
     // anti-grinding guard before it can exist:
     //   verify(signed) && edx_shard_entry(content).chunks.any(ca==cipher_addr)
     //     && responsible(cipher_addr) && under_quota && rate_ok(source)
+    /// Challenge the owner of a running EVX guest. The response is the
+    /// domain-separated xite signature in `Resp::Payload`, or NOT_FOUND.
+    EvxPing { xite: String, nonce: [u8; 32] },
+    /// One step of a private EVX exchange, answered by `Resp::Payload`.
+    EvxConnect(crate::evx::Packet),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -385,6 +396,16 @@ mod tests {
                 stream: 15,
                 body: FrameBody::Resp { last: true, resp: Resp::Busy { retry_after_ms: 15_000 } },
             },
+            Frame {
+                stream: 16,
+                body: FrameBody::Req(Req::EvxPing { xite: "epix1".into(), nonce: [5; 32] }),
+            },
+            Frame {
+                stream: 17,
+                body: FrameBody::Req(Req::EvxConnect(crate::evx::Packet::Request {
+                    id: [4; 32], ciphertext: vec![7; 128],
+                })),
+            },
         ];
         for f in &frames {
             assert_eq!(&round_trip(f), f);
@@ -395,7 +416,7 @@ mod tests {
     fn capability_bits_are_distinct_and_composable() {
         let bits = [
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
-            caps::INLINE_MERGE, caps::POOL_OBJECT,
+            caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -452,6 +473,8 @@ mod tests {
             (Req::Announce { payload: vec![] }, 13),
             // Encrypted-shard volunteer role.
             (Req::HasShards { addrs: vec![] }, 14),
+            (Req::EvxPing { xite: String::new(), nonce: [0; 32] }, 15),
+            (Req::EvxConnect(crate::evx::Packet::Open { target: String::new(), hello: [0; 32] }), 16),
         ];
         for (req, disc) in reqs {
             let bytes =

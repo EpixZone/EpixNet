@@ -433,7 +433,13 @@
               article.append(limits);
             }
             const trackerProgram = rows(p.capabilities).includes("trackers.refresh");
-            if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {
+            const session = wrapper.evxSessionConsent(p);
+            if (session) {
+              const template = document.createElement("template");
+              template.innerHTML = wrapper.evxSessionHtml(session);
+              article.append(template.content);
+              article.append(el("p", session.error || "Start an interactive session from the xite.", "detail"));
+            } else if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {
               const programCovered = !trackerProgram && rows(p.capabilities).every(cap => rows(grant && grant.capabilities).includes(cap)) && rows(grant && grant.runtime_profiles).includes(p.runtime_profile);
               article.append(on && grant.allow_run_once && (!needsReview || programCovered) ? commandButton("Run once",xite,"evxRunOnce",{program:id},"Run completed.") : consent("Review and run once",xite,"evxRequest",id));
             }

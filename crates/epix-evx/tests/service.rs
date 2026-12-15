@@ -540,6 +540,7 @@ async fn the_evx_plugin_registers_its_commands_under_its_name() {
             "evxRevoke",
             "evxSetLimits",
             "evxRunOnce",
+            "evxTerminal",
             "evxJobPause",
             "evxJobResume",
             "evxRunJob",
@@ -2083,4 +2084,264 @@ int main(int argc, char **argv) {{
     assert!(still_alive, "reproduction requires live old helper");
     assert!(match &result { Err(_) => true, Ok(value) => value["status"] != "ok" },
         "restart admitted new manual execution while old native helper remained alive: {result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_requires_a_live_grant_and_the_opening_wrapper_connection() {
+    let f = Fixture::new(Options {
+        wat: r#"(module
+            (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{\"op\":\"terminal.io\",\"output\":\"7265616479\",\"wait_ms\":100}")
+            (func (export "run") (result i32)
+                (loop $again
+                    (drop (call $call (i32.const 0) (i32.const 56) (i32.const 4096) (i32.const 4096)))
+                    (br $again))
+                i32.const 0))"#,
+        capabilities: vec!["terminal.io","program.read","network.ping"],
+        limits: Some(json!({"wall_seconds": 300, "host_calls":16000, "fuel":300000000000u64})),
+        ..Options::default()
+    }).await;
+    let wrapper = f.wrapper();
+    let params = json!({"program": PROGRAM,"terminal_digest":f.digest});
+    assert!(f
+        .call(&wrapper, "evxRunOnce", params.clone(), WRAPPER_ID_BASE + 1)
+        .await
+        .is_err());
+    let grant = f.chrome("evxGrant", f.enable_params().await).await.unwrap();
+    assert_eq!(grant["grant"]["limits"]["host_calls"], 16_000);
+    assert_eq!(grant["grant"]["limits"]["storage_bytes"], 0);
+    assert!(f
+        .call(&wrapper, "evxRunOnce", params.clone(), 2)
+        .await
+        .is_err());
+    assert!(f
+        .chrome("evxRunOnce", json!({"program": PROGRAM}))
+        .await
+        .is_err());
+    assert!(f
+        .chrome(
+            "evxRunOnce",
+            json!({"program":PROGRAM,"terminal_digest":"stale"})
+        )
+        .await
+        .is_err());
+    let opened = f
+        .call(&wrapper, "evxRunOnce", params, WRAPPER_ID_BASE + 2)
+        .await
+        .unwrap();
+    assert_eq!(opened["wall_seconds"], 300.0);
+    let id = opened["terminal"].as_str().unwrap();
+    let poll = json!({"terminal":id});
+    assert!(f
+        .call(&f.wrapper(), "evxTerminal", poll.clone(), 1)
+        .await
+        .is_err());
+    assert!(f
+        .call(&f.page(), "evxTerminal", poll.clone(), 1)
+        .await
+        .is_err());
+    for bad in [
+        json!({"terminal":"guess"}),
+        json!({"terminal":id,"xite":"other"}),
+        json!({"terminal":id,"input":"x".repeat(1025)}),
+    ] {
+        assert!(f.call(&wrapper, "evxTerminal", bad, 1).await.is_err());
+    }
+    let start = Instant::now();
+    loop {
+        let payload = f
+            .call(&wrapper, "evxTerminal", poll.clone(), 3)
+            .await
+            .unwrap();
+        assert_eq!(payload["done"], false, "{payload}");
+        if payload["output"].as_str().unwrap().starts_with("ready") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "terminal did not respond"
+        );
+    }
+    f.call(
+        &wrapper,
+        "evxTerminal",
+        json!({"terminal":id,"input":"private-input"}),
+        4,
+    )
+    .await
+    .unwrap();
+    let stopped = f
+        .call(
+            &wrapper,
+            "evxTerminal",
+            json!({"terminal":id,"stop":true}),
+            5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped["done"], true);
+    let status = f.status().await;
+    assert_eq!(status["running"], false);
+    assert!(!status.to_string().contains("private-input"));
+    assert!(!status.to_string().contains(id));
+}
+
+#[tokio::test]
+async fn interactive_capabilities_never_grant_background_or_file_helper_access() {
+    for (caps, jobs) in [
+        (vec!["network.ping"], vec![]),
+        (vec!["terminal.io", "session.binary"], vec![]),
+        (vec!["session.binary", "workspace.read"], vec![]),
+        (vec!["program.read"], vec![]),
+        (vec!["terminal.io", "workspace.write"], vec![]),
+        (vec!["terminal.io", "network.ping"], vec![(JOB, 60)]),
+    ] {
+        let f = Fixture::new(Options {
+            capabilities: caps,
+            jobs,
+            ..Options::default()
+        })
+        .await;
+        let inspect = f.chrome("evxInspect", json!({})).await.unwrap();
+        assert_eq!(inspect["declaration"]["programs"][PROGRAM]["usable"], false);
+        assert_eq!(inspect["effective"]["allow_background"], false);
+        assert!(f.chrome("evxGrant", f.enable_params().await).await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_counter_and_ordinary_calculation_share_a_xite() {
+    let f = Fixture::new(Options::default()).await;
+    let storage = XiteStorage::new(&f.served_root());
+    let path = "evx/counter.wasm";
+    let wasm =
+        evx_runtime::text_to_binary(include_str!("../examples/interactive/counter.wat")).unwrap();
+    storage.write(path, &wasm).unwrap();
+    let mut content = f.xite.content.clone();
+    content["files"][path] = json!({"size":wasm.len(),"sha512":XiteStorage::hash_bytes(&wasm)});
+    content["evx"]["programs"]["counter"] = json!({
+        "runtime_profile":"wasm-core-v1", "entry":path, "allow_run_once":true,
+        "capabilities":[{"api":"terminal.io"}],
+        "limits":{"wall_seconds":60,"host_calls":512,"fuel":1000000}
+    });
+    epix_content::sign(&mut content, &f.xite.key).unwrap();
+    let raw = epix_content::dumps_content(&content);
+    storage.write("content.json", raw.as_bytes()).unwrap();
+    let digest = evx_declaration::declaration_digest_bytes(raw.as_bytes())
+        .unwrap()
+        .unwrap();
+    let params = f.enable_params_at(&f.address, &digest).await;
+    let grant = f.chrome("evxGrant", params).await.unwrap();
+    assert_eq!(grant["grant"]["capabilities"], json!(["terminal.io"]));
+    assert_eq!(grant["grant"]["limits"]["wall_seconds"], 60.0);
+
+    // The same approval can run an ordinary function or open a text stream.
+    let calc = f
+        .chrome("evxRunOnce", json!({"program":PROGRAM}))
+        .await
+        .unwrap();
+    assert_eq!(calc["value"], 42, "{calc}");
+    let wrapper = f.wrapper();
+    let session = f
+        .call(
+            &wrapper,
+            "evxRunOnce",
+            json!({"program":"counter","terminal_digest":digest}),
+            WRAPPER_ID_BASE + 1,
+        )
+        .await
+        .unwrap();
+    let id = &session["terminal"];
+    for (input, expected) in [("", "0"), ("++", "2"), ("-", "1"), ("--", "9")] {
+        let mut next = input;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let reply = f
+                .call(
+                    &wrapper,
+                    "evxTerminal",
+                    json!({"terminal":id,"input":next}),
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply["done"], false, "{reply}");
+            if reply["output"] != "" {
+                assert_eq!(reply["output"], expected);
+                break;
+            }
+            assert!(Instant::now() < deadline, "counter did not respond");
+            next = "";
+        }
+    }
+    let reply = f
+        .call(
+            &wrapper,
+            "evxTerminal",
+            json!({"terminal":id,"stop":true}),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["done"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_session_preserves_bytes_and_rejects_widened_destinations() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let f = Fixture::new(Options {
+        wat: include_str!("../examples/interactive/echo.wat"),
+        ..Options::default()
+    }).await;
+    let publish = |host: &str| {
+        let mut content = f.xite.content.clone();
+        content["evx"]["programs"][PROGRAM]["capabilities"] = json!([
+            {"api":"session.binary"},
+            {"api":"network.tcp","destinations":[host]}
+        ]);
+        epix_content::sign(&mut content, &f.xite.key).unwrap();
+        let raw = epix_content::dumps_content(&content);
+        XiteStorage::new(&f.served_root()).write("content.json", raw.as_bytes()).unwrap();
+        evx_declaration::declaration_digest_bytes(raw.as_bytes()).unwrap().unwrap()
+    };
+    let digest = publish("example.org:443");
+    let params = f.enable_params_at(&f.address, &digest).await;
+    f.chrome("evxGrant", params).await.unwrap();
+    let inspect = f.chrome("evxInspect", json!({})).await.unwrap();
+    assert_eq!(inspect["grant"]["covers_declaration"], true);
+    assert_eq!(inspect["declaration"]["programs"][PROGRAM]["destinations"]["network.tcp"], json!(["example.org:443"]));
+    let wrapper = f.wrapper();
+    let launch = |digest:&str| json!({"program":PROGRAM, "terminal_digest":digest});
+    let session = f.call(&wrapper, "evxRunOnce", launch(&digest), WRAPPER_ID_BASE+1).await.unwrap();
+    assert_eq!(session["binary"], true);
+    let id = &session["terminal"];
+    for bad in [
+        json!({"terminal":id,"input":"text"}),
+        json!({"terminal":id,"input_b64":"?"}),
+        json!({"terminal":id,"input_b64":STANDARD.encode([0;1025])}),
+    ] {
+        assert!(f.call(&wrapper, "evxTerminal", bad, 1).await.is_err());
+    }
+    let encoded = STANDARD.encode((0..=255).cycle().take(1024).collect::<Vec<u8>>());
+    let mut input = encoded.as_str();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let part = f.call(&wrapper, "evxTerminal", json!({"terminal":id,"input_b64":input}), 2).await.unwrap();
+        assert_eq!(part["done"], false, "{part}");
+        assert!(part.get("output").is_none());
+        if part["output_b64"] != "" {
+            assert_eq!(part["output_b64"], encoded);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        input = "";
+    }
+    f.call(&wrapper, "evxTerminal", json!({"terminal":id,"stop":true}), 3).await.unwrap();
+    assert!(!f.status().await.to_string().contains(&encoded));
+    let wider = publish("*");
+    let inspect = f.chrome("evxInspect", json!({})).await.unwrap();
+    assert_eq!(inspect["grant"]["covers_declaration"], false);
+    let err = f.call(&wrapper, "evxRunOnce", launch(&wider), WRAPPER_ID_BASE+2).await.unwrap_err();
+    assert!(err.contains("fresh consent"), "{err}");
 }

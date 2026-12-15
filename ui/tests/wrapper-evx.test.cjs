@@ -86,6 +86,8 @@ function wrapper(windowOverrides, results) {
     ${method("actionEvxRequest")}
     ${method("actionEvxManage")}
     ${method("evxDeclaration")}
+    ${method("evxSessionConsent")}
+    ${method("evxSessionHtml")}
     ${method("evxTrackerConsent")}
     ${method("evxTrackerFeedHtml")}
     ${method("evxRunnableOnce")}
@@ -706,6 +708,8 @@ function dialogWrapper(results) {
     ${method("handleMessage")}
     ${method("actionEvxRequest")}
     ${method("evxDeclaration")}
+    ${method("evxSessionConsent")}
+    ${method("evxSessionHtml")}
     ${method("evxTrackerConsent")}
     ${method("evxTrackerFeedHtml")}
     ${method("evxRunnableOnce")}
@@ -1042,4 +1046,253 @@ test("only the mobile host discloses shared process risks before a grant", () =>
     assert.equal(prompt.dialogs[0].body.includes("node or wallet"), mobile);
     assert.equal(prompt.dialogs[0].body.includes("live EpixNet peer"), mobile);
   }
+});
+
+function terminalPayload() {
+  const capabilities = ["terminal.io", "program.read", "network.ping"];
+  return inspectPayload({
+    programs: { lookup: {
+      usable: true, allow_run_once: true, runtime_profile: "wasm-core-v1",
+      capabilities, entry: {path: "evx/lookup.wasm", sha512: ENTRY_HASH},
+      dependencies: [{path: "evx/table.bin", sha512: ENTRY_HASH}],
+    } },
+    requested: { capabilities, programs: ["lookup"], jobs: [] },
+    effective: { allow_background: false, allow_run_once: true, limits: {
+      wall_seconds: 300, process_cpu_seconds: 60, memory_bytes: 67108864,
+      process_rss_bytes: 536870912, fuel: 300000000000, host_calls: 16000, host_call_seconds: 5
+    } },
+    jobs: {}, unsupported: []
+  });
+}
+
+test("the inspected terminal needs a choice, keeps tokens in chrome and shows wildcard ping", () => {
+  const payload = terminalPayload();
+  for (const mode of ["deny", "enable", "once"]) {
+    const { instance, dialogs, commands, replies } = wrapper({}, {
+      evxInspect: () => payload,
+      evxRunOnce: () => ({ terminal: "session-id", wall_seconds: 300 }),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup", terminal_digest:"fake"}, id:37});
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+    const dialog = dialogs[0];
+    assert.deepEqual(captions(dialog), ["Enable and start", "Allow once", "Deny"]);
+    assert.match(dialog.body, /Wildcard network access/);
+    assert.match(dialog.body, /64 MiB Wasm memory/);
+    assert.match(dialog.body, /300 s of run time/);
+    assert.ok(dialog.body.includes(DIGEST.slice(0, 16)));
+    assert.ok(dialog.body.includes("evx/table.bin"));
+    assert.match(dialog.body, /read and send terminal text/);
+    dialog.cb(mode);
+    if (mode === "deny") {
+      assert.equal(commands.length, 1);
+      assert.equal(replies[0].result.granted, false);
+      continue;
+    }
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect", "evxGrant", "evxRunOnce"]);
+    assert.equal(commands[2].params.terminal_digest, DIGEST);
+    assert.equal(commands[2].params.token, mode === "once" ? "one-shot-token" : undefined);
+    assert.deepEqual(plain(replies[0].result), {granted:true, mode, terminal:"session-id", wall_seconds:300});
+    assert.ok(!JSON.stringify(replies).includes("one-shot-token"));
+  }
+});
+
+function savedTerminalPayload() {
+  const payload = terminalPayload();
+  payload.grant = {
+    enabled: true, expired: false, allow_run_once: true, covers_declaration: true,
+    capabilities: payload.requested.capabilities, runtime_profiles: ["wasm-core-v1"],
+    limits: { ...payload.effective.limits, wall_seconds: 125, storage_bytes: 0 },
+  };
+  return payload;
+}
+
+test("a saved terminal starts only from a trusted click and keeps the operator's limits", () => {
+  const payload = savedTerminalPayload();
+  for (const mode of ["start", "deny"]) {
+    const {instance, dialogs, commands, replies} = wrapper({}, {
+      evxInspect: () => payload,
+      evxRunOnce: () => ({terminal: "returned-session", wall_seconds: 125}),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup",choice:"start"}, id:38});
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+    const dialog = dialogs[0];
+    assert.deepEqual(captions(dialog), ["Start session", "Cancel"]);
+    assert.match(dialog.body, /125 s of run time/);
+    assert.match(dialog.body, /Wildcard network access/);
+    assert.doesNotMatch(dialog.body, /Enable saves|300 s of run time/);
+    dialog.cb(mode);
+    dialog.cb("start");
+    assert.equal(replies.length, 1);
+    if (mode === "start") {
+      assert.deepEqual(commands.map(c => c.command), ["evxInspect","evxRunOnce"]);
+      assert.equal(commands[1].params.terminal_digest, DIGEST);
+      assert.ok(!("token" in commands[1].params));
+      assert.equal(replies[0].result.wall_seconds, 125);
+    } else {
+      assert.equal(commands.length, 1);
+      assert.equal(replies[0].result.granted, false);
+    }
+  }
+  for (const change of [{enabled:false}, {expired:true}, {covers_declaration:false}, {allow_run_once:false}]) {
+    const {instance, dialogs} = wrapper({}, {
+      evxInspect: () => ({...payload, grant:{...payload.grant,...change}}),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup"}, id:39});
+    assert.deepEqual(captions(dialogs[0]), ["Enable and start", "Allow once", "Deny"]);
+  }
+});
+
+test("a saved grant for two interactive programs starts and discloses only the selected program", () => {
+  const payload = savedTerminalPayload();
+  payload.requested.programs.push("writer");
+  payload.declaration = {
+    jobs: {}, unsupported: [],
+    programs: {
+      lookup: payload.programs.lookup,
+      writer: {
+        usable: true, allow_run_once: true, runtime_profile: "wasm-core-v1",
+        capabilities: ["terminal.io", "program.read"],
+        files: {
+          entry: {path: "evx/writer.wasm", sha512: ENTRY_HASH},
+          dependencies: [{path: "evx/words.bin", sha512: ENTRY_HASH}]
+        }
+      }
+    }
+  };
+  delete payload.programs;
+  const {instance, dialogs, commands, replies} = wrapper({}, {
+    evxInspect: () => payload,
+    evxRunOnce: () => ({terminal: "writer-session", wall_seconds: 125}),
+  });
+  instance.handleMessage({cmd:"evxRequest", params:{program:"writer", choice:"start"}, id:40});
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+  const [dialog] = dialogs;
+  assert.deepEqual(captions(dialog), ["Start session", "Cancel"]);
+  assert.match(dialog.body, /read and send terminal text/);
+  assert.match(dialog.body, /125 s of run time/);
+  assert.match(dialog.body, /<b>writer<\/b>/);
+  assert.ok(dialog.body.includes("evx/writer.wasm"));
+  assert.ok(dialog.body.includes("evx/words.bin (sha512 " + ENTRY_HASH.slice(0, 16)));
+  assert.doesNotMatch(dialog.body, /lookup|table\.bin|network\.ping|Wildcard network access/);
+  dialog.cb("start");
+  assert.deepEqual(plain(commands[1]), {
+    command: "evxRunOnce", params: {xite: payload.xite, program:"writer", terminal_digest:DIGEST}
+  });
+  assert.equal(replies[0].result.terminal, "writer-session");
+
+  payload.grant.covers_declaration = false;
+  instance.handleMessage({cmd:"evxRequest", params:{program:"writer"}, id:41});
+  assert.deepEqual(captions(dialogs[1]), ["Enable and start", "Allow once", "Deny"]);
+  assert.match(dialogs[1].body, /Wildcard network access/);
+  assert.match(dialogs[1].body, /evx\/lookup\.wasm/);
+  assert.match(dialogs[1].body, /evx\/writer\.wasm/);
+});
+
+function binaryPayload(destinations) {
+  const payload = savedTerminalPayload();
+  const capabilities = ["session.binary", ...Object.keys(destinations)];
+  payload.programs.lookup.capabilities = capabilities;
+  payload.programs.lookup.destinations = destinations;
+  payload.grant.capabilities = capabilities;
+  payload.requested.capabilities = capabilities;
+  return payload;
+}
+
+test("binary sessions show exact signed scopes on first approval and restart", () => {
+  const peer = "epix1" + "q".repeat(38);
+  const long = ("a".repeat(58) + ".").repeat(4) + "example.org:443";
+  const destinations = {
+    "network.tcp": ["example.org:143", "[2606:4700:4700::1111]:443"],
+    "network.udp": ["example.org:53"],
+    "network.http": [long],
+    "network.ping": ["example.net"],
+    "epix.connect": [peer],
+  };
+  for (const mode of ["deny", "enable", "once", "start"]) {
+    const payload = binaryPayload(destinations);
+    if (mode !== "start") payload.grant = null;
+    const wall = mode === "start" ? 125 : 300;
+    const {instance,dialogs,commands,replies} = wrapper({}, {
+      evxInspect: () => payload,
+      evxRunOnce: () => ({terminal:"private-id", wall_seconds:wall, binary:true, token:"never-forward"}),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup", binary:false,
+      destinations:{"network.udp":["forged.example:53"]}}, id:44});
+    const [dialog] = dialogs;
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+    assert.deepEqual(captions(dialog), mode === "start" ?
+      ["Start session","Cancel"] : ["Enable and start","Allow once","Deny"]);
+    assert.match(dialog.body, /send and receive binary data/);
+    assert.doesNotMatch(dialog.body, /terminal text|Wildcard|forged\.example/);
+    assert.match(dialog.body, /public Internet hosts/);
+    assert.match(dialog.body, /Local addresses are blocked/);
+    assert.match(dialog.body, /4 open sockets, 32 connections and 1 MiB per session/);
+    assert.match(dialog.body, /Both sides can send requests and replies/);
+    assert.match(dialog.body, /Peers learn this xite’s address/);
+    assert.match(dialog.body, /trackers and the DHT/);
+    assert.ok(dialog.body.includes(wall + " s of run time"));
+    for (const target of Object.values(destinations).flat()) assert.ok(dialog.body.includes(">" + target + "</code>"));
+    for (const label of ["TCP", "UDP", "HTTP and HTTPS", "ping", "EpixNet peer messages"]) {
+      assert.ok(dialog.body.includes("Destinations for " + label + "</b>"));
+    }
+    dialog.cb(mode);
+    if (mode === "deny") {
+      assert.equal(commands.length, 1);
+      assert.equal(replies[0].result.granted, false);
+      continue;
+    }
+    const expected = mode === "start" ? ["evxInspect","evxRunOnce"] : ["evxInspect","evxGrant","evxRunOnce"];
+    assert.deepEqual(commands.map(c => c.command), expected);
+    assert.equal(commands.at(-1).params.terminal_digest, DIGEST);
+    assert.deepEqual(plain(replies[0].result), {
+      granted:true, mode:mode === "start" ? "enable" : mode, terminal:"private-id", binary:true, wall_seconds:wall
+    });
+  }
+});
+
+test("changed network grants show all programs and scopes before replacing the grant", () => {
+  const payload = binaryPayload({"network.udp":["*"], "epix.connect":["*"]});
+  payload.requested.programs.push("reader");
+  payload.programs.reader = {
+    ...terminalPayload().programs.lookup, capabilities:["terminal.io","network.tcp"],
+    destinations:{"network.tcp":["example.org:993"]},
+  };
+  payload.requested.capabilities = [...payload.requested.capabilities, ...payload.programs.reader.capabilities];
+  payload.grant.covers_declaration = false;
+  payload.declaration_digest = "5".repeat(64);
+  const {instance,dialogs,commands} = wrapper({}, {evxInspect:()=>payload});
+  instance.handleMessage({cmd:"evxRequest", params:{program:"reader",choice:"start"}, id:45});
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+  assert.deepEqual(captions(dialogs[0]), ["Enable and start","Allow once","Deny"]);
+  const [lookup,reader] = dialogs[0].body.split("<b>reader</b>");
+  assert.match(lookup, /Wildcard network access \(\*\) for UDP/);
+  assert.match(lookup, /Wildcard network access \(\*\) for EpixNet peer messages/);
+  assert.doesNotMatch(lookup, /example\.org:993/);
+  assert.match(reader, /example\.org:993/);
+  assert.doesNotMatch(reader, /Wildcard network access/);
+  assert.match(reader, /require new network approval/);
+  assert.doesNotMatch(reader, /without another prompt/);
+  dialogs[0].cb("enable");
+  assert.equal(commands[1].command, "evxGrant");
+  assert.equal(commands[1].params.declaration_digest, payload.declaration_digest);
+  assert.equal(commands[2].params.terminal_digest, payload.declaration_digest);
+});
+
+test("no grant is offered for missing scopes or contradictory session modes", () => {
+  for (const bad of [undefined, null, [], ["*", "example.net:53"], ["hidden\nname"], [false]]) {
+    const payload = binaryPayload({"network.udp": [ "example.org:53" ]});
+    payload.programs.lookup.destinations["network.udp"] = bad;
+    const {instance,commands,dialogs,replies} = wrapper({}, {evxInspect:()=>payload});
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup"}, id:46});
+    assert.equal(dialogs.length, 0);
+    assert.deepEqual(commands.map(c=>c.command), ["evxInspect"]);
+    assert.match(replies[0].result.error, /destinations/);
+  }
+  const payload = binaryPayload({});
+  payload.programs.lookup.capabilities.push("terminal.io");
+  const {instance,commands,dialogs,replies} = wrapper({}, {evxInspect:()=>payload});
+  instance.handleMessage({cmd:"evxRequest", params:{program:"lookup"}, id:47});
+  assert.equal(dialogs.length, 0);
+  assert.deepEqual(commands.map(c=>c.command), ["evxInspect"]);
+  assert.match(replies[0].result.error, /either text or binary/);
 });

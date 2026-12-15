@@ -95,10 +95,11 @@ pub use xite::{
 /// Version 9 fences workspace recovery against later job management actions.
 /// Version 10 binds tracker publication consent to the selected signing identity.
 /// Version 11 records the exact canonical feed URLs the operator approved.
+/// Version 12 pins interactive network grants to the approved declaration.
 /// [`DurableState::open`]
 /// applies every step up to this version with `IF NOT EXISTS` statements
 /// and guarded `ADD COLUMN`s only, so an older file keeps all of its rows.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Most invocations or outbox rows retained per xite, and most receipts or
 /// published entries retained by the mock destination.
@@ -1005,6 +1006,12 @@ impl DurableState {
             [], |row| row.get::<_, bool>(0),
         )? {
             conn.execute_batch("ALTER TABLE xite_grants ADD COLUMN tracker_urls TEXT;")?;
+        }
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('xite_grants') WHERE name='network_digest')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute_batch("ALTER TABLE xite_grants ADD COLUMN network_digest TEXT;")?;
         }
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};COMMIT;"))?;
         Ok(state)
