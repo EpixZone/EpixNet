@@ -32,7 +32,7 @@ use crate::channel::prekeys::{self, OwnSlot, HOLD_OTHER_COMPUTER, HOLD_RETIRED};
 use crate::channel::siblings;
 use crate::channel::{
     deliver_channel_event, device_bundle_file, ensure_identity_bundle, ensure_identity_row,
-    norm_xid, now_ms, own_committed_bundle, ChannelState,
+    identity_ctx_for, norm_xid, now_ms, own_committed_bundle, ChannelState,
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
@@ -528,27 +528,19 @@ async fn publish_identity_bundle(
     ms: &Arc<ChannelState>,
     identity: &epix_user::Identity,
 ) -> Result<IdentitySetup, SetupError> {
-    let auth = identity.auth_address.as_str();
-    let xid = identity.xid();
-    let seed = state.derive_consumer_seed("channel", auth).await;
-    let identity_id = ensure_identity_row(ms, identity).map_err(SetupError::Definite)?;
+    let ctx = identity_ctx_for(state, ms, identity).await.map_err(SetupError::Definite)?;
+    let identity_id = ctx.identity_id;
     // A generation made now must outrank whatever is published for this
     // device, or senders would keep following the other bundle.
     let at_least = match own_slot(state, ms, identity, identity_id).await {
         OwnSlot::OtherComputer(pk_idx) | OwnSlot::Outranked(pk_idx) => pk_idx + 1,
         _ => 0,
     };
-    let bundle = ensure_identity_bundle(
-        ms,
-        identity_id,
-        auth,
-        &xid,
-        &identity.auth_privatekey,
-        seed,
-        at_least,
-        now_ms(),
-    )
-    .map_err(SetupError::Definite)?;
+    let bundle = ensure_identity_bundle(ms, &ctx, &identity.auth_privatekey, at_least, now_ms())
+        .map_err(SetupError::Definite)?;
+    drop(ctx.secret);
+    let auth = ctx.auth.as_str();
+    let xid = ctx.xid;
 
     // Slot: the primary data.json when it is free or already ours, else this
     // device's own file - two devices of one name never clobber each other.

@@ -699,8 +699,13 @@ mod tests {
 
     fn publish(ms: &ChannelState, id: i64, auth_key: &str, xid: &str, at_least: u32) -> Value {
         let auth = epix_crypt::privatekey_to_address(auth_key).unwrap();
-        super::super::ensure_identity_bundle(ms, id, &auth, xid, auth_key, SEED, at_least, NOW)
-            .unwrap()
+        let ctx = crate::channel::IdentityCtx {
+            identity_id: id,
+            auth,
+            xid: xid.to_owned(),
+            secret: IdentitySecret::new(SEED),
+        };
+        super::super::ensure_identity_bundle(ms, &ctx, auth_key, at_least, NOW).unwrap()
     }
 
     #[test]

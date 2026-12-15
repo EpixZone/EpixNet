@@ -3433,7 +3433,7 @@ impl EnvelopeStore for ChannelDb {
             )
             .map_err(db_err)?;
         for group in tags.chunks(8) {
-            let tag = |i: usize| group.get(i).map(|t| t.as_slice());
+            let tag = |i: usize| group.get(i).map(<[u8; 32]>::as_slice);
             let args = rusqlite::params![
                 record_id, tag(0), tag(1), tag(2), tag(3), tag(4), tag(5), tag(6), tag(7)
             ];

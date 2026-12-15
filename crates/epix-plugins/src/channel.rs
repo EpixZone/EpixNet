@@ -618,18 +618,16 @@ pub(crate) fn local_keys(ms: &ChannelState, identity_id: i64) -> Result<Option<L
 /// it has seen published for this device.
 pub(crate) fn ensure_identity_bundle(
     ms: &ChannelState,
-    identity_id: i64,
-    auth: &str,
-    xid: &str,
+    ctx: &IdentityCtx,
     auth_privatekey: &str,
-    seed: [u8; 32],
     at_least: u32,
     now_ms: i64,
 ) -> Result<Value, String> {
     let signer = epix_crypt::privatekey_to_address(auth_privatekey).map_err(|e| e.to_string())?;
-    if signer != auth {
+    if signer != ctx.auth {
         return Err("channel auth key does not match the linked address".into());
     }
+    let identity_id = ctx.identity_id;
     let db_err = |e: epix_core::Error| e.to_string();
     let inst = match ms.identity_db.inst(identity_id).map_err(db_err)? {
         Some(inst) => inst,
@@ -639,11 +637,10 @@ pub(crate) fn ensure_identity_bundle(
             inst
         }
     };
-    let secret = IdentitySecret::new(seed);
     if ms.identity_db.prekeys(identity_id).map_err(db_err)?.is_empty() {
-        prekeys::add_generation(ms, identity_id, &secret, at_least, now_ms)?;
+        prekeys::add_generation(ms, identity_id, &ctx.secret, at_least, now_ms)?;
     }
-    let (bundle, hash) = sign_newest_generation(ms, identity_id, &secret, &inst, xid, auth, auth_privatekey)?;
+    let (bundle, hash) = sign_newest_generation(ms, ctx, &inst, auth_privatekey)?;
     let newest_hash = newest_generation(ms, identity_id)?.bundle_hash;
     if newest_hash == Some(hash) {
         return Ok(bundle);
@@ -657,8 +654,8 @@ pub(crate) fn ensure_identity_bundle(
     // The generation was published under another signed payload: the name or
     // the incarnation changed since. One `pk_idx` names one bundle, so the
     // changed bundle is a new generation.
-    let pk_idx = prekeys::add_generation(ms, identity_id, &secret, at_least, now_ms)?;
-    let (bundle, hash) = sign_newest_generation(ms, identity_id, &secret, &inst, xid, auth, auth_privatekey)?;
+    let pk_idx = prekeys::add_generation(ms, identity_id, &ctx.secret, at_least, now_ms)?;
+    let (bundle, hash) = sign_newest_generation(ms, ctx, &inst, auth_privatekey)?;
     ms.identity_db
         .set_prekey_bundle_hash(identity_id, pk_idx, &hash)
         .map_err(db_err)?;
@@ -676,17 +673,14 @@ fn newest_generation(ms: &ChannelState, identity_id: i64) -> Result<epix_channel
 /// The signed bundle of an identity's newest generation, and its hash.
 fn sign_newest_generation(
     ms: &ChannelState,
-    identity_id: i64,
-    secret: &IdentitySecret,
+    ctx: &IdentityCtx,
     inst: &[u8; 16],
-    xid: &str,
-    auth: &str,
     auth_privatekey: &str,
 ) -> Result<(Value, [u8; 32]), String> {
-    let newest = newest_generation(ms, identity_id)?;
+    let newest = newest_generation(ms, ctx.identity_id)?;
     let mut bundle = ms.engine.build_bundle(
-        secret,
-        xid,
+        &ctx.secret,
+        &ctx.xid,
         &epix_envelope::PrekeySecret {
             secret: newest.secret.clone(),
         },
@@ -697,7 +691,7 @@ fn sign_newest_generation(
     let object = bundle
         .as_object_mut()
         .ok_or("could not build the channel bundle")?;
-    object.insert("auth".into(), json!(auth));
+    object.insert("auth".into(), json!(ctx.auth));
     let payload = ms
         .engine
         .bundle_auth_payload(&bundle)
