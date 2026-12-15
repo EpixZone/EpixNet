@@ -1,9 +1,11 @@
 //! Shared server state: the xites this node serves (with their runtime
 //! settings + stats), the local user identity, and node metadata.
 
+mod child_promotion;
 mod xite_export;
 mod tracker_contribution;
 mod tracker_lists;
+mod user_content_sync;
 pub use tracker_contribution::TrackerContribution;
 mod xite_removal_progress;
 mod xite_removal_transaction;
@@ -3452,12 +3454,20 @@ pub struct EdxWant {
     /// staged manifest while its canonical manifest transaction was held.
     /// Runtime can forward it but cannot construct or alter it.
     pub authority: Option<EdxMaterializeAuthority>,
+    /// Only fill the object store. A deferred child has no authority to
+    /// write into the xite until its own manifest transaction runs.
+    pub store_only: bool,
 }
 
 impl EdxWant {
     /// A want that resolves itself from the committed content.json.
     pub fn path(inner_path: impl Into<String>) -> Self {
-        Self { inner_path: inner_path.into(), id: None, size: None, authority: None,
+        Self {
+            inner_path: inner_path.into(),
+            id: None,
+            size: None,
+            authority: None,
+            store_only: false,
         }
     }
 }
@@ -3505,7 +3515,8 @@ pub trait InboundEdxSource: Send + Sync {
     ) -> EdxBatch;
 }
 
-/// Per-file materialized callback `(inner_path, size, peers)` - the EDX analog
+/// Per-file callback `(inner_path, size, peers)` after materialization
+/// (after store completion for a store-only want). This is the EDX analog
 /// of the worker's progress hook, so a batch drives the same clone/ingest UI.
 ///
 /// `peers` is how many distinct peers have served bytes in this batch so far,
@@ -4310,6 +4321,8 @@ pub struct AppState {
     peer_finder: RwLock<Option<Arc<dyn PeerFinder>>>,
     /// Included/user-content syncer, installed by the node.
     content_syncer: RwLock<Option<Arc<dyn ContentSyncer>>>,
+    /// One included-content pull per serving registration, shared by clone and resync.
+    user_content_syncs: user_content_sync::Passes,
     /// Content-addressed EDX object store (bao-verified sparse objects +
     /// slabs), installed by the node when EDX serving is enabled. When
     /// absent (the default), the node runs the legacy XiteStorage-only path
@@ -4680,7 +4693,9 @@ pub struct AppState {
     /// push cannot hold a child's manifest guard across a slow network pull
     /// while the sync's level pass needs that guard. The sync's batch fetch
     /// plus promote pass completes whatever was parked.
-    active_child_syncs: std::sync::Mutex<std::collections::HashSet<String>>,
+    active_child_syncs: std::sync::Mutex<HashMap<String, usize>>,
+    /// Bound the extra peer pushes triggered by verified local completions.
+    child_announcements: Arc<tokio::sync::Semaphore>,
     /// Xite addresses with an update pass (periodic resync or `siteUpdate`)
     /// currently running, mapped to the phase it is in
     /// ([`UPDATE_PHASE_CHECKING`] -> [`UPDATE_PHASE_UPDATING`]), bracketed by
@@ -6140,6 +6155,7 @@ impl AppState {
             xite_domain_lookups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             peer_finder: RwLock::new(None),
             content_syncer: RwLock::new(None),
+            user_content_syncs: std::sync::Mutex::new(HashMap::new()),
             edx_store: RwLock::new(None),
             store_mutation_blocked: AtomicBool::new(false),
             edx_paths: std::sync::RwLock::new(HashMap::new()),
@@ -6243,7 +6259,8 @@ impl AppState {
             xid_retry_timer_armed: std::sync::atomic::AtomicBool::new(false),
             offline_by_policy: std::sync::atomic::AtomicBool::new(false),
             boot_restore_pending: std::sync::atomic::AtomicBool::new(false),
-            active_child_syncs: std::sync::Mutex::new(std::collections::HashSet::new()),
+            active_child_syncs: std::sync::Mutex::new(HashMap::new()),
+            child_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             xite_updates_in_flight: std::sync::Mutex::new(HashMap::new()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
@@ -13921,6 +13938,7 @@ impl AppState {
         pending: &PendingChildRelay,
         storage: &XiteStorage,
         transaction: &ManifestTransaction,
+        local_only: bool,
     ) -> bool {
         let staged_content = pending
             .staged_bytes
@@ -13939,13 +13957,22 @@ impl AppState {
         if missing.is_empty() {
             return true;
         }
-        if self.transport.read().await.is_none() {
-            return false;
-        }
-        let peers = self.connectable_peers(&pending.keys[0], 10).await;
-        if peers.is_empty() {
-            return false;
-        }
+        // A prefetch notification is only a hint. Re-read the current
+        // staged IDs through the transaction, even when peers have left.
+        // Never redial a slow peer from the ready-file callback.
+        let peers = if local_only || self.transport.read().await.is_none() {
+            // The shard fetcher discovers its own peers even when passed
+            // an empty list. Only plain objects use local prefetch.
+            if staged_content.as_ref().is_some_and(|content| {
+                content.get("edx_salt").is_some()
+                    || content["files_shard"].as_object().is_some_and(|s| !s.is_empty())
+            }) {
+                return false;
+            }
+            Vec::new()
+        } else {
+            self.connectable_peers(&pending.keys[0], 10).await
+        };
         let needed: Vec<epix_xite::FileEntry> = pending
             .files
             .iter()
@@ -14407,24 +14434,27 @@ impl AppState {
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        let can_republish = self.transport.read().await.is_some();
-        if can_republish {
-            let relay = relay.relay_form();
-            let _ = self
-                .publish_to(
-                    &pending.keys[0],
-                    &pending.inner_path,
-                    relay,
-                    PublishOptions {
+        // A local commit must reach readers even if every outbound link
+        // stalls. Always advertise the hint, including when the best-effort
+        // push budget is busy. Never queue unbounded payloads on mobile.
+        self.record_update_hint(canonical, pending.modified as i64).await;
+        if self.transport.read().await.is_some() {
+            if let Ok(slot) = self.child_announcements.clone().try_acquire_owned() {
+                let state = self.clone();
+                let key = pending.keys[0].clone();
+                let path = pending.inner_path.clone();
+                let modified = pending.modified;
+                let payload = relay.relay_form();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let _ = state.publish_to(&key, &path, payload, PublishOptions {
                         limit: 3,
                         exhaustive: false,
-                        expected_modified: Some(pending.modified),
+                        expected_modified: Some(modified),
                         progress: None,
-                    },
-                )
-                .await;
-        } else {
-            self.record_update_hint(canonical, pending.modified as i64).await;
+                    }).await;
+                });
+            }
         }
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
@@ -14441,14 +14471,21 @@ impl AppState {
     async fn promote_pending_child_relay(
         self: &Arc<Self>,
         pending_key: &str,
-        pending: PendingChildRelay,
+        local_only: bool,
     ) -> bool {
+        // Only copy the addressing fields before locking. Pull the live
+        // payload once under its per-manifest guard below.
+        let Some((key, path)) = self.pending_child_relays.lock().unwrap()
+            .get(pending_key).map(|p| (p.keys[0].clone(), p.inner_path.clone()))
+        else {
+            return false;
+        };
         let Some((storage, canonical)) = ({
             let xites = self.xites.read().await;
-            xites.get(&pending.keys[0]).map(|xite| {
+            xites.get(&key).map(|xite| {
                 (
                     xite.storage.clone(),
-                    canonical_address(xite.content.as_ref(), &pending.keys[0]),
+                    canonical_address(xite.content.as_ref(), &key),
                 )
             })
         }) else {
@@ -14458,12 +14495,12 @@ impl AppState {
         // Use the same canonical transaction lock as a live push. A periodic
         // promotion must not commit a staged v2 after a guarded v3 finishes.
         let Ok(update_guard) = self
-            .acquire_manifest_guard(&canonical, &pending.inner_path)
+            .acquire_manifest_guard(&canonical, &path)
             .await
         else {
             return false;
         };
-        // The clone passed by the retry scan may have been replaced while it
+        // A push may have replaced the pending update while this task
         // waited for the lock. Always promote the live newest entry.
         let Some(pending) = self
             .pending_child_relays
@@ -14509,7 +14546,7 @@ impl AppState {
             return false;
         };
         if !self
-            .complete_pending_child_files(&pending, &storage, &transaction)
+            .complete_pending_child_files(&pending, &storage, &transaction, local_only)
             .await
         {
             return false;
@@ -14521,124 +14558,6 @@ impl AppState {
         self.clear_pending_child_state(pending_key, &pending).await;
         self.announce_promoted_child(&canonical, &pending, relay_payload).await;
         true
-    }
-
-    /// The clone's batched completion for children staged with
-    /// [`UpdatePayload::defer_required_fetch`]: every pending child of `key`
-    /// contributes its still-missing fetchable files, plus its staged `files`
-    /// entries merged into one map so a single EDX batch resolves ids across
-    /// children. Legacy no-b3 paths are excluded exactly as the commit gates
-    /// exclude them. Shard (`files_shard`) entries are NOT merged: their
-    /// decryption salt is per-manifest, so encrypted children keep the
-    /// per-child promote path.
-    pub async fn deferred_child_batch(
-        &self,
-        key: &str,
-    ) -> (Vec<epix_xite::FileEntry>, Value) {
-        let storage = {
-            let xites = self.xites.read().await;
-            self.resolve_xite(&xites, key).map(|xite| xite.storage.clone())
-        };
-        let relays: Vec<PendingChildRelay> = self
-            .pending_child_relays
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|relay| relay.keys.iter().any(|k| k == key))
-            .cloned()
-            .collect();
-        let mut files = Vec::new();
-        let mut merged_files = serde_json::Map::new();
-        for relay in relays {
-            let Some((entries, mut missing)) =
-                Self::deferred_relay_contribution(&relay, storage.as_ref())
-            else {
-                continue;
-            };
-            merged_files.extend(entries);
-            files.append(&mut missing);
-        }
-        (files, json!({ "files": merged_files }))
-    }
-
-    /// One relay's contribution to [`Self::deferred_child_batch`]: `None` for
-    /// a relay the batch cannot carry (no staged bytes, or an encrypted child
-    /// whose decryption salt is per-manifest), else its staged `files`
-    /// entries plus its still-missing fetchable files.
-    fn deferred_relay_contribution(
-        relay: &PendingChildRelay,
-        storage: Option<&XiteStorage>,
-    ) -> Option<(serde_json::Map<String, Value>, Vec<epix_xite::FileEntry>)> {
-        let raw = relay
-            .staged_bytes
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())?;
-        let has_shards = raw
-            .get("files_shard")
-            .and_then(Value::as_object)
-            .is_some_and(|shards| !shards.is_empty());
-        if has_shards || raw.get("edx_salt").is_some() {
-            return None;
-        }
-        let unfetchable = Self::unfetchable_child_paths(&relay.inner_path, Some(&raw));
-        let staged = Self::staged_child_edx_content(&relay.inner_path, &raw);
-        let entries = staged
-            .get("files")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let missing = relay
-            .files
-            .iter()
-            .filter(|file| !unfetchable.contains(&file.inner_path))
-            .filter(|file| {
-                !storage.is_some_and(|storage| storage.verify(&file.inner_path, &file.sha512))
-            })
-            .cloned()
-            .collect();
-        Some((entries, missing))
-    }
-
-    /// One promote pass over the pending child relays. Public for the clone
-    /// path: run right after the batched file fetch so deferred children
-    /// commit immediately instead of waiting for the periodic retry.
-    pub async fn promote_deferred_children(self: &Arc<Self>) {
-        self.retry_pending_child_relays().await;
-    }
-
-    /// Mark `key`'s user-content sync active (see `active_child_syncs`).
-    /// Idempotent; always pair with [`Self::end_child_sync`].
-    pub async fn begin_child_sync(&self, key: &str) {
-        let canonical = self.canonical_key(key).await;
-        let mut active = self.active_child_syncs.lock().unwrap();
-        active.insert(canonical);
-        active.insert(key.to_string());
-    }
-
-    /// End the marker set by [`Self::begin_child_sync`].
-    pub async fn end_child_sync(&self, key: &str) {
-        let canonical = self.canonical_key(key).await;
-        let mut active = self.active_child_syncs.lock().unwrap();
-        active.remove(&canonical);
-        active.remove(key);
-    }
-
-    fn child_sync_active(&self, keys: &[String], canonical: &str) -> bool {
-        let active = self.active_child_syncs.lock().unwrap();
-        active.contains(canonical) || keys.iter().any(|key| active.contains(key))
-    }
-
-    async fn retry_pending_child_relays(self: &Arc<Self>) {
-        // Keep the scan cheap even near the global cap. Cloning the whole map
-        // briefly doubled every staged manifest and inline delta in memory.
-        let keys: Vec<String> =
-            self.pending_child_relays.lock().unwrap().keys().cloned().collect();
-        for key in keys {
-            let relay = self.pending_child_relays.lock().unwrap().get(&key).cloned();
-            if let Some(relay) = relay {
-                self.promote_pending_child_relay(&key, relay).await;
-            }
-        }
     }
 
     /// Fetch a pending update's missing files from connectable peers, updating
@@ -14762,7 +14681,12 @@ impl AppState {
                     skipped.insert(f.inner_path.clone());
                     return None;
                 }
-                Some(EdxWant { inner_path: f.inner_path.clone(), id, size, authority,
+                Some(EdxWant {
+                    inner_path: f.inner_path.clone(),
+                    id,
+                    size,
+                    authority,
+                    store_only: false,
                 })
             })
             .collect();
@@ -23467,11 +23391,14 @@ impl AppState {
     pub async fn sync_user_content_for_registration(&self, address: &str, generation: u64) -> u64 {
         let hook = self.content_syncer.read().await.clone();
         let Some(hook) = hook else { return 0 };
-        if !self.xite_update_is_current(address, generation).await {
-            return 0;
-        }
+        let pass = match self.join_user_content_sync(address, generation).await {
+            user_content_sync::Pass::Finished(bytes) => return bytes,
+            user_content_sync::Pass::Run(pass) => pass,
+        };
+        let caller = address;
+        let address = pass.address.as_str();
         let (bytes, files) = hook.sync_user_content(address).await;
-        if !self.xite_update_is_current(address, generation).await {
+        if !self.xite_update_is_current(address, pass.generation).await {
             return 0;
         }
         if bytes > 0 {
@@ -23493,7 +23420,8 @@ impl AppState {
         // after it. Nothing left to do here; the periodic
         // [`Self::resync_merge_files`] sweep remains the safety net.
         let _ = files;
-        bytes
+        pass.finish(bytes);
+        if self.xite_update_is_current(caller, generation).await { bytes } else { 0 }
     }
 
     /// Ingest ONE just-arrived file into the xite's database (and, when the
@@ -32057,7 +31985,12 @@ impl AppState {
                 &file.inner_path,
                 authority_id)
         });
-        EdxWant { inner_path: file.inner_path.clone(), id, size, authority,
+        EdxWant {
+            inner_path: file.inner_path.clone(),
+            id,
+            size,
+            authority,
+            store_only: false,
         }
     }
 
@@ -34385,12 +34318,7 @@ impl AppState {
                 .filter(|path| file_limit.is_none_or(|limit| {
                     todo.iter().find(|(p, _)| p == *path).is_some_and(|(_, size)| *size <= limit)
                 }))
-                .map(|p| EdxWant {
-                    inner_path: p.clone(),
-                    id: None,
-                    size: None,
-                    authority: None,
-                })
+                .map(|p| EdxWant::path(p.clone()))
                 .collect();
             if want.is_empty() { continue; }
             let Some(batch) =
@@ -37138,6 +37066,7 @@ mod tests {
 
     include!("state/merger_index_tests.rs");
     include!("state/merger_cache_tests.rs");
+    include!("state/child_promotion_tests.rs");
 
     /// The xID xite asks for an identity's RLN commitment before the chain
     /// link exists, so a minted address not linked yet counts as held.
@@ -53889,15 +53818,14 @@ mod tests {
         );
         assert_eq!(storage.read(&child).unwrap(), previous);
         assert_eq!(state.pending_child_relays.lock().unwrap().len(), 1);
-        let (needed, staged) = state.deferred_child_batch(&xite).await;
-        assert_eq!(
-            needed.iter().map(|f| f.inner_path.as_str()).collect::<Vec<_>>(),
-            vec![file_path.as_str()],
-        );
-        assert!(staged["files"][&file_path]["b3"].is_string());
+        let batch = state.deferred_child_batch(&xite).await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].1.inner_path, file_path);
+        assert_eq!(batch[0].1.id, Some(epix_blob::ObjId::of(body)));
+        assert!(batch[0].1.store_only);
 
         storage.write(&file_path, body).unwrap();
-        state.promote_deferred_children().await;
+        state.promote_deferred_children(&xite).await;
         assert!(state.pending_child_relays.lock().unwrap().is_empty());
         assert_eq!(storage.read(&child).unwrap(), next_bytes);
     }
