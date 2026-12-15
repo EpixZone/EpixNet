@@ -34,6 +34,10 @@ See [desktop workspace provenance](evx-workspace-provenance.md) and
 [mobile storage and publication](evx-mobile.md#storage-and-publication)
 for effect and recovery details.
 
+Desktop Xites can also open a [foreground terminal](evx-terminal.md)
+through the local wrapper. This supports interactive Linux guests,
+signed image reads and user-approved ping.
+
 ## Operator console
 
 Pull down the fix icon, or focus it and press the down arrow. Open **EVX** and choose
@@ -83,7 +87,7 @@ signed limits, clamped to the host ceiling.
 | `evx-state` | SQLite durable model: grants with separate authority and limits generations, cumulative budgets, idempotent occurrences, atomic checkpoint plus outbox, mock destination. | Trusted |
 | `evx-host` | Binds activation to the supervisor; JSON-on-stdin CLI for harnesses. | Trusted |
 | `evx-declaration` | Strict parser and manifest binder for the signed `evx` section of a root `content.json`: programs, jobs, capability requests, limits; unsupported items disable only the affected work. | Dependency leaf, hostile input |
-| `epix-evx` | The node's EVX plugin: grant store and workspaces under `private/evx/`, the `evx*` WebSocket commands (inspect, status, request, grant, revoke, limits, run once) and activation through `evx-host` on desktop or `evx-mobile` on phones. | Trusted |
+| `epix-evx` | The node's EVX plugin: grant store and workspaces under `private/evx/`, the `evx*` WebSocket commands (inspect, status, request, grant, revoke, limits, run once, terminal) and activation through `evx-host` on desktop or `evx-mobile` on phones. | Trusted |
 | `evx-windows-native` | Win32 primitives with no EVX policy: AppContainer profiles, Job Objects, LPAC launch and token validation, named pipes, ACLs, process accounting. Empty on other targets. | Trusted |
 | `evx-windows` | The Windows native acceptance fixture: six LPAC/Job Object isolation cases and a real compile/run fixture, built on `evx-windows-native`. | Acceptance fixture |
 | `evx-android` | Pulley execution and JNI bridge for a separate Android isolated service. Native accounting, lifecycle acceptance and product integration remain pending. | Platform work in progress |

@@ -982,6 +982,26 @@ fn bytes_that_are_not_a_core_wasm_module_are_denied_even_when_signed() {
 }
 
 #[test]
+fn program_read_accepts_only_signed_opaque_dependencies_and_still_requires_wasm_entry() {
+    let mut fx = Fixture::new();
+    let data = b"kernel image";
+    fx.store(LIB_PATH, data);
+    let mut content = fx.content.clone();
+    content["files"][LIB_PATH] = file_entry(data);
+    content["evx"]["programs"][PROGRAM_ID]["capabilities"] = json!([{"api":"program.read"}]);
+    assert!(fx.verify(&content).is_err());
+    fx.grant.capabilities.insert(Capability::ProgramRead);
+    fx.loader = ActivationLoader::new(fx.grant.clone());
+    assert!(fx.verify(&content).is_ok());
+    fx.store(LIB_PATH, b"kernel imagx");
+    assert!(fx.verify(&content).is_err());
+    fx.store(LIB_PATH, data);
+    fx.store(ENTRY_PATH, data);
+    content["files"][ENTRY_PATH] = file_entry(data);
+    assert!(fx.verify(&content).is_err());
+}
+
+#[test]
 fn captured_bytes_outlive_changes_to_the_store() {
     let mut fx = Fixture::new();
     let activation = fx.activate(&fx.content.clone()).unwrap();

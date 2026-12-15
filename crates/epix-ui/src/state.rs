@@ -2,6 +2,7 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod child_promotion;
+mod evx_ping;
 mod xite_export;
 mod tracker_contribution;
 mod tracker_lists;
@@ -291,6 +292,17 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Send an EVX host challenge over a negotiated EDX session. Only the
+    /// caller authenticates the reply. Timings exclude discovery and dial.
+    async fn evx_ping(
+        &self,
+        _peer: PeerAddr,
+        _address: &str,
+        _nonce: [u8; 32],
+    ) -> Option<(Vec<u8>, std::time::Duration)> {
+        None
+    }
+
     /// Fetch one previously authorized flat addon object, never a mutable path.
     /// Implementations must cap size at addons::MAX_ARCHIVE_BYTES and return
     /// only bytes matching both fields. Dropping this future cancels its owned

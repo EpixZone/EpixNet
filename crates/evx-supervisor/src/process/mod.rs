@@ -15,7 +15,7 @@ mod unix;
 mod windows;
 
 pub use common::{child_admission_status, CleanupTimeout, Event, ObservationUnavailable, Role, Stream};
-pub(crate) use common::{quarantine_child_admission, EVENT_CAPACITY, MAX_FRAMES, OUTPUT_QUOTA};
+pub(crate) use common::{output_limits, quarantine_child_admission, EVENT_CAPACITY, MAX_FRAMES, OUTPUT_QUOTA};
 
 #[cfg(unix)]
 pub use unix::Peer;

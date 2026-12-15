@@ -109,6 +109,11 @@ async fn encode_queue_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
 /// node's registry is behind async locks and disk IO.
 #[async_trait::async_trait]
 pub trait SignedProvider: Send + Sync + 'static {
+    /// A challenge for the consenting xite owner's live guest. Seeding the
+    /// same content does not qualify a peer to answer on the owner's behalf.
+    async fn evx_ping(&self, _xite: &str, _nonce: [u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
     /// A peer requested this xite over its authenticated channel. Implementors
     /// may make that live channel available to an already-requested local xite.
     /// This is a transport observation, never permission to register a xite.
@@ -728,6 +733,13 @@ async fn handle(
         }
         Req::HasXite { xite } => {
             serve_xite_summary(conn, ctx, stream, xite).await;
+        }
+        Req::EvxPing { xite, nonce } => {
+            let reply = match ctx.provider.evx_ping(&xite, nonce).await {
+                Some(bytes) => Resp::Payload { bytes },
+                None => Resp::Err { code: err::NOT_FOUND, msg: "no echo".into() },
+            };
+            let _ = conn.respond(stream, reply).await;
         }
         Req::HaveRanges { .. } => {
             // Availability notification: consumed by the fetch scheduler

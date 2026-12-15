@@ -24,15 +24,24 @@ pub enum Capability {
     GameScoreGet,
     #[serde(rename = "trackers.refresh")]
     TrackersRefresh,
+    #[serde(rename = "terminal.io")]
+    TerminalIo,
+    #[serde(rename = "program.read")]
+    ProgramRead,
+    #[serde(rename = "network.ping")]
+    NetworkPing,
 }
 
 impl Capability {
-    pub fn all() -> [Capability; 4] {
+    pub fn all() -> [Capability; 7] {
         [
             Capability::WorkspaceRead,
             Capability::WorkspaceWrite,
             Capability::GameScoreGet,
             Capability::TrackersRefresh,
+            Capability::TerminalIo,
+            Capability::ProgramRead,
+            Capability::NetworkPing,
         ]
     }
 
@@ -42,6 +51,9 @@ impl Capability {
             Capability::WorkspaceWrite => "workspace.write",
             Capability::GameScoreGet => "game.score.get",
             Capability::TrackersRefresh => "trackers.refresh",
+            Capability::TerminalIo => "terminal.io",
+            Capability::ProgramRead => "program.read",
+            Capability::NetworkPing => "network.ping",
         }
     }
 
@@ -62,6 +74,12 @@ pub enum Request {
     GameScoreGet,
     #[serde(rename = "trackers.refresh")]
     TrackersRefresh,
+    #[serde(rename = "terminal.io")]
+    TerminalIo { output: String, wait_ms: u32 },
+    #[serde(rename = "program.read")]
+    ProgramRead { offset: u32 },
+    #[serde(rename = "network.ping")]
+    NetworkPing { host: String },
 }
 
 impl Request {
@@ -71,6 +89,9 @@ impl Request {
             Request::WorkspaceWrite { .. } => Capability::WorkspaceWrite,
             Request::GameScoreGet => Capability::GameScoreGet,
             Request::TrackersRefresh => Capability::TrackersRefresh,
+            Request::TerminalIo { .. } => Capability::TerminalIo,
+            Request::ProgramRead { .. } => Capability::ProgramRead,
+            Request::NetworkPing { .. } => Capability::NetworkPing,
         }
     }
 
@@ -91,6 +112,9 @@ impl Request {
         // Exact field sets. serde's deny_unknown_fields does not cover unit
         // variants of internally tagged enums, so the shape is checked here.
         let expected: &[&str] = match capability {
+            Capability::TerminalIo => &["op", "output", "wait_ms"],
+            Capability::ProgramRead => &["op", "offset"],
+            Capability::NetworkPing => &["op", "host"],
             Capability::WorkspaceRead => &["op", "path"],
             Capability::WorkspaceWrite => &["op", "path", "text"],
             Capability::GameScoreGet | Capability::TrackersRefresh => &["op"],
@@ -113,7 +137,27 @@ impl Request {
                     return Err(Denied::new("file write limit"));
                 }
             }
-            Request::GameScoreGet | Request::TrackersRefresh => {}
+            Request::TerminalIo { output, wait_ms } => {
+                if *wait_ms > 250
+                    || output.len() > 6000
+                    || output.len() % 2 != 0
+                    || !output.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(Denied::new("invalid terminal exchange"));
+                }
+            }
+            Request::NetworkPing { host } => {
+                if host.is_empty()
+                    || host.len() > 253
+                    || host.starts_with('-')
+                    || !host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+                {
+                    return Err(Denied::new("invalid ping destination"));
+                }
+            }
+            Request::ProgramRead { .. } | Request::GameScoreGet | Request::TrackersRefresh => {}
         }
         Ok(request)
     }
@@ -124,6 +168,14 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    Terminal {
+        ok: bool,
+        input: String,
+    },
+    Pong {
+        ok: bool,
+        micros: u64,
+    },
     Read {
         ok: bool,
         data_b64: String,
@@ -160,7 +212,9 @@ impl Response {
 
     pub fn is_ok(&self) -> bool {
         match self {
-            Response::Read { ok, .. }
+            Response::Terminal { ok, .. }
+            | Response::Pong { ok, .. }
+            | Response::Read { ok, .. }
             | Response::Write { ok, .. }
             | Response::Queued { ok, .. }
             | Response::Score { ok, .. }
@@ -222,6 +276,14 @@ mod tests {
             br#"{"op":"Game.Score.Get"}"#,
             br#"{"op":"game.score.get","op":"workspace.read"}"#,
             br#"["workspace.read"]"#,
+            br#"{"op":"terminal.io","output":"00","wait_ms":251}"#,
+            br#"{"op":"terminal.io","output":"fg","wait_ms":1}"#,
+            br#"{"op":"terminal.io","output":"0","wait_ms":0}"#,
+            br#"{"op":"network.ping","host":"-f"}"#,
+            br#"{"op":"network.ping","host":"a b"}"#,
+            br#"{"op":"network.ping","host":"x","port":80}"#,
+            br#"{"op":"program.read","offset":-1}"#,
+            br#"{"op":"program.read","offset":0,"path":"other"}"#,
             b"",
             b"\xff",
         ] {

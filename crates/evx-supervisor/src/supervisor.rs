@@ -18,7 +18,7 @@ use evx_api::{
 
 use crate::broker::Broker;
 use crate::compile::CompiledArtifact;
-use crate::process::{Event, Peer, Role, EVENT_CAPACITY, MAX_FRAMES, OUTPUT_QUOTA};
+use crate::process::{output_limits, Event, Peer, Role, EVENT_CAPACITY};
 
 /// Host configuration for launching confined children.
 #[derive(Debug, Clone)]
@@ -75,8 +75,10 @@ impl Config {
     }
 }
 
-/// Per-invocation options. Everything after `activation_context` is a trusted
-/// test hook that never derives from guest input.
+/// The node starts one bounded operation after authorization. A pending
+/// reply never suspends the supervisor's deadline or resource sampling.
+pub type InteractiveHost = dyn Fn(Request, Instant) -> mpsc::Receiver<Response> + Send;
+
 type FileCommitHook = dyn Fn(&Broker) + Send;
 type HelperSpawnHook = dyn Fn(u32, u64, &mpsc::SyncSender<Event>) + Send;
 
@@ -85,6 +87,8 @@ pub struct RunOptions {
     pub activation_context: Option<ActivationContext>,
     /// Only a host with a tracker refresh handler can accept this request.
     pub accepts_tracker_refresh: bool,
+    /// Only for a user-opened foreground session.
+    pub interactive: Option<Box<InteractiveHost>>,
     pub revoke_before_call: Option<u32>,
     pub stall_broker: bool,
     pub revoke_at_file_commit: bool,
@@ -205,6 +209,7 @@ struct Loop<'a> {
     peak_rss: u64,
     started: Instant,
     pending_response: Option<Response>,
+    exchange: Option<(Instant, mpsc::Receiver<Response>)>,
     initial_memory: u64,
     initial_fuel: u64,
 }
@@ -260,13 +265,14 @@ fn execute(
         {
             return RunResult::from_denial(Denied::Cancelled("execution grant revoked".into()));
         }
-        match Peer::spawn(
+        match Peer::spawn_with_io(
             config,
             "run",
             broker.workspace(),
             Role::Guest,
             tx.clone(),
             None,
+            options.interactive.is_some(),
         ) {
             Ok(peer) => peer,
             Err(e) => return RunResult::from_denial(e),
@@ -287,6 +293,7 @@ fn execute(
         peak_rss: 0,
         started,
         pending_response: None,
+        exchange: None,
         initial_memory: limits.memory_bytes,
         initial_fuel: limits.fuel,
     };
@@ -452,7 +459,11 @@ impl<'a> Loop<'a> {
         if encoded.len() > MAX_RESPONSE {
             return Err(Denied::new("broker result limit"));
         }
-        self.broker.lock().responses.push(response);
+        // A live terminal carries keystrokes and potentially megabytes of
+        // signed data. Keep neither in diagnostic response history.
+        if self.options.interactive.is_none() {
+            self.broker.lock().responses.push(response);
+        }
         let frame = encode(&ToWorker::Response { response: encoded })?;
         self.worker.send(&frame)
     }
@@ -474,6 +485,26 @@ impl<'a> Loop<'a> {
             }
             if let Some(outcome) = self.check_helper_deadline(&limits, now)? {
                 return Ok(Some(outcome));
+            }
+            if let Some((deadline, replies)) = &self.exchange {
+                if now >= *deadline {
+                    return Ok(Some((
+                        Status::Timeout,
+                        None,
+                        Some("interactive call deadline".into()),
+                    )));
+                }
+                match replies.try_recv() {
+                    Ok(response) => {
+                        self.exchange = None;
+                        self.reply(response)?;
+                        self.worker.flush_input()?;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err(Denied::new("terminal closed"))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
             }
             let event = match rx.recv_timeout(POLL) {
                 Ok(event) => {
@@ -497,6 +528,14 @@ impl<'a> Loop<'a> {
                     return Err(Denied::new("worker channel closed"));
                 }
             };
+            // A new request may have arrived while the wall deadline or
+            // the grant changed. Recheck before starting a network operation.
+            if self.options.interactive.is_some() && event.is_some() {
+                let current = self.broker.limits();
+                if let Some(outcome) = self.check_policy(&current, Instant::now())? {
+                    return Ok(Some(outcome));
+                }
+            }
             self.handle_event(event, tx, worker_result)?;
             self.complete_helper()?;
             if let Some(outcome) = self.complete_worker(&limits, worker_result)? {
@@ -618,10 +657,10 @@ impl<'a> Loop<'a> {
     ) -> Result<(), Denied> {
         match event {
             Some(Event::Stderr(role, _, chunk)) => {
-                let peer = self.peer_mut(role);
-                if let Some(peer) = peer {
+                let (_, quota) = output_limits(role, self.options.interactive.is_some());
+                if let Some(peer) = self.peer_mut(role) {
                     peer.output_bytes += chunk.len();
-                    if peer.output_bytes > OUTPUT_QUOTA {
+                    if peer.output_bytes > quota {
                         return Err(Denied::new("worker output quota"));
                     }
                     peer.record_stderr(&chunk);
@@ -637,15 +676,16 @@ impl<'a> Loop<'a> {
                 let _ = stream;
             }
             Some(Event::Frame(role, _, body)) => {
+                let (max_frames, quota) = output_limits(role, self.options.interactive.is_some());
                 let peer = self
                     .peer_mut(role)
                     .ok_or_else(|| Denied::new("stale helper message"))?;
                 peer.output_bytes += body.len();
                 peer.frames += 1;
-                if peer.output_bytes > OUTPUT_QUOTA {
+                if peer.output_bytes > quota {
                     return Err(Denied::new("worker output quota"));
                 }
-                if peer.frames > MAX_FRAMES {
+                if peer.frames > max_frames {
                     return Err(Denied::new("worker frame count"));
                 }
                 match role {
@@ -751,6 +791,9 @@ impl<'a> Loop<'a> {
         if self.worker.terminal {
             return Err(Denied::new("message after terminal result"));
         }
+        if self.exchange.is_some() {
+            return Err(Denied::new("overlapping interactive request"));
+        }
         let frame: FromWorker =
             strict::parse_typed(body).map_err(|_| Denied::new("worker protocol"))?;
         match frame {
@@ -784,6 +827,21 @@ impl<'a> Loop<'a> {
                     Ok(request) => request,
                     Err(_) => return self.reply(Response::error("request or capability denied")),
                 };
+                if matches!(
+                    decoded,
+                    Request::TerminalIo { .. }
+                        | Request::ProgramRead { .. }
+                        | Request::NetworkPing { .. }
+                ) {
+                    let Some(handler) = &self.options.interactive else {
+                        return self.reply(Response::error("terminal unavailable"));
+                    };
+                    let deadline = (Instant::now()
+                        + Duration::from_secs_f64(limits.host_call_seconds))
+                    .min(self.started + Duration::from_secs_f64(limits.wall_seconds));
+                    self.exchange = Some((deadline, handler(decoded, deadline)));
+                    return Ok(());
+                }
                 if decoded == Request::TrackersRefresh {
                     if !self.options.accepts_tracker_refresh {
                         return self.reply(Response::error("tracker refresh unavailable"));

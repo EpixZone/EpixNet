@@ -123,8 +123,8 @@ impl ActivationLoader {
     /// program; a closure beyond [`MAX_FILES`], [`MAX_ARTIFACT`] or
     /// [`MAX_TOTAL`], with a path escape, a duplicate, or a pin that differs
     /// from the signed `files` entry; a read failure; captured bytes whose
-    /// length or digest differ from the pin; a file that is not a core Wasm
-    /// module.
+    /// length or digest differ from the pin, or a non-Wasm entry. Dependencies
+    /// must also be Wasm unless explicitly declared as readable program data.
     pub fn verify_content(
         &self,
         content: &Value,
@@ -203,7 +203,11 @@ impl ActivationLoader {
                     "artifact digest or aggregate size mismatch",
                 ));
             }
-            ArtifactFormat::WasmCoreV1.check_bytes(&data)?;
+            // Only the entry goes to the compiler. program.read supplies
+            // opaque, signed dependency bytes to the guest after admission.
+            if pin.path == bound.entry.path || !capabilities.contains(&Capability::ProgramRead) {
+                ArtifactFormat::WasmCoreV1.check_bytes(&data)?;
+            }
             files.insert(pin.path.clone(), data);
         }
 

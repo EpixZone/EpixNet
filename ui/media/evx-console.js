@@ -433,7 +433,9 @@
               article.append(limits);
             }
             const trackerProgram = rows(p.capabilities).includes("trackers.refresh");
-            if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {
+            if (rows(p.capabilities).includes("terminal.io")) {
+              article.append(el("p", "Start this program from the xite to connect its terminal.", "detail"));
+            } else if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {
               const programCovered = !trackerProgram && rows(p.capabilities).every(cap => rows(grant && grant.capabilities).includes(cap)) && rows(grant && grant.runtime_profiles).includes(p.runtime_profile);
               article.append(on && grant.allow_run_once && (!needsReview || programCovered) ? commandButton("Run once",xite,"evxRunOnce",{program:id},"Run completed.") : consent("Review and run once",xite,"evxRequest",id));
             }

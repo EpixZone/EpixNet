@@ -125,6 +125,18 @@ impl Peer {
         events: SyncSender<Event>,
         lease_fd: Option<RawLease>,
     ) -> Result<Peer, Denied> {
+        Self::spawn_with_io(config, mode, cwd, role, events, lease_fd, false)
+    }
+
+    pub(crate) fn spawn_with_io(
+        config: &crate::supervisor::Config,
+        mode: &str,
+        cwd: &Path,
+        role: Role,
+        events: SyncSender<Event>,
+        lease_fd: Option<RawLease>,
+        interactive: bool,
+    ) -> Result<Peer, Denied> {
         // Hold through spawn so quarantine and admission have one order.
         // No broker callbacks occur while holding this lock.
         #[allow(unused_mut)]
@@ -166,7 +178,7 @@ impl Peer {
             drop(stopped);
             let pid = spawned.peer.pid();
             let tx = events.clone();
-            std::thread::spawn(move || read_frames(role, id, spawned.stdout, tx));
+            std::thread::spawn(move || read_frames(role, id, spawned.stdout, tx, interactive));
             std::thread::spawn(move || read_stderr(role, id, spawned.stderr, events));
             return Ok(Peer {
                 role,
@@ -288,7 +300,7 @@ impl Peer {
             return Err(Denied::new("worker pipe configuration failed"));
         }
         let tx = events.clone();
-        std::thread::spawn(move || read_frames(role, id, stdout, tx));
+        std::thread::spawn(move || read_frames(role, id, stdout, tx, interactive));
         std::thread::spawn(move || read_stderr(role, id, stderr, events));
         Ok(peer)
     }

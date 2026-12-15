@@ -669,7 +669,8 @@ fn capability_names_are_case_sensitive_and_closed() {
     let decl = parse_evx(set(
         evx(),
         "/programs/score/capabilities",
-        json!([{ "api": "workspace.read" }, { "api": "workspace.write" }, { "api": "game.score.get" }, { "api": "trackers.refresh" }]),
+        json!([{ "api": "workspace.read" }, { "api": "workspace.write" }, { "api": "game.score.get" }, { "api": "trackers.refresh" },
+            { "api": "terminal.io" }, { "api": "program.read" }, { "api": "network.ping" }]),
     ))
     .unwrap();
     assert_eq!(

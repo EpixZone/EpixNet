@@ -35,6 +35,8 @@ use epix_ui::AppState;
 
 mod incoming_session;
 #[cfg(test)]
+mod evx_ping_tests;
+#[cfg(test)]
 mod peer_fallback_tests;
 use incoming_session::IncomingSession;
 
@@ -79,6 +81,7 @@ fn req_kind(req: &Req) -> &'static str {
         Req::GetMany { .. } => "GetMany",
         Req::GetBitfield { .. } => "GetBitfield",
         Req::HasXite { .. } => "HasXite",
+        Req::EvxPing { .. } => "EvxPing",
         Req::HasShards { .. } => "HasShards",
         Req::HaveRanges { .. } => "HaveRanges",
         Req::Update { .. } => "Update",
@@ -1114,6 +1117,10 @@ impl InboundEdxSource for LiveUpdateSource {
 
 #[async_trait::async_trait]
 impl SignedProvider for AppStateProvider {
+    async fn evx_ping(&self, xite: &str, nonce: [u8; 32]) -> Option<Vec<u8>> {
+        self.state.answer_evx_ping(xite, nonce).await
+    }
+
     async fn note_interest(&self, xite: &str, source: UpdateSource) {
         if let Some(incoming) = &self.incoming {
             incoming.note_interest(xite, source).await;
@@ -1482,7 +1489,7 @@ fn serve_ctx(
     // This runtime verifies and durably unions bounded merge deltas before it
     // acknowledges an Update. Publishers use the bit to distinguish that
     // guarantee from an older peer that decodes `inline` but ignores it.
-    ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT;
+    ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING;
     ctx
 }
 
@@ -2576,7 +2583,7 @@ impl RuntimeEdxFetcher {
         if let Some(choker) = &self.choker {
             ctx = ctx.with_choker(choker.clone());
         }
-        ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT;
+        ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING;
         let ctx = Arc::new(ctx);
         // An overlay dial is a circuit build (and, for an onion peer, a
         // descriptor fetch and a rendezvous), so the number in flight at once
@@ -5606,6 +5613,26 @@ async fn send_update_request(
 
 #[async_trait::async_trait]
 impl EdxFetcher for RuntimeEdxFetcher {
+    async fn evx_ping(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        nonce: [u8; 32],
+    ) -> Option<(Vec<u8>, std::time::Duration)> {
+        let (conn, identity, reg, _activity) = self.link(&peer).await.ok()?;
+        // Older peers cannot decode appended postcard variants.
+        if !caps::supports(identity.caps, caps::EVX_PING) {
+            return None;
+        }
+        reg.note_cmd_sent("EvxPing", Some(address));
+        let request = Req::EvxPing { xite: address.into(), nonce };
+        let start = std::time::Instant::now();
+        match conn.request(request).await.ok()? {
+            epix_edx::msg::Resp::Payload { bytes } => Some((bytes, start.elapsed())),
+            _ => None,
+        }
+    }
+
     async fn fetch_addon_object(
         &self,
         address: &str,

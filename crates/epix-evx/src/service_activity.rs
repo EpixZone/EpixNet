@@ -1,5 +1,6 @@
 //! Read-only operator activity and workspace accounting.
-use super::{now_unix, xite_id, EvxService, Run, Trigger, HOST_CEILING, PLUGIN_NAME};
+use super::{now_unix, xite_id, EvxService, Run, Trigger, PLUGIN_NAME};
+use crate::limits::{ceiling, HOST_CEILING};
 use epix_ui::AppState;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -154,18 +155,19 @@ impl EvxService {
     pub fn workspace_usage(&self, xite: &str) -> Result<Value, String> {
         xite_id(xite)?;
         let now = now_unix()?;
-        let limit = self
+        let grant = self
             .state
             .xite_grant(xite)
             .map_err(|e| format!("EVX state: {e}"))?
             .map(|(grant, _)| grant)
-            .filter(|grant| grant.enabled && grant.expires_unix.is_none_or(|expiry| expiry > now))
-            .map(|grant| grant.limits.storage_bytes);
+            .filter(|grant| grant.enabled && grant.expires_unix.is_none_or(|expiry| expiry > now));
+        let limit = grant.as_ref().map(|g| g.limits.storage_bytes);
+        let cap = grant.map_or(HOST_CEILING.storage_bytes, |g| ceiling(&g.capabilities).storage_bytes);
         let usage = self.workspace_totals(xite);
         Ok(
             json!({"xite":xite, "used_bytes":usage.map(|(bytes, _)| bytes),
             "entries":usage.map(|(_, entries)| entries), "limit_bytes":limit,
-            "host_ceiling_bytes":HOST_CEILING.storage_bytes}),
+            "host_ceiling_bytes":cap}),
         )
     }
 
@@ -197,6 +199,8 @@ mod tests {
             "first",
             "main",
             &Run::Once {
+                #[cfg(not(mobile_evx))]
+                terminal: None,
                 token: None,
                 #[cfg(mobile_evx)]
                 epoch: 0,
@@ -207,6 +211,8 @@ mod tests {
             "second",
             "main",
             &Run::Once {
+                #[cfg(not(mobile_evx))]
+                terminal: None,
                 token: Some("private-code".into()),
                 #[cfg(mobile_evx)]
                 epoch: 0,

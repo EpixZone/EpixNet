@@ -73,7 +73,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::checkpoint;
-use crate::limits::{clamp, combine, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS, HOST_CEILING};
+use crate::limits::{ceiling, clamp, clamp_for, combine, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS};
+#[cfg(not(mobile_evx))]
+use crate::terminal::{Session, Terminals};
 use crate::scheduler::{backoff, Scheduler};
 use crate::PLUGIN_NAME;
 
@@ -465,7 +467,7 @@ impl Inspection {
                 }),
             );
             if let Some(program) = self.declaration.programs.get(id) {
-                let effective = clamp(&program.limits).ok();
+                let effective = clamp_for(&program.limits, &program.capabilities).ok();
                 entry.insert("effective_limits".into(), limits_json(effective.as_ref()));
             }
         }
@@ -515,7 +517,7 @@ impl Inspection {
         let retained = retained_tracker_limits(
             self.grant.as_ref().map(|(grant, _)| grant), &requested_capabilities, now,
         );
-        let effective_limits = requested_limits.as_ref().and_then(|limits| clamp(limits).ok());
+        let effective_limits = requested_limits.as_ref().and_then(|limits| clamp_for(limits, &requested_capabilities).ok());
         let grant = self
             .grant
             .as_ref()
@@ -547,7 +549,7 @@ impl Inspection {
             },
             "unsupported": unsupported,
             "grant": grant,
-            "host": host_json(execution),
+            "host": host_json(execution, &requested_capabilities),
         });
         if let Some(feeds) = &self.tracker_feeds {
             payload["tracker_feeds"] = json!(feeds.as_ref().ok());
@@ -701,6 +703,7 @@ pub(crate) enum Run {
     /// token.
     Once {
         token: Option<String>,
+        #[cfg(not(mobile_evx))] terminal: Option<Arc<Session>>,
         #[cfg(mobile_evx)] epoch: u64,
     },
     /// A job occurrence under the grant's `allow_background`. Boxed: the
@@ -730,6 +733,8 @@ struct Admitted {
 }
 
 struct ExecutionContext<'a> {
+    #[cfg(not(mobile_evx))]
+    terminal: Option<Arc<Session>>,
     #[cfg(mobile_evx)] epoch: u64,
     occurrence: Option<&'a Occurrence>,
     plugin_interrupted: Arc<AtomicBool>,
@@ -738,6 +743,8 @@ struct ExecutionContext<'a> {
 }
 
 struct BlockingPolicy<'a> {
+    #[cfg(not(mobile_evx))]
+    terminal: Option<Arc<Session>>,
     admitted: Admitted,
     invocation: Option<&'a Invocation>,
     plugin_changes: &'a tokio::sync::watch::Receiver<()>,
@@ -760,6 +767,8 @@ struct Executed {
 /// shared with its commands through `AppState::install_capability`.
 pub struct EvxService {
     pub(crate) state: DurableState,
+    #[cfg(not(mobile_evx))]
+    pub(crate) terminals: Terminals,
     root: PathBuf,
     /// Keeps an in-memory node's throwaway state directory alive.
     _scratch: Option<tempfile::TempDir>,
@@ -904,6 +913,8 @@ impl EvxService {
         };
         Ok(EvxService {
             state,
+            #[cfg(not(mobile_evx))]
+            terminals: Terminals::default(),
             root,
             _scratch: scratch,
             #[cfg(not(mobile_evx))]
@@ -1128,6 +1139,27 @@ impl EvxService {
                 Err(error) => {
                     unbound.insert(id.clone(), error.to_string());
                 }
+            }
+        }
+        // Interactive I/O and direct pings must never become background
+        // effects. A terminal cannot also request file helpers.
+        for (id, program) in &declaration.programs {
+            let caps = &program.capabilities;
+            if !caps.iter().any(|cap| matches!(cap, Capability::TerminalIo | Capability::ProgramRead | Capability::NetworkPing)) {
+                continue;
+            }
+            let reason = if cfg!(mobile_evx) {
+                Some("interactive EVX requires a desktop worker")
+            } else if !caps.contains(&Capability::TerminalIo) || !program.allow_run_once
+                || declaration.jobs.values().any(|job| &job.program == id)
+                || caps.iter().any(|cap| !matches!(cap, Capability::TerminalIo | Capability::ProgramRead | Capability::NetworkPing)) {
+                Some("interactive capabilities require a foreground terminal program")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                bound.remove(id);
+                unbound.insert(id.clone(), reason.into());
             }
         }
         let grant = self
@@ -1414,7 +1446,7 @@ impl EvxService {
             "running": running,
             "reasons": reasons,
             "asked_unix": asked_unix,
-            "host": host_json(execution.clone()),
+            "host": host_json(execution.clone(), &stored.as_ref().map(|(grant, _)| grant.capabilities.clone()).unwrap_or_default()),
             "jobs": jobs_json,
             "scheduler": {
                 "enabled": plugin_enabled,
@@ -1460,7 +1492,7 @@ impl EvxService {
                 let requested = inspection
                     .requested_limits()
                     .ok_or_else(|| "no usable program to grant".to_string())?;
-                let limits = clamp(request.limits.as_ref().unwrap_or(&requested))?;
+                let limits = clamp_for(request.limits.as_ref().unwrap_or(&requested), &inspection.requested_capabilities())?;
                 let label = request.label.unwrap_or_else(|| DEFAULT_LABEL.to_string());
                 let usable_jobs: Vec<&str> = inspection.usable_jobs().keys().copied().collect();
                 let capabilities = inspection.requested_capabilities();
@@ -1633,17 +1665,20 @@ impl EvxService {
     /// Apply an editor's replacement only if its grant and limits are current.
     pub(crate) async fn set_limits_if_current(&self, app: &AppState, xite: &str, limits: &Limits, expected: Option<(u64, u64)>) -> Result<Value, String> {
         xite_id(xite)?;
-        let limits = clamp(limits)?;
+        limits.validate().map_err(|error| error.to_string())?;
         #[cfg(test)]
         if let Some(hook) = self.before_limits_write.lock().unwrap().take() {
             hook();
         }
-        let generations = {
+        let (generations, limits) = {
             let _policy = self.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
+            let stored = self.state.xite_grant(xite).map_err(|error| format!("EVX state: {error}"))?;
+            let caps = stored.map(|(grant, _)| grant.capabilities).unwrap_or_default();
+            let limits = clamp_for(limits, &caps)?;
             let generations = self.state.set_xite_limits_if_current(xite, &limits, expected)
                 .map_err(|error| format!("EVX state: {error}"))?;
             self.refresh_running_policy(xite)?;
-            generations
+            (generations, limits)
         };
         self.wake();
         app.log(
@@ -1712,7 +1747,7 @@ impl EvxService {
         if !self.mobile.foreground() {
             return Err("manual EVX execution requires the foreground".into());
         }
-        self.execute(app, xite, program, Run::Once { token: token.map(str::to_string), #[cfg(mobile_evx)] epoch }).await
+        self.execute(app, xite, program, Run::Once { token: token.map(str::to_string), #[cfg(not(mobile_evx))] terminal: None, #[cfg(mobile_evx)] epoch }).await
     }
 
     /// Run `job` of `xite` now (`evxRunJob`) as the occurrence of its
@@ -1861,10 +1896,11 @@ impl EvxService {
         // not by a worker result or an unrelated plugin notification.
         let plugin_interrupted = Arc::new(AtomicBool::new(false));
         match run {
-            Run::Once { token, #[cfg(mobile_evx)] epoch } => {
+            Run::Once { token, #[cfg(not(mobile_evx))] terminal, #[cfg(mobile_evx)] epoch } => {
                 let executed = self
                     .execute_inner(app, xite, program, Trigger::Once, token.as_deref(), ExecutionContext {
                         #[cfg(mobile_evx)] epoch,
+                        #[cfg(not(mobile_evx))] terminal,
                         occurrence: None, plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
                     })
                     .await?;
@@ -1874,6 +1910,7 @@ impl EvxService {
                 let executed = self
                     .execute_inner(app, xite, program, trigger, None, ExecutionContext {
                         #[cfg(mobile_evx)] epoch,
+                        #[cfg(not(mobile_evx))] terminal: None,
                         occurrence: Some(&occurrence), plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
                     })
                     .await;
@@ -1937,7 +1974,7 @@ impl EvxService {
         token: Option<&str>,
         context: ExecutionContext<'_>,
     ) -> Result<Executed, String> {
-        let ExecutionContext { occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
+        let ExecutionContext { #[cfg(not(mobile_evx))] terminal, occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
         // A new opportunity cannot authorize a run queued in an expired one.
         #[cfg(mobile_evx)]
         if !self.mobile.valid(epoch) || (trigger != Trigger::Job && !self.mobile.foreground()) {
@@ -1968,6 +2005,15 @@ impl EvxService {
             self.validate_occurrence(xite, program, &inspection, occurrence)?;
         }
         let declared = usable_program(&inspection, program)?.clone();
+        #[cfg(not(mobile_evx))]
+        {
+            if declared.capabilities.contains(&Capability::TerminalIo) != terminal.is_some() {
+                return Err("open this program from the xite's terminal".into());
+            }
+            if let Some(session) = &terminal {
+                session.check(&inspection.digest)?;
+            }
+        }
         let bound = inspection
             .bound
             .get(program)
@@ -2010,7 +2056,7 @@ impl EvxService {
                     .as_ref()
                     .map(|(_, generations)| generations.generation)
                     .unwrap_or(1);
-                (declared.capabilities.clone(), clamp(&declared.limits)?, generation, Authority::Once, requested_urls)
+                (declared.capabilities.clone(), clamp_for(&declared.limits, &declared.capabilities)?, generation, Authority::Once, requested_urls)
             }
             (trigger, _) => {
                 let (grant, generations) = inspection
@@ -2044,6 +2090,11 @@ impl EvxService {
                 if !grant.runtime_profiles.contains(&declared.runtime_profile) {
                     return Err(format!("program {program} asks for a runtime profile beyond the grant"));
                 }
+                if !declared.capabilities.contains(&Capability::TerminalIo)
+                    && grant.capabilities.contains(&Capability::TerminalIo)
+                    && ceiling(&grant.capabilities) != crate::limits::HOST_CEILING {
+                    return Err("interactive limits require a foreground terminal".into());
+                }
                 (grant.capabilities.clone(), grant.limits.clone(), generations.generation, authority, grant.tracker_urls.clone())
             }
         };
@@ -2066,6 +2117,7 @@ impl EvxService {
         let run = tokio::task::spawn_blocking(move || {
             let _lease = lease;
             service.run_blocking(&xite_owned, content, bound, files, BlockingPolicy {
+                #[cfg(not(mobile_evx))] terminal,
                 admitted: guest_authority, invocation: invocation.as_ref(), plugin_changes: &guest_changes, plugin_interrupted: &guest_interrupted,
             })
         })
@@ -2421,7 +2473,7 @@ impl EvxService {
         files: BTreeMap<String, Vec<u8>>,
         policy: BlockingPolicy<'_>,
     ) -> Result<(ActivationOutcome, Result<(), String>), String> {
-        let BlockingPolicy { admitted, invocation, plugin_changes, plugin_interrupted } = policy;
+        let BlockingPolicy { #[cfg(not(mobile_evx))] terminal, admitted, invocation, plugin_changes, plugin_interrupted } = policy;
         #[cfg(mobile_evx)]
         let _interpreter = self.interpreter.try_lock().map_err(|_| "mobile EVX is busy")?;
         let checkpoints = self.root.join("checkpoints");
@@ -2497,6 +2549,11 @@ impl EvxService {
             Ok(())
         };
         #[cfg(not(mobile_evx))]
+        let options = match terminal {
+            Some(session) => session.options(&broker, &bound, &files),
+            None => RunOptions { accepts_tracker_refresh: true, ..RunOptions::default() },
+        };
+        #[cfg(not(mobile_evx))]
         let outcome = run_content_activation_with_admission(
             &config,
             &mut loader,
@@ -2504,7 +2561,7 @@ impl EvxService {
             &bound,
             &mut read,
             &broker,
-            RunOptions { accepts_tracker_refresh: true, ..RunOptions::default() },
+            options,
             &mut persist,
         );
         #[cfg(mobile_evx)]
@@ -2741,12 +2798,12 @@ pub(crate) fn run_json(run: &RunRecord) -> Value {
     serde_json::to_value(run).unwrap_or(Value::Null)
 }
 
-fn host_json(execution: Result<(), String>) -> Value {
+fn host_json(execution: Result<(), String>, caps: &BTreeSet<Capability>) -> Value {
     json!({
         "execution": execution.is_ok(),
         "mobile_interpreter": cfg!(mobile_evx),
         "reason": execution.err(),
-        "ceiling": limits_json(Some(&HOST_CEILING)),
+        "ceiling": limits_json(Some(&ceiling(caps))),
         "background": {
             "runs_per_day": BACKGROUND_RUNS_PER_DAY,
             "workers": BACKGROUND_WORKERS,
@@ -3051,7 +3108,7 @@ mod tests {
         };
         let (outcome, _) = service.run_blocking(
             &xite, Value::Null, bound,
-            BTreeMap::new(), BlockingPolicy { admitted, invocation: None, plugin_changes: &receiver, plugin_interrupted: &interrupted },
+            BTreeMap::new(), BlockingPolicy { #[cfg(not(mobile_evx))] terminal: None, admitted, invocation: None, plugin_changes: &receiver, plugin_interrupted: &interrupted },
         ).unwrap();
         assert_eq!(outcome.result.status, Status::Denied);
         assert!(!interrupted.load(Ordering::Acquire), "a later policy stop must not replace the earlier refusal's cause");

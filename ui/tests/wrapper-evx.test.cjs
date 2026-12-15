@@ -1043,3 +1043,46 @@ test("only the mobile host discloses shared process risks before a grant", () =>
     assert.equal(prompt.dialogs[0].body.includes("live EpixNet peer"), mobile);
   }
 });
+
+test("the inspected terminal needs a choice, keeps tokens in chrome and shows wildcard ping", () => {
+  const capabilities = ["terminal.io", "program.read", "network.ping"];
+  const payload = inspectPayload({
+    programs: { linux: {
+      usable: true, allow_run_once: true, runtime_profile: "wasm-core-v1",
+      capabilities, entry: {path: "evx/linux.wasm", sha512: ENTRY_HASH},
+      dependencies: [{path: "evx/image.bin", sha512: ENTRY_HASH}],
+    } },
+    requested: { capabilities, programs: ["linux"], jobs: [] },
+    effective: { allow_background: false, allow_run_once: true, limits: {
+      wall_seconds: 300, process_cpu_seconds: 60, memory_bytes: 67108864,
+      process_rss_bytes: 536870912, fuel: 300000000000, host_calls: 16000, host_call_seconds: 5
+    } },
+    jobs: {}, unsupported: []
+  });
+  for (const mode of ["deny", "enable", "once"]) {
+    const { instance, dialogs, commands, replies } = wrapper({}, {
+      evxInspect: () => payload,
+      evxRunOnce: () => ({ terminal: "session-id", wall_seconds: 300 }),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"linux", terminal_digest:"fake"}, id:37});
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+    const dialog = dialogs[0];
+    assert.deepEqual(captions(dialog), ["Enable and start", "Allow once", "Deny"]);
+    assert.match(dialog.body, /Wildcard network access/);
+    assert.match(dialog.body, /64 MiB Wasm memory/);
+    assert.match(dialog.body, /300 s of run time/);
+    assert.ok(dialog.body.includes(DIGEST.slice(0, 16)));
+    assert.ok(dialog.body.includes("evx/image.bin"));
+    dialog.cb(mode);
+    if (mode === "deny") {
+      assert.equal(commands.length, 1);
+      assert.equal(replies[0].result.granted, false);
+      continue;
+    }
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect", "evxGrant", "evxRunOnce"]);
+    assert.equal(commands[2].params.terminal_digest, DIGEST);
+    assert.equal(commands[2].params.token, mode === "once" ? "one-shot-token" : undefined);
+    assert.deepEqual(plain(replies[0].result), {granted:true, mode, terminal:"session-id", wall_seconds:300});
+    assert.ok(!JSON.stringify(replies).includes("one-shot-token"));
+  }
+});
