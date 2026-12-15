@@ -1044,9 +1044,9 @@ test("only the mobile host discloses shared process risks before a grant", () =>
   }
 });
 
-test("the inspected terminal needs a choice, keeps tokens in chrome and shows wildcard ping", () => {
+function terminalPayload() {
   const capabilities = ["terminal.io", "program.read", "network.ping"];
-  const payload = inspectPayload({
+  return inspectPayload({
     programs: { linux: {
       usable: true, allow_run_once: true, runtime_profile: "wasm-core-v1",
       capabilities, entry: {path: "evx/linux.wasm", sha512: ENTRY_HASH},
@@ -1059,6 +1059,10 @@ test("the inspected terminal needs a choice, keeps tokens in chrome and shows wi
     } },
     jobs: {}, unsupported: []
   });
+}
+
+test("the inspected terminal needs a choice, keeps tokens in chrome and shows wildcard ping", () => {
+  const payload = terminalPayload();
   for (const mode of ["deny", "enable", "once"]) {
     const { instance, dialogs, commands, replies } = wrapper({}, {
       evxInspect: () => payload,
@@ -1084,5 +1088,45 @@ test("the inspected terminal needs a choice, keeps tokens in chrome and shows wi
     assert.equal(commands[2].params.token, mode === "once" ? "one-shot-token" : undefined);
     assert.deepEqual(plain(replies[0].result), {granted:true, mode, terminal:"session-id", wall_seconds:300});
     assert.ok(!JSON.stringify(replies).includes("one-shot-token"));
+  }
+});
+
+test("a saved terminal starts only from a trusted click and keeps the operator's limits", () => {
+  const payload = terminalPayload();
+  payload.grant = {
+    enabled: true, expired: false, allow_run_once: true, covers_declaration: true,
+    limits: { ...payload.effective.limits, wall_seconds: 125, storage_bytes: 0 },
+  };
+  for (const mode of ["start", "deny"]) {
+    const {instance, dialogs, commands, replies} = wrapper({}, {
+      evxInspect: () => payload,
+      evxRunOnce: () => ({terminal: "returned-session", wall_seconds: 125}),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"linux",choice:"start"}, id:38});
+    assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+    const dialog = dialogs[0];
+    assert.deepEqual(captions(dialog), ["Start session", "Cancel"]);
+    assert.match(dialog.body, /125 s of run time/);
+    assert.match(dialog.body, /Wildcard network access/);
+    assert.doesNotMatch(dialog.body, /Enable saves|300 s of run time/);
+    dialog.cb(mode);
+    dialog.cb("start");
+    assert.equal(replies.length, 1);
+    if (mode === "start") {
+      assert.deepEqual(commands.map(c => c.command), ["evxInspect","evxRunOnce"]);
+      assert.equal(commands[1].params.terminal_digest, DIGEST);
+      assert.ok(!("token" in commands[1].params));
+      assert.equal(replies[0].result.wall_seconds, 125);
+    } else {
+      assert.equal(commands.length, 1);
+      assert.equal(replies[0].result.granted, false);
+    }
+  }
+  for (const change of [{enabled:false}, {expired:true}, {covers_declaration:false}, {allow_run_once:false}]) {
+    const {instance, dialogs} = wrapper({}, {
+      evxInspect: () => ({...payload, grant:{...payload.grant,...change}}),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"linux"}, id:39});
+    assert.deepEqual(captions(dialogs[0]), ["Enable and start", "Allow once", "Deny"]);
   }
 });

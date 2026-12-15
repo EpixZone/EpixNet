@@ -2356,6 +2356,23 @@ if (window.getComputedStyle(document.body).transform) {
                 return answer({granted: true, mode: mode, terminal: result.terminal, wall_seconds: result.wall_seconds});
               });
             };
+            // Reopening a terminal still needs a trusted click. Reuse a
+            // covering grant without writing over the operator's limits.
+            var grant = payload.grant;
+            var saved = terminal && !tracker && Object.keys(_this.evxDeclaration(payload).programs).length === 1 &&
+              payload.integrity === "verified" &&
+              grant && grant.enabled === true && grant.expired === false &&
+              grant.allow_run_once === true && grant.covers_declaration === true && grant.limits &&
+              grant.limits.storage_bytes === 0;
+            if (saved) {
+              var actions = [{"caption":"Start session", "value":"start"}, {"caption":"Cancel", "value":"deny", "safe":true}];
+              return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker, grant.limits), actions, function (choice) {
+                if (settled || chosen) return false;
+                chosen = true;
+                if (choice === "start") return openTerminal("enable");
+                return answer({"granted": false});
+              });
+            }
             choices = enable ? [{"caption": terminal ? "Enable and start" : "Enable EVX for this xite", "value": "enable"}] : [];
             if (once) {
               // Allow once is offered only when it could do something: a
@@ -2609,7 +2626,7 @@ if (window.getComputedStyle(document.body).transform) {
     // mode "enable" confers for such a declaration, so the user must read
     // it before granting; a declaration without a usable job confers none
     // and the paragraph is absent, not empty.
-    Wrapper.prototype.evxPromptBody = function (payload, program, once, tracker) {
+    Wrapper.prototype.evxPromptBody = function (payload, program, once, tracker, savedLimits) {
       var background, body, cadence, decl, effective, entry, esc, file, grant, i, id, ids, j, job, len, limits, lines, list, max, schedule;
       max = 200;
       esc = function (value) {
@@ -2677,11 +2694,18 @@ if (window.getComputedStyle(document.body).transform) {
       // Keep the complete single-terminal decision in view. Mixed requests
       // still use the full program, job and unsupported-item disclosure.
       var names = ids(decl.programs), selected = names.length === 1 && decl.programs[names[0]];
-      if (selected && selected.usable && Array.isArray(requested) && requested.includes("terminal.io") &&
+      if (savedLimits || (selected && selected.usable && Array.isArray(requested) && requested.includes("terminal.io") &&
           !ids(decl.jobs).length && !(decl.unsupported || []).length && !tracker &&
-          payload.effective && payload.effective.limits && !payload.effective.allow_background) {
-        var budget = payload.effective.limits;
-        body = "<b>Allow an interactive EVX terminal?</b><br>The xite can read and send terminal text. Keep passwords and private keys out of this session.";
+          payload.effective && payload.effective.limits && !payload.effective.allow_background)) {
+        var budget = savedLimits || payload.effective.limits;
+        if (savedLimits) {
+          selected = decl.programs[program];
+          requested = selected.capabilities;
+          body = "<b>Start a new terminal with your saved EVX permissions?</b>";
+        } else {
+          body = "<b>Allow an interactive EVX terminal?</b>";
+        }
+        body += "<br>The xite can read and send terminal text. Keep passwords and private keys out of this session.";
         if (requested.includes("network.ping")) {
           body += "<br><br><b>Wildcard network access (*) for ping</b><br>Direct DNS and ICMP can reach public hosts and reveal your IP address. The guest can ping EpixNet hosts. While running, an owned clone can sign replies with its xite key.";
         }
@@ -2691,7 +2715,7 @@ if (window.getComputedStyle(document.body).transform) {
           esc(budget.process_rss_bytes / 1048576) + " MiB process memory<br>" +
           "<small>" + esc(budget.host_calls) + " host calls, up to " + esc(budget.host_call_seconds) +
           " s each. Fuel limit " + esc(budget.fuel) + ". No workspace storage.</small>";
-        body += "<br><br><b>" + esc(names[0]) + "</b> &middot; " + esc(payload.integrity) + " &middot; " +
+        body += "<br><br><b>" + esc(savedLimits ? program : names[0]) + "</b> &middot; " + esc(payload.integrity) + " &middot; " +
           esc(selected.runtime_profile) + "<br><small>Publisher " + esc(payload.publisher) +
           "<br>" + file(selected.files && selected.files.entry || selected.entry) + "<br>" +
           list(requested, ", ") + "</small>";
@@ -2702,7 +2726,7 @@ if (window.getComputedStyle(document.body).transform) {
           for (var dep of selected.dependencies) body += "<br>" + file(dep);
         }
         body += "</small></details>";
-        body += "<br><small>Enable saves these permissions for signed updates from this publisher. Allow once applies to this session only.</small>";
+        if (!savedLimits) body += "<br><small>Enable saves these permissions for signed updates from this publisher. Allow once applies to this session only.</small>";
         return body;
       }
       body = "This xite asks to run EVX programs on this node.";

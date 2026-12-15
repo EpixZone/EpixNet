@@ -17,7 +17,9 @@ interpreter cannot use interactive programs.
    program, publisher, limits, capabilities and network implications.
 2. Denial starts nothing. After approval the wrapper passes the inspected
    declaration digest to `evxRunOnce`. A one-use token stays in the wrapper.
-   Enable stores a grant. The service rechecks the declaration and grant
+   Enable stores a grant. Later boots offer **Start session** if that grant
+   is still valid and covers the declaration. This keeps the saved limits
+   and requires a new click. The service rechecks the declaration and grant
    before execution.
 3. The page receives a random `terminal` identifier and `wall_seconds`.
    Send `evxTerminal` with the identifier and optional UTF-8 `input`.
