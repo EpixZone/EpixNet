@@ -1563,8 +1563,8 @@ yet:
   stay offline longer before it is skipped.
 - Mail to a name whose devices are all expired waits on the sender's device
   (`waiting_bundle`) instead of being refused.
-- The old receive path stays in the binary for one release, for the last pass
-  in 14.8.
+- The owner accepted the 30-day retention behavior in 15.1 in place of the
+  last pass proposed in 14.8.
 - The 24 hours of running time after which an unanswered deletion pass or a
   returning device's catch-up is given up (14.6).
 - The scan gate (14.7) on the phone: which phone, and the limits (proposed:
@@ -1710,7 +1710,8 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   The floors also apply to the old record class, so the old mail pool in the
   xID xite is inert on a new node from its first start. A pool below the
   floors is treated like a retired one: it has no rule on the node.
-- **No last pass over the old pool (11, 14.8 step 1).** The node does not
+- **Old pool retention (11, 14.8 step 1).** The owner accepted this behavior
+  on 2026-12-14. The node does not
   carry the old receive code. At the upgrade the old private file is copied to
   `private/channels.db.pre-split` and the old pool folder is moved to
   `private/channels/old-pool/`. Both are kept for 30 days and then removed.
