@@ -7,11 +7,8 @@
 //! ML-KEM ciphertext travels Kemeleon-encoded and masked, so a first-contact
 //! slot is as random-looking as an established or a dummy slot.
 //!
-//! After the handshake the Double Ratchet runs as before (symmetric-key ratchet
-//! and DH ratchet with skipped-key storage), with a forward-secure tag chain per
-//! direction: `tag_i = MAC(tck_i, "tag")` is the slot's public detection tag,
-//! `hk_i = MAC(tck_i, "hdr")` encrypts the ratchet header, and
-//! `tck_{i+1} = MAC(tck_i, "chain")`.
+//! A Double Ratchet and a sparse post-quantum ratchet run in parallel.
+//! Their message keys are combined for every payload. See [`crate::triple`].
 //!
 //! Key schedule for a first contact from A to device B in channel C:
 //!
@@ -24,8 +21,8 @@
 //! th1    = SHA-256(ctx | tag | W)
 //! fc_key = HKDF(salt=th1, ikm=DH2 | DH3 | ss, info="epix-channel/fc-hdr/v2", 32)
 //! it_A   = SHA-256("epix-channel/inst/v2" | inst_A)[0..8]
-//! th2    = SHA-256(th1 | IK_A | ratchet_pub_A | hs_ms | it_A | 0x02)
-//! SK     = HKDF(salt=0xFF^32, ikm=DH1 | DH2 | DH3 | ss | th2, info="epix-channel/pqx3dh/v2", 32)
+//! th2    = SHA-256(th1 | IK_A | ratchet_pub_A | hs_ms | it_A | 0x03)
+//! SK     = HKDF(salt=0xFF^32, ikm=DH1 | DH2 | DH3 | ss | th2, info="epix-channel/pqx3dh/v3", 32)
 //! ```
 //!
 //! with `DH1 = X25519(IK_A, SPK_B)`, `DH2 = X25519(e, IK_B)` and
@@ -39,15 +36,12 @@
 //! | First contact | cell `W` | 1658 |
 //! | | AEAD(`fc_key`, AD `th1`: `IK_A` 32, ratchet key 32, `hs_ms` 8, `it_A` 8) | 96 |
 //! | | AEAD(message key, AD `th2`: payload 118) | 134 |
-//! | Established | AEAD(header key, AD tag: ratchet key 32, `pn` 4, `ns` 4, `kem_kind` 1, `kem_obj` 1568) | 1625 |
-//! | | AEAD(message key, AD tag: payload 247) | 263 |
-//!
-//! `kem_kind` is 0 and `kem_obj` is zeros: they are reserved for a
-//! post-quantum ratchet. `fc_key` seals one header only, so its nonce is 12
-//! zero bytes.
+//! | Established | AEAD(header key, AD tag: DH 32, pn 4, ns 4, Braid and counters 1585) | 1641 |
+//! | | AEAD(hybrid message key, AD tag and sealed header: payload 231) | 247 |
 
 use crate::bundle::{self, BundleKeys, PrekeySecret};
 use crate::crypto::{aead_open, aead_seal, kdf, kdf32, mac};
+use crate::triple::{self, Triple, MAX_SKIP};
 use crate::{curve, kemeleon, pq};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20;
@@ -65,33 +59,23 @@ const AEAD_TAG: usize = 16;
 const FC_HDR_PLAIN: usize = 32 + 32 + 8 + 8;
 const FC_HDR_BLOCK: usize = FC_HDR_PLAIN + AEAD_TAG;
 const FC_PAYLOAD_BLOCK: usize = SLOT_PAYLOAD + AEAD_TAG;
-const KEM_OBJ: usize = pq::CT_LEN;
-const EST_HDR_PLAIN: usize = 32 + 4 + 4 + 1 + KEM_OBJ;
+const EST_HDR_PLAIN: usize = 32 + 4 + 4 + triple::HEADER_LEN;
 const EST_HDR_BLOCK: usize = EST_HDR_PLAIN + AEAD_TAG;
 const EST_PAYLOAD_PLAIN: usize = SLOT_LEN - EST_HDR_BLOCK - AEAD_TAG;
 const _: () = assert!(CELL + FC_HDR_BLOCK + FC_PAYLOAD_BLOCK == SLOT_LEN);
-const _: () = assert!(EST_HDR_BLOCK == 1625 && EST_PAYLOAD_PLAIN == 247);
+const _: () = assert!(EST_HDR_BLOCK == 1641 && EST_PAYLOAD_PLAIN == 231);
 const _: () = assert!(SLOT_PAYLOAD <= EST_PAYLOAD_PLAIN);
 
 /// The handshake version. It is part of the transcript and not on the wire.
-const HANDSHAKE_VERSION: u8 = 0x02;
+const HANDSHAKE_VERSION: u8 = 0x03;
 
 const CTX_PREFIX: &[u8] = b"epix-channel/ctx/v2";
 const MASK_INFO: &str = "epix-channel/fc-mask/v2";
 const FC_HDR_INFO: &str = "epix-channel/fc-hdr/v2";
-const SK_INFO: &str = "epix-channel/pqx3dh/v2";
+const SK_INFO: &str = "epix-channel/pqx3dh/v3";
 const RK_INFO: &str = "epix-channel/rk/v2";
 const MK_INFO: &str = "epix-channel/mk/v2";
-const TCK_INFO: &str = "epix-channel/tck/v2";
 const EST_NONCE_INFO: &str = "epix-channel/est-hdr-nonce/v2";
-
-/// How many future receive tags a session publishes at once. Equal to
-/// [`MAX_SKIP`], so that every record whose tag is registered can also be
-/// opened.
-const LOOKAHEAD: u32 = 64;
-/// Skipped message keys and header keys kept per session, and the largest gap
-/// at the head of a chain that a direction can recover from.
-const MAX_SKIP: u32 = 64;
 
 /// First-contact material, computed at [`begin`] and used by the first
 /// [`seal`].
@@ -129,14 +113,9 @@ struct Session {
     ns: u32,
     nr: u32,
     pn: u32,
-    // Tag chains
-    tck_send: [u8; 32],
-    i_send: u32,
-    tck_recv: [u8; 32],
-    i_recv: u32,
+    triple: Triple,
     fc: Option<FcPending>,
     // Skipped keys
-    skipped_hk: Vec<(u32, [u8; 32])>,
     skipped_mk: Vec<([u8; 32], u32, [u8; 32])>,
 }
 
@@ -148,11 +127,6 @@ impl Drop for Session {
         self.rk.zeroize();
         self.cks.zeroize();
         self.ckr.zeroize();
-        self.tck_send.zeroize();
-        self.tck_recv.zeroize();
-        for (_, hk) in self.skipped_hk.iter_mut() {
-            hk.zeroize();
-        }
         for (dh, _, mk) in self.skipped_mk.iter_mut() {
             dh.zeroize();
             mk.zeroize();
@@ -301,29 +275,6 @@ fn est_nonce(tag: &[u8; 32]) -> [u8; 12] {
     out
 }
 
-// --- tag chain --------------------------------------------------------------
-
-fn tag_of(tck: &[u8; 32]) -> [u8; 32] {
-    mac(tck, b"tag")
-}
-fn hk_of(tck: &[u8; 32]) -> [u8; 32] {
-    mac(tck, b"hdr")
-}
-fn next_tck(tck: &[u8; 32]) -> [u8; 32] {
-    mac(tck, b"chain")
-}
-
-/// The receive tags `[base_i .. base_i + LOOKAHEAD)` of a chain.
-fn window_tags(base_tck: &[u8; 32], base_i: u32) -> Vec<(u32, [u8; 32])> {
-    let mut out = Vec::with_capacity(LOOKAHEAD as usize);
-    let mut tck = *base_tck;
-    for k in 0..LOOKAHEAD {
-        out.push((base_i + k, tag_of(&tck)));
-        tck = next_tck(&tck);
-    }
-    out
-}
-
 // --- Double Ratchet ---------------------------------------------------------
 
 /// `None` for a small-order peer ratchet key, whose DH output would make the
@@ -349,7 +300,7 @@ fn dh_ratchet(s: &mut Session, header_dh: [u8; 32]) -> Option<()> {
 
 fn skip_message_keys(s: &mut Session, until: u32) {
     let Some(dhr) = s.dhr_pub else { return };
-    if s.nr + MAX_SKIP < until {
+    if until.saturating_sub(s.nr) > MAX_SKIP {
         return; // refuse to skip absurdly far
     }
     while s.nr < until {
@@ -360,9 +311,14 @@ fn skip_message_keys(s: &mut Session, until: u32) {
         s.nr += 1;
     }
     let overflow = s.skipped_mk.len().saturating_sub(MAX_SKIP as usize);
-    if overflow > 0 {
-        s.skipped_mk.drain(0..overflow);
+    retire_skipped(s, overflow);
+}
+
+fn retire_skipped(s: &mut Session, count: usize) {
+    for (_, _, secret) in &mut s.skipped_mk[..count] {
+        secret.zeroize();
     }
+    s.skipped_mk.drain(..count);
 }
 
 fn take_skipped_mk(s: &mut Session, dhr: &[u8; 32], n: u32) -> Option<[u8; 32]> {
@@ -370,7 +326,10 @@ fn take_skipped_mk(s: &mut Session, dhr: &[u8; 32], n: u32) -> Option<[u8; 32]> 
         .skipped_mk
         .iter()
         .position(|(d, i, _)| d == dhr && *i == n)?;
-    Some(s.skipped_mk.remove(pos).2)
+    let key = s.skipped_mk[pos].2;
+    s.skipped_mk[pos].2.zeroize();
+    s.skipped_mk.remove(pos);
+    Some(key)
 }
 
 /// The message key for a ratchet header `(dh, pn, n)`, advancing the state.
@@ -385,13 +344,13 @@ fn ratchet_decrypt_key(s: &mut Session, dh: [u8; 32], pn: u32, n: u32) -> Option
     skip_message_keys(s, n);
     // The skip was refused (a gap above MAX_SKIP): fail here, not with a key
     // of the wrong index.
-    if s.nr < n {
+    if s.nr != n {
         return None;
     }
     let ckr = s.ckr?;
     let (ckr1, mk) = kdf_ck(&ckr);
     s.ckr = Some(ckr1);
-    s.nr += 1;
+    s.nr = s.nr.checked_add(1)?;
     Some(mk)
 }
 
@@ -401,33 +360,8 @@ fn ratchet_encrypt_key(s: &mut Session) -> Option<([u8; 32], u32, u32, [u8; 32])
     let (cks1, mk) = kdf_ck(&cks);
     s.cks = Some(cks1);
     let header = (s.dhs_pub, s.pn, s.ns);
-    s.ns += 1;
+    s.ns = s.ns.checked_add(1)?;
     Some((header.0, header.1, header.2, mk))
-}
-
-/// The header key for receive tag index `i`, advancing or consuming as needed.
-fn header_key_for(s: &mut Session, i: u32) -> Option<[u8; 32]> {
-    if i < s.i_recv {
-        let pos = s.skipped_hk.iter().position(|(j, _)| *j == i)?;
-        return Some(s.skipped_hk.remove(pos).1);
-    }
-    if s.i_recv + MAX_SKIP < i {
-        return None;
-    }
-    while s.i_recv < i {
-        let hk = hk_of(&s.tck_recv);
-        s.skipped_hk.push((s.i_recv, hk));
-        s.tck_recv = next_tck(&s.tck_recv);
-        s.i_recv += 1;
-    }
-    let hk = hk_of(&s.tck_recv);
-    s.tck_recv = next_tck(&s.tck_recv);
-    s.i_recv += 1;
-    let overflow = s.skipped_hk.len().saturating_sub(MAX_SKIP as usize);
-    if overflow > 0 {
-        s.skipped_hk.drain(0..overflow);
-    }
-    Some(hk)
 }
 
 // --- initiator --------------------------------------------------------------
@@ -504,11 +438,11 @@ pub fn begin(
     ss.zeroize();
 
     // The initiator's first ratchet step is against the peer's prekey.
-    let (rk, cks) = kdf_rk(&sk, &curve::dh_checked(&dhs_priv, &bundle.spk)?);
-    let tck_send = kdf32(TCK_INFO, &sk, b"a2b");
-    let tck_recv = kdf32(TCK_INFO, &sk, b"b2a");
+    let (mut ec, triple) = Triple::new(&sk, true);
     sk.zeroize();
-    let recv_tags = window_tags(&tck_recv, 0);
+    let (rk, cks) = kdf_rk(&ec, &curve::dh_checked(&dhs_priv, &bundle.spk)?);
+    ec.zeroize();
+    let recv_tags = triple.tags();
     let peer_it = bundle::incarnation_tag(&bundle.inst);
 
     let session = Session {
@@ -526,10 +460,7 @@ pub fn begin(
         ns: 0,
         nr: 0,
         pn: 0,
-        tck_send,
-        i_send: 0,
-        tck_recv,
-        i_recv: 0,
+        triple,
         fc: Some(FcPending {
             tag,
             cell: masked.to_vec(),
@@ -539,7 +470,6 @@ pub fn begin(
             ik_a,
             it_a,
         }),
-        skipped_hk: Vec::new(),
         skipped_mk: Vec::new(),
     };
     Some(Begun {
@@ -554,6 +484,7 @@ pub fn begin(
 
 /// One sealed slot.
 pub struct SealedSlot {
+    pub recv_tags: Vec<(u32, [u8; 32])>,
     pub tag: [u8; 32],
     /// [`SLOT_LEN`] bytes.
     pub slot: Vec<u8>,
@@ -586,7 +517,7 @@ pub fn seal(session_bytes: &[u8], payload: &[u8]) -> Option<SealedSlot> {
         header[32..64].copy_from_slice(&dhs_pub);
         header[64..72].copy_from_slice(&s.hs_ms.to_le_bytes());
         header[72..].copy_from_slice(&fc.it_a);
-        let (mut mk_key, mk_nonce) = mk_keynonce(&mk);
+        let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &s.triple.opener()?.mk));
         slot.extend_from_slice(&fc.cell);
         slot.extend_from_slice(&aead_seal(&fc.fc_key, &[0u8; 12], &fc.th1, &header));
         slot.extend_from_slice(&aead_seal(
@@ -604,29 +535,27 @@ pub fn seal(session_bytes: &[u8], payload: &[u8]) -> Option<SealedSlot> {
             tag: fc.tag,
             slot,
             session_after: to_bytes(&s),
+            recv_tags: s.triple.tags(),
             first_contact: true,
         });
     }
 
-    let tag = tag_of(&s.tck_send);
-    let mut hk = hk_of(&s.tck_send);
-    s.tck_send = next_tck(&s.tck_send);
-    s.i_send += 1;
     let (dhs_pub, pn, ns, mut mk) = ratchet_encrypt_key(&mut s)?;
     let mut header = vec![0u8; EST_HDR_PLAIN];
     header[..32].copy_from_slice(&dhs_pub);
     header[32..36].copy_from_slice(&pn.to_le_bytes());
     header[36..40].copy_from_slice(&ns.to_le_bytes());
-    // header[40] is kem_kind (0), the rest kem_obj (zeros): reserved.
-    let (mut mk_key, mk_nonce) = mk_keynonce(&mk);
-    slot.extend_from_slice(&aead_seal(&hk, &est_nonce(&tag), &tag, &header));
+    let (pq, window_changed) = s.triple.send(&mut header[40..])?;
+    let tag = pq.tag;
+    let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &pq.mk));
+    slot.extend_from_slice(&aead_seal(&pq.hk, &est_nonce(&tag), &tag, &header));
+    let ad = [&tag[..], &slot[..]].concat();
     slot.extend_from_slice(&aead_seal(
         &mk_key,
         &mk_nonce,
-        &tag,
+        &ad,
         &padded(payload, EST_PAYLOAD_PLAIN)?,
     ));
-    hk.zeroize();
     mk.zeroize();
     mk_key.zeroize();
     if slot.len() != SLOT_LEN {
@@ -636,6 +565,12 @@ pub fn seal(session_bytes: &[u8], payload: &[u8]) -> Option<SealedSlot> {
         tag,
         slot,
         session_after: to_bytes(&s),
+        // Only a locally emitted KEM key can change the receive window on send.
+        recv_tags: if window_changed {
+            s.triple.tags()
+        } else {
+            Vec::new()
+        },
         first_contact: false,
     })
 }
@@ -792,6 +727,7 @@ pub fn open_first(
 
     // The responder's ratchet starts on the prekey itself and steps off it
     // when it reads the opener, below.
+    let (ec, triple) = Triple::new(&sk, false);
     let mut s = Session {
         role: 1,
         hs_ms,
@@ -801,23 +737,19 @@ pub fn open_first(
         dhs_priv: prekey.spk_priv,
         dhs_pub: curve::public_key(&prekey.spk_priv),
         dhr_pub: None,
-        rk: sk,
+        rk: ec,
         cks: None,
         ckr: None,
         ns: 0,
         nr: 0,
         pn: 0,
-        tck_send: kdf32(TCK_INFO, &sk, b"b2a"),
-        i_send: 0,
-        tck_recv: kdf32(TCK_INFO, &sk, b"a2b"),
-        i_recv: 0,
+        triple,
         fc: None,
-        skipped_hk: Vec::new(),
         skipped_mk: Vec::new(),
     };
     sk.zeroize();
     let mut mk = ratchet_decrypt_key(&mut s, ratchet_pub_a, 0, 0)?;
-    let (mut mk_key, mk_nonce) = mk_keynonce(&mk);
+    let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &s.triple.opener()?.mk));
     let plain = aead_open(&mk_key, &mk_nonce, &th2, payload_block);
     mk.zeroize();
     mk_key.zeroize();
@@ -825,7 +757,7 @@ pub fn open_first(
     let mut payload = [0u8; SLOT_PAYLOAD];
     payload.copy_from_slice(&plain);
 
-    let next_recv_tags = window_tags(&s.tck_recv, s.i_recv);
+    let next_recv_tags = s.triple.tags();
     Some(OpenedFirst {
         session: to_bytes(&s),
         ik_a,
@@ -854,28 +786,35 @@ pub struct Opened {
 /// Open the slot whose `tag` matched receive index `n` of a session.
 pub fn open(session_bytes: &[u8], n: u32, tag: &[u8; 32], slot: &[u8]) -> Option<Opened> {
     let mut s = from_bytes(session_bytes)?;
-    if slot.len() < SLOT_LEN {
+    if slot.len() != SLOT_LEN {
         return None;
     }
-    let mut hk = header_key_for(&mut s, n)?;
-    let header = aead_open(&hk, &est_nonce(tag), tag, &slot[..EST_HDR_BLOCK]);
-    hk.zeroize();
-    let header = header.filter(|h| h.len() == EST_HDR_PLAIN)?;
+    let hk = s.triple.header_key(n, tag)?;
+    let header = aead_open(&hk, &est_nonce(tag), tag, &slot[..EST_HDR_BLOCK])?;
+    let pq = s.triple.receive(n, tag, &header[40..])?;
     let dh = arr32(&header[..32]);
     let pn = u32::from_le_bytes(header[32..36].try_into().ok()?);
     let ns = u32::from_le_bytes(header[36..40].try_into().ok()?);
     let mut mk = ratchet_decrypt_key(&mut s, dh, pn, ns)?;
-    let (mut mk_key, mk_nonce) = mk_keynonce(&mk);
-    let plain = aead_open(&mk_key, &mk_nonce, tag, &slot[EST_HDR_BLOCK..SLOT_LEN]);
+    let (mut mk_key, mk_nonce) = mk_keynonce(&triple::hybrid(&mk, &pq.mk));
+    let ad = [&tag[..], &slot[..EST_HDR_BLOCK]].concat();
+    let plain = aead_open(&mk_key, &mk_nonce, &ad, &slot[EST_HDR_BLOCK..]);
     mk.zeroize();
     mk_key.zeroize();
-    let plain = plain.filter(|p| p.len() == EST_PAYLOAD_PLAIN)?;
+    let plain = plain
+        .filter(|p| p.len() == EST_PAYLOAD_PLAIN && p[SLOT_PAYLOAD..].iter().all(|&b| b == 0))?;
+    s.triple.authenticate_frame(&header[40..])?;
     let mut payload = [0u8; SLOT_PAYLOAD];
     payload.copy_from_slice(&plain[..SLOT_PAYLOAD]);
 
     let peer_holds_session = s.role == 0 || s.opener_dh != Some(dh);
-    let pending = s.skipped_mk.len() as u32;
-    let next_recv_tags = window_tags(&s.tck_recv, s.i_recv);
+    // Both ratchets skipped the same slots in arrival order. Expiring
+    // a PQ epoch also retires the corresponding classical keys.
+    let pending = s.triple.pending();
+    let expire = s.skipped_mk.len().checked_sub(pending)?;
+    retire_skipped(&mut s, expire);
+    let pending = pending as u32;
+    let next_recv_tags = s.triple.tags();
     Some(Opened {
         session_after: to_bytes(&s),
         payload,
@@ -1055,16 +994,14 @@ mod tests {
             let got = open(&a_sess, n, &sent[i].tag, &sent[i].slot).unwrap();
             assert_eq!(got.payload, payload(i as u8));
             a_sess = got.session_after;
-            // Tags below the window stay registered at the node; here the
-            // window is rebuilt from the session, so keep the old ones too.
-            let mut next = got.next_recv_tags;
-            next.extend(window);
-            window = next;
+            window = got.next_recv_tags;
         }
-        // A slot cannot be opened twice.
-        let n = find_n(&window, &sent[0].tag).unwrap();
-        assert!(open(&a_sess, n, &sent[0].tag, &sent[0].slot).is_none());
+        // A slot cannot be opened twice, even with its original index.
+        assert!(find_n(&window, &sent[0].tag).is_none());
+        assert!(open(&a_sess, 0, &sent[0].tag, &sent[0].slot).is_none());
     }
+
+    include!("tests/triple.rs");
 
     #[test]
     fn an_opener_opens_only_for_its_device_generation_and_channel() {
@@ -1252,7 +1189,7 @@ mod tests {
                 &ratchet_pub[..],
                 &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01][..],
                 &it_a[..],
-                &[0x02][..],
+                &[0x03][..],
             ]
             .concat(),
         )
@@ -1260,7 +1197,7 @@ mod tests {
         assert_eq!(th2_of(&th1, &ik_a, &ratchet_pub, hs_ms, &it_a), th2);
 
         let sk = kdf32(
-            "epix-channel/pqx3dh/v2",
+            "epix-channel/pqx3dh/v3",
             &[0xFF; 32],
             &[&dh1[..], &dh2[..], &dh3[..], &ss[..], &th2[..]].concat(),
         );
@@ -1302,7 +1239,7 @@ mod tests {
         println!("first-contact digest: {digest}");
         assert_eq!(
             digest,
-            "dae2fd03d7b24d3c6506cc0a8539bca31883ad4bf02f487b421f05500fffc0f2"
+            "14f69879a0370142b6d8a6a1e692a3b04bf27bace2e196440e4bf57fb7174b58"
         );
         let receiver = Receiver::new(&seed_b);
         let prekey = Prekey::new(2, &secret, keys.hash);

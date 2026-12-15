@@ -3,21 +3,23 @@
 //! Implements [`epix_envelope::Engine`]. A first contact is a hybrid
 //! handshake, X3DH over X25519 together with ML-KEM-1024 ([`session`]), to a
 //! prekey generation the recipient published in its key bundle ([`bundle`]).
-//! After it a Double Ratchet runs, with header encryption and a forward-secure
-//! detection-tag chain per direction. Every slot the engine seals is 1888
-//! bytes, whether it carries a handshake or not, and looks like random bytes.
+//! A Triple Ratchet combines the Double Ratchet with ML-KEM Braid. Each
+//! post-quantum epoch also refreshes header keys and detection tags. All
+//! slots have the same width of 1888 bytes.
 //!
-//! The design is section 14 of `docs/channel-per-xite-pools.md`. No outside
+//! The protocol is in `docs/channel-crypto-spec.md`. No outside
 //! cryptographer has reviewed it. Elligator2 comes from the alpha release of
 //! `curve25519-elligator2`; ML-KEM from `libcrux-ml-kem`; Kemeleon is written
 //! here ([`kemeleon`]).
 
+mod braid;
 pub mod bundle;
 pub mod crypto;
 pub mod curve;
 pub mod kemeleon;
 pub mod pq;
 pub mod session;
+mod triple;
 
 use epix_envelope::{
     Begun, BundleInfo, Engine, EngineError, FirstContactScan, HeldPrekey, IdentitySecret,
@@ -151,7 +153,7 @@ impl Engine for PairwiseEngine {
         channel: &str,
         hs_ms: i64,
     ) -> Result<Begun, EngineError> {
-        let keys = bundle::bundle_keys(peer_bundle).ok_or(EngineError::Malformed)?;
+        let keys = bundle::verified_keys(peer_bundle).ok_or(EngineError::Malformed)?;
         let begun = session::begin(&id.seed, my_inst, &keys, channel, hs_ms)
             .ok_or(EngineError::Malformed)?;
         Ok(Begun {
@@ -177,6 +179,7 @@ impl Engine for PairwiseEngine {
         let sealed = session::seal(session, payload).ok_or(EngineError::BadState)?;
         Ok(SealedSlot {
             tag: sealed.tag,
+            recv_tags: sealed.recv_tags,
             slot: sealed.slot,
             session_after: sealed.session_after,
             first_contact: sealed.first_contact,

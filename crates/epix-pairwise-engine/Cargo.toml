@@ -2,7 +2,7 @@
 name = "epix-pairwise-engine"
 version = "0.1.0"
 edition = "2021"
-description = "Pairwise channel encryption with a hybrid X25519 and ML-KEM-1024 handshake, Double Ratchet, encrypted headers and forward-secure detection tags."
+description = "Pairwise channel encryption with a hybrid X25519 and ML-KEM-1024 handshake, Triple Ratchet, encrypted headers and forward-secure detection tags."
 
 [dependencies]
 epix-envelope = { path = "../epix-envelope" }
@@ -24,8 +24,8 @@ base64 = "0.23"
 hex = "0.4"
 getrandom = "0.4"
 zeroize = "1"
-# ML-KEM-1024 (FIPS 203). Pinned exactly; only src/pq.rs names this crate.
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
+# ML-KEM-1024 (FIPS 203). Pinned exactly; pq.rs uses the whole KEM and braid.rs uses its incremental API.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024", "incremental"] }
 
 # X25519 for curve::DhSecret, behind the `kept-dh` feature, and only for the
 # targets where AWS-LC has an assembly X25519 (the condition is repeated in
