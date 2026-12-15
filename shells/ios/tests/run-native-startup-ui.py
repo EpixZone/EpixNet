@@ -310,7 +310,8 @@ def command(output, *args, timeout=120, check=True):
 def select_device(output):
     sdk_version = command(output, "xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
     sdk_release = tuple(map(int, sdk_version.split(".")[:2]))
-    inventory = json.loads(command(output, "xcrun", "simctl", "list", "--json"))
+    # Cold simulator discovery on hosted macOS runners can exceed two minutes.
+    inventory = json.loads(command(output, "xcrun", "simctl", "list", "--json", timeout=240))
     # Hosted runners contain runtimes for several Xcode versions. The newest
     # installed runtime can belong to a different toolchain than xcrun's SDK.
     runtimes = [r for r in inventory["runtimes"]

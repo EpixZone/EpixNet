@@ -25,28 +25,43 @@ class StartupRunnerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.output = Path(self.temp.name)
 
-    def select(self, sdk, runtimes):
+    def select(self, sdk, runtimes, inventory_seconds=0):
         inventory = {"runtimes": runtimes, "devicetypes": [
             {"name": "iPhone SE (3rd generation)", "identifier": "iphone-se"}]}
         calls = []
 
-        def command(output, *args, **kwargs):
+        def execute(args, *, timeout, **kwargs):
             calls.append(args)
             if args == ("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"):
-                return sdk
-            if args == ("xcrun", "simctl", "list", "--json"):
-                return json.dumps(inventory)
-            if args[:3] == ("xcrun", "simctl", "create"):
-                return "fixture-device"
-            self.fail(f"Unexpected command: {args}")
+                stdout = sdk
+            elif args == ("xcrun", "simctl", "list", "--json"):
+                if inventory_seconds > timeout:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                stdout = json.dumps(inventory)
+            elif args[:3] == ("xcrun", "simctl", "create"):
+                stdout = "fixture-device"
+            else:
+                self.fail(f"Unexpected command: {args}")
+            return subprocess.CompletedProcess(args, 0, stdout=stdout)
 
-        with patch.object(runner, "command", side_effect=command):
+        with patch.object(runner.subprocess, "run", side_effect=execute):
             udid = runner.select_device(self.output)
         self.assertEqual(udid, "fixture-device")
         selected = json.loads((self.output / "simulator.json").read_text())
         self.assertEqual(calls[-1][-1], selected["runtime"]["identifier"])
         self.assertEqual(selected["sdk_version"], sdk)
         return selected["runtime"]
+
+    def test_slow_simulator_inventory_can_finish(self):
+        selected = self.select("18.5", [runtime("18.5")], inventory_seconds=150)
+        self.assertEqual(selected["version"], "18.5")
+
+    def test_stalled_inventory_fails_before_creating_a_device(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.select("18.5", [runtime("18.5")], inventory_seconds=600)
+        log = (self.output / "commands.log").read_text()
+        self.assertIn("Timed out after", log)
+        self.assertNotIn("simctl create", log)
 
     def test_runner_uses_sdk_release_instead_of_newest_installed_runtime(self):
         selected = self.select("18.5", [runtime(v) for v in ("18.5", "18.6", "26.0.1", "26.1", "26.2")])
