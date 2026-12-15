@@ -119,6 +119,57 @@ fn delayed_packets_cross_one_epoch_then_expire_in_both_ratchets() {
 }
 
 #[test]
+fn a_full_gap_across_both_ratchets_recovers_when_one_record_arrives() {
+    let (mut a, _, _, opened) = first_contact(&device("alice.epix", 1), &device("bob.epix", 1), 1);
+    let mut b = opened.session;
+    deliver(&mut b, &mut a, 2); // header
+    deliver(&mut a, &mut b, 3); // Ct1
+    deliver(&mut b, &mut a, 4); // public key vector
+
+    // Withhold a full receive window plus one record in the old epoch.
+    let mut withheld = Vec::new();
+    for i in 0..=MAX_SKIP {
+        let sent = seal(&b, &payload(i as u8)).unwrap();
+        b = sent.session_after.clone();
+        withheld.push(sent);
+    }
+    deliver(&mut a, &mut b, 5); // Ct2
+    let mut ack = seal(&b, &payload(6)).unwrap(); // new DH key and PQ epoch
+    let before = from_bytes(&a).unwrap();
+    let tags = before.triple.tags();
+    assert!(find_n(&tags, &withheld[MAX_SKIP as usize].tag).is_none());
+    let n = find_n(&tags, &ack.tag).unwrap();
+    assert_eq!(n, 0);
+    assert!(open(&a, n, &ack.tag, &ack.slot).is_none());
+
+    // One old record brings the previous count within the skip limit.
+    let first = &withheld[0];
+    let i = find_n(&tags, &first.tag).unwrap();
+    let early = open(&a, i, &first.tag, &first.slot).unwrap();
+    let mut got = open(&early.session_after, n, &ack.tag, &ack.slot).unwrap();
+    assert_eq!(got.payload, payload(6));
+    assert_eq!(got.pending, MAX_SKIP);
+    let after = from_bytes(&got.session_after).unwrap();
+    assert_ne!(before.dhr_pub, after.dhr_pub);
+    assert_eq!(after.triple.epochs().2, 1);
+    assert_eq!(after.skipped_mk.len(), MAX_SKIP as usize);
+
+    // Each late record consumes exactly the matching pair of skipped keys.
+    for (index, late) in withheld.iter().enumerate().skip(1).rev() {
+        let i = find_n(&got.next_recv_tags, &late.tag).unwrap();
+        got = open(&got.session_after, i, &late.tag, &late.slot).unwrap();
+        assert_eq!(got.payload, payload(index as u8));
+        assert_eq!(got.pending as usize, index - 1);
+        assert!(find_n(&got.next_recv_tags, &late.tag).is_none());
+    }
+    assert!(from_bytes(&got.session_after)
+        .unwrap()
+        .skipped_mk
+        .is_empty());
+    deliver(&mut got.session_after, &mut ack.session_after, 7);
+}
+
+#[test]
 fn a_holder_of_the_header_key_cannot_replace_the_braid_frame() {
     let (a, begun, _, opened) = first_contact(&device("alice.epix", 1), &device("bob.epix", 1), 1);
     let sent = seal(&opened.session, &payload(8)).unwrap();

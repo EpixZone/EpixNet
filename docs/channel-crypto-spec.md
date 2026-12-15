@@ -290,6 +290,12 @@ tag distinguishes equal counter values in different epochs. At receive
 epoch `n`, retire skipped key pairs from epochs older than `n − 1`. Messages
 delayed beyond these limits may be unreadable.
 
+If all 64 expected records are missing, later tags on the same chain
+remain undiscoverable until a record in the window arrives. A known tag
+in the next epoch can bridge up to 64 missing records in the preceding
+epoch. A larger gap requires an earlier delivery before retrying that
+transition. Permanent loss can require a fresh session.
+
 The payload authenticates the complete encrypted header and public tag.
 Only an authenticated slot can advance Braid. A transaction checks the
 stored session against the state used to seal or open, installs the new
