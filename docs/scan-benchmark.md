@@ -110,7 +110,21 @@ and the same index, with four generations. The original scanner took 35.4
 and 60.8 seconds. Checking eight tags together in one indexed query took
 26.6 and 26.1 seconds. The runs alternated in the order original, batched,
 batched, original. All four reused 100,000 marks. CPU load varied during
-these measurements. The phone run is still open.
+these measurements.
+
+With the Rust builds stopped, the batched scanner ran on one logical CPU
+on the same WSL2 host. Both passes read all 100,000 records in 624 shards
+(2.76 GB). Neither pass skipped a record or found a broken shard.
+
+| Run | Time | Earlier marks reused | Peak RSS |
+| --- | ---: | ---: | ---: |
+| Cold, three generations | 324.2 s | 0 | 26.5 MiB |
+| Same index after rotation, four generations | 7.2 s | 100,000 | 26.6 MiB |
+
+The cold run took 5 minutes 24 seconds, within the 6-minute desktop limit.
+The host was shared and the load differed from the earlier runs, so the
+difference in cold times cannot be attributed to batching alone. The phone
+run is still open.
 
 ## What it does not measure
 
