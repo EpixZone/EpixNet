@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 #[path = "indexer/controls.rs"]
 mod controls;
+#[path = "indexer/persistence.rs"]
+mod persistence;
 
 const MS_PER_DAY: i64 = 86_400_000;
 /// A fixed clock: day 21,000, in week 3,000.
@@ -227,6 +229,16 @@ impl Node {
         directory: &Directory,
         now_ms: i64,
     ) -> Vec<ProcessOutcome> {
+        self.try_receive_at(rule, record, directory, now_ms).unwrap()
+    }
+
+    fn try_receive_at(
+        &self,
+        rule: &PoolRule,
+        record: &Value,
+        directory: &Directory,
+        now_ms: i64,
+    ) -> epix_core::Result<Vec<ProcessOutcome>> {
         let epoch = record["epoch"].as_i64().unwrap();
         pool::verify_pool_record(record, rule, pool::week_of(epoch), now_ms)
             .expect("the record is admitted by its pool");
@@ -244,7 +256,6 @@ impl Node {
             record,
             &ctx,
         )
-        .unwrap()
     }
 
     /// Look at one record as a scan does before it takes the send lock.

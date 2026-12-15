@@ -429,6 +429,47 @@ mod tests {
     }
 
     #[test]
+    fn pending_replies_coalesce_without_adding_hops_or_reviving_expired_work() {
+        let db = ChannelDb::memory().unwrap();
+        setup(&db);
+        session(&db, 1, "c", "peer.epix", true);
+        let (candidate, _) = db.control_candidates(DUE, 1).unwrap().pop().unwrap();
+        db.commit_outbound_control(&outbound(&candidate, DUE), DUE)
+            .unwrap();
+
+        let mut conn = db.db.conn().unwrap();
+        let tx = conn.transaction().unwrap();
+        let schedule = |now, budget| {
+            received(&tx, 1, now, budget).unwrap();
+            tx.query_row(
+                "SELECT due_ms,remaining FROM ratchet_control WHERE session_id=1",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, u8>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(schedule(DUE + 1, 0), (None, 0));
+        let floor = DUE + INTERVAL_MS;
+        assert_eq!(schedule(DUE + 2, 3), (Some(floor), 3));
+        assert_eq!(schedule(DUE + 3, 4), (Some(floor), 4));
+        assert_eq!(schedule(DUE + 4, 2), (Some(floor), 4));
+        assert_eq!(schedule(DUE + 5, 0), (Some(floor), 4));
+        // Even a fresh request for a full exchange keeps the earlier due
+        // time. The age limit is inclusive at its exact boundary.
+        assert_eq!(
+            schedule(floor + 1, MAX_CONTROL_HOPS),
+            (Some(floor), MAX_CONTROL_HOPS)
+        );
+        let boundary = floor + MAX_AGE_MS;
+        assert_eq!(schedule(boundary, 2), (Some(floor), MAX_CONTROL_HOPS));
+        let (due, budget) = schedule(boundary + 1, 2);
+        assert_eq!(budget, 2);
+        let earliest = boundary + 1 + MIN_DELAY_MS;
+        assert!((earliest..=earliest + i64::from(JITTER_MS)).contains(&due.unwrap()));
+        tx.commit().unwrap();
+    }
+
+    #[test]
     fn control_updates_are_atomic_and_retain_only_the_engines_authoritative_tag_window() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mail.db");

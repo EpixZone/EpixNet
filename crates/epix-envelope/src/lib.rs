@@ -51,5 +51,6 @@ pub use store::{
     SessionMatch, SENT_COPY_IN, SENT_COPY_OUT,
 };
 
-/// At most two complete Braid exchanges per quiet period.
+/// One eligible mail delivery can fund ten automatic sends across both
+/// endpoints. Each honest control consumes one hop before going on the wire.
 pub const MAX_CONTROL_HOPS: u8 = 10;

@@ -582,6 +582,25 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
     )
 }
 
+/// Automatic replies cannot reserve RLN units or bid above the ordinary
+/// 20-bit, 20 KiB budget, even when prepared outside the Mail worker.
+pub fn control_bucket(rule: &PoolRule) -> Option<usize> {
+    if !rule.is_class_2() || !rule.is_bound() || rule.rln_required || rule.pow_bits > 20 {
+        return None;
+    }
+    bucket_for(0, &rule.pad_buckets).filter(|&size| size <= 20_480)
+}
+
+fn control_payload(remaining: u8, body: &[u8]) -> Result<[u8; SLOT_PAYLOAD]> {
+    if !(1..=crate::MAX_CONTROL_HOPS).contains(&remaining) {
+        return Err(Error::Protocol("invalid ratchet reply budget".into()));
+    }
+    let mut payload = [0u8; SLOT_PAYLOAD];
+    payload[..3].copy_from_slice(&[PAYLOAD_V, KIND_CONTROL, remaining - 1]);
+    payload[3..35].copy_from_slice(blake3::hash(body).as_bytes());
+    Ok(payload)
+}
+
 /// Send one authenticated control on an established leg, including the
 /// reverse direction of a sibling leg. The body is cover bytes. Its digest
 /// inside the slot prevents moving this slot to a different body.
@@ -594,16 +613,10 @@ pub fn prepare_control<E: Engine + ?Sized>(
     next_attempt_ms: i64,
     rln_prover: Option<&RlnProver<'_>>,
 ) -> Result<PreparedSend> {
-    if !rule.is_class_2() || !rule.is_bound() || !(1..=crate::MAX_CONTROL_HOPS).contains(&remaining)
-    {
-        return Err(Error::Protocol("invalid ratchet control request".into()));
-    }
-    let bucket = bucket_for(0, &rule.pad_buckets)
-        .ok_or_else(|| Error::Protocol("no bucket for ratchet control".into()))?;
+    let bucket = control_bucket(rule)
+        .ok_or_else(|| Error::Protocol("pool outside ratchet control budget".into()))?;
     let body_ct = rand_bytes(bucket - FIXED_LEN);
-    let mut payload = [0u8; SLOT_PAYLOAD];
-    payload[..3].copy_from_slice(&[PAYLOAD_V, KIND_CONTROL, remaining - 1]);
-    payload[3..35].copy_from_slice(blake3::hash(&body_ct).as_bytes());
+    let payload = control_payload(remaining, &body_ct)?;
     let sealed = engine
         .seal_slot(&session.ratchet, &payload)
         .map_err(crate::indexer::eng_err)?;
@@ -873,6 +886,45 @@ mod tests {
         let mut origin_on_message = bytes;
         origin_on_message[90] = 1;
         assert_eq!(SlotPayload::decode(&origin_on_message), None);
+    }
+
+    #[test]
+    fn control_budgets_decrement_exactly_once_and_never_decode_as_mail() {
+        let body = b"cover";
+        // Pin the wire cap independently of the implementation constant.
+        for budget in 0..=u8::MAX {
+            let result = control_payload(budget, body);
+            if !(1..=10).contains(&budget) {
+                assert!(result.is_err());
+                continue;
+            }
+            let payload = result.unwrap();
+            assert_eq!(payload[..3], [2, 2, budget - 1]);
+            assert_eq!(control_remaining(&payload, body), Some(budget - 1));
+            assert!(SlotPayload::decode(&payload).is_none());
+        }
+    }
+
+    #[test]
+    fn only_canonical_body_bound_controls_can_schedule_an_answer() {
+        let body = b"cover";
+        let payload = control_payload(10, body).unwrap();
+        assert!(control_remaining(&payload, b"different").is_none());
+        for budget in 0..=u8::MAX {
+            let mut wire = payload;
+            wire[2] = budget;
+            assert_eq!(
+                control_remaining(&wire, body),
+                (budget < 10).then_some(budget)
+            );
+        }
+        for index in 0..SLOT_PAYLOAD {
+            if index != 2 {
+                let mut changed = payload;
+                changed[index] ^= 1;
+                assert!(control_remaining(&changed, body).is_none());
+            }
+        }
     }
 
     #[test]

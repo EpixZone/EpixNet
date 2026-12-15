@@ -4841,7 +4841,7 @@ mod tests {
     }
 
     #[test]
-    fn outbound_commit_rolls_back_session_and_record_on_mid_tx_failure() {
+    fn outbound_commit_rejects_duplicate_new_legs_before_writing() {
         let d = db();
         let idn = d.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
         let session = |ratchet: &[u8]| epix_envelope::OutboundSession {
@@ -4861,8 +4861,8 @@ mod tests {
             opener_exp: None,
         };
         let commit = OutboundCommit {
-            // The second insert violates the per-leg UNIQUE constraint after
-            // the first one has executed. This injects a mid-transaction error.
+            // Two advances for the same leg fail batch validation before
+            // the transaction starts, even when both sessions are new.
             sessions: vec![session(b"state-1"), session(b"state-2")],
             record: serde_json::json!({"sign": "exact-record"}),
             shard_path: "pool/w0/00.json".into(),
@@ -4871,12 +4871,13 @@ mod tests {
             recovery: recovery(),
             sent: None,
         };
-        assert!(d.commit_outbound(&commit).is_err());
+        let error = d.commit_outbound(&commit).unwrap_err();
+        assert!(error.to_string().contains("advances leg"));
         assert!(
             d.session_id_for_leg(idn, "same-conv", "same-device-key")
                 .unwrap()
                 .is_none(),
-            "the first session insert rolled back"
+            "neither session was inserted"
         );
         assert!(
             d.pending_outbound(10).unwrap().is_empty(),
@@ -4922,13 +4923,28 @@ mod tests {
                 sent_ms: 1,
             }),
         };
-        assert!(d
+        let duplicate = d
             .commit_outbound_batch(&[chunk("same-device", true), chunk("same-device", false)])
-            .is_err());
-        assert!(d
-            .session_id_for_leg(idn, "group", "same-device")
-            .unwrap()
-            .is_none());
+            .unwrap_err();
+        assert!(duplicate.to_string().contains("advances leg"));
+
+        // Use distinct, valid legs. Abort only after both outbox inserts
+        // have run, so a validation failure cannot pass as a rollback.
+        d.database()
+            .execute_batch(
+                "CREATE TRIGGER fail_second_chunk AFTER INSERT ON outbound
+                 WHEN (SELECT COUNT(*) FROM outbound)=2 BEGIN
+                     SELECT RAISE(ABORT, 'second chunk inserted');
+                 END;",
+            )
+            .unwrap();
+        let error = d
+            .commit_outbound_batch(&[chunk("device-a", true), chunk("device-b", false)])
+            .unwrap_err();
+        assert!(error.to_string().contains("second chunk inserted"));
+        for device in ["device-a", "device-b"] {
+            assert!(d.session_id_for_leg(idn, "group", device).unwrap().is_none());
+        }
         assert!(d.pending_outbound(10).unwrap().is_empty());
         assert!(d.messages(idn, "group").unwrap().is_empty());
     }

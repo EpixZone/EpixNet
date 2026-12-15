@@ -20,13 +20,24 @@ use std::sync::{atomic::Ordering, Arc};
 
 // Automatic traffic must fit Mail's ordinary smallest bucket and proof
 // budget. Never reserve a user's limited RLN allowance for a control.
-pub(super) fn within_budget(rule: &PoolRule) -> bool {
-    rule.is_class_2()
-        && rule.channel == mail_xite()
-        && rule.since_week <= week_of_ms(now_ms())
-        && !rule.rln_required
-        && rule.pow_bits <= 20
-        && epix_envelope::bucket_for(0, &rule.pad_buckets).is_some_and(|size| size <= 20_480)
+fn approved_bucket(rule: &PoolRule) -> Option<usize> {
+    if rule.channel != mail_xite() || rule.since_week > week_of_ms(now_ms()) {
+        return None;
+    }
+    epix_envelope::multislot::control_bucket(rule)
+}
+
+/// A retry reuses the ciphertext and must still fit the current budget.
+/// Capacity retries would bid higher, even with an unchanged pool rule.
+pub(super) fn may_retry(
+    rule: &PoolRule,
+    ciphertext_bytes: usize,
+    age_ms: i64,
+    capacity_retry: bool,
+) -> bool {
+    !capacity_retry
+        && (0..86_400_000).contains(&age_ms)
+        && approved_bucket(rule) == Some(ciphertext_bytes)
 }
 
 async fn current_rule(
@@ -61,7 +72,7 @@ async fn current_rule(
         .await
         .into_iter()
         .next()
-        .filter(within_budget))
+        .filter(|rule| approved_bucket(rule).is_some()))
 }
 
 #[derive(PartialEq, Eq)]
@@ -422,8 +433,7 @@ mod tests {
         assert!(!device.confirmed(&snapshot));
     }
 
-    #[test]
-    fn fresh_authorization_is_required_after_proof_work() {
+    fn pinned_route() -> (ChannelState, Route, i64) {
         let ms = ChannelState::for_test(
             Arc::new(ChannelDb::memory().unwrap()),
             Arc::new(PairwiseEngine),
@@ -455,6 +465,31 @@ mod tests {
             .observe_bundle(&peer.name, &keys.ik, keys.pk_idx, &keys.inst, &keys.hash)
             .unwrap();
         assert!(route.allowed(&ms, id).unwrap());
+        (ms, route, id)
+    }
+
+    #[test]
+    fn a_conflicting_or_superseded_peer_pin_cancels_a_prepared_reply() {
+        let (ms, route, id) = pinned_route();
+        let peer = &route.peer;
+        let keys = &peer.keys;
+        let mut changed = keys.hash;
+        changed[0] ^= 1;
+        let observe = |generation| {
+            ms.identity_db
+                .observe_bundle(&peer.name, &keys.ik, generation, &keys.inst, &changed)
+                .unwrap()
+        };
+        assert!(observe(keys.pk_idx).conflict);
+        assert!(!route.allowed(&ms, id).unwrap());
+        assert!(!observe(keys.pk_idx + 1).conflict);
+        assert!(!route.allowed(&ms, id).unwrap());
+    }
+
+    #[test]
+    fn fresh_authorization_is_required_after_proof_work() {
+        let (ms, route, id) = pinned_route();
+        let peer = &route.peer;
         ms.identity_db
             .set_publish_hold(id, Some("retired"))
             .unwrap();
@@ -487,18 +522,43 @@ mod tests {
             .unwrap()
             .bound_to(mail_xite())
             .unwrap();
-        assert!(within_budget(&rule));
+        assert_eq!(approved_bucket(&rule), Some(20_480));
         rule.since_week = i64::MAX;
-        assert!(!within_budget(&rule));
+        assert!(approved_bucket(&rule).is_none());
         rule.since_week = 0;
         rule.pow_bits = 21;
-        assert!(!within_budget(&rule));
+        assert!(approved_bucket(&rule).is_none());
         rule.pow_bits = 20;
         rule.rln_required = true;
-        assert!(!within_budget(&rule));
+        assert!(approved_bucket(&rule).is_none());
         rule.rln_required = false;
-        rule.pad_buckets = vec![131072];
-        assert!(!within_budget(&rule));
+        rule.pad_buckets = vec![20_481, 131_072];
+        assert!(approved_bucket(&rule).is_none());
+        rule.pad_buckets = vec![20_480, 131_072];
+        assert_eq!(approved_bucket(&rule), Some(20_480));
+        rule.channel = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        assert!(approved_bucket(&rule).is_none());
+        rule.channel = mail_xite().to_owned();
+        rule.class = "epix-pool-1".into();
+        assert!(approved_bucket(&rule).is_none());
+    }
+
+    #[test]
+    fn a_control_retry_cannot_escalate_work_spend_allowance_or_outlive_one_day() {
+        let mut rule = PoolRule::parse(&mail_rule())
+            .unwrap()
+            .bound_to(mail_xite())
+            .unwrap();
+        assert!(!may_retry(&rule, 20_480, -1, false));
+        assert!(may_retry(&rule, 20_480, 86_399_999, false));
+        assert!(!may_retry(&rule, 20_480, 86_400_000, false));
+        assert!(!may_retry(&rule, 20_480, 0, true));
+        assert!(!may_retry(&rule, 40_960, 0, false));
+        rule.pow_bits = 21;
+        assert!(!may_retry(&rule, 20_480, 0, false));
+        rule.pow_bits = 20;
+        rule.rln_required = true;
+        assert!(!may_retry(&rule, 20_480, 0, false));
     }
 
     #[tokio::test]

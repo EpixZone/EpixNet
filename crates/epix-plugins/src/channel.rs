@@ -3433,9 +3433,8 @@ async fn recover_outbound_representation(
         .last_error
         .as_deref()
         .is_some_and(|error| error.contains("capacity") || error.contains("evicted"));
-    if (capacity_retry || !ratchet_control::within_budget(&rule)
-        || !rule.pad_buckets.contains(&ct.len())
-        || now_ms().saturating_sub(pending.created_ms) >= 86_400_000)
+    let age_ms = now_ms().saturating_sub(pending.created_ms);
+    if !ratchet_control::may_retry(&rule, ct.len(), age_ms, capacity_retry)
         && ms.db.is_outbound_control(pending.outbox_id).map_err(|e| e.to_string())?
     {
         ms.db.retire_outbound_control(pending.outbox_id).map_err(|e| e.to_string())?;
