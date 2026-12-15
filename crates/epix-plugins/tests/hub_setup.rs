@@ -1,56 +1,25 @@
 //! The per-identity channel setup, end to end on one node: the plugin boots
 //! with no identity and answers reads with nothing; linking an identity makes
-//! the node publish that identity's key bundle into the hub, signed as that
-//! identity; a second identity gets its own directory; reads follow the xite's
-//! selected identity; xites without a channel grant are refused; removing an
-//! identity drops its private index rows.
+//! the node publish that identity's key bundle into the directory, signed as
+//! that identity, and nowhere else; a second identity gets its own folder;
+//! reads follow the xite's selected identity; xites without a channel grant
+//! are refused; removing an identity drops its private rows.
+//!
+//! This file holds ONE test on purpose: the two lab variables are read once
+//! per process.
+
+mod common;
 
 use epix_plugin::Plugin;
-use epix_plugins::channel::{ChannelPlugin, EPIX_MAIL_XITE};
-use epix_ui::state::{AppState, XiteEntry};
+use epix_plugins::channel::ChannelPlugin;
 use epix_ui::command::CommandRegistry;
+use epix_ui::state::{AppState, XiteEntry};
 use epix_ui::{WsCommand, WsSession};
 use epix_xite::XiteStorage;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// A hub xite: the pool descriptor at the root, and user directories gated by
-/// the xID chain cert with the bundle file rules the Mail xite used.
-fn write_hub(hub_key: &str, hub: &str, storage: &XiteStorage) -> Value {
-    let mut users = json!({
-        "address": hub,
-        "inner_path": "data/users/content.json",
-        "modified": 1.0,
-        "files": {},
-        "user_contents": {
-            "permissions": {},
-            "cert_signers": { "xid.epix": ["chain"] },
-            "permission_rules": {
-                ".*": { "files_allowed": "data\\.json|data-[0-9a-z]+\\.json", "max_size": 8192 }
-            }
-        }
-    });
-    epix_content::sign(&mut users, hub_key).unwrap();
-    storage
-        .write("data/users/content.json", &serde_json::to_vec(&users).unwrap())
-        .unwrap();
-    let mut root = json!({
-        "address": hub,
-        "modified": 1.0,
-        "files": {},
-        "includes": { "data/users/content.json": {} },
-        "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-1", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [8192, 32768], "max_record_bytes": 60000,
-            "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
-        }}
-    });
-    epix_content::sign(&mut root, hub_key).unwrap();
-    storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
-    root
-}
 
 async fn wait_for<F, Fut>(what: &str, mut check: F)
 where
@@ -71,23 +40,46 @@ async fn read_json(state: &AppState, hub: &str, path: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn linked_identities_get_their_bundles_published_to_the_hub() {
+#[test]
+fn linked_identities_get_their_bundles_published_to_the_directory() {
+    let directory_key = epix_crypt::new_seed();
+    let directory = epix_crypt::privatekey_to_address(&directory_key).unwrap();
+    let mail_key = epix_crypt::new_seed();
+    let mail_xite = epix_crypt::privatekey_to_address(&mail_key).unwrap();
+    // Set before the runtime starts, so no other thread reads the environment.
+    common::name_lab_xites(&mail_xite, &directory);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(setup_end_to_end(directory_key, directory, mail_key, mail_xite));
+}
+
+async fn setup_end_to_end(
+    directory_key: String,
+    directory: String,
+    mail_key: String,
+    mail_xite: String,
+) {
     let home = tempfile::tempdir().unwrap();
     let state = AppState::with_data_dir("test", home.path());
-    let hub_key = epix_crypt::new_seed();
-    let hub = epix_crypt::privatekey_to_address(&hub_key).unwrap();
-    let storage = XiteStorage::new(home.path().join("data").join(&hub));
-    let root = write_hub(&hub_key, &hub, &storage);
-    state.add_xite(&hub, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
-    state.config_set("channel_xite", json!(hub)).await;
-    state.config_set("channel_legacy_xites", json!("")).await;
+    let storage = XiteStorage::new(home.path().join("data").join(&directory));
+    let root = common::write_directory(&directory_key, &directory, &storage);
+    state.add_xite(&directory, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+    let mail_storage = XiteStorage::new(home.path().join("data").join(&mail_xite));
+    let mail_root = common::write_channel_xite(&mail_key, &mail_xite, &mail_storage);
+    state
+        .add_xite(&mail_xite, XiteEntry { storage: mail_storage.clone(), content: Some(mail_root) })
+        .await;
+    // The single-hub settings of earlier releases are ignored and removed.
+    state.config_set("channel_xite", json!(mail_xite)).await;
 
     let commands = ChannelPlugin.ws_commands();
     let cmd = |name: &str| -> Arc<dyn WsCommand> {
         commands.iter().find(|c| c.name() == name).cloned().unwrap_or_else(|| panic!("{name}"))
     };
-    let mail = WsSession::new_trusted(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
+    let mail = WsSession::new_trusted(state.clone(), Some(mail_xite.clone()));
 
     // Boot with no identity at all: the plugin comes up, the hub is found, and
     // every read answers with nothing rather than an error.
@@ -99,11 +91,14 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     .await;
     assert_eq!(threads.handle(&mail, &json!([{}])).await.unwrap(), json!({ "threads": [] }));
     let info_cmd = cmd("channelSessionInfo");
-    wait_for("the hub", || async {
-        info_cmd.handle(&mail, &json!([{}])).await.unwrap()["hub_ready"] == true
+    wait_for("the directory and the channel", || async {
+        let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
+        info["directory_ready"] == true && info["channel_state"] == "ready"
     })
     .await;
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
+    assert_eq!(info["channel"], mail_xite, "{info}");
+    assert!(state.config_get("channel_xite").await.is_none_or(|v| v.is_null()));
     assert!(info["identity"].is_null(), "{info}");
     assert_eq!(info["identities"], json!([]));
     assert_eq!(info["key_bundle_published"], false);
@@ -126,10 +121,14 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
             .any(|r| r["xid"] == "alice.epix" && r["status"]["Channels"]["state"] == "published")
     })
     .await;
-    let bundle = read_json(&state, &hub, "data/users/alice.epix/data.json").await.unwrap();
+    let bundle = read_json(&state, &directory, "data/users/alice.epix/data.json").await.unwrap();
     assert_eq!(bundle["auth"], alice);
-    assert!(bundle["auth_sig"].is_string(), "authenticated v3 bundle: {bundle}");
-    let content = read_json(&state, &hub, "data/users/alice.epix/content.json").await.unwrap();
+    assert!(bundle["auth_sig"].is_string(), "authenticated bundle: {bundle}");
+    assert_eq!(bundle["v"], 4, "{bundle}");
+    // A bundle names no xite and lives in the directory only.
+    assert!(read_json(&state, &mail_xite, "data/users/alice.epix/data.json").await.is_none());
+    assert!(mail_storage.list_files().unwrap().iter().all(|path| !path.starts_with("data/")));
+    let content = read_json(&state, &directory, "data/users/alice.epix/content.json").await.unwrap();
     assert_eq!(content["cert_user_id"], "alice@xid.epix");
     assert_eq!(content["cert_auth_type"], "xid");
     assert!(content["signs"][&alice].is_string(), "signed as alice: {content}");
@@ -145,7 +144,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     // A second identity gets its own directory; the first is untouched.
     let bob = state.test_support_link_identity("bob").await;
     wait_for("bob's bundle in the hub", || async {
-        read_json(&state, &hub, "data/users/bob.epix/data.json").await.is_some()
+        read_json(&state, &directory, "data/users/bob.epix/data.json").await.is_some()
             && state
                 .identity_config_rows()
                 .await
@@ -153,13 +152,13 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
                 .any(|r| r["xid"] == "bob.epix" && r["status"]["Channels"]["state"] == "published")
     })
     .await;
-    let bob_bundle = read_json(&state, &hub, "data/users/bob.epix/data.json").await.unwrap();
+    let bob_bundle = read_json(&state, &directory, "data/users/bob.epix/data.json").await.unwrap();
     assert_eq!(bob_bundle["auth"], bob);
-    let alice_again = read_json(&state, &hub, "data/users/alice.epix/data.json").await.unwrap();
+    let alice_again = read_json(&state, &directory, "data/users/alice.epix/data.json").await.unwrap();
     assert_eq!(alice_again["auth"], alice, "alice's slot was not clobbered");
 
     // Reads follow the xite's selected identity: Mail switched to bob sees bob.
-    state.identity_select(EPIX_MAIL_XITE, Some(&bob)).await.unwrap();
+    state.identity_select(&mail_xite, Some(&bob)).await.unwrap();
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
     assert_eq!(info["identity"]["xid"], "bob.epix");
     assert_eq!(info["identities"].as_array().unwrap().len(), 2);
@@ -167,7 +166,8 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     let info = info_cmd.handle(&mail, &json!([{ "xid": "alice.epix" }])).await.unwrap();
     assert_eq!(info["identity"]["xid"], "alice.epix");
 
-    // A xite without a channel grant is refused; one with CHANNELS is not.
+    // Only Epix Mail has a channel: another xite is refused, whatever channel
+    // grant an older node stored for it. ADMIN opens the commands.
     state
         .add_xite("epix1talk", XiteEntry {
             storage: XiteStorage::new(home.path().join("data/epix1talk")),
@@ -177,126 +177,42 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     let talk = WsSession::new(state.clone(), Some("epix1talk".into()));
     let err = threads.handle(&talk, &json!([{}])).await.unwrap_err();
     assert!(err.contains("permission"), "{err}");
-    state.add_permission("epix1talk", "CHANNELS").await;
-    assert!(threads.handle(&talk, &json!([{}])).await.is_ok());
-
-    // A scoped grant (`Channels:talk`) is confined to its own app: it cannot
-    // subscribe to, list, search or send as another app.
-    for (addr, grant) in [("epix1dm", "Channels:talk"), ("epix1other", "Channels:other")] {
-        state
-            .add_xite(addr, XiteEntry {
-                storage: XiteStorage::new(home.path().join("data").join(addr)),
-                content: Some(json!({ "address": addr, "files": {} })),
-            })
-            .await;
-        state.add_permission(addr, grant).await;
+    for grant in ["CHANNELS", "Channels:talk"] {
+        state.add_permission("epix1talk", grant).await;
+        let err = threads.handle(&talk, &json!([{}])).await.unwrap_err();
+        assert!(err.contains("permission"), "{grant}: {err}");
     }
-    let dm = WsSession::new(state.clone(), Some("epix1dm".into()));
-    let other = WsSession::new(state.clone(), Some("epix1other".into()));
-    let subscribe = cmd("channelSubscribe");
-    assert_eq!(subscribe.handle(&dm, &json!([{}])).await.unwrap()["app"], "talk");
-    let err = subscribe.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    let err = threads.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    assert_eq!(threads.handle(&dm, &json!([{}])).await.unwrap(), json!({ "threads": [] }));
-    // A scoped client acts only as its own xite's identity (here the node
-    // default, alice): naming another identity the node holds is refused.
-    let err = threads.handle(&dm, &json!([{ "xid": "bob.epix" }])).await.unwrap_err();
-    assert!(err.contains("cannot act as identity"), "{err}");
-    let err = info_cmd.handle(&dm, &json!([{ "auth_address": bob }])).await.unwrap_err();
-    assert!(err.contains("cannot act as identity"), "{err}");
-    assert!(threads.handle(&dm, &json!([{ "xid": "alice.epix" }])).await.is_ok());
-    let send = cmd("channelSend");
-    let err = send
-        .handle(&dm, &json!([["bob.epix"], "hi", "body", { "app": "mail" }]))
-        .await
-        .unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    let err = send
-        .handle(&mail, &json!([["bob.epix"], "hi", "body", { "app": "Not Valid" }]))
-        .await
-        .unwrap_err();
-    assert!(err.contains("invalid app name"), "{err}");
-
-    // A DM sent from the scoped xite (as alice, the default identity) is a talk
-    // thread. The sender's own copy is invisible to a mail-scoped view and to a
-    // mail-scoped search, and the conversation cannot be opened by another app.
-    state.config_set("channel_send_jitter_max_secs", json!(0)).await;
-    state.config_set("channel_burst_jitter_max_secs", json!(0)).await;
-    let sent = send
-        .handle(&dm, &json!([["bob.epix"], "dm", "hey there ZXQ9"]))
-        .await
-        .unwrap();
-    assert_eq!(sent["ok"], true, "{sent}");
-    let conv = sent["conv_id"].as_str().unwrap().to_string();
-    let mine = threads.handle(&dm, &json!([{}])).await.unwrap();
-    assert_eq!(mine["threads"][0]["conv_id"], conv, "{mine}");
-    assert_eq!(mine["threads"][0]["app"], "talk");
-    // Mail's own view (as alice again) is mail-scoped; the full grant sees it.
-    let alice_mail = WsSession::new_trusted(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
-    let mail_view = threads
-        .handle(&alice_mail, &json!([{ "xid": "alice.epix", "app": "mail" }]))
-        .await
-        .unwrap();
-    assert!(mail_view["threads"].as_array().unwrap().is_empty(), "{mail_view}");
-    let all_view = threads.handle(&alice_mail, &json!([{ "xid": "alice.epix" }])).await.unwrap();
-    assert_eq!(all_view["threads"][0]["app"], "talk", "{all_view}");
-    let search = cmd("channelSearch");
-    let found = search
-        .handle(&alice_mail, &json!(["ZXQ9", 10, { "app": "mail", "xid": "alice.epix" }]))
-        .await
-        .unwrap();
-    assert!(found["results"].as_array().unwrap().is_empty(), "{found}");
-    let found = search.handle(&dm, &json!(["ZXQ9", 10])).await.unwrap();
-    assert_eq!(found["results"].as_array().unwrap().len(), 1, "{found}");
-    let err = cmd("channelConversation")
-        .handle(&other, &json!([{ "conv_id": conv }]))
-        .await
-        .unwrap_err();
-    assert!(err.contains("belongs to app talk"), "{err}");
-    let opened = cmd("channelConversation").handle(&dm, &json!([{ "conv_id": conv }])).await.unwrap();
-    assert_eq!(opened["messages"].as_array().unwrap().len(), 1, "{opened}");
-    // Bob (Mail's current identity) receives it on this same node: the tag came
-    // out of the sealed body, so his copy is a talk thread too, badged for the
-    // subscribed talk xite rather than for Mail.
-    wait_for("bob's inbound talk thread", || async {
-        let view = threads.handle(&mail, &json!([{}])).await.unwrap();
-        view["threads"].as_array().unwrap().iter().any(|t| t["conv_id"] == conv && t["app"] == "talk")
-    })
-    .await;
-    // Contacts are app-scoped like threads. Bob's inbound talk thread names
-    // alice as its peer: the full grant sees her, a talk client acting as bob
-    // sees her, and a client scoped to another app acting as bob sees nobody.
-    let contacts = cmd("channelContacts");
-    let all_contacts = contacts.handle(&mail, &json!([{}])).await.unwrap();
-    assert_eq!(all_contacts, json!([{ "xid": "alice.epix" }]));
-    assert_eq!(contacts.handle(&mail, &json!([{ "app": "mail" }])).await.unwrap(), json!([]));
-    state.identity_select("epix1dm", Some(&bob)).await.unwrap();
-    state.identity_select("epix1other", Some(&bob)).await.unwrap();
-    assert_eq!(contacts.handle(&dm, &json!([{}])).await.unwrap(), all_contacts);
-    assert_eq!(contacts.handle(&other, &json!([{}])).await.unwrap(), json!([]));
-    let err = contacts.handle(&dm, &json!([{ "app": "mail" }])).await.unwrap_err();
-    assert!(err.contains("scoped to app talk"), "{err}");
-    state.identity_select("epix1dm", None).await.unwrap();
-    state.identity_select("epix1other", None).await.unwrap();
-    let bob_mail = threads.handle(&mail, &json!([{ "app": "mail" }])).await.unwrap();
-    assert!(bob_mail["threads"].as_array().unwrap().is_empty(), "{bob_mail}");
-    let info = info_cmd.handle(&mail, &json!([{ "app": "mail" }])).await.unwrap();
-    assert_eq!(info["identity"]["unread"], 0, "{info}");
-    let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
-    assert_eq!(info["identity"]["unread"], 1, "{info}");
-    let badges = state.local_notification_entries().await;
-    let talk_badge = badges.iter().find(|b| b["name"] == "channel:talk").expect("talk badge");
-    assert_eq!(talk_badge["site"], "epix1dm");
-    assert_eq!(talk_badge["count"], 1, "{badges:?}");
     assert!(
-        badges
-            .iter()
-            .filter(|b| b["site"] == EPIX_MAIL_XITE)
-            .all(|b| b["count"] == 0),
-        "mail badges do not count talk: {badges:?}"
+        !ChannelPlugin.ws_commands().iter().any(|c| c.name() == "channelSubscribe"),
+        "a xite can still subscribe to channel events"
     );
+    // The Mail page of the last release names its app on every call; the node
+    // ignores it.
+    assert!(threads.handle(&mail, &json!([{ "app": "mail" }])).await.is_ok());
+
+    // How long the node keeps Mail's pool is the user's choice, made on Mail's
+    // own page. It starts at "forever". Another xite cannot make it.
+    let retention = cmd("channelSetRetention");
+    let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
+    let info = info_cmd.handle(&mail_page, &json!([{}])).await.unwrap();
+    assert_eq!(info["retention"], "forever", "{info}");
+    let set = retention.handle(&mail_page, &json!(["3m"])).await.unwrap();
+    assert_eq!(set, json!({ "ok": true, "retention": "3m", "weeks": 15 }));
+    let info = info_cmd.handle(&mail_page, &json!([{}])).await.unwrap();
+    assert_eq!(info["retention"], "3m", "{info}");
+    assert_eq!(state.pool_retention_weeks(&mail_xite).await, Some(15));
+    assert_eq!(state.pool_retention_weeks(&directory).await, None, "only Mail's pool is set");
+    for bad in [json!(["2 weeks"]), json!([15]), json!([]), json!([""])] {
+        let err = retention.handle(&mail_page, &bad).await.unwrap_err();
+        assert!(err.contains("channelSetRetention"), "{bad}: {err}");
+    }
+    assert_eq!(state.pool_retention_weeks(&mail_xite).await, Some(15), "a refused choice changed it");
+    let err = retention.handle(&talk, &json!(["1m"])).await.unwrap_err();
+    assert!(err.contains("permission"), "{err}");
+    assert_eq!(state.pool_retention_weeks(&mail_xite).await, Some(15));
+    let set = retention.handle(&mail_page, &json!([{ "retention": "forever" }])).await.unwrap();
+    assert_eq!(set["weeks"], Value::Null, "{set}");
+    assert_eq!(info_cmd.handle(&mail_page, &json!([{}])).await.unwrap()["retention"], "forever");
 
     // Turning channels on or off is an operator action: a page without ADMIN
     // (Mail included) is refused at dispatch.
@@ -304,14 +220,13 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     for c in ChannelPlugin.ws_commands() {
         registry.register(c);
     }
-    let mail_page = WsSession::new(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
     let err = registry
         .dispatch(&mail_page, "channelIdentitySetEnabled", &json!([bob, false]), 7)
         .await
         .unwrap_err();
     assert!(err.contains("permission"), "{err}");
     let err = registry
-        .dispatch(&dm, "channelIdentitySetEnabled", &json!([bob, false]), 8)
+        .dispatch(&talk, "channelIdentitySetEnabled", &json!([bob, false]), 8)
         .await
         .unwrap_err();
     assert!(err.contains("permission"), "{err}");
@@ -344,7 +259,7 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
         !info["identities"].as_array().unwrap().iter().any(|i| i["xid"] == "bob.epix")
     })
     .await;
-    assert!(read_json(&state, &hub, "data/users/bob.epix/data.json").await.is_some());
+    assert!(read_json(&state, &directory, "data/users/bob.epix/data.json").await.is_some());
     // Mail's override pointed at bob and was cleared with him: it inherits
     // the default (alice) again.
     let info = info_cmd.handle(&mail, &json!([{}])).await.unwrap();
@@ -353,8 +268,8 @@ async fn linked_identities_get_their_bundles_published_to_the_hub() {
     // On a public gateway every page is refused, Epix Mail included, so no
     // visitor acts as the gateway node's identity; the operator socket is not.
     state.config_set("ui_restrict", json!(true)).await;
-    let mail_page = WsSession::new(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
-    for (session, who) in [(&mail_page, "mail"), (&dm, "talk")] {
+    let mail_page = WsSession::new(state.clone(), Some(mail_xite.clone()));
+    for (session, who) in [(&mail_page, "mail"), (&talk, "talk")] {
         let err = info_cmd.handle(session, &json!([{}])).await.unwrap_err();
         assert!(err.contains("public gateways"), "{who}: {err}");
         let err = threads.handle(session, &json!([{}])).await.unwrap_err();

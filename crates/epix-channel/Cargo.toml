@@ -17,12 +17,13 @@ getrandom = "0.4"
 base64 = "0.23"
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
+zeroize = "1"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
-# The scan benchmark (examples/scan_bench) runs the real engine and models the
-# v0.7 probe from its primitives.
+# The scan benchmark (examples/scan_bench) runs the node's probe on the real
+# engine, and a model of that probe built from its primitives.
 epix-pairwise-engine = { path = "../epix-pairwise-engine", features = ["kept-dh"] }
 sha2 = "0.11"
 # The stream cipher inside the chacha20poly1305 dependency above, for the

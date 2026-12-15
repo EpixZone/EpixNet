@@ -17,25 +17,19 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use epix_channel::ChannelDb;
-use epix_envelope::{process_record_one, send_message, Engine, IdentitySecret, ProcessOutcome};
+mod common;
+
+use common::Device;
+use epix_envelope::ProcessOutcome;
 use epix_pairwise_engine::PairwiseEngine;
 use epix_ui::state::{AppState, XiteEntry};
 use epix_xite::XiteStorage;
-use serde_json::json;
 
 /// The live channel site's address (used only as the served-xite key here).
 const XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
 fn pool_descriptor() -> serde_json::Value {
-    json!({
-        "address": XITE,
-        "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-1", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [8192, 32768], "max_record_bytes": 60000,
-            "max_shard_bytes": 6_000_000, "sync_order": "newest_first"
-        }}
-    })
+    common::channel_root(XITE, 6)
 }
 
 /// A node with a data root, serving the channel xite from `xite_root` with a
@@ -43,6 +37,8 @@ fn pool_descriptor() -> serde_json::Value {
 async fn node(data_root: &Path, xite_root: &Path) -> Arc<AppState> {
     std::fs::create_dir_all(xite_root).unwrap();
     let state = AppState::with_data_dir("test", data_root);
+    // A cheap pool for a fast test, below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -50,10 +46,6 @@ async fn node(data_root: &Path, xite_root: &Path) -> Arc<AppState> {
         )
         .await;
     state
-}
-
-fn seed(b: u8) -> IdentitySecret {
-    IdentitySecret::new([b; 32])
 }
 
 #[tokio::test]
@@ -76,25 +68,26 @@ async fn channel_message_flows_through_the_pool_leaking_no_metadata() {
     );
     let rule = rules.into_iter().next().unwrap();
 
-    // --- Two identities + their private indexes. ---
-    let alice = seed(1);
-    let bob = seed(2);
-    let alice_db = ChannelDb::memory().unwrap();
-    let bob_db = ChannelDb::memory().unwrap();
-    let alice_id = alice_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
-    let bob_id = bob_db.upsert_identity("bob.epix", "epix1bob", 0, None).unwrap();
-    let bob_bundle = engine.publish_bundle(&bob, "bob.epix");
+    // --- Two devices, each with its keys, its bundle and its private files. ---
+    let alice = Device::new(&engine, 1, "alice.epix", now);
+    let bob = Device::new(&engine, 2, "bob.epix", now);
 
     // Subscribe to the delta bus BEFORE sending — exactly what the plugin does.
     let mut deltas = alice_node.subscribe_pool_deltas();
 
     // --- Alice seals; the node appends the record to the pool. ---
     let conv = [7u8; 16];
-    let sent = send_message(
-        &alice_db, &engine, alice_id, &alice, "alice.epix", &[], &bob_bundle, conv, "Dinner?",
-        "pizza at eight ZXQ1", now, &rule, true,
-    )
-    .unwrap();
+    let sent = alice.send(
+        &engine,
+        &[],
+        &[&bob.bundle],
+        conv,
+        "Dinner?",
+        "pizza at eight ZXQ1",
+        now,
+        &rule,
+        true,
+    );
     let shard = alice_node.append_pool_record(XITE, sent.record.clone()).await.unwrap();
 
     // --- The shard is a real file on disk, and it leaks no metadata. ---
@@ -104,7 +97,7 @@ async fn channel_message_flows_through_the_pool_leaking_no_metadata() {
     // base64 blob is non-deterministic. Check the two real leak vectors precisely.
     let bytes = std::fs::read(alice_root.join(&shard)).expect("shard written to disk");
     let container: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(String::from_utf8_lossy(&bytes).contains("epix-pool-1"), "shard is a pool container");
+    assert!(String::from_utf8_lossy(&bytes).contains("epix-pool-2"), "shard is a pool container");
     let b64 = |s: &str| {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.decode(s).unwrap()
@@ -137,25 +130,17 @@ async fn channel_message_flows_through_the_pool_leaking_no_metadata() {
     assert_eq!(delta.records.len(), 1);
 
     // --- Bob (a second identity) trial-decrypts the delta record end-to-end. ---
-    // The anti-spoof check resolves the sender's (Alice's) published bundle.
-    let alice_bundle = engine.publish_bundle(&alice, "alice.epix");
+    // The check of the sender resolves Alice's published bundle.
+    let alice_bundle = alice.bundle.clone();
     let resolve = |xid: &str| -> Vec<serde_json::Value> {
         if xid == "alice.epix" { vec![alice_bundle.clone()] } else { Vec::new() }
     };
-    let out = process_record_one(
-        &bob_db,
-        &engine,
-        &[(bob_id, bob.clone(), "bob.epix".into())],
-        &delta.records[0],
-        now + 10,
-        resolve,
-    )
-    .unwrap();
+    let out = bob.receive_one(&engine, &rule, &delta.records[0], now + 10, resolve);
     match out {
         ProcessOutcome::Indexed { subject, sender_xid, conv_id, .. } => {
             assert_eq!(subject, "Dinner?");
             assert_eq!(sender_xid.as_deref(), Some("alice.epix"));
-            let msgs = bob_db.messages(bob_id, &conv_id).unwrap();
+            let msgs = bob.db.messages(bob.id, &conv_id).unwrap();
             assert_eq!(msgs[0]["body"].as_str(), Some("pizza at eight ZXQ1"));
         }
         other => panic!("expected Bob to index the message, got {other:?}"),

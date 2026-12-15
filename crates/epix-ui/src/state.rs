@@ -4360,6 +4360,15 @@ pub struct AppState {
     /// content.json and rebuilt when it changes. A derived read cache, like
     /// `feed_cache`. GENERIC — any xite may declare a `pool` (see `crate::pool`).
     pub(crate) pool_rules: RwLock<HashMap<String, Vec<epix_content::PoolRule>>>,
+    /// The week `pool_rules` was filled in. A cached rule starts at the
+    /// retention floor of that week, so the cache is emptied when the week
+    /// changes.
+    pub(crate) pool_rules_week: std::sync::atomic::AtomicI64,
+    /// Xites whose pool this node has retired (see `AppState::retire_pool`).
+    pub(crate) pool_retired: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// The least a pool must ask for to be carried by this node (see
+    /// `AppState::set_pool_floors`). `None` lifts the floors.
+    pub(crate) pool_floors: std::sync::RwLock<Option<epix_content::PoolFloors>>,
     /// Per-shard locks serializing the read-merge-write cycle for one pool shard,
     /// keyed by "address\0inner_path". A local append and a concurrent inbound
     /// merge on the SAME shard would otherwise lose-update each other (the
@@ -6149,6 +6158,9 @@ impl AppState {
             merger_index_counters: std::sync::Mutex::new(merger_index::IndexCounters::default()),
             edx_fetcher: RwLock::new(None),
             pool_rules: RwLock::new(HashMap::new()),
+            pool_rules_week: std::sync::atomic::AtomicI64::new(i64::MIN),
+            pool_retired: std::sync::RwLock::new(std::collections::HashSet::new()),
+            pool_floors: std::sync::RwLock::new(Some(epix_content::PoolFloors::NODE)),
             pool_shard_locks: std::sync::Mutex::new(HashMap::new()),
             pool_sweep_backoff: std::sync::Mutex::new(HashMap::new()),
             pool_events: tokio::sync::broadcast::channel(1024).0,
@@ -7629,6 +7641,7 @@ impl AppState {
                 settings.own = prev.own;
                 settings.serving = prev.serving;
                 settings.size_limit = prev.size_limit;
+                settings.pool_retention_weeks = prev.pool_retention_weeks;
                 settings.download_optional = prev.download_optional;
                 settings.autodownloadoptional = prev.autodownloadoptional && prev.download_optional;
                 settings.autodownload_bigfile_size_limit = prev.autodownload_bigfile_size_limit;
@@ -9167,6 +9180,7 @@ impl AppState {
         x.settings.own = saved.own;
         x.settings.serving = saved.serving;
         x.settings.size_limit = saved.size_limit;
+        x.settings.pool_retention_weeks = saved.pool_retention_weeks;
         x.settings.autodownloadoptional = saved.autodownloadoptional && saved.download_optional;
         x.settings.autodownload_bigfile_size_limit = saved.autodownload_bigfile_size_limit;
         x.settings.download_optional = saved.download_optional;
@@ -11801,6 +11815,33 @@ impl AppState {
             x.settings.modified_files_notification = Some(value);
         }
         self.persist_xites().await;
+    }
+
+    /// The weeks of the pool of `address` that the node's user chose to keep,
+    /// or `None` for everything.
+    pub async fn pool_retention_weeks(&self, address: &str) -> Option<i64> {
+        self.xites
+            .read()
+            .await
+            .get(address)
+            .and_then(|x| x.settings.pool_retention_weeks)
+            .filter(|weeks| *weeks > 0)
+    }
+
+    /// Store the retention choice of a xite's pool. The rules in effect are
+    /// not changed here: see `AppState::set_pool_retention`.
+    pub(crate) async fn store_pool_retention_weeks(
+        &self,
+        address: &str,
+        weeks: Option<i64>,
+    ) -> Result<(), String> {
+        {
+            let mut xites = self.xites.write().await;
+            let x = xites.get_mut(address).ok_or("unknown xite")?;
+            x.settings.pool_retention_weeks = weeks.filter(|weeks| *weeks > 0);
+        }
+        self.persist_xites().await;
+        Ok(())
     }
 
     /// Record a cert signature as bad (`badCert`): inbound user content
@@ -16167,8 +16208,8 @@ impl AppState {
     /// content is public on every hub, so showing a xite the whole list links
     /// all of the user's personas, even on a xite browsed anonymously. Only
     /// the identity manager (the xID xite), the mail client, and xites the
-    /// user granted ADMIN or the whole inbox (`CHANNELS`) see the full list:
-    /// each of them already acts across identities.
+    /// user granted ADMIN see the full list: each of them already acts across
+    /// identities.
     pub async fn xite_sees_all_identities(&self, xite: &str) -> bool {
         if xite == XID_XITE_ADDRESS || xite == EPIX_MAIL_XITE_ADDRESS {
             return true;
@@ -16176,7 +16217,7 @@ impl AppState {
         self.xite_permissions(xite)
             .await
             .iter()
-            .any(|p| p == "ADMIN" || p == "CHANNELS")
+            .any(|p| p == "ADMIN")
     }
 
     /// The identity rows a page of `xite` may see: every linked identity for
@@ -45100,6 +45141,8 @@ mod tests {
             .write("content.json", &serde_json::to_vec(&old).unwrap())
             .unwrap();
         let state = AppState::new("test");
+        // A cheap pool for a fast test, below what a node carries.
+        state.set_pool_floors(None).await;
         state
             .add_xite(
                 &addr,

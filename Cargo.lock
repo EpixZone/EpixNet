@@ -2655,6 +2655,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -2979,6 +2980,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "curve25519-elligator2",
  "epix-crypt",

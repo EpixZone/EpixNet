@@ -18,9 +18,6 @@ const PAGE_SIZE: usize = 4;
 const MAX_QUEUED: i64 = 16;
 
 pub(super) async fn run(state: Arc<AppState>, ms: Arc<ChannelState>) {
-    if !ms.engine.supports_sent_copies() {
-        return;
-    }
     loop {
         reconcile_sent_history(&state, &ms).await;
         tokio::time::sleep(INTERVAL).await;
@@ -46,7 +43,7 @@ async fn sync_identity(
     identity: &epix_user::Identity,
 ) -> Result<(), String> {
     let row = ms
-        .db
+        .identity_db
         .identity_by_auth(&identity.auth_address)
         .map_err(|e| e.to_string())?;
     let Some(row) = row.filter(|row| row.enabled) else {
@@ -91,7 +88,7 @@ async fn pending_siblings(
     let mut candidates = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in state
-        .list_dir(&ms.xite, &directory)
+        .list_dir(&ms.directory, &directory)
         .await
         .unwrap_or_default()
     {
@@ -100,15 +97,15 @@ async fn pending_siblings(
         };
         let path = format!("{directory}/{file}");
         let Some((_, bundle)) =
-            read_device_bundle(state, &ms.xite, &path, ms.engine.as_ref()).await
+            read_device_bundle(state, &ms.directory, &path, ms.engine.as_ref()).await
         else {
             continue;
         };
-        let Some(ik) = ms.engine.sender_ik(&bundle) else {
+        let Some(ik) = ms.engine.bundle_info(&bundle).map(|info| info.ik) else {
             continue;
         };
-        if bundle["v"] == 3
-            && bundle["auth"].as_str() != Some(auth)
+        // `bundle_info` reads the current bundle version only.
+        if bundle["auth"].as_str() != Some(auth)
             && seen.insert(ik.to_vec())
             && ms
                 .db
@@ -129,7 +126,7 @@ async fn sync_sibling(
 ) -> Result<(), String> {
     let peer_ik = hex::encode(
         ms.engine
-            .sender_ik(sibling)
+            .bundle_info(sibling).map(|info| info.ik)
             .ok_or("missing sibling device key")?,
     );
     let name = norm_xid(&sender.xid);
@@ -229,7 +226,6 @@ async fn stage_history_row(
         recipients: Vec::new(),
         subject,
         body,
-        app: "mail".into(),
         conv_hint: Some(conv),
     };
     let jitter = send_jitter_max_secs(state).await;
@@ -248,7 +244,7 @@ async fn stage_history_row(
         0,
         scheduled,
         Some(epix_envelope::MailOrigin { source_id, sent_ms }),
-        false,
+        super::OwnCopy::None,
     )
     .await?;
     Ok(())

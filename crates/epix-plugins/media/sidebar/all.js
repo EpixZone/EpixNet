@@ -1405,19 +1405,22 @@ window.initScrollable = function (chrome) {
       var question = this.escapeText(this.t("Are you sure?"));
       if (hasKey) question += "<br>" + this.escapeText(this.t("This xite has a saved private key"));
       var options = hasKey ? [this.t("Forget private key and delete xite")] : [this.t("Delete this xite"), this.t("Blacklist")];
+      function leaveXite() {
+        document.location = $(".fixbutton-bg").attr("href");
+      }
       function remove() {
         sidebar.runAction("#button-delete", "siteDelete", sidebar.wrapper.xite_info.address, {
-          refresh: false, error: "Could not delete xite", done: function() {
-            document.location = $(".fixbutton-bg").attr("href");
-          }
+          refresh: false, error: "Could not delete xite", done: leaveXite
         });
       }
       this.wrapper.displayConfirm(question, options, function(confirmed) {
         if (confirmed === 1) remove();
-        else if (confirmed === 2) sidebar.wrapper.displayPrompt(sidebar.t("Blacklist this xite"), "text", sidebar.t("Delete and Blacklist"), sidebar.t("Reason"), function(reason) {
+        else if (confirmed === 2) sidebar.wrapper.displayPrompt(sidebar.t("Blacklist this xite"), "text", sidebar.t("Blacklist"), sidebar.t("Reason"), function(reason) {
           if (reason === null || reason === false) return;
+          // The node asks separately whether to delete the files. A successful
+          // block also returns "ok" when the user chose to keep them.
           sidebar.runAction("#button-delete", "siteblockAdd", [sidebar.wrapper.xite_info.address, reason], {
-            refresh: false, error: "Could not blacklist xite", done: remove
+            refresh: false, error: "Could not blacklist xite", done: leaveXite
           });
         });
       });

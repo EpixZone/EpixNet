@@ -20,8 +20,9 @@ pub use merge::{
 pub use pool::{
     all_shard_paths, epoch_now, is_under_pool_dir, make_pool_container, meets_pow, merge_pool,
     parse_shard_path, pool_records_of, pool_rules_of, shard_path, shard_sub, solve_pow,
-    sync_shard_paths, verify_pool_record, week_of, PoolError, PoolRule, POOL_RECORDS_KEY,
-    POOL_RECORD_FORMAT,
+    sync_shard_paths, verify_pool_record, week_of, PoolError, PoolFloors, PoolRule,
+    POOL_RECORDS_KEY,
+    POOL_RECORD_FORMAT, POOL_RECORD_FORMAT_2,
 };
 pub use record::{
     derive_post_id, derive_post_id_keyed, record_context_value, record_signed_data, verify_record,

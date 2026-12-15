@@ -1,182 +1,195 @@
-//! Two-state-machine interop + adversarial property tests.
-//!
-//! Alice (`begin`/`seal`) and Bob (`open_first`/`open`) are independent state
-//! machines that communicate ONLY over the wire tuple `(tag, ct)`. These tests
-//! drive them against each other under bursts, reordering, and byte-tampering,
-//! and assert the wire never carries plaintext. Together with the happy-path
-//! tests in `src/lib.rs` and the frozen vectors in `tests/vectors.rs`, this is
-//! the interop surface a second implementation of `docs/channel-crypto-spec.md`
-//! must also satisfy.
+//! Two devices that talk only through the engine interface and the wire: the
+//! bundle one publishes, and the `(tag, slot)` pairs they exchange.
 
+use epix_envelope::{Engine, HeldPrekey, IdentitySecret, SLOT_LEN, SLOT_PAYLOAD};
 use epix_pairwise_engine::PairwiseEngine;
-use epix_envelope::{Engine, IdentitySecret};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
-const BUCKETS: &[usize] = &[512, 2048, 8192, 65536];
+const CHANNEL: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
-/// Models the node's durable `expected_tag` set: every published receive window
-/// is ACCUMULATED (not replaced), because out-of-order delivery means a later
-/// window can start past tags still in flight. Consumed tags may stay — lookups
-/// are by tag, and a tag is only ever produced once.
-#[derive(Default)]
-struct TagSet(HashMap<[u8; 32], u32>);
-impl TagSet {
-    fn add(&mut self, window: &[(u32, [u8; 32])]) {
-        for (n, t) in window {
-            self.0.insert(*t, *n);
-        }
-    }
-    fn n_for(&self, tag: &[u8; 32]) -> Option<u32> {
-        self.0.get(tag).copied()
-    }
-}
-
-fn seed() -> [u8; 32] {
+fn rand32() -> [u8; 32] {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).unwrap();
     b
 }
 
-/// Deterministic PRNG so a failing property replay is reproducible from `state`.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        // xorshift64*
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545F4914F6CDD1D)
-    }
-    fn range(&mut self, n: u64) -> u64 {
-        self.next() % n
+struct Device {
+    id: IdentitySecret,
+    inst: [u8; 16],
+    bundle: Value,
+    held: Vec<HeldPrekey>,
+}
+
+fn device(e: &PairwiseEngine, xid: &str, pk_idx: u32, exp: i64) -> Device {
+    let id = IdentitySecret::new(rand32());
+    let mut inst = [0u8; 16];
+    inst.copy_from_slice(&rand32()[..16]);
+    let secret = e.new_prekey(&id, &rand32(), pk_idx);
+    let mut bundle = e.build_bundle(&id, xid, &secret, pk_idx, exp, &inst);
+    let key = epix_crypt::new_seed();
+    bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
+    let payload = e.bundle_auth_payload(&bundle).unwrap();
+    bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+    assert!(e.verify_bundle(&bundle));
+    let info = e.bundle_info(&bundle).unwrap();
+    assert_eq!(info.ik, e.identity_key(&id));
+    assert_eq!((info.pk_idx, info.exp, info.inst), (pk_idx, exp, inst));
+    assert_eq!(info.incarnation, e.incarnation_tag(&inst));
+    Device {
+        held: vec![HeldPrekey {
+            pk_idx,
+            secret,
+            bundle_hash: info.hash,
+        }],
+        id,
+        inst,
+        bundle,
     }
 }
 
-fn find_n(window: &[(u32, [u8; 32])], tag: &[u8; 32]) -> Option<u32> {
-    window.iter().find(|(_, t)| t == tag).map(|(n, _)| *n)
-}
-
-#[test]
-fn tampering_any_region_fails_to_open() {
-    let e = PairwiseEngine;
-    let alice = IdentitySecret::new(seed());
-    let bob = IdentitySecret::new(seed());
-    let conv = [1u8; 16];
-
-    // First-contact record.
-    let begun = e.begin_session(&alice, &e.publish_bundle(&bob, "bob.epix"), conv).unwrap();
-    let fc = e.seal(&begun.session, "alice.epix", &[], "s", "hello", 1, BUCKETS).unwrap();
-
-    // Clean open works.
-    assert!(e.open_first(&bob, &fc.tag, &fc.ct).is_ok());
-
-    // Flip one bit in the tag → not a candidate / cannot open.
-    let mut bad_tag = fc.tag;
-    bad_tag[0] ^= 1;
-    assert!(!e.first_contact_candidate(&bob, &bad_tag, &fc.ct));
-    assert!(e.open_first(&bob, &bad_tag, &fc.ct).is_err());
-
-    // Flip a bit in the header region, then in the body region → AEAD rejects.
-    for pos in [0usize, 100, fc.ct.len() - 1] {
-        let mut bad = fc.ct.clone();
-        bad[pos] ^= 1;
-        assert!(e.open_first(&bob, &fc.tag, &bad).is_err(), "tamper at {pos} must fail");
-    }
-    // Truncation fails.
-    assert!(e.open_first(&bob, &fc.tag, &fc.ct[..fc.ct.len() - 1]).is_err());
-
-    // Now an established record and the same tamper checks.
-    let bob_open = e.open_first(&bob, &fc.tag, &fc.ct).unwrap();
-    let mut bob_sess = bob_open.session_after;
-    let alice_window = begun.recv_tags.clone();
-    let reply = e.seal(&bob_sess, "bob.epix", &[], "r", "world", 2, BUCKETS).unwrap();
-    bob_sess = reply.session_after;
-    let n = find_n(&alice_window, &reply.tag).unwrap();
-    assert!(e.open(&begun.session, n, &reply.tag, &reply.ct).is_ok());
-    for pos in [0usize, 30, reply.ct.len() - 1] {
-        let mut bad = reply.ct.clone();
-        bad[pos] ^= 1;
-        assert!(e.open(&begun.session, n, &reply.tag, &bad).is_err(), "est tamper at {pos}");
-    }
-    let _ = &bob_sess;
+fn payload(fill: u8) -> [u8; SLOT_PAYLOAD] {
+    [fill; SLOT_PAYLOAD]
 }
 
 #[test]
-fn randomized_bursts_and_reordering_round_trip() {
+fn two_devices_open_a_thread_and_keep_talking() {
     let e = PairwiseEngine;
-    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let (alice, bob) = (
+        device(&e, "alice.epix", 1, 3000),
+        device(&e, "bob.epix", 5, 3004),
+    );
 
-    for _trial in 0..8 {
-        let alice = IdentitySecret::new(seed());
-        let bob = IdentitySecret::new(seed());
-        let conv = [rng.next() as u8; 16];
+    let begun = e
+        .begin_session(&alice.id, &alice.inst, &bob.bundle, CHANNEL, 42)
+        .unwrap();
+    let facts = e.session_facts(&begun.session).unwrap();
+    assert!(facts.initiator);
+    assert_eq!(facts.hs_ms, 42);
+    assert_eq!(facts.initiator_ik, e.identity_key(&alice.id));
+    assert_eq!(facts.peer_incarnation, e.incarnation_tag(&bob.inst));
 
-        // First contact establishes the session. `a_tags`/`b_tags` accumulate
-        // every published receive window, exactly like the node's expected_tag set.
-        let begun = e.begin_session(&alice, &e.publish_bundle(&bob, "bob.epix"), conv).unwrap();
-        let mut a_sess = begun.session.clone();
-        let mut a_tags = TagSet::default();
-        a_tags.add(&begun.recv_tags); // tags for Bob→Alice (b2a)
-        let fc = e.seal(&a_sess, "alice.epix", &[], "s", "fc-body", 1, BUCKETS).unwrap();
-        a_sess = fc.session_after;
-        assert!(!fc.ct.windows(7).any(|w| w == b"fc-body"), "no plaintext on the wire");
-        let bo = e.open_first(&bob, &fc.tag, &fc.ct).unwrap();
-        assert_eq!(bo.body, "fc-body");
-        let mut b_sess = bo.session_after;
-        let mut b_tags = TagSet::default();
-        b_tags.add(&bo.next_recv_tags); // tags for Alice→Bob (a2b)
+    let opener = e.seal_slot(&begun.session, &payload(1)).unwrap();
+    assert!(opener.first_contact);
+    assert_eq!(opener.slot.len(), SLOT_LEN);
 
-        // Many rounds: each side sends a burst (1..=8, under LOOKAHEAD=32), the
-        // other receives them in a shuffled order.
-        let mut counter = 0u64;
-        for _round in 0..12 {
-            // Alice → Bob burst.
-            let ka = 1 + rng.range(8) as usize;
-            let mut sent = Vec::new();
-            for _ in 0..ka {
-                counter += 1;
-                let body = format!("a-{counter}");
-                let s = e.seal(&a_sess, "alice.epix", &[], "t", &body, counter as i64, BUCKETS).unwrap();
-                a_sess = s.session_after;
-                assert!(!s.ct.windows(body.len()).any(|w| w == body.as_bytes()));
-                sent.push((s.tag, s.ct, body));
-            }
-            shuffle(&mut rng, &mut sent);
-            for (tag, ct, body) in &sent {
-                let n = b_tags.n_for(tag).expect("alice tag in bob's accumulated set");
-                let o = e.open(&b_sess, n, tag, ct).unwrap();
-                assert_eq!(&o.body, body);
-                b_sess = o.session_after;
-                b_tags.add(&o.next_recv_tags);
-            }
+    let scan = e.first_contact_scan(&bob.id, &bob.held);
+    // The generation must be asked for, and the channel must be the one the
+    // opener was sealed for.
+    assert!(scan.open(CHANNEL, &opener.tag, &opener.slot, &[]).is_none());
+    assert!(scan
+        .open(CHANNEL, &opener.tag, &opener.slot, &[4])
+        .is_none());
+    assert!(scan
+        .open(
+            "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c",
+            &opener.tag,
+            &opener.slot,
+            &[5]
+        )
+        .is_none());
+    let opened = scan
+        .open(CHANNEL, &opener.tag, &opener.slot, &[4, 5])
+        .unwrap();
+    assert_eq!(opened.pk_idx, 5);
+    assert_eq!(opened.payload, payload(1));
+    assert_eq!(opened.ik_a, e.identity_key(&alice.id));
+    assert_eq!(opened.hs_ms, 42);
+    assert_eq!(opened.sender_incarnation, e.incarnation_tag(&alice.inst));
+    let bob_facts = e.session_facts(&opened.session).unwrap();
+    assert!(!bob_facts.initiator);
+    assert_eq!(
+        (bob_facts.hs_ms, bob_facts.initiator_ik),
+        (facts.hs_ms, facts.initiator_ik)
+    );
 
-            // Bob → Alice burst.
-            let kb = 1 + rng.range(8) as usize;
-            let mut sent = Vec::new();
-            for _ in 0..kb {
-                counter += 1;
-                let body = format!("b-{counter}");
-                let s = e.seal(&b_sess, "bob.epix", &[], "t", &body, counter as i64, BUCKETS).unwrap();
-                b_sess = s.session_after;
-                sent.push((s.tag, s.ct, body));
-            }
-            shuffle(&mut rng, &mut sent);
-            for (tag, ct, body) in &sent {
-                let n = a_tags.n_for(tag).expect("bob tag in alice's accumulated set");
-                let o = e.open(&a_sess, n, tag, ct).unwrap();
-                assert_eq!(&o.body, body);
-                a_sess = o.session_after;
-                a_tags.add(&o.next_recv_tags);
-            }
-        }
+    // A device that is not the recipient opens nothing.
+    let carol = device(&e, "carol.epix", 5, 3004);
+    let carol_scan = e.first_contact_scan(&carol.id, &carol.held);
+    assert!(carol_scan
+        .open(CHANNEL, &opener.tag, &opener.slot, &[5])
+        .is_none());
+
+    // From here both sides only use tags they registered.
+    let mut a_sess = opener.session_after;
+    let mut b_sess = opened.session;
+    let mut a_tags: HashMap<[u8; 32], u32> =
+        begun.recv_tags.iter().map(|(n, t)| (*t, *n)).collect();
+    let mut b_tags: HashMap<[u8; 32], u32> = opened
+        .next_recv_tags
+        .iter()
+        .map(|(n, t)| (*t, *n))
+        .collect();
+    for round in 0..6u8 {
+        let reply = e.seal_slot(&b_sess, &payload(10 + round)).unwrap();
+        assert!(!reply.first_contact);
+        b_sess = reply.session_after;
+        let n = a_tags[&reply.tag];
+        let got = e.open_slot(&a_sess, n, &reply.tag, &reply.slot).unwrap();
+        assert_eq!(got.payload, payload(10 + round));
+        assert!(got.peer_holds_session);
+        a_sess = got.session_after;
+        a_tags.extend(got.next_recv_tags.iter().map(|(n, t)| (*t, *n)));
+
+        let next = e.seal_slot(&a_sess, &payload(50 + round)).unwrap();
+        a_sess = next.session_after;
+        let n = b_tags[&next.tag];
+        let got = e.open_slot(&b_sess, n, &next.tag, &next.slot).unwrap();
+        assert_eq!(got.payload, payload(50 + round));
+        assert!(got.peer_holds_session);
+        b_sess = got.session_after;
+        b_tags.extend(got.next_recv_tags.iter().map(|(n, t)| (*t, *n)));
     }
 }
 
-fn shuffle<T>(rng: &mut Rng, v: &mut [T]) {
-    for i in (1..v.len()).rev() {
-        let j = rng.range((i + 1) as u64) as usize;
-        v.swap(i, j);
+#[test]
+fn nothing_the_engine_seals_shows_its_payload_or_its_kind() {
+    let e = PairwiseEngine;
+    let (alice, bob) = (
+        device(&e, "alice.epix", 1, 3000),
+        device(&e, "bob.epix", 5, 3004),
+    );
+    let begun = e
+        .begin_session(&alice.id, &alice.inst, &bob.bundle, CHANNEL, 1)
+        .unwrap();
+    let marker = *b"ZXQ1ZXQ1ZXQ1ZXQ1";
+    let mut plain = [0u8; SLOT_PAYLOAD];
+    plain[..16].copy_from_slice(&marker);
+    let opener = e.seal_slot(&begun.session, &plain).unwrap();
+    let scan = e.first_contact_scan(&bob.id, &bob.held);
+    let opened = scan.open(CHANNEL, &opener.tag, &opener.slot, &[5]).unwrap();
+    let reply = e.seal_slot(&opened.session, &plain).unwrap();
+    for slot in [&opener.slot, &reply.slot] {
+        assert_eq!(slot.len(), SLOT_LEN);
+        assert!(!slot.windows(16).any(|w| w == marker));
+        // No long run of one byte: a first contact and an established slot
+        // are both ciphertext from end to end.
+        assert!(!slot.windows(24).any(|w| w.iter().all(|b| *b == w[0])));
     }
+}
+
+#[test]
+fn a_bad_session_blob_or_an_oversized_payload_is_an_error_not_a_panic() {
+    let e = PairwiseEngine;
+    assert!(e.session_facts(b"not a session").is_err());
+    assert!(e.seal_slot(b"not a session", &payload(1)).is_err());
+    assert!(e
+        .open_slot(b"not a session", 0, &[0u8; 32], &[0u8; SLOT_LEN])
+        .is_err());
+    let (alice, bob) = (
+        device(&e, "alice.epix", 1, 3000),
+        device(&e, "bob.epix", 5, 3004),
+    );
+    let begun = e
+        .begin_session(&alice.id, &alice.inst, &bob.bundle, CHANNEL, 1)
+        .unwrap();
+    assert!(e
+        .seal_slot(&begun.session, &[0u8; SLOT_PAYLOAD + 1])
+        .is_err());
+    // A bundle that is not a bundle.
+    assert!(e
+        .begin_session(&alice.id, &alice.inst, &json!({}), CHANNEL, 1)
+        .is_err());
+    assert!(e.bundle_info(&json!({"v": 3})).is_none());
+    assert!(!e.verify_bundle(&json!({"v": 4})));
 }

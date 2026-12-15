@@ -258,14 +258,52 @@ pub fn rln_oldest_active_epoch(current_epoch: i64) -> i64 {
         .max(0)
 }
 
-fn retention_keep_from_for_rule(rule: &PoolRule, current_epoch: i64) -> Option<i64> {
+/// The oldest week of a pool this node keeps: the later of the owner's floor
+/// and the floor of the node's user (`local_weeks`), but never inside the
+/// window the RLN gate still needs.
+fn retention_keep_from_for_rule(
+    rule: &PoolRule,
+    local_weeks: Option<i64>,
+    current_epoch: i64,
+) -> Option<i64> {
     let current_week = pool::week_of(current_epoch);
-    let configured = pool::retention_keep_from(rule, current_week)?;
+    let configured = pool::effective_keep_from(rule, local_weeks, current_week)?;
     if rule.rln_required {
         Some(configured.min(pool::week_of(rln_oldest_active_epoch(current_epoch))))
     } else {
         Some(configured)
     }
+}
+
+/// `root/dir` when `dir` names a folder below `root` and nothing else: every
+/// part of it is a plain name.
+fn pool_folder(root: &std::path::Path, dir: &str) -> Option<std::path::PathBuf> {
+    let relative = std::path::Path::new(dir);
+    let plain = relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    (plain && relative.components().next().is_some()).then(|| root.join(relative))
+}
+
+/// The `w<week>` folders of a pool folder whose week is before `first_week`.
+/// Only a folder with the exact name a shard path uses counts.
+pub fn pool_weeks_before(dir: &std::path::Path, first_week: i64) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix('w'))
+                .and_then(|week| week.parse::<i64>().ok().filter(|n| n.to_string() == week))
+                .is_some_and(|week| week < first_week)
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 #[derive(Default)]
@@ -336,6 +374,7 @@ fn apply_pool_admission_decision(
 fn apply_pool_admission_batch(
     admission: Arc<dyn PoolAdmission>,
     address: String,
+    rule: &PoolRule,
     candidates: Vec<PoolAdmissionCandidate>,
 ) -> FilteredRlnAdmission {
     let admission_records: Vec<PoolAdmissionRecord> = candidates
@@ -365,6 +404,7 @@ fn apply_pool_admission_batch(
     suppress_delivery.retain(|id| !evicted.contains(id));
     FilteredRlnAdmission {
         container: pool::make_pool_container(
+            rule,
             kept.into_iter().map(|(_, record)| record).collect(),
         ),
         evicted: evicted.into_iter().collect(),
@@ -382,7 +422,7 @@ enum PoolWriteOutcome {
         /// durable merged shard. This is separate from `delta`: an exact
         /// duplicate is accepted even though it produces no delivery delta.
         accepted: bool,
-        snapshot: Vec<u8>,
+        snapshot: Value,
     },
     CapacityRejected,
 }
@@ -460,7 +500,7 @@ fn remove_evicted_pool_records(
         .collect();
     let removed = filtered.len() != before.len();
     if removed {
-        (pool::make_pool_container(filtered), true)
+        (pool::container_like(&existing, filtered), true)
     } else {
         (existing, false)
     }
@@ -473,7 +513,7 @@ fn merge_outbound_pool_shard(
     incoming: &Value,
     evicted: &[PoolRecordId],
 ) -> Result<PoolWriteOutcome, String> {
-    let existing = read_pool_container(storage, &route.shard)?;
+    let existing = read_pool_container(storage, rule, &route.shard)?;
     let already_present = route.record_id.is_some_and(|id| {
         pool::pool_records_of(&existing)
             .iter()
@@ -505,7 +545,7 @@ fn merge_outbound_pool_shard(
     Ok(PoolWriteOutcome::Committed {
         delta,
         accepted: true,
-        snapshot,
+        snapshot: merged,
     })
 }
 
@@ -517,7 +557,7 @@ fn inbound_offer_is_well_formed(
     offered_ids: &BTreeSet<PoolRecordId>,
 ) -> bool {
     let offered = pool::pool_records_of(incoming);
-    incoming.get("record_format").and_then(Value::as_str) == Some(pool::POOL_RECORD_FORMAT)
+    pool::is_pool_container(incoming, rule)
         && incoming
             .get(pool::POOL_RECORDS_KEY)
             .is_some_and(Value::is_array)
@@ -536,7 +576,7 @@ fn merge_inbound_pool_shard(
     storage: &epix_xite::XiteStorage,
     merge: &InboundPoolMerge<'_>,
 ) -> Result<PoolWriteOutcome, String> {
-    let existing = read_pool_container(storage, merge.inner_path)?;
+    let existing = read_pool_container(storage, merge.rule, merge.inner_path)?;
     let (existing, removed_here) = remove_evicted_pool_records(existing, merge.evicted);
     let (merged, delta) = pool::merge_pool(
         &existing,
@@ -567,7 +607,7 @@ fn merge_inbound_pool_shard(
     Ok(PoolWriteOutcome::Committed {
         delta: if unchanged { Vec::new() } else { delta },
         accepted: merge.offer_well_formed && merge.offered_ids.is_subset(&survived),
-        snapshot,
+        snapshot: merged,
     })
 }
 
@@ -639,29 +679,26 @@ fn scan_pool_shard(
     }
 }
 
-fn scan_all_pool_records(
+/// The records of one shard file that its rule admits today: the plain ones,
+/// and the ones that still need the RLN gate's word.
+fn scan_one_pool_shard(
     storage: &epix_xite::XiteStorage,
-    rules: &[PoolRule],
+    rule: &PoolRule,
+    path: &str,
     now: i64,
 ) -> (Vec<Value>, Vec<(Value, PoolAdmissionRecord)>) {
-    let current_epoch = pool::epoch_now(now);
-    let oldest_rln_epoch = rln_oldest_active_epoch(current_epoch);
-    let current_week = pool::week_of(current_epoch);
+    let oldest_rln_epoch = rln_oldest_active_epoch(pool::epoch_now(now));
     let mut records = Vec::new();
     let mut rln_records = Vec::new();
-    for rule in rules {
-        for path in pool::sync_shard_paths(rule, current_week) {
-            scan_pool_shard(
-                storage,
-                rule,
-                &path,
-                now,
-                oldest_rln_epoch,
-                &mut records,
-                &mut rln_records,
-            );
-        }
-    }
+    scan_pool_shard(
+        storage,
+        rule,
+        path,
+        now,
+        oldest_rln_epoch,
+        &mut records,
+        &mut rln_records,
+    );
     (records, rln_records)
 }
 
@@ -741,7 +778,7 @@ fn collect_pool_admission_shard(
     cutoff: i64,
 ) -> Result<Vec<PoolAdmissionRecord>, String> {
     let path = format!("{}/w{week}/{sub:02x}.json", rule.dir);
-    let container = read_pool_container(storage, &path)?;
+    let container = read_pool_container(storage, rule, &path)?;
     let mut records = Vec::new();
     for record in pool::pool_records_of(&container) {
         let epoch = record.get("epoch").and_then(Value::as_i64).unwrap_or(-1);
@@ -807,20 +844,24 @@ fn filter_container_to_sub(container: Value, rule: &PoolRule, sub: u16) -> Value
                 .collect()
         })
         .unwrap_or_default();
-    pool::make_pool_container(kept)
+    pool::make_pool_container(rule, kept)
 }
 
-fn read_pool_container(storage: &epix_xite::XiteStorage, path: &str) -> Result<Value, String> {
+fn read_pool_container(
+    storage: &epix_xite::XiteStorage,
+    rule: &PoolRule,
+    path: &str,
+) -> Result<Value, String> {
     let bytes = match storage.read(path) {
         Ok(bytes) => bytes,
         Err(epix_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(pool::make_pool_container(Vec::new()));
+            return Ok(pool::make_pool_container(rule, Vec::new()));
         }
         Err(error) => return Err(format!("could not read pool shard {path}: {error}")),
     };
     let container: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid pool shard {path}: {error}"))?;
-    if container.get("record_format").and_then(Value::as_str) != Some(pool::POOL_RECORD_FORMAT)
+    if !pool::is_pool_container(&container, rule)
         || !container
             .get(pool::POOL_RECORDS_KEY)
             .is_some_and(Value::is_array)
@@ -834,14 +875,128 @@ impl AppState {
     // --- descriptors ------------------------------------------------------
 
     /// The pool rules for a xite (parsed from its root content.json), cached.
+    /// Each rule starts at the week this node keeps the pool from (see
+    /// [`Self::declared_pool_rules`]).
     pub async fn pool_rules_for(&self, address: &str) -> Vec<PoolRule> {
+        // The retention floor moves with the week: rules cached in an earlier
+        // week are read again.
+        let week = pool::week_of(pool::epoch_now(now_ms()));
+        if self.pool_rules_week.swap(week, std::sync::atomic::Ordering::AcqRel) != week {
+            self.pool_rules.write().await.clear();
+        }
         if let Some(rules) = self.pool_rules.read().await.get(address) {
             return rules.clone();
         }
+        let local_weeks = self.pool_retention_weeks(address).await;
         let rules =
-            self.content(address).await.map(|c| pool::pool_rules_of(&c)).unwrap_or_default();
+            self.declared_pool_rules(self.content(address).await.as_ref(), address, local_weeks);
         self.pool_rules.write().await.insert(address.to_string(), rules.clone());
+        if !self.pool_is_retired(address) {
+            if let Some(why) = self.pool_floor_refusal(address).await {
+                self.log("WARN", &format!("the pool of {address} is not carried by this node: {why}"))
+                    .await;
+            }
+        }
         rules
+    }
+
+    /// The pool rules a root declares that this node carries: none when the
+    /// node has retired the xite's pool, and no rule below the node's floors.
+    ///
+    /// A rule the node carries starts at the oldest week the node keeps: its
+    /// `since_week` is raised to the retention floor (the owner's
+    /// `retention_weeks` and `local_weeks`, the choice of the node's user).
+    /// Every path reads the first week from the rule, so a week before the
+    /// floor is not asked for, accepted, served or read, and the prune
+    /// removes it.
+    fn declared_pool_rules(
+        &self,
+        content: Option<&Value>,
+        address: &str,
+        local_weeks: Option<i64>,
+    ) -> Vec<PoolRule> {
+        if self.pool_is_retired(address) {
+            return Vec::new();
+        }
+        let floors = self.pool_floors();
+        let current_epoch = pool::epoch_now(now_ms());
+        content
+            .map(pool::pool_rules_of)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rule| floors.as_ref().and_then(|floors| floors.refusal(rule)).is_none())
+            .map(|mut rule| {
+                if let Some(keep_from) =
+                    retention_keep_from_for_rule(&rule, local_weeks, current_epoch)
+                {
+                    rule.since_week = rule.since_week.max(keep_from);
+                }
+                rule
+            })
+            .collect()
+    }
+
+    /// Set how many weeks of the pool of `address` this node keeps (`None`
+    /// for everything), and remove the weeks that are older at once.
+    pub async fn set_pool_retention(
+        self: &Arc<Self>,
+        address: &str,
+        weeks: Option<i64>,
+    ) -> Result<(), String> {
+        self.store_pool_retention_weeks(address, weeks).await?;
+        self.refresh_pool_rules(address).await;
+        self.prune_expired_pool_shards(address).await;
+        Ok(())
+    }
+
+    fn pool_floors(&self) -> Option<pool::PoolFloors> {
+        self.pool_floors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the floors a pool must pass to be carried, or lift them with
+    /// `None`. A node keeps [`pool::PoolFloors::NODE`]. Tests lift the floors
+    /// to drive a pool with no proof of work and small records.
+    pub async fn set_pool_floors(&self, floors: Option<pool::PoolFloors>) {
+        *self
+            .pool_floors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = floors;
+        self.pool_rules.write().await.clear();
+    }
+
+    /// Why this node does not carry a pool that the root of `address`
+    /// declares, or `None` when it carries every pool declared there.
+    pub async fn pool_floor_refusal(&self, address: &str) -> Option<String> {
+        let floors = self.pool_floors()?;
+        let content = self.content(address).await?;
+        pool::pool_rules_of(&content)
+            .iter()
+            .find_map(|rule| floors.refusal(rule))
+    }
+
+    fn pool_is_retired(&self, address: &str) -> bool {
+        self.pool_retired
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(address)
+    }
+
+    /// Stop treating `address` as a pool on this node, whatever its root
+    /// declares. From then on its shards are not requested, not accepted and
+    /// not served, until the process ends.
+    ///
+    /// The channel plugin calls this for the directory. Earlier releases kept
+    /// the mail pool there; the cutover retires it, and the directory's owner
+    /// removes the declaration only later.
+    pub async fn retire_pool(&self, address: &str) {
+        self.pool_retired
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(address.to_string());
+        self.refresh_pool_rules(address).await;
     }
 
     pub async fn pool_rule_transaction(self: &Arc<Self>, address: &str) -> PoolRuleTransaction {
@@ -866,10 +1021,8 @@ impl AppState {
 
     async fn refresh_pool_rules_locked(&self, address: &str) {
         let content = self.content(address).await;
-        let rules = content
-            .as_ref()
-            .map(pool::pool_rules_of)
-            .unwrap_or_default();
+        let local_weeks = self.pool_retention_weeks(address).await;
+        let rules = self.declared_pool_rules(content.as_ref(), address, local_weeks);
 
         // The same root content owns the RLN roster and allowance. Rebuild the
         // candidate gate before publishing the candidate rules. The refresh
@@ -1022,7 +1175,7 @@ impl AppState {
         self.release_pool_shard_lock(address, inner_path);
         let bytes = bytes.ok()?;
         let container = serde_json::from_slice::<Value>(&bytes).ok()?;
-        if container.get("record_format").and_then(Value::as_str) != Some(pool::POOL_RECORD_FORMAT)
+        if !pool::is_pool_container(&container, rule)
             || !container
                 .get(pool::POOL_RECORDS_KEY)
                 .is_some_and(Value::is_array)
@@ -1067,7 +1220,7 @@ impl AppState {
                     .filter_map(|((record, _), allowed)| allowed.then_some(record)),
             );
         }
-        serde_json::to_vec(&pool::make_pool_container(records)).ok()
+        serde_json::to_vec(&pool::make_pool_container(rule, records)).ok()
     }
 
     /// The lock serializing one shard's read-merge-write cycle (created on first
@@ -1161,18 +1314,30 @@ impl AppState {
             .await
     }
 
+    /// The pool rule of `address` that the shard at `shard_path` belongs to.
+    async fn pool_rule_for_shard(&self, address: &str, shard_path: &str) -> Option<PoolRule> {
+        self.pool_rules_for(address)
+            .await
+            .into_iter()
+            .find(|rule| pool::parse_shard_path(rule, shard_path).is_some())
+    }
+
     async fn remove_pool_record_from_exact_shard(
         &self,
         address: &str,
         shard_path: &str,
         record_id: PoolRecordId,
     ) -> Result<(), String> {
+        let rule = self
+            .pool_rule_for_shard(address, shard_path)
+            .await
+            .ok_or("no pool rule covers this shard")?;
         let storage = self.xite_storage(address).await.ok_or("unknown xite")?;
         let shard_lock = self.pool_shard_lock(address, shard_path);
         let outcome = {
             let _guard = shard_lock.lock().await;
             (|| -> Result<(), String> {
-                let existing = read_pool_container(&storage, shard_path)?;
+                let existing = read_pool_container(&storage, &rule, shard_path)?;
                 let before = pool::pool_records_of(&existing);
                 let after: Vec<Value> = before
                     .iter()
@@ -1182,7 +1347,7 @@ impl AppState {
                 if after.len() == before.len() {
                     return Ok(());
                 }
-                let bytes = serde_json::to_vec(&pool::make_pool_container(after))
+                let bytes = serde_json::to_vec(&pool::container_like(&existing, after))
                     .map_err(|error| error.to_string())?;
                 storage
                     .write_atomic_durable(shard_path, &bytes)
@@ -1200,11 +1365,15 @@ impl AppState {
         shard_path: &str,
         record_id: PoolRecordId,
     ) -> Result<bool, String> {
+        let rule = self
+            .pool_rule_for_shard(address, shard_path)
+            .await
+            .ok_or("no pool rule covers this shard")?;
         let storage = self.xite_storage(address).await.ok_or("unknown xite")?;
         let shard_lock = self.pool_shard_lock(address, shard_path);
         let survived = {
             let _guard = shard_lock.lock().await;
-            read_pool_container(&storage, shard_path).map(|container| {
+            read_pool_container(&storage, &rule, shard_path).map(|container| {
                 pool::pool_records_of(&container)
                     .iter()
                     .any(|record| pool_record_id(record) == Some(record_id))
@@ -1255,7 +1424,7 @@ impl AppState {
                     if after.len() == before.len() {
                         Ok(())
                     } else {
-                        let bytes = serde_json::to_vec(&pool::make_pool_container(after))
+                        let bytes = serde_json::to_vec(&pool::container_like(&container, after))
                             .map_err(|e| e.to_string())?;
                         storage
                             .write_atomic_durable(&path, &bytes)
@@ -1357,7 +1526,7 @@ impl AppState {
     ) -> FilteredRlnAdmission {
         let Some(admission) = self.pool_admission.read().await.clone() else {
             return FilteredRlnAdmission {
-                container: pool::make_pool_container(vec![]),
+                container: pool::make_pool_container(rule, vec![]),
                 ..FilteredRlnAdmission::default()
             };
         };
@@ -1367,6 +1536,7 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         let address = address.to_string();
+        let empty_rule = rule.clone();
         let rule = rule.clone();
         let now = now_ms();
         let oldest_epoch = rln_oldest_active_epoch(pool::epoch_now(now));
@@ -1383,11 +1553,11 @@ impl AppState {
             // Stable order ensures opposite-first replicas pick the same survivor.
             let candidates =
                 pool_admission_candidates(records, &rule, week, now, oldest_epoch);
-            apply_pool_admission_batch(admission, address, candidates)
+            apply_pool_admission_batch(admission, address, &rule, candidates)
         })
         .await
         .unwrap_or_else(|_| FilteredRlnAdmission {
-            container: pool::make_pool_container(Vec::new()),
+            container: pool::make_pool_container(&empty_rule, Vec::new()),
             ..FilteredRlnAdmission::default()
         })
     }
@@ -1628,21 +1798,23 @@ impl AppState {
                 return Err(error);
             }
         };
+        let expected = record_id.ok_or("outbound pool record has no stable payload id")?;
+        let exact_record = snapshot[pool::POOL_RECORDS_KEY]
+            .as_array()
+            .and_then(|records| records.iter().find(|record| pool_record_id(record) == Some(expected)))
+            .cloned()
+            .ok_or("durable pool snapshot lost the exact outbound record")?;
+        // A retry must offer this record even when it was already present locally.
+        // Other records in the durable shard are available through the pool sweep.
+        let offer = serde_json::to_vec(&pool::container_like(&snapshot, vec![exact_record.clone()]))
+            .map_err(|e| e.to_string())?;
+        drop(snapshot);
         if await_publish {
-            let expected = record_id.ok_or("outbound pool record has no stable payload id")?;
-            let exact_record = serde_json::from_slice::<Value>(&snapshot)
-                .ok()
-                .and_then(|container| {
-                    pool::pool_records_of(&container)
-                        .into_iter()
-                        .find(|record| pool_record_id(record) == Some(expected))
-                })
-                .ok_or("durable pool snapshot lost the exact outbound record")?;
             let published = self
                 .publish_bytes_to(
                     address,
                     &shard,
-                    snapshot,
+                    offer,
                     POOL_PUSH_LIMIT,
                     true,
                     Default::default(),
@@ -1700,7 +1872,7 @@ impl AppState {
                     .publish_bytes_to(
                         &addr,
                         &shard_clone,
-                        snapshot,
+                        offer,
                         POOL_PUSH_LIMIT,
                         false,
                         Default::default(),
@@ -1718,7 +1890,7 @@ impl AppState {
         record: Value,
         expected_shard: Option<&str>,
         cleanup_shards: &[String],
-    ) -> Result<(String, Vec<u8>, Option<PoolRecordId>), String> {
+    ) -> Result<(String, Value, Option<PoolRecordId>), String> {
         let rule = self
             .pool_rules_for(address)
             .await
@@ -1731,7 +1903,7 @@ impl AppState {
                 address,
                 &rule,
                 pool::week_of(route.epoch),
-                pool::make_pool_container(vec![record]),
+                pool::make_pool_container(&rule, vec![record]),
             )
             .await?;
         let admission_permit = filtered.permit.take();
@@ -1894,6 +2066,8 @@ impl AppState {
         if delta.is_empty() {
             return Ok(false);
         }
+        let offer = serde_json::to_vec(&pool::make_pool_container(&rule, delta.clone()))
+            .map_err(|e| e.to_string())?;
         let delivered = deliverable_pool_records(delta, filtered.suppress_delivery);
         self.emit_pool_delta(address, delivered);
 
@@ -1902,16 +2076,14 @@ impl AppState {
         let path = inner_path.to_string();
         tokio::spawn(async move {
             let _ = this
-                .publish_to(
+                .publish_bytes_to(
                     &addr,
                     &path,
-                    crate::state::UpdatePayload::default(),
-                    crate::state::PublishOptions {
-                        limit: POOL_REFLOOD_LIMIT,
-                        exhaustive: false,
-                        expected_modified: None,
-                        progress: None,
-                    },
+                    offer,
+                    POOL_REFLOOD_LIMIT,
+                    false,
+                    Default::default(),
+                    None,
                 )
                 .await;
         });
@@ -1925,6 +2097,9 @@ impl AppState {
     /// some peer served a shard this pass: the caller's evidence that the
     /// pool was actually synced, as opposed to asked into a void.
     pub async fn resync_pool_shards_for(self: &Arc<Self>, address: &str) -> bool {
+        // Reclaim disk first: removing the weeks this node no longer keeps
+        // needs no peer.
+        self.prune_expired_pool_shards(address).await;
         if !self.is_serving(address).await {
             return false;
         }
@@ -1943,9 +2118,6 @@ impl AppState {
         let mut pass = SweepPass::new(candidates);
         pass.sweep_paths(self, address, due, true).await;
         self.log_sweep_pass(address, total, &pass, skipped, started.elapsed()).await;
-
-        // Reclaim disk: drop shards past the owner-set retention window.
-        self.prune_expired_pool_shards(address).await;
         pass.served > 0
     }
 
@@ -2056,31 +2228,37 @@ impl AppState {
         }
     }
 
-    /// Delete pool shards older than the rule's retention window, set by the xite
-    /// owner in content.json (`retention_weeks`; absent or `0` = keep forever, so
-    /// this is a no-op then). Received messages live in each recipient's private
-    /// index, so pruning the SHARED pool never loses delivered mail — it only
-    /// reclaims disk. Also runs on the sweep tick.
+    /// Remove the week folders of each pool of `address` from before the
+    /// first week this node keeps: the rule's `since_week`, raised to the
+    /// retention floor (see [`Self::declared_pool_rules`]). Such a week is not
+    /// asked for, accepted, served or read any more, so it is not fetched
+    /// again. Received messages live in each recipient's private index, so
+    /// this never removes mail that was opened: it reclaims disk. Runs at the
+    /// start of every sweep tick, with or without peers.
     pub async fn prune_expired_pool_shards(self: &Arc<Self>, address: &str) {
-        let rules = self.pool_rules_for(address).await;
-        if rules.iter().all(|r| r.retention_weeks <= 0) {
-            return; // no rule sets retention -> keep everything
-        }
-        let Some(storage) = self.xite_storage(address).await else {
+        let Some(root) = self.xite_root(address).await else {
             return;
         };
-        let current_epoch = pool::epoch_now(now_ms());
-        let files = storage.list_files().unwrap_or_default();
-        for rule in &rules {
-            let Some(keep_from) = retention_keep_from_for_rule(rule, current_epoch) else {
+        for rule in self.pool_rules_for(address).await {
+            let Some(dir) = pool_folder(&root, &rule.dir) else {
                 continue;
             };
-            for path in &files {
-                if let Some((week, _sub)) = pool::parse_shard_path(rule, path) {
-                    if week < keep_from {
-                        let _ = storage.delete(path);
+            let first_week = rule.since_week;
+            let removed = tokio::task::spawn_blocking(move || {
+                let mut failed = Vec::new();
+                for week in pool_weeks_before(&dir, first_week) {
+                    if let Err(error) = std::fs::remove_dir_all(&week) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            failed.push(format!("could not remove {}: {error}", week.display()));
+                        }
                     }
                 }
+                failed
+            })
+            .await
+            .unwrap_or_default();
+            for error in removed {
+                self.log("WARNING", format!("pool: {error}")).await;
             }
         }
     }
@@ -2125,15 +2303,48 @@ impl AppState {
         pass.served > 0
     }
 
-    /// Read every on-disk shard of `address` and return all records — the source
-    /// consumers rescan from when a late-arriving record needs a second pass.
-    pub async fn pool_all_records(self: &Arc<Self>, address: &str) -> Vec<Value> {
-        let _rule_transaction = self.pool_rule_transaction(address).await;
+    /// The shard files of `address`'s pools that are on disk, in the order
+    /// the pool syncs them. A scan takes them one at a time with
+    /// [`Self::pool_shard_records`], so it never holds more than one file's
+    /// records in memory.
+    pub async fn pool_scan_paths(self: &Arc<Self>, address: &str) -> Vec<String> {
         let rules = self.pool_rules_for(address).await;
         let Some(storage) = self.xite_storage(address).await else {
             return Vec::new();
         };
-        let (mut records, rln_records) = scan_all_pool_records(&storage, &rules, now_ms());
+        tokio::task::spawn_blocking(move || {
+            let current_week = pool::week_of(pool::epoch_now(now_ms()));
+            rules
+                .iter()
+                .flat_map(|rule| pool::sync_shard_paths(rule, current_week))
+                .filter(|path| storage.exists(path))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The records of one shard file that the pool admits today. Nothing for
+    /// a path that is no shard of a pool `address` declares, or for a file
+    /// that is gone.
+    pub async fn pool_shard_records(self: &Arc<Self>, address: &str, path: &str) -> Vec<Value> {
+        let _rule_transaction = self.pool_rule_transaction(address).await;
+        let rules = self.pool_rules_for(address).await;
+        let Some(rule) = rules
+            .into_iter()
+            .find(|rule| pool::parse_shard_path(rule, path).is_some())
+        else {
+            return Vec::new();
+        };
+        let Some(storage) = self.xite_storage(address).await else {
+            return Vec::new();
+        };
+        let shard = path.to_string();
+        let (mut records, rln_records) = tokio::task::spawn_blocking(move || {
+            scan_one_pool_shard(&storage, &rule, &shard, now_ms())
+        })
+        .await
+        .unwrap_or_default();
         if rln_records.is_empty() {
             return records;
         }
@@ -2158,6 +2369,17 @@ impl AppState {
         );
         records
     }
+
+    /// Every record the pools of `address` hold, in one list. For a small
+    /// pool and for tests: a scan reads one shard at a time instead
+    /// ([`Self::pool_scan_paths`]).
+    pub async fn pool_all_records(self: &Arc<Self>, address: &str) -> Vec<Value> {
+        let mut records = Vec::new();
+        for path in self.pool_scan_paths(address).await {
+            records.extend(self.pool_shard_records(address, &path).await);
+        }
+        records
+    }
 }
 
 #[cfg(test)]
@@ -2168,6 +2390,7 @@ mod tests {
         PoolRule {
             dir: "pool".into(),
             class: pool::POOL_RECORD_FORMAT.into(),
+            channel: String::new(),
             since_week: 0,
             fanout: 1,
             pow_bits: 0,
@@ -2181,17 +2404,53 @@ mod tests {
     }
 
     #[test]
+    fn only_week_folders_before_the_first_week_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["w2956", "w2969", "w2970", "w2971", "notes", "w-old", "wx", "w02000", "w+12"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("w2000"), b"a file, not a week folder").unwrap();
+        let mut before: Vec<String> = pool_weeks_before(dir.path(), 2970)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        before.sort();
+        assert_eq!(before, ["w2956", "w2969"]);
+        assert!(pool_weeks_before(&dir.path().join("missing"), 2970).is_empty());
+        // A pool folder is a plain path below the xite's folder.
+        let root = std::path::Path::new("/data/xite");
+        assert_eq!(pool_folder(root, "pool"), Some(root.join("pool")));
+        assert_eq!(pool_folder(root, "a/pool"), Some(root.join("a/pool")));
+        for outside in ["", "..", "../other", "/etc", "pool/../.."] {
+            assert_eq!(pool_folder(root, outside), None, "{outside:?}");
+        }
+    }
+
+    #[test]
+    fn the_users_retention_moves_the_floor_but_not_into_the_rln_window() {
+        // Week 2 with an owner window of 1 week keeps from week 2. A user
+        // choice cannot go below what the RLN gate still needs.
+        let mut rule = retention_rule(false);
+        rule.retention_weeks = 0;
+        assert_eq!(retention_keep_from_for_rule(&rule, None, 14), None);
+        assert_eq!(retention_keep_from_for_rule(&rule, Some(1), 14), Some(2));
+        assert_eq!(retention_keep_from_for_rule(&rule, Some(2), 14), Some(1));
+        rule.rln_required = true;
+        assert_eq!(retention_keep_from_for_rule(&rule, Some(1), 14), Some(1));
+    }
+
+    #[test]
     fn rln_retention_keeps_every_week_touched_by_the_active_epoch_window() {
         assert_eq!(
-            retention_keep_from_for_rule(&retention_rule(false), 14),
+            retention_keep_from_for_rule(&retention_rule(false), None, 14),
             Some(2)
         );
         assert_eq!(
-            retention_keep_from_for_rule(&retention_rule(true), 14),
+            retention_keep_from_for_rule(&retention_rule(true), None, 14),
             Some(1)
         );
         assert_eq!(
-            retention_keep_from_for_rule(&retention_rule(true), 13),
+            retention_keep_from_for_rule(&retention_rule(true), None, 13),
             Some(0)
         );
     }

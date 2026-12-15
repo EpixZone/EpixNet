@@ -88,6 +88,11 @@ pub struct XiteSettings {
     /// Per-xite size limit override (MB); falls back to the global default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_limit: Option<i64>,
+    /// Weeks of this xite's pool that the node's user chose to keep (one of
+    /// `epix_content::pool::RETENTION_CHOICES`). `None` keeps everything the
+    /// owner's rule allows. It covers the pool only, never a private inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_retention_weeks: Option<i64>,
     #[serde(default)]
     pub autodownloadoptional: bool,
     /// Maximum size of one optional file fetched automatically, in MB.
@@ -142,6 +147,7 @@ impl XiteSettings {
             peers: 0,
             modified_files_notification: None,
             size_limit: None,
+            pool_retention_weeks: None,
             autodownloadoptional: false,
             autodownload_bigfile_size_limit: None,
             download_optional: false,

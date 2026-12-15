@@ -44,6 +44,12 @@ sends its bootstrap to everyone and collects theirs.
 
 ## The transport: one pool record per group message
 
+This section was written for the record class of the time, `epix-pool-1`, which
+a node no longer accepts. A channel pool now holds `epix-pool-2` records: eight
+slots and one shared body, bound to the channel's address
+(`docs/channel-per-xite-pools.md`). A group record needs its own design on that
+layout before the wiring below is built; the text is kept as the starting point.
+
 A group message is a single `epix-pool-1` record whose `tag` is the sender's group
 detection tag and whose `ct` is `AEAD(mk, nonce, ad=tag, payload)`, posted under a
 fresh throwaway author exactly like a pairwise record — so from outside a group

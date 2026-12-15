@@ -66,9 +66,13 @@ fn component_label(key: &str) -> &'static str {
 
 fn component_description(key: &str) -> &'static str {
     match key {
-        "keys" => "Your master seed and per-xite private keys (private/users.json). This is what recovers your identity.",
+        "keys" => "Your master seed and per-xite private keys (private/users.json). This is what recovers your identity. \
+                   Mail keys, open conversations and the inbox are never part of a backup.",
         "config" => "The node configuration (private/config.json).",
-        "xites" => "All xite content and the served-xites list, so this node serves the same xites again.",
+        "xites" => "All xite content and the served-xites list, so this node serves the same xites again. \
+                    Pools of sealed messages (the pool folder of Epix Mail) are left out: the node \
+                    fetches them again from other nodes. A backup made by an earlier release \
+                    still contains them.",
         "transport" => "The Tor onion-service and I2P destination private keys. Restoring them on \
                         another computer keeps your .onion and .b32.i2p addresses, so the node \
                         continues hosting under the same addresses after a move.",
@@ -178,10 +182,41 @@ fn component_files(data_root: &Path, component: &str) -> Vec<(PathBuf, String)> 
     }
     if component == "xites" {
         for addr in xite_addresses(data_root) {
-            collect_files(&data_root.join("data").join(&addr), &format!("data/{addr}"), &mut out);
+            let dir = data_root.join("data").join(&addr);
+            let prefix = format!("data/{addr}");
+            // A pool of sealed records is not backed up: every node of the
+            // xite holds the same records and this node fetches them again.
+            let pools: Vec<String> = pool_folders(&dir)
+                .into_iter()
+                .map(|folder| format!("{prefix}/{folder}"))
+                .collect();
+            collect_files(&dir, &prefix, &pools, &mut out);
         }
     }
     out
+}
+
+/// The pool folders the root of the xite in `xite_dir` declares, relative to
+/// it (`pool`). Read from the file itself: a backup is made of what is on
+/// disk, also for a pool this node does not carry. A root that cannot be
+/// read declares none, so the xite is backed up whole.
+fn pool_folders(xite_dir: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read(xite_dir.join("content.json")) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    root.get("pool")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(|pools| pools.values())
+        .filter_map(|rule| rule.get("dir").and_then(serde_json::Value::as_str))
+        .map(|dir| dir.trim_matches('/').to_string())
+        .filter(|dir| {
+            !dir.is_empty() && dir.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        })
+        .collect()
 }
 
 /// The xite addresses under `data/` (only valid `epix1…` bech32 dirs count -
@@ -202,8 +237,9 @@ fn xite_addresses(data_root: &Path) -> Vec<String> {
 
 /// Recursively collect regular files under `dir` as `(abs, "<prefix>/rel")`
 /// entries with forward slashes. Symlinks are skipped - a backup must never
-/// follow a link out of the data dir.
-fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>) {
+/// follow a link out of the data dir. A folder whose entry name is in `skip`
+/// is left out with everything below it.
+fn collect_files(dir: &Path, prefix: &str, skip: &[String], out: &mut Vec<(PathBuf, String)>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for entry in rd.filter_map(Result::ok) {
         let path = entry.path();
@@ -213,7 +249,9 @@ fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>) {
         if ft.is_symlink() {
             continue;
         } else if ft.is_dir() {
-            collect_files(&path, &rel, out);
+            if !skip.contains(&rel) {
+                collect_files(&path, &rel, skip, out);
+            }
         } else if ft.is_file() {
             out.push((path, rel));
         }
@@ -1632,6 +1670,19 @@ fn render_restore_page(
              don't share it.</div>",
         );
     }
+    // Mail keys and sessions are in no backup, so a restored identity starts
+    // with new ones. The user is told what that costs and may go ahead.
+    if manifest.components.get("keys").is_some_and(|e| !e.files.is_empty()) {
+        body.push_str(
+            "<div class='warn-box'><b>This backup contains your identity keys, but no mail \
+             keys.</b> After the restore this computer makes new mail keys. A message that \
+             started a conversation and was not opened yet on the computer the backup came \
+             from cannot be opened here. If that computer is still in use, do not restore \
+             the keys here: link this computer to your xID as a new device instead. Two \
+             computers that hold the same identity keys take mail from each other. Mail of \
+             an identity that is not in the backup is removed from this computer.</div>",
+        );
+    }
     if manifest.encrypted {
         body.push_str(
             "<div class='config-item'>\
@@ -1730,6 +1781,62 @@ mod tests {
         zip.start_file(name, options).unwrap();
         zip.write_all(br#"{"format_version":1,"app":"epixnet","app_version":"0.5.24","created":"2026-10-27T00:00:00Z","encrypted":false,"components":{}}"#).unwrap();
         zip.finish().unwrap();
+    }
+
+    /// A pool of sealed records is left out of a backup: every node of the
+    /// xite holds the same records, and the node fetches them again. The
+    /// private files of channels (mail keys, open conversations, the inbox)
+    /// are in no component at all.
+    #[test]
+    fn a_backup_holds_no_pool_folder_and_no_channel_file() {
+        let dir = scratch_root();
+        let root = dir.path();
+        let addr = xite_addresses(root).remove(0);
+        let xite = root.join("data").join(&addr);
+        std::fs::write(
+            xite.join("content.json"),
+            br#"{"pool":{"channels":{"dir":"pool"},"other":{"dir":"/deep/records/"},"bad":{"dir":7},"up":{"dir":"../sub"}}}"#,
+        )
+        .unwrap();
+        for file in ["pool/w2971/00.json", "pool/w2972/0f.json", "deep/records/w1/00.json"] {
+            std::fs::create_dir_all(xite.join(file).parent().unwrap()).unwrap();
+            std::fs::write(xite.join(file), b"{}").unwrap();
+        }
+        // Not a declared pool folder: kept, whatever it is called.
+        for file in ["deep/notes.txt", "pool.txt", "sub/pool/readme.txt"] {
+            std::fs::create_dir_all(xite.join(file).parent().unwrap()).unwrap();
+            std::fs::write(xite.join(file), b"kept").unwrap();
+        }
+        std::fs::create_dir_all(root.join("private/channels/old-pool")).unwrap();
+        for file in ["identity.db", "identity.db-wal", "unclaimed.db", "old-pool/00.json"] {
+            std::fs::write(root.join("private/channels").join(file), b"secret").unwrap();
+        }
+        std::fs::write(root.join("private/channels.db.pre-split"), b"secret").unwrap();
+
+        let mut names: Vec<String> = COMPONENTS
+            .iter()
+            .flat_map(|component| component_files(root, component))
+            .map(|(_, name)| name)
+            .collect();
+        names.sort();
+        let of_xite = |name: &str| format!("data/{addr}/{name}");
+        for kept in ["content.json", "sub/index.html", "deep/notes.txt", "pool.txt", "sub/pool/readme.txt"] {
+            assert!(names.contains(&of_xite(kept)), "{kept} is missing from {names:?}");
+        }
+        assert!(
+            !names.iter().any(|name| name.contains("/pool/w") || name.contains("/deep/records/")),
+            "a pool folder is in the backup: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("channels")),
+            "a private channel file is in the backup: {names:?}"
+        );
+
+        // An xite whose root cannot be read is backed up whole.
+        std::fs::write(xite.join("content.json"), b"not json").unwrap();
+        let names: Vec<String> =
+            component_files(root, "xites").into_iter().map(|(_, name)| name).collect();
+        assert!(names.contains(&of_xite("pool/w2971/00.json")));
     }
 
     #[test]
@@ -2106,6 +2213,27 @@ mod tests {
         let page2 = render_restore_page(&name2, &manifest2, None, "", "dark");
         assert!(!page2.contains("Onion &amp; I2P address keys"));
         assert!(!page2.contains("make sure the node they came from is offline"));
+    }
+
+    /// A backup with identity keys holds no mail keys: the restore page says
+    /// what that costs before the user goes ahead. A backup without identity
+    /// keys has nothing to warn about.
+    #[test]
+    fn restore_page_warns_that_identity_keys_come_without_mail_keys() {
+        let dir = scratch_root();
+        let root = dir.path();
+        let with_keys = create_backup(root, &all_components(), None, "0.9", "epix-backup").unwrap();
+        let manifest = read_manifest(&root.join("backups").join(&with_keys)).unwrap();
+        let page = render_restore_page(&with_keys, &manifest, None, "", "dark");
+        assert!(page.contains("no mail keys"), "the warning is missing");
+        assert!(page.contains("link this computer to your xID as a new device"));
+        assert!(page.contains("the pool folder of Epix Mail"), "the xites row says what is left out");
+
+        let only_config = vec!["config".to_string()];
+        let without = create_backup(root, &only_config, None, "0.9", "epix-backup").unwrap();
+        let manifest = read_manifest(&root.join("backups").join(&without)).unwrap();
+        let page = render_restore_page(&without, &manifest, None, "", "dark");
+        assert!(!page.contains("no mail keys"));
     }
 
     #[test]

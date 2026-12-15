@@ -15,9 +15,9 @@
 //! Linux, Android, Apple systems and the BSDs. There an exchange takes less
 //! than half the time of [`dh`]. Everywhere else, and without the feature, it
 //! runs [`dh`] itself: on Windows AWS-LC falls back to portable C and
-//! measured 3.6 times slower than [`dh`]. The browser and mobile builds
-//! already link AWS-LC for TLS. The desktop node does not, so turning the
-//! feature on for it adds that library to the node.
+//! measured 3.6 times slower than [`dh`]. The node is built with the feature
+//! on (`epix-plugins`). The browser and mobile builds link AWS-LC for TLS as
+//! well; for the desktop node this is the one use of that library.
 
 use curve25519_elligator2::{MapToPointVariant, MontgomeryPoint, Randomized};
 

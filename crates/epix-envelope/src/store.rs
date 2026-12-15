@@ -1,138 +1,117 @@
-//! The private-index abstraction the trial-decrypt indexer writes through.
+//! What the envelope layer needs from the private index.
 //!
-//! The indexer ([`crate::indexer`]) is app-agnostic: it opens sealed pool
-//! records and records the results, but it does not know or care what schema
-//! they land in. A consuming app implements [`EnvelopeStore`] over its own
-//! private database — `epix_channel::ChannelDb` for mail; an encrypted forum or DM app
-//! would implement it over its own — and the value types below are all that
-//! cross the boundary.
+//! The indexer ([`crate::indexer`]) opens sealed pool records and the send
+//! path ([`crate::multislot`]) seals them; neither knows what schema the
+//! results land in. A channel's private file implements [`EnvelopeStore`]
+//! (`epix_channel::ChannelDb`), and the shared identity file implements
+//! [`OpenerLedger`] (`epix_channel::IdentityDb`).
 //!
-//! A "session" here is the local crypto state for one **channel** the node
-//! belongs to (its ratchet + tag chain). A channel is 2-member for a DM/mail
-//! thread or N-member for a forum category; the store treats them uniformly.
+//! A session is the local crypto state of one pairwise leg: one conversation,
+//! one local identity, one peer device. A leg can hold several sessions,
+//! because both sides may open a thread at once and a device that lost its
+//! state opens again. They are ranked by (`hs_ms`, initiator identity key),
+//! which both sides read from the handshake, so both rank alike.
 
+use crate::engine::SessionFacts;
 use epix_core::Result;
 use serde_json::Value;
 
-/// The client app a message belongs to when its sealed body carries no tag:
-/// mail, the first channel surface. Every other app names itself in the body.
-pub const DEFAULT_APP: &str = "mail";
-
-/// Sibling copies flow independently in each direction. A recipient can already
-/// have initiated its own copy before the sender's first-contact slot arrives.
+/// Conversation prefix of the leg on which this device receives copies of
+/// sent mail from a sibling device.
 pub const SENT_COPY_IN: &str = "mail-copy-in:";
+/// Conversation prefix of the leg on which this device sends them.
 pub const SENT_COPY_OUT: &str = "mail-copy-out:";
 
-/// Number of expected-tag lookahead slots kept per session per direction — a
-/// received record consumes its tag and the window is topped back up to K, so
-/// out-of-order / lost pool records within a window of K still match in O(1).
-pub const TAG_LOOKAHEAD: u32 = 8;
-
-/// A session matched by an inbound detection tag: enough to open the record and
-/// advance the ratchet.
+/// A session matched by a detection tag.
 #[derive(Debug, Clone)]
 pub struct SessionMatch {
     pub session_id: i64,
     pub identity_id: i64,
     pub conv_id: String,
     pub peer_xid: Option<String>,
-    /// Peer device identity key, hex-encoded. This lets the caller reject a
-    /// specifically revoked device while leaving sibling-device sessions live.
+    /// The peer device's identity key, hex.
     pub peer_ik: String,
-    /// Linked-identity address that published this device key, when present in
-    /// the authenticated bundle. Needed to recognize device revocation after
-    /// that bundle file has been deleted.
     pub peer_auth: Option<String>,
     pub ratchet: Vec<u8>,
+    /// The receive index the tag belongs to.
     pub n: u32,
 }
 
-/// A decrypted inbound record to commit, with the session/tag updates that MUST
-/// land atomically with it (advance the ratchet, consume the matched tag,
-/// register the next lookahead tags) so a crash can never split them. `subject`
-/// / `body` are opaque payload strings — the app decides what they mean.
-#[derive(Debug, Clone)]
+/// A session a first contact created on this node.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct InboundSession {
+    /// The leg's conversation key: the conversation id, or it with the
+    /// sent-copy prefix.
+    pub conv_id: String,
+    pub peer_xid: Option<String>,
+    pub peer_ik: String,
+    pub peer_auth: Option<String>,
+    pub ratchet: Vec<u8>,
+    pub established_ms: i64,
+    pub recv_tags: Vec<(u32, Vec<u8>)>,
+    pub facts: SessionFacts,
+}
+
+/// Everything to store for one opened slot, in one transaction: the session
+/// change, the thread and message, and the record's processed mark.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct InboundCommit {
-    /// Set only for a positively verified sibling sent-copy slot.
+    /// Set on a copy of this identity's own sent mail: the id of the original.
     pub sent_copy_id: Option<String>,
     pub identity_id: i64,
-    /// Existing matched session. `None` means this is a first-contact opener and
-    /// `new_session` must be inserted in the same transaction as the message.
+    /// The session the slot opened on, or `None` for a first contact.
     pub session_id: Option<i64>,
-    pub new_session: Option<OutboundSession>,
+    /// The session a first contact created.
+    pub new_session: Option<InboundSession>,
     pub conv_id: String,
     pub peer_xid: Option<String>,
     pub sender_xid: Option<String>,
-    /// Full participant list of the thread (JSON-stored; enables reply-all).
     pub members: Vec<String>,
-    /// The client app tag carried inside the sealed body ([`DEFAULT_APP`] when
-    /// the body has none).
-    pub app: String,
     pub subject: String,
     pub body: String,
     pub sent_ms: i64,
     pub received_ms: i64,
     pub epoch: i64,
-    pub sign_h: Vec<u8>,
-    /// New ratchet state to persist for `session_id`.
+    /// The 16-byte key of the record.
+    pub record_id: Vec<u8>,
     pub ratchet_after: Vec<u8>,
-    /// Tag consumed by this record (removed from the expected-tag set).
     pub consumed_tag: Vec<u8>,
-    /// Newly expected `(n, tag)` receive slots to register (deduped).
     pub new_tags: Vec<(u32, Vec<u8>)>,
+    /// Whether this record proves that the peer holds the session and has
+    /// read one of this node's records on it.
+    pub peer_holds_session: bool,
 }
 
-/// Parameters for [`EnvelopeStore::create_session`], grouped so the call stays
-/// under the argument-count limit.
-pub struct NewSession<'a> {
-    pub identity_id: i64,
-    pub conv_id: &'a str,
-    /// Human identity of the peer, for display (may be shared across devices).
-    pub peer_xid: Option<&'a str>,
-    /// The peer DEVICE's identity key (leg key). Distinguishes a peer's multiple
-    /// devices so each gets its own ratchet; must be stable per device and
-    /// non-empty (use the device's `ik`, hex/base64-encoded).
-    pub peer_ik: &'a str,
-    pub peer_auth: Option<&'a str>,
-    pub role: &'a str,
-    pub ratchet: &'a [u8],
-    pub established_ms: i64,
-    pub recv_tags: &'a [(u32, Vec<u8>)],
-}
-
-/// One session mutation produced while sealing an outbound pool record.
-///
-/// The seal path stages these in memory. A consuming store must commit every
-/// mutation together with the exact signed record in [`OutboundCommit`]. This
-/// prevents a crash or failed pool append from advancing a ratchet without
-/// leaving a durable record that can be retried.
+/// One session a send touches: an existing one that advances, or a new one a
+/// first contact begins.
 #[derive(Debug, Clone)]
 pub struct OutboundSession {
-    /// This sealed slot carries an outgoing copy for a linked sibling.
     pub sent_copy: bool,
-    /// Existing session to advance. `None` means this is a new initiator leg.
     pub session_id: Option<i64>,
     pub identity_id: i64,
     pub conv_id: String,
     pub peer_xid: Option<String>,
     pub peer_ik: String,
     pub peer_auth: Option<String>,
-    pub role: String,
-    /// Plaintext session state used to produce `ratchet_after`. Existing legs
-    /// must provide it so the store can compare-and-swap and reject a stale
-    /// concurrent seal. New legs leave it `None`.
+    /// The state the slot was sealed from: the commit refuses when the stored
+    /// session has moved on since.
     pub ratchet_before: Option<Vec<u8>>,
     pub ratchet_after: Vec<u8>,
     pub established_ms: i64,
-    /// Initial receive tags. Present only for a newly-created initiator leg.
     pub recv_tags: Vec<(u32, Vec<u8>)>,
+    /// For a session this send begins.
+    pub facts: Option<SessionFacts>,
+    /// Whether the slot carries the handshake. No later slot of the session
+    /// can open unless this one was received.
+    pub first_contact: bool,
+    /// For a first contact: the `exp` of the bundle it was sealed to. Once
+    /// that week has passed the opener is not published any more.
+    pub opener_exp: Option<i64>,
 }
 
-/// The sender's private-index copy that must land with its first outbound
-/// record. It is never put in the anonymous pool.
+/// The sender's own copy of a message.
 #[derive(Debug, Clone)]
 pub struct OutboundMessage {
-    /// Stable across live and historical delivery to the author's devices.
     pub source_id: Option<String>,
     pub identity_id: i64,
     pub conv_id: String,
@@ -142,12 +121,9 @@ pub struct OutboundMessage {
     pub subject: String,
     pub body: String,
     pub sent_ms: i64,
-    /// The client app the message was sent in (also sealed into the body).
-    pub app: String,
 }
 
-/// Durable RLN allowance allocation for one sealed ciphertext. A retry against
-/// a refreshed membership root reuses this exact unit range.
+/// A range of the rate-limit allowance reserved for one record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RlnReservation {
     pub first_unit: u32,
@@ -155,36 +131,30 @@ pub struct RlnReservation {
     pub root: Option<[u8; 32]>,
 }
 
-/// Anonymous record material retained only in the private transactional outbox.
-/// It permits route migration, stronger PoW, and current-root RLN re-proving
-/// without advancing the pairwise ratchet or changing the ciphertext.
+/// What is needed to give a queued record a new proof of work or a new proof
+/// without sealing it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundRecovery {
     pub author_private_key: String,
     pub rln: Option<RlnReservation>,
 }
 
-/// One atomically-staged outbound record and all private state it advances.
+/// One sealed record and every session change it implies, stored together.
 #[derive(Debug, Clone)]
 pub struct OutboundCommit {
     pub sessions: Vec<OutboundSession>,
     pub record: Value,
     pub shard_path: String,
     pub created_ms: i64,
-    /// Earliest transport attempt. Persisting this with the record preserves
-    /// configured origin and burst jitter across a restart.
     pub next_attempt_ms: i64,
     pub recovery: OutboundRecovery,
     pub sent: Option<OutboundMessage>,
 }
 
-/// A signed record retained in the durable outbox until pool append succeeds.
+/// A queued record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingOutbound {
     pub outbox_id: i64,
-    /// The local identity that sealed this record (0 for rows written before
-    /// the column existed; such a row belongs to whichever identity the node
-    /// held then).
     pub identity_id: i64,
     pub record: Value,
     pub shard_path: String,
@@ -194,57 +164,132 @@ pub struct PendingOutbound {
     pub last_error: Option<String>,
 }
 
-/// A consuming app's private index. Every method is the exact surface the
-/// indexer and send path need — nothing app-specific (threads, search, folders)
-/// belongs here; those stay on the concrete store.
+/// The private file of one channel.
 pub trait EnvelopeStore {
-    /// Whether a pool signature (16-byte prefix) has already been indexed FOR
-    /// `identity_id`. Per-identity because one count-hiding record carries slots
-    /// for several recipients, so it can deliver once per local identity.
-    fn is_processed(&self, sign_h: &[u8], identity_id: i64) -> Result<bool>;
-    /// Record a signature as processed for one identity.
-    fn mark_processed(&self, sign_h: &[u8], identity_id: i64) -> Result<()>;
-    /// Find the session an inbound tag is expected by (Tier-1 O(1) lookup).
+    /// Whether this record was already settled for this identity.
+    fn is_processed(&self, record_id: &[u8], identity_id: i64) -> Result<bool>;
+    fn mark_processed(&self, record_id: &[u8], identity_id: i64) -> Result<()>;
+
+    /// Whether every slot of this record was already probed for a first
+    /// contact to this identity and none opened. The mark is final and names
+    /// no generation.
+    fn no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<bool>;
+    fn mark_no_first_contact(&self, record_id: &[u8], identity_id: i64) -> Result<()>;
+    /// [`Self::mark_no_first_contact`] for many records at once, as
+    /// (record id, identity). A scan rules out nearly every record it reads,
+    /// so a store that can writes them in one transaction.
+    fn mark_no_first_contact_many(&self, marks: &[([u8; 16], i64)]) -> Result<()> {
+        for (record_id, identity_id) in marks {
+            self.mark_no_first_contact(record_id, *identity_id)?;
+        }
+        Ok(())
+    }
+
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>>;
-    /// The raw ratchet blob of a session.
+
+    /// Probe all slots without loading ratchets when the store can check
+    /// membership directly. A record may be settled for only one identity.
+    fn has_unprocessed_tag(&self, record_id: &[u8], tags: &[[u8; 32]]) -> Result<bool> {
+        for tag in tags {
+            if let Some(session) = self.session_for_tag(tag)? {
+                if !self.is_processed(record_id, session.identity_id)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn session_ratchet(&self, session_id: i64) -> Result<Vec<u8>>;
-    /// An existing session id for one leg `(identity, conv, peer_ik)`, if any. A
-    /// conversation has one pairwise session PER peer DEVICE, so the device's
-    /// identity key (not the shared human name) is the leg key.
-    fn session_id_for_leg(
+
+    /// The session of a leg to send on. Only a session whose peer incarnation
+    /// equals `incarnation` (the pinned bundle's) may send. Among those, the
+    /// highest-ranked one the peer holds for certain, or, while there is none,
+    /// the newest one this node began. `None` when no session of the leg may
+    /// send: the next send opens a first contact.
+    fn sending_session(
         &self,
         identity_id: i64,
         conv_id: &str,
         peer_ik: &str,
+        incarnation: &[u8; 8],
     ) -> Result<Option<i64>>;
-    /// Create a session and register its initial expected receive tags atomically.
-    fn create_session(&self, session: NewSession<'_>) -> Result<i64>;
-    /// Persist an advanced ratchet for an existing session (own send path).
-    fn update_session_ratchet(&self, session_id: i64, ratchet: &[u8]) -> Result<()>;
-    /// Atomically advance outbound sessions, insert the optional own-message
-    /// copy, and retain the exact signed record in a durable outbox. Returns
-    /// `(outbox_id, msg_id)`, where `msg_id` is zero when `sent` is `None`.
+
     fn commit_outbound(&self, commit: &OutboundCommit) -> Result<(i64, i64)>;
-    /// Commit a multi-record send as one SQLite transaction. This is required
-    /// when a fixed-slot message spans several records: either every ratchet
-    /// advance and exact record becomes durable, or none of them does.
     fn commit_outbound_batch(&self, commits: &[OutboundCommit]) -> Result<Vec<(i64, i64)>>;
-    /// Commit a decrypted inbound record + its session/tag updates in one tx.
-    /// Returns the new row id, or `None` on an idempotent replay.
+
+    /// Store one opened slot. `None` when the record was already processed
+    /// for this identity.
     fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>>;
-    /// Record an OWN sent item (no pool signature; never posted encrypted-to-self).
-    #[allow(clippy::too_many_arguments)]
-    fn insert_sent(
+
+    /// Store the opened material and its processed witness together. A separate
+    /// ledger holds the claim which protects the opener against replay.
+    fn stage_pending<L: OpenerLedger + ?Sized>(
         &self,
-        identity_id: i64,
-        conv_id: &str,
-        peer_xid: Option<&str>,
-        members: &[String],
-        sender_xid: &str,
-        subject: &str,
-        body: &str,
-        sent_ms: i64,
-    ) -> Result<i64>;
-    /// Total unread count for an identity (drives new-item events).
+        ledger: &L,
+        tag: &[u8; 32],
+        commit: &InboundCommit,
+    ) -> Result<()>
+    where
+        Self: Sized;
+    fn pending_opener_tags(&self, now_ms: i64) -> Result<Vec<[u8; 32]>>;
+    fn pending_opener(&self, tag: &[u8; 32]) -> Result<Option<InboundCommit>>;
+    /// Promote this exact row or discard it, keeping its processed mark.
+    fn settle_pending(&self, tag: &[u8; 32], commit: Option<&InboundCommit>)
+        -> Result<Option<i64>>;
+
     fn unread_count(&self, identity_id: i64) -> Result<i64>;
+}
+
+/// The result of claiming a thread opener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenerClaim {
+    /// The tag was not in the set. It is now, as claimed.
+    Claimed,
+    /// The opener was accepted before: deliver nothing, mark the record
+    /// processed.
+    Done,
+    /// Another pass claimed it and has not finished: leave the record for a
+    /// later pass, with no mark.
+    Pending,
+}
+
+/// Result of reserving a pending opener for eviction from its channel file.
+pub enum PendingEviction {
+    /// The opener was done and is now claimed. Its generation still exists.
+    Reclaimed,
+    /// Another operation already owns the claim.
+    Busy,
+    /// The generation and its consumed row were deleted.
+    GenerationGone,
+}
+
+/// The consumed-opener set, which makes every thread opener single use. It
+/// lives beside the prekey generations, outside any channel's file, so that
+/// losing a channel file never lets an opener be accepted twice.
+///
+/// Accepting an opener is three steps over two files: [`claim`], then the
+/// channel file's commit (whose processed mark is the witness that it
+/// happened), then [`finish`].
+///
+/// [`claim`]: OpenerLedger::claim
+/// [`finish`]: OpenerLedger::finish
+pub trait OpenerLedger {
+    fn claim(
+        &self,
+        tag: &[u8; 32],
+        identity_id: i64,
+        pk_idx: u32,
+        channel: &str,
+        record_id: &[u8; 16],
+    ) -> Result<OpenerClaim>;
+
+    /// The session is stored.
+    fn finish(&self, tag: &[u8; 32]) -> Result<()>;
+
+    fn reclaim_for_eviction(&self, tag: &[u8; 32]) -> Result<PendingEviction>;
+
+    /// The session was not stored: free the claim, so that the opener can be
+    /// accepted on a later pass.
+    fn release(&self, tag: &[u8; 32]) -> Result<()>;
 }

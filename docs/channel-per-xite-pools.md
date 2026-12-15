@@ -1,8 +1,11 @@
 # Per-xite channels: every xite owns its pool, xID keeps only identities
 
-Status: design, approved in outline on 2026-12-02, not implemented.
-Basis: code read at `54f612a7`. Nothing in this document has been compiled or
-run; section 13 lists what still has to be confirmed while building.
+Status: design, approved by the owner on 2026-12-14 and built on the branch
+`feat/ecx-upgrade`. The design was written from code read at `54f612a7`,
+before anything was built. Section 15 lists where the build differs from the
+text of sections 1 to 14 and what is not built yet. Where section 15 and an
+earlier section disagree, section 15 describes the node. `channels.md`
+describes the node as it runs.
 
 Section 14 (added 2026-12-03; the owner made its five decisions the same day)
 adds post-quantum protection. It changes the slot width, the bucket ladder and
@@ -1082,7 +1085,10 @@ capacity, but no open-ended wait: when an opener opens but its sender's bundle
 has not synced yet, the node stores the derived session and the message in a
 bounded pending table in that channel's file, through the same three steps as
 an accepted opener (14.7), and is done with the prekey; the row is completed
-when the bundle arrives, in one transaction in that file.
+when the bundle arrives, in one transaction in that file. Each channel keeps up
+to 256 pending openers and 16 MiB of stored opener material. A row expires 30
+days after it was stored in the pending table. When either capacity limit is reached,
+the node makes room as described in 14.7.
 
 A device that was offline publishes a new generation first, then catches up on
 the pool, then deletes. Every limit here runs only while the node runs. A
@@ -1430,6 +1436,10 @@ Kemeleon decode and no decapsulation.
 
 ### 14.8 Migration and cleanup
 
+The original design below proposed one last scan of the old pool. The owner
+accepted the automatic 30-day retention policy in [section 15.1](#151-built-differently)
+instead. See [the upgrade instructions](channels.md#upgrading-from-a-release-with-one-shared-file).
+
 The trigger is what is on disk, not which version starts. The cutover keeps
 one durable progress value in `identity.db`, which it creates first. The value
 names the step to run next: `pass`, `migrate`, `cleanup`, `keys`, or `done`
@@ -1549,8 +1559,11 @@ Made by the owner on 2026-12-07:
 - **The desktop limit of the scan gate is 6 minutes** (14.7).
 - **The Mail address seam stays honoured by every build** (WP3), with its
   warning in the log.
-- **The phone test** is run by the owner on another machine before pull
-  request 833 merges. The phone limits stay open until then.
+- **The phone test** is run by the owner on another machine. The phone limits
+  stay open until then.
+
+On 2026-12-14 the owner accepted the 30-day retention behavior in 15.1 in
+place of the last pass proposed in 14.8.
 
 Carrying out P1 to P5 and the corrections needed choices the owner has not seen
 yet:
@@ -1560,8 +1573,6 @@ yet:
   stay offline longer before it is skipped.
 - Mail to a name whose devices are all expired waits on the sender's device
   (`waiting_bundle`) instead of being refused.
-- The old receive path stays in the binary for one release, for the last pass
-  in 14.8.
 - The 24 hours of running time after which an unanswered deletion pass or a
   returning device's catch-up is given up (14.6).
 - The scan gate (14.7) on the phone: which phone, and the limits (proposed:
@@ -1687,3 +1698,129 @@ should carry.
 - For the owner to decide: an outside review of the composed handshake
   (Elligator2 tag, masked Kemeleon cell, hybrid key schedule) before goal 2 in
   14.2 is described to users as a property and not as an aim.
+
+## 15. What the build does differently, and what it leaves out
+
+Written on 2026-12-14 from the code. Each item names the section it changes.
+
+### 15.1 Built differently
+
+- **One channel xite (6.2, 6.3, 6.7, 9).** This release has one channel xite,
+  Epix Mail, named by its address. A page of Epix Mail, a session with
+  `ADMIN`, and the operator's socket may call `channel*`. No other xite may.
+  There is no registry of channel xites, no `CHANNELS` grant (one that an
+  earlier release stored gives nothing, and none can be granted), and no
+  channel for a clone of Mail. `channelEvent` goes to Mail's pages only. A
+  page's `app` or `channel` parameter is ignored. No wire or file format
+  depends on this, so the registry can be added later.
+- **Floors (4).** `pow_bits` of 16 or more, record sizes from 20480, 40960
+  and 131072 only, and `fanout * max_shard_bytes` of at most 256 MiB a week.
+  The floors also apply to the old record class, so the old mail pool in the
+  xID xite is inert on a new node from its first start. A pool below the
+  floors is treated like a retired one: it has no rule on the node.
+- **Old pool retention (11, 14.8 step 1).** The owner accepted this behavior
+  on 2026-12-14. At the upgrade the old private file is copied to
+  `private/channels.db.pre-split` and the old pool folder is moved to
+  `private/channels/old-pool/`. The node removes both on the first start
+  after 30 days.
+  Mail that was in the inbox is kept. Mail that sat unopened in the old pool
+  when the node was upgraded is not shown. The prompt that tells a later
+  release to "install the cutover release first" is not built, because there
+  is no last pass to miss.
+- **Outbox states (6.6).** `outbound` rows are only ever queued. A row that
+  fails is deleted, and the message it carried gets an `unsent` mark for each
+  name it did not reach. A message that waits for a name's keys has a row in
+  a `waiting` table and no outbox row. `outbox.failed` and
+  `outbox.waiting_bundle` in `channelSessionInfo` count messages with such a
+  mark; `outbox.queued` counts records. `parked` is not built and is always 0:
+  Mail is the only channel and it cannot be removed while the node runs it.
+- **Waiting messages (6.6).** A directory bundle arriving wakes the checks
+  for incoming and outgoing messages. The node groups notifications over
+  one second, waits at least 15 seconds between these checks during a busy
+  sync and also checks once a minute. A wait for a recipient's keys
+  has no time limit. A name that is revoked or has no bundle left keeps
+  the message waiting until the user stops the wait. A message that is
+  sent later keeps its first time and its source id. The sender's other
+  devices get it through the sent history, never through a slot of the later
+  record.
+- **Identity rows (8).** `identity.db` gives each identity its number and
+  holds its setup state and stored bundle. Each channel file has a mirror row
+  (number, name, linked address, enabled), so the integer keys in the channel
+  file stay.
+- **Two test seams (6.2).** `EPIX_LAB_MAIL_XITE` and `EPIX_LAB_DIRECTORY_XITE`
+  name another xite as Epix Mail or as the directory, for sealed test
+  networks. Each is read once at start, logged as a warning, and refused when
+  it is not a xite address. Neither moves trust: bundles are trusted through
+  the chain.
+- **The pass before a prekey generation is deleted (14.6).** The pass is a
+  full fetch of the pool's history answered by any peer, followed by a full
+  local scan. It does not yet tell "not found" apart from "busy" for each
+  shard path. A generation can therefore go 2 weeks after its `exp` although
+  one path was never really answered.
+- **Refreshing a name's folder before signing (14.6).** The node asks for an
+  update of the directory xite and waits one pass, at most 1 hour. It does not
+  compare file by file with peers. Two devices of one name that sign in the
+  same second can each miss the other's bundle. Each then signs again, up to
+  3 times, when it sees that a sibling's bundle in its copy is one no sender
+  can use. The first repair is scheduled 15 to 30 seconds after detection.
+  Each device wakes at its own randomized deadline, with longer waits
+  between subsequent attempts.
+
+- **Retention (7).** The floor is applied where a rule is loaded: the rule's
+  first week is raised to the later of the owner's floor and the user's, so
+  every path that reads the first week from the rule honours it. The table of
+  five paths in section 7 is met by that one change. The prune removes whole
+  week folders at the start of every sweep, with or without peers. The rule
+  cache is emptied when the week changes.
+- **Backups (10, 14.6, 14.8).** The xites component leaves out the pool
+  folders a xite's root declares, read from the file on disk. A restore does
+  not filter pool data out of an older archive; the node removes it when it
+  starts.
+
+- **The scan (14.7).** A pass over a shard's records has rounds of two steps.
+  Each record's eight tags are checked together in one indexed query.
+  Unrelated records are ruled out without the send lock and their marks
+  are written in one transaction. Then the lock is taken,
+  and the records that may hold something are opened and stored. A stored
+  message can move a session on, so the round repeats until one stores
+  nothing. A record that opened is therefore opened twice, once in each step.
+  The identities are read again for every shard file, after the file, so that
+  a mark is never written for a generation made while a long scan runs. The
+  bundles of the directory are read once for a whole pass over the pool. The
+  [scan benchmark](scan-benchmark.md#measured) runs this pass. The desktop
+  limit is 6 minutes for 100,000 records on one core.
+
+- **A lost channel file (14.7).** `identity.db` is told of a channel file
+  before the file is created, in one transaction: the entry in the list of
+  files, and for a second file of one channel the new `inst` of every identity
+  that has one, its setup state set back so that the setup worker publishes,
+  and every `claimed` row of the channel set to `done`. The publish then makes
+  the new generation, because the signed payload changed. A crash between
+  that transaction and the creation of the file is seen as one more lost file
+  on the next start, which changes `inst` once more and costs nothing else.
+- **The check of `claimed` rows (14.7).** It runs when the node opens a
+  channel file that existed, before the first scan. It does not queue a rescan
+  of its own: the scan of the whole pool that every start makes reads the
+  released openers.
+- **Revoked devices (8).** Both files hold them. The node still writes a
+  revocation it learns into the channel file first. Each time a channel file
+  is opened, what it holds is copied to `identity.db` and what `identity.db`
+  holds is copied to it, so a new file starts with every revocation on record
+  as of the last start. A revocation learned after the last start and lost
+  with the file is learned again from the chain.
+- **`unclaimed.db` and a refused pool (8, 6.7).** The node's Config page shows
+  both in the Channels column of each identity: why the channel's pool is
+  below the floors, and how many conversations of other apps were set aside,
+  with a button that deletes them. `channelUnclaimed` and
+  `channelUnclaimedDelete` give the same to the operator and to a xite with
+  ADMIN. The dashboard xite itself has no view of either.
+- **Late bundles (14.6).** The channel file keeps a first message and its
+  session private while the sender's directory bundle is missing. Once a
+  verified bundle matches, the node can show the message even after the
+  source shard or original prekey has gone. The session keeps the peer
+  incarnation from the original handshake.
+
+### 15.2 Deferred work
+
+The backup component for the inbox is left for later by 14.9 and is not part
+of this release.

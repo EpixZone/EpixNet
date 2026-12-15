@@ -1,31 +1,55 @@
-//! The trial-decrypt receive path and the seal-and-post send path.
+//! The receive path: try one inbound pool record against every local
+//! identity, and store what opens.
 //!
-//! [`process_record`] is what the background indexer runs for every inbound pool
-//! record: a two-tier match (O(1) detection-tag lookup for established sessions;
-//! a cheap first-contact probe per identity otherwise), and on a hit it commits
-//! the decrypted message + session/tag advance atomically into the private
-//! index. [`send_message`] does the reverse: seal onto a session, build a valid
-//! `epix-pool-1` record under a fresh throwaway author (PoW + sign), and write
-//! the sender's OWN copy straight to the private index (never posted encrypted-
-//! to-self). Neither ever exposes key material.
+//! A record carries [`crate::multislot::SLOTS`] slots. Each is tried in two
+//! tiers:
+//!
+//! 1. **Sessions.** A slot whose detection tag is one this node expects opens
+//!    on that session. This is a hash lookup per slot.
+//! 2. **First contact.** For an identity that got nothing in tier 1, every
+//!    slot is tried as a thread opener with each prekey generation that covers
+//!    the record's week. There is no cheap pre-check: a test that worked
+//!    without the post-quantum secret would work for an attacker too. So the
+//!    result is remembered: a record whose slots were all tried and did not
+//!    open gets a "no first contact for me" mark and is never probed again.
+//!
+//! A thread opener is single use. Before its session is stored it is claimed
+//! in the consumed-opener set ([`OpenerLedger`]), which lives outside the
+//! channel's file, so that an opener can never create two sessions, whatever
+//! happens to that file.
 
-use crate::engine::{Engine, EngineError, IdentitySecret};
-use crate::store::{EnvelopeStore, InboundCommit};
+use crate::engine::{Engine, EngineError, FirstContactScan, HeldPrekey, IdentitySecret};
+use crate::multislot::{BodyPlain, SlotPayload, Unpacked};
+use crate::store::{
+    EnvelopeStore, InboundCommit, InboundSession, OpenerClaim, OpenerLedger, SessionMatch,
+};
 use base64::Engine as _;
-use epix_content::pool::PoolRule;
+use epix_content::pool;
 use epix_core::{Error, Result};
 use serde_json::Value;
 
-/// The outcome of trial-processing one pool record.
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// A generation is tried on a record only when the record's week lies in the
+/// 18 weeks up to and including the generation's `exp`: a sender refuses a
+/// bundle whose `exp` is more than 17 weeks ahead and never opens after it.
+pub const GENERATION_SPAN_WEEKS: i64 = 17;
+
+/// An opener whose handshake time is further than this past the end of its
+/// record's day is rejected.
+const MAX_HS_AHEAD_MS: i64 = 2 * MS_PER_DAY;
+
+/// The outcome of trying one record for one identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessOutcome {
-    /// A same-name sent-copy slot awaits its published bundles or positive finality.
+    /// A sent-copy slot from a sibling whose chain status is not known yet.
+    /// It is left for a retry.
     DeferredSentCopy,
-    /// The record's signature was already indexed (idempotent replay / rescan).
+    /// The record was settled for this identity before.
     AlreadyProcessed,
-    /// Malformed, or not addressed to any local identity.
+    /// Nothing in the record is for a local identity.
     NoMatch,
-    /// A message was decrypted and indexed.
+    /// A message was stored.
     Indexed {
         msg_id: i64,
         identity_id: i64,
@@ -33,30 +57,20 @@ pub enum ProcessOutcome {
         sender_xid: Option<String>,
         subject: String,
         snippet: String,
-        /// The client app the message belongs to (`mail` unless the body says otherwise).
-        app: String,
         unread: i64,
         first_contact: bool,
-        /// A previously authored message indexed on another linked device.
         sent_copy: bool,
-        /// Outstanding skipped messages after this open (a delivery-gap hint).
         pending: u32,
     },
 }
 
-/// The result of sealing and posting an outbound message.
+/// A stored record and where it goes.
 #[derive(Debug, Clone)]
 pub struct SendResult {
-    /// The `epix-pool-1` record to append to the pool + flood to peers.
     pub record: Value,
-    /// The inner path of the shard the record belongs in.
     pub shard_path: String,
-    /// The day epoch the record was stamped with.
     pub epoch: i64,
-    /// The row id of the sender's own copy in the private index.
     pub msg_id: i64,
-    /// Durable outbox row containing `record`. The transport removes it only
-    /// after the pool append succeeds.
     pub outbox_id: i64,
 }
 
@@ -68,532 +82,318 @@ fn b64d(s: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
 
-/// 16-byte blake3 prefix of a pool signature — the `processed` / `sign_h` key.
-fn sign_h(sign: &str) -> Vec<u8> {
-    blake3::hash(sign.as_bytes()).as_bytes()[..16].to_vec()
+/// The 16-byte key of a record in the private index.
+pub fn record_id(sign: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&blake3::hash(sign.as_bytes()).as_bytes()[..16]);
+    id
 }
 
 pub(crate) fn to_tag_vecs(tags: &[(u32, [u8; 32])]) -> Vec<(u32, Vec<u8>)> {
     tags.iter().map(|(n, t)| (*n, t.to_vec())).collect()
 }
 
-/// Seal `subject`/`body` to a SINGLE `peer_bundle` on conversation `conv_id`.
-/// A thin convenience wrapper over [`crate::multislot::send_multi`] with one
-/// destination — it produces a normal fixed-width multi-slot record (one real
-/// slot + dummies), so the receiver's [`process_record`] reads it unchanged.
-/// Real sends fan out via `send_multi` directly (all a recipient's devices, all
-/// recipients) so the record count never leaks the destination count.
-#[allow(clippy::too_many_arguments)]
-pub fn send_message<E: Engine + ?Sized, S: EnvelopeStore>(
-    store: &S,
-    engine: &E,
-    identity_id: i64,
-    id_secret: &IdentitySecret,
-    my_xid: &str,
-    members: &[String],
-    peer_bundle: &Value,
-    conv_id: [u8; 16],
-    subject: &str,
-    body: &str,
-    now_ms: i64,
-    rule: &PoolRule,
-    record_own: bool,
-) -> Result<SendResult> {
-    let dests = [crate::multislot::Dest { bundle: peer_bundle.clone() }];
-    crate::multislot::send_multi(
-        store, engine, identity_id, id_secret, my_xid, members, &dests, conv_id, subject, body,
-        now_ms, rule, record_own,
-    )
+/// One prekey generation a local identity holds, as the scan sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Generation {
+    pub pk_idx: u32,
+    /// The last week in which a sender may open a thread with it.
+    pub exp_week: i64,
 }
 
-/// Trial-process one inbound pool record against every local identity.
+impl Generation {
+    /// Whether an honest opener in a record of `week` can be sealed to this
+    /// generation.
+    pub fn covers(&self, week: i64) -> bool {
+        week <= self.exp_week && self.exp_week - week <= GENERATION_SPAN_WEEKS
+    }
+}
+
+/// A local identity the indexer tries records against.
+pub struct LocalIdentity {
+    pub identity_id: i64,
+    pub secret: IdentitySecret,
+    pub xid: String,
+    /// The generations it holds.
+    pub generations: Vec<Generation>,
+    /// Its identity key and those generations, kept ready.
+    pub scan: Box<dyn FirstContactScan>,
+}
+
+impl LocalIdentity {
+    /// Prepare an identity for scanning. `prekeys` are the generations it
+    /// holds, each with its `exp` week.
+    pub fn new<E: Engine + ?Sized>(
+        engine: &E,
+        identity_id: i64,
+        secret: IdentitySecret,
+        xid: &str,
+        prekeys: &[(HeldPrekey, i64)],
+    ) -> Self {
+        let held: Vec<HeldPrekey> = prekeys.iter().map(|(held, _)| held.clone()).collect();
+        LocalIdentity {
+            identity_id,
+            scan: engine.first_contact_scan(&secret, &held),
+            secret,
+            xid: xid.to_string(),
+            generations: prekeys
+                .iter()
+                .map(|(held, exp_week)| Generation {
+                    pk_idx: held.pk_idx,
+                    exp_week: *exp_week,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What the receive path needs to know about the world outside the record.
+pub struct ProcessContext<'a, R, A> {
+    /// The channel address of the pool the record arrived in.
+    pub channel: &'a str,
+    pub now_ms: i64,
+    /// Every verified bundle currently published for a name, one per device.
+    /// An empty list means none has synced yet. A first contact is trusted
+    /// only when the sender's transcript-bound identity key is the key of one
+    /// of them.
+    pub resolve_bundle: R,
+    /// The current status of a peer device (name, identity key in hex):
+    /// confirmed active (`Some(true)`), blocked (`Some(false)`), or unknown.
+    /// A block can come from a partial directory or chain snapshot.
+    pub peer_active: A,
+}
+
+struct Record<'a> {
+    unpacked: &'a Unpacked,
+    id: [u8; 16],
+    epoch: i64,
+}
+
+/// The slots, the index key and the day of a pool record. `None` for a record
+/// whose `ct` is not a well-formed set of slots: it is nobody's, and it gets
+/// no mark, because a truncated copy may be replaced by a whole one.
+fn record_parts(record: &Value) -> Option<(Unpacked, [u8; 16], i64)> {
+    let sign = record.get("sign")?.as_str()?;
+    let ct = record.get("ct").and_then(|v| v.as_str()).and_then(b64d)?;
+    let unpacked = crate::multislot::unpack_ct(&ct)?;
+    let epoch = record.get("epoch").and_then(|v| v.as_i64()).unwrap_or(0);
+    Some((unpacked, record_id(sign), epoch))
+}
+
+/// The generations of an identity that an honest opener in a record of `week`
+/// can be sealed to.
+fn covering(identity: &LocalIdentity, week: i64) -> Vec<u32> {
+    identity
+        .generations
+        .iter()
+        .filter(|g| g.covers(week))
+        .map(|g| g.pk_idx)
+        .collect()
+}
+
+/// Whether a record may hold something for a local identity. A scan asks
+/// this first, without the lock that sending waits on, and gives only the
+/// records it says yes to to [`process_record`].
 ///
-/// `identities` is `(identity_id, secret, my_xid)`. The record is assumed to
-/// have already passed [`pool::verify_pool_record`] at the node's ingest seam;
-/// this only decrypts and indexes.
-/// `resolve_bundle(xid)` returns ALL currently-published key bundles for `xid`
-/// — one per active linked identity/device the node has synced (the node reads
-/// every `data/users/<xid>/data*.json`). An empty vec means none are available
-/// yet. It is the sealed-sender anti-spoof oracle: a first-contact message is
-/// trusted iff the record's transcript-bound `ik_a` equals the identity key of
-/// ONE of the claimed sender's published bundles (any of their devices).
-pub fn process_record<E, S, R>(
+/// It reads keys and marks and never changes a session. A record whose slots
+/// were all tried as a thread opener and did not open gets the "no first
+/// contact for me" mark here, as in [`process_record`]. A yes settles
+/// nothing: the pass that holds the lock opens the record again and decides.
+///
+/// `identities` must have been read after the record was. A generation made
+/// later cannot have sealed a record that was already there, so the mark
+/// stays true whatever is published afterwards.
+pub fn probe_record<S: EnvelopeStore>(
     store: &S,
-    engine: &E,
-    identities: &[(i64, IdentitySecret, String)],
+    identities: &[LocalIdentity],
     record: &Value,
-    now_ms: i64,
-    resolve_bundle: R,
-) -> Result<Vec<ProcessOutcome>>
-where
-    E: Engine + ?Sized,
-    S: EnvelopeStore,
-    R: Fn(&str) -> Vec<Value>,
-{
-    process_record_with_peer_status(
-        store,
-        engine,
-        identities,
-        record,
-        now_ms,
-        resolve_bundle,
-        |_, _| None,
-    )
+    channel: &str,
+) -> Result<bool> {
+    let mut marks = Vec::new();
+    let mine = probe_into(store, identities, record, channel, &mut marks)?;
+    store.mark_no_first_contact_many(&marks)?;
+    Ok(mine)
 }
 
-/// [`process_record`] with a caller-supplied current peer-device status gate.
-/// `Some(false)` means chain data definitely revoked that name or device, and
-/// the matching record is discarded without advancing its ratchet. `None`
-/// preserves established-session delivery during a chain outage or incomplete
-/// bundle sync.
-#[allow(clippy::too_many_arguments)]
-pub fn process_record_with_peer_status<E, S, R, A>(
+/// [`probe_record`] that does not write its marks: it adds them to `marks`,
+/// as (record id, identity), for the caller to write together.
+fn probe_into<S: EnvelopeStore>(
     store: &S,
-    engine: &E,
-    identities: &[(i64, IdentitySecret, String)],
+    identities: &[LocalIdentity],
     record: &Value,
-    now_ms: i64,
-    resolve_bundle: R,
-    peer_active: A,
+    channel: &str,
+    marks: &mut Vec<([u8; 16], i64)>,
+) -> Result<bool> {
+    let Some((unpacked, id, epoch)) = record_parts(record) else {
+        return Ok(false);
+    };
+    // A tag of a held session, for an identity the record is not settled for.
+    if store.has_unprocessed_tag(&id, &unpacked.tags)? {
+        return Ok(true);
+    }
+    let week = pool::week_of(epoch);
+    for identity in identities {
+        let identity_id = identity.identity_id;
+        if store.is_processed(&id, identity_id)? || store.no_first_contact(&id, identity_id)? {
+            continue;
+        }
+        let generations = covering(identity, week);
+        let opens = !generations.is_empty()
+            && unpacked
+                .tags
+                .iter()
+                .zip(&unpacked.slots)
+                .any(|(tag, slot)| identity.scan.open(channel, tag, slot, &generations).is_some());
+        if opens {
+            return Ok(true);
+        }
+        marks.push((id, identity_id));
+    }
+    Ok(false)
+}
+
+/// Try one inbound pool record against every local identity. The record has
+/// already passed `pool::verify_pool_record` at the node's ingest seam; this
+/// only opens and stores.
+///
+/// One record can carry slots for several local identities, so the result has
+/// one outcome per identity that got something. An empty result means nothing
+/// was delivered.
+pub fn process_record<E, S, L, R, A>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identities: &[LocalIdentity],
+    record: &Value,
+    ctx: &ProcessContext<'_, R, A>,
 ) -> Result<Vec<ProcessOutcome>>
 where
     E: Engine + ?Sized,
     S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
     R: Fn(&str) -> Vec<Value>,
     A: Fn(&str, &str) -> Option<bool>,
 {
-    let Some(sign) = record.get("sign").and_then(|v| v.as_str()) else {
+    let Some((unpacked, id, epoch)) = record_parts(record) else {
         return Ok(Vec::new());
     };
-    let h = sign_h(sign);
+    let rec = Record {
+        unpacked: &unpacked,
+        id,
+        epoch,
+    };
 
-    // The record's public `tag` is a random routing value; the real detection
-    // tags live inside the multi-slot `ct` (see `multislot`). Unpack it into
-    // SLOTS (tag, keyslot) pairs plus the one shared body. A record that isn't a
-    // well-formed multi-slot ct (foreign/truncated) is never ours — return nothing
-    // WITHOUT marking processed (a truncated sync may complete later).
-    let Some(ct_vec) = record.get("ct").and_then(|v| v.as_str()).and_then(b64d) else {
-        return Ok(Vec::new());
-    };
-    let Some(unpacked) = crate::multislot::unpack_ct(&ct_vec) else {
-        return Ok(Vec::new());
-    };
-    let epoch = record.get("epoch").and_then(|v| v.as_i64()).unwrap_or(0);
-
-    // A single count-hiding record can carry slots for SEVERAL local identities, so
-    // a node hosting more than one channel identity delivers one message to EACH.
-    // Idempotency and "processed" are keyed per identity, so an undelivered slot for
-    // one identity is re-checked independently of another's delivered slot in the
-    // same record. The two tiers are factored out to keep this dispatch readable;
-    // `delivered` guards against a second slot re-delivering to an already-served
-    // identity.
     let mut outcomes = Vec::new();
     let mut delivered: std::collections::HashSet<i64> = std::collections::HashSet::new();
-
-    scan_established(
+    scan_sessions(
         store,
         engine,
-        &unpacked,
-        &h,
-        epoch,
-        now_ms,
         identities,
-        &peer_active,
+        &rec,
+        ctx,
         &mut outcomes,
         &mut delivered,
     )?;
-    scan_first_contact(
-        store, engine, identities, &unpacked, &h, epoch, now_ms, &resolve_bundle, &peer_active, &mut outcomes,
-        &mut delivered,
-    )?;
-
-    // Empty = nothing delivered; the record is left unprocessed so a session or
-    // bundle that syncs later makes it matchable on the next rescan.
+    for identity in identities {
+        if delivered.contains(&identity.identity_id) {
+            continue;
+        }
+        if let Some(outcome) = scan_first_contact(store, ledger, engine, identity, &rec, ctx)? {
+            outcomes.push(outcome);
+        }
+    }
     Ok(outcomes)
 }
 
-/// Tier 1 — established sessions. Each detection tag that matches a session opens
-/// that session's keyslot; O(SLOTS) hashset lookups. A `None` open means the tag
-/// matched but the ratchet couldn't open it (e.g. a dummy tag collision) — the
-/// identity is left undelivered so Tier-2 can still probe it.
-#[allow(clippy::too_many_arguments)]
-fn scan_established<E: Engine + ?Sized, S: EnvelopeStore, A>(
+/// [`process_record`] for a caller that expects at most one local identity to
+/// get something: the first outcome, or [`ProcessOutcome::NoMatch`].
+pub fn process_record_one<E, S, L, R, A>(
     store: &S,
+    ledger: &L,
     engine: &E,
-    unpacked: &crate::multislot::Unpacked,
-    h: &[u8],
-    epoch: i64,
-    now_ms: i64,
-    identities: &[(i64, IdentitySecret, String)],
-    peer_active: &A,
-    outcomes: &mut Vec<ProcessOutcome>,
-    delivered: &mut std::collections::HashSet<i64>,
-) -> Result<()>
-where
-    A: Fn(&str, &str) -> Option<bool>,
-{
-    for (j, tag) in unpacked.tags.iter().enumerate() {
-        let tag_vec = tag.to_vec();
-        let Some(sm) = store.session_for_tag(&tag_vec)? else { continue };
-        if delivered.contains(&sm.identity_id) || store.is_processed(h, sm.identity_id)? {
-            continue;
-        }
-        let status = sm.peer_xid.as_deref().and_then(|xid| peer_active(xid, &sm.peer_ik));
-        if status == Some(false) {
-            // This hidden expected tag proves the record targets the revoked
-            // session. Drop it permanently without consuming or advancing the
-            // ratchet. Indeterminate status never reaches this branch.
-            store.mark_processed(h, sm.identity_id)?;
-            delivered.insert(sm.identity_id);
-            continue;
-        }
-        let sibling_status = || {
-            let Some((_, secret, xid)) = identities.iter().find(|(id, _, _)| *id == sm.identity_id) else {
-                return Some(false);
-            };
-            if sm.peer_xid.as_ref() != Some(xid) {
-                return Some(false);
-            }
-            linked_device_status(engine, secret, xid, status, peer_active)
-        };
-        if let Some(out) = open_established(
-            store, engine, &sm, tag, &tag_vec, &unpacked.keyslots[j], &unpacked.body_ct, h, epoch,
-            now_ms, sibling_status,
-        )? {
-            if out != ProcessOutcome::DeferredSentCopy {
-                delivered.insert(sm.identity_id);
-            }
-            outcomes.push(out);
-        }
-    }
-    Ok(())
-}
-
-/// Tier 2 — first contact. For each identity not already delivered/processed,
-/// probe each slot. A dummy slot's random keyslot fails `open_first` and is
-/// skipped cheaply; the anti-spoof defers by returning `None`, which lets the scan
-/// continue to other slots rather than aborting the record.
-#[allow(clippy::too_many_arguments)]
-fn scan_first_contact<E, S, R, A>(
-    store: &S,
-    engine: &E,
-    identities: &[(i64, IdentitySecret, String)],
-    unpacked: &crate::multislot::Unpacked,
-    h: &[u8],
-    epoch: i64,
-    now_ms: i64,
-    resolve_bundle: &R,
-    peer_active: &A,
-    outcomes: &mut Vec<ProcessOutcome>,
-    delivered: &mut std::collections::HashSet<i64>,
-) -> Result<()>
-where
-    E: Engine + ?Sized,
-    S: EnvelopeStore,
-    R: Fn(&str) -> Vec<Value>,
-    A: Fn(&str, &str) -> Option<bool>,
-{
-    for (identity_id, secret, my_xid) in identities {
-        if delivered.contains(identity_id) || store.is_processed(h, *identity_id)? {
-            continue;
-        }
-        for (j, tag) in unpacked.tags.iter().enumerate() {
-            if let Some(out) = open_first_contact(
-                store, engine, *identity_id, secret, tag, &unpacked.keyslots[j], &unpacked.body_ct,
-                h, epoch, now_ms, resolve_bundle, my_xid, peer_active,
-            )? {
-                if out == ProcessOutcome::DeferredSentCopy {
-                    outcomes.push(out);
-                    continue;
-                }
-                delivered.insert(*identity_id);
-                outcomes.push(out);
-                break; // one slot per identity
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Convenience for callers/tests that expect a record to deliver to at most one
-/// local identity (the single-identity-per-node norm): the first outcome, or
-/// [`ProcessOutcome::NoMatch`] if nothing was delivered.
-#[allow(clippy::too_many_arguments)]
-pub fn process_record_one<E, S, R>(
-    store: &S,
-    engine: &E,
-    identities: &[(i64, IdentitySecret, String)],
+    identities: &[LocalIdentity],
     record: &Value,
-    now_ms: i64,
-    resolve_bundle: R,
+    ctx: &ProcessContext<'_, R, A>,
 ) -> Result<ProcessOutcome>
 where
     E: Engine + ?Sized,
     S: EnvelopeStore,
-    R: Fn(&str) -> Vec<Value>,
-{
-    Ok(process_record(store, engine, identities, record, now_ms, resolve_bundle)?
-        .into_iter()
-        .next()
-        .unwrap_or(ProcessOutcome::NoMatch))
-}
-
-/// Tier-1 established-session open + commit. `Ok(Some(_))` = handled (indexed or
-/// already-processed); `Ok(None)` = the tag matched but the ratchet couldn't open
-/// it, so the caller should fall through to first-contact probing.
-#[allow(clippy::too_many_arguments)]
-fn open_established<E: Engine + ?Sized, S: EnvelopeStore>(
-    store: &S,
-    engine: &E,
-    sm: &crate::store::SessionMatch,
-    tag: &[u8; 32],
-    tag_vec: &[u8],
-    keyslot: &[u8],
-    body_ct: &[u8],
-    h: &[u8],
-    epoch: i64,
-    now_ms: i64,
-    sibling_status: impl FnOnce() -> Option<bool>,
-) -> Result<Option<ProcessOutcome>> {
-    // The keyslot opens to `K_msg ‖ H(body)`; the message itself is the ONE shared
-    // body decrypted under K_msg (bound by the hash, so no substituted body).
-    let Ok(op) = engine.open(&sm.ratchet, sm.n, tag, keyslot) else { return Ok(None) };
-    let Some((bp, sent_copy_id)) = crate::multislot::open_keyslot_body(&op.body, body_ct) else {
-        return Ok(None);
-    };
-    if sent_copy_id.is_some() {
-        match (bp.app.as_str(), sibling_status()) {
-            (crate::store::DEFAULT_APP, Some(true)) => {}
-            (crate::store::DEFAULT_APP, None) => return Ok(Some(ProcessOutcome::DeferredSentCopy)),
-            _ => return Ok(None),
-        }
-    }
-    let sent_copy = sent_copy_id.is_some();
-    let conv_id = match (sent_copy, sm.conv_id.strip_prefix(crate::store::SENT_COPY_IN)) {
-        (true, Some(original)) => original,
-        (false, None) if !sm.conv_id.starts_with(crate::store::SENT_COPY_OUT) => &sm.conv_id,
-        _ => return Ok(None),
-    };
-    // Established sender is the cryptographically-verified session peer. A matched
-    // tag + successful ratchet open prove this record came from that peer, so the
-    // attribution is `sm.peer_xid` — NEVER the attacker-controllable body
-    // `sender_xid`. If the session has no recorded peer name (an edge case), leave
-    // the sender unattributed rather than trust the body.
-    let sender = sm.peer_xid.clone();
-    let commit = InboundCommit {
-        sent_copy_id,
-        identity_id: sm.identity_id,
-        session_id: Some(sm.session_id),
-        new_session: None,
-        conv_id: conv_id.to_string(),
-        peer_xid: sm.peer_xid.clone(),
-        sender_xid: sender.clone(),
-        members: bp.members.clone(),
-        subject: bp.subject.clone(),
-        body: bp.body.clone(),
-        app: bp.app.clone(),
-        sent_ms: bp.sent_ms,
-        received_ms: now_ms,
-        epoch,
-        sign_h: h.to_vec(),
-        ratchet_after: op.session_after.clone(),
-        consumed_tag: tag_vec.to_vec(),
-        new_tags: to_tag_vecs(&op.next_recv_tags),
-    };
-    let Some(msg_id) = store.commit_inbound(&commit)? else {
-        return Ok(Some(ProcessOutcome::AlreadyProcessed));
-    };
-    let unread = store.unread_count(sm.identity_id)?;
-    Ok(Some(ProcessOutcome::Indexed {
-        msg_id,
-        identity_id: sm.identity_id,
-        conv_id: conv_id.to_string(),
-        sender_xid: sender,
-        subject: bp.subject,
-        snippet: snippet_of(&bp.body),
-        app: bp.app,
-        unread,
-        first_contact: false,
-        sent_copy,
-        pending: op.pending,
-    }))
-}
-
-/// Tier-2 first-contact probe + anti-spoof + commit for ONE identity.
-/// `Ok(None)` = not for this identity (try the next); `Ok(Some(_))` = this
-/// identity handled it (indexed, already-processed, or rejected/deferred).
-#[allow(clippy::too_many_arguments)]
-fn open_first_contact<E, S, R, A>(
-    store: &S,
-    engine: &E,
-    identity_id: i64,
-    secret: &IdentitySecret,
-    tag: &[u8; 32],
-    keyslot: &[u8],
-    body_ct: &[u8],
-    h: &[u8],
-    epoch: i64,
-    now_ms: i64,
-    resolve_bundle: &R,
-    my_xid: &str,
-    peer_active: &A,
-) -> Result<Option<ProcessOutcome>>
-where
-    E: Engine + ?Sized,
-    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
     R: Fn(&str) -> Vec<Value>,
     A: Fn(&str, &str) -> Option<bool>,
 {
-    if !engine.first_contact_candidate(secret, tag, keyslot) {
-        return Ok(None);
-    }
-    let Ok(op) = engine.open_first(secret, tag, keyslot) else { return Ok(None) };
-    // The keyslot yields `K_msg ‖ H(body)` + the transcript-bound `ik_a`; the
-    // message (incl. the claimed sender) is the shared body decrypted under K_msg.
-    let Some((bp, sent_copy_id)) = crate::multislot::open_keyslot_body(&op.body, body_ct) else {
-        return Ok(None);
-    };
-
-    // M1 anti-spoof: the body carries an attacker-controlled `sender_xid`, but the
-    // keyslot carries a transcript-bound `ik_a`. Trust the attribution ONLY if the
-    // sender's PUBLISHED bundle proves it owns that identity key. FAIL CLOSED: an
-    // engine that yields no `ik_a` cannot authenticate the sender, so the free-text
-    // `sender_xid` must NOT be trusted — defer exactly like an unverifiable match.
-    let Some(ik_a) = op.ik_a.as_ref() else {
-        return Ok(None);
-    };
-    // Authentic iff the transcript key matches ANY of the sender's published
-    // device bundles (a multi-device sender may seal from any linked key).
-    let peer_ik = hex::encode(ik_a);
-    let sent_copy = sent_copy_id.is_some();
-    if sent_copy {
-        if bp.app != crate::store::DEFAULT_APP || bp.sender_xid != my_xid {
-            return Ok(None);
-        }
-        match linked_device_status(engine, secret, my_xid, peer_active(my_xid, &peer_ik), peer_active) {
-            Some(true) => {}
-            Some(false) => return Ok(None),
-            // Deferral re-arms a full-pool retry until the record is accepted,
-            // so only a sibling that already published this identity key may
-            // earn it (its chain confirmation is what is pending). A key no
-            // published bundle of ours carries is anyone's throwaway key: treat
-            // it like any unverified first contact and leave it unprocessed for
-            // the next ordinary rescan.
-            None if resolve_bundle(my_xid)
-                .iter()
-                .any(|b| engine.sender_ik(b).as_ref() == Some(ik_a)) =>
-            {
-                return Ok(Some(ProcessOutcome::DeferredSentCopy))
-            }
-            None => return Ok(None),
-        }
-    }
-    let bundles = resolve_bundle(&bp.sender_xid);
-    let matched_bundle = bundles
-        .iter()
-        .find(|b| engine.sender_ik(b).as_ref() == Some(ik_a));
-    let Some(matched_bundle) = matched_bundle else {
-        // No matching bundle: either a forgery, or a genuine message from a
-        // device whose bundle this node has not synced YET. We cannot tell the
-        // two apart from the transcript alone, so DEFER by returning `None` (this
-        // slot didn't deliver) — NOT `Some(NoMatch)`, which would abort scanning
-        // the record's OTHER slots. The record is left unprocessed by
-        // process_record if nothing else delivers, so a real message becomes
-        // indexable once that device's bundle syncs, while a forgery is simply
-        // re-probed (a bounded, PoW-gated cost) and never trusted. The IK never
-        // matches for a forgery, so it can never be indexed.
-        return Ok(sent_copy.then_some(ProcessOutcome::DeferredSentCopy));
-    };
-    let peer_auth = matched_bundle.get("auth").and_then(|a| a.as_str());
-
-    // Attribute and persist the authenticated bundle name, not a spelling from
-    // the encrypted body. Production loaders require this field to equal the
-    // canonical cert-gated directory name.
-    let sender = Some(
-        matched_bundle
-            .get("xid")
-            .and_then(Value::as_str)
-            .unwrap_or(&bp.sender_xid)
-            .to_string(),
-    );
-    let conv_hex = hex::encode(op.conv_id);
-    // Leg key: the sender DEVICE's transcript-bound identity key, so two devices
-    // of one human sender get separate ratchets and never collide on the name.
-    if sent_copy && sender.as_deref() != Some(my_xid) {
-        return Ok(None);
-    }
-
-    let session_conv = if sent_copy {
-        format!("{}{conv_hex}", crate::store::SENT_COPY_IN)
-    } else {
-        conv_hex.clone()
-    };
-
-    // Re-wrap dedup: a first-contact-openable record for a conversation leg that
-    // ALREADY has a session is a re-opener — a send retry, or a second opener that
-    // raced the first before this node had the session — NOT a distinct message
-    // (genuine follow-ups arrive as Tier-1, tag-matched records). Creating a second
-    // session here would fork the ratchet and double-index the opener. Drop it
-    // idempotently: mark it processed for this identity so it is not re-probed on
-    // every rescan, and report no new message.
-    if store.session_id_for_leg(identity_id, &session_conv, &peer_ik)?.is_some() {
-        store.mark_processed(h, identity_id)?;
-        return Ok(Some(ProcessOutcome::AlreadyProcessed));
-    }
-
-    let recv = to_tag_vecs(&op.next_recv_tags);
-    let commit = InboundCommit {
-        sent_copy_id,
-        identity_id,
-        session_id: None,
-        new_session: Some(crate::store::OutboundSession {
-            sent_copy,
-            session_id: None,
-            identity_id,
-            conv_id: session_conv,
-            peer_xid: sender.clone(),
-            peer_ik,
-            peer_auth: peer_auth.map(String::from),
-            role: "resp".into(),
-            ratchet_before: None,
-            ratchet_after: op.session_after.clone(),
-            established_ms: now_ms,
-            recv_tags: recv,
-        }),
-        conv_id: conv_hex.clone(),
-        peer_xid: sender.clone(),
-        sender_xid: sender.clone(),
-        members: bp.members.clone(),
-        subject: bp.subject.clone(),
-        body: bp.body.clone(),
-        app: bp.app.clone(),
-        sent_ms: bp.sent_ms,
-        received_ms: now_ms,
-        epoch,
-        sign_h: h.to_vec(),
-        ratchet_after: op.session_after.clone(),
-        consumed_tag: Vec::new(),
-        new_tags: Vec::new(),
-    };
-    let Some(msg_id) = store.commit_inbound(&commit)? else {
-        return Ok(Some(ProcessOutcome::AlreadyProcessed));
-    };
-    let unread = store.unread_count(identity_id)?;
-    Ok(Some(ProcessOutcome::Indexed {
-        msg_id,
-        identity_id,
-        conv_id: conv_hex,
-        sender_xid: sender,
-        subject: bp.subject,
-        snippet: snippet_of(&bp.body),
-        app: bp.app,
-        unread,
-        first_contact: true,
-        sent_copy,
-        pending: op.pending,
-    }))
+    Ok(
+        process_record(store, ledger, engine, identities, record, ctx)?
+            .into_iter()
+            .next()
+            .unwrap_or(ProcessOutcome::NoMatch),
+    )
 }
 
+/// One pass over a batch of records, in rounds of two steps.
+///
+/// First every record is tried as [`probe_record`] tries it, without the lock
+/// that sending waits on. That is where a scan spends its time, and nearly every
+/// record is ruled out there. Then `lock` is taken, and the few records that
+/// may hold something are opened and stored with [`process_record`]. A stored
+/// message can move a session on, so the batch is tried once more (a record
+/// that was ruled out costs a lookup for each tag) until a round stores
+/// nothing. The order of the records does not matter for that reason.
+///
+/// Inbound ratchet steps and the send path read, change and write the same
+/// session state, which is why storing needs the lock and probing does not.
+///
+/// `identities` must have been read after `records` were, as for
+/// [`probe_record`].
+pub fn scan_batch<E, S, L, R, A, G>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identities: &[LocalIdentity],
+    records: &[Value],
+    ctx: &ProcessContext<'_, R, A>,
+    mut lock: impl FnMut() -> G,
+) -> Result<Vec<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let mut outcomes = Vec::new();
+    loop {
+        let mut mine = Vec::new();
+        let mut marks = Vec::new();
+        for record in records {
+            if probe_into(store, identities, record, ctx.channel, &mut marks)? {
+                mine.push(record);
+            }
+        }
+        // One write for the batch, and before the lock: the pass that stores
+        // then finds every identity that was ruled out already marked.
+        store.mark_no_first_contact_many(&marks)?;
+        if mine.is_empty() {
+            return Ok(outcomes);
+        }
+        let before = outcomes.len();
+        {
+            let _held = lock();
+            for record in mine {
+                outcomes.extend(process_record(store, ledger, engine, identities, record, ctx)?);
+            }
+        }
+        let stored = outcomes[before..]
+            .iter()
+            .any(|outcome| matches!(outcome, ProcessOutcome::Indexed { .. }));
+        if !stored {
+            return Ok(outcomes);
+        }
+    }
+}
+
+/// Whether this node's own device and the sibling that sent a copy are both
+/// known to be active devices of `xid`.
 fn linked_device_status<E: Engine + ?Sized>(
     engine: &E,
     secret: &IdentitySecret,
@@ -601,12 +401,11 @@ fn linked_device_status<E: Engine + ?Sized>(
     sender_status: Option<bool>,
     peer_active: &impl Fn(&str, &str) -> Option<bool>,
 ) -> Option<bool> {
-    if !engine.supports_sent_copies() || sender_status == Some(false) {
+    if sender_status == Some(false) {
         return Some(false);
     }
-    let public = engine.publish_bundle(secret, xid);
-    let local_ik = engine.sender_ik(&public)?;
-    match (sender_status, peer_active(xid, &hex::encode(local_ik))) {
+    let local_ik = hex::encode(engine.identity_key(secret));
+    match (sender_status, peer_active(xid, &local_ik)) {
         (_, Some(false)) => Some(false),
         (Some(true), Some(true)) => Some(true),
         _ => None,
@@ -617,12 +416,542 @@ fn snippet_of(body: &str) -> String {
     body.chars().take(120).collect()
 }
 
-/// A fresh random 16-byte conversation id (the private thread key). Uses the
-/// crypt RNG via `new_seed` (a 32-byte hex string).
+/// Open the shared body with what a slot carried.
+fn open_body(
+    payload: &[u8; crate::engine::SLOT_PAYLOAD],
+    body_ct: &[u8],
+) -> Option<(SlotPayload, BodyPlain)> {
+    let slot = SlotPayload::decode(payload)?;
+    let body = crate::multislot::open_shared_body(&slot.k_msg, &slot.body_hash, body_ct)?;
+    Some((slot, body))
+}
+
+/// Tier 1: slots whose tag belongs to a session this node holds.
+fn scan_sessions<E, S, R, A>(
+    store: &S,
+    engine: &E,
+    identities: &[LocalIdentity],
+    rec: &Record<'_>,
+    ctx: &ProcessContext<'_, R, A>,
+    outcomes: &mut Vec<ProcessOutcome>,
+    delivered: &mut std::collections::HashSet<i64>,
+) -> Result<()>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    for (j, tag) in rec.unpacked.tags.iter().enumerate() {
+        let Some(sm) = store.session_for_tag(tag)? else {
+            continue;
+        };
+        if delivered.contains(&sm.identity_id) || store.is_processed(&rec.id, sm.identity_id)? {
+            continue;
+        }
+        let status = sm
+            .peer_xid
+            .as_deref()
+            .and_then(|xid| (ctx.peer_active)(xid, &sm.peer_ik));
+        if status == Some(false) {
+            // The tag proves the record is for a session whose peer device
+            // was revoked. Drop it for good, without advancing the ratchet.
+            store.mark_processed(&rec.id, sm.identity_id)?;
+            delivered.insert(sm.identity_id);
+            continue;
+        }
+        let sibling_status = || {
+            let Some(identity) = identities.iter().find(|i| i.identity_id == sm.identity_id) else {
+                return Some(false);
+            };
+            if sm.peer_xid.as_deref() != Some(identity.xid.as_str()) {
+                return Some(false);
+            }
+            linked_device_status(
+                engine,
+                &identity.secret,
+                &identity.xid,
+                status,
+                &ctx.peer_active,
+            )
+        };
+        if let Some(out) = open_on_session(
+            store,
+            engine,
+            &sm,
+            tag,
+            &rec.unpacked.slots[j],
+            rec,
+            ctx.now_ms,
+            sibling_status,
+        )? {
+            if out != ProcessOutcome::DeferredSentCopy {
+                delivered.insert(sm.identity_id);
+            }
+            outcomes.push(out);
+        }
+    }
+    Ok(())
+}
+
+/// Open one slot on the session its tag matched, and store the result.
+/// `Ok(None)` means the tag matched but the slot did not open (a dummy tag
+/// that collides, or a slot of another kind): the identity is still open for
+/// the first-contact tier.
+#[allow(clippy::too_many_arguments)]
+fn open_on_session<E: Engine + ?Sized, S: EnvelopeStore>(
+    store: &S,
+    engine: &E,
+    sm: &SessionMatch,
+    tag: &[u8; 32],
+    slot: &[u8],
+    rec: &Record<'_>,
+    now_ms: i64,
+    sibling_status: impl FnOnce() -> Option<bool>,
+) -> Result<Option<ProcessOutcome>> {
+    let Ok(opened) = engine.open_slot(&sm.ratchet, sm.n, tag, slot) else {
+        return Ok(None);
+    };
+    let Some((payload, body)) = open_body(&opened.payload, &rec.unpacked.body_ct) else {
+        return Ok(None);
+    };
+    let sent_copy = payload.sent_copy_id.is_some();
+    if sent_copy {
+        match sibling_status() {
+            Some(true) => {}
+            None => return Ok(Some(ProcessOutcome::DeferredSentCopy)),
+            Some(false) => return Ok(None),
+        }
+    }
+    // A sent copy travels on its own leg, and only there.
+    let conv_id = match (
+        sent_copy,
+        sm.conv_id.strip_prefix(crate::store::SENT_COPY_IN),
+    ) {
+        (true, Some(original)) => original,
+        (false, None) if !sm.conv_id.starts_with(crate::store::SENT_COPY_OUT) => &sm.conv_id,
+        _ => return Ok(None),
+    };
+    if conv_id != hex::encode(payload.conv_id) {
+        return Ok(None);
+    }
+    // The sender is the session's peer, which the handshake authenticated,
+    // never the name written in the body.
+    let sender = sm.peer_xid.clone();
+    let commit = InboundCommit {
+        sent_copy_id: payload.sent_copy_id,
+        identity_id: sm.identity_id,
+        session_id: Some(sm.session_id),
+        new_session: None,
+        conv_id: conv_id.to_string(),
+        peer_xid: sm.peer_xid.clone(),
+        sender_xid: sender.clone(),
+        members: body.members,
+        subject: body.subject.clone(),
+        body: body.body.clone(),
+        sent_ms: body.sent_ms,
+        received_ms: now_ms,
+        epoch: rec.epoch,
+        record_id: rec.id.to_vec(),
+        ratchet_after: opened.session_after,
+        consumed_tag: tag.to_vec(),
+        new_tags: to_tag_vecs(&opened.next_recv_tags),
+        peer_holds_session: opened.peer_holds_session,
+    };
+    let Some(msg_id) = store.commit_inbound(&commit)? else {
+        return Ok(Some(ProcessOutcome::AlreadyProcessed));
+    };
+    let unread = store.unread_count(sm.identity_id)?;
+    Ok(Some(ProcessOutcome::Indexed {
+        msg_id,
+        identity_id: sm.identity_id,
+        conv_id: conv_id.to_string(),
+        sender_xid: sender,
+        subject: body.subject,
+        snippet: snippet_of(&body.body),
+        unread,
+        first_contact: false,
+        sent_copy,
+        pending: opened.pending,
+    }))
+}
+
+/// What trying one slot as a thread opener came to.
+enum SlotResult {
+    /// Not an opener for this identity.
+    No,
+    /// Another pass holds the opener claim, or a known sibling still needs
+    /// chain confirmation. Keep the record eligible for a retry.
+    Later(Option<ProcessOutcome>),
+    /// Quarantined awaiting a verified bundle. Nothing to display.
+    Staged,
+    /// It is settled for this identity.
+    Settled(ProcessOutcome),
+}
+
+/// Tier 2: try every slot of the record as a thread opener to one identity.
+fn scan_first_contact<E, S, L, R, A>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identity: &LocalIdentity,
+    rec: &Record<'_>,
+    ctx: &ProcessContext<'_, R, A>,
+) -> Result<Option<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let id = identity.identity_id;
+    if store.is_processed(&rec.id, id)? || store.no_first_contact(&rec.id, id)? {
+        return Ok(None);
+    }
+    let generations = covering(identity, pool::week_of(rec.epoch));
+    if generations.is_empty() {
+        // No held generation covers the record's week: no key this identity
+        // has could open an opener in it. It is settled without a probe.
+        store.mark_no_first_contact(&rec.id, id)?;
+        return Ok(None);
+    }
+
+    let mut later = None;
+    let mut unsettled = false;
+    for (j, tag) in rec.unpacked.tags.iter().enumerate() {
+        let slot = &rec.unpacked.slots[j];
+        match try_opener(
+            store,
+            ledger,
+            engine,
+            identity,
+            &generations,
+            tag,
+            slot,
+            rec,
+            ctx,
+        )? {
+            SlotResult::No => {}
+            SlotResult::Staged => return Ok(None),
+            SlotResult::Later(outcome) => {
+                unsettled = true;
+                later = later.or(outcome);
+            }
+            SlotResult::Settled(outcome) => return Ok(Some(outcome)),
+        }
+    }
+    if !unsettled {
+        store.mark_no_first_contact(&rec.id, id)?;
+    }
+    Ok(later)
+}
+
+/// The directory is the authority for a claimed sender. Use this decision
+/// both on the first scan and when a quarantined opener is reconsidered.
+enum OpenerSender {
+    Verified { name: String, auth: Option<String> },
+    AwaitDirectory,
+    AwaitSibling,
+    Reject,
+}
+
+fn opener_sender<E, R, A>(
+    engine: &E,
+    identity: &LocalIdentity,
+    ctx: &ProcessContext<'_, R, A>,
+    claimed: &str,
+    peer_ik: &str,
+    sent_copy: bool,
+) -> OpenerSender
+where
+    E: Engine + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let status = (ctx.peer_active)(claimed, peer_ik);
+    if sent_copy && claimed != identity.xid {
+        return OpenerSender::Reject;
+    }
+    let sibling = if sent_copy {
+        linked_device_status(engine, &identity.secret, claimed, status, &ctx.peer_active)
+    } else {
+        Some(true)
+    };
+    // A snapshot can block a device temporarily while the directory or the
+    // chain view is incomplete. Keep the opener private and reconsider it
+    // later. The channel file enforces finalized revocations at commit.
+    if status == Some(false) || sibling == Some(false) {
+        return OpenerSender::AwaitDirectory;
+    }
+    let bundles = (ctx.resolve_bundle)(claimed);
+    let Some(bundle) = bundles.iter().find(|bundle| {
+        engine
+            .bundle_info(bundle)
+            .is_some_and(|info| hex::encode(info.ik) == peer_ik)
+    }) else {
+        return OpenerSender::AwaitDirectory;
+    };
+    let name = bundle.get("xid").and_then(Value::as_str).unwrap_or(claimed);
+    if sent_copy && name != identity.xid {
+        return OpenerSender::Reject;
+    }
+    if sibling.is_none() {
+        return OpenerSender::AwaitSibling;
+    }
+    OpenerSender::Verified {
+        name: name.to_owned(),
+        auth: bundle.get("auth").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+/// Try one slot as a thread opener to one identity, and store it when it is
+/// authentic and was never accepted before.
+#[allow(clippy::too_many_arguments)]
+fn try_opener<E, S, L, R, A>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identity: &LocalIdentity,
+    generations: &[u32],
+    tag: &[u8; 32],
+    slot: &[u8],
+    rec: &Record<'_>,
+    ctx: &ProcessContext<'_, R, A>,
+) -> Result<SlotResult>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let id = identity.identity_id;
+    let Some(opened) = identity.scan.open(ctx.channel, tag, slot, generations) else {
+        return Ok(SlotResult::No);
+    };
+    // The handshake time only orders sessions, but a time far ahead of the
+    // record's own day would let a sender outrank every later session.
+    if opened.hs_ms > (rec.epoch + 1) * MS_PER_DAY + MAX_HS_AHEAD_MS {
+        return Ok(SlotResult::No);
+    }
+    let Some((payload, body)) = open_body(&opened.payload, &rec.unpacked.body_ct) else {
+        return Ok(SlotResult::No);
+    };
+
+    // The body names its sender, and anyone can write any name there. The
+    // handshake binds the sender's identity key. The name is trusted only
+    // when a bundle published for it carries that key.
+    let peer_ik = hex::encode(opened.ik_a);
+    let sent_copy = payload.sent_copy_id.is_some();
+    let (sender, peer_auth, verified) =
+        match opener_sender(engine, identity, ctx, &body.sender_xid, &peer_ik, sent_copy) {
+            OpenerSender::Verified { name, auth } => (Some(name), auth, true),
+            OpenerSender::AwaitDirectory => (Some(body.sender_xid), None, false),
+            OpenerSender::AwaitSibling => {
+                return Ok(SlotResult::Later(Some(ProcessOutcome::DeferredSentCopy)));
+            }
+            OpenerSender::Reject => return Ok(SlotResult::No),
+        };
+    let conv_hex = hex::encode(payload.conv_id);
+    let session_conv = if sent_copy {
+        format!("{}{conv_hex}", crate::store::SENT_COPY_IN)
+    } else {
+        conv_hex.clone()
+    };
+
+    let facts = engine.session_facts(&opened.session).map_err(eng_err)?;
+    let commit = InboundCommit {
+        sent_copy_id: payload.sent_copy_id,
+        identity_id: id,
+        session_id: None,
+        new_session: Some(InboundSession {
+            conv_id: session_conv,
+            peer_xid: sender.clone(),
+            peer_ik,
+            peer_auth,
+            ratchet: opened.session.clone(),
+            established_ms: ctx.now_ms,
+            recv_tags: to_tag_vecs(&opened.next_recv_tags),
+            facts,
+        }),
+        conv_id: conv_hex,
+        peer_xid: sender.clone(),
+        sender_xid: sender,
+        members: body.members,
+        subject: body.subject,
+        body: body.body,
+        sent_ms: body.sent_ms,
+        received_ms: ctx.now_ms,
+        epoch: rec.epoch,
+        record_id: rec.id.to_vec(),
+        ratchet_after: opened.session,
+        consumed_tag: Vec::new(),
+        new_tags: Vec::new(),
+        peer_holds_session: false,
+    };
+    // Step 1 of 3: claim the opener.
+    match ledger.claim(tag, id, opened.pk_idx, ctx.channel, &rec.id)? {
+        OpenerClaim::Claimed => {}
+        OpenerClaim::Done => {
+            store.mark_processed(&rec.id, id)?;
+            return Ok(SlotResult::Settled(ProcessOutcome::AlreadyProcessed));
+        }
+        OpenerClaim::Pending => return Ok(SlotResult::Later(None)),
+    }
+
+    // Step 2: an authenticated message or a quarantined opener, with its witness.
+    let write = if verified {
+        store.commit_inbound(&commit)
+    } else {
+        store.stage_pending(ledger, tag, &commit).map(|()| None)
+    };
+    let stored = match write {
+        Ok(stored) => stored,
+        Err(error) => {
+            // A failed write is settled by the same durable witness as a
+            // crash. Never release a tag whose session may have committed.
+            if store.is_processed(&rec.id, id)? {
+                ledger.finish(tag)?;
+            } else {
+                ledger.release(tag)?;
+            }
+            return Err(error);
+        }
+    };
+
+    // Step 3 of 3.
+    ledger.finish(tag)?;
+    if !verified {
+        return Ok(SlotResult::Staged);
+    }
+    let Some(msg_id) = stored else {
+        return Ok(SlotResult::Settled(ProcessOutcome::AlreadyProcessed));
+    };
+    Ok(SlotResult::Settled(opener_outcome(store, commit, msg_id)?))
+}
+
+fn opener_outcome<S: EnvelopeStore>(
+    store: &S,
+    c: InboundCommit,
+    msg_id: i64,
+) -> Result<ProcessOutcome> {
+    Ok(ProcessOutcome::Indexed {
+        msg_id,
+        identity_id: c.identity_id,
+        conv_id: c.conv_id,
+        sender_xid: c.sender_xid,
+        subject: c.subject,
+        snippet: snippet_of(&c.body),
+        unread: store.unread_count(c.identity_id)?,
+        first_contact: true,
+        sent_copy: c.sent_copy_id.is_some(),
+        pending: 0,
+    })
+}
+
+/// Recheck quarantined openers against the current verified bundle directory.
+/// Call under the same channel lock as an inbound session commit. Neither the
+/// original pool record nor its prekey generation is needed here.
+pub fn retry_pending_openers<E, S, R, A>(
+    store: &S,
+    engine: &E,
+    identities: &[LocalIdentity],
+    ctx: &ProcessContext<'_, R, A>,
+) -> Result<(Vec<ProcessOutcome>, Vec<String>)>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let mut outcomes = Vec::new();
+    let mut errors = Vec::new();
+    for tag in store.pending_opener_tags(ctx.now_ms)? {
+        match retry_pending_opener(store, engine, identities, ctx, &tag) {
+            Ok(Some(outcome)) => outcomes.push(outcome),
+            Ok(None) => {}
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    Ok((outcomes, errors))
+}
+
+fn retry_pending_opener<E, S, R, A>(
+    store: &S,
+    engine: &E,
+    identities: &[LocalIdentity],
+    ctx: &ProcessContext<'_, R, A>,
+    tag: &[u8; 32],
+) -> Result<Option<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let Some(mut c) = store.pending_opener(tag)? else { return Ok(None) };
+    let Some(identity) = identities.iter().find(|i| i.identity_id == c.identity_id) else {
+        return Ok(None);
+    };
+    let session = c
+        .new_session
+        .as_mut()
+        .ok_or_else(|| Error::Db("pending opener lost its session".into()))?;
+    let claimed = c
+        .sender_xid
+        .as_deref()
+        .ok_or_else(|| Error::Db("pending opener lost its sender".into()))?;
+    match opener_sender(
+        engine, identity, ctx, claimed, &session.peer_ik, c.sent_copy_id.is_some(),
+    ) {
+        OpenerSender::Verified { name, auth } => {
+            session.peer_auth = auth;
+            session.peer_xid = Some(name);
+        }
+        OpenerSender::AwaitDirectory => return Ok(None),
+        OpenerSender::AwaitSibling => {
+            return Ok(Some(ProcessOutcome::DeferredSentCopy));
+        }
+        OpenerSender::Reject => {
+            store.settle_pending(tag, None)?;
+            return Ok(None);
+        }
+    }
+    c.peer_xid = session.peer_xid.clone();
+    c.sender_xid = session.peer_xid.clone();
+    store.settle_pending(tag, Some(&c))?
+        .map(|msg_id| opener_outcome(store, c, msg_id))
+        .transpose()
+}
+
+/// A fresh random 16-byte conversation id.
 pub fn new_conv_id() -> [u8; 16] {
-    let v = hex::decode(epix_crypt::new_seed()).unwrap_or_else(|_| vec![0u8; 32]);
+    let v = hex::decode(epix_crypt::new_seed()).expect("crypt RNG returned invalid hex");
     let mut c = [0u8; 16];
     c.copy_from_slice(&v[..16]);
     c
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_generation_covers_the_eighteen_weeks_up_to_its_expiry() {
+        let g = Generation {
+            pk_idx: 1,
+            exp_week: 3000,
+        };
+        assert!(g.covers(3000));
+        assert!(g.covers(2983));
+        assert!(!g.covers(2982));
+        assert!(!g.covers(3001));
+    }
+
+    #[test]
+    fn a_record_id_is_sixteen_bytes_of_its_signature() {
+        assert_eq!(record_id("a"), record_id("a"));
+        assert_ne!(record_id("a"), record_id("b"));
+    }
+}

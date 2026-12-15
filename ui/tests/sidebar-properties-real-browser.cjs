@@ -259,12 +259,14 @@ async function noOverflow(page) {
       await page.screenshot({path: path.join(fixture.output, `real-mobile-${width}.png`)});
     }
     await page.setViewportSize({width: 1280, height: 950});
-    for (let i = 0; i < fixture.deletion.length; i++) {
-      const address = fixture.deletion[i], deleting = await context.newPage();
+    for (const address of [...fixture.deletion, fixture.kept]) {
+      const deleting = await context.newPage();
+      const blacklist = address !== fixture.deletion[0];
+      const submitBlock = () => deleting.locator('.notification:has(input[placeholder="Reason"]) .button').click();
       await open(deleting, new URL("/" + address + "/", fixture.url).href);
-      if (i === 1) { assert.equal(await call(deleting, "userSetSitePrivatekey", [""]), "ok"); await refresh(deleting); }
+      if (blacklist) { assert.equal(await call(deleting, "userSetSitePrivatekey", [""]), "ok"); await refresh(deleting); }
       await tab(deleting, "manage");
-      if (i === 0) {
+      if (!blacklist) {
         // Registry compaction can safely defer after a durable deletion intent.
         // Fail the intent write itself to exercise a genuine precommit error.
         await blockFile(path.join(fixture.root, "private/xite-removals.json"), async () => {
@@ -273,13 +275,13 @@ async function noOverflow(page) {
           assert.ok(failure.error); await notification(deleting, "Could not delete xite");
           assert.ok(deleting.url().includes(address)); assert.ok(fs.existsSync(path.join(fixture.root, "data", address)));
         });
-      } else {
+      } else if (address !== fixture.kept) {
         await blockFile(path.join(fixture.root, "private/filters.json"), async () => {
           const deletionsBefore = await deleting.evaluate(() => window.sidebarReplies.filter(reply => reply.command === "siteDelete").length);
           await deleting.locator("#button-delete").click();
           await deleting.getByText("Blacklist", {exact:true}).click();
           await deleting.locator('input[placeholder="Reason"]').fill("Rejected test block reason");
-          const failure = await action(deleting, "siteblockAdd", () => deleting.getByText("Delete and Blacklist", {exact:true}).click());
+          const failure = await action(deleting, "siteblockAdd", submitBlock);
           assert.ok(failure.error); await notification(deleting, "Could not blacklist xite");
           assert.ok(deleting.url().includes(address));
           assert.ok(fs.existsSync(path.join(fixture.root, "data", address)));
@@ -288,16 +290,19 @@ async function noOverflow(page) {
         });
       }
       await clearNotifications(deleting); await deleting.locator("#button-delete").click();
-      if (i === 1) {
+      if (blacklist) {
         await deleting.getByText("Blacklist", {exact:true}).click();
         await deleting.locator('input[placeholder="Reason"]').fill("Integration test block reason");
-        await deleting.getByText("Delete and Blacklist", {exact:true}).click();
+        await submitBlock();
+        const prompt = deleting.locator(".notification").filter({hasText: "Also delete its files"});
+        if (address === fixture.kept) await prompt.locator(".close").click();
+        else await prompt.getByText("Delete files", {exact:true}).click();
       } else await deleting.getByText("Forget private key and delete xite", {exact:true}).click();
       await deleting.waitForURL(url => url.pathname.split("/")[1] === fixture.address, {waitUntil: "domcontentloaded"});
-      assert.ok(!fs.existsSync(path.join(fixture.root, "data", address)));
+      assert.equal(fs.existsSync(path.join(fixture.root, "data", address)), address === fixture.kept);
       await deleting.close();
     }
-    results.cases.push({items: [8], check: "Actual failed deletion and blacklist retain page/files; blacklist failure never invokes delete; successful retries remove isolated xites"});
+    results.cases.push({items: [8], check: "Failed actions retain files. A successful block deletes files only after confirmation."});
     assert.deepEqual(results.errors, [], "No browser runtime errors");
   } catch (error) {
     results.failure = error.stack;

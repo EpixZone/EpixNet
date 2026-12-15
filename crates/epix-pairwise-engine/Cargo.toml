@@ -2,7 +2,7 @@
 name = "epix-pairwise-engine"
 version = "0.1.0"
 edition = "2021"
-description = "The real pairwise channel crypto engine: X25519 X3DH + Double Ratchet with header encryption, forward-secure detection-tag chains, and Elligator2 first-contact tags. Implements epix_envelope::Engine."
+description = "Pairwise channel encryption with a hybrid X25519 and ML-KEM-1024 handshake, Double Ratchet, encrypted headers and forward-secure detection tags."
 
 [dependencies]
 epix-envelope = { path = "../epix-envelope" }
@@ -12,6 +12,9 @@ epix-crypt = { path = "../epix-crypt" }
 # one point type.
 curve25519-elligator2 = { version = "0.1.0-alpha.2", features = ["elligator2"] }
 chacha20poly1305 = "0.11"
+# The stream cipher inside chacha20poly1305, for the mask of a first-contact
+# cell.
+chacha20 = "0.10"
 hkdf = "0.13"
 hmac = "0.13"
 sha2 = "0.11"
@@ -32,10 +35,9 @@ libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["m
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 
 [features]
-# curve::DhSecret runs on AWS-LC where that is faster. Off by default: the
-# desktop node does not link AWS-LC, and nothing in it uses DhSecret yet. The
-# scan benchmark in epix-channel turns it on. On Windows the feature changes
-# nothing.
+# curve::DhSecret runs on AWS-LC where that is faster. Off by default. The
+# node turns it on (epix-plugins), and so does the scan benchmark in
+# epix-channel. On Windows the feature changes nothing.
 kept-dh = ["dep:aws-lc-rs"]
 
 [dev-dependencies]

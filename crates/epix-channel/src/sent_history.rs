@@ -304,7 +304,7 @@ fn record_delivery(
     Ok(())
 }
 
-fn assign_source_id(tx: &Transaction<'_>, msg_id: i64) -> Result<String> {
+pub(super) fn assign_source_id(tx: &Transaction<'_>, msg_id: i64) -> Result<String> {
     // Older messages have no logical ID. Allocate once before returning their
     // plaintext, so every sibling and every restart uses the same identifier.
     let mut bytes = [0; 32];
@@ -380,11 +380,18 @@ mod tests {
                 peer_xid: Some(if sent_copy { ME } else { PEER }.into()),
                 peer_ik: peer.into(),
                 peer_auth: None,
-                role: "init".into(),
                 ratchet_before: None,
                 ratchet_after: vec![1],
                 established_ms: 123,
                 recv_tags: vec![],
+                facts: Some(epix_envelope::SessionFacts {
+                    initiator: true,
+                    hs_ms: 123,
+                    initiator_ik: [7u8; 32],
+                    peer_incarnation: [0u8; 8],
+                }),
+                first_contact: true,
+                opener_exp: None,
             }],
             record: serde_json::json!({"sign":peer}),
             shard_path: "pool/w0/00.json".into(),
@@ -406,7 +413,6 @@ mod tests {
             subject: "now".into(),
             body: "newer".into(),
             sent_ms: 123,
-            app: "mail".into(),
             source_id: Some("a".repeat(64)),
         });
         db.set_identity_enabled(id, false).unwrap();

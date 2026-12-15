@@ -118,6 +118,7 @@ async fn sidebar_actions_use_the_real_server_and_persist() {
     for _ in 0..2 {
         deletion.push(state.create_xite().await.unwrap().0);
     }
+    let kept = state.create_xite().await.unwrap().0;
     #[cfg(target_os = "linux")]
     let _launcher_environment = {
         use std::os::unix::fs::PermissionsExt;
@@ -166,7 +167,7 @@ async fn sidebar_actions_use_the_real_server_and_persist() {
         plugins.media_bundle(),
     );
     let task = tokio::spawn(server.serve_on(listener));
-    let manifest = json!({"url":format!("http://{socket}/{address}/"),"address":address,"key":key,"identity":identity,"deletion":deletion,
+    let manifest = json!({"url":format!("http://{socket}/{address}/"),"address":address,"key":key,"identity":identity,"deletion":deletion,"kept":kept,
         "root":root.path(),"xite_dir":storage.root(),"output":output,"test_opener":cfg!(target_os="linux")});
     let manifest_path = root.path().join("browser.json");
     std::fs::write(&manifest_path, manifest.to_string()).unwrap();
@@ -234,6 +235,19 @@ async fn sidebar_actions_use_the_real_server_and_persist() {
             "successful UI deletion survives restart"
         );
     }
+    assert!(
+        reopened.has_xite(&kept).await,
+        "declining deletion keeps the blocked xite"
+    );
+    assert_eq!(
+        reopened.xite_info(&kept).await["settings"]["serving"],
+        false
+    );
+    assert!(reopened
+        .xite_dir(&kept)
+        .unwrap()
+        .join("content.json")
+        .is_file());
     println!(
         "Real sidebar browser and disk restoration passed: {}",
         output.display()

@@ -20,6 +20,11 @@ use sha2::{Digest, Sha256};
 
 const XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
+/// A container of the old pool class, which every pool in this file uses.
+fn v1_container(records: Vec<Value>) -> Value {
+    pool::container_like(&json!({ "record_format": pool::POOL_RECORD_FORMAT }), records)
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -47,6 +52,9 @@ fn rln_descriptor() -> Value {
 async fn node(home: &Path, root: &Path, max_shard_bytes: usize) -> Arc<AppState> {
     std::fs::create_dir_all(root).unwrap();
     let state = AppState::with_data_dir("pool-durable-test", home);
+    // The pools of this file are cheap on purpose (no proof of work, 64 byte
+    // records), which is below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -133,7 +141,9 @@ struct PausingRefreshAdmission {
     release: AtomicBool,
 }
 
+#[derive(Default)]
 struct PausingPush {
+    offers: Mutex<Vec<Vec<u8>>>,
     entered: AtomicBool,
     release: AtomicBool,
 }
@@ -173,12 +183,13 @@ impl EdxFetcher for PausingPush {
         _: PeerAddr,
         _: &str,
         _: &str,
-        _: Arc<Vec<u8>>,
+        body: Arc<Vec<u8>>,
         _: f64,
         _: Arc<UpdatePayload>,
         _: Arc<Vec<String>>,
         _: Arc<EdxPushProgress>,
     ) -> Result<bool, EdxPushError> {
+        self.offers.lock().unwrap().push(body.as_ref().clone());
         self.entered.store(true, Ordering::Release);
         while !self.release.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
@@ -359,10 +370,10 @@ async fn exact_outbound_rejected_by_capacity_leaves_live_shard_unchanged() {
     candidates.sort_by_key(work_id);
     let existing = candidates.first().unwrap().clone();
     let outbound = candidates.last().unwrap().clone();
-    let one_len = serde_json::to_vec(&pool::make_pool_container(vec![existing.clone()]))
+    let one_len = serde_json::to_vec(&v1_container(vec![existing.clone()]))
         .unwrap()
         .len();
-    let two_len = serde_json::to_vec(&pool::make_pool_container(vec![
+    let two_len = serde_json::to_vec(&v1_container(vec![
         existing.clone(),
         outbound.clone(),
     ]))
@@ -391,7 +402,7 @@ async fn exact_outbound_rejected_by_capacity_leaves_live_shard_unchanged() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![outbound])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![outbound])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -407,7 +418,7 @@ async fn exact_outbound_rejected_by_capacity_leaves_live_shard_unchanged() {
 async fn oversized_singleton_is_rejected_locally_and_inbound() {
     let key = epix_crypt::new_seed();
     let offered = record(&key, 90, false);
-    let singleton = serde_json::to_vec(&pool::make_pool_container(vec![offered.clone()]))
+    let singleton = serde_json::to_vec(&v1_container(vec![offered.clone()]))
         .unwrap()
         .len();
     let cap = singleton.saturating_sub(1);
@@ -430,7 +441,7 @@ async fn oversized_singleton_is_rejected_locally_and_inbound() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![offered])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![offered])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -511,7 +522,7 @@ async fn malformed_existing_shard_is_never_replaced_by_local_or_inbound_merge() 
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![offered])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![offered])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -543,7 +554,7 @@ async fn inbound_canonical_resigning_is_persisted_without_redelivery() {
     storage
         .write_atomic_durable(
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![local])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![local])).unwrap(),
         )
         .unwrap();
 
@@ -551,7 +562,7 @@ async fn inbound_canonical_resigning_is_persisted_without_redelivery() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![canonical.clone()])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![canonical.clone()])).unwrap(),
         )
         .await
         .unwrap();
@@ -577,6 +588,7 @@ async fn current_shard_quarantine_is_persisted_when_incoming_is_not_admitted() {
     let root = home.path().join("xite");
     std::fs::create_dir_all(&root).unwrap();
     let state = AppState::with_data_dir("pool-quarantine-test", home.path());
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -598,7 +610,7 @@ async fn current_shard_quarantine_is_persisted_when_incoming_is_not_admitted() {
     storage
         .write_atomic_durable(
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![existing])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![existing])).unwrap(),
         )
         .unwrap();
 
@@ -606,7 +618,7 @@ async fn current_shard_quarantine_is_persisted_when_incoming_is_not_admitted() {
         .apply_inbound_pool_update(
             XITE,
             &shard,
-            &serde_json::to_vec(&pool::make_pool_container(vec![incoming])).unwrap(),
+            &serde_json::to_vec(&v1_container(vec![incoming])).unwrap(),
         )
         .await
         .unwrap_err();
@@ -626,6 +638,7 @@ async fn cancelled_rln_admission_is_rebuilt_from_disk_before_retry() {
     let root = home.path().join("xite");
     std::fs::create_dir_all(&root).unwrap();
     let state = AppState::with_data_dir("pool-cancel-test", home.path());
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -642,7 +655,7 @@ async fn cancelled_rln_admission_is_rebuilt_from_disk_before_retry() {
         .decode(incoming["tag"].as_str().unwrap())
         .unwrap();
     let shard = pool::shard_path(&rule, incoming["epoch"].as_i64().unwrap(), &tag);
-    let wire = serde_json::to_vec(&pool::make_pool_container(vec![incoming.clone()])).unwrap();
+    let wire = serde_json::to_vec(&v1_container(vec![incoming.clone()])).unwrap();
 
     let task = {
         let state = state.clone();
@@ -672,6 +685,34 @@ async fn cancelled_rln_admission_is_rebuilt_from_disk_before_retry() {
 }
 
 #[tokio::test]
+async fn outbound_retry_offers_only_the_requested_record_from_a_large_shard() {
+    let key = epix_crypt::new_seed();
+    let outbound = record(&key, 255, false);
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let rule = state.pool_rules_for(XITE).await.remove(0);
+    let shard = pool::shard_path(&rule, outbound["epoch"].as_i64().unwrap(), &[255; 32]);
+    let held = (0..240).map(|i| record(&key, i, false)).collect();
+    let initial = serde_json::to_vec(&v1_container(held)).unwrap();
+    assert!(initial.len() > 64 * 1024);
+    let storage = XiteStorage::new(&root);
+    storage.write(&shard, &initial).unwrap();
+    let push = Arc::new(PausingPush::default());
+    push.release.store(true, Ordering::Release);
+    state.set_edx_fetcher(push.clone()).await;
+    state.add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()]).await;
+
+    for _ in 0..2 {
+        state.append_pool_record_confirmed(XITE, &shard, outbound.clone()).await.unwrap();
+    }
+    let expected = serde_json::to_vec(&v1_container(vec![outbound])).unwrap();
+    assert_eq!(*push.offers.lock().unwrap(), vec![expected.clone(), expected]);
+    let persisted: Value = serde_json::from_slice(&storage.read(&shard).unwrap()).unwrap();
+    assert_eq!(pool::pool_records_of(&persisted).len(), 241);
+}
+
+#[tokio::test]
 async fn peer_confirmation_survives_a_concurrent_route_refresh() {
     let key = epix_crypt::new_seed();
     let outbound = record(&key, 91, false);
@@ -683,10 +724,7 @@ async fn peer_confirmation_survives_a_concurrent_route_refresh() {
         .decode(outbound["tag"].as_str().unwrap())
         .unwrap();
     let old_shard = pool::shard_path(&old_rule, outbound["epoch"].as_i64().unwrap(), &tag);
-    let push = Arc::new(PausingPush {
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let push = Arc::new(PausingPush::default());
     state.set_edx_fetcher(push.clone()).await;
     state
         .add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()])
@@ -728,10 +766,7 @@ async fn peer_confirmation_survives_a_concurrent_route_lookup_failure() {
         .decode(outbound["tag"].as_str().unwrap())
         .unwrap();
     let old_shard = pool::shard_path(&old_rule, outbound["epoch"].as_i64().unwrap(), &tag);
-    let push = Arc::new(PausingPush {
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let push = Arc::new(PausingPush::default());
     state.set_edx_fetcher(push.clone()).await;
     state
         .add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()])
@@ -770,10 +805,10 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
     candidates.sort_by_key(work_id);
     let better = candidates.first().unwrap().clone();
     let outbound = candidates.last().unwrap().clone();
-    let one_len = serde_json::to_vec(&pool::make_pool_container(vec![outbound.clone()]))
+    let one_len = serde_json::to_vec(&v1_container(vec![outbound.clone()]))
         .unwrap()
         .len();
-    let two_len = serde_json::to_vec(&pool::make_pool_container(vec![
+    let two_len = serde_json::to_vec(&v1_container(vec![
         better.clone(),
         outbound.clone(),
     ]))
@@ -789,10 +824,7 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
         .decode(outbound["tag"].as_str().unwrap())
         .unwrap();
     let shard = pool::shard_path(&rule, outbound["epoch"].as_i64().unwrap(), &tag);
-    let push = Arc::new(PausingPush {
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let push = Arc::new(PausingPush::default());
     state.set_edx_fetcher(push.clone()).await;
     state
         .add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()])
@@ -809,7 +841,7 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
         tokio::task::yield_now().await;
     }
 
-    let wire = serde_json::to_vec(&pool::make_pool_container(vec![better.clone()])).unwrap();
+    let wire = serde_json::to_vec(&v1_container(vec![better.clone()])).unwrap();
     assert!(state
         .apply_inbound_pool_update(XITE, &shard, &wire)
         .await
@@ -852,7 +884,7 @@ async fn closed_week_push_cannot_evict_held_records() {
         let flood: Vec<Value> = candidates[..2].to_vec();
         let held: Vec<Value> = candidates[candidates.len() - 2..].to_vec();
         // Room for about three records: the held two fit, two more do not.
-        let cap = serde_json::to_vec(&pool::make_pool_container(candidates[4..7].to_vec())).unwrap().len();
+        let cap = serde_json::to_vec(&v1_container(candidates[4..7].to_vec())).unwrap().len();
 
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("xite");
@@ -863,7 +895,7 @@ async fn closed_week_push_cannot_evict_held_records() {
             .unwrap();
         let shard = pool::shard_path(&rule, epoch, &tag);
         let push = |records: Vec<Value>| {
-            serde_json::to_vec(&pool::make_pool_container(records)).unwrap()
+            serde_json::to_vec(&v1_container(records)).unwrap()
         };
         state.apply_inbound_pool_update(XITE, &shard, &push(held.clone())).await.unwrap();
         let before = std::fs::read(root.join(&shard)).unwrap();
@@ -882,4 +914,176 @@ async fn closed_week_push_cannot_evict_held_records() {
             assert_eq!(std::fs::read(root.join(&shard)).unwrap(), before, "{label}: shard changed");
         }
     }
+}
+
+/// A pool this node has retired is no pool any more, whatever the xite's
+/// root still declares: nothing is appended, a peer's push is refused, the
+/// shard on disk is not served, and a root update does not bring it back.
+#[tokio::test]
+async fn a_retired_pool_is_not_written_accepted_or_served() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let shard = state
+        .append_pool_record(XITE, record(&key, 1, false))
+        .await
+        .unwrap();
+    assert_eq!(state.pool_all_records(XITE).await.len(), 1);
+    assert!(state.is_pool_shard(XITE, &shard).await);
+
+    state.retire_pool(XITE).await;
+    assert!(state.pool_rules_for(XITE).await.is_empty());
+    assert!(state.pool_all_records(XITE).await.is_empty());
+    assert!(state
+        .append_pool_record(XITE, record(&key, 2, false))
+        .await
+        .is_err());
+    let pushed = serde_json::to_vec(&v1_container(vec![record(&key, 3, false)])).unwrap();
+    assert!(state
+        .apply_inbound_pool_update(XITE, &shard, &pushed)
+        .await
+        .is_err());
+    assert!(!state.is_pool_shard(XITE, &shard).await);
+
+    // The owner's root still declares the pool; reading it again changes
+    // nothing on this node.
+    state.update_content(XITE, Some(descriptor(1_000_000))).await;
+    state.refresh_pool_rules(XITE).await;
+    assert!(state.pool_rules_for(XITE).await.is_empty());
+}
+
+/// A xite the user only visits can declare a pool. One that asks for less
+/// than the node's floors is no pool on this node: nothing is written to it,
+/// accepted for it or served from it, and the node says why.
+#[tokio::test]
+async fn a_pool_below_the_node_floors_is_not_carried() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = AppState::with_data_dir("pool-floor-test", home.path());
+    let entry = |content: Value| XiteEntry { storage: XiteStorage::new(&root), content: Some(content) };
+    state.add_xite(XITE, entry(descriptor(1_000_000))).await;
+
+    assert!(state.pool_rules_for(XITE).await.is_empty());
+    let reason = state.pool_floor_refusal(XITE).await.expect("a pool without proof of work passed");
+    assert!(reason.contains("pow_bits 0"), "{reason}");
+    assert!(state.append_pool_record(XITE, record(&key, 1, false)).await.is_err());
+    let shard = format!("pool/w{}/00.json", pool::week_of(pool::epoch_now(now_ms())));
+    let pushed = serde_json::to_vec(&v1_container(vec![record(&key, 2, false)])).unwrap();
+    assert!(state.apply_inbound_pool_update(XITE, &shard, &pushed).await.is_err());
+    assert!(!state.is_pool_shard(XITE, &shard).await);
+
+    // The rule Epix Mail declares is carried.
+    let mut mail = descriptor(6_000_000);
+    mail["pool"]["channels"] = json!({
+        "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+        "pow_bits": 20, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
+        "max_shard_bytes": 6000000
+    });
+    state.update_content(XITE, Some(mail)).await;
+    state.refresh_pool_rules(XITE).await;
+    assert_eq!(state.pool_rules_for(XITE).await.len(), 1);
+    assert_eq!(state.pool_floor_refusal(XITE).await, None);
+    assert!(state.is_pool_shard(XITE, &shard).await);
+}
+
+/// A scan reads the pool one shard file at a time: the files that are on
+/// disk, newest week first, each with its own records. Together they are what
+/// the pool holds. A path that is no shard of the pool gives nothing.
+#[tokio::test]
+async fn a_scan_reads_the_pool_one_shard_file_at_a_time() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let week = pool::week_of(pool::epoch_now(now_ms()));
+    let shard = |week: i64| format!("pool/w{week}/00.json");
+    for (target, markers) in [(week - 2, vec![1u8]), (week, vec![2, 3])] {
+        let records = markers.iter().map(|m| record_at(&key, *m, target * 7)).collect();
+        let pushed = serde_json::to_vec(&v1_container(records)).unwrap();
+        state.apply_inbound_pool_update(XITE, &shard(target), &pushed).await.unwrap();
+    }
+
+    assert_eq!(state.pool_scan_paths(XITE).await, [shard(week), shard(week - 2)]);
+    assert_eq!(state.pool_shard_records(XITE, &shard(week)).await.len(), 2);
+    assert_eq!(state.pool_shard_records(XITE, &shard(week - 2)).await.len(), 1);
+    assert!(state.pool_shard_records(XITE, &shard(week - 1)).await.is_empty());
+    assert!(state.pool_shard_records(XITE, "content.json").await.is_empty());
+    assert!(state.pool_scan_paths("epix1nosuchxite").await.is_empty());
+    assert_eq!(state.pool_all_records(XITE).await.len(), 3);
+}
+
+/// The node's user chooses to keep a pool for 6 weeks. A week before that is
+/// removed from disk and is no shard of the pool any more: the node refuses a
+/// push into it (so the pusher does not count it as stored), does not serve
+/// it and does not read it. A week inside the 6 weeks is untouched. The
+/// choice is a setting of the xite, and "forever" brings the older weeks
+/// back into the pool.
+#[tokio::test]
+async fn a_week_before_the_users_retention_is_not_kept() {
+    let key = epix_crypt::new_seed();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let today = pool::epoch_now(now_ms());
+    let week = pool::week_of(today);
+    let shard = |week: i64| format!("pool/w{week}/00.json");
+    let push = |week: i64, marker: u8| {
+        let record = record_at(&key, marker, week * 7);
+        serde_json::to_vec(&v1_container(vec![record])).unwrap()
+    };
+
+    // With no choice made, a week from 10 weeks ago is part of the pool.
+    let old = week - 10;
+    let kept = week - 5;
+    for (target, marker) in [(old, 1), (kept, 2), (week, 3)] {
+        let pushed = push(target, marker);
+        state.apply_inbound_pool_update(XITE, &shard(target), &pushed).await.unwrap();
+    }
+    assert_eq!(state.pool_all_records(XITE).await.len(), 3);
+    assert_eq!(state.pool_retention_weeks(XITE).await, None);
+    assert!(root.join(shard(old)).exists());
+
+    state.set_pool_retention(XITE, Some(6)).await.unwrap();
+    assert!(!root.join(format!("pool/w{old}")).exists(), "the week folder is removed");
+    assert!(root.join(shard(kept)).exists(), "week 5 of 6 is kept");
+    assert!(root.join(shard(week)).exists());
+    // A path of a removed week is still under the pool folder, so it goes to
+    // the pool's own gates and not to the ordinary file paths.
+    assert!(state.is_pool_shard(XITE, &shard(old)).await);
+    // A push into the removed week is an error, and nothing is written.
+    let again = push(old, 4);
+    assert!(state.apply_inbound_pool_update(XITE, &shard(old), &again).await.is_err());
+    // 6 weeks are the current one and the 5 before it.
+    let edge = push(week - 6, 5);
+    assert!(state.apply_inbound_pool_update(XITE, &shard(week - 6), &edge).await.is_err());
+    assert!(!root.join(format!("pool/w{}", week - 6)).exists());
+    assert!(!root.join(format!("pool/w{old}")).exists(), "the week came back");
+    assert!(state.pool_shard_bytes_for_serve(XITE, &shard(old)).await.is_none());
+    assert!(state.pool_shard_bytes_for_serve(XITE, &shard(kept)).await.is_some());
+    assert_eq!(state.pool_all_records(XITE).await.len(), 2);
+    // A page of the xite can read the choice.
+    let info = state.xite_info(XITE).await;
+    assert_eq!(info["settings"]["pool_retention_weeks"], 6, "{}", info["settings"]);
+
+    // The choice survives a restart of the node.
+    let restarted = AppState::with_data_dir("pool-durable-test", home.path());
+    restarted.set_pool_floors(None).await;
+    restarted
+        .add_xite(
+            XITE,
+            XiteEntry { storage: XiteStorage::new(&root), content: Some(descriptor(1_000_000)) },
+        )
+        .await;
+    assert_eq!(restarted.pool_retention_weeks(XITE).await, Some(6));
+    assert!(restarted.apply_inbound_pool_update(XITE, &shard(old), &again).await.is_err());
+
+    // "Forever" again: the older week is part of the pool and is accepted.
+    state.set_pool_retention(XITE, None).await.unwrap();
+    assert_eq!(state.pool_retention_weeks(XITE).await, None);
+    state.apply_inbound_pool_update(XITE, &shard(old), &again).await.unwrap();
+    assert_eq!(state.pool_all_records(XITE).await.len(), 3);
+    assert!(state.set_pool_retention("epix1nosuchxite", Some(6)).await.is_err());
 }

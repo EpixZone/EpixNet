@@ -3,10 +3,9 @@
 //! This is the app-neutral middle layer between the generic pool
 //! ([`epix_content::pool`] / `epix_ui::pool`) and a concrete encrypted app:
 //!
-//! - [`engine`] — the crypto [`Engine`](engine::Engine) trait (seal / detect /
-//!   open sealed envelopes with detection tags and ratchet sessions), plus a
-//!   deterministic, **insecure** [`FakeEngine`](engine::FakeEngine) for tests.
-//!   The real X3DH + Double Ratchet impl is the separate `epix-pairwise-engine` crate.
+//! - [`engine`] — the crypto [`Engine`](engine::Engine) trait: key bundles, the
+//!   handshake of a first contact and the ratchet of a session, one slot at a
+//!   time. The implementation is the separate `epix-pairwise-engine` crate.
 //! - [`store`] — the [`EnvelopeStore`](store::EnvelopeStore) trait a consuming
 //!   app implements over its own private index, and the value types that cross
 //!   the boundary.
@@ -32,17 +31,21 @@ pub mod indexer;
 pub mod multislot;
 pub mod store;
 
-pub use engine::{Begun, Engine, EngineError, FakeEngine, IdentitySecret, Opened, Sealed};
+pub use engine::{
+    Begun, BundleInfo, Engine, EngineError, FirstContactScan, HeldPrekey, IdentitySecret,
+    OpenedFirst, OpenedSlot, PrekeySecret, SealedSlot, SessionFacts, SLOT_LEN, SLOT_PAYLOAD,
+};
 pub use indexer::{
-    new_conv_id, process_record, process_record_one, process_record_with_peer_status, send_message,
-    ProcessOutcome, SendResult,
+    new_conv_id, probe_record, process_record, process_record_one, record_id,
+    retry_pending_openers, scan_batch, Generation, LocalIdentity, ProcessContext, ProcessOutcome,
+    SendResult, GENERATION_SPAN_WEEKS,
 };
 pub use multislot::{
-    MailOrigin, prepare_multi_with_origin, prepare_multi_scheduled, prepare_multi_with_rln_reserved_scheduled,
-    prepare_multi_with_rln_scheduled, send_multi, send_multi_scheduled, send_multi_with_rln,
-    send_multi_with_rln_scheduled, Dest, PreparedSend, RlnProofMaterial, SLOTS,
+    body_capacity, bucket_for, prepare_send, send, BodyPlain, Dest, MailOrigin, PreparedSend,
+    RlnProofMaterial, RlnProver, SendRequest, SlotPayload, BODY_OVERHEAD, FIXED_LEN, SLOTS,
 };
 pub use store::{
-    EnvelopeStore, InboundCommit, NewSession, OutboundCommit, OutboundMessage, OutboundRecovery,
-    OutboundSession, PendingOutbound, RlnReservation, SessionMatch, DEFAULT_APP, TAG_LOOKAHEAD,
+    EnvelopeStore, InboundCommit, InboundSession, OpenerClaim, OpenerLedger, OutboundCommit,
+    OutboundMessage, OutboundRecovery, OutboundSession, PendingOutbound, RlnReservation,
+    SessionMatch, SENT_COPY_IN, SENT_COPY_OUT,
 };

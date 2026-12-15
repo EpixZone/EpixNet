@@ -22,9 +22,10 @@ epix-chain = { path = "../epix-chain" }
 # epix-rln = anonymous rate-limiting (RLN) admission for rln_required pools.
 # Pulls the zerokit/arkworks proving stack into the node binary.
 epix-rln = { path = "../epix-rln" }
-# The real mail crypto engine (X3DH + Double Ratchet). The node ships this as
-# the default mail engine; the FakeEngine remains only for dev/testing.
-epix-pairwise-engine = { path = "../epix-pairwise-engine" }
+# The channel crypto engine. `kept-dh` runs the X25519 of a pool scan on
+# AWS-LC where AWS-LC has an assembly X25519 (the engine's Cargo.toml names
+# the targets); elsewhere it changes nothing.
+epix-pairwise-engine = { path = "../epix-pairwise-engine", features = ["kept-dh"] }
 async-trait = "0.1"
 serde_json = "1"
 base64 = "0.23"

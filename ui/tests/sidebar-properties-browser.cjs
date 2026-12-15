@@ -566,7 +566,7 @@ async function globeInteraction(page) {
       } else if (mode === "blacklist") {
         await deleting.getByText("Blacklist", {exact: true}).click();
         await deleting.locator('.notification input[placeholder="Reason"]').fill("Fixture reason");
-        const blocked = await command(deleting, "siteblockAdd", () => deleting.getByText("Delete and Blacklist", {exact: true}).click());
+        const blocked = await command(deleting, "siteblockAdd", () => deleting.locator('.notification:has(input[placeholder="Reason"]) .button').click());
         assert.deepEqual(blocked.params, [address, "Fixture reason"]);
       } else await command(deleting, "siteDelete", () => deleting.getByText("Delete this xite", {exact: true}).click());
       await deleting.close();

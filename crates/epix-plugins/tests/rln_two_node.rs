@@ -18,7 +18,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use epix_channel::ChannelDb;
 use epix_content::pool as content_pool;
-use epix_envelope::{send_multi_with_rln, Dest, Engine, IdentitySecret};
+use epix_envelope::{Dest, IdentitySecret, RlnProofMaterial, SendRequest, SendResult};
 use epix_pairwise_engine::PairwiseEngine;
 use epix_plugins::RlnAdmission;
 use epix_rln::{commitment_to_hex, message_signal, PoolGate, RlnIdentity};
@@ -27,7 +27,64 @@ use epix_ui::state::{AppState, XiteEntry};
 use epix_xite::XiteStorage;
 use serde_json::{json, Value};
 
+mod common;
+
 const XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
+
+/// The smallest pad bucket of the pool: one unit of the rate limit.
+const SMALLEST_BUCKET: usize = 20_480;
+
+/// Seal one record with a rate-limit proof from `prove`, and store it.
+#[allow(clippy::too_many_arguments)]
+fn send_multi_with_rln(
+    db: &ChannelDb,
+    engine: &PairwiseEngine,
+    identity_id: i64,
+    id_secret: &IdentitySecret,
+    my_xid: &str,
+    members: &[String],
+    dests: &[Dest],
+    conv_id: [u8; 16],
+    subject: &str,
+    body: &str,
+    now_ms: i64,
+    rule: &content_pool::PoolRule,
+    record_own: bool,
+    prove: &dyn Fn(&[u8], i64) -> Result<Vec<u8>, String>,
+) -> epix_core::Result<SendResult> {
+    let prover = |ct: &[u8], epoch: i64| {
+        prove(ct, epoch).map(|proof| RlnProofMaterial {
+            proof,
+            reservation: None,
+        })
+    };
+    epix_envelope::send(
+        db,
+        engine,
+        &SendRequest {
+            identity_id,
+            id_secret,
+            my_xid,
+            my_inst: &[1u8; 16],
+            members,
+            dests,
+            conv_id,
+            subject,
+            body,
+            now_ms,
+            next_attempt_ms: now_ms,
+            rule,
+            record_own,
+            mail_origin: None,
+            rln_prover: Some(&prover),
+        },
+    )
+}
+
+/// The signed bundle of the device with seed `[seed; 32]`, valid at `now_ms`.
+fn bundle_of(engine: &PairwiseEngine, seed: u8, xid: &str, now_ms: i64) -> Value {
+    common::Device::new(engine, seed, xid, now_ms).bundle
+}
 const RLN_LIMIT: u32 = 1;
 
 /// A pool descriptor that requires RLN, carrying the owner-signed member roster.
@@ -39,8 +96,8 @@ fn pool_descriptor_with_limit(roster: &[String], limit: u32) -> serde_json::Valu
     json!({
         "address": XITE,
         "pool": { "channels": {
-            "dir": "pool", "class": "epix-pool-1", "since_week": 0, "fanout": 16,
-            "pow_bits": 6, "pad_buckets": [8192, 32768], "max_record_bytes": 60000,
+            "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+            "pow_bits": 6, "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
             "max_shard_bytes": 6_000_000, "sync_order": "newest_first",
             "rln_required": true, "rln_limit": limit, "rln_roster": roster
         }}
@@ -50,6 +107,8 @@ fn pool_descriptor_with_limit(roster: &[String], limit: u32) -> serde_json::Valu
 async fn node(data_root: &Path, xite_root: &Path, roster: &[String]) -> Arc<AppState> {
     std::fs::create_dir_all(xite_root).unwrap();
     let state = AppState::with_data_dir("test", data_root);
+    // A cheap pool for a fast test, below what a node carries.
+    state.set_pool_floors(None).await;
     state
         .add_xite(
             XITE,
@@ -73,8 +132,8 @@ fn conflicting_records(
         .upsert_identity("alice.epix", "epix1alice", 0, None)
         .unwrap();
     let secret = IdentitySecret::new([1u8; 32]);
-    let recipient = engine.publish_bundle(&IdentitySecret::new([2u8; 32]), "bob.epix");
-    let dests = [Dest { bundle: recipient }];
+    let recipient = bundle_of(&engine, 2, "bob.epix", now);
+    let dests = [Dest::open(&engine, &recipient).unwrap()];
     let gate = PoolGate::from_roster(
         message_signal(XITE.as_bytes()),
         RLN_LIMIT,
@@ -154,8 +213,8 @@ fn single_record_at(
         .upsert_identity("alice.epix", "epix1alice", 0, None)
         .unwrap();
     let secret = IdentitySecret::new([1u8; 32]);
-    let recipient = engine.publish_bundle(&IdentitySecret::new([2u8; 32]), "bob.epix");
-    let dests = [Dest { bundle: recipient }];
+    let recipient = bundle_of(&engine, 2, "bob.epix", sent_ms);
+    let dests = [Dest::open(&engine, &recipient).unwrap()];
     let gate = PoolGate::from_roster(
         message_signal(XITE.as_bytes()),
         RLN_LIMIT,
@@ -197,7 +256,7 @@ fn wire_record(rule: &content_pool::PoolRule, record: &Value) -> (String, Vec<u8
     let epoch = record.get("epoch").and_then(Value::as_i64).unwrap();
     let path = content_pool::shard_path(rule, epoch, &tag);
     let bytes =
-        serde_json::to_vec(&content_pool::make_pool_container(vec![record.clone()])).unwrap();
+        serde_json::to_vec(&content_pool::make_pool_container(rule, vec![record.clone()])).unwrap();
     (path, bytes)
 }
 
@@ -209,9 +268,9 @@ fn rewrap_same_proof(rule: &content_pool::PoolRule, source: &Value, tag_fill: u8
     record["author"] = json!(author);
     record["pow"] = json!(0);
     record.as_object_mut().unwrap().remove("sign");
-    content_pool::solve_pow(&mut record, rule.pow_bits);
+    content_pool::solve_pow(&mut record, rule, rule.pow_bits);
     record["sign"] =
-        json!(epix_crypt::sign(&epix_content::record_signed_data(&record), &private_key).unwrap());
+        json!(epix_crypt::sign(&content_pool::signed_data(&record, rule), &private_key).unwrap());
     record
 }
 
@@ -233,9 +292,9 @@ fn signed_rln_record(
         "author": author,
         "rln": base64::engine::general_purpose::STANDARD.encode(proof),
     });
-    content_pool::solve_pow(&mut record, rule.pow_bits);
+    content_pool::solve_pow(&mut record, rule, rule.pow_bits);
     record["sign"] =
-        json!(epix_crypt::sign(&epix_content::record_signed_data(&record), &private_key).unwrap());
+        json!(epix_crypt::sign(&content_pool::signed_data(&record, rule), &private_key).unwrap());
     record
 }
 
@@ -261,8 +320,8 @@ async fn rln_gates_records_across_two_nodes() {
     let alice_db = ChannelDb::memory().unwrap();
     let alice_id = alice_db.upsert_identity("alice.epix", "epix1alice", 0, None).unwrap();
     let alice_secret = IdentitySecret::new([1u8; 32]);
-    let bob_bundle = engine.publish_bundle(&IdentitySecret::new([2u8; 32]), "bob.epix");
-    let dests = [Dest { bundle: bob_bundle.clone() }];
+    let bob_bundle = bundle_of(&engine, 2, "bob.epix", now);
+    let dests = [Dest::open(&engine, &bob_bundle).unwrap()];
 
     // Alice's prover: a gate built from the roster (as the node's would be).
     let alice_gate = PoolGate::from_roster(domain, RLN_LIMIT, &[alice_rln.commitment()]).unwrap();
@@ -654,9 +713,11 @@ async fn partial_overlap_partitions_converge_on_one_persisted_window() {
     b.refresh_pool_rules(XITE).await;
     let rule = a.pool_rules_for(XITE).await.into_iter().next().unwrap();
 
-    let ct = vec![73u8; 32_768];
-    let weight = epix_rln::bucket_weight(ct.len(), 8_192);
-    assert_eq!(weight, 4);
+    // A record of the second bucket spends two units. Two of them that start
+    // one unit apart overlap in one unit.
+    let ct = vec![73u8; 40_960];
+    let weight = epix_rln::bucket_weight(ct.len(), SMALLEST_BUCKET);
+    assert_eq!(weight, 2);
     let gate = PoolGate::from_roster(
         message_signal(XITE.as_bytes()),
         LIMIT,
@@ -664,7 +725,7 @@ async fn partial_overlap_partitions_converge_on_one_persisted_window() {
     )
     .unwrap();
     let first_proof = gate.prove_as(&alice, epoch as u64, 0, weight, &ct).unwrap();
-    let overlap_proof = gate.prove_as(&alice, epoch as u64, 2, weight, &ct).unwrap();
+    let overlap_proof = gate.prove_as(&alice, epoch as u64, 1, weight, &ct).unwrap();
     let first = signed_rln_record(&rule, epoch, 41, &ct, &first_proof);
     let overlap = signed_rln_record(&rule, epoch, 42, &ct, &overlap_proof);
     let first_id = pool_record_id(&first).unwrap();
@@ -820,7 +881,7 @@ async fn root_content_change_refreshes_rln_roster_without_restart() {
             XITE,
             &bob,
             content_pool::epoch_now(epix_core::time::now_ms()),
-            &[0u8; 8192],
+            &[0u8; SMALLEST_BUCKET],
         )
         .unwrap_err()
         .contains("no RLN roster"),
@@ -843,7 +904,7 @@ async fn sender_rail_refuses_past_the_allowance() {
     rln.refresh(&n, XITE).await;
 
     let epoch = 500i64;
-    let ct = vec![0u8; 8192]; // one smallest-bucket unit
+    let ct = vec![0u8; SMALLEST_BUCKET]; // one smallest-bucket unit
 
     // First send in the epoch succeeds (spends the 1-unit allowance).
     assert!(rln.prove_for(XITE, &alice_rln, epoch, &ct).is_ok(), "first send is within allowance");
