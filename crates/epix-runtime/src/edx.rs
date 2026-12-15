@@ -4196,6 +4196,17 @@ impl RuntimeEdxFetcher {
                 .await;
             return false;
         }
+        // A deferred manifest still has to pass its own commit checks.
+        // Signal store readiness without touching the live path or
+        // counting the same bytes again when the transaction installs it.
+        if r.store_only {
+            if !store.is_complete(r.id).unwrap_or(false) {
+                return false;
+            }
+            progress.file(&r.path, size);
+            batch.done.push(r.path.clone());
+            return true;
+        }
         if let Err(e) = self
             .materialize(
                 address,
@@ -4310,6 +4321,21 @@ impl RuntimeEdxFetcher {
         let mut plain: Vec<Res> = Vec::new();
         let mut shard_paths: Vec<ShardRes> = Vec::new();
         for w in want {
+            // A prefetch has only a verified object ID and size. Never
+            // resolve it from a different, already committed manifest.
+            if w.store_only {
+                match (w.id, w.size) {
+                    (Some(id), Some(size)) => plain.push(Res {
+                        path: w.inner_path,
+                        id,
+                        size,
+                        authority: None,
+                        store_only: true,
+                    }),
+                    _ => batch.missed.push(w.inner_path),
+                }
+                continue;
+            }
             if content
                 .as_ref()
                 .is_some_and(|c| epix_blob::manifest::edx_shard_entry(c, &w.inner_path).is_some())
@@ -4327,6 +4353,7 @@ impl RuntimeEdxFetcher {
             match resolved {
                 Some((id, size)) => plain.push(Res {
                     path: w.inner_path,
+                    store_only: false,
                     id,
                     size,
                     authority: w.authority,
@@ -4386,6 +4413,14 @@ impl RuntimeEdxFetcher {
         progress: &BatchProgress,
         batch: &mut EdxBatch,
     ) -> bool {
+        if r.store_only {
+            if r.id != ObjId::of(&[]) {
+                return false;
+            }
+            progress.file(&r.path, 0);
+            batch.done.push(r.path.clone());
+            return true;
+        }
         if let Err(e) = self
             .state
             .edx_materialize_file(address, &r.path, r.id, &[], r.authority.as_ref())
@@ -4802,6 +4837,7 @@ impl BatchProgress {
 /// its declared size. Module-level so the order-policy tier pass can hand a
 /// tier's files to [`RuntimeEdxFetcher::fetch_tier`].
 struct Res {
+    store_only: bool,
     path: String,
     id: ObjId,
     size: u64,
@@ -7538,6 +7574,79 @@ mod tests {
             .await;
         state.add_peers(address, [epix_core::PeerAddr::Ip(addr)]).await;
         (state, dir)
+    }
+
+    #[tokio::test]
+    async fn store_only_prefetch_reports_verified_objects_without_installing_or_double_counting() {
+        let (address, cb, content, movie, addr, _pk) = spawn_seeder().await;
+        let (state, dir) = client_for(&address, &cb, &content, addr).await;
+        let store = state.edx_store().await.unwrap();
+        let index = epix_blob::manifest::edx_entry(&content, "index.html").unwrap();
+        let video = epix_blob::manifest::edx_entry(&content, "movie.bin").unwrap();
+        let prefetch = |path: &str, id, size| EdxWant {
+            store_only: true,
+            id,
+            size,
+            ..EdxWant::path(path)
+        };
+
+        // One target already has a signed path that would allow a normal
+        // materialization. The other is still absent from the live manifest.
+        let wants = vec![
+            prefetch("index.html", Some(index.b3), Some(index.size)),
+            prefetch("data/pending.json", Some(video.b3), Some(video.size)),
+        ];
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let ready: EdxBatchProgress = {
+            let seen = seen.clone();
+            let root = dir.path().to_path_buf();
+            Arc::new(move |path, size, _| {
+                let id = match path {
+                    "index.html" => index.b3,
+                    "data/pending.json" => video.b3,
+                    _ => panic!("unexpected prefetch callback for {path}"),
+                };
+                assert_eq!(store.info(id).unwrap(), Some((size, true)));
+                assert!(!root.join(path).exists());
+                seen.lock().unwrap().push(path.to_string());
+            })
+        };
+        let batch = state
+            .edx_fetch_files(&address, wants, vec![PeerAddr::Ip(addr)], None, Some(ready))
+            .await
+            .unwrap();
+        assert!(batch.missed.is_empty());
+        assert_eq!(batch.bytes, 0);
+        assert_eq!(batch.done, *seen.lock().unwrap());
+        assert_eq!(batch.done.len(), 2);
+        for path in ["index.html", "data/pending.json"] {
+            assert!(batch.done.iter().any(|done| done == path));
+            assert!(!dir.path().join(path).exists());
+        }
+
+        // A malformed prefetch cannot fall back to the live declaration or
+        // mistake a cached object of a different size for the requested one.
+        let check = vec![
+            prefetch("index.html", None, None),
+            prefetch("wrong-size", Some(video.b3), Some(video.size + 1)),
+            prefetch("wrong-empty", Some(index.b3), Some(0)),
+            prefetch("empty", Some(ObjId::of(&[])), Some(0)),
+        ];
+        let checked = state.edx_fetch_files(&address, check, vec![], None, None).await.unwrap();
+        assert_eq!(checked.done, ["empty"]);
+        assert_eq!(checked.missed.len(), 3);
+        assert_eq!(checked.bytes, 0);
+        assert!(!dir.path().join("empty").exists());
+        assert!(!dir.path().join("index.html").exists());
+
+        // The real signed paths can now install from the cache alone.
+        let install = vec![EdxWant::path("index.html"), EdxWant::path("movie.bin")];
+        let installed = state.edx_fetch_files(&address, install, vec![], None, None).await.unwrap();
+        assert!(installed.missed.is_empty());
+        assert_eq!(installed.bytes, index.size + video.size);
+        assert_eq!(std::fs::read(dir.path().join("index.html")).unwrap(), vec![b'h'; 5000]);
+        assert_eq!(std::fs::read(dir.path().join("movie.bin")).unwrap(), movie);
+        assert!(!dir.path().join("data/pending.json").exists());
     }
 
     /// Revert must replace an edited file even when the object store still

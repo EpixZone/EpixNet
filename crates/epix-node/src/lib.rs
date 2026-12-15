@@ -2213,7 +2213,8 @@ async fn apply_child_manifest_results(
     address: &str,
     candidates: Vec<(String, bool)>,
     mut outcomes: std::collections::HashMap<String, ChildManifestResult>,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, usize) {
+    let mut deferred = 0;
     let mut current = Vec::new();
     let mut arrived = Vec::new();
     for (path, has_old_disk) in candidates {
@@ -2225,7 +2226,7 @@ async fn apply_child_manifest_results(
             Some((Ok(epix_ui::state::InboundUpdate::NotChanged), _)) => current.push(path),
             // Staged for the post-level batch fetch: not on disk yet, and not
             // a failure - the pending relay commits it once its files land.
-            Some((Ok(epix_ui::state::InboundUpdate::Deferred), _)) => {}
+            Some((Ok(epix_ui::state::InboundUpdate::Deferred), _)) => deferred += 1,
             Some((Err(error), legacy)) => {
                 report_child_manifest_failure(state, address, &path, &error, &legacy).await;
                 if has_old_disk {
@@ -2247,7 +2248,7 @@ async fn apply_child_manifest_results(
             }
         }
     }
-    (current, arrived)
+    (current, arrived, deferred)
 }
 
 async fn verify_current_child_manifests(
@@ -2400,22 +2401,23 @@ async fn sync_child_manifest_levels(
     address: &str,
     ordered: Vec<(String, f64)>,
     t0: std::time::Instant,
-) -> (Vec<epix_xite::FileEntry>, Vec<String>) {
+) -> (Vec<epix_xite::FileEntry>, Vec<String>, usize) {
     use std::collections::{BTreeMap, HashSet};
 
     let mut child_files = Vec::new();
+    let mut deferred = 0;
     let mut arrived = Vec::new();
     let mut seen = HashSet::new();
     let mut walk = match xite.begin_verified_manifest_walk(Vec::new(), CHILD_MANIFEST_LIMIT) {
         Ok(Some(walk)) => walk,
-        Ok(None) => return (child_files, arrived),
+        Ok(None) => return (child_files, arrived, deferred),
         Err(error) => {
             if let Some(state) = progress {
                 state
                     .log("WARNING", format!("Stored child walk refused root: {error}"))
                     .await;
             }
-            return (child_files, arrived);
+            return (child_files, arrived, deferred);
         }
     };
     let mut pending: BTreeMap<usize, Vec<(String, f64)>> = BTreeMap::new();
@@ -2446,8 +2448,9 @@ async fn sync_child_manifest_levels(
                         let outcomes =
                             fetch_child_manifest_candidates(state, address, wants, peers).await;
                         fetched += outcomes.len();
-                        let (mut resolved, mut page_arrived) =
+                        let (mut resolved, mut page_arrived, page_deferred) =
                             apply_child_manifest_results(state, address, page, outcomes).await;
+                        deferred += page_deferred;
                         current.append(&mut resolved);
                         arrived.append(&mut page_arrived);
                     }
@@ -2472,7 +2475,7 @@ async fn sync_child_manifest_levels(
             }
         }
     }
-    (child_files, arrived)
+    (child_files, arrived, deferred)
 }
 
 #[derive(Default)]
@@ -2541,7 +2544,6 @@ async fn fetch_child_data_page(
     address: &str,
     peers: &[PeerAddr],
     page: Vec<epix_xite::FileEntry>,
-    staged: Option<&serde_json::Value>,
 ) -> (Vec<String>, Vec<epix_xite::FileEntry>) {
     use std::collections::HashSet;
 
@@ -2565,7 +2567,7 @@ async fn fetch_child_data_page(
                 callback_failures.lock().unwrap().insert(error.into_inner());
             }
         });
-    let fetch = state.edx_first(address, page, peers.to_vec(), staged, None, Some(on_file));
+    let fetch = state.edx_first(address, page, peers.to_vec(), None, None, Some(on_file));
     let ingest_state = state.clone();
     let ingest_address = address.to_string();
     let ingest = async move {
@@ -2611,7 +2613,6 @@ async fn fetch_child_data_files(
     address: &str,
     peers: &[PeerAddr],
     needed: Vec<epix_xite::FileEntry>,
-    staged: Option<&serde_json::Value>,
 ) -> Vec<String> {
     let total = needed.len();
     state
@@ -2638,16 +2639,10 @@ async fn fetch_child_data_files(
             announced = true;
         }
         let (mut page_arrived, page_unavailable) =
-            fetch_child_data_page(xite, state, address, peers, page, staged).await;
+            fetch_child_data_page(xite, state, address, peers, page).await;
         arrived.append(&mut page_arrived);
-        // A staged (deferred-children) batch is a store prefetch: its files
-        // cannot materialize until the promote pass commits their manifests,
-        // so every one of them "misses" here by design. Reporting them as
-        // failed would light the dashboard's failure pill for a normal clone.
-        if staged.is_none() {
-            for file in page_unavailable {
-                unavailable.record(state, address, file).await;
-            }
+        for file in page_unavailable {
+            unavailable.record(state, address, file).await;
         }
     }
     if unavailable.count > 0 {
@@ -2835,7 +2830,7 @@ async fn sync_declared_child_data(
     if needed.is_empty() {
         return arrived;
     }
-    let mut data_arrived = fetch_child_data_files(xite, state, address, peers, needed, None).await;
+    let mut data_arrived = fetch_child_data_files(xite, state, address, peers, needed).await;
     arrived.append(&mut data_arrived);
     arrived
 }
@@ -2888,12 +2883,14 @@ async fn sync_included_content(
     // While the levels run, inbound pushes for this xite's children defer
     // instead of fetching inline (see active_child_syncs): a push holding a
     // child's manifest guard across a slow pull would stall the level pass.
-    if let Some(state) = progress {
-        state.begin_child_sync(address).await;
-    }
-    let (child_files, arrived) =
+    let _sync = match progress {
+        Some(state) => Some(state.begin_child_sync(address).await),
+        None => None,
+    };
+    let (child_files, arrived, deferred) =
         sync_child_manifest_levels(xite, manifest_peers, progress, address, ordered.clone(), t0).await;
-    let (mut child_files, arrived) = if arrived.is_empty()
+    let (mut child_files, arrived, deferred) = if arrived.is_empty()
+        && deferred == 0
         && child_files.is_empty()
         && single_live
         && swarm.len() > 1
@@ -2901,9 +2898,9 @@ async fn sync_included_content(
         trace_clone!(t0, "live-peer pass served nothing, retrying over the swarm");
         sync_child_manifest_levels(xite, &swarm, progress, address, ordered, t0).await
     } else {
-        (child_files, arrived)
+        (child_files, arrived, deferred)
     };
-    trace_clone!(t0, "all levels done, {} manifest(s) arrived", arrived.len());
+    trace_clone!(t0, "all levels done, {} manifest(s) arrived, {deferred} staged", arrived.len());
     // The levels above cover only the manifests the peer listed, so a
     // committed child's missing or mismatched file is retried only when some
     // peer happens to list that child. Re-check the manifests already on
@@ -2923,7 +2920,7 @@ async fn sync_included_content(
     // pass already carries - and its union fetch can hang (observed live:
     // 10 seconds of a 26 second clone burned on a sweep that delivered
     // nothing). Run it only on quiet passes, still bounded.
-    if arrived.is_empty() {
+    if arrived.is_empty() && deferred == 0 {
         if tokio::time::timeout(
             std::time::Duration::from_secs(10),
             fetch_changed_child_merges(progress, address, &arrived, &swarm),
@@ -2936,10 +2933,13 @@ async fn sync_included_content(
             trace_clone!(t0, "merge sweep done");
         }
     } else {
-        trace_clone!(t0, "merge sweep skipped, {} fresh manifest(s)", arrived.len());
+        trace_clone!(t0, "merge sweep skipped, {} fresh manifest(s)", arrived.len() + deferred);
     }
-    let arrived =
-        sync_declared_child_data(xite, progress, address, &swarm, child_files, arrived).await;
+    // A slow repair of an older file must not delay fresh authors.
+    let (arrived, ()) = tokio::join!(
+        sync_declared_child_data(xite, progress, address, &swarm, child_files, arrived),
+        sync_deferred_children(progress, address, &swarm, t0),
+    );
     if let Some(state) = progress {
         state.clear_bad_files(address, &arrived).await;
         let pruned = state.prune_verified_bad_files(address).await;
@@ -2948,20 +2948,10 @@ async fn sync_included_content(
         }
     }
     trace_clone!(t0, "declared data done");
-    sync_deferred_children(xite, progress, address, &swarm, t0).await;
-    if let Some(state) = progress {
-        state.end_child_sync(address).await;
-    }
     (0, arrived)
 }
 
-/// Complete the children the level pass staged with `defer_required_fetch`:
-/// pull every still-missing file in ONE batch over the proven clone peers,
-/// then promote the pending relays so the manifests commit now instead of on
-/// the periodic retry. Files the batch could not land stay pending; the
-/// retry pass keeps working on them as before.
 async fn sync_deferred_children(
-    xite: &Xite,
     progress: Option<&Arc<AppState>>,
     address: &str,
     peers: &[PeerAddr],
@@ -2970,19 +2960,11 @@ async fn sync_deferred_children(
     let Some(state) = progress else {
         return;
     };
-    let (needed, staged) = state.deferred_child_batch(address).await;
-    if !needed.is_empty() {
-        trace_clone!(
-            t0,
-            "deferred child batch START, {} file(s)",
-            needed.len()
-        );
-        let landed =
-            fetch_child_data_files(xite, state, address, peers, needed, Some(&staged)).await;
-        trace_clone!(t0, "deferred child batch done, {} landed", landed.len());
-    }
-    state.promote_deferred_children().await;
-    trace_clone!(t0, "deferred children promoted");
+    trace_clone!(t0, "prefetching deferred children for {address}");
+    let count = state.prefetch_deferred_children(address, peers).await;
+    trace_clone!(t0, "prefetch finished for {address}, {count} requested");
+    state.promote_deferred_children(address).await;
+    trace_clone!(t0, "deferred children promoted for {address}");
 }
 
 /// Every non-root `content.json` under `root` (per-user / included content
