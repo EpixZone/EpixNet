@@ -1,0 +1,33 @@
+(* Established mail, arbitrary sessions. Reveal the header key and either
+   message-key input, then allow active network substitution. The event
+   includes the header fields, identity of the slot, and entire sealed
+   body. This checks the binding independently of header confidentiality. *)
+const revealEC, revealPQ: bitstring.
+free content: bitstring [private].
+fun hn(bitstring): bitstring.
+event emitted(bitstring,bitstring,bitstring,bitstring,bitstring).
+event readSlot(bitstring,bitstring,bitstring,bitstring,bitstring).
+query attacker(content).
+query mode:bitstring,t:bitstring,h:bitstring,b:bitstring,k:bitstring;
+    event(readSlot(mode,t,h,b,k)) ==> event(emitted(mode,t,h,b,k)).
+query t:bitstring,h:bitstring,b:bitstring,k:bitstring; event(readSlot(revealPQ,t,h,b,k)).
+query t:bitstring,h:bitstring,b:bitstring,k:bitstring; event(readSlot(revealEC,t,h,b,k)).
+
+let slot(mode:bitstring,ec:bitstring,pq:bitstring) =
+    new tk:bitstring; new hk:bitstring; new fields:bitstring; new bodyKey:bitstring;
+    let mk = hybrid(pq,ec) in
+    let hdr = seal(fields,hk,hn(tk),tk) in
+    let body = seal(content,bodyKey,zero,empty) in
+    let wrapped = seal((payload2,mail,bodyKey,digest(body)),key(mk),nonce(mk),(tk,hdr)) in
+    event emitted(mode,tk,fields,body,mk);
+    out(net,(tk,hk,hdr,wrapped,body));
+    in(net,(=tk,chdr:bitstring,cslot:bitstring,cbody:bitstring));
+    let received = unseal(chdr,hk,hn(tk),tk) in
+    let (=payload2,=mail,bk:bitstring,=digest(cbody)) =
+        unseal(cslot,key(mk),nonce(mk),(tk,chdr)) in
+    let message = unseal(cbody,bk,zero,empty) in
+    event readSlot(mode,tk,received,cbody,mk).
+
+process
+    (! new ec:bitstring; new pq:bitstring; out(net,ec); slot(revealEC,ec,pq)) |
+    (! new ec:bitstring; new pq:bitstring; out(net,pq); slot(revealPQ,ec,pq))

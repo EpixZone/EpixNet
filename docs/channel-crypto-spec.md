@@ -1,8 +1,9 @@
 # Epix Channel: cryptographic protocol
 
-**Status:** no outside cryptographer has reviewed this protocol. It is written
-down here so that one can check the construction against the code, and so that
-nobody relies on a claim that has not been checked.
+**Review status.** See the [internal cryptographic review](channel-crypto-review.md)
+and [executable models](../verification/ecx/README.md). No independent
+cryptographer has reviewed this profile. The proofs cover specific abstract
+properties and do not establish security equivalence to another messenger.
 
 **Scope:** the pairwise engine (`crates/epix-pairwise-engine`), which serves
 1:1 threads and small groups by sealing one slot per recipient device, and the
@@ -40,9 +41,9 @@ Keys are 32 bytes unless stated. Code: `curve.rs`, `crypto.rs`, `pq.rs`,
 - **ML-KEM-1024** (FIPS 203; crate `libcrux-ml-kem`, pinned to an exact
   version). Public key 1568 bytes, ciphertext 1568 bytes, shared secret 32
   bytes. It is always used together with X25519, never instead of it.
-- **Kemeleon.** An encoding that makes an ML-KEM ciphertext indistinguishable
-  from random bytes. The byte layout is ours and is frozen; section 5 points to
-  its definition.
+- **Kemeleon.** A rejection encoding intended to make an ML-KEM ciphertext
+  look random. Section 5 links the frozen ECX byte layout. Distribution tests
+  give empirical evidence only.
 - **HKDF-SHA256.** `HKDF(salt, ikm, info, L)` is extract then expand.
 - **HMAC-SHA256.** `MAC(key, data)`, 32 bytes.
 - **AEAD.** ChaCha20-Poly1305 with a 16-byte tag.
@@ -197,8 +198,9 @@ Steps 1 and 2 are done once per slot, step 3 once per slot and generation. A
 record whose slots were all tried and did not open is marked, per identity,
 and never probed again.
 
-The handshake authenticates the sender implicitly: only the holder of `IK_A`
-can compute `DH1`. Nothing is signed, so a message is deniable. The node binds
+The handshake uses `DH1` for implicit sender authentication. With honest,
+uncompromised keys, A and B can compute this value using their respective
+private keys. The payload has no identity signature. The node binds
 `IK_A` to a **name** separately: it must find `IK_A` in a published, verified
 bundle of the name the body claims before it shows that name (section 6).
 
@@ -300,8 +302,12 @@ The payload authenticates the complete encrypted header and public tag.
 Only an authenticated slot can advance Braid. A transaction checks the
 stored session against the state used to seal or open, installs the new
 state and replacement tags, and records the outbox entry or processed mark.
-A retry reuses the committed ciphertext. A restored or forked live session
-can repeat keys and nonces. Recovery requires a fresh incarnation.
+A retry reuses the committed ciphertext. A losing local trial must stay
+private. Before using or saving a serialized session, the engine checks
+role and opener consistency, component lengths, active and staged epoch
+indices, and skipped-key counts, bounds and ordering. These checks cannot
+detect a consistent rollback. A restored or forked live session can repeat
+keys and nonces. Recovery requires a fresh incarnation.
 
 ---
 
@@ -335,8 +341,9 @@ Every slot is 1888 bytes:
 The DH counters are little-endian. Wire epoch, PQ counter and previous
 PQ sending count are big-endian. The nonce of an established header is
 `HKDF(salt = empty, ikm = tag, info = "epix-channel/est-hdr-nonce/v2", 12)`.
-Each header key belongs to one tag index, so a key and a nonce never repeat
-together. `fc_key` seals one header only.
+Each header key belongs to one tag index. Publication of a single encrypted
+slot at that index depends on atomic commit and nonforking state.
+`fc_key` seals one opener header.
 
 Ordinary mail and sent copies use 114 payload bytes and zero padding.
 
@@ -372,9 +379,10 @@ alone hides the ciphertext only from someone who cannot compute `DH2`. The
 encoding is what keeps a first-contact slot looking random to someone who
 later gets a device's identity key.
 
-A first-contact slot, an established slot and a dummy slot have the same width
-and the same look. An observer cannot count the devices a send reaches, nor
-tell a new thread from a reply.
+A first-contact slot, an established slot and a dummy slot have the same
+width. Concealing how many devices a send reaches and whether it opens a
+thread also requires that observers cannot distinguish these encodings.
+The symbolic models do not verify this property.
 
 ---
 
@@ -434,11 +442,11 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
   message, tag and header chains. An in-flight exchange can still depend on
   stolen randomness. Recovery requires bidirectional delivery and secure
   deletion of old state. It has no fixed time bound.
-- **Deniability.** Nothing in a message is signed by the sender's identity.
-  The pool record is signed by a throwaway key that is made for that record.
-- **What an observer sees.** How many records a pool gets, on which day, and
-  which of three sizes each has. Not the sender, the recipient, the thread, the
-  number of devices, or whether a record opens a thread.
+- **Signatures.** A throwaway key signs the pool record. The message has no
+  sender identity signature. This alone does not prove deniability.
+- **Observability.** The pool exposes record counts, days and size buckets.
+  The wire format omits explicit party, thread and device-count fields.
+  Timing and transport information can still link activity.
 
 ## 8. Limits
 
@@ -514,10 +522,12 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
 
 ## 11. For a reviewer
 
-The bounded model in `src/tests/braid_model.rs` covers four epochs and
-ideal authenticated components. It checks reachability of progress given
-eventual two-way delivery and compares the real transitions with the model.
-It does not establish cryptographic security or cover arbitrary histories.
+The [model inventory](../verification/ecx/README.md) separates symbolic
+secrecy and authentication, inductive state invariants and implementation
+tests. The [Rust Braid model](../crates/epix-pairwise-engine/src/tests/braid_model.rs)
+covers four epochs of ideal authenticated components. Its companion test
+compares the real transitions against the bounded model. The following
+questions remain open for independent review.
 
 - [ ] Review key separation, Braid authentication, the complete header
       binding, epoch changes, delayed delivery and skipped-key expiry.

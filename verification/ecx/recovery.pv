@@ -1,0 +1,53 @@
+(* Passive observer after a one-time copy of the old state and the first
+   offerer's private key. Expose the assembled KEM public keys, ciphertexts,
+   authenticators, both classical message keys and the NEW chain states
+   after use. An honest, fresh, completed second exchange is assumed.
+   No hidden authenticated channel is used to carry new secrets. *)
+const first, second: bitstring.
+free exposed, healed, prior: bitstring [private].
+fun output(bitstring,bitstring): bitstring.
+fun authStep(bitstring,bitstring,bitstring): bitstring.
+fun confirm(bitstring,bitstring,bitstring): bitstring.
+fun epochRoot(bitstring,bitstring): bitstring.
+fun epochChain(bitstring,bitstring): bitstring.
+fun route(bitstring,bitstring): bitstring.
+fun next(bitstring): bitstring.
+fun hk(bitstring): bitstring.
+fun tag(bitstring): bitstring.
+fun hn(bitstring): bitstring.
+free privateFields: bitstring [private].
+query attacker(prior).
+query attacker(healed).
+query attacker(privateFields).
+(* Positive control. The in-flight offerer's secret was in the snapshot. *)
+query attacker(exposed).
+
+process
+    new previous:bitstring; new previousInput:bitstring; new oldAuth:bitstring;
+    let oldRoot = epochRoot(previous,previousInput) in
+    let oldChain = epochChain(previous,previousInput) in
+    new d1:bitstring; new r1:bitstring;
+    new d2:bitstring; new r2:bitstring;
+    new ec0:bitstring; new ec1:bitstring; new ec2:bitstring;
+    let old = hybrid(pqMsg(oldChain),ec0) in
+    out(net,seal(prior,key(old),nonce(old),empty));
+    out(net,(oldRoot,oldAuth,next(oldChain),d1,ec0,ec1,ec2));
+    let c1 = ct(ek(d1),r1) in
+    let q1 = output(first,ss(ek(d1),r1)) in
+    let auth1 = authStep(oldAuth,q1,first) in
+    out(net,(ek(d1),c1,confirm(auth1,first,c1)));
+    let rk1 = epochRoot(oldRoot,q1) in
+    let m1 = hybrid(pqMsg(epochChain(oldRoot,q1)),ec1) in
+    out(net,seal(exposed,key(m1),nonce(m1),empty));
+    let c2 = ct(ek(d2),r2) in
+    let q2 = output(second,ss(ek(d2),r2)) in
+    let auth2 = authStep(auth1,q2,second) in
+    out(net,(ek(d2),c2,confirm(auth2,second,c2)));
+    let rk2 = epochRoot(rk1,q2) in
+    let ck2 = epochChain(rk1,q2) in
+    let routing = route(rk1,q2) in
+    let t = tag(routing) in
+    let hdr = seal(privateFields,hk(routing),hn(t),t) in
+    let m2 = hybrid(pqMsg(ck2),ec2) in
+    out(net,(t,hdr,seal(healed,key(m2),nonce(m2),(t,hdr))));
+    out(net,(rk2,auth2,next(ck2),next(routing)))

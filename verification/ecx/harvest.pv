@@ -1,0 +1,41 @@
+(* Record now, disclose either private contribution later. Outputs only.
+   One independent opener per case. Publish all transcript inputs other
+   than the fresh header field, including the unmasked KEM ciphertext.
+   The bothLost instance is a reachability control. *)
+const dhLost, kemLost, bothLost: bitstring.
+free pqProtected, ecProtected, readable: bitstring [private].
+free pqHeader, ecHeader, clearHeader: bitstring [private].
+query attacker(pqProtected).
+query attacker(ecProtected).
+query attacker(pqHeader).
+query attacker(ecHeader).
+query attacker(readable).
+query attacker(clearHeader).
+
+let opener(mode:bitstring,text:bitstring,headerField:bitstring) =
+    new a:scalar; new b:scalar; new sp:scalar; new d:bitstring;
+    new e:scalar; new rat:scalar; new coins:bitstring; new k:bitstring;
+    let kem = ct(ek(d),coins) in
+    let t = pub(e) in
+    let bundle = (v5,bob,pub(b),pub(sp),ek(d)) in
+    let h1 = digest((digest((mail,digest(bundle))),t,kem)) in
+    let fields = (pub(a),pub(rat),headerField) in
+    let h2 = digest((h1,fields,hs3)) in
+    let d1 = dh(pub(sp),a) in let d2 = dh(pub(b),e) in let d3 = dh(pub(sp),e) in
+    let shared = ss(ek(d),coins) in
+    let hdr = seal(fields,fc(h1,d2,d3,shared),zero,h1) in
+    let root = sk3(d1,d2,d3,shared,h2) in
+    let mk = initialMK(root,dh(pub(sp),rat)) in
+    let body = seal(text,k,zero,empty) in
+    let slot = seal((payload2,mail,k,digest(body)),key(mk),nonce(mk),h2) in
+    out(net,(pub(a),pub(rat),bundle,t,kem,hdr,slot,body));
+    (* Also give away h2 so obscurity of the header field cannot
+       explain any content secrecy result. *)
+    out(net,h2);
+    if mode = dhLost then out(net,(a,b,e,sp,rat)) else
+    if mode = kemLost then out(net,d) else out(net,(a,b,e,sp,rat,d)).
+
+process
+    opener(dhLost,pqProtected,pqHeader) |
+    opener(kemLost,ecProtected,ecHeader) |
+    opener(bothLost,readable,clearHeader)

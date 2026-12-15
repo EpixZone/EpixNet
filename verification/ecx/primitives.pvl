@@ -1,0 +1,36 @@
+(* Free constructors model distinct domains or output slices. No oracle
+   provides an inverse of a hash, KDF, or MAC. See README.md for limits. *)
+free net: channel.
+const empty, zero, v5, hs3, payload2, mail, alice, bob: bitstring.
+fun digest(bitstring): bitstring.
+fun seal(bitstring,bitstring,bitstring,bitstring): bitstring.
+reduc forall m:bitstring,k:bitstring,n:bitstring,ad:bitstring;
+    unseal(seal(m,k,n,ad),k,n,ad) = m.
+
+(* A valid KEM encapsulation is publicly computable from coins and pk.
+   The decapsulation equality applies only to a matching key pair. *)
+fun ek(bitstring): bitstring.
+fun ct(bitstring,bitstring): bitstring.
+fun ss(bitstring,bitstring): bitstring.
+reduc forall sk:bitstring,r:bitstring;
+    decap(ct(ek(sk),r),sk) = ss(ek(sk),r).
+
+type scalar.
+fun pub(scalar): bitstring.
+fun dh(bitstring,scalar): bitstring.
+equation forall a:scalar,b:scalar; dh(pub(a),b) = dh(pub(b),a).
+
+(* HKDF with different info strings and disjoint OKM slices. *)
+fun ecInit(bitstring): bitstring.
+fun pqInit(bitstring): bitstring.
+fun sendingChain(bitstring,bitstring): bitstring.
+fun pqChain(bitstring): bitstring.
+fun ecMsg(bitstring): bitstring.
+fun pqMsg(bitstring): bitstring.
+fun hybrid(bitstring,bitstring): bitstring. (* salt = PQ, IKM = EC *)
+fun key(bitstring): bitstring.
+fun nonce(bitstring): bitstring.
+letfun initialMK(root:bitstring,ratchetDH:bitstring) =
+    hybrid(pqMsg(pqChain(pqInit(root))),ecMsg(sendingChain(ecInit(root),ratchetDH))).
+fun fc(bitstring,bitstring,bitstring,bitstring): bitstring.
+fun sk3(bitstring,bitstring,bitstring,bitstring,bitstring): bitstring.

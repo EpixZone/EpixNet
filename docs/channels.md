@@ -136,6 +136,11 @@ peer can fetch them:
 | `identity.db` | identities and their setup state, prekey generations with their private halves, the pinned bundle of each peer device, the list of conversation openers already used |
 | `unclaimed.db` | conversations of other apps that an earlier release kept in the single file; no page can open it |
 
+`channel_encrypt_at_rest` defaults to off. When enabled, the node encrypts
+selected private values including prekey secrets, message bodies and live
+session state. Lookup tags and other metadata remain visible. Protect device
+storage and backups even when this option is enabled.
+
 `identity.db` is opened with `secure_delete` on and its write-ahead log is
 truncated after a generation is deleted. This is best effort: file-system
 snapshots, backups and flash storage can keep old pages.
@@ -196,20 +201,24 @@ single-hub migration's 30-day retention policy is unchanged.
 
 ### Automatic ratchet replies
 
-Each ordinary message carries the next exchange component. During a quiet
-period the device can send up to ten encrypted control records on that leg.
-This allows two exchanges under normal alternating delivery. A reply is
+Established messages carry the next exchange component. Each eligible mail
+delivery can fund up to ten new encrypted controls across both honest
+devices on that session. This allows two exchanges under normal alternating
+delivery. Multiple deliveries and sessions can overlap. A reply is
 permitted only on a session the local user has already sent on or a verified
 linked-device leg. Strangers who send an opener cannot solicit a reply.
 The name, current keys, active device status and local send policy are
 checked before the reply is committed.
 
 Controls do not create mail, notifications or read receipts. A peer can
-infer that a device processed traffic. Replies are delayed 30–90 seconds,
-limited to one per session per five minutes and one attempt per channel
-per minute. Ordinary sends supersede pending replies. Requests expire after
-24 hours. Automatic sends require an eligible ordinary Mail pool, with at
-most a 20 KiB bucket, 20 proof-of-work bits and no RLN requirement.
+infer that a device processed traffic. A new request receives a random
+30–90 second scheduling delay. Polling, the five-minute per-session
+cooldown, proof work and publication jitter can delay delivery further.
+The worker attempts at most one control per minute per channel. Ordinary
+sends supersede pending requests. The worker checks a 24-hour local
+freshness window. Controls use the smallest fitting Mail bucket up to
+20 KiB, at most 20 proof-of-work bits and no RLN allowance. A retry cannot
+escalate the work or switch buckets.
 An offline peer, dropped records or a suspended mobile app can delay the
 next key change. The exchange can continue on later mail.
 
