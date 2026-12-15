@@ -3419,6 +3419,30 @@ impl EnvelopeStore for ChannelDb {
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>> {
         ChannelDb::session_for_tag(self, tag)
     }
+    fn has_unprocessed_tag(&self, record_id: &[u8], tags: &[[u8; 32]]) -> Result<bool> {
+        // One checkout and one indexed query for the usual eight slots.
+        // Keep the statement reusable for short batches by padding with NULL.
+        let conn = self.db.conn()?;
+        let mut probe = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1 FROM expected_tag e JOIN session s ON s.session_id=e.session_id
+                   WHERE e.tag IN (?2,?3,?4,?5,?6,?7,?8,?9)
+                   AND NOT EXISTS (SELECT 1 FROM processed p
+                                   WHERE p.sign_h=?1 AND p.identity_id=s.identity_id))",
+            )
+            .map_err(db_err)?;
+        for group in tags.chunks(8) {
+            let tag = |i: usize| group.get(i).map(|t| t.as_slice());
+            let args = rusqlite::params![
+                record_id, tag(0), tag(1), tag(2), tag(3), tag(4), tag(5), tag(6), tag(7)
+            ];
+            if probe.query_row(args, |row| row.get::<_, bool>(0)).map_err(db_err)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn session_ratchet(&self, session_id: i64) -> Result<Vec<u8>> {
         ChannelDb::session_ratchet(self, session_id)
     }
@@ -3719,6 +3743,39 @@ mod tests {
         assert!(d.is_processed(&h, 1).unwrap());
         assert!(!d.is_processed(&h, 2).unwrap(), "processed is keyed per identity");
         d.mark_processed(&h, 1).unwrap(); // idempotent
+    }
+
+    #[test]
+    fn tag_probe_checks_each_session_owner_including_partial_batches() {
+        let d = db();
+        let first = d.upsert_identity("first.epix", "one", 0, None).unwrap();
+        let second = d.upsert_identity("second.epix", "two", 0, None).unwrap();
+        for (identity_id, tag) in [(first, 1u8), (second, 2)] {
+            d.create_session(NewSession {
+                identity_id,
+                conv_id: "thread",
+                peer_xid: None,
+                peer_ik: "peer",
+                peer_auth: None,
+                role: "resp",
+                ratchet: b"state",
+                established_ms: 1000,
+                recv_tags: &[(0, vec![tag; 32])],
+            })
+            .unwrap();
+        }
+        let record = [7; 16];
+        let mut tags = [[0; 32]; 9];
+        assert!(!d.has_unprocessed_tag(&record, &tags).unwrap());
+        tags[7] = [1; 32];
+        assert!(d.has_unprocessed_tag(&record, &tags).unwrap());
+        d.mark_processed(&record, first).unwrap();
+        assert!(!d.has_unprocessed_tag(&record, &tags).unwrap());
+        tags[8] = [2; 32];
+        assert!(d.has_unprocessed_tag(&record, &tags).unwrap());
+        d.mark_processed(&record, second).unwrap();
+        assert!(!d.has_unprocessed_tag(&record, &tags).unwrap());
+        assert!(d.has_unprocessed_tag(&[8; 16], &tags[8..]).unwrap());
     }
 
     #[test]

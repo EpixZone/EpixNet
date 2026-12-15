@@ -186,6 +186,20 @@ pub trait EnvelopeStore {
     }
 
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>>;
+
+    /// Probe all slots without loading ratchets when the store can check
+    /// membership directly. A record may be settled for only one identity.
+    fn has_unprocessed_tag(&self, record_id: &[u8], tags: &[[u8; 32]]) -> Result<bool> {
+        for tag in tags {
+            if let Some(session) = self.session_for_tag(tag)? {
+                if !self.is_processed(record_id, session.identity_id)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn session_ratchet(&self, session_id: i64) -> Result<Vec<u8>>;
 
     /// The session of a leg to send on. Only a session whose peer incarnation

@@ -1778,16 +1778,17 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   starts.
 
 - **The scan (14.7).** A pass over a shard's records has rounds of two steps.
-  Every record is tried without the send lock, and the marks of the records
-  that were ruled out are written in one transaction. Then the lock is taken,
+  Each record's eight tags are checked together in one indexed query.
+  Unrelated records are ruled out without the send lock and their marks
+  are written in one transaction. Then the lock is taken,
   and the records that may hold something are opened and stored. A stored
   message can move a session on, so the round repeats until one stores
   nothing. A record that opened is therefore opened twice, once in each step.
   The identities are read again for every shard file, after the file, so that
   a mark is never written for a generation made while a long scan runs. The
   bundles of the directory are read once for a whole pass over the pool. The
-  scan benchmark (`docs/scan-benchmark.md`) runs this pass: 5.1 minutes for
-  100,000 records on the desktop of the gate, against a limit of 6.
+  [scan benchmark](scan-benchmark.md#measured) runs this pass. The desktop
+  limit is 6 minutes for 100,000 records on one core.
 
 - **A lost channel file (14.7).** `identity.db` is told of a channel file
   before the file is created, in one transaction: the entry in the list of
@@ -1823,4 +1824,3 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
 
 The backup component for the inbox is left for later by 14.9 and is not part
 of this release.
-

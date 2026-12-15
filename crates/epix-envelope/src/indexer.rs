@@ -228,12 +228,8 @@ fn probe_into<S: EnvelopeStore>(
         return Ok(false);
     };
     // A tag of a held session, for an identity the record is not settled for.
-    for tag in &unpacked.tags {
-        if let Some(sm) = store.session_for_tag(tag)? {
-            if !store.is_processed(&id, sm.identity_id)? {
-                return Ok(true);
-            }
-        }
+    if store.has_unprocessed_tag(&id, &unpacked.tags)? {
+        return Ok(true);
     }
     let week = pool::week_of(epoch);
     for identity in identities {
