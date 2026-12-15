@@ -131,6 +131,10 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     private class Tab(val session: GeckoSession) {
         var url: String = ""
         var hasNonBlankLocation = false
+        var sessionState: GeckoSession.SessionState? = null
+        var needsRestore = false
+        var restoring = false
+        var contentGeneration = 0
         var title: String = ""
         var canGoBack = false
         var canGoForward = false
@@ -365,9 +369,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
 
     private fun ownsSession(session: GeckoSession): Boolean = !disposed && session in ownedSessions
 
-    private fun disposeSession(session: GeckoSession) {
-        leaveFullScreen(session)
-        if (!ownedSessions.remove(session)) return
+    private fun cancelSessionRequests(session: GeckoSession) {
         pendingOperations.cancelOwner(session)
         dialogs.filterValues { it === session }.keys.toList().forEach { it.dismiss() }
         if (permissionSession === session) {
@@ -376,6 +378,12 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             permissionSession = null
             permissionRequestCode = null
         }
+    }
+
+    private fun disposeSession(session: GeckoSession) {
+        leaveFullScreen(session)
+        if (!ownedSessions.remove(session)) return
+        cancelSessionRequests(session)
         if (::geckoView.isInitialized && geckoView.session === session) geckoView.releaseSession()
         popupViews.remove(session)?.releaseSession()
         session.navigationDelegate = null
@@ -418,6 +426,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         splashAnimationsActive = true
         EvxJobService.visibilityChanged(this, true)
         animateSplashMark()
+        if (tabs.getOrNull(currentTabIndex)?.needsRestore == true) showTab(currentTabIndex)
         wakeNodeForForeground()
         NearbyMeshService.resumeIfWanted(this)
     }
@@ -594,15 +603,16 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                 // for the port and retry; only if the node stays unreachable
                 // show a real error page.
                 if (!ownsSession(session) || uri == null || (uri != nodeBase && !uri.startsWith("$nodeBase/"))) return null
+                val contentGeneration = tab.contentGeneration
                 if (nodeLoadRetries < MAX_NODE_LOAD_RETRIES) {
                     nodeLoadRetries++
                     val generation = startupGeneration
                     val startupLoad = session === startupSession
                     scope.launch {
                         awaitUiPort()
-                        if (!ownsSession(session)) return@launch
+                        if (!ownsSession(session) || tab.contentGeneration != contentGeneration) return@launch
                         if (startupLoad) {
-                            if (ownsSession(session) && generation == startupGeneration && session === startupSession) {
+                            if (generation == startupGeneration && session === startupSession) {
                                 loadStartupPage(session, uri)
                             }
                         } else {
@@ -615,6 +625,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                     showStartupError("The local browser connection did not become ready.")
                     val generation = startupGeneration
                     geckoView.post {
+                        if (tab.contentGeneration != contentGeneration) return@post
                         if (ownsSession(session) && generation == startupGeneration && session === startupSession) {
                             loadStartupPage(session, errorPage(null))
                         }
@@ -625,6 +636,10 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             }
         }
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
+            override fun onSessionStateChange(session: GeckoSession, sessionState: GeckoSession.SessionState) {
+                if (ownsSession(session) && session.isOpen) tab.sessionState = sessionState
+            }
+
             override fun onPageStart(session: GeckoSession, url: String) {
                 if (!ownsSession(session)) return
                 leaveFullScreen(session)
@@ -661,18 +676,16 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                 handleFullScreen(session, fullScreen)
             }
 
+            override fun onFirstContentfulPaint(session: GeckoSession) {
+                if (ownsSession(session) && tab.hasNonBlankLocation) tab.restoring = false
+            }
+
             override fun onCrash(session: GeckoSession) {
-                if (ownsSession(session)) {
-                    pendingOperations.cancelOwner(session)
-                    leaveFullScreen(session, exitPage = false)
-                }
+                onTabContentLost(session)
             }
 
             override fun onKill(session: GeckoSession) {
-                if (ownsSession(session)) {
-                    pendingOperations.cancelOwner(session)
-                    leaveFullScreen(session, exitPage = false)
-                }
+                onTabContentLost(session)
             }
 
             override fun onTitleChange(session: GeckoSession, title: String?) {
@@ -693,6 +706,64 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         return tab
     }
 
+    /** Gecko closes the session and drops its surface before notifying us. */
+    private fun onTabContentLost(session: GeckoSession) {
+        if (!ownsSession(session) || session.isOpen) return
+        val tab = tabs.firstOrNull { it.session === session } ?: return
+        tab.contentGeneration++
+        cancelSessionRequests(session)
+        if (geckoView.session === session) geckoView.releaseSession()
+        leaveFullScreen(session, exitPage = false)
+        // Only recover a reported loss. Gecko opens new window.open tabs itself.
+        tab.needsRestore = true
+        if (tab === currentTab && splashAnimationsActive) showTab(currentTabIndex)
+    }
+
+    private fun restoreTab(tab: Tab) {
+        val session = tab.session
+        val state = tab.sessionState
+        tab.sessionState = null
+        tab.needsRestore = false
+        tab.hasNonBlankLocation = false
+        tab.canGoBack = false
+        tab.canGoForward = false
+        session.open(runtime)
+        if (tab.restoring) {
+            // A page that crashes before painting must not trigger a reload loop.
+            offerTabReload(tab)
+            return
+        }
+        tab.restoring = true
+        val startupUrl = startupPageUrl
+        when {
+            session === startupSession && startupUrl != null -> loadStartupPage(session, startupUrl)
+            // A snapshot can lag the most recent navigation.
+            restorableUrl(tab.url) && state != null && state.getOrNull(state.currentIndex)?.uri == tab.url ->
+                session.restoreState(state)
+            restorableUrl(tab.url) -> session.loadUri(tab.url)
+            localUiReady -> session.loadUri(nodeUrl("dashboard.epix"))
+            splashOverlay == null -> session.loadUri(errorPage(bootResult?.error))
+        }
+    }
+
+    private fun offerTabReload(tab: Tab) {
+        val session = tab.session
+        if (session === startupSession) {
+            startupSession = null
+            hideSplash()
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("This tab stopped responding")
+            .setMessage("The page failed to open again. Try reloading it?")
+            .setPositiveButton("Reload") { _, _ ->
+                if (ownsSession(session)) session.loadUri(tab.url.takeIf(::restorableUrl) ?: nodeUrl("dashboard.epix"))
+            }
+            .setNegativeButton("Close tab") { _, _ -> closeTab(tabs.indexOf(tab)) }
+            .setCancelable(false)
+            .create()
+        showOwnedDialog(dialog, session)
+    }
+
     /** Put tab `index` on screen and sync the chrome to it. */
     private fun showTab(index: Int) {
         if (disposed || index !in tabs.indices) return
@@ -700,6 +771,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         currentTabIndex = index
         setChromeHidden(fullScreenSession === currentTab.session)
         val tab = currentTab
+        if (tab.needsRestore) restoreTab(tab)
         if (geckoView.session !== tab.session) {
             leaveAddressEditing()
             geckoView.releaseSession()
@@ -1240,8 +1312,16 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         restoredUrls = null
         // Profile verification can still be running before the first session exists.
         if (tabs.isEmpty()) return
-        if (splashOverlay == null && localUiReady) currentTab.session.loadUri(nodeUrl(target))
-        else bootAndOpen(target)
+        if (splashOverlay != null || !localUiReady) {
+            bootAndOpen(target)
+        } else if (currentTab.needsRestore) {
+            // A deep link can arrive before onResume. It replaces the old page.
+            currentTab.sessionState = null
+            currentTab.restoring = false
+            currentTab.url = nodeUrl(target)
+        } else {
+            currentTab.session.loadUri(nodeUrl(target))
+        }
     }
 
     /** Move existing rows without losing page state, address focus, or selection. */
