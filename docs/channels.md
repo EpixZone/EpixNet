@@ -157,15 +157,14 @@ Epix Mail's own pages are refused both.
 
 ### When a channel file is lost
 
-`identity.db` lists the channel files this node has created. When the file of
-a listed channel is missing at start (it was deleted, or a disk fault took
-it), its conversations and sessions are gone. The node then:
+`identity.db` lists the channel files this node has created. When a listed
+channel's file is missing at startup, the node treats its sessions as lost.
+It does the same for an empty SQLite file without a session table. An
+initialized channel with zero session rows is still valid.
 
-- gives every identity a new device incarnation and publishes a new key
-  generation for it, so the people it wrote with start new sessions with their
-  next message;
-- never accepts again a conversation opener it had already used;
-- writes a warning to the log.
+After a loss, the node gives each identity a new device incarnation and
+publishes fresh keys. Peers start new sessions with their next message.
+The node rejects previously used conversation openers and logs a warning.
 
 Mail that a peer sent on an old session before it saw the new keys cannot be
 opened, and neither side is told. Messages that were only in the lost file are
@@ -177,14 +176,21 @@ session was stored is done, and any other is accepted on the next scan.
 
 ## What an observer learns
 
-- **Sender**: nothing. Each record is posted under a fresh throwaway key.
-- **Recipient**: nothing. Every node holds every record and tries them
-  locally.
-- **Content**: nothing. The handshake is safe against an attacker who records
-  traffic now and gets a quantum computer later, for the conversation's content
-  and for who is talking to whom.
+A pool record carries a fresh throwaway signing key. It has no public
+sender, recipient or thread identifier. Nodes scan the replicated pool locally.
 
-What is still visible, or not protected:
+Every new device session requires both X25519 and ML-KEM-1024. The first
+header and the session secret depend on both. Later messages use fresh
+symmetric keys derived from that session. This design aims to keep recorded
+mail confidential even if an observer can break X25519 in the future.
+
+The distinction matters after a compromise. Only the handshake adds an
+ML-KEM secret. The Double Ratchet adds fresh X25519 secrets as the parties
+exchange messages. Someone who copies live session state and later breaks
+X25519 can follow that session. Device bundles also rely on classical
+secp256k1 signatures for authentication. See the [protocol limits](channel-crypto-spec.md#8-limits).
+
+### Limits on privacy
 
 - That a name has a channel account, its devices' public keys and how many
   devices it has. A device republishes about every 8 weeks, which shows it was
@@ -192,9 +198,6 @@ What is still visible, or not protected:
 - The total volume of a pool, and for each record its size class and its day.
 - To a directly connected peer, which node first offered a record. Use Tor, or
   set `channel_send_jitter_max_secs`.
-- A session is not healed against a quantum attacker: one who copies a
-  device's live session state and later has a quantum computer can follow that
-  session from the copy onward.
 - Someone who takes a device gets what was sent to the generations it still
   holds: conversations opened to it in about the last 10 to 18 weeks.
 
