@@ -92,7 +92,7 @@ pub struct Begun {
 /// What the node stores beside a session blob to rank and gate it. Both sides
 /// of a session read the same `hs_ms` and `initiator_ik` from the
 /// authenticated transcript, so both rank the sessions of a leg alike.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SessionFacts {
     /// Whether this node opened the session.
     pub initiator: bool,

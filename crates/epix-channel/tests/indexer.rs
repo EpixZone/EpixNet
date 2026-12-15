@@ -708,7 +708,10 @@ fn only_generations_that_cover_the_records_week_are_tried() {
 #[test]
 fn an_opener_waits_for_its_senders_bundle() {
     let directory = Directory::default();
-    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let (mut alice, mut bob) = (
+        Node::new("alice.epix", &directory),
+        Node::new("bob.epix", &directory),
+    );
     let rule = rule_for(&channel_address());
     let conv = [6u8; 16];
     let record = alice
@@ -717,13 +720,35 @@ fn an_opener_waits_for_its_senders_bundle() {
 
     // Bob has not synced Alice's bundle yet: he cannot tell her message from
     // one that only claims her name.
-    let alices = directory.bundles.borrow_mut().remove("alice.epix").unwrap();
+    directory.bundles.borrow_mut().remove("alice.epix").unwrap();
     assert_eq!(bob.receive(&rule, &record, &directory), []);
     let id = record_id(record["sign"].as_str().unwrap());
-    assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap(), "not settled");
-    assert!(!bob.db.is_processed(&id, bob.identity_id).unwrap());
+    assert!(bob.db.is_processed(&id, bob.identity_id).unwrap());
+    assert!(bob.db.has_pending_openers().unwrap());
     assert!(bob.bodies(conv).is_empty());
     assert!(bob.sessions(conv, &alice).is_empty());
+
+    let probes = bob.probes();
+    assert!(!bob.probe(&rule, &record));
+    assert_eq!(bob.probes(), probes);
+    drop(record);
+    bob.held.clear();
+    let retry = || {
+        let (outcomes, errors) = epix_envelope::retry_pending_openers(
+            &bob.db,
+            &bob.engine,
+            &bob.local(),
+            &ProcessContext {
+                channel: &rule.channel,
+                now_ms: NOW + 1,
+                resolve_bundle: |xid: &str| directory.of(xid),
+                peer_active: |_: &str, _: &str| Some(true),
+            },
+        )
+        .unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        outcomes
+    };
 
     // Someone else's bundle under Alice's name does not help.
     let mallory = Node::new("mallory.epix", &directory);
@@ -731,13 +756,124 @@ fn an_opener_waits_for_its_senders_bundle() {
         .bundles
         .borrow_mut()
         .insert("alice.epix".into(), vec![mallory.bundle.clone()]);
-    assert_eq!(bob.receive(&rule, &record, &directory), []);
+    assert_eq!(retry(), []);
     assert!(bob.bodies(conv).is_empty());
 
-    // The real bundle arrives.
-    directory.bundles.borrow_mut().insert("alice.epix".into(), alices);
-    assert_eq!(indexed(&bob.receive(&rule, &record, &directory)), Some(("Hi", true)));
+    // Alice restored her device before the bundle arrived. The new bundle
+    // proves her identity, but cannot change the opener's peer incarnation.
+    alice.inst = [0x46; 16];
+    alice.rotate(2, 3_020, &directory);
+    assert_eq!(indexed(&retry()), Some(("Hi", true)));
+    assert!(retry().is_empty());
+    assert!(!bob.db.has_pending_openers().unwrap());
+    assert_eq!(bob.sessions(conv, &alice).len(), 1);
+    assert!(bob.sending_on(conv, &alice).is_none());
     assert_eq!(bob.bodies(conv), ["who am I"]);
+}
+
+#[test]
+fn a_directory_block_preserves_pending_mail_but_a_final_revocation_still_prevents_delivery() {
+    let directory = Directory::default();
+    let alice = Node::new("alice.epix", &directory);
+    let carol = Node::new("carol.epix", &directory);
+    let mut bob = Node::new("bob.epix", &directory);
+    let rule = rule_for(&channel_address());
+    let a = [0x24; 16];
+    let c = [0x25; 16];
+    let records = [
+        alice
+            .send_to(&rule, &[&bob.bundle], a, "hello", "from Alice", NOW)
+            .record,
+        carol
+            .send_to(&rule, &[&bob.bundle], c, "hello", "from Carol", NOW)
+            .record,
+    ];
+
+    // A legacy snapshot temporarily blocks both devices, even though both
+    // bundles are locally present. Both openers survive loss of the pool.
+    assert!(bob
+        .scan_as(&rule, &records, &directory, &Cell::new(0), Some(false))
+        .is_empty());
+    assert!(bob.db.has_pending_openers().unwrap());
+    drop(records);
+    bob.held.clear();
+    let retry = |active| {
+        epix_envelope::retry_pending_openers(
+            &bob.db,
+            &bob.engine,
+            &bob.local(),
+            &ProcessContext {
+                channel: &rule.channel,
+                now_ms: NOW + 1,
+                resolve_bundle: |xid: &str| directory.of(xid),
+                peer_active: |_: &str, _: &str| Some(active),
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(retry(false), (vec![], vec![]));
+    assert!(bob.db.has_pending_openers().unwrap());
+    assert!(bob.bodies(a).is_empty());
+    assert!(bob.sessions(a, &alice).is_empty());
+
+    // A finalized tombstone for Carol remains authoritative even if the next
+    // snapshot reports both devices as active and offers both real bundles.
+    bob.db
+        .remember_revoked_device(
+            &carol.xid,
+            carol.bundle["auth"].as_str(),
+            &hex::encode(carol.engine.identity_key(&carol.secret)),
+            NOW,
+        )
+        .unwrap();
+    let (outcomes, errors) = retry(true);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("is revoked"));
+    assert_eq!(bob.bodies(a), ["from Alice"]);
+    assert_eq!(bob.sessions(a, &alice).len(), 1);
+    assert!(bob.bodies(c).is_empty());
+    assert!(bob.sessions(c, &carol).is_empty());
+}
+
+#[test]
+fn an_unreadable_pending_row_does_not_hold_up_a_verified_sender() {
+    let directory = Directory::default();
+    let alice = Node::new("alice.epix", &directory);
+    let bob = Node::new("bob.epix", &directory);
+    let rule = rule_for(&channel_address());
+    let conv = [0x23; 16];
+    let record = alice
+        .send_to(&rule, &[&bob.bundle], conv, "later", "arrived", NOW)
+        .record;
+    directory.bundles.borrow_mut().remove("alice.epix");
+    assert!(bob.receive(&rule, &record, &directory).is_empty());
+    bob.db
+        .database()
+        .conn()
+        .unwrap()
+        .execute(
+            "INSERT INTO pending_opener(tag,identity_id,record_id,opened_ms,material,enc)
+         VALUES (zeroblob(32),1,zeroblob(16),?1,x'ff',0)",
+            [NOW - 1],
+        )
+        .unwrap();
+    directory.publish(&alice.xid, &alice.bundle);
+    let (outcomes, errors) = epix_envelope::retry_pending_openers(
+        &bob.db,
+        &bob.engine,
+        &bob.local(),
+        &ProcessContext {
+            channel: &rule.channel,
+            now_ms: NOW,
+            resolve_bundle: |xid: &str| directory.of(xid),
+            peer_active: |_: &str, _: &str| Some(true),
+        },
+    )
+    .unwrap();
+    assert_eq!(indexed(&outcomes), Some(("later", true)));
+    assert_eq!(errors.len(), 1);
+    assert_eq!(bob.bodies(conv), ["arrived"]);
 }
 
 #[test]

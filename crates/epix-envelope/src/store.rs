@@ -38,7 +38,7 @@ pub struct SessionMatch {
 }
 
 /// A session a first contact created on this node.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct InboundSession {
     /// The leg's conversation key: the conversation id, or it with the
     /// sent-copy prefix.
@@ -54,7 +54,7 @@ pub struct InboundSession {
 
 /// Everything to store for one opened slot, in one transaction: the session
 /// change, the thread and message, and the record's processed mark.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct InboundCommit {
     /// Set on a copy of this identity's own sent mail: the id of the original.
     pub sent_copy_id: Option<String>,
@@ -208,6 +208,22 @@ pub trait EnvelopeStore {
     /// for this identity.
     fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>>;
 
+    /// Store the opened material and its processed witness together. A separate
+    /// ledger holds the claim which protects the opener against replay.
+    fn stage_pending<L: OpenerLedger + ?Sized>(
+        &self,
+        ledger: &L,
+        tag: &[u8; 32],
+        commit: &InboundCommit,
+    ) -> Result<()>
+    where
+        Self: Sized;
+    fn pending_opener_tags(&self, now_ms: i64) -> Result<Vec<[u8; 32]>>;
+    fn pending_opener(&self, tag: &[u8; 32]) -> Result<Option<InboundCommit>>;
+    /// Promote this exact row or discard it, keeping its processed mark.
+    fn settle_pending(&self, tag: &[u8; 32], commit: Option<&InboundCommit>)
+        -> Result<Option<i64>>;
+
     fn unread_count(&self, identity_id: i64) -> Result<i64>;
 }
 
@@ -222,6 +238,16 @@ pub enum OpenerClaim {
     /// Another pass claimed it and has not finished: leave the record for a
     /// later pass, with no mark.
     Pending,
+}
+
+/// Result of reserving a pending opener for eviction from its channel file.
+pub enum PendingEviction {
+    /// The opener was done and is now claimed. Its generation still exists.
+    Reclaimed,
+    /// Another operation already owns the claim.
+    Busy,
+    /// The generation and its consumed row were deleted.
+    GenerationGone,
 }
 
 /// The consumed-opener set, which makes every thread opener single use. It
@@ -246,6 +272,8 @@ pub trait OpenerLedger {
 
     /// The session is stored.
     fn finish(&self, tag: &[u8; 32]) -> Result<()>;
+
+    fn reclaim_for_eviction(&self, tag: &[u8; 32]) -> Result<PendingEviction>;
 
     /// The session was not stored: free the claim, so that the opener can be
     /// accepted on a later pass.

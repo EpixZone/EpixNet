@@ -963,6 +963,35 @@ impl OpenerLedger for IdentityDb {
         self.finish_opener(tag)
     }
 
+    fn reclaim_for_eviction(
+        &self,
+        tag: &[u8; 32],
+    ) -> Result<epix_envelope::store::PendingEviction> {
+        use epix_envelope::store::PendingEviction;
+        let conn = self.db.conn()?;
+        let reclaimed = conn
+            .execute(
+                "UPDATE consumed_opener SET state=0 WHERE tag=?1 AND state=1",
+                [tag.as_slice()],
+            )
+            .map_err(db_err)?;
+        if reclaimed == 1 {
+            return Ok(PendingEviction::Reclaimed);
+        }
+        let busy: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM consumed_opener WHERE tag=?1)",
+                [tag.as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(if busy {
+            PendingEviction::Busy
+        } else {
+            PendingEviction::GenerationGone
+        })
+    }
+
     fn release(&self, tag: &[u8; 32]) -> Result<()> {
         self.release_opener(tag)
     }

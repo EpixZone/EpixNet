@@ -29,6 +29,8 @@ mod sent_history;
 #[path = "outbox_fail.rs"]
 mod outbox_fail;
 pub use outbox_fail::FailedOpeners;
+#[path = "pending.rs"]
+mod pending;
 #[path = "waiting.rs"]
 mod waiting;
 pub use waiting::{OutboxSummary, StoredMessage};
@@ -175,6 +177,13 @@ CREATE TABLE IF NOT EXISTS no_first_contact (
     record_id     BLOB NOT NULL,
     identity_id   INTEGER NOT NULL,
     PRIMARY KEY(record_id, identity_id));
+
+-- The derived session and message of a first contact waiting for its sender's
+-- verified directory bundle. The payload uses the channel's at-rest key.
+CREATE TABLE IF NOT EXISTS pending_opener (
+    tag BLOB PRIMARY KEY NOT NULL, identity_id INTEGER NOT NULL, record_id BLOB NOT NULL,
+    opened_ms INTEGER NOT NULL, material BLOB NOT NULL, enc INTEGER NOT NULL,
+    UNIQUE(identity_id,record_id));
 
 -- An own message that did not reach a recipient name: it is shown as not
 -- sent to that name, never as sent.
@@ -662,6 +671,7 @@ impl ChannelDb {
         // databases and a guard for future fresh-schema changes.
         me.set_user_version(Self::SCHEMA_VERSION)?;
         me.ensure_encryption_compatible()?;
+        me.expire_pending(epix_core::time::now_ms())?;
         Ok(me)
     }
 
@@ -686,6 +696,8 @@ impl ChannelDb {
                 SELECT 1 FROM thread WHERE enc=1
                 UNION ALL
                 SELECT 1 FROM outbound WHERE key_enc=1
+                UNION ALL
+                SELECT 1 FROM pending_opener WHERE enc=1
              )",
                 [],
                 |row| row.get(0),
@@ -706,7 +718,10 @@ impl ChannelDb {
         // survive startup and fail only after the index was already in use.
         {
             let mut stmt = conn
-                .prepare("SELECT ratchet FROM session WHERE enc=1")
+                .prepare(
+                    "SELECT ratchet FROM session WHERE enc=1 UNION ALL
+                          SELECT material FROM pending_opener WHERE enc=1",
+                )
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -760,22 +775,24 @@ impl ChannelDb {
         // Enabling encryption on an existing plaintext index is an all-or-none
         // migration. No successful open may leave sensitive enc=0 rows behind.
         let tx = conn.transaction().map_err(db_err)?;
-        let sessions: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = tx
-                .prepare("SELECT session_id, ratchet FROM session WHERE enc=0")
+        for (table, field) in [("session", "ratchet"), ("pending_opener", "material")] {
+            let rows: Vec<(i64, Vec<u8>)> = {
+                let mut stmt = tx
+                    .prepare(&format!("SELECT rowid, {field} FROM {table} WHERE enc=0"))
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(db_err)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+            };
+            for (rowid, plaintext) in rows {
+                let (stored, enc) = self.enc_blob(&plaintext);
+                tx.execute(
+                    &format!("UPDATE {table} SET {field}=?1, enc=?2 WHERE rowid=?3"),
+                    rusqlite::params![stored, enc, rowid],
+                )
                 .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(db_err)?;
-            rows.map(|row| row.map_err(db_err)).collect::<Result<_>>()?
-        };
-        for (session_id, ratchet) in sessions {
-            let (stored, enc) = self.enc_blob(&ratchet);
-            tx.execute(
-                "UPDATE session SET ratchet=?1, enc=?2 WHERE session_id=?3",
-                rusqlite::params![stored, enc, session_id],
-            )
-            .map_err(db_err)?;
+            }
         }
         let messages: Vec<(i64, Option<String>, Option<String>)> = {
             let mut stmt = tx
@@ -1501,6 +1518,7 @@ impl ChannelDb {
             "DELETE FROM thread WHERE identity_id=?1",
             "DELETE FROM expected_tag WHERE session_id IN (SELECT session_id FROM session WHERE identity_id=?1)",
             "DELETE FROM session WHERE identity_id=?1",
+            "DELETE FROM pending_opener WHERE identity_id=?1",
             "DELETE FROM processed WHERE identity_id=?1",
             "DELETE FROM no_first_contact WHERE identity_id=?1",
             "DELETE FROM identity WHERE identity_id=?1",
@@ -2613,7 +2631,17 @@ impl ChannelDb {
             return Ok(None);
         }
 
-        if local_identity_revoked(&tx, c.identity_id)? {
+        let msg = self.commit_inbound_tx(&tx, c)?;
+        tx.commit().map_err(db_err)?;
+        Ok(msg)
+    }
+
+    fn commit_inbound_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        c: &InboundCommit,
+    ) -> Result<Option<i64>> {
+        if local_identity_revoked(tx, c.identity_id)? {
             // A revoked local slot is a permanent discard, not a retriable DB
             // failure. Record it atomically for this identity only, without
             // advancing the session ratchet, so another active local slot in the
@@ -2623,7 +2651,6 @@ impl ChannelDb {
                 rusqlite::params![c.record_id, c.identity_id],
             )
             .map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
             return Ok(None);
         }
         let session_id = if let Some(session_id) = c.session_id {
@@ -2642,7 +2669,7 @@ impl ChannelDb {
                 .optional()
                 .map_err(db_err)?
                 .ok_or_else(|| Error::Db(format!("inbound session {session_id} disappeared")))?;
-            reject_revoked_peer(&tx, peer.0.as_deref(), peer.1.as_deref(), &peer.2)?;
+            reject_revoked_peer(tx, peer.0.as_deref(), peer.1.as_deref(), &peer.2)?;
             session_id
         } else {
             let session = c.new_session.as_ref().ok_or_else(|| {
@@ -2659,7 +2686,7 @@ impl ChannelDb {
                 ));
             }
             reject_revoked_peer(
-                &tx,
+                tx,
                 session.peer_xid.as_deref(),
                 session.peer_auth.as_deref(),
                 &session.peer_ik,
@@ -2670,7 +2697,7 @@ impl ChannelDb {
             // The consumed-opener set keeps one opener from doing it twice.
             let (ratchet_stored, enc) = self.enc_blob(&session.ratchet);
             Self::insert_session_tx(
-                &tx,
+                tx,
                 c.identity_id,
                 &session.conv_id,
                 session.peer_xid.as_deref(),
@@ -2684,7 +2711,7 @@ impl ChannelDb {
             )?
         };
 
-        let msg_id = self.insert_received_message_tx(&tx, c)?;
+        let msg_id = self.insert_received_message_tx(tx, c)?;
 
         let (ratchet_stored, renc) = self.enc_blob(&c.ratchet_after);
         tx.execute(
@@ -2723,7 +2750,6 @@ impl ChannelDb {
         )
         .map_err(db_err)?;
 
-        tx.commit().map_err(db_err)?;
         Ok(msg_id)
     }
 
@@ -3413,6 +3439,23 @@ impl EnvelopeStore for ChannelDb {
     }
     fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>> {
         ChannelDb::commit_inbound(self, c)
+    }
+    fn stage_pending<L: epix_envelope::OpenerLedger + ?Sized>(
+        &self,
+        ledger: &L,
+        tag: &[u8; 32],
+        c: &InboundCommit,
+    ) -> Result<()> {
+        self.stage_pending_opener(ledger, tag, c)
+    }
+    fn pending_opener_tags(&self, now_ms: i64) -> Result<Vec<[u8; 32]>> {
+        self.list_pending_opener_tags(now_ms)
+    }
+    fn pending_opener(&self, tag: &[u8; 32]) -> Result<Option<InboundCommit>> {
+        self.read_pending_opener(tag)
+    }
+    fn settle_pending(&self, tag: &[u8; 32], c: Option<&InboundCommit>) -> Result<Option<i64>> {
+        self.settle_pending_opener(tag, c)
     }
     fn unread_count(&self, identity_id: i64) -> Result<i64> {
         ChannelDb::unread_count(self, identity_id)

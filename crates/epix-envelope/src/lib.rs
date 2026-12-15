@@ -36,9 +36,9 @@ pub use engine::{
     OpenedFirst, OpenedSlot, PrekeySecret, SealedSlot, SessionFacts, SLOT_LEN, SLOT_PAYLOAD,
 };
 pub use indexer::{
-    new_conv_id, probe_record, process_record, process_record_one, record_id, scan_batch,
-    Generation, LocalIdentity, ProcessContext, ProcessOutcome, SendResult,
-    GENERATION_SPAN_WEEKS,
+    new_conv_id, probe_record, process_record, process_record_one, record_id,
+    retry_pending_openers, scan_batch, Generation, LocalIdentity, ProcessContext, ProcessOutcome,
+    SendResult, GENERATION_SPAN_WEEKS,
 };
 pub use multislot::{
     body_capacity, bucket_for, prepare_send, send, BodyPlain, Dest, MailOrigin, PreparedSend,

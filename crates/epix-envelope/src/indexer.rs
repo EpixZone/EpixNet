@@ -157,9 +157,9 @@ pub struct ProcessContext<'a, R, A> {
     /// only when the sender's transcript-bound identity key is the key of one
     /// of them.
     pub resolve_bundle: R,
-    /// Whether a peer device (name, identity key in hex) is known to be
-    /// active (`Some(true)`), known to be revoked (`Some(false)`), or not
-    /// known (`None`).
+    /// The current status of a peer device (name, identity key in hex):
+    /// confirmed active (`Some(true)`), blocked (`Some(false)`), or unknown.
+    /// A block can come from a partial directory or chain snapshot.
     pub peer_active: A,
 }
 
@@ -584,10 +584,11 @@ fn open_on_session<E: Engine + ?Sized, S: EnvelopeStore>(
 enum SlotResult {
     /// Not an opener for this identity.
     No,
-    /// It opened, but it cannot be accepted or refused yet: the sender's
-    /// bundle has not synced, a sibling's status is unknown, or another pass
-    /// holds the claim. The record gets no mark.
+    /// Another pass holds the opener claim, or a known sibling still needs
+    /// chain confirmation. Keep the record eligible for a retry.
     Later(Option<ProcessOutcome>),
+    /// Quarantined awaiting a verified bundle. Nothing to display.
+    Staged,
     /// It is settled for this identity.
     Settled(ProcessOutcome),
 }
@@ -636,6 +637,7 @@ where
             ctx,
         )? {
             SlotResult::No => {}
+            SlotResult::Staged => return Ok(None),
             SlotResult::Later(outcome) => {
                 unsettled = true;
                 later = later.or(outcome);
@@ -647,6 +649,64 @@ where
         store.mark_no_first_contact(&rec.id, id)?;
     }
     Ok(later)
+}
+
+/// The directory is the authority for a claimed sender. Use this decision
+/// both on the first scan and when a quarantined opener is reconsidered.
+enum OpenerSender {
+    Verified { name: String, auth: Option<String> },
+    AwaitDirectory,
+    AwaitSibling,
+    Reject,
+}
+
+fn opener_sender<E, R, A>(
+    engine: &E,
+    identity: &LocalIdentity,
+    ctx: &ProcessContext<'_, R, A>,
+    claimed: &str,
+    peer_ik: &str,
+    sent_copy: bool,
+) -> OpenerSender
+where
+    E: Engine + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let status = (ctx.peer_active)(claimed, peer_ik);
+    if sent_copy && claimed != identity.xid {
+        return OpenerSender::Reject;
+    }
+    let sibling = if sent_copy {
+        linked_device_status(engine, &identity.secret, claimed, status, &ctx.peer_active)
+    } else {
+        Some(true)
+    };
+    // A snapshot can block a device temporarily while the directory or the
+    // chain view is incomplete. Keep the opener private and reconsider it
+    // later. The channel file enforces finalized revocations at commit.
+    if status == Some(false) || sibling == Some(false) {
+        return OpenerSender::AwaitDirectory;
+    }
+    let bundles = (ctx.resolve_bundle)(claimed);
+    let Some(bundle) = bundles.iter().find(|bundle| {
+        engine
+            .bundle_info(bundle)
+            .is_some_and(|info| hex::encode(info.ik) == peer_ik)
+    }) else {
+        return OpenerSender::AwaitDirectory;
+    };
+    let name = bundle.get("xid").and_then(Value::as_str).unwrap_or(claimed);
+    if sent_copy && name != identity.xid {
+        return OpenerSender::Reject;
+    }
+    if sibling.is_none() {
+        return OpenerSender::AwaitSibling;
+    }
+    OpenerSender::Verified {
+        name: name.to_owned(),
+        auth: bundle.get("auth").and_then(Value::as_str).map(str::to_owned),
+    }
 }
 
 /// Try one slot as a thread opener to one identity, and store it when it is
@@ -671,7 +731,6 @@ where
     A: Fn(&str, &str) -> Option<bool>,
 {
     let id = identity.identity_id;
-    let my_xid = identity.xid.as_str();
     let Some(opened) = identity.scan.open(ctx.channel, tag, slot, generations) else {
         return Ok(SlotResult::No);
     };
@@ -689,52 +748,15 @@ where
     // when a bundle published for it carries that key.
     let peer_ik = hex::encode(opened.ik_a);
     let sent_copy = payload.sent_copy_id.is_some();
-    if sent_copy {
-        if body.sender_xid != my_xid {
-            return Ok(SlotResult::No);
-        }
-        let status = (ctx.peer_active)(my_xid, &peer_ik);
-        match linked_device_status(engine, &identity.secret, my_xid, status, &ctx.peer_active) {
-            Some(true) => {}
-            Some(false) => return Ok(SlotResult::No),
-            // Waiting re-arms a retry until the record is accepted, so only a
-            // sibling that has already published this identity key earns it.
-            None if (ctx.resolve_bundle)(my_xid)
-                .iter()
-                .any(|b| engine.bundle_info(b).map(|i| i.ik) == Some(opened.ik_a)) =>
-            {
-                return Ok(SlotResult::Later(Some(ProcessOutcome::DeferredSentCopy)))
+    let (sender, peer_auth, verified) =
+        match opener_sender(engine, identity, ctx, &body.sender_xid, &peer_ik, sent_copy) {
+            OpenerSender::Verified { name, auth } => (Some(name), auth, true),
+            OpenerSender::AwaitDirectory => (Some(body.sender_xid), None, false),
+            OpenerSender::AwaitSibling => {
+                return Ok(SlotResult::Later(Some(ProcessOutcome::DeferredSentCopy)));
             }
-            None => return Ok(SlotResult::Later(None)),
-        }
-    }
-    let bundles = (ctx.resolve_bundle)(&body.sender_xid);
-    let matched = bundles
-        .iter()
-        .find(|b| engine.bundle_info(b).map(|i| i.ik) == Some(opened.ik_a));
-    let Some(matched) = matched else {
-        // A forgery, or a real message from a device whose bundle has not
-        // synced here yet. The two cannot be told apart now, so the record is
-        // left without a mark and tried again later.
-        return Ok(SlotResult::Later(
-            sent_copy.then_some(ProcessOutcome::DeferredSentCopy),
-        ));
-    };
-    let peer_auth = matched
-        .get("auth")
-        .and_then(|a| a.as_str())
-        .map(String::from);
-    // The name that is stored is the one the bundle was published under.
-    let sender = Some(
-        matched
-            .get("xid")
-            .and_then(Value::as_str)
-            .unwrap_or(&body.sender_xid)
-            .to_string(),
-    );
-    if sent_copy && sender.as_deref() != Some(my_xid) {
-        return Ok(SlotResult::No);
-    }
+            OpenerSender::Reject => return Ok(SlotResult::No),
+        };
     let conv_hex = hex::encode(payload.conv_id);
     let session_conv = if sent_copy {
         format!("{}{conv_hex}", crate::store::SENT_COPY_IN)
@@ -742,18 +764,6 @@ where
         conv_hex.clone()
     };
 
-    // Step 1 of 3: claim the opener.
-    match ledger.claim(tag, id, opened.pk_idx, ctx.channel, &rec.id)? {
-        OpenerClaim::Claimed => {}
-        OpenerClaim::Done => {
-            store.mark_processed(&rec.id, id)?;
-            return Ok(SlotResult::Settled(ProcessOutcome::AlreadyProcessed));
-        }
-        OpenerClaim::Pending => return Ok(SlotResult::Later(None)),
-    }
-
-    // Step 2 of 3: the session, the message and the processed mark, in one
-    // transaction of the channel's file.
     let facts = engine.session_facts(&opened.session).map_err(eng_err)?;
     let commit = InboundCommit {
         sent_copy_id: payload.sent_copy_id,
@@ -769,12 +779,12 @@ where
             recv_tags: to_tag_vecs(&opened.next_recv_tags),
             facts,
         }),
-        conv_id: conv_hex.clone(),
+        conv_id: conv_hex,
         peer_xid: sender.clone(),
-        sender_xid: sender.clone(),
+        sender_xid: sender,
         members: body.members,
-        subject: body.subject.clone(),
-        body: body.body.clone(),
+        subject: body.subject,
+        body: body.body,
         sent_ms: body.sent_ms,
         received_ms: ctx.now_ms,
         epoch: rec.epoch,
@@ -784,34 +794,139 @@ where
         new_tags: Vec::new(),
         peer_holds_session: false,
     };
-    let stored = match store.commit_inbound(&commit) {
+    // Step 1 of 3: claim the opener.
+    match ledger.claim(tag, id, opened.pk_idx, ctx.channel, &rec.id)? {
+        OpenerClaim::Claimed => {}
+        OpenerClaim::Done => {
+            store.mark_processed(&rec.id, id)?;
+            return Ok(SlotResult::Settled(ProcessOutcome::AlreadyProcessed));
+        }
+        OpenerClaim::Pending => return Ok(SlotResult::Later(None)),
+    }
+
+    // Step 2: an authenticated message or a quarantined opener, with its witness.
+    let write = if verified {
+        store.commit_inbound(&commit)
+    } else {
+        store.stage_pending(ledger, tag, &commit).map(|()| None)
+    };
+    let stored = match write {
         Ok(stored) => stored,
         Err(error) => {
-            // Nothing was stored, so the session derived here never sealed
-            // anything: free the claim, and the opener stays eligible.
-            ledger.release(tag)?;
+            // A failed write is settled by the same durable witness as a
+            // crash. Never release a tag whose session may have committed.
+            if store.is_processed(&rec.id, id)? {
+                ledger.finish(tag)?;
+            } else {
+                ledger.release(tag)?;
+            }
             return Err(error);
         }
     };
 
     // Step 3 of 3.
     ledger.finish(tag)?;
+    if !verified {
+        return Ok(SlotResult::Staged);
+    }
     let Some(msg_id) = stored else {
         return Ok(SlotResult::Settled(ProcessOutcome::AlreadyProcessed));
     };
-    let unread = store.unread_count(id)?;
-    Ok(SlotResult::Settled(ProcessOutcome::Indexed {
+    Ok(SlotResult::Settled(opener_outcome(store, commit, msg_id)?))
+}
+
+fn opener_outcome<S: EnvelopeStore>(
+    store: &S,
+    c: InboundCommit,
+    msg_id: i64,
+) -> Result<ProcessOutcome> {
+    Ok(ProcessOutcome::Indexed {
         msg_id,
-        identity_id: id,
-        conv_id: conv_hex,
-        sender_xid: sender,
-        subject: body.subject,
-        snippet: snippet_of(&body.body),
-        unread,
+        identity_id: c.identity_id,
+        conv_id: c.conv_id,
+        sender_xid: c.sender_xid,
+        subject: c.subject,
+        snippet: snippet_of(&c.body),
+        unread: store.unread_count(c.identity_id)?,
         first_contact: true,
-        sent_copy,
+        sent_copy: c.sent_copy_id.is_some(),
         pending: 0,
-    }))
+    })
+}
+
+/// Recheck quarantined openers against the current verified bundle directory.
+/// Call under the same channel lock as an inbound session commit. Neither the
+/// original pool record nor its prekey generation is needed here.
+pub fn retry_pending_openers<E, S, R, A>(
+    store: &S,
+    engine: &E,
+    identities: &[LocalIdentity],
+    ctx: &ProcessContext<'_, R, A>,
+) -> Result<(Vec<ProcessOutcome>, Vec<String>)>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let mut outcomes = Vec::new();
+    let mut errors = Vec::new();
+    for tag in store.pending_opener_tags(ctx.now_ms)? {
+        match retry_pending_opener(store, engine, identities, ctx, &tag) {
+            Ok(Some(outcome)) => outcomes.push(outcome),
+            Ok(None) => {}
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    Ok((outcomes, errors))
+}
+
+fn retry_pending_opener<E, S, R, A>(
+    store: &S,
+    engine: &E,
+    identities: &[LocalIdentity],
+    ctx: &ProcessContext<'_, R, A>,
+    tag: &[u8; 32],
+) -> Result<Option<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    let Some(mut c) = store.pending_opener(tag)? else { return Ok(None) };
+    let Some(identity) = identities.iter().find(|i| i.identity_id == c.identity_id) else {
+        return Ok(None);
+    };
+    let session = c
+        .new_session
+        .as_mut()
+        .ok_or_else(|| Error::Db("pending opener lost its session".into()))?;
+    let claimed = c
+        .sender_xid
+        .as_deref()
+        .ok_or_else(|| Error::Db("pending opener lost its sender".into()))?;
+    match opener_sender(
+        engine, identity, ctx, claimed, &session.peer_ik, c.sent_copy_id.is_some(),
+    ) {
+        OpenerSender::Verified { name, auth } => {
+            session.peer_auth = auth;
+            session.peer_xid = Some(name);
+        }
+        OpenerSender::AwaitDirectory => return Ok(None),
+        OpenerSender::AwaitSibling => {
+            return Ok(Some(ProcessOutcome::DeferredSentCopy));
+        }
+        OpenerSender::Reject => {
+            store.settle_pending(tag, None)?;
+            return Ok(None);
+        }
+    }
+    c.peer_xid = session.peer_xid.clone();
+    c.sender_xid = session.peer_xid.clone();
+    store.settle_pending(tag, Some(&c))?
+        .map(|msg_id| opener_outcome(store, c, msg_id))
+        .transpose()
 }
 
 /// A fresh random 16-byte conversation id.
