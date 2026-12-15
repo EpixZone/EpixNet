@@ -30,7 +30,7 @@
 //! (`choke.rs`) governs the upload side.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -622,6 +622,7 @@ pub struct Swarm {
 struct TailRescue {
     last_file: tokio::sync::watch::Receiver<bool>,
     candidates: tokio::sync::watch::Sender<Vec<usize>>,
+    first_byte_grace_used: AtomicBool,
 }
 
 impl TailRescue {
@@ -1042,6 +1043,7 @@ impl Swarm {
         self.tail = Some(TailRescue {
             last_file,
             candidates: tokio::sync::watch::Sender::new(Vec::new()),
+            first_byte_grace_used: AtomicBool::new(false),
         });
         self
     }
@@ -1551,7 +1553,21 @@ impl Swarm {
         let race_stall = if tail_target.is_some() { stall } else { race_stall };
         let winner = tokio::select! {
             w = select_first_ok(racers) => w,
-            _ = stalled(&progress, race_stall) => None,
+            _ = async {
+                stalled(&progress, race_stall).await;
+                // When every holder is slow to send the first byte, restarting
+                // both requests at 6-8s can prevent either from ever serving.
+                // Give the last file one extra window across the entire swarm.
+                if !primary_errored && prim.class == Class::Clearnet
+                    && progress.load(Ordering::Relaxed) == 0
+                    && self.tail.as_ref().is_some_and(|tail| {
+                        *tail.last_file.borrow()
+                            && !tail.first_byte_grace_used.swap(true, Ordering::Relaxed)
+                    })
+                {
+                    stalled(&progress, STALL_CLEARNET).await;
+                }
+            } => None,
             _ = tokio::time::sleep(left) => None,
         };
         match winner {
@@ -2644,6 +2660,40 @@ mod tests {
         assert_eq!(report.requests_issued, 1, "no primary restart");
         assert_eq!(report.duplicates_issued, 1);
         assert_eq!(report.by_peer.get("moving"), Some(&needed.count()));
+        assert_eq!(store.read_bytes(id, 2).unwrap(), data);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tail_race_survives_two_peers_with_nine_second_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let data = vec![7u8; 249_996];
+        let id = ObjId::of(&data);
+        let size = data.len() as u64;
+        let peers = ["first", "second"].map(|label| PeerHandle {
+            conn: sequential_serving_conn(data.clone(), Duration::from_secs(9), Arc::default()),
+            class: Class::Clearnet,
+            bits: GroupBits::complete(size),
+            label: label.into(),
+        });
+        let mut swarm = Swarm::new(store.clone(), id, size)
+            .with_tail_rescue(tokio::sync::watch::channel(true).1);
+        let needed = needed_groups(&store, id, size).unwrap();
+        // Skip the initial silence, then let the blocking decoder run in
+        // real time so the clock cannot jump past an in-progress write.
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(13),
+                swarm.fetch(&needed, &peers, Deadline::background(), 2),
+            ),
+            async {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                tokio::time::resume();
+            },
+        );
+        let report = result.expect("the primary must not restart before its reply").unwrap();
+        assert_eq!(report.requests_issued, 1);
+        assert_eq!(report.duplicates_issued, 1);
         assert_eq!(store.read_bytes(id, 2).unwrap(), data);
     }
 
