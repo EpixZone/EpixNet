@@ -70,7 +70,7 @@ function fixture(renderedViewport) {
     address: null, xite_info: null, inner_loaded: false,
     event_xite_info: { resolve() {} },
     loading: { screen_visible: true, printLine() {}, noteProgress() {}, setStage() {} },
-    noteContentSync() {}, log() {}, sendInner() {}, updateProgress() {},
+    log() {}, sendInner() {}, updateProgress() {},
   });
   context.wrapper = wrapper;
   function publish(delta = {}) {

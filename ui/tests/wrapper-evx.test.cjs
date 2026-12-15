@@ -110,7 +110,6 @@ function wrapper(windowOverrides, results) {
     event_xite_info: deferred(),
     inner_loaded: false,
     loading: { screen_visible: true, noteProgress() {}, printLine() {}, setStage() {} },
-    noteContentSync() {},
     displayConfirm() { throw new Error("the EVX prompt is not a plain confirm"); },
     displayChoice(id, body, choices, cb) { dialogs.push({ id, body, choices, cb }); },
     ws: {
@@ -737,7 +736,6 @@ function dialogWrapper(results) {
     event_xite_info: deferred(),
     inner_loaded: false,
     loading: { screen_visible: true, noteProgress() {}, printLine() {}, setStage() {} },
-    noteContentSync() {},
     verifyEvent() {},
     displayProgress(type) { progress.push(type); },
     notifications: {

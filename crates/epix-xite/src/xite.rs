@@ -2216,6 +2216,12 @@ impl Xite {
         dir_prefix: &str,
         now: u64,
     ) -> Result<(usize, usize)> {
+        // Claim verified files together so a cold clone need not pay for a
+        // durable index commit per file. Bound the outstanding eviction holds
+        // and never keep a write transaction open across file IO.
+        const CLAIM_BATCH: usize = 128;
+        let mut pending = Vec::new();
+        let mut holds = Vec::new();
         let mut registered = 0usize;
         let mut skipped = 0usize;
         for key in ["files", "files_optional"] {
@@ -2238,17 +2244,34 @@ impl Xite {
                     skipped += 1;
                     continue;
                 };
-                if self.register_entry(store, id, &path, size, now)? {
-                    registered += 1;
-                } else {
-                    skipped += 1;
+                let hold = store.hold_eviction(id);
+                match self.register_entry(store, id, &path, size, now) {
+                    Ok(true) => {
+                        registered += 1;
+                        pending.push(id);
+                        holds.push(hold);
+                    }
+                    Ok(false) => skipped += 1,
+                    Err(error) => {
+                        // Keep ownership of the entries that succeeded before
+                        // the error, just as with individual claims.
+                        store.claim_manifests(&pending).map_err(Error::Io)?;
+                        return Err(error);
+                    }
+                }
+                if pending.len() == CLAIM_BATCH {
+                    store.claim_manifests(&pending).map_err(Error::Io)?;
+                    holds.clear();
+                    pending.clear();
                 }
             }
         }
+        store.claim_manifests(&pending).map_err(Error::Io)?;
         Ok((registered, skipped))
     }
 
-    /// Register one local file as the object `id` and pin it: small files
+    /// Register one local file as the object `id`. The caller holds it out
+    /// of eviction until the group's manifest claims commit. Small files
     /// insert into slabs, files >= the bundle cutoff are adopted where they
     /// lie (the file in the xite tree IS the object's bytes - nothing is
     /// copied or linked). Returns whether it was registered - a `false` is a
@@ -2287,7 +2310,6 @@ impl Xite {
             // Any doubt (different path, incomplete, not extern) answers
             // false and falls through to the full check.
             if store.is_extern_at(id, &path).unwrap_or(false) {
-                store.claim_manifest(id).map_err(Error::Io)?;
                 return Ok(true);
             }
             // A fresh adopt hashes the whole file and refuses one that does
@@ -2324,7 +2346,6 @@ impl Xite {
                 }
             }
         }
-        store.claim_manifest(id).map_err(Error::Io)?;
         Ok(true)
     }
 
@@ -3224,6 +3245,40 @@ mod tests {
             assert!(store.is_complete(id).unwrap());
             assert_eq!(store.read_bytes(id, 2).unwrap(), ciphertext);
         }
+    }
+
+    #[test]
+    fn file_registration_claims_only_verified_entries_and_keeps_successes_on_error() {
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(root.path().join("xite"));
+        storage.write("good", b"good").unwrap();
+        storage.write("stale", b"old").unwrap();
+        let large = vec![1; epix_blob::bundle::BUNDLE_FILE_MAX as usize];
+        storage.write("large", &large).unwrap();
+        let xite = Xite::new(Address::parse(address).unwrap(), storage);
+        // The store has no xite root so the optional extern adoption fails
+        // after the required files have been inspected.
+        let store = epix_blob::store::Store::open(root.path().join("store")).unwrap();
+        let good = epix_blob::ObjId::of(b"good");
+        let stale = epix_blob::ObjId::of(b"new");
+        store.insert_bytes(stale, epix_blob::Ns::Plain, b"new", 1).unwrap();
+        let mut content = json!({
+            "files": {
+                "good": {"size": 4, "b3": good.to_string()},
+                "stale": {"size": 3, "b3": stale.to_string()}
+            },
+            "files_optional": {
+                "large": {"size": large.len(), "b3": epix_blob::ObjId::of(&large).to_string()}
+            }
+        });
+        assert!(xite.register_file_entries(&store, &content, "", 1).is_err());
+        assert_eq!(store.manifest_owned_ids().unwrap(), vec![good]);
+        content["files_optional"] = json!({});
+        assert_eq!(xite.register_file_entries(&store, &content, "", 2).unwrap(), (1, 1));
+        assert_eq!(store.ref_delta(good, 0).unwrap(), 1);
+        assert!(!store.manifest_claimed(stale).unwrap());
+        assert!(store.release_manifest_and_delete_unowned(good).unwrap());
     }
 
     #[test]

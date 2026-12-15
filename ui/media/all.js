@@ -1168,7 +1168,22 @@ if (window.getComputedStyle(document.body).transform) {
       var attempt = status.attempt || 1;
       var attemptLabel = attempt > 1 ? "Attempt " + attempt : "First connection";
       if ($(".loading-attempt").text() !== attemptLabel) $(".loading-attempt").text(attemptLabel);
-      if (status.state === "waiting") {
+      // The final file can arrive before the node finishes registering
+      // the xite. Keep real failures and scheduled retries visible.
+      var filesReceived = this.files_total > 0 && this.files_done === this.files_total;
+      var routeWait = status.reason === "tor_bootstrapping";
+      if (filesReceived && (status.state === "downloading" ||
+          (status.state === "waiting" && !status.next_retry_at && (!status.reason || routeWait)))) {
+        this.clearWatchdog();
+        this.pre_stage = null;
+        this.tor_waiting = false;
+        $(".transfer-peers").text("Files received");
+        $(".loading-auto-label").text("Preparing the page");
+        $(".loading-auto-help").text("The page will open automatically.");
+        this.renderStage("Finishing the download", "EpixNet is preparing the downloaded files.", "", false, "");
+      } else if (status.state === "waiting" && routeWait) {
+        this.setTorWait("Bootstrapping");
+      } else if (status.state === "waiting") {
         this.clearWatchdog();
         this.pre_stage = null;
         this.renderStage("Waiting for a peer", this.failureText(status.reason) ||
@@ -3477,54 +3492,6 @@ if (window.getComputedStyle(document.body).transform) {
       return this.loading.showResolveStatus(status);
     };
 
-    // A xite whose content lives in per-user files (forums, blogs, mail)
-    // opens the moment its own files are down, while the posts keep
-    // streaming in. Without a word about that, an empty first screen reads
-    // as broken. This pill covers the gap for every such xite, whatever its
-    // own scripts do: it shows from the first user-content file, counts
-    // them, and goes away 12s after the last one.
-    Wrapper.prototype.noteContentSync = function (xite_info) {
-      var _this = this;
-      var event = xite_info.event;
-      if (!event || (event[0] !== "file_done" && event[0] !== "file_added")) {
-        return;
-      }
-      if (typeof event[1] !== "string" || !/^data\//.test(event[1])) {
-        return;
-      }
-      if (this.loading.screen_visible) {
-        return; // the loading screen already says files are coming
-      }
-      if (!this.content_sync) {
-        this.content_sync = { files: 0, shown: false, timer: null };
-      }
-      if (event[0] === "file_done") {
-        this.content_sync.files += 1;
-      }
-      var files = this.content_sync.files;
-      var body = "Downloading content&hellip;";
-      if (files > 0) {
-        body += " " + files + (files === 1 ? " file" : " files");
-      }
-      var peers = xite_info.peers_serving || 0;
-      if (peers > 0) {
-        body += " from " + peers + (peers === 1 ? " peer" : " peers");
-      }
-      if (!this.content_sync.shown) {
-        this.notifications.add("sync", "info", body);
-        this.content_sync.shown = true;
-      } else {
-        $(".notification-sync .multiline").html(body);
-      }
-      if (this.content_sync.timer) {
-        clearTimeout(this.content_sync.timer);
-      }
-      this.content_sync.timer = setTimeout(function () {
-        _this.notifications.close($(".notification-sync"));
-        _this.content_sync = null;
-      }, 12000);
-    };
-
     // Legacy path-form xite links already redirect when followed. Give native
     // hover, copy and open-in-new-tab actions that same destination beforehand.
     // The server still validates navigation and enforces origin permissions.
@@ -4128,7 +4095,6 @@ if (window.getComputedStyle(document.body).transform) {
           this.loading.printLine("Tor couldn't start. Trying without it...");
           this.loading.endTorWait("Tor couldn't start. Trying without it...");
         }
-        this.noteContentSync(xite_info);
       }
       // Reconnects and newly opened tabs receive snapshots rather than the
       // earlier file_done stream. Restore their actual saved progress too.

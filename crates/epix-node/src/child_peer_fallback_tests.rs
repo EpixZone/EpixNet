@@ -168,3 +168,102 @@ async fn child_payload_uses_second_peer_in_same_sync_pass() {
     assert_eq!(destination.read(MANIFEST).unwrap(), child);
     assert_eq!(destination.read(FILE).unwrap(), PAYLOAD);
 }
+
+/// Complete startup before changing the peer. Only the mobile sweep should
+/// fetch the new version, and an early second wake must leave the xite idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_sync_fetches_signed_peer_update_once_per_interval() {
+    use crate::mobile_sync;
+    use epix_runtime::{NodeRuntime, RuntimeConfig};
+
+    let source = Node::new().await;
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let mut old = json!({ "address": address, "modified": 100, "files": {} });
+    epix_content::sign(&mut old, &key).unwrap();
+    let bytes = serde_json::to_vec(&old).unwrap();
+    source.install(&address, &bytes, &[]).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("mobile-sync", root.path());
+    let storage = XiteStorage::new(root.path().join("data").join(&address));
+    storage.write("content.json", &bytes).unwrap();
+    state
+        .add_xite(
+            &address,
+            XiteEntry {
+                storage: storage.clone(),
+                content: Some(old),
+            },
+        )
+        .await;
+    state
+        .config_set("mobile_sync_interval_minutes", json!("15"))
+        .await;
+    state
+        .set_transport(Arc::new(epix_transport::TcpTransport))
+        .await;
+    state.add_peers(&address, [source.peer.clone()]).await;
+    let mut events = state.subscribe_events();
+    let mut runtime = NodeRuntime::with_config(
+        state.clone(),
+        vec![],
+        RuntimeConfig {
+            resync_interval: Duration::from_secs(3600),
+            fileserver_port: None,
+            #[cfg(feature = "tor")]
+            tor_mode: epix_runtime::TorMode::Disable,
+            ..Default::default()
+        },
+    );
+    runtime.start().await.unwrap();
+    let budget = Duration::from_secs(20);
+    tokio::time::timeout(budget, async {
+        loop {
+            let event = events.recv().await.unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+            if msg["params"]["event"][0] == "updated" && msg["params"]["update_applied"] == false {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial no-change pass");
+    assert!(!storage.exists("post.txt"));
+
+    let post = b"new post while the client is in the background";
+    let mut new = json!({
+        "address": address, "modified": 200, "files": {
+            "post.txt": {
+                "size": post.len(), "sha512": XiteStorage::hash_bytes(post),
+                "b3": ObjId::of(post).to_string()
+            }
+        }
+    });
+    epix_content::sign(&mut new, &key).unwrap();
+    source
+        .install(
+            &address,
+            &serde_json::to_vec(&new).unwrap(),
+            &[("post.txt", post)],
+        )
+        .await;
+    assert_eq!(mobile_sync::next_ms(&state).await, Some(0));
+    let (_sender, cancel) = tokio::sync::watch::channel(false);
+    let pass = mobile_sync::run(&state, cancel.clone(), budget)
+        .await
+        .expect("sync completed");
+    assert_eq!((pass.attempted, pass.total), (1, 1));
+    assert_eq!(storage.read("post.txt").unwrap(), post);
+    let current: serde_json::Value =
+        serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+    assert_eq!(current, new);
+    assert!(epix_content::verify_signer(&current, &address));
+    assert!(matches!(
+        mobile_sync::next_ms(&state).await,
+        Some(1..=900_000)
+    ));
+    let early = mobile_sync::run(&state, cancel, budget).await.unwrap();
+    assert_eq!((early.attempted, early.total), (0, 0));
+    runtime.shutdown().await;
+}
