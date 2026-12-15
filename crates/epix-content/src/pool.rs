@@ -643,19 +643,63 @@ pub fn solve_pow(record: &mut Value, rule: &PoolRule, pow_bits: u32) -> u64 {
     };
     let mut base = Sha256::new();
     base.update(prefix.as_bytes());
-    let mut digits = [0u8; 20];
-    let mut nonce: u64 = 0;
-    loop {
+    let valid = |nonce| {
         let mut first = base.clone();
-        first.update(decimal(nonce, &mut digits));
+        first.update(decimal(nonce, &mut [0u8; 20]));
         first.update(suffix.as_bytes());
         let second = Sha256::digest(first.finalize().as_slice());
-        if leading_zero_bits(second.as_slice()) >= pow_bits {
-            record["pow"] = json!(nonce);
-            return nonce;
+        leading_zero_bits(second.as_slice()) >= pow_bits
+    };
+    let nonce = first_pow_nonce(pow_bits, valid);
+    record["pow"] = json!(nonce);
+    nonce
+}
+
+// Keep the ordinary single-core path for cheap proofs and concurrent sends.
+// Only one solve per process can borrow extra cores at a time.
+fn first_pow_nonce(bits: u32, valid: impl Fn(u64) -> bool + Sync) -> u64 {
+    static HELPERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if bits >= 18 {
+        if let Ok(_guard) = HELPERS.try_lock() {
+            let limit = if cfg!(any(target_os = "android", target_os = "ios")) { 2 } else { 4 };
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(limit));
+            if workers > 1 {
+                return parallel_pow_nonce(workers, valid);
+            }
         }
-        nonce += 1;
     }
+    (0..=u64::MAX).find(|&n| valid(n)).expect("exhausted proof nonces")
+}
+
+// Claim consecutive ranges in order. Once a worker succeeds all lower
+// ranges are already claimed. Finish them before choosing the lowest nonce
+// so the signed record is identical regardless of scheduling.
+fn parallel_pow_nonce(workers: usize, valid: impl Fn(u64) -> bool + Sync) -> u64 {
+    const CHUNK: u64 = 4096;
+    let search = std::sync::Mutex::new((Some(0u64), None::<u64>));
+    let work = || loop {
+        let start = {
+            let mut state = search.lock().unwrap();
+            let (Some(start), None) = *state else { break };
+            state.0 = start.checked_add(CHUNK);
+            start
+        };
+        if let Some(nonce) = (start..=start.saturating_add(CHUNK - 1)).find(|&n| valid(n)) {
+            let mut state = search.lock().unwrap();
+            state.1 = Some(state.1.map_or(nonce, |best| best.min(nonce)));
+            break;
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // The caller covers any work left if a helper cannot be started.
+            if std::thread::Builder::new().spawn_scoped(scope, &work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    search.into_inner().unwrap().1.expect("exhausted proof nonces")
 }
 
 /// Re-serialize the whole record for every nonce. Kept as the fallback when the
@@ -1300,6 +1344,16 @@ mod tests {
         assert!(!is_pool_container(&make_pool_container(&old, vec![]), &new));
         assert!(!is_pool_container(&make_pool_container(&new, vec![]), &old));
         assert!(!is_pool_container(&json!({ "env": [] }), &new));
+    }
+
+    #[test]
+    fn parallel_solver_finishes_lower_ranges_before_choosing_a_nonce() {
+        for first in [0, 4095, 4096, 4097, 37_810] {
+            for workers in [1, 2, 4] {
+                let winner = parallel_pow_nonce(workers, |n| n == first || n >= first + 100);
+                assert_eq!(winner, first);
+            }
+        }
     }
 
     #[test]
