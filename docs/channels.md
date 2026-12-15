@@ -206,9 +206,9 @@ state says so.
 
 | state | meaning | what the page shows |
 |---|---|---|
-| queued | A record is sealed and no other node has stored it yet. The node retries with a growing delay | "waiting to go out" |
+| queued | A record is sealed and the node is waiting for a peer to confirm storage. It retries failed offers after 10 seconds | "waiting to go out" |
 | sent | One other node stored the record | nothing more |
-| waiting | No device of the name can be opened to now: each has keys that expired, or keys in conflict with the ones this node pinned. Nothing is sealed for the name. The node looks once a minute and seals the message when a usable bundle of the name has synced | "Waiting for <name>", with "Stop waiting" |
+| waiting | No device of the name can be opened to now: each has keys that expired, or keys in conflict with the ones this node pinned. Nothing is sealed for the name. The node retries when a bundle arrives and once a minute while it waits | "Waiting for <name>", with "Stop waiting" |
 | not sent | A record that starts a conversation was still queued when the keys it was sealed to expired. The recipient may have deleted them, so the record is never published. Or the user stopped a wait | "Not sent to <name>", with "Send again" |
 
 - A message to several names goes at once to the names that can be written
@@ -228,6 +228,16 @@ state says so.
   these states changed without a call from the page.
 - A wait has no time limit. A name that never publishes usable keys again
   keeps the message waiting until the user stops the wait.
+
+A sender offers the sealed record by itself, even when the local shard has
+grown large. For an offer larger than a single update frame, a peer that
+supports `POOL_OBJECT` fetches the exact bytes by hash before it confirms
+storage. Peers that lack this capability can still exchange smaller records.
+
+Generating the proof of work can take longer than the transfer itself.
+For proofs of at least 18 bits the node can use up to four CPU threads on
+desktop or two on mobile. Only one send at a time can use extra threads.
+The difficulty and the winning nonce are the same as with one thread.
 
 ## Which pools a node carries
 
@@ -253,6 +263,13 @@ reads the pool one shard file at a time and does this for every record:
 Nearly every record is ruled out this way, and none of that holds the lock a
 send waits on, so mail can be sent while a long scan runs. Only a record that
 may hold something is opened and stored under that lock.
+
+When a first message opens before the sender's directory bundle arrives,
+the node keeps it and its session private until the bundle confirms the
+sender. It checks when a bundle arrives, at startup and once a minute. This
+works even if the pool week or the prekey has since been removed. Each
+channel holds up to 256 such messages or 16 MiB, whichever comes first,
+for up to 30 days. An expired or evicted message can be lost.
 
 A first scan of 100,000 records takes about 5 minutes of one desktop core,
 and a later scan of the same records about 20 seconds
@@ -323,7 +340,9 @@ no prompt:
    accepts or serves it.
 3. Every identity publishes a bundle of the new format.
 
-The copy of the old file and the old pool folder are removed after 30 days.
+The node removes the old database copy and pool folder on its first start
+after 30 days. If the filesystems differ, it finishes copying the pool into
+a temporary folder before moving it into place and removing the original.
 
 This release cannot read records of the old pool. Mail that was already in the
 node's inbox is kept. Mail that sat in the old pool and had not been opened by
