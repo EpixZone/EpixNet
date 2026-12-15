@@ -2090,12 +2090,10 @@ impl EvxService {
                 if !grant.runtime_profiles.contains(&declared.runtime_profile) {
                     return Err(format!("program {program} asks for a runtime profile beyond the grant"));
                 }
-                if !declared.capabilities.contains(&Capability::TerminalIo)
-                    && grant.capabilities.contains(&Capability::TerminalIo)
-                    && ceiling(&grant.capabilities) != crate::limits::HOST_CEILING {
-                    return Err("interactive limits require a foreground terminal".into());
-                }
-                (grant.capabilities.clone(), grant.limits.clone(), generations.generation, authority, grant.tracker_urls.clone())
+                // A grant covers a Xite. Each worker receives only its own
+                // capabilities, so a sibling can't inherit terminal budgets.
+                let limits = clamp_for(&grant.limits, &declared.capabilities)?;
+                (declared.capabilities.clone(), limits, generations.generation, authority, grant.tracker_urls.clone())
             }
         };
 
@@ -2407,12 +2405,14 @@ impl EvxService {
         let running = self.running.lock().map_err(|_| "EVX running state unavailable")?
             .get(xite).cloned();
         if let Some(broker) = running {
+            let active = broker.grant();
             match stored {
                 Some((grant, generations)) if grant.enabled
-                    && broker.grant().generation == generations.generation
-                    && broker.grant().capabilities.is_subset(&grant.capabilities)
-                    && broker.grant().runtime_profiles.is_subset(&grant.runtime_profiles) => {
-                        broker.set_limits(grant.limits).map_err(|error| format!("EVX broker: {error}"))?;
+                    && active.generation == generations.generation
+                    && active.capabilities.is_subset(&grant.capabilities)
+                    && active.runtime_profiles.is_subset(&grant.runtime_profiles) => {
+                        let limits = clamp_for(&grant.limits, &active.capabilities)?;
+                        broker.set_limits(limits).map_err(|error| format!("EVX broker: {error}"))?;
                     }
                 _ => broker.revoke(),
             }

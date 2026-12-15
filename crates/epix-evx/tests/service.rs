@@ -2207,3 +2207,80 @@ async fn interactive_capabilities_never_grant_background_or_file_helper_access()
         assert!(f.chrome("evxGrant", f.enable_params().await).await.is_err());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_counter_and_ordinary_calculation_share_a_xite() {
+    let f = Fixture::new(Options::default()).await;
+    let storage = XiteStorage::new(&f.served_root());
+    let path = "evx/counter.wasm";
+    let wasm =
+        evx_runtime::text_to_binary(include_str!("../examples/interactive/counter.wat")).unwrap();
+    storage.write(path, &wasm).unwrap();
+    let mut content = f.xite.content.clone();
+    content["files"][path] = json!({"size":wasm.len(),"sha512":XiteStorage::hash_bytes(&wasm)});
+    content["evx"]["programs"]["counter"] = json!({
+        "runtime_profile":"wasm-core-v1", "entry":path, "allow_run_once":true,
+        "capabilities":[{"api":"terminal.io"}],
+        "limits":{"wall_seconds":60,"host_calls":512,"fuel":1000000}
+    });
+    epix_content::sign(&mut content, &f.xite.key).unwrap();
+    let raw = epix_content::dumps_content(&content);
+    storage.write("content.json", raw.as_bytes()).unwrap();
+    let digest = evx_declaration::declaration_digest_bytes(raw.as_bytes())
+        .unwrap()
+        .unwrap();
+    let params = f.enable_params_at(&f.address, &digest).await;
+    let grant = f.chrome("evxGrant", params).await.unwrap();
+    assert_eq!(grant["grant"]["capabilities"], json!(["terminal.io"]));
+    assert_eq!(grant["grant"]["limits"]["wall_seconds"], 60.0);
+
+    // The same approval can run an ordinary function or open a text stream.
+    let calc = f
+        .chrome("evxRunOnce", json!({"program":PROGRAM}))
+        .await
+        .unwrap();
+    assert_eq!(calc["value"], 42, "{calc}");
+    let wrapper = f.wrapper();
+    let session = f
+        .call(
+            &wrapper,
+            "evxRunOnce",
+            json!({"program":"counter","terminal_digest":digest}),
+            WRAPPER_ID_BASE + 1,
+        )
+        .await
+        .unwrap();
+    let id = &session["terminal"];
+    for (input, expected) in [("", "0"), ("++", "2"), ("-", "1"), ("--", "9")] {
+        let mut next = input;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let reply = f
+                .call(
+                    &wrapper,
+                    "evxTerminal",
+                    json!({"terminal":id,"input":next}),
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply["done"], false, "{reply}");
+            if reply["output"] != "" {
+                assert_eq!(reply["output"], expected);
+                break;
+            }
+            assert!(Instant::now() < deadline, "counter did not respond");
+            next = "";
+        }
+    }
+    let reply = f
+        .call(
+            &wrapper,
+            "evxTerminal",
+            json!({"terminal":id,"stop":true}),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["done"], true);
+}

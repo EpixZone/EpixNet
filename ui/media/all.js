@@ -2359,7 +2359,7 @@ if (window.getComputedStyle(document.body).transform) {
             // Reopening a terminal still needs a trusted click. Reuse a
             // covering grant without writing over the operator's limits.
             var grant = payload.grant;
-            var saved = terminal && !tracker && Object.keys(_this.evxDeclaration(payload).programs).length === 1 &&
+            var saved = terminal && !tracker &&
               payload.integrity === "verified" &&
               grant && grant.enabled === true && grant.expired === false &&
               grant.allow_run_once === true && grant.covers_declaration === true && grant.limits &&
@@ -2691,8 +2691,9 @@ if (window.getComputedStyle(document.body).transform) {
       };
       var requested = payload.requested && payload.requested.capabilities;
       decl = this.evxDeclaration(payload);
-      // Keep the complete single-terminal decision in view. Mixed requests
-      // still use the full program, job and unsupported-item disclosure.
+      // Starting with saved permissions runs only the selected program.
+      // New grants for multiple programs still disclose the full declaration.
+      var terminalNotice = "The xite can read and send terminal text through its own controls. Keep passwords and private keys out of this session.";
       var names = ids(decl.programs), selected = names.length === 1 && decl.programs[names[0]];
       if (savedLimits || (selected && selected.usable && Array.isArray(requested) && requested.includes("terminal.io") &&
           !ids(decl.jobs).length && !(decl.unsupported || []).length && !tracker &&
@@ -2701,11 +2702,11 @@ if (window.getComputedStyle(document.body).transform) {
         if (savedLimits) {
           selected = decl.programs[program];
           requested = selected.capabilities;
-          body = "<b>Start a new terminal with your saved EVX permissions?</b>";
+          body = "<b>Start an interactive session with your saved EVX permissions?</b>";
         } else {
-          body = "<b>Allow an interactive EVX terminal?</b>";
+          body = "<b>Allow an interactive EVX session?</b>";
         }
-        body += "<br>The xite can read and send terminal text. Keep passwords and private keys out of this session.";
+        body += "<br>" + terminalNotice;
         if (requested.includes("network.ping")) {
           body += "<br><br><b>Wildcard network access (*) for ping</b><br>Direct DNS and ICMP can reach public hosts and reveal your IP address. The guest can ping EpixNet hosts. While running, an owned clone can sign replies with its xite key.";
         }
@@ -2722,8 +2723,9 @@ if (window.getComputedStyle(document.body).transform) {
         body += "<details><summary>Signed files and declaration</summary><small>";
         if (payload.publisher !== payload.xite) body += "Xite " + esc(payload.xite) + "<br>";
         body += "Declaration " + esc(String(payload.declaration_digest).slice(0, 16)) + "…";
-        if (Array.isArray(selected.dependencies)) {
-          for (var dep of selected.dependencies) body += "<br>" + file(dep);
+        var dependencies = selected.files && selected.files.dependencies || selected.dependencies;
+        if (Array.isArray(dependencies)) {
+          for (var dep of dependencies) body += "<br>" + file(dep);
         }
         body += "</small></details>";
         if (!savedLimits) body += "<br><small>Enable saves these permissions for signed updates from this publisher. Allow once applies to this session only.</small>";
@@ -2731,7 +2733,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       body = "This xite asks to run EVX programs on this node.";
       if (Array.isArray(requested) && requested.includes("terminal.io")) {
-        body += "<br><br><b>Interactive terminal</b><br>The xite can read and send terminal text. Keep passwords and private keys out of this session.";
+        body += "<br><br><b>Interactive text input and output</b><br>" + terminalNotice;
       }
       if (Array.isArray(requested) && requested.includes("network.ping")) {
         body += "<br><br><b>Wildcard network access (*) for ping</b><br>The guest can ping any public host through direct DNS and ICMP. This reveals your IP address. It can also ping EpixNet hosts. While running, an owned clone can sign replies with its xite key.";

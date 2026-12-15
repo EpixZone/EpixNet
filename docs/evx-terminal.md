@@ -1,9 +1,13 @@
-# Interactive EVX terminals
+# Interactive EVX sessions
 
-A desktop Xite can attach a serial terminal to a confined core Wasm
-program. Linux.epix uses a RISC-V emulator with a signed kernel and
-initramfs. The parent node handles all terminal and network operations.
-The child retains its existing filesystem, process and network confinement.
+A desktop Xite can exchange text with a running core Wasm program. The
+page owns the interface. It can send button presses, form values or
+newline-delimited JSON and render results in its own controls. The guest
+keeps its state between calls. No shell or terminal emulator is required.
+
+The local wrapper handles consent. The parent node brokers the stream
+and any separately approved signed data reads or pings. The worker keeps
+its filesystem, process and network confinement.
 
 ## Opening a session
 
@@ -33,6 +37,62 @@ The channel is bound to its original socket and Xite. Gateway visitors
 cannot open or attach to it. The page can send and receive arbitrary
 terminal text. Treat input as visible to its publisher's code.
 Session handles, terminal input and output stay out of EVX run history.
+
+## Example with two buttons
+
+The [session helper](../crates/epix-evx/examples/interactive/session.js)
+accepts a promise-based Xite command function, a program name and an
+output callback. Copy it into your Xite and call it from a user action.
+
+```js
+const session = await openEvxSession(command, "counter", text => {
+  count.textContent = text.slice(-1);
+});
+if (session) {
+  plus.onclick = () => session.write("+");
+  minus.onclick = () => session.write("-");
+  stop.onclick = () => session.stop();
+  await session.finished;
+}
+```
+
+A declined request returns `null`. The helper serializes polls, buffers
+keystrokes and closes the session on an error. Handle failures and disable
+controls on exit as shown in [counter.js](../crates/epix-evx/examples/interactive/counter.js).
+Output is a UTF-8 stream. One read can contain several messages or part
+of a message. Buffer incomplete records if you use JSON lines.
+
+To try it in an existing Xite, compile [counter.wat](../crates/epix-evx/examples/interactive/counter.wat)
+with `wat2wasm counter.wat -o counter.wasm`. Copy the Wasm and both scripts
+to the Xite root, add this entry to `evx.programs` in your version 1
+declaration and sign the updated files.
+
+```json
+{
+  "counter": {
+    "runtime_profile": "wasm-core-v1",
+    "entry": "counter.wasm",
+    "allow_run_once": true,
+    "capabilities": [{"api": "terminal.io"}],
+    "limits": {"wall_seconds": 60, "host_calls": 512, "fuel": 1000000}
+  }
+}
+```
+
+Add these controls and call `connectCounter(command)` when the wrapper
+connection opens. The counter wraps between zero and nine. It requests
+only text I/O. No data files, network grant or workspace are needed.
+
+```html
+<output id="count">0</output>
+<button id="start" disabled>Start</button>
+<button data-step="-" disabled>Subtract</button>
+<button data-step="+" disabled>Add</button>
+<button id="stop" disabled>Stop</button>
+<output id="status"></output>
+<script src="session.js"></script>
+<script src="counter.js"></script>
+```
 
 ## Bounds and host calls
 
@@ -111,7 +171,8 @@ cargo test --locked -p epix-runtime --lib evx_ping
 node --test ui/tests/wrapper-evx.test.cjs
 ```
 
-The Linux.epix source includes a browser test in `tests/e2e.cjs`.
-It imports the signed ZIP, clones through the real wrapper and uses two
-temporary desktop nodes with a known loopback EDX route. The runtime
-test also exercises discovery with a controlled peer finder.
+The service test `interactive_counter_and_ordinary_calculation_share_a_xite`
+signs a Xite with the example counter and a separate one-shot calculation.
+It runs both under one grant and checks input, state updates and shutdown
+against a confined worker. The runtime test also exercises discovery with
+a controlled peer finder.

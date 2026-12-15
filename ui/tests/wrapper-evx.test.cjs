@@ -1047,12 +1047,12 @@ test("only the mobile host discloses shared process risks before a grant", () =>
 function terminalPayload() {
   const capabilities = ["terminal.io", "program.read", "network.ping"];
   return inspectPayload({
-    programs: { linux: {
+    programs: { lookup: {
       usable: true, allow_run_once: true, runtime_profile: "wasm-core-v1",
-      capabilities, entry: {path: "evx/linux.wasm", sha512: ENTRY_HASH},
-      dependencies: [{path: "evx/image.bin", sha512: ENTRY_HASH}],
+      capabilities, entry: {path: "evx/lookup.wasm", sha512: ENTRY_HASH},
+      dependencies: [{path: "evx/table.bin", sha512: ENTRY_HASH}],
     } },
-    requested: { capabilities, programs: ["linux"], jobs: [] },
+    requested: { capabilities, programs: ["lookup"], jobs: [] },
     effective: { allow_background: false, allow_run_once: true, limits: {
       wall_seconds: 300, process_cpu_seconds: 60, memory_bytes: 67108864,
       process_rss_bytes: 536870912, fuel: 300000000000, host_calls: 16000, host_call_seconds: 5
@@ -1068,7 +1068,7 @@ test("the inspected terminal needs a choice, keeps tokens in chrome and shows wi
       evxInspect: () => payload,
       evxRunOnce: () => ({ terminal: "session-id", wall_seconds: 300 }),
     });
-    instance.handleMessage({cmd:"evxRequest", params:{program:"linux", terminal_digest:"fake"}, id:37});
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup", terminal_digest:"fake"}, id:37});
     assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
     const dialog = dialogs[0];
     assert.deepEqual(captions(dialog), ["Enable and start", "Allow once", "Deny"]);
@@ -1076,7 +1076,8 @@ test("the inspected terminal needs a choice, keeps tokens in chrome and shows wi
     assert.match(dialog.body, /64 MiB Wasm memory/);
     assert.match(dialog.body, /300 s of run time/);
     assert.ok(dialog.body.includes(DIGEST.slice(0, 16)));
-    assert.ok(dialog.body.includes("evx/image.bin"));
+    assert.ok(dialog.body.includes("evx/table.bin"));
+    assert.match(dialog.body, /read and send terminal text/);
     dialog.cb(mode);
     if (mode === "deny") {
       assert.equal(commands.length, 1);
@@ -1091,18 +1092,24 @@ test("the inspected terminal needs a choice, keeps tokens in chrome and shows wi
   }
 });
 
-test("a saved terminal starts only from a trusted click and keeps the operator's limits", () => {
+function savedTerminalPayload() {
   const payload = terminalPayload();
   payload.grant = {
     enabled: true, expired: false, allow_run_once: true, covers_declaration: true,
+    capabilities: payload.requested.capabilities, runtime_profiles: ["wasm-core-v1"],
     limits: { ...payload.effective.limits, wall_seconds: 125, storage_bytes: 0 },
   };
+  return payload;
+}
+
+test("a saved terminal starts only from a trusted click and keeps the operator's limits", () => {
+  const payload = savedTerminalPayload();
   for (const mode of ["start", "deny"]) {
     const {instance, dialogs, commands, replies} = wrapper({}, {
       evxInspect: () => payload,
       evxRunOnce: () => ({terminal: "returned-session", wall_seconds: 125}),
     });
-    instance.handleMessage({cmd:"evxRequest", params:{program:"linux",choice:"start"}, id:38});
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup",choice:"start"}, id:38});
     assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
     const dialog = dialogs[0];
     assert.deepEqual(captions(dialog), ["Start session", "Cancel"]);
@@ -1126,7 +1133,53 @@ test("a saved terminal starts only from a trusted click and keeps the operator's
     const {instance, dialogs} = wrapper({}, {
       evxInspect: () => ({...payload, grant:{...payload.grant,...change}}),
     });
-    instance.handleMessage({cmd:"evxRequest", params:{program:"linux"}, id:39});
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup"}, id:39});
     assert.deepEqual(captions(dialogs[0]), ["Enable and start", "Allow once", "Deny"]);
   }
+});
+
+test("a saved grant for two interactive programs starts and discloses only the selected program", () => {
+  const payload = savedTerminalPayload();
+  payload.requested.programs.push("writer");
+  payload.declaration = {
+    jobs: {}, unsupported: [],
+    programs: {
+      lookup: payload.programs.lookup,
+      writer: {
+        usable: true, allow_run_once: true, runtime_profile: "wasm-core-v1",
+        capabilities: ["terminal.io", "program.read"],
+        files: {
+          entry: {path: "evx/writer.wasm", sha512: ENTRY_HASH},
+          dependencies: [{path: "evx/words.bin", sha512: ENTRY_HASH}]
+        }
+      }
+    }
+  };
+  delete payload.programs;
+  const {instance, dialogs, commands, replies} = wrapper({}, {
+    evxInspect: () => payload,
+    evxRunOnce: () => ({terminal: "writer-session", wall_seconds: 125}),
+  });
+  instance.handleMessage({cmd:"evxRequest", params:{program:"writer", choice:"start"}, id:40});
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+  const [dialog] = dialogs;
+  assert.deepEqual(captions(dialog), ["Start session", "Cancel"]);
+  assert.match(dialog.body, /read and send terminal text/);
+  assert.match(dialog.body, /125 s of run time/);
+  assert.match(dialog.body, /<b>writer<\/b>/);
+  assert.ok(dialog.body.includes("evx/writer.wasm"));
+  assert.ok(dialog.body.includes("evx/words.bin (sha512 " + ENTRY_HASH.slice(0, 16)));
+  assert.doesNotMatch(dialog.body, /lookup|table\.bin|network\.ping|Wildcard network access/);
+  dialog.cb("start");
+  assert.deepEqual(plain(commands[1]), {
+    command: "evxRunOnce", params: {xite: payload.xite, program:"writer", terminal_digest:DIGEST}
+  });
+  assert.equal(replies[0].result.terminal, "writer-session");
+
+  payload.grant.covers_declaration = false;
+  instance.handleMessage({cmd:"evxRequest", params:{program:"writer"}, id:41});
+  assert.deepEqual(captions(dialogs[1]), ["Enable and start", "Allow once", "Deny"]);
+  assert.match(dialogs[1].body, /Wildcard network access/);
+  assert.match(dialogs[1].body, /evx\/lookup\.wasm/);
+  assert.match(dialogs[1].body, /evx\/writer\.wasm/);
 });

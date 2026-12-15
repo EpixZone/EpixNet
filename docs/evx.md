@@ -34,9 +34,10 @@ See [desktop workspace provenance](evx-workspace-provenance.md) and
 [mobile storage and publication](evx-mobile.md#storage-and-publication)
 for effect and recovery details.
 
-Desktop Xites can also open a [foreground terminal](evx-terminal.md)
-through the local wrapper. This supports interactive Linux guests,
-signed image reads and user-approved ping.
+Desktop Xites can open an [interactive EVX session](evx-terminal.md)
+through the local wrapper. A page can exchange text with a running Wasm
+program using its own buttons, editors, forms or terminal. Signed data
+reads and ping are separate optional capabilities.
 
 ## Operator console
 
