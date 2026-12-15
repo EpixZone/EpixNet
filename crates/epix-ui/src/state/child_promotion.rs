@@ -161,8 +161,18 @@ impl AppState {
             serde_json::json!(["file_added", first.inner_path]),
             serde_json::json!({}),
         );
-        self.prefetch_child_batches(batch, |wants, progress| {
-            self.edx_fetch_files(address, wants, peers.to_vec(), None, Some(progress))
+        let state = self.clone();
+        let address = address.to_owned();
+        let peers = peers.to_vec();
+        self.prefetch_child_batches(batch, move |wants, progress| {
+            let state = state.clone();
+            let address = address.clone();
+            let peers = peers.clone();
+            async move {
+                state
+                    .edx_fetch_files(&address, wants, peers, None, Some(progress))
+                    .await
+            }
         })
         .await;
         count
@@ -195,7 +205,7 @@ impl AppState {
 
                 // Deliver at most one callback per requested path. A missing
                 // callback leaves the relay for the final sweep below.
-                let (tx, mut rx) = mpsc::channel(wants.len());
+                let (tx, rx) = mpsc::channel(wants.len());
                 let owners = Mutex::new(owners);
                 let progress: EdxBatchProgress = Arc::new(move |path, _, _| {
                     if let Some(key) = owners.lock().unwrap().remove(path) {
@@ -203,19 +213,27 @@ impl AppState {
                     }
                 });
                 let page = fetch(wants, progress);
-                let promote = stream::poll_fn(|cx| rx.poll_recv(cx))
-                    .filter_map(|key| {
-                        let mut counts = remaining.lock().unwrap();
-                        let left = counts
-                            .get_mut(&key)
-                            .expect("callback belongs to this batch");
-                        *left -= 1;
-                        std::future::ready((*left == 0).then_some(key))
-                    })
-                    .for_each_concurrent(PROMOTIONS / PREFETCH_PAGES, |key| async move {
-                        self.promote_pending_child_relay(&key, true).await;
-                    });
-                tokio::join!(page, promote);
+                tokio::join!(page, self.promote_ready_children(rx, &remaining));
+            })
+            .await;
+    }
+
+    async fn promote_ready_children(
+        self: &Arc<Self>,
+        mut rx: mpsc::Receiver<String>,
+        remaining: &Mutex<HashMap<String, usize>>,
+    ) {
+        stream::poll_fn(|cx| rx.poll_recv(cx))
+            .filter_map(|key| {
+                let mut counts = remaining.lock().unwrap();
+                let left = counts
+                    .get_mut(&key)
+                    .expect("callback belongs to this batch");
+                *left -= 1;
+                std::future::ready((*left == 0).then_some(key))
+            })
+            .for_each_concurrent(PROMOTIONS / PREFETCH_PAGES, |key| async move {
+                self.promote_pending_child_relay(&key, true).await;
             })
             .await;
     }
