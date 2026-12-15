@@ -202,7 +202,7 @@ impl ChannelDb {
             if removed == 0 {
                 None
             } else {
-                self.commit_inbound_tx(&tx, c)?
+                self.commit_inbound_tx(&tx, c, None)?
             }
         } else {
             tx.execute("DELETE FROM pending_opener WHERE tag=?1", [tag.as_slice()])

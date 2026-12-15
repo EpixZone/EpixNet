@@ -369,11 +369,17 @@ fn build_unclaimed(copy: &Path, unclaimed: &Path) -> Result<()> {
         )
         .map_err(db_err)?;
         for table in [
+            "outbound_control",
             "outbound_dependency",
             "outbound_route_cleanup",
             "outbound",
             "expected_tag",
+            "ratchet_control",
             "session",
+            "pending_opener",
+            "waiting",
+            "unsent",
+            "no_first_contact",
             "processed",
             "mail_sync_cursor",
             "mail_sync_staged",

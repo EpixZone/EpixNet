@@ -19,6 +19,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[path = "indexer/controls.rs"]
+mod controls;
+
 const MS_PER_DAY: i64 = 86_400_000;
 /// A fixed clock: day 21,000, in week 3,000.
 const NOW: i64 = 21_000 * MS_PER_DAY + 1;
@@ -1064,7 +1067,7 @@ fn a_send_refuses_what_it_cannot_do_whole() {
     assert!(request(&[], "b", &rule).is_err());
     // A bundle that is not a bundle.
     let broken = vec![Dest {
-        bundle: json!({"v": 4, "xid": "bob.epix"}),
+        bundle: json!({"v": 5, "xid": "bob.epix"}),
         incarnation: [0u8; 8],
         may_open: true,
     }];

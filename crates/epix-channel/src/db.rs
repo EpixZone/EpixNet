@@ -24,6 +24,8 @@ use serde_json::Value;
 /// predates one file per channel and always holds this value now.
 const MAIL_APP: &str = "mail";
 
+#[path = "control.rs"]
+mod control;
 #[path = "sent_history.rs"]
 mod sent_history;
 #[path = "outbox_fail.rs"]
@@ -102,6 +104,17 @@ CREATE TABLE IF NOT EXISTS session (
     last_recv_ms  INTEGER NOT NULL DEFAULT 0);
 -- A leg (identity, conversation, peer device) may hold several sessions.
 CREATE INDEX IF NOT EXISTS session_leg ON session(identity_id, conv_id, peer_ik);
+
+-- Private scheduling for encrypted ratchet replies. A normal send on this
+-- exact session establishes participation, even when the peer initiated it.
+CREATE TABLE IF NOT EXISTS ratchet_control (
+    session_id INTEGER PRIMARY KEY NOT NULL REFERENCES session(session_id) ON DELETE CASCADE,
+    participated INTEGER NOT NULL DEFAULT 0,
+    due_ms INTEGER,
+    lease_ms INTEGER NOT NULL DEFAULT 0,
+    last_sent_ms INTEGER,
+    remaining INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ratchet_control_due ON ratchet_control(due_ms) WHERE due_ms IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS expected_tag (
     tag           BLOB PRIMARY KEY NOT NULL,
@@ -228,6 +241,11 @@ CREATE TABLE IF NOT EXISTS outbound (
     msg_id        INTEGER);
 CREATE INDEX IF NOT EXISTS outbound_due ON outbound(next_attempt_ms, outbox_id);
 
+-- Controls use ordinary outbox records. A private marker lets recovery
+-- enforce their smaller budget without guessing from message IDs or bytes.
+CREATE TABLE IF NOT EXISTS outbound_control (
+    outbox_id INTEGER PRIMARY KEY NOT NULL REFERENCES outbound(outbox_id) ON DELETE CASCADE);
+
 -- Ordering is scoped to the ratchet legs touched by a row. A multi-recipient
 -- record owns several keys, and every chunk of one conversation also owns its
 -- conversation key. Independent conversations may therefore make progress
@@ -320,6 +338,7 @@ pub struct ChannelDb {
     /// When set, message content and ratchet blobs are sealed at rest under this
     /// key (see [`crate::enc`]); `None` = plaintext at rest.
     enc_key: Option<[u8; 32]>,
+    upgrade_notice: Option<String>,
 }
 
 fn db_err(e: rusqlite::Error) -> Error {
@@ -674,11 +693,20 @@ impl ChannelDb {
     /// states. Old sessions and queued records cannot be used any more and are
     /// removed (see [`ChannelDb::migrate_to_v9`]).
     /// v10 = a queued record names the own message it carries.
-    const SCHEMA_VERSION: i64 = 10;
+    /// v11 = only Triple Ratchet sessions, their tag snapshots and their records.
+    const SCHEMA_VERSION: i64 = 11;
+
+    /// A one-time operator warning when this open had to retire old traffic.
+    pub fn upgrade_notice(&self) -> Option<&str> {
+        self.upgrade_notice.as_deref()
+    }
 
     fn open_inner(db: Database, enc_key: Option<[u8; 32]>) -> Result<Self> {
-        let me = Self { db, enc_key };
+        let mut me = Self { db, enc_key, upgrade_notice: None };
         let prior = me.user_version()?;
+        if prior > Self::SCHEMA_VERSION {
+            return Err(Error::Db(format!("unsupported channel schema {prior}")));
+        }
         me.db.execute_batch(SCHEMA)?; // creates anything missing (fresh db → done)
         if prior < 2 {
             me.migrate_to_v2()?; // rebuild the two tables whose constraints changed
@@ -707,11 +735,12 @@ impl ChannelDb {
         if prior < 10 {
             me.migrate_to_v10()?;
         }
-        // Each migration advances user_version in the same transaction as its
-        // schema mutation. This final assignment is only a no-op for current
-        // databases and a guard for future fresh-schema changes.
-        me.set_user_version(Self::SCHEMA_VERSION)?;
+        // Check the at-rest key before deleting any v2 ratchet or pending
+        // opener, even if it is the only encrypted material in this file.
         me.ensure_encryption_compatible()?;
+        if prior < 11 {
+            me.upgrade_notice = me.migrate_to_v11()?;
+        }
         me.expire_pending(epix_core::time::now_ms())?;
         Ok(me)
     }
@@ -815,7 +844,9 @@ impl ChannelDb {
     fn encrypt_plaintext_rows(&self, conn: &mut rusqlite::Connection) -> Result<()> {
         // Enabling encryption on an existing plaintext index is an all-or-none
         // migration. No successful open may leave sensitive enc=0 rows behind.
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         for (table, field) in [("session", "ratchet"), ("pending_opener", "material")] {
             let rows: Vec<(i64, Vec<u8>)> = {
                 let mut stmt = tx
@@ -900,9 +931,21 @@ impl ChannelDb {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db_err)
     }
 
-    fn set_user_version(&self, v: i64) -> Result<()> {
-        let conn = self.db.conn()?;
-        conn.execute_batch(&format!("PRAGMA user_version = {v}")).map_err(db_err)
+    /// The version observed before schema creation can already be stale.
+    /// A concurrent first open must not rerun any earlier table rebuild or
+    /// stamp its old version over a database whose new keys are in use.
+    fn begin_migration(
+        conn: &mut rusqlite::Connection,
+        target: i64,
+    ) -> Result<Option<rusqlite::Transaction<'_>>> {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db_err)?;
+        if version > Self::SCHEMA_VERSION {
+            return Err(Error::Db(format!("unsupported channel schema {version}")));
+        }
+        Ok((version < target).then_some(tx))
     }
 
     /// Migrate a pre-v2 db in place, PRESERVING all messages and ratchet sessions.
@@ -914,7 +957,9 @@ impl ChannelDb {
     /// on a fresh db the tables are already new-shaped so the copy is a no-op.
     fn migrate_to_v2(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let Some(tx) = Self::begin_migration(&mut conn, 2)? else {
+            return Ok(());
+        };
         tx.execute_batch(
             "\
             DROP TRIGGER IF EXISTS msg_ai;
@@ -992,28 +1037,29 @@ impl ChannelDb {
         // at the now-gone legacy sessions).
         conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")
             .map_err(db_err)?;
-        let tx = conn.transaction().map_err(db_err)?;
-        tx.execute_batch(
-            "\
-            CREATE TABLE session_v3 (
-                session_id    INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-                identity_id   INTEGER NOT NULL REFERENCES identity(identity_id),
-                conv_id       TEXT NOT NULL,
-                peer_xid      TEXT,
-                peer_ik       TEXT NOT NULL DEFAULT '',
-                role          TEXT NOT NULL,
-                ratchet       BLOB NOT NULL,
-                enc           INTEGER NOT NULL DEFAULT 0,
-                established_ms INTEGER NOT NULL,
-                UNIQUE(identity_id, conv_id, peer_ik));
-            DROP TABLE session;
-            ALTER TABLE session_v3 RENAME TO session;
-            DELETE FROM expected_tag;
-            PRAGMA user_version = 3;
-            ",
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        if let Some(tx) = Self::begin_migration(&mut conn, 3)? {
+            tx.execute_batch(
+                "\
+                CREATE TABLE session_v3 (
+                    session_id    INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    identity_id   INTEGER NOT NULL REFERENCES identity(identity_id),
+                    conv_id       TEXT NOT NULL,
+                    peer_xid      TEXT,
+                    peer_ik       TEXT NOT NULL DEFAULT '',
+                    role          TEXT NOT NULL,
+                    ratchet       BLOB NOT NULL,
+                    enc           INTEGER NOT NULL DEFAULT 0,
+                    established_ms INTEGER NOT NULL,
+                    UNIQUE(identity_id, conv_id, peer_ik));
+                DROP TABLE session;
+                ALTER TABLE session_v3 RENAME TO session;
+                DELETE FROM expected_tag;
+                PRAGMA user_version = 3;
+                ",
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+        }
         conn.execute_batch("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;")
             .map_err(db_err)?;
         Ok(())
@@ -1021,20 +1067,10 @@ impl ChannelDb {
 
     fn migrate_to_v4(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let has_peer_auth = {
-            let mut stmt = conn.prepare("PRAGMA table_info(session)").map_err(db_err)?;
-            let columns = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(db_err)?;
-            let mut found = false;
-            for column in columns {
-                if column.map_err(db_err)? == "peer_auth" {
-                    found = true;
-                }
-            }
-            found
+        let Some(tx) = Self::begin_migration(&mut conn, 4)? else {
+            return Ok(());
         };
-        let tx = conn.transaction().map_err(db_err)?;
+        let has_peer_auth = Self::table_columns(&tx, "session")?.contains("peer_auth");
         if !has_peer_auth {
             tx.execute_batch("ALTER TABLE session ADD COLUMN peer_auth TEXT")
                 .map_err(db_err)?;
@@ -1046,17 +1082,10 @@ impl ChannelDb {
 
     fn migrate_to_v5(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let columns = {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(outbound)")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(db_err)?;
-            rows.map(|row| row.map_err(db_err))
-                .collect::<Result<std::collections::HashSet<_>>>()?
+        let Some(tx) = Self::begin_migration(&mut conn, 5)? else {
+            return Ok(());
         };
-        let tx = conn.transaction().map_err(db_err)?;
+        let columns = Self::table_columns(&tx, "outbound")?;
         for (name, sql) in [
             (
                 "author_key",
@@ -1091,7 +1120,9 @@ impl ChannelDb {
 
     fn migrate_to_v6(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let Some(tx) = Self::begin_migration(&mut conn, 6)? else {
+            return Ok(());
+        };
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS outbound_dependency (
                 outbox_id INTEGER NOT NULL REFERENCES outbound(outbox_id) ON DELETE CASCADE,
@@ -1143,8 +1174,9 @@ impl ChannelDb {
     /// in the cutover, after its last pass over the old pool.
     fn migrate_to_v9(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
-
+        let Some(tx) = Self::begin_migration(&mut conn, 9)? else {
+            return Ok(());
+        };
         let queued: Vec<(i64, i64)> = {
             let mut stmt = tx
                 .prepare("SELECT outbox_id, created_ms FROM outbound")
@@ -1268,7 +1300,9 @@ impl ChannelDb {
     /// that fails can mark that message and no other.
     fn migrate_to_v10(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let Some(tx) = Self::begin_migration(&mut conn, 10)? else {
+            return Ok(());
+        };
         if !Self::table_columns(&tx, "outbound")?.contains("msg_id") {
             tx.execute_batch("ALTER TABLE outbound ADD COLUMN msg_id INTEGER")
                 .map_err(db_err)?;
@@ -1279,10 +1313,12 @@ impl ChannelDb {
 
     fn migrate_to_v7(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let identity_columns = Self::table_columns(&conn, "identity")?;
-        let outbound_columns = Self::table_columns(&conn, "outbound")?;
-        let thread_columns = Self::table_columns(&conn, "thread")?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let Some(tx) = Self::begin_migration(&mut conn, 7)? else {
+            return Ok(());
+        };
+        let identity_columns = Self::table_columns(&tx, "identity")?;
+        let outbound_columns = Self::table_columns(&tx, "outbound")?;
+        let thread_columns = Self::table_columns(&tx, "thread")?;
         for (name, sql) in [
             ("enabled", "ALTER TABLE identity ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
             ("setup_state", "ALTER TABLE identity ADD COLUMN setup_state TEXT NOT NULL DEFAULT 'keys'"),
@@ -1550,6 +1586,7 @@ impl ChannelDb {
         let mut conn = self.db.conn()?;
         let tx = conn.transaction().map_err(db_err)?;
         for sql in [
+            "DELETE FROM outbound_control WHERE outbox_id IN (SELECT outbox_id FROM outbound WHERE identity_id=?1)",
             "DELETE FROM outbound_dependency WHERE outbox_id IN (SELECT outbox_id FROM outbound WHERE identity_id=?1)",
             "DELETE FROM outbound_route_cleanup WHERE outbox_id IN (SELECT outbox_id FROM outbound WHERE identity_id=?1)",
             "DELETE FROM outbound WHERE identity_id=?1",
@@ -1557,6 +1594,7 @@ impl ChannelDb {
             "DELETE FROM waiting WHERE msg_id IN (SELECT msg_id FROM msg WHERE identity_id=?1)",
             "DELETE FROM msg WHERE identity_id=?1",
             "DELETE FROM thread WHERE identity_id=?1",
+            "DELETE FROM ratchet_control WHERE session_id IN (SELECT session_id FROM session WHERE identity_id=?1)",
             "DELETE FROM expected_tag WHERE session_id IN (SELECT session_id FROM session WHERE identity_id=?1)",
             "DELETE FROM session WHERE identity_id=?1",
             "DELETE FROM pending_opener WHERE identity_id=?1",
@@ -1940,6 +1978,8 @@ impl ChannelDb {
         }
         let tx = conn.transaction().map_err(db_err)?;
         for session_id in &doomed {
+            tx.execute("DELETE FROM ratchet_control WHERE session_id=?1", [session_id])
+                .map_err(db_err)?;
             tx.execute("DELETE FROM expected_tag WHERE session_id=?1", rusqlite::params![session_id])
                 .map_err(db_err)?;
             tx.execute("DELETE FROM session WHERE session_id=?1", rusqlite::params![session_id])
@@ -2054,7 +2094,8 @@ impl ChannelDb {
         }
 
         for session in &commit.sessions {
-            self.commit_outbound_session_tx(tx, session)?;
+            let session_id = self.commit_outbound_session_tx(tx, session)?;
+            control::sent(tx, session_id)?;
         }
 
         let msg_id = self.insert_outbound_message_tx(tx, commit.sent.as_ref())?;
@@ -2121,7 +2162,7 @@ impl ChannelDb {
         &self,
         tx: &rusqlite::Transaction<'_>,
         session: &OutboundSession,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         reject_revoked_peer(
             tx,
             session.peer_xid.as_deref(),
@@ -2145,8 +2186,7 @@ impl ChannelDb {
                 session.established_ms,
                 facts,
                 &session.recv_tags,
-            )
-            .map(|_| ());
+            );
         };
 
         let current = tx
@@ -2202,6 +2242,36 @@ impl ChannelDb {
                 "outbound session {session_id} disappeared before commit"
             )));
         }
+        if !session.recv_tags.is_empty() {
+            Self::replace_expected_tags(tx, session_id, &session.recv_tags)?;
+        }
+        Ok(session_id)
+    }
+
+    /// A ratchet step in either direction can retire a header key. Keep
+    /// exactly the engine's window, including the tags of skipped messages.
+    /// A collision with a different session must roll back the entire step.
+    fn replace_expected_tags(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: i64,
+        tags: &[(u32, Vec<u8>)],
+    ) -> Result<()> {
+        tx.execute("DELETE FROM expected_tag WHERE session_id=?1", [session_id])
+            .map_err(db_err)?;
+        Self::insert_expected_tags(tx, session_id, tags)
+    }
+
+    fn insert_expected_tags(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: i64,
+        tags: &[(u32, Vec<u8>)],
+    ) -> Result<()> {
+        let mut insert = tx
+            .prepare_cached("INSERT INTO expected_tag (tag, session_id, n) VALUES (?1, ?2, ?3)")
+            .map_err(db_err)?;
+        for (n, tag) in tags {
+            insert.execute(rusqlite::params![tag, session_id, n]).map_err(db_err)?;
+        }
         Ok(())
     }
 
@@ -2246,13 +2316,7 @@ impl ChannelDb {
         )
         .map_err(db_err)?;
         let session_id = tx.last_insert_rowid();
-        for (n, tag) in recv_tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO expected_tag (tag, session_id, n) VALUES (?1, ?2, ?3)",
-                rusqlite::params![tag, session_id, *n as i64],
-            )
-            .map_err(db_err)?;
-        }
+        Self::insert_expected_tags(tx, session_id, recv_tags)?;
         Ok(session_id)
     }
 
@@ -2473,6 +2537,9 @@ impl ChannelDb {
         shard_path: &str,
         recovery: &OutboundRecovery,
     ) -> Result<()> {
+        if recovery.rln.is_some() && self.is_outbound_control(outbox_id)? {
+            return Err(Error::Db("a ratchet reply cannot spend an RLN allowance".into()));
+        }
         let mut conn = self.db.conn()?;
         let record_json = serde_json::to_string(record)?;
         let (author_key, key_enc) = self.enc_text(&recovery.author_private_key);
@@ -2653,8 +2720,14 @@ impl ChannelDb {
     /// Returns the new `msg_id`, or `None` if the signature was already indexed
     /// (idempotent replay).
     pub fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>> {
+        self.commit_inbound_from(c, None)
+    }
+
+    fn commit_inbound_from(&self, c: &InboundCommit, before: Option<&[u8]>) -> Result<Option<i64>> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
 
         // Idempotency is PER IDENTITY: the same record delivered to a DIFFERENT
         // local identity's slot is a distinct inbox row, not a duplicate.
@@ -2672,15 +2745,50 @@ impl ChannelDb {
             return Ok(None);
         }
 
-        let msg = self.commit_inbound_tx(&tx, c)?;
+        let msg = self.commit_inbound_tx(&tx, c, before)?;
         tx.commit().map_err(db_err)?;
         Ok(msg)
+    }
+
+    /// Both mail and controls must still own the matched tag and the
+    /// ratchet they opened on. A stale worker must retry on the new state.
+    fn check_inbound_session_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        c: &InboundCommit,
+        before: &[u8],
+    ) -> Result<i64> {
+        let id = c.session_id.ok_or_else(|| Error::Db("missing inbound session".into()))?;
+        let conv = if c.sent_copy_id.is_some() {
+            format!("{}{}", epix_envelope::SENT_COPY_IN, c.conv_id)
+        } else {
+            c.conv_id.clone()
+        };
+        let (auth, ik, ratchet, enc) = tx
+            .query_row(
+                "SELECT s.peer_auth, s.peer_ik, s.ratchet, s.enc
+                 FROM session s JOIN expected_tag t USING(session_id)
+                 WHERE s.session_id=?1 AND s.identity_id=?2 AND s.conv_id=?3
+                   AND t.tag=?4 AND s.peer_xid IS ?5",
+                rusqlite::params![id, c.identity_id, conv, c.consumed_tag, c.peer_xid],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?)),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| Error::Db("stale or mismatched inbound session".into()))?;
+        if c.new_session.is_some() || self.dec_blob(&ratchet, enc)? != before {
+            return Err(Error::Db("inbound session advanced after it was opened".into()));
+        }
+        reject_revoked_peer(tx, c.peer_xid.as_deref(), auth.as_deref(), &ik)?;
+        Ok(id)
     }
 
     fn commit_inbound_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
         c: &InboundCommit,
+        before: Option<&[u8]>,
     ) -> Result<Option<i64>> {
         if local_identity_revoked(tx, c.identity_id)? {
             // A revoked local slot is a permanent discard, not a retriable DB
@@ -2694,7 +2802,9 @@ impl ChannelDb {
             .map_err(db_err)?;
             return Ok(None);
         }
-        let session_id = if let Some(session_id) = c.session_id {
+        let session_id = if let Some(before) = before {
+            self.check_inbound_session_tx(tx, c, before)?
+        } else if let Some(session_id) = c.session_id {
             let peer = tx
                 .query_row(
                     "SELECT peer_xid, peer_auth, peer_ik FROM session WHERE session_id=?1",
@@ -2753,11 +2863,22 @@ impl ChannelDb {
         };
 
         let msg_id = self.insert_received_message_tx(tx, c)?;
+        self.advance_inbound_tx(tx, c, session_id, epix_envelope::MAX_CONTROL_HOPS)?;
+        Ok(msg_id)
+    }
 
+    /// Shared by ordinary mail and authenticated ratchet-only steps.
+    fn advance_inbound_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        c: &InboundCommit,
+        session_id: i64,
+        remaining: u8,
+    ) -> Result<()> {
         let (ratchet_stored, renc) = self.enc_blob(&c.ratchet_after);
         tx.execute(
             "UPDATE session SET ratchet=?1, enc=?2, peer_xid=COALESCE(peer_xid, ?3),
-                    last_recv_ms=?5,
+                    last_recv_ms=MAX(last_recv_ms,?5),
                     usable=CASE WHEN ?6 THEN 1 ELSE usable END,
                     settled_ms=CASE WHEN ?6 THEN COALESCE(settled_ms, ?5) ELSE settled_ms END
              WHERE session_id=?4",
@@ -2772,15 +2893,12 @@ impl ChannelDb {
         )
         .map_err(db_err)?;
 
-        tx.execute(
-            "DELETE FROM expected_tag WHERE tag=?1",
-            rusqlite::params![c.consumed_tag],
-        )
-        .map_err(db_err)?;
-        for (n, tag) in &c.new_tags {
+        if !c.new_tags.is_empty() {
+            Self::replace_expected_tags(tx, session_id, &c.new_tags)?;
+        } else if c.session_id.is_some() {
             tx.execute(
-                "INSERT OR IGNORE INTO expected_tag (tag, session_id, n) VALUES (?1, ?2, ?3)",
-                rusqlite::params![tag, session_id, *n as i64],
+                "DELETE FROM expected_tag WHERE session_id=?1 AND tag=?2",
+                rusqlite::params![session_id, c.consumed_tag],
             )
             .map_err(db_err)?;
         }
@@ -2791,7 +2909,7 @@ impl ChannelDb {
         )
         .map_err(db_err)?;
 
-        Ok(msg_id)
+        control::received(tx, session_id, c.received_ms, remaining)
     }
 
     fn insert_received_message_tx(
@@ -3349,6 +3467,15 @@ impl ChannelDb {
     pub fn delete_conversation(&self, identity_id: i64, conv_id: &str) -> Result<()> {
         let mut conn = self.db.conn()?;
         let tx = conn.transaction().map_err(db_err)?;
+        // Keeping the ratchet for future mail must not authorize background
+        // traffic for a conversation the user just removed.
+        tx.execute(
+            "DELETE FROM ratchet_control WHERE session_id IN
+                (SELECT session_id FROM session WHERE identity_id=?1
+                 AND conv_id IN (?2, ?3 || ?2, ?4 || ?2))",
+            rusqlite::params![identity_id, conv_id, epix_envelope::SENT_COPY_IN, epix_envelope::SENT_COPY_OUT],
+        )
+        .map_err(db_err)?;
         for marks in ["unsent", "waiting"] {
             tx.execute(
                 &format!(
@@ -3504,6 +3631,12 @@ impl EnvelopeStore for ChannelDb {
     }
     fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>> {
         ChannelDb::commit_inbound(self, c)
+    }
+    fn commit_inbound_checked(&self, c: &InboundCommit, before: &[u8]) -> Result<Option<i64>> {
+        self.commit_inbound_from(c, Some(before))
+    }
+    fn commit_control(&self, c: &InboundCommit, before: &[u8], remaining: u8) -> Result<bool> {
+        self.commit_inbound_control(c, before, remaining)
     }
     fn stage_pending<L: epix_envelope::OpenerLedger + ?Sized>(
         &self,
@@ -5000,6 +5133,149 @@ mod tests {
         };
         assert_ne!(make(b"a"), make(b"b"));
         assert_eq!(d.sessions_for_leg(1, "c1", "bob-phone").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn triple_ratchet_cutover_preserves_mail_and_fails_only_the_undelivered_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let key = [0x15; 32];
+        let db = ChannelDb::open_encrypted(&path, key).unwrap();
+        let id = db
+            .upsert_identity("alice.epix", "a", 0, Some(r#"{"v":4}"#))
+            .unwrap();
+        let sent = |text, at| {
+            db.insert_sent(
+                id,
+                "thread",
+                Some("bob.epix"),
+                &[],
+                "alice.epix",
+                "subject",
+                text,
+                at,
+            )
+            .unwrap()
+        };
+        let first = sent("first", 1);
+        let second = sent("later", 2);
+        db.hold_for_bundle(first, &["carol.epix".to_string()], 1)
+            .unwrap();
+        db.mark_sent_history_staged(id, "sibling", first).unwrap();
+        db.mark_sent_history_staged(id, "sibling", second).unwrap();
+        db.mark_processed(&[3; 16], id).unwrap();
+        db.remember_revoked_device("banned.epix", Some("auth"), "revoked", 2)
+            .unwrap();
+        db.db.execute_batch(
+                r#"DROP TABLE ratchet_control;
+                INSERT INTO session(session_id,identity_id,conv_id,peer_xid,peer_ik,ratchet,established_ms)
+                    VALUES (1,1,'thread','bob.epix','phone',x'11',1),
+                           (2,1,'mail-copy-out:thread','alice.epix','sibling',x'22',1);
+                INSERT INTO outbound(outbox_id,identity_id,record_json,shard_path,created_ms,next_attempt_ms,msg_id)
+                    VALUES (1,1,'{}','pool/w1/00.json',12,20,1);
+                INSERT INTO outbound_dependency(outbox_id,dep_key) VALUES
+                    (1,'["conversation",1,"thread"]'),
+                    (1,'["leg",1,"thread","phone"]'),
+                    (1,'["leg",1,"mail-copy-out:thread","sibling"]');
+                INSERT INTO expected_tag(tag,session_id,n) VALUES(x'03',1,0);
+                INSERT INTO pending_opener(tag,identity_id,record_id,opened_ms,material,enc)
+                    VALUES(x'09',1,x'03030303030303030303030303030303',1,x'12',0);
+                PRAGMA user_version=10;"#
+            ).unwrap();
+        drop(db);
+        assert!(ChannelDb::open_encrypted(&path, [0x16; 32]).is_err());
+        let gate = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            let worker = || {
+                s.spawn(|| {
+                    gate.wait();
+                    let db = ChannelDb::open_encrypted(&path, key).unwrap();
+                    db.upgrade_notice().is_some()
+                })
+            };
+            let (a, b) = (worker(), worker());
+            gate.wait();
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        let db = ChannelDb::open_encrypted(&path, key).unwrap();
+        assert!(db.upgrade_notice().is_none());
+        assert!(db
+            .identity_by_id(id)
+            .unwrap()
+            .unwrap()
+            .bundle_json
+            .is_none());
+        assert!(db.session_for_tag(&[3]).unwrap().is_none());
+        assert!(db
+            .sessions_for_leg(id, "thread", "phone")
+            .unwrap()
+            .is_empty());
+        assert!(db.pending_outbound(1).unwrap().is_empty());
+        assert!(!db.has_pending_openers().unwrap());
+        assert!(db.is_processed(&[3; 16], id).unwrap());
+        assert!(db
+            .is_device_revoked("banned.epix", Some("auth"), "revoked")
+            .unwrap());
+        assert_eq!(db.stored_message(id, first).unwrap().unwrap().body, "first");
+        assert_eq!(
+            db.stored_message(id, second).unwrap().unwrap().body,
+            "later"
+        );
+        assert_eq!(db.unsent_to(first).unwrap(), ["bob.epix", "carol.epix"]);
+        assert!(db.waiting_for(first).unwrap().is_empty());
+        assert!(db.unsent_to(second).unwrap().is_empty());
+        let page = db.next_sent_history(id, "sibling", 10).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].msg_id, first);
+        assert_eq!(
+            db.send_again(id, first, 200).unwrap(),
+            ["bob.epix", "carol.epix"]
+        );
+        assert_eq!(db.outbox_summary(id).unwrap().waiting_bundle, 1);
+    }
+
+    #[test]
+    fn a_late_first_open_cannot_rerun_legacy_rebuilds_after_a_concurrent_upgrade() {
+        let db = db();
+        let identity_id = db.upsert_identity("me.epix", "mine", 0, None).unwrap();
+        let id = db.create_session(NewSession {
+            identity_id,
+            conv_id: "c",
+            peer_xid: Some("peer.epix"),
+            peer_ik: "ik",
+            peer_auth: Some("auth"),
+            role: "init",
+            ratchet: b"new-session",
+            established_ms: 42,
+            recv_tags: &[(0, vec![7; 32])],
+        }).unwrap();
+        db.mark_processed(&[3; 16], identity_id).unwrap();
+        // Simulate another opener that read version zero before this one
+        // finished. Every migration must recheck under its own write lock.
+        db.migrate_to_v2().unwrap();
+        db.migrate_to_v3().unwrap();
+        db.migrate_to_v4().unwrap();
+        db.migrate_to_v5().unwrap();
+        db.migrate_to_v6().unwrap();
+        db.migrate_to_v7().unwrap();
+        db.migrate_sent_history().unwrap();
+        db.migrate_to_v9().unwrap();
+        db.migrate_to_v10().unwrap();
+        assert!(db.migrate_to_v11().unwrap().is_none());
+        assert_eq!(db.user_version().unwrap(), ChannelDb::SCHEMA_VERSION);
+        assert!(db.is_processed(&[3; 16], identity_id).unwrap());
+        assert_eq!(db.session_ratchet(id).unwrap(), b"new-session");
+        assert_eq!(db.session_for_tag(&[7; 32]).unwrap().unwrap().session_id, id);
+    }
+
+    #[test]
+    fn a_future_channel_schema_is_never_stamped_as_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let db = ChannelDb::open(&path).unwrap();
+        db.db.execute_batch("PRAGMA user_version=99").unwrap();
+        assert!(ChannelDb::open(&path).is_err());
+        assert_eq!(db.user_version().unwrap(), 99);
     }
 
     #[test]

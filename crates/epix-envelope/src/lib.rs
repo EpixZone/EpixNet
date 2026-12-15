@@ -41,11 +41,15 @@ pub use indexer::{
     SendResult, GENERATION_SPAN_WEEKS,
 };
 pub use multislot::{
-    body_capacity, bucket_for, prepare_send, send, BodyPlain, Dest, MailOrigin, PreparedSend,
-    RlnProofMaterial, RlnProver, SendRequest, SlotPayload, BODY_OVERHEAD, FIXED_LEN, SLOTS,
+    body_capacity, bucket_for, prepare_control, prepare_send, send, BodyPlain, Dest, MailOrigin,
+    PreparedSend, RlnProofMaterial, RlnProver, SendRequest, SlotPayload, BODY_OVERHEAD, FIXED_LEN,
+    SLOTS,
 };
 pub use store::{
     EnvelopeStore, InboundCommit, InboundSession, OpenerClaim, OpenerLedger, OutboundCommit,
     OutboundMessage, OutboundRecovery, OutboundSession, PendingOutbound, RlnReservation,
     SessionMatch, SENT_COPY_IN, SENT_COPY_OUT,
 };
+
+/// At most two complete Braid exchanges per quiet period.
+pub const MAX_CONTROL_HOPS: u8 = 10;

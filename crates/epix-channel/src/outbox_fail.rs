@@ -155,6 +155,141 @@ fn own_message(tx: &Transaction<'_>, row: &QueuedRow) -> Result<Option<i64>> {
     .map_err(db_err)
 }
 
+/// Return the queued sent copies of a sibling to the history worker. The
+/// receipt cursor records staging, so dropping an unpublished row otherwise
+/// strands that copy. A historical row may lack an exact msg_id. In that
+/// case requeue just this conversation, keeping source IDs for deduplication.
+fn requeue_sibling(tx: &Transaction<'_>, leg: &Leg, msg_id: Option<i64>) -> Result<()> {
+    let Some(conv) = leg.conv_id.strip_prefix(epix_envelope::SENT_COPY_OUT) else {
+        return Ok(());
+    };
+    let first: Option<i64> = tx
+        .query_row(
+            "SELECT MIN(msg_id) FROM msg WHERE identity_id=?1 AND conv_id=?2
+         AND dir='out' AND sign_h IS NULL AND (?3 IS NULL OR msg_id=?3)",
+            params![leg.identity_id, conv, msg_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let Some(first) = first else { return Ok(()) };
+    // Recreate the receipts above the gap before moving the cursor back.
+    tx.execute(
+        "INSERT OR IGNORE INTO mail_sync_staged (msg_id,peer_ik)
+         SELECT m.msg_id,c.peer_ik FROM mail_sync_cursor c JOIN msg m
+           ON c.identity_id=m.identity_id AND c.xid=m.sender_xid
+         WHERE c.identity_id=?1 AND c.peer_ik=?2 AND m.msg_id BETWEEN ?3 AND c.through_msg_id
+           AND m.dir='out' AND m.sign_h IS NULL",
+        params![leg.identity_id, leg.peer_ik, first],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "UPDATE mail_sync_cursor SET through_msg_id=?3-1
+         WHERE identity_id=?1 AND peer_ik=?2 AND through_msg_id>=?3",
+        params![leg.identity_id, leg.peer_ik, first],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM mail_sync_staged WHERE peer_ik=?1 AND msg_id IN
+            (SELECT msg_id FROM msg WHERE identity_id=?2 AND conv_id=?3
+             AND (?4 IS NULL OR msg_id=?4))",
+        params![leg.peer_ik, leg.identity_id, conv, msg_id],
+    )
+    .map_err(db_err)?;
+    tx.execute(
+        "DELETE FROM mail_sync_retry_position WHERE identity_id=?1 AND peer_ik=?2",
+        params![leg.identity_id, leg.peer_ik],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// A v2 record cannot be converted to v3 or published after the cutover.
+/// Mark only actual recipient legs, never the sender's own linked devices.
+fn retire_outbound(tx: &Transaction<'_>) -> Result<usize> {
+    let ids = {
+        let mut stmt = tx
+            .prepare("SELECT outbox_id FROM outbound")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+    };
+    for &id in &ids {
+        let row = queued_row(tx, id)?;
+        let msg_id = own_message(tx, &row)?;
+        for leg in &row.legs {
+            if leg.is_sent_copy() {
+                requeue_sibling(tx, leg, row.msg_id)?;
+            } else if let (Some(msg_id), Some(name)) = (msg_id, leg_name(tx, leg)?) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO unsent (msg_id, peer_xid) VALUES (?1, ?2)",
+                    params![msg_id, name],
+                )
+                .map_err(db_err)?;
+            }
+        }
+    }
+    Ok(ids.len())
+}
+
+impl ChannelDb {
+    /// Keep the inbox, sent history, replay witnesses and revocations. A v2
+    /// opener still waiting for verification must never install a v2 session.
+    /// The separate identity upgrade owns the prekeys and publication state.
+    pub(super) fn migrate_to_v11(&self) -> Result<Option<String>> {
+        let mut conn = self.db.conn()?;
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
+            .map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        // A concurrent opener might have completed the upgrade and started
+        // a new session while we were acquiring the lock.
+        let version: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
+        if version == 11 {
+            return Ok(None);
+        }
+        if version != 10 {
+            return Err(epix_core::Error::Db(format!(
+                "unsupported channel schema {version}"
+            )));
+        }
+        let queued = retire_outbound(&tx)?;
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO unsent (msg_id, peer_xid) SELECT msg_id, peer_xid FROM waiting;
+             DELETE FROM outbound_dependency;
+             DELETE FROM outbound_route_cleanup;
+             DELETE FROM outbound;
+             DELETE FROM ratchet_control;
+             DELETE FROM expected_tag;
+             DELETE FROM session;
+             UPDATE identity SET bundle_json=NULL, setup_state=CASE WHEN enabled=1 THEN 'keys' ELSE 'off' END,
+                 setup_error=NULL, setup_attempts=0, setup_next_ms=0, published_path=NULL,
+                 published_ms=0, published_peers=0;",
+        ).map_err(db_err)?;
+        let waiting = tx.execute("DELETE FROM waiting", []).map_err(db_err)?;
+        let pending = tx
+            .execute("DELETE FROM pending_opener", [])
+            .map_err(db_err)?;
+        // Covers both direct changes and updates mirrored from the identity
+        // file. Re-enabling an identity never revives an older reply.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS ratchet_control_disable AFTER UPDATE OF enabled ON identity
+             WHEN NEW.enabled=0 AND OLD.enabled<>0 BEGIN
+                UPDATE ratchet_control SET due_ms=NULL, lease_ms=0, remaining=0
+                WHERE session_id IN (SELECT session_id FROM session WHERE identity_id=NEW.identity_id);
+             END;
+             PRAGMA user_version=11;",
+        ).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        crate::identity_db::truncate_wal(&conn);
+        Ok((queued + waiting + pending != 0).then(|| format!(
+            "channels: the Triple Ratchet upgrade retired {queued} queued records, {waiting} waits for keys and {pending} unverified incoming messages. Check Sent for messages to send again."
+        )))
+    }
+}
+
 impl ChannelDb {
     /// Fail every queued record that opens a thread and is still unpublished
     /// in a week after the `exp` it was sealed to (`cur_week > exp`).
@@ -236,7 +371,9 @@ impl ChannelDb {
                 let live = !fails && !dead_legs.contains(leg);
                 *reached.entry(name).or_insert(false) |= live;
             }
-            if let Some(msg_id) = own_message(&tx, &row)? {
+            // Since v11 every mail record explicitly names its own message.
+            // Controls have none. Never attribute them to nearby sent mail.
+            if let Some(msg_id) = row.msg_id {
                 for (name, _) in reached.iter().filter(|(_, live)| !**live) {
                     let added = tx
                         .execute(
@@ -255,6 +392,11 @@ impl ChannelDb {
         }
 
         for session_id in &dead_sessions {
+            tx.execute(
+                "DELETE FROM ratchet_control WHERE session_id=?1",
+                [session_id],
+            )
+            .map_err(db_err)?;
             tx.execute("DELETE FROM expected_tag WHERE session_id=?1", [session_id])
                 .map_err(db_err)?;
             tx.execute("DELETE FROM session WHERE session_id=?1", [session_id])

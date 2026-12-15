@@ -222,6 +222,21 @@ pub trait EnvelopeStore {
     /// for this identity.
     fn commit_inbound(&self, c: &InboundCommit) -> Result<Option<i64>>;
 
+    /// Refuse a stale open if another worker advanced this exact session
+    /// during decryption. Serialized stores can use the default.
+    fn commit_inbound_checked(&self, c: &InboundCommit, _before: &[u8]) -> Result<Option<i64>> {
+        self.commit_inbound(c)
+    }
+
+    /// Consume a control only on the exact session state that opened it.
+    /// Commit the replacement tag snapshot and processed mark without mail.
+    /// A store must independently check whether a reply is permitted.
+    fn commit_control(&self, _c: &InboundCommit, _before: &[u8], _remaining: u8) -> Result<bool> {
+        Err(epix_core::Error::Protocol(
+            "store does not support ratchet controls".into(),
+        ))
+    }
+
     /// Store the opened material and its processed witness together. A separate
     /// ledger holds the claim which protects the opener against replay.
     fn stage_pending<L: OpenerLedger + ?Sized>(

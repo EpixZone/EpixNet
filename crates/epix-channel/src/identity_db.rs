@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS retired_prekey (
     deleted_ms  INTEGER NOT NULL,
     PRIMARY KEY(identity_id, bundle_hash));
 
+-- A prekey without a signed hash can also have consumed an index.
+CREATE TABLE IF NOT EXISTS prekey_floor (
+    identity_id INTEGER PRIMARY KEY NOT NULL,
+    pk_idx INTEGER NOT NULL);
+
 -- The highest bundle seen for each peer device (a name and an identity key).
 CREATE TABLE IF NOT EXISTS peer_pin (
     xid         TEXT NOT NULL,
@@ -246,11 +251,84 @@ impl IdentityDb {
     }
 
     fn open_inner(db: Database, enc_key: Option<[u8; 32]>) -> Result<Self> {
-        db.execute_batch(SCHEMA)?;
-        // Accepting an opener spans this file and a channel file; both must
-        // reach the disk before the next step is taken.
-        db.execute_batch("PRAGMA synchronous=FULL;")?;
-        Ok(IdentityDb { db, enc_key })
+        let me = IdentityDb { db, enc_key };
+        let mut conn = me.db.conn()?;
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
+            .map_err(db_err)?;
+        // Read the version *after* taking the writer lock. A second start
+        // must never retire keys the first start has just published.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let version: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
+        if !(0..=1).contains(&version) {
+            return Err(Error::Db(format!("unsupported identity schema {version}")));
+        }
+        tx.execute_batch(SCHEMA).map_err(db_err)?;
+        if version == 0 {
+            me.retire_v4_bundles(&tx)?;
+            tx.execute_batch("PRAGMA user_version=1").map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        if version == 0 {
+            truncate_wal(&conn);
+        }
+        Ok(me)
+    }
+
+    /// Retire v4 prekeys and pins together. A restored peer can legitimately
+    /// start the separate v5 domain at generation one. Old bundles cannot
+    /// satisfy the v5 verifier. Retain local counters, publication holds,
+    /// revocations and replay witnesses across the change.
+    fn retire_v4_bundles(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        use zeroize::Zeroize;
+        {
+            let mut stmt = tx
+                .prepare("SELECT secret FROM prekey WHERE enc=1")
+                .map_err(db_err)?;
+            let mut rows = stmt.query([]).map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                self.open_secret(row.get(0).map_err(db_err)?, 1)?.zeroize();
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO retired_prekey (identity_id, bundle_hash, pk_idx, deleted_ms)
+             SELECT identity_id, bundle_hash, pk_idx, ?1 FROM prekey WHERE bundle_hash IS NOT NULL",
+            [epix_core::time::now_ms()],
+        )
+        .map_err(db_err)?;
+        tx.execute_batch(
+            "INSERT INTO prekey_floor (identity_id, pk_idx)
+                 SELECT identity_id, MAX(pk_idx) FROM prekey GROUP BY identity_id
+                 ON CONFLICT(identity_id) DO UPDATE SET pk_idx=MAX(pk_idx,excluded.pk_idx);
+             DELETE FROM prekey;
+             DELETE FROM peer_pin;
+             UPDATE consumed_opener SET state=1 WHERE state=0;",
+        )
+        .map_err(db_err)?;
+        let ids = {
+            let mut stmt = tx
+                .prepare("SELECT identity_id FROM identity")
+                .map_err(db_err)?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(db_err)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
+        };
+        for id in ids {
+            let mut inst = [0u8; 16];
+            getrandom::fill(&mut inst).map_err(|e| Error::Db(e.to_string()))?;
+            tx.execute(
+                "UPDATE identity SET inst=?1, bundle_json=NULL,
+                     setup_state=CASE WHEN enabled=1 THEN 'keys' ELSE 'off' END,
+                     setup_error=NULL, setup_attempts=0, setup_next_ms=0,
+                     published_path=NULL, published_ms=0, published_peers=0
+                 WHERE identity_id=?2",
+                rusqlite::params![inst.as_slice(), id],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
     }
 
     // --- identities ---------------------------------------------------------
@@ -341,6 +419,7 @@ impl IdentityDb {
         for sql in [
             "DELETE FROM prekey WHERE identity_id=?1",
             "DELETE FROM retired_prekey WHERE identity_id=?1",
+            "DELETE FROM prekey_floor WHERE identity_id=?1",
             "DELETE FROM consumed_opener WHERE identity_id=?1",
             "DELETE FROM identity WHERE identity_id=?1",
         ] {
@@ -546,7 +625,8 @@ impl IdentityDb {
         conn.query_row(
             "SELECT MAX(pk_idx) FROM (
                  SELECT pk_idx FROM prekey WHERE identity_id=?1
-                 UNION ALL SELECT pk_idx FROM retired_prekey WHERE identity_id=?1)",
+                 UNION ALL SELECT pk_idx FROM retired_prekey WHERE identity_id=?1
+                 UNION ALL SELECT pk_idx FROM prekey_floor WHERE identity_id=?1)",
             rusqlite::params![identity_id],
             |row| row.get(0),
         )
@@ -1000,7 +1080,7 @@ impl OpenerLedger for IdentityDb {
 /// Truncate the write-ahead log, so that pages a delete just overwrote do not
 /// survive in it. Best effort: a busy reader can keep the log alive, and a
 /// database that does not use a write-ahead log has none.
-fn truncate_wal(conn: &rusqlite::Connection) {
+pub(crate) fn truncate_wal(conn: &rusqlite::Connection) {
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
@@ -1026,6 +1106,130 @@ mod tests {
             exp_week: 2986,
             created_ms: 1,
         }
+    }
+
+    #[test]
+    fn v4_upgrade_republishes_once_and_preserves_revocations_and_replay_protection() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity.db");
+        let key = [17; 32];
+        let db = IdentityDb::open_encrypted(&path, key).unwrap();
+        let id = db
+            .upsert_identity("alice.epix", ADDR, 0, Some(r#"{"v":4}"#))
+            .unwrap();
+        let off = db.upsert_identity("off.epix", "disabled", 0, None).unwrap();
+        db.set_identity_enabled(off, false).unwrap();
+        db.set_publish_hold(off, Some("retired")).unwrap();
+        db.set_identity_setup(
+            id,
+            &IdentitySetup {
+                state: "published".into(),
+                published_path: Some("data.json".into()),
+                published_ms: 321,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.set_inst(id, &[8; 16]).unwrap();
+        db.insert_prekey(id, &prekey(7, 1)).unwrap();
+        let mut unpublished = prekey(8, 2);
+        unpublished.bundle_hash = None;
+        db.insert_prekey(id, &unpublished).unwrap();
+        db.observe_bundle("bob.epix", &[9; 32], 91, &[6; 16], &[5; 32])
+            .unwrap();
+        db.claim_opener(&[10; 32], id, 7, CHANNEL, &[11; 16])
+            .unwrap();
+        db.note_channel_file(CHANNEL, 100).unwrap();
+        db.set_cutover_step(CutoverStep::Done).unwrap();
+        db.set_meta("cutover_done_ms", "500").unwrap();
+        db.remember_revoked_devices(
+            &[RevokedDevice {
+                xid: "bob.epix".into(),
+                auth_address: "blocked".into(),
+                peer_ik: "bad".into(),
+            }],
+            5,
+        )
+        .unwrap();
+        db.db
+            .execute_batch("DROP TABLE prekey_floor; PRAGMA user_version=0;")
+            .unwrap();
+        drop(db);
+
+        // A wrong key must not destroy the only surviving evidence that
+        // encryption was enabled.
+        assert!(IdentityDb::open(&path).is_err());
+        assert!(IdentityDb::open_encrypted(&path, [18; 32]).is_err());
+        let start = std::sync::Barrier::new(3);
+        let inst = std::thread::scope(|s| {
+            let launch = || {
+                s.spawn(|| {
+                    start.wait();
+                    IdentityDb::open_encrypted(&path, key)
+                        .unwrap()
+                        .inst(id)
+                        .unwrap()
+                        .unwrap()
+                })
+            };
+            let (a, b) = (launch(), launch());
+            start.wait();
+            let first = a.join().unwrap();
+            assert_eq!(first, b.join().unwrap());
+            first
+        });
+        assert_ne!(inst, [8; 16]);
+        let db = IdentityDb::open_encrypted(&path, key).unwrap();
+        assert_eq!(db.inst(id).unwrap(), Some(inst));
+        assert!(db.prekeys(id).unwrap().is_empty());
+        assert_eq!(db.highest_own_pk_idx(id).unwrap(), Some(8));
+        assert!(db.is_own_bundle(id, &[1; 32]).unwrap());
+        assert_eq!(
+            db.claim_opener(&[10; 32], id, 7, CHANNEL, &[11; 16])
+                .unwrap(),
+            OpenerClaim::Done
+        );
+        assert_eq!(db.cutover_step().unwrap(), Some(CutoverStep::Done));
+        assert_eq!(db.meta("cutover_done_ms").unwrap().as_deref(), Some("500"));
+        assert_eq!(db.channel_files().unwrap(), vec![CHANNEL]);
+        assert_eq!(db.revoked_devices().unwrap()[0].peer_ik, "bad");
+        assert_eq!(db.identity_by_id(off).unwrap().unwrap().setup.state, "off");
+        assert_eq!(db.publish_hold(off).unwrap().as_deref(), Some("retired"));
+        let row = db.identity_by_id(id).unwrap().unwrap();
+        assert!(row.bundle_json.is_none());
+        assert_eq!(
+            row.setup,
+            IdentitySetup {
+                state: "keys".into(),
+                ..Default::default()
+            }
+        );
+
+        // Prior v4 pins cannot lock out a restored v5 peer. New pins and
+        // locally published generations survive subsequent starts.
+        assert!(db.pin("bob.epix", &[9; 32]).unwrap().is_none());
+        let pin = db
+            .observe_bundle("bob.epix", &[9; 32], 2, &[7; 16], &[6; 32])
+            .unwrap();
+        db.insert_prekey(id, &prekey(9, 3)).unwrap();
+        db.set_identity_bundle(id, Some(r#"{"v":5}"#)).unwrap();
+        drop(db);
+        let db = IdentityDb::open_encrypted(&path, key).unwrap();
+        assert_eq!(db.prekeys(id).unwrap()[0].pk_idx, 9);
+        assert_eq!(db.inst(id).unwrap(), Some(inst));
+        assert_eq!(
+            db.observe_bundle("bob.epix", &[9; 32], 1, &[4; 16], &[9; 32])
+                .unwrap(),
+            pin
+        );
+        assert_eq!(
+            db.identity_by_id(id)
+                .unwrap()
+                .unwrap()
+                .bundle_json
+                .as_deref(),
+            Some(r#"{"v":5}"#)
+        );
     }
 
     #[test]

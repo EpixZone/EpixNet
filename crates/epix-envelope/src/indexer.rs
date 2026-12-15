@@ -42,6 +42,8 @@ const MAX_HS_AHEAD_MS: i64 = 2 * MS_PER_DAY;
 /// The outcome of trying one record for one identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessOutcome {
+    /// An established session advanced without an inbox or sent-mail row.
+    Advanced,
     /// A sent-copy slot from a sibling whose chain status is not known yet.
     /// It is left for a retry.
     DeferredSentCopy,
@@ -210,7 +212,7 @@ pub fn probe_record<S: EnvelopeStore>(
     channel: &str,
 ) -> Result<bool> {
     let mut marks = Vec::new();
-    let mine = probe_into(store, identities, record, channel, &mut marks)?;
+    let mine = probe_into(store, identities, record, channel, &mut marks, None)?;
     store.mark_no_first_contact_many(&marks)?;
     Ok(mine)
 }
@@ -223,10 +225,16 @@ fn probe_into<S: EnvelopeStore>(
     record: &Value,
     channel: &str,
     marks: &mut Vec<([u8; 16], i64)>,
+    observe: Option<&dyn Fn(ScanEvent<'_>)>,
 ) -> Result<bool> {
     let Some((unpacked, id, epoch)) = record_parts(record) else {
         return Ok(false);
     };
+    // Register before checking the tag table. A parallel scan advancing a
+    // session either observes this record or we see its committed tags.
+    if let Some(observe) = observe {
+        observe(ScanEvent::Probed(record, &unpacked.tags));
+    }
     // A tag of a held session, for an identity the record is not settled for.
     if store.has_unprocessed_tag(&id, &unpacked.tags)? {
         return Ok(true);
@@ -274,6 +282,25 @@ where
     R: Fn(&str) -> Vec<Value>,
     A: Fn(&str, &str) -> Option<bool>,
 {
+    process_observed(store, ledger, engine, identities, record, ctx, &|_| {})
+}
+
+fn process_observed<E, S, L, R, A>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identities: &[LocalIdentity],
+    record: &Value,
+    ctx: &ProcessContext<'_, R, A>,
+    observe: &dyn Fn(ScanEvent<'_>),
+) -> Result<Vec<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
     let Some((unpacked, id, epoch)) = record_parts(record) else {
         return Ok(Vec::new());
     };
@@ -293,6 +320,7 @@ where
         ctx,
         &mut outcomes,
         &mut delivered,
+        observe,
     )?;
     for identity in identities {
         if delivered.contains(&identity.identity_id) {
@@ -352,7 +380,51 @@ pub fn scan_batch<E, S, L, R, A, G>(
     identities: &[LocalIdentity],
     records: &[Value],
     ctx: &ProcessContext<'_, R, A>,
+    lock: impl FnMut() -> G,
+) -> Result<Vec<ProcessOutcome>>
+where
+    E: Engine + ?Sized,
+    S: EnvelopeStore,
+    L: OpenerLedger + ?Sized,
+    R: Fn(&str) -> Vec<Value>,
+    A: Fn(&str, &str) -> Option<bool>,
+{
+    scan_batch_observed(
+        store,
+        ledger,
+        engine,
+        identities,
+        records,
+        ctx,
+        lock,
+        &|_| {},
+    )
+}
+
+/// A local index can compare public pool tags with a private receive
+/// window to revisit earlier shards without storing message bodies.
+/// Keep the window local. A match is only a hint to retry authentication.
+pub enum ScanEvent<'a> {
+    /// Once per well-formed record, immediately before probing its tags.
+    Probed(&'a Value, &'a [[u8; 32]]),
+    /// An authenticated established slot, after its store transaction.
+    /// Carries its consumed tag and candidate receive window. The store
+    /// can suppress duplicate sent copies even when advancing a session.
+    Advanced(&'a [u8; 32], &'a [(u32, [u8; 32])]),
+}
+
+/// Like [`scan_batch`], with a synchronous callback for cross-batch lookups.
+/// The callback can run under the caller's lock and must not acquire it.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_batch_observed<E, S, L, R, A, G>(
+    store: &S,
+    ledger: &L,
+    engine: &E,
+    identities: &[LocalIdentity],
+    records: &[Value],
+    ctx: &ProcessContext<'_, R, A>,
     mut lock: impl FnMut() -> G,
+    observe: &dyn Fn(ScanEvent<'_>),
 ) -> Result<Vec<ProcessOutcome>>
 where
     E: Engine + ?Sized,
@@ -365,8 +437,16 @@ where
     loop {
         let mut mine = Vec::new();
         let mut marks = Vec::new();
+        let first_round = outcomes.is_empty().then_some(observe);
         for record in records {
-            if probe_into(store, identities, record, ctx.channel, &mut marks)? {
+            if probe_into(
+                store,
+                identities,
+                record,
+                ctx.channel,
+                &mut marks,
+                first_round,
+            )? {
                 mine.push(record);
             }
         }
@@ -380,12 +460,17 @@ where
         {
             let _held = lock();
             for record in mine {
-                outcomes.extend(process_record(store, ledger, engine, identities, record, ctx)?);
+                outcomes.extend(process_observed(
+                    store, ledger, engine, identities, record, ctx, observe,
+                )?);
             }
         }
-        let stored = outcomes[before..]
-            .iter()
-            .any(|outcome| matches!(outcome, ProcessOutcome::Indexed { .. }));
+        let stored = outcomes[before..].iter().any(|outcome| {
+            matches!(
+                outcome,
+                ProcessOutcome::Indexed { .. } | ProcessOutcome::Advanced
+            )
+        });
         if !stored {
             return Ok(outcomes);
         }
@@ -427,6 +512,7 @@ fn open_body(
 }
 
 /// Tier 1: slots whose tag belongs to a session this node holds.
+#[allow(clippy::too_many_arguments)]
 fn scan_sessions<E, S, R, A>(
     store: &S,
     engine: &E,
@@ -435,6 +521,7 @@ fn scan_sessions<E, S, R, A>(
     ctx: &ProcessContext<'_, R, A>,
     outcomes: &mut Vec<ProcessOutcome>,
     delivered: &mut std::collections::HashSet<i64>,
+    observe: &dyn Fn(ScanEvent<'_>),
 ) -> Result<()>
 where
     E: Engine + ?Sized,
@@ -484,6 +571,7 @@ where
             rec,
             ctx.now_ms,
             sibling_status,
+            observe,
         )? {
             if out != ProcessOutcome::DeferredSentCopy {
                 delivered.insert(sm.identity_id);
@@ -508,10 +596,52 @@ fn open_on_session<E: Engine + ?Sized, S: EnvelopeStore>(
     rec: &Record<'_>,
     now_ms: i64,
     sibling_status: impl FnOnce() -> Option<bool>,
+    observe: &dyn Fn(ScanEvent<'_>),
 ) -> Result<Option<ProcessOutcome>> {
     let Ok(opened) = engine.open_slot(&sm.ratchet, sm.n, tag, slot) else {
         return Ok(None);
     };
+    if let Some(remaining) =
+        crate::multislot::control_remaining(&opened.payload, &rec.unpacked.body_ct)
+    {
+        if sm.conv_id.starts_with(crate::store::SENT_COPY_IN)
+            || sm.conv_id.starts_with(crate::store::SENT_COPY_OUT)
+        {
+            match sibling_status() {
+                Some(true) => {}
+                None => return Ok(Some(ProcessOutcome::DeferredSentCopy)),
+                Some(false) => return Ok(None),
+            }
+        }
+        let commit = InboundCommit {
+            sent_copy_id: None,
+            identity_id: sm.identity_id,
+            session_id: Some(sm.session_id),
+            new_session: None,
+            conv_id: sm.conv_id.clone(),
+            peer_xid: sm.peer_xid.clone(),
+            sender_xid: sm.peer_xid.clone(),
+            members: Vec::new(),
+            subject: String::new(),
+            body: String::new(),
+            sent_ms: now_ms,
+            received_ms: now_ms,
+            epoch: rec.epoch,
+            record_id: rec.id.to_vec(),
+            ratchet_after: opened.session_after,
+            consumed_tag: tag.to_vec(),
+            new_tags: to_tag_vecs(&opened.next_recv_tags),
+            peer_holds_session: opened.peer_holds_session,
+        };
+        return Ok(Some(
+            if store.commit_control(&commit, &sm.ratchet, remaining)? {
+                observe(ScanEvent::Advanced(tag, &opened.next_recv_tags));
+                ProcessOutcome::Advanced
+            } else {
+                ProcessOutcome::AlreadyProcessed
+            },
+        ));
+    }
     let Some((payload, body)) = open_body(&opened.payload, &rec.unpacked.body_ct) else {
         return Ok(None);
     };
@@ -558,7 +688,9 @@ fn open_on_session<E: Engine + ?Sized, S: EnvelopeStore>(
         new_tags: to_tag_vecs(&opened.next_recv_tags),
         peer_holds_session: opened.peer_holds_session,
     };
-    let Some(msg_id) = store.commit_inbound(&commit)? else {
+    let stored = store.commit_inbound_checked(&commit, &sm.ratchet)?;
+    observe(ScanEvent::Advanced(tag, &opened.next_recv_tags));
+    let Some(msg_id) = stored else {
         return Ok(Some(ProcessOutcome::AlreadyProcessed));
     };
     let unread = store.unread_count(sm.identity_id)?;
