@@ -2062,6 +2062,7 @@ impl Plugin for ChannelPlugin {
             Arc::new(unclaimed::ChannelUnclaimedDelete),
             Arc::new(ChannelThreads),
             Arc::new(ChannelSent),
+            Arc::new(ChannelOutbox),
             Arc::new(ChannelConversation),
             Arc::new(ChannelSearch),
             Arc::new(ChannelMarkRead),
@@ -2800,10 +2801,12 @@ impl WsCommand for ChannelSessionInfo {
             "unread": unread,
             "outbox_pending": outbox_pending,
             "outbox_error": outbox_error,
-            // `failed` and `waiting_bundle` count own messages, `queued`
-            // counts records.
+            // Keep transport counts for existing clients. Only pending_messages
+            // is a count of distinct rows in the user's Outbox.
             "outbox": {
                 "queued": outbox.queued,
+                "pending_messages": outbox.pending_messages,
+                "device_sync": outbox.device_sync,
                 // Only Epix Mail has a channel, and it cannot be removed.
                 "parked": 0,
                 "failed": outbox.failed,
@@ -4289,6 +4292,32 @@ impl WsCommand for ChannelSent {
             .sent_messages_in_app(ctx.identity_id, None, offset, limit)
             .map_err(|e| e.to_string())?;
         Ok(json!({ "messages": rows }))
+    }
+}
+
+/// One row per pending outgoing message. The folder is filtered before
+/// pagination so a long Sent history cannot hide an older queued message.
+struct ChannelOutbox;
+#[async_trait]
+impl WsCommand for ChannelOutbox {
+    fn name(&self) -> &'static str {
+        "channelOutbox"
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let ms = channel_state(s).await?;
+        let Some(ctx) = resolve_identity(s, &ms, p).await? else {
+            return Ok(json!({ "messages": [] }));
+        };
+        let page = first_param_object(p);
+        let number = |key: &str| page.and_then(|o| o.get(key)).and_then(Value::as_i64);
+        let offset = number("offset").unwrap_or(0).max(0);
+        let limit = number("limit").unwrap_or(50).clamp(1, 100);
+        let messages = ms
+            .db
+            .outbox_messages(ctx.identity_id, offset, limit)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "messages": messages }))
     }
 }
 

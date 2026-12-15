@@ -3157,28 +3157,6 @@ impl ChannelDb {
         self.decrypt_rows(rows, &["subject", "snippet"])
     }
 
-    /// The identity's own outbound messages across every conversation, newest
-    /// first, each joined with its thread's members and peer so a "Sent" view
-    /// can render flat per-message rows. `app` narrows to one client app.
-    pub fn sent_messages_in_app(
-        &self,
-        identity_id: i64,
-        app: Option<&str>,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<Value>> {
-        let app_filter = Self::app_clause(app, "t.app");
-        let sql = format!(
-            "SELECT m.msg_id, m.conv_id, m.subject, m.body, m.sent_ms, m.enc,
-                    t.members, t.peer_xid, t.app
-             FROM msg m JOIN thread t ON t.thread_id = m.thread_id
-             WHERE m.identity_id=? AND m.dir='out'{app_filter}
-             ORDER BY m.sent_ms DESC, m.msg_id DESC LIMIT ? OFFSET ?"
-        );
-        let rows = self.db.query(&sql, &Self::app_page_params(identity_id, app, limit, offset))?;
-        self.with_send_marks(self.decrypt_rows(rows, &["subject", "body"])?)
-    }
-
     /// When peers last answered a sweep or backfill of `xite`'s pool (ms), if
     /// ever. A boot uses it to decide how far back to refetch history: a node
     /// away for months must not stop at the configured few weeks.
@@ -3199,16 +3177,6 @@ impl ChannelDb {
         )
         .map_err(db_err)?;
         Ok(())
-    }
-
-    /// Messages of a conversation, oldest first.
-    pub fn messages(&self, identity_id: i64, conv_id: &str) -> Result<Vec<Value>> {
-        let rows = self.db.query(
-            "SELECT msg_id, dir, sender_xid, subject, body, sent_ms, received_ms, read, enc
-             FROM msg WHERE identity_id=? AND conv_id=? ORDER BY sent_ms ASC, msg_id ASC",
-            &[Value::from(identity_id), Value::from(conv_id)],
-        )?;
-        self.with_send_marks(self.decrypt_rows(rows, &["subject", "body"])?)
     }
 
     /// Full-text search over subjects+bodies for an identity, newest first. When

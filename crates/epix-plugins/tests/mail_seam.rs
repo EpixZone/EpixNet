@@ -89,6 +89,7 @@ async fn pages_and_operator(
     };
     let info = cmd("channelSessionInfo");
     let threads = cmd("channelThreads");
+    let outbox = cmd("channelOutbox");
     let operator = WsSession::new_trusted(state.clone(), Some(hub.clone()));
     ChannelPlugin.start(&state);
     let mut started = false;
@@ -120,6 +121,11 @@ async fn pages_and_operator(
         json!({ "threads": [] })
     );
 
+    assert_eq!(
+        outbox.handle(&lab_page, &json!([{}])).await.unwrap(),
+        json!({ "messages": [] })
+    );
+
     // The real Epix Mail address holds no privilege on this node any more,
     // and neither does any other xite.
     let real_mail_page = WsSession::new(state.clone(), Some(EPIX_MAIL_XITE.to_string()));
@@ -128,16 +134,13 @@ async fn pages_and_operator(
         (&real_mail_page, "the real Mail address"),
         (&other_page, "another xite"),
     ] {
-        let refused = info.handle(page, &json!([{}])).await.unwrap_err();
-        assert!(
-            refused.contains("no channel permission"),
-            "{who}: {refused}"
-        );
-        let refused = threads.handle(page, &json!([{}])).await.unwrap_err();
-        assert!(
-            refused.contains("no channel permission"),
-            "{who}: {refused}"
-        );
+        for command in [&info, &threads, &outbox] {
+            let refused = command.handle(page, &json!([{}])).await.unwrap_err();
+            assert!(
+                refused.contains("no channel permission"),
+                "{who}: {refused}"
+            );
+        }
     }
 
     // The operator still sees everything, and is told which xite the channel

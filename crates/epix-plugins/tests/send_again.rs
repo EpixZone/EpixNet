@@ -13,9 +13,8 @@
 
 mod common;
 
-use epix_channel::ChannelDb;
 use epix_plugin::Plugin;
-use epix_plugins::channel::ChannelPlugin;
+use epix_plugins::channel::{ChannelPlugin, ChannelState, CHANNEL_CAP};
 use epix_ui::state::{AppState, XiteEntry};
 use epix_ui::{WsCommand, WsSession};
 use epix_xite::XiteStorage;
@@ -130,7 +129,11 @@ async fn waiting_end_to_end(
     })
     .await;
 
-    // Two messages from alice to bob. Each is sealed for bob at once.
+    // Pause transport while the page inspects the sealed rows. Staging may
+    // proceed while delivery is busy, just as it does during a slow peer dial.
+    let channel = state.capability::<ChannelState>(CHANNEL_CAP).unwrap();
+    let delivery = channel.delivery_lock.lock().await;
+    let list = cmd("channelOutbox");
     let send = cmd("channelSend");
     let mut sent = Vec::new();
     for subject in ["one", "two"] {
@@ -139,6 +142,7 @@ async fn waiting_end_to_end(
             .await
             .unwrap();
         assert_eq!(answer["waiting"], json!([]), "{answer}");
+        assert_eq!(answer["delivery"], "queued", "{answer}");
         assert_eq!(answer["envelopes"], 1, "{answer}");
         sent.push((
             answer["msg_id"].as_i64().expect("the own copy is named"),
@@ -165,19 +169,45 @@ async fn waiting_end_to_end(
     assert_eq!(before["failed"], 0, "{before}");
     assert_eq!(before["waiting_bundle"], 0, "{before}");
     assert_eq!(before["parked"], 0, "{before}");
-    let queued_before = before["queued"].as_i64().unwrap();
+    assert_eq!(before["queued"], 2, "{before}");
+    assert_eq!(before["pending_messages"], 2, "{before}");
+    assert_eq!(before["device_sync"], 0, "{before}");
+    let bob_info = info_cmd
+        .handle(&mail, &json!([{"xid":"bob.epix"}]))
+        .await
+        .unwrap();
+    assert_eq!(bob_info["identity"]["outbox"]["pending_messages"], 0);
+    check_outbox_pages(&mail, list.as_ref(), cmd("channelSent").as_ref()).await;
 
-    // Both messages wait for bob. The first is left to the node.
-    let db = ChannelDb::open(
-        home.path()
-            .join("private/channels")
-            .join(format!("{mail_xite}.db")),
-    )
-    .unwrap();
+    // Model a receipt for the second record only. The first still has a
+    // queued record when both messages start waiting for Bob's keys.
+    let db = &channel.db;
+    let second_record = db
+        .pending_outbound(2)
+        .unwrap()
+        .into_iter()
+        .find(|r| db.outbound_message(r.outbox_id).unwrap() == Some(second))
+        .unwrap();
+    db.ack_outbound(second_record.outbox_id).unwrap();
+    assert_eq!(outbox().await["pending_messages"], 1);
     let bob_name = vec!["bob.epix".to_string()];
     db.hold_for_bundle(first, &bob_name, now_ms()).unwrap();
     db.hold_for_bundle(second, &bob_name, now_ms()).unwrap();
-    assert_eq!(outbox().await["waiting_bundle"], 2);
+    let waiting = outbox().await;
+    assert_eq!(waiting["waiting_bundle"], 2);
+    assert_eq!(waiting["queued"], 1);
+    assert_eq!(
+        waiting["pending_messages"], 2,
+        "count overlapping states once"
+    );
+    let pending = list.handle(&mail, &json!([])).await.unwrap();
+    let rows = pending["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["msg_id"], second);
+    assert_eq!(rows[0]["queued"], false);
+    assert_eq!(rows[0]["waiting"], json!(["bob.epix"]));
+    assert_eq!(rows[1]["msg_id"], first);
+    assert_eq!(rows[1]["queued"], true);
     let row = message(second_conv.clone()).await;
     assert_eq!(row["waiting"], json!(["bob.epix"]), "{row}");
     assert!(row.get("unsent").is_none(), "{row}");
@@ -195,6 +225,12 @@ async fn waiting_end_to_end(
         (Some(1), Some(1)),
         "{now}"
     );
+
+    assert_eq!(now["pending_messages"], 1);
+    // Filtering happens before pagination. The newest row is now failed-only.
+    let pending = list.handle(&mail, &json!([{"limit":1}])).await.unwrap();
+    assert_eq!(pending["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["messages"][0]["msg_id"], first);
 
     // Bob holds no message of alice's: he can neither send it again nor stop
     // its wait.
@@ -214,8 +250,8 @@ async fn waiting_end_to_end(
     let row = message(second_conv.clone()).await;
     assert_eq!(row["unsent"], json!(["bob.epix"]), "{row}");
 
-    // Alice sends it again: bob can be written to, so it is sealed for him
-    // now, and the one own copy carries no mark.
+    // Alice sends it again. Bob's keys are available, so the queued record
+    // replaces the failure on her existing message.
     let answer = again.handle(&mail, &json!([second])).await.unwrap();
     assert_eq!(answer["waiting"], json!([]), "{answer}");
     assert_eq!(answer["envelopes"], 1, "{answer}");
@@ -225,8 +261,13 @@ async fn waiting_end_to_end(
         "{row}"
     );
     assert_eq!(row["body"], "body two");
+    assert_eq!(row["queued"], true);
     let now = outbox().await;
     assert_eq!(now["failed"], 0, "{now}");
+    assert_eq!(now["pending_messages"], 2, "{now}");
+    let pending = list.handle(&mail, &json!([])).await.unwrap();
+    assert_eq!(pending["messages"][0]["msg_id"], second);
+    assert_eq!(pending["messages"][0]["queued"], true);
     // A message that reached every name has nothing to send again.
     let err = again.handle(&mail, &json!([second])).await.unwrap_err();
     assert!(err.contains("reached every recipient"), "{err}");
@@ -236,6 +277,7 @@ async fn waiting_end_to_end(
         .unwrap_err()
         .contains("msg_id"));
 
+    drop(delivery);
     // The node sends the first message on its own: within its retry interval
     // of one minute.
     wait_for("the node to send the waiting message", 90, || async {
@@ -250,10 +292,32 @@ async fn waiting_end_to_end(
     let after = outbox().await;
     assert_eq!(after["waiting_bundle"], 0, "{after}");
     assert_eq!(after["failed"], 0, "{after}");
-    // With no peer to store them, the two new records stay queued. A record
-    // that was published in between would only lower the count.
-    assert!(
-        after["queued"].as_i64().unwrap() <= queued_before + 2,
-        "{after}"
-    );
+    // Two records now carry the first message and one carries the second.
+    // With no peer in this fixture all three stay queued.
+    assert_eq!(after["queued"], 3, "{after}");
+    assert_eq!(after["pending_messages"], 2, "{after}");
+    check_outbox_pages(&mail, list.as_ref(), cmd("channelSent").as_ref()).await;
+}
+
+/// A Mail page gets the same newest-first rows as Sent, with a delivery
+/// marker on each. Apply pagination to messages after grouping records.
+async fn check_outbox_pages(mail: &WsSession, list: &dyn WsCommand, sent: &dyn WsCommand) {
+    let expected = sent.handle(mail, &json!([])).await.unwrap();
+    let expected = expected["messages"].as_array().unwrap();
+    assert_eq!(expected.len(), 2);
+    let all = list.handle(mail, &json!([])).await.unwrap();
+    let rows = all["messages"].as_array().unwrap();
+    assert_eq!(rows, expected);
+    for (offset, row) in rows.iter().enumerate() {
+        assert_eq!(row["queued"], true);
+        let page = list
+            .handle(mail, &json!([{"offset":offset,"limit":1}]))
+            .await
+            .unwrap();
+        assert_eq!(page["messages"], json!([row]));
+    }
+    for params in [json!([{"offset": 2}]), json!([{"xid":"bob.epix"}])] {
+        let page = list.handle(mail, &params).await.unwrap();
+        assert_eq!(page["messages"], json!([]));
+    }
 }
