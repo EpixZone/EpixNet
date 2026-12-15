@@ -338,6 +338,9 @@ impl DecodedInlineMerges {
 type InlineMergeWire = Vec<(ObjId, Vec<u8>)>;
 type InlineMergeEntries<'a> = Vec<(&'a str, &'a [u8])>;
 
+// Explicitly distinguish an immutable pool offer from an omitted manifest
+// body, which tells the receiver to fetch the current mutable manifest.
+const POOL_OBJECT_MARKER: &[u8] = b"EPIX-POOL-OBJECT-1";
 const INLINE_MERGE_MAGIC: &[u8] = b"EPIX-MERGE-2\0";
 /// A pushed social update stays a control message. Larger merge containers
 /// are pulled over the authenticated source session instead of being copied
@@ -1171,9 +1174,46 @@ impl SignedProvider for AppStateProvider {
         // which unions grow-only and never touches the content.json apply gate.
         // Record the propagation hint here (the manifest path records it inside
         // apply_inbound_update) so a relaying node still hints pool activity.
-        if self.state.is_pool_shard(xite, inner_path).await {
+        if signed == POOL_OBJECT_MARKER || self.state.is_pool_shard(xite, inner_path).await {
+            let fetched;
+            let body = if signed == POOL_OBJECT_MARKER {
+                if inline.len() != 1
+                    || !caps::supports(source.identity.caps, caps::INLINE_MERGE | caps::POOL_OBJECT)
+                {
+                    return Err("pool update requires one negotiated object marker".into());
+                }
+                let decoded = decode_inline_merges(inline)?;
+                let object = decoded.objects
+                    .get(inner_path)
+                    .ok_or("pool update requires one object for the offered shard")?;
+                let rule = self.state.pool_rules_for(xite).await
+                    .into_iter()
+                    .find(|rule| epix_content::pool::parse_shard_path(rule, inner_path).is_some())
+                    .ok_or("unknown pool shard")?;
+                if object.size > rule.max_shard_bytes as u64 {
+                    return Err("pool update object exceeds the shard size limit".into());
+                }
+                let live = LiveUpdateSource {
+                    state: self.state.clone(),
+                    address: xite.to_owned(),
+                    source,
+                };
+                fetched = live.fetch_object(object.id, object.size)
+                    .await?
+                    .ok_or("pool update object unavailable")?;
+                fetched.as_slice()
+            } else {
+                if signed.is_empty() {
+                    return Err("pool update is missing its record container".into());
+                }
+                if !inline.is_empty() {
+                    return Err("pool update supplied both a body and inline objects".into());
+                }
+                signed
+            };
+            let changed = self.state.apply_inbound_pool_update(xite, inner_path, body).await?;
             self.state.record_update_hint(xite, modified as i64).await;
-            return self.state.apply_inbound_pool_update(xite, inner_path, signed).await;
+            return Ok(changed);
         }
 
         let require_merge_delivery =
@@ -1442,7 +1482,7 @@ fn serve_ctx(
     // This runtime verifies and durably unions bounded merge deltas before it
     // acknowledges an Update. Publishers use the bit to distinguish that
     // guarantee from an older peer that decodes `inline` but ignores it.
-    ctx.caps |= caps::INLINE_MERGE;
+    ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT;
     ctx
 }
 
@@ -2536,7 +2576,7 @@ impl RuntimeEdxFetcher {
         if let Some(choker) = &self.choker {
             ctx = ctx.with_choker(choker.clone());
         }
-        ctx.caps |= caps::INLINE_MERGE;
+        ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT;
         let ctx = Arc::new(ctx);
         // An overlay dial is a circuit build (and, for an onion peer, a
         // descriptor fetch and a rendezvous), so the number in flight at once
@@ -5880,6 +5920,28 @@ impl EdxFetcher for RuntimeEdxFetcher {
                 "outbound update contains unresolved merge object references".into(),
             ));
         }
+        // Unlike a manifest, a pool receipt covers the exact offered records.
+        // A pull of the current shard could race eviction or a route change.
+        // Pin the outstanding offer by hash until the receiver replies.
+        let pool_object = signed.len() >= UPDATE_FRAME_BUDGET
+            && self.state.is_pool_shard(address, inner_path).await;
+        let payload = if pool_object {
+            if signed.len() as u64 > MAX_MERGE_DELTA_OBJECT_BYTES {
+                return Err(EdxPushError::Refused("pool offer exceeds the object size limit".into()));
+            }
+            if !caps::supports(identity.caps, caps::INLINE_MERGE | caps::POOL_OBJECT) {
+                return Err(EdxPushError::Refused("peer cannot receive an oversized pool offer".into()));
+            }
+            if !payload.merge_deltas.is_empty() || !payload.diffs.is_empty() {
+                return Err(EdxPushError::Refused("pool update carries unrelated file changes".into()));
+            }
+            Arc::new(UpdatePayload {
+                merge_deltas: HashMap::from([(inner_path.to_owned(), signed.as_ref().clone())]),
+                ..UpdatePayload::default()
+            })
+        } else {
+            payload
+        };
         let candidate_inline = self.inline_merge_candidate(&payload)?;
         let delta_store = if supports_inline && candidate_inline.is_none() {
             Some(
@@ -5917,11 +5979,10 @@ impl EdxFetcher for RuntimeEdxFetcher {
             delta_objects,
         )
         .map_err(EdxPushError::Refused)?;
-        // A legacy (non-inline) receiver answers a delta-carrying Update by
-        // pulling the prepared objects back over this link; only that case
-        // needs the cancellation teardown.
-        let receiver_must_pull = !delta_objects.is_empty() && wire_inline.is_empty();
-        let frame = update_frame(signed.as_slice(), &payload, wire_inline);
+        // The pool object remains pinned while its reverse transfer is in flight.
+        let receiver_must_pull = pool_object || (!delta_objects.is_empty() && wire_inline.is_empty());
+        let body = if pool_object { POOL_OBJECT_MARKER } else { signed.as_slice() };
+        let frame = update_frame(body, &payload, wire_inline);
         reg.note_cmd_sent("Update", Some(address));
         let request_guard = UpdateRequestGuard::new(&conn, receiver_must_pull);
         let pushed = send_update_request(
@@ -6699,6 +6760,86 @@ mod tests {
             p.get_signed(&address, "evilcontent.json").await.is_none(),
             "a file that merely ENDS in content.json is not signed content"
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_pool_offer_is_durable_on_the_receiver_before_ack() {
+        use base64::Engine as _;
+        use epix_content::pool;
+
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let root = serde_json::json!({
+            "address": address, "files": {}, "pool": { "channel": {
+                "dir": "pool", "class": pool::POOL_RECORD_FORMAT_2, "since_week": 0,
+                "fanout": 1, "pow_bits": 0, "pad_buckets": [65536],
+                "max_record_bytes": 100_000, "max_shard_bytes": 1_000_000
+            }}
+        });
+        let epoch = pool::epoch_now(epix_core::time::now_ms());
+        let tag = [4; 32];
+        let rule = pool::PoolRule::parse(&root["pool"]["channel"]).unwrap().bound_to(&address).unwrap();
+        let shard = pool::shard_path(&rule, epoch, &tag);
+        let mut record = serde_json::json!({
+            "v": 1, "epoch": epoch, "pow": 0, "author": address,
+            "tag": base64::engine::general_purpose::STANDARD.encode(tag),
+            "ct": base64::engine::general_purpose::STANDARD.encode(vec![1; 65536])
+        });
+        record["sign"] = serde_json::json!(
+            epix_crypt::sign(&pool::signed_data(&record, &rule), &key).unwrap()
+        );
+        let offer = pool::make_pool_container(&rule, vec![record.clone()]);
+        let body = serde_json::to_vec(&offer).unwrap();
+        assert!(body.len() > epix_edx::MAX_FRAME_LEN);
+
+        let sender_dir = tempfile::tempdir().unwrap();
+        let receiver_dir = tempfile::tempdir().unwrap();
+        let sender = AppState::with_data_dir("pool-sender", sender_dir.path());
+        let receiver = AppState::with_data_dir("pool-receiver", receiver_dir.path());
+        for (state, dir) in [(&sender, &sender_dir), (&receiver, &receiver_dir)] {
+            state.set_pool_floors(None).await;
+            state.add_xite(&address, XiteEntry {
+                storage: XiteStorage::new(dir.path().join("xite")),
+                content: Some(root.clone()),
+            }).await;
+            state.set_edx_store(Arc::new(Store::open(dir.path().join("objects")).unwrap()))
+                .await.unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = PeerAddr::Ip(listener.local_addr().unwrap());
+        let server = epix_protocol::PeerServer::new(edx_hook(
+            receiver.clone(), receiver.edx_store().await.unwrap(), epix_crypt::new_seed(),
+            None, ControlHandles::detached(), false, None,
+        ));
+        let server_task = tokio::spawn(async move { server.serve(listener).await });
+        sender.set_transport(Arc::new(TcpTransport)).await;
+        let fetcher = RuntimeEdxFetcher::new(sender, epix_crypt::new_seed(), None);
+        let push = |body| fetcher.push_update(
+            peer.clone(), &address, &shard, Arc::new(body), 0.0,
+            Arc::new(UpdatePayload::default()), Arc::new(Vec::new()),
+            Arc::new(epix_ui::state::EdxPushProgress::default()),
+        );
+
+        // The publisher has no shard file. Only a pull of the exact offered
+        // bytes over the Update session can deliver this record.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), push(body.clone()))
+            .await.expect("pool object transfer timed out");
+        match result {
+            Ok(true) => {}
+            Err(EdxPushError::Refused(reason) | EdxPushError::Unreachable(reason)) => {
+                panic!("oversized pool offer failed: {reason}")
+            }
+            _ => panic!("receiver did not confirm the oversized pool offer"),
+        }
+        let storage = XiteStorage::new(receiver_dir.path().join("xite"));
+        let saved: serde_json::Value = serde_json::from_slice(&storage.read(&shard).unwrap()).unwrap();
+        assert_eq!(pool::pool_records_of(&saved), vec![record.clone()]);
+        assert!(matches!(push(body).await, Ok(true)), "duplicate is a durable receipt");
+
+        record["sign"] = serde_json::json!("");
+        let invalid = serde_json::to_vec(&pool::make_pool_container(&rule, vec![record])).unwrap();
+        assert!(push(invalid).await.is_err(), "object transport must still enforce pool admission");
+        server_task.abort();
     }
 
     #[tokio::test]

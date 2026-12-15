@@ -422,7 +422,7 @@ enum PoolWriteOutcome {
         /// durable merged shard. This is separate from `delta`: an exact
         /// duplicate is accepted even though it produces no delivery delta.
         accepted: bool,
-        snapshot: Vec<u8>,
+        snapshot: Value,
     },
     CapacityRejected,
 }
@@ -545,7 +545,7 @@ fn merge_outbound_pool_shard(
     Ok(PoolWriteOutcome::Committed {
         delta,
         accepted: true,
-        snapshot,
+        snapshot: merged,
     })
 }
 
@@ -607,7 +607,7 @@ fn merge_inbound_pool_shard(
     Ok(PoolWriteOutcome::Committed {
         delta: if unchanged { Vec::new() } else { delta },
         accepted: merge.offer_well_formed && merge.offered_ids.is_subset(&survived),
-        snapshot,
+        snapshot: merged,
     })
 }
 
@@ -1798,21 +1798,23 @@ impl AppState {
                 return Err(error);
             }
         };
+        let expected = record_id.ok_or("outbound pool record has no stable payload id")?;
+        let exact_record = snapshot[pool::POOL_RECORDS_KEY]
+            .as_array()
+            .and_then(|records| records.iter().find(|record| pool_record_id(record) == Some(expected)))
+            .cloned()
+            .ok_or("durable pool snapshot lost the exact outbound record")?;
+        // A retry must offer this record even when it was already present locally.
+        // Other records in the durable shard are available through the pool sweep.
+        let offer = serde_json::to_vec(&pool::container_like(&snapshot, vec![exact_record.clone()]))
+            .map_err(|e| e.to_string())?;
+        drop(snapshot);
         if await_publish {
-            let expected = record_id.ok_or("outbound pool record has no stable payload id")?;
-            let exact_record = serde_json::from_slice::<Value>(&snapshot)
-                .ok()
-                .and_then(|container| {
-                    pool::pool_records_of(&container)
-                        .into_iter()
-                        .find(|record| pool_record_id(record) == Some(expected))
-                })
-                .ok_or("durable pool snapshot lost the exact outbound record")?;
             let published = self
                 .publish_bytes_to(
                     address,
                     &shard,
-                    snapshot,
+                    offer,
                     POOL_PUSH_LIMIT,
                     true,
                     Default::default(),
@@ -1870,7 +1872,7 @@ impl AppState {
                     .publish_bytes_to(
                         &addr,
                         &shard_clone,
-                        snapshot,
+                        offer,
                         POOL_PUSH_LIMIT,
                         false,
                         Default::default(),
@@ -1888,7 +1890,7 @@ impl AppState {
         record: Value,
         expected_shard: Option<&str>,
         cleanup_shards: &[String],
-    ) -> Result<(String, Vec<u8>, Option<PoolRecordId>), String> {
+    ) -> Result<(String, Value, Option<PoolRecordId>), String> {
         let rule = self
             .pool_rules_for(address)
             .await
@@ -2064,6 +2066,8 @@ impl AppState {
         if delta.is_empty() {
             return Ok(false);
         }
+        let offer = serde_json::to_vec(&pool::make_pool_container(&rule, delta.clone()))
+            .map_err(|e| e.to_string())?;
         let delivered = deliverable_pool_records(delta, filtered.suppress_delivery);
         self.emit_pool_delta(address, delivered);
 
@@ -2072,16 +2076,14 @@ impl AppState {
         let path = inner_path.to_string();
         tokio::spawn(async move {
             let _ = this
-                .publish_to(
+                .publish_bytes_to(
                     &addr,
                     &path,
-                    crate::state::UpdatePayload::default(),
-                    crate::state::PublishOptions {
-                        limit: POOL_REFLOOD_LIMIT,
-                        exhaustive: false,
-                        expected_modified: None,
-                        progress: None,
-                    },
+                    offer,
+                    POOL_REFLOOD_LIMIT,
+                    false,
+                    Default::default(),
+                    None,
                 )
                 .await;
         });

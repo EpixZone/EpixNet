@@ -44,6 +44,11 @@ pub mod caps {
     /// and anti-entropy paths.
     pub const INLINE_MERGE: u32 = 1 << 4;
 
+    /// With INLINE_MERGE, accepts a pool Update carrying `EPIX-POOL-OBJECT-1`
+    /// in `signed` and one immutable object reference for its shard in `inline`.
+    /// Acknowledgement means every offered record survived the durable merge.
+    pub const POOL_OBJECT: u32 = 1 << 5;
+
     /// Whether every bit in `required` was advertised by the peer.
     pub const fn supports(advertised: u32, required: u32) -> bool {
         advertised & required == required
@@ -388,7 +393,10 @@ mod tests {
 
     #[test]
     fn capability_bits_are_distinct_and_composable() {
-        let bits = [caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER, caps::INLINE_MERGE];
+        let bits = [
+            caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
+            caps::INLINE_MERGE, caps::POOL_OBJECT,
+        ];
         let mut combined = 0;
         for bit in bits {
             assert_eq!(bit.count_ones(), 1, "each capability occupies one bit");

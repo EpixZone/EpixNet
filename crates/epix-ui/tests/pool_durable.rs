@@ -141,7 +141,9 @@ struct PausingRefreshAdmission {
     release: AtomicBool,
 }
 
+#[derive(Default)]
 struct PausingPush {
+    offers: Mutex<Vec<Vec<u8>>>,
     entered: AtomicBool,
     release: AtomicBool,
 }
@@ -181,12 +183,13 @@ impl EdxFetcher for PausingPush {
         _: PeerAddr,
         _: &str,
         _: &str,
-        _: Arc<Vec<u8>>,
+        body: Arc<Vec<u8>>,
         _: f64,
         _: Arc<UpdatePayload>,
         _: Arc<Vec<String>>,
         _: Arc<EdxPushProgress>,
     ) -> Result<bool, EdxPushError> {
+        self.offers.lock().unwrap().push(body.as_ref().clone());
         self.entered.store(true, Ordering::Release);
         while !self.release.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
@@ -682,6 +685,34 @@ async fn cancelled_rln_admission_is_rebuilt_from_disk_before_retry() {
 }
 
 #[tokio::test]
+async fn outbound_retry_offers_only_the_requested_record_from_a_large_shard() {
+    let key = epix_crypt::new_seed();
+    let outbound = record(&key, 255, false);
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("xite");
+    let state = node(home.path(), &root, 1_000_000).await;
+    let rule = state.pool_rules_for(XITE).await.remove(0);
+    let shard = pool::shard_path(&rule, outbound["epoch"].as_i64().unwrap(), &[255; 32]);
+    let held = (0..240).map(|i| record(&key, i, false)).collect();
+    let initial = serde_json::to_vec(&v1_container(held)).unwrap();
+    assert!(initial.len() > 64 * 1024);
+    let storage = XiteStorage::new(&root);
+    storage.write(&shard, &initial).unwrap();
+    let push = Arc::new(PausingPush::default());
+    push.release.store(true, Ordering::Release);
+    state.set_edx_fetcher(push.clone()).await;
+    state.add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()]).await;
+
+    for _ in 0..2 {
+        state.append_pool_record_confirmed(XITE, &shard, outbound.clone()).await.unwrap();
+    }
+    let expected = serde_json::to_vec(&v1_container(vec![outbound])).unwrap();
+    assert_eq!(*push.offers.lock().unwrap(), vec![expected.clone(), expected]);
+    let persisted: Value = serde_json::from_slice(&storage.read(&shard).unwrap()).unwrap();
+    assert_eq!(pool::pool_records_of(&persisted).len(), 241);
+}
+
+#[tokio::test]
 async fn peer_confirmation_survives_a_concurrent_route_refresh() {
     let key = epix_crypt::new_seed();
     let outbound = record(&key, 91, false);
@@ -693,10 +724,7 @@ async fn peer_confirmation_survives_a_concurrent_route_refresh() {
         .decode(outbound["tag"].as_str().unwrap())
         .unwrap();
     let old_shard = pool::shard_path(&old_rule, outbound["epoch"].as_i64().unwrap(), &tag);
-    let push = Arc::new(PausingPush {
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let push = Arc::new(PausingPush::default());
     state.set_edx_fetcher(push.clone()).await;
     state
         .add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()])
@@ -738,10 +766,7 @@ async fn peer_confirmation_survives_a_concurrent_route_lookup_failure() {
         .decode(outbound["tag"].as_str().unwrap())
         .unwrap();
     let old_shard = pool::shard_path(&old_rule, outbound["epoch"].as_i64().unwrap(), &tag);
-    let push = Arc::new(PausingPush {
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let push = Arc::new(PausingPush::default());
     state.set_edx_fetcher(push.clone()).await;
     state
         .add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()])
@@ -799,10 +824,7 @@ async fn peer_confirmation_survives_a_concurrent_capacity_eviction() {
         .decode(outbound["tag"].as_str().unwrap())
         .unwrap();
     let shard = pool::shard_path(&rule, outbound["epoch"].as_i64().unwrap(), &tag);
-    let push = Arc::new(PausingPush {
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let push = Arc::new(PausingPush::default());
     state.set_edx_fetcher(push.clone()).await;
     state
         .add_peers(XITE, [PeerAddr::parse("1.2.3.4:26959").unwrap()])
