@@ -355,14 +355,14 @@ impl WsCommand for EvxTerminal {
             #[serde(deny_unknown_fields)]
             struct Exchange {
                 terminal: String,
-                #[serde(default)]
-                input: String,
+                input: Option<String>,
+                input_b64: Option<String>,
                 #[serde(default)]
                 stop: bool,
             }
             let params: Exchange = object_params(p)?;
             let xite = target_xite(s, None)?;
-            service(&s.state)?.terminals.exchange(s.id, &xite, &params.terminal, &params.input, params.stop).await
+            service(&s.state)?.terminals.exchange(s.id, &xite, &params.terminal, params.input, params.input_b64, params.stop).await
         }
     }
 }

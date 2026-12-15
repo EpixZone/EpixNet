@@ -521,19 +521,35 @@ a {
 	font-size: 12px;
 }
 
+/* Give multi-protocol prompts enough room for the scope and the actions.
+   Long lists scroll within the prompt, keeping the choices reachable. */
+@media screen and (min-width: 720px) {
+    .notifications:has(.evx-session-consent) { width: 596px; }
+    .notifications:has(.evx-session-consent) .notification { margin-left: auto; }
+    .notification:has(.evx-session-consent) { width: 580px !important; }
+}
+.notification .message:has(.evx-session-consent) {
+    max-height: max(140px, calc(100dvh - 152px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 4px;
+}
+
 /* Signed destination strings are selectable text, including long encoded paths. */
+.evx-session-consent, .evx-session-scope, .evx-session-target,
 .evx-feed-consent, .evx-feed-note, .evx-feed-list, .evx-feed-group,
 .evx-feed-endpoint, .evx-feed-label, .evx-feed-url {
 	display: block;
 	min-width: 0;
 }
-.evx-feed-consent { margin: 0.75em 0; }
+.evx-session-consent, .evx-feed-consent { margin: 0.75em 0; }
+.evx-session-scope { margin: 0.6em 0; }
 .evx-feed-note { margin: 0.3em 0; }
 .evx-feed-group { margin-top: 0.6em; }
 .evx-feed-endpoint + .evx-feed-endpoint { margin: 0.3em 0 0 1em; }
 .evx-feed-label { font-size: 0.9em; }
 .evx-feed-new { margin-left: 0.4em; color: var(--epix-accent); }
-.evx-feed-url {
+.evx-session-target, .evx-feed-url {
 	max-width: 100%;
 	white-space: normal;
 	overflow-wrap: anywhere;

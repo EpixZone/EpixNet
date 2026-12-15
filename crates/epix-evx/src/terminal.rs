@@ -13,6 +13,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+mod network;
 mod ping;
 const DETACHED: Duration = Duration::from_secs(15);
 
@@ -29,6 +30,9 @@ struct Buffers {
 pub(crate) struct Session {
     id: String,
     socket: u64,
+    xite: String,
+    binary: bool,
+    network: network::Network,
     digest: String,
     app: Weak<AppState>,
     broker: OnceLock<Weak<Broker>>,
@@ -57,25 +61,32 @@ impl EvxService {
             .programs
             .get(&program)
             .filter(|p| {
-                p.capabilities.contains(&Capability::TerminalIo)
+                p.capabilities.iter().any(|cap| cap.is_channel())
                     && inspection.bound.contains_key(&program)
             })
             .ok_or("no usable terminal program")?;
         let wall = if token.is_some() {
             crate::limits::clamp_for(&declared.limits, &declared.capabilities)?.wall_seconds
         } else {
-            inspection
+            let grant = inspection
                 .live_grant(crate::service::now_unix()?)
                 .ok_or("enable EVX first")?
-                .0
-                .limits
-                .wall_seconds
+                .0;
+            if !declared.destinations.is_empty()
+                && grant.network_digest.as_ref() != Some(&inspection.digest)
+            {
+                return Err("Network destinations need fresh consent".into());
+            }
+            grant.limits.wall_seconds
         };
         let mut bytes = [0; 24];
         getrandom::fill(&mut bytes).map_err(|_| "terminal id unavailable")?;
         let session = Arc::new(Session {
             id: hex::encode(bytes),
             socket,
+            xite: xite.clone(),
+            binary: declared.capabilities.contains(&Capability::SessionBinary),
+            network: network::Network::new(declared.destinations.clone()),
             digest,
             app: Arc::downgrade(app),
             broker: OnceLock::new(),
@@ -112,7 +123,7 @@ impl EvxService {
             }
             sessions.insert(xite.clone(), session.clone());
         }
-        let reply = json!({"terminal":session.id, "wall_seconds":wall});
+        let reply = json!({"terminal":session.id, "wall_seconds":wall, "binary":session.binary});
         let service = self.clone();
         let app = app.clone();
         tokio::spawn(async move {
@@ -144,6 +155,7 @@ impl EvxService {
                         .unwrap_or_else(|| format!("Guest exited with status {}.", v["value"])),
                 }
             };
+            session.network.close();
             session.data.lock().unwrap().finished = Some(message);
             session.readable.notify_waiters();
             session.finished.notify_waiters();
@@ -163,7 +175,7 @@ impl EvxService {
 impl Terminals {
     pub(crate) fn can_answer(&self, xite: &str) -> bool {
         let session = self.0.lock().unwrap().get(xite).cloned();
-        session.is_some_and(|s| s.network_enabled())
+        session.is_some_and(|s| s.authorized(Capability::NetworkPing))
     }
 
     pub(crate) async fn exchange(
@@ -171,7 +183,8 @@ impl Terminals {
         socket: u64,
         xite: &str,
         id: &str,
-        input: &str,
+        text: Option<String>,
+        encoded: Option<String>,
         stop: bool,
     ) -> Result<Value, String> {
         let session = self
@@ -182,6 +195,14 @@ impl Terminals {
             .filter(|s| s.socket == socket && s.id == id)
             .cloned()
             .ok_or("terminal unavailable on this connection")?;
+        let input = match (session.binary, text, encoded) {
+            (_, None, None) => Vec::new(),
+            (false, Some(s), None) => s.into_bytes(),
+            (true, None, Some(s)) if s.len() <= 1368 => {
+                STANDARD.decode(s).map_err(|_| "invalid binary input")?
+            }
+            _ => return Err("wrong session input encoding".into()),
+        };
         let ready = if stop {
             session.finished.notified()
         } else {
@@ -196,7 +217,7 @@ impl Terminals {
             if stop {
                 session.stop();
             } else if !input.is_empty() {
-                data.input.extend(input.bytes());
+                data.input.extend(input);
                 session.writable.notify_one();
             }
             data.finished.is_none() && (stop || data.output.is_empty())
@@ -210,6 +231,11 @@ impl Terminals {
             return Err("shutdown requested, waiting for the worker to exit".into());
         }
         let done = data.finished.is_some();
+        if session.binary {
+            let output = STANDARD.encode(&data.output);
+            data.output.clear();
+            return Ok(json!({"output_b64":output, "done":done, "message":data.finished}));
+        }
         // Hold an incomplete trailing UTF-8 sequence for the next UART frame.
         let mut n = data.output.len();
         if !done {
@@ -241,7 +267,7 @@ impl Session {
         }
     }
 
-    fn network_enabled(&self) -> bool {
+    fn authorized(&self, cap: Capability) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -252,19 +278,29 @@ impl Session {
                 let inner = broker.lock();
                 inner.running
                     && inner.grant.enabled
-                    && inner.grant.capabilities.contains(&Capability::NetworkPing)
+                    && inner.grant.capabilities.contains(&cap)
                     && inner
                         .active_capabilities
                         .as_ref()
-                        .is_some_and(|caps| caps.contains(&Capability::NetworkPing))
+                        .is_some_and(|caps| caps.contains(&cap))
             })
     }
 
     fn take_input(&self) -> Response {
         let mut data = self.data.lock().unwrap();
         let n = data.input.len().min(1024);
-        let input = hex::encode(data.input.drain(..n).collect::<Vec<_>>());
-        Response::Terminal { ok: true, input }
+        let bytes = data.input.drain(..n).collect::<Vec<_>>();
+        if self.binary {
+            Response::Binary {
+                ok: true,
+                input_b64: STANDARD.encode(bytes),
+            }
+        } else {
+            Response::Terminal {
+                ok: true,
+                input: hex::encode(bytes),
+            }
+        }
     }
 
     fn output(&self, bytes: Vec<u8>) -> bool {
@@ -278,6 +314,26 @@ impl Session {
             self.readable.notify_one();
         }
         data.input.is_empty()
+    }
+
+    fn channel(
+        self: &Arc<Self>,
+        bytes: Vec<u8>,
+        wait_ms: u32,
+        remaining: Duration,
+        runtime: &tokio::runtime::Handle,
+        tx: mpsc::Sender<Response>,
+    ) {
+        if self.output(bytes) && wait_ms > 0 {
+            let session = self.clone();
+            runtime.spawn(async move {
+                let wait = Duration::from_millis(u64::from(wait_ms)).min(remaining);
+                let _ = tokio::time::timeout(wait, session.writable.notified()).await;
+                let _ = tx.send(session.take_input());
+            });
+        } else {
+            let _ = tx.send(self.take_input());
+        }
     }
 
     pub(crate) fn options(
@@ -313,33 +369,32 @@ impl Session {
                     });
                 }
                 Request::TerminalIo { output, wait_ms } => {
-                    let empty = self.output(hex::decode(output).expect("validated hex"));
-                    if empty && wait_ms > 0 {
-                        let session = self.clone();
-                        runtime.spawn(async move {
-                            let wait = Duration::from_millis(u64::from(wait_ms)).min(remaining);
-                            let _ = tokio::time::timeout(wait, session.writable.notified()).await;
-                            let _ = tx.send(session.take_input());
-                        });
-                    } else {
-                        let _ = tx.send(self.take_input());
-                    }
+                    self.channel(
+                        hex::decode(output).expect("validated hex"),
+                        wait_ms,
+                        remaining,
+                        &runtime,
+                        tx,
+                    );
                 }
-                Request::NetworkPing { host } => {
+                Request::SessionBinary {
+                    output_b64,
+                    wait_ms,
+                } => {
+                    self.channel(output_b64, wait_ms, remaining, &runtime, tx);
+                }
+                request if request.capability().is_network() => {
                     let session = self.clone();
                     let mut cancelled = cancel.subscribe();
                     runtime.spawn(async move {
                         let result = tokio::select! {
                             _ = cancelled.changed() => return,
-                            result = tokio::time::timeout(remaining, session.ping(&host)) => result,
+                            result = tokio::time::timeout(remaining, session.communicate(request)) => result,
                         };
                         let reply = match result {
-                            Ok(Ok(duration)) => Response::Pong {
-                                ok: true,
-                                micros: duration.as_micros().max(1) as u64,
-                            },
+                            Ok(Ok(response)) => response,
                             Ok(Err(reason)) => Response::error(reason),
-                            Err(_) => Response::error("ping timed out"),
+                            Err(_) => Response::error("network call timed out"),
                         };
                         let _ = tx.send(reply);
                     });

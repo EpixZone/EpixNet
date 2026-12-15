@@ -234,8 +234,13 @@ fn parse_program(
         Some(value) => boolean(value, &format!("{path}.allow_run_once"))?,
     };
 
-    let capabilities =
-        parse_capabilities(path, required(program, path, "capabilities")?, &mut reasons)?;
+    let mut destinations = BTreeMap::new();
+    let capabilities = parse_capabilities(
+        path,
+        required(program, path, "capabilities")?,
+        &mut reasons,
+        &mut destinations,
+    )?;
 
     let limits = parse_limits(path, program.get("limits"), &mut reasons)?;
 
@@ -246,6 +251,7 @@ fn parse_program(
             dependencies,
             allow_run_once,
             capabilities,
+            destinations,
             limits,
         }))
     } else {
@@ -258,9 +264,7 @@ fn parse_program(
 }
 
 /// A capability is `{"api": "<name>", ...}`, and the `api` decides what the
-/// rest may be. For a name in the closed [`Capability`] set the object is
-/// exactly `{"api": "<name>"}`: none of those takes a parameter, and
-/// silently ignoring one would grant something other than what was asked.
+/// rest may be. Only network capabilities accept a destination list.
 /// A name outside the set makes the program unsupported, and the object's
 /// other fields are then not interpreted: a parameterised capability of a
 /// later host (`{"api": "data.append", "stream": "presence"}`) has a schema
@@ -271,6 +275,7 @@ fn parse_capabilities(
     path: &str,
     value: &Value,
     reasons: &mut Vec<String>,
+    destinations: &mut BTreeMap<Capability, BTreeSet<String>>,
 ) -> Outcome<BTreeSet<Capability>> {
     let field = format!("{path}.capabilities");
     let items = array(value, &field)?;
@@ -289,7 +294,23 @@ fn parse_capabilities(
             reasons.push(format!("capabilities[{index}]: api {api:?} not supported"));
             continue;
         };
-        only_fields(item, &field, &["api"])?;
+        if capability.is_network() {
+            only_fields(item, &field, &["api", "destinations"])?;
+            let items = item
+                .get("destinations")
+                .map(|value| {
+                    array(value, &field)?
+                        .iter()
+                        .map(|s| string(s, &field).map(String::from))
+                        .collect::<Outcome<Vec<_>>>()
+                })
+                .transpose()?;
+            let scope = evx_api::network::destinations(capability, items)
+                .map_err(|e| DeclarationError::malformed(format!("{field}: {e}")))?;
+            destinations.insert(capability, scope);
+        } else {
+            only_fields(item, &field, &["api"])?;
+        }
         if !capabilities.insert(capability) {
             return Err(DeclarationError::malformed(format!(
                 "{field}: duplicate capability {api:?}"

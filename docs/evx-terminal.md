@@ -1,20 +1,20 @@
 # Interactive EVX sessions
 
-A desktop Xite can exchange text with a running core Wasm program. The
+A desktop Xite can exchange text or bytes with a running core Wasm program. The
 page owns the interface. It can send button presses, form values or
 newline-delimited JSON and render results in its own controls. The guest
 keeps its state between calls. No shell or terminal emulator is required.
 
 The local wrapper handles consent. The parent node brokers the stream
-and any separately approved signed data reads or pings. The worker keeps
+and separately approved data reads and network operations. The worker keeps
 its filesystem, process and network confinement.
 
 ## Opening a session
 
-Declare a program with `allow_run_once` and `terminal.io`. The only
-additional capabilities allowed on that program are `program.read` and
-`network.ping`. Scheduled jobs, native file helpers and the mobile
-interpreter cannot use interactive programs.
+Declare a program with `allow_run_once` and exactly one of `terminal.io`
+or `session.binary`. It can also request `program.read` and the
+[network capabilities](#network-permissions). Scheduled jobs, native
+file helpers and the mobile interpreter cannot use interactive programs.
 
 1. On a user action, send `evxRequest` with the program name to the local
    wrapper. The wrapper inspects the signed declaration and presents the
@@ -94,6 +94,29 @@ only text I/O. No data files, network grant or workspace are needed.
 <script src="counter.js"></script>
 ```
 
+## Binary data
+
+Use [echo.wat](../crates/epix-evx/examples/interactive/echo.wat) with
+`"capabilities": [{"api":"session.binary"}]` to try a byte stream.
+The wrapper returns `binary: true` with the handle. The same helper
+accepts and returns `Uint8Array` chunks, including zeros and non-UTF-8 bytes.
+
+```js
+const session = await openEvxSession(command, "echo", bytes => {
+  console.log(Array.from(bytes));
+});
+if (session) {
+  session.write(Uint8Array.of(0, 127, 128, 255));
+  stop.onclick = () => session.stop();
+  await session.finished;
+}
+```
+
+At the wrapper boundary `evxTerminal` uses `input_b64` and `output_b64`
+in binary mode. Each value in a field ending in `_b64` is standard
+padded base64. Limits count decoded bytes. Keep a buffer or frame records
+in the application if individual message boundaries matter.
+
 ## Bounds and host calls
 
 The node allows one live terminal per Xite and four per service. The
@@ -120,6 +143,7 @@ The worker uses the existing `evx.call` import.
 | Request | Behavior |
 | --- | --- |
 | `terminal.io` | Send up to 3,000 output bytes as hex. Wait up to `wait_ms` (0 to 250) for input. Return up to 1,024 bytes as hex. |
+| `session.binary` | Send up to 3,000 bytes as `output_b64`. Wait 0 to 250 ms with `wait_ms` and get up to 1,024 bytes as `input_b64`. |
 | `program.read` | Read at most 3,000 bytes from `offset` in the concatenation of signed dependencies. Return `data_b64` and `bytes`. |
 | `network.ping` | Request a single echo by `host`. Return broker-measured `micros` or an error. |
 
@@ -128,9 +152,117 @@ data. The entry must still be core Wasm. Activation verifies size, hash,
 signed order and the existing per-file and aggregate bounds. The guest
 cannot select a host path.
 
-## Network policy
+## Network permissions
 
-The wildcard covers echo destinations only. Each session can issue a
+Each capability has a separate destination list in the signed program.
+This example lets a dashboard fetch an API and send peer messages.
+
+```json
+{
+  "capabilities": [
+    {"api":"session.binary"},
+    {"api":"network.http","destinations":["api.example.org:443"]},
+    {"api":"epix.connect","destinations":["*"]}
+  ]
+}
+```
+
+List 1 to 16 exact lowercase destinations or a single `"*"`. TCP, UDP
+and HTTP use `host:port`, with brackets around IPv6 literals.
+HTTP scope applies to both schemes on that port and all paths.
+`epix.connect` uses full Xite addresses in both directions.
+`network.ping` accepts hosts without ports and full Xite addresses.
+Only the original ping declaration can omit the list, which means wildcard.
+
+The trusted approval dialog lists the signed destinations for each program.
+A one-time token covers a single program and digest. Enabling a Xite
+stores the approved declaration digest for network access. Changing the
+EVX declaration, including any destination, requires new network consent.
+A legacy grant missing this digest cannot authorize networking. The
+session keeps the approved scopes of its own program.
+
+## Direct connections
+
+TCP, UDP and HTTP use only public unicast destinations, including with
+wildcard approval. The broker checks the exact scope before DNS and pins
+the actual connection to one checked IP. Private, loopback, link-local,
+special and overlay destinations are blocked. Offline policy, no clearnet
+route or an active node proxy disables direct access. Direct traffic
+can expose the operator's IP address and guest data. A raw TCP stream
+does not provide TLS. Use HTTPS for authenticated web requests.
+
+The session allows four open TCP or UDP sockets. Each socket attempt,
+HTTP request and peer exchange uses one of 32 attempts, including failures
+after admission. All share 1 MiB of application data in both directions.
+Direct opens, sends, web requests and outbound peer requests share a
+burst of 16, then eight per second. Each host call also has its own
+deadline. A failed or timed-out send might already have taken effect.
+
+Use `evx.call` with requests like the following. Each line is one call.
+Replace `1` with the `handle` returned by `open`. Handles are local to
+the current run and protocol. The worker can never bind a listening port.
+
+```jsonl
+{"op":"network.tcp","action":"open","host":"example.org","port":80}
+{"op":"network.tcp","action":"send","handle":1,"data_b64":"SGVsbG8="}
+{"op":"network.tcp","action":"receive","handle":1,"wait_ms":2000}
+{"op":"network.tcp","action":"close","handle":1}
+```
+
+Use the same four actions with `network.udp` for a connected datagram
+socket. TCP transfers up to 2,800 bytes per call. UDP accepts one datagram
+of at most 1,200 bytes. `send` returns `bytes`. Set `wait_ms` from 0 to
+3,000 to receive `data_b64`, `bytes` and `eof`. A TCP stream can return
+a partial read. A zero-length UDP packet is valid. A wait with no data
+returns the error `no data` and keeps the handle. Close handles after use.
+Ending the session releases its sockets.
+
+```json
+{"op":"network.http","method":"GET","url":"https://api.example.org/status","data_b64":""}
+```
+
+HTTP supports GET, POST, PUT, PATCH and DELETE. Supply an absolute URL
+of up to 1,024 printable ASCII characters and up to 2,800 body bytes.
+The response contains `status`, `data_b64` and `truncated` if the body
+exceeded 2,800 bytes. The broker uses a fresh client with no cookies,
+custom headers, URL credentials, redirects or automatic decompression.
+All operations return `ok`. Failures include a short `error` string.
+
+## Encrypted peer messages
+
+Each peer runs a serving, owned Xite with a saved key and an active,
+approved session. The receiver polls and replies through the broker.
+The sender uses the destination's full Xite address. Replace the
+placeholder and use the received `id` for the reply.
+
+```jsonl
+{"op":"epix.connect","action":"receive","wait_ms":1000}
+{"op":"epix.connect","action":"request","address":"epix1…","data_b64":"SGVsbG8="}
+{"op":"epix.connect","action":"reply","id":1,"data_b64":"SGk="}
+```
+
+`receive` waits up to 3,000 ms and returns `id`, authenticated sender
+`address` and `data_b64` or the error `no message`. Poll while accepting
+requests. Discovery checks for a poll within the past four seconds.
+Each session holds at most four pending messages. Reply once within
+2.5 seconds of delivery. `request` returns the reply as `bytes` and
+`data_b64`. Each direction carries up to 2,800 bytes. This is a single
+request and response, with no automatic retry or persistent connection.
+
+The node probes candidate peers using a fresh Noise NN handshake per
+candidate. The destination address is in the prologue. The caller
+verifies the target owner's signature on the handshake hash before
+sending its identity or data. The first verified target receives the
+encrypted request, including the source owner's signature. Role-specific
+signature prefixes distinguish target and source. The recipient consumes
+the handshake once, checks the sender against the live scope, and encrypts
+the response. An owner signature authenticates a Xite address. Applications
+still need their own authorization for sensitive actions. Discovery can
+disclose the target address to candidate peers, trackers and the DHT.
+
+## Ping
+
+Ping has its own wildcard and rate limit. Each session can issue a
 burst of eight requests and then gains one request per second. Offline
 policy disables ping. Direct DNS and ICMP also require a permitted
 clearnet route and no configured HTTPS proxy. Hostname resolution filters
@@ -167,8 +299,8 @@ expose a remote shell.
 cargo test --locked -p evx-api -p evx-declaration -p evx-activation \
   -p evx-supervisor -p evx-worker -p epix-evx
 cargo test --locked -p epix-edx
-cargo test --locked -p epix-runtime --lib evx_ping
-node --test ui/tests/wrapper-evx.test.cjs
+cargo test --locked -p epix-runtime --lib edx
+node --test ui/tests/wrapper-evx.test.cjs ui/tests/evx-session.test.cjs
 ```
 
 The service test `interactive_counter_and_ordinary_calculation_share_a_xite`

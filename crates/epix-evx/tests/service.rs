@@ -2191,6 +2191,8 @@ async fn terminal_requires_a_live_grant_and_the_opening_wrapper_connection() {
 async fn interactive_capabilities_never_grant_background_or_file_helper_access() {
     for (caps, jobs) in [
         (vec!["network.ping"], vec![]),
+        (vec!["terminal.io", "session.binary"], vec![]),
+        (vec!["session.binary", "workspace.read"], vec![]),
         (vec!["program.read"], vec![]),
         (vec!["terminal.io", "workspace.write"], vec![]),
         (vec!["terminal.io", "network.ping"], vec![(JOB, 60)]),
@@ -2283,4 +2285,63 @@ async fn interactive_counter_and_ordinary_calculation_share_a_xite() {
         .await
         .unwrap();
     assert_eq!(reply["done"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_session_preserves_bytes_and_rejects_widened_destinations() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let f = Fixture::new(Options {
+        wat: include_str!("../examples/interactive/echo.wat"),
+        ..Options::default()
+    }).await;
+    let publish = |host: &str| {
+        let mut content = f.xite.content.clone();
+        content["evx"]["programs"][PROGRAM]["capabilities"] = json!([
+            {"api":"session.binary"},
+            {"api":"network.tcp","destinations":[host]}
+        ]);
+        epix_content::sign(&mut content, &f.xite.key).unwrap();
+        let raw = epix_content::dumps_content(&content);
+        XiteStorage::new(&f.served_root()).write("content.json", raw.as_bytes()).unwrap();
+        evx_declaration::declaration_digest_bytes(raw.as_bytes()).unwrap().unwrap()
+    };
+    let digest = publish("example.org:443");
+    let params = f.enable_params_at(&f.address, &digest).await;
+    f.chrome("evxGrant", params).await.unwrap();
+    let inspect = f.chrome("evxInspect", json!({})).await.unwrap();
+    assert_eq!(inspect["grant"]["covers_declaration"], true);
+    assert_eq!(inspect["declaration"]["programs"][PROGRAM]["destinations"]["network.tcp"], json!(["example.org:443"]));
+    let wrapper = f.wrapper();
+    let launch = |digest:&str| json!({"program":PROGRAM, "terminal_digest":digest});
+    let session = f.call(&wrapper, "evxRunOnce", launch(&digest), WRAPPER_ID_BASE+1).await.unwrap();
+    assert_eq!(session["binary"], true);
+    let id = &session["terminal"];
+    for bad in [
+        json!({"terminal":id,"input":"text"}),
+        json!({"terminal":id,"input_b64":"?"}),
+        json!({"terminal":id,"input_b64":STANDARD.encode([0;1025])}),
+    ] {
+        assert!(f.call(&wrapper, "evxTerminal", bad, 1).await.is_err());
+    }
+    let encoded = STANDARD.encode((0..=255).cycle().take(1024).collect::<Vec<u8>>());
+    let mut input = encoded.as_str();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let part = f.call(&wrapper, "evxTerminal", json!({"terminal":id,"input_b64":input}), 2).await.unwrap();
+        assert_eq!(part["done"], false, "{part}");
+        assert!(part.get("output").is_none());
+        if part["output_b64"] != "" {
+            assert_eq!(part["output_b64"], encoded);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        input = "";
+    }
+    f.call(&wrapper, "evxTerminal", json!({"terminal":id,"stop":true}), 3).await.unwrap();
+    assert!(!f.status().await.to_string().contains(&encoded));
+    let wider = publish("*");
+    let inspect = f.chrome("evxInspect", json!({})).await.unwrap();
+    assert_eq!(inspect["grant"]["covers_declaration"], false);
+    let err = f.call(&wrapper, "evxRunOnce", launch(&wider), WRAPPER_ID_BASE+2).await.unwrap_err();
+    assert!(err.contains("fresh consent"), "{err}");
 }

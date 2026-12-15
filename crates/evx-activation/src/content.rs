@@ -277,14 +277,25 @@ fn declared_capabilities(
     let mut capabilities = BTreeSet::new();
     for item in declared {
         let object = item.as_object().ok_or_else(invalid)?;
-        if object.len() != 1 {
-            return Err(invalid());
-        }
         let name = object
             .get("api")
             .and_then(Value::as_str)
             .ok_or_else(invalid)?;
         let capability = Capability::parse(name).ok_or_else(exceeds)?;
+        if capability.is_network() {
+            let items = object
+                .get("destinations")
+                .cloned()
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()
+                .map_err(|_| invalid())?;
+            if object.len() != 1 + usize::from(items.is_some()) {
+                return Err(invalid());
+            }
+            evx_api::network::destinations(capability, items).map_err(|_| invalid())?;
+        } else if object.len() != 1 {
+            return Err(invalid());
+        }
         if !capabilities.insert(capability) {
             return Err(exceeds());
         }

@@ -30,9 +30,7 @@ const TERMINAL_CEILING: Limits = Limits {
 
 pub(crate) fn ceiling(caps: &BTreeSet<Capability>) -> Limits {
     #[cfg(not(mobile_evx))]
-    if caps.contains(&Capability::TerminalIo) && caps.iter().all(|cap| {
-        matches!(cap, Capability::TerminalIo | Capability::ProgramRead | Capability::NetworkPing)
-    }) {
+    if caps.iter().any(|cap| cap.is_channel()) && caps.iter().all(|cap| cap.is_interactive()) {
         return TERMINAL_CEILING;
     }
     let _ = caps;

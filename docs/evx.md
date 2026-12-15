@@ -35,9 +35,10 @@ See [desktop workspace provenance](evx-workspace-provenance.md) and
 for effect and recovery details.
 
 Desktop Xites can open an [interactive EVX session](evx-terminal.md)
-through the local wrapper. A page can exchange text with a running Wasm
-program using its own buttons, editors, forms or terminal. Signed data
-reads and ping are separate optional capabilities.
+through the local wrapper. A page can exchange text or binary data with
+a running Wasm program using its own buttons, editors, forms or terminal.
+Signed file reads, ping, TCP, UDP, HTTP and encrypted EpixNet messages
+each require their own capability.
 
 ## Operator console
 

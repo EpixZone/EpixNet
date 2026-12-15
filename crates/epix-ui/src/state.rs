@@ -3,6 +3,7 @@
 
 mod child_promotion;
 mod evx_ping;
+mod evx_connect;
 mod xite_export;
 mod tracker_contribution;
 mod tracker_lists;
@@ -292,6 +293,11 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Exchange a channel packet over a peer that negotiated EVX_CONNECT.
+    async fn evx_exchange(&self, _peer: PeerAddr, _packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Send an EVX host challenge over a negotiated EDX session. Only the
     /// caller authenticates the reply. Timings exclude discovery and dial.
     async fn evx_ping(

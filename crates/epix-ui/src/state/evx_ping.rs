@@ -19,16 +19,16 @@ fn challenge(address: &str, nonce: &[u8; 32]) -> String {
     format!("EpixNet/EDX/EVX-PING/v1\n{address}\n{}", hex::encode(nonce))
 }
 
-async fn probe(fetcher: &dyn EdxFetcher, peer: PeerAddr, address: &str) -> Option<Duration> {
+async fn probe(fetcher: Arc<dyn EdxFetcher>, peer: PeerAddr, address: String) -> Option<Duration> {
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).ok()?;
-    let (bytes, elapsed) = fetcher.evx_ping(peer, address, nonce).await?;
+    let (bytes, elapsed) = fetcher.evx_ping(peer, &address, nonce).await?;
     // Base64 encoding of a recoverable 65-byte xite signature.
     if bytes.len() != 88 {
         return None;
     }
     let signature = std::str::from_utf8(&bytes).ok()?;
-    epix_crypt::verify(&challenge(address, &nonce), address, signature).then_some(elapsed)
+    epix_crypt::verify(&challenge(&address, &nonce), &address, signature).then_some(elapsed)
 }
 
 impl AppState {
@@ -72,7 +72,7 @@ impl AppState {
             let mut budget = responder.reply_budget.lock().ok()?;
             let now = Instant::now();
             let next = budget.unwrap_or(now).max(now);
-            if next.duration_since(now) >= Duration::from_millis(400) {
+            if next.duration_since(now) > Duration::from_millis(7 * 50) {
                 return None;
             }
             *budget = Some(next + Duration::from_millis(50));
@@ -93,14 +93,26 @@ impl AppState {
         if address.len() != 43 || !epix_crypt::is_valid_address(address) {
             return Err("Invalid EpixNet host address".into());
         }
-        tokio::time::timeout(Duration::from_secs(5), self.find_evx_host(address))
+        tokio::time::timeout(Duration::from_secs(5), self.find_evx_host(address, probe))
             .await
             .ok()
             .flatten()
             .ok_or_else(|| "No authenticated reply from EpixNet host".to_string())
     }
 
-    async fn find_evx_host(&self, address: &str) -> Option<Duration> {
+    /// Only race probes. A caller with data to deliver must send it once,
+    /// after the winning peer has authenticated its ownership.
+    pub(super) async fn find_evx_host<T, F>(
+        &self,
+        address: &str,
+        probe: impl Fn(Arc<dyn EdxFetcher>, PeerAddr, String) -> F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = Option<T>>,
+    {
+        if self.offline_by_policy() {
+            return None;
+        }
         let fetcher = self.edx_fetcher.read().await.clone()?;
         let known = self.connectable_peers(address, MAX_PEERS).await;
         let nets = self.dialable_networks().await;
@@ -144,7 +156,7 @@ impl AppState {
         let mut replies = std::pin::pin!(candidates
             .filter(|peer| std::future::ready(seen.insert(peer.clone())))
             .take(MAX_PEERS)
-            .map(|peer| probe(fetcher.as_ref(), peer, address))
+            .map(|peer| probe(fetcher.clone(), peer, address.to_string()))
             .buffer_unordered(4));
         while let Some(reply) = replies.next().await {
             if reply.is_some() {

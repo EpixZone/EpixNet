@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::network::{self, PeerAction, SocketAction};
 use crate::strict;
 use crate::{validate_relative_path, Denied, MAX_FILE, MAX_REQUEST};
 
@@ -30,10 +31,36 @@ pub enum Capability {
     ProgramRead,
     #[serde(rename = "network.ping")]
     NetworkPing,
+    #[serde(rename = "session.binary")]
+    SessionBinary,
+    #[serde(rename = "network.tcp")]
+    NetworkTcp,
+    #[serde(rename = "network.udp")]
+    NetworkUdp,
+    #[serde(rename = "network.http")]
+    NetworkHttp,
+    #[serde(rename = "epix.connect")]
+    EpixConnect,
 }
 
 impl Capability {
-    pub fn all() -> [Capability; 7] {
+    pub fn is_network(self) -> bool {
+        matches!(
+            self,
+            Self::NetworkPing
+                | Self::NetworkTcp
+                | Self::NetworkUdp
+                | Self::NetworkHttp
+                | Self::EpixConnect
+        )
+    }
+    pub fn is_channel(self) -> bool {
+        matches!(self, Self::TerminalIo | Self::SessionBinary)
+    }
+    pub fn is_interactive(self) -> bool {
+        self.is_channel() || self.is_network() || self == Self::ProgramRead
+    }
+    pub fn all() -> [Capability; 12] {
         [
             Capability::WorkspaceRead,
             Capability::WorkspaceWrite,
@@ -42,6 +69,11 @@ impl Capability {
             Capability::TerminalIo,
             Capability::ProgramRead,
             Capability::NetworkPing,
+            Capability::SessionBinary,
+            Capability::NetworkTcp,
+            Capability::NetworkUdp,
+            Capability::NetworkHttp,
+            Capability::EpixConnect,
         ]
     }
 
@@ -54,6 +86,11 @@ impl Capability {
             Capability::TerminalIo => "terminal.io",
             Capability::ProgramRead => "program.read",
             Capability::NetworkPing => "network.ping",
+            Capability::SessionBinary => "session.binary",
+            Capability::NetworkTcp => "network.tcp",
+            Capability::NetworkUdp => "network.udp",
+            Capability::NetworkHttp => "network.http",
+            Capability::EpixConnect => "epix.connect",
         }
     }
 
@@ -80,6 +117,25 @@ pub enum Request {
     ProgramRead { offset: u32 },
     #[serde(rename = "network.ping")]
     NetworkPing { host: String },
+    #[serde(rename = "session.binary")]
+    SessionBinary {
+        #[serde(with = "crate::frames::b64")]
+        output_b64: Vec<u8>,
+        wait_ms: u32,
+    },
+    #[serde(rename = "network.tcp")]
+    NetworkTcp(SocketAction),
+    #[serde(rename = "network.udp")]
+    NetworkUdp(SocketAction),
+    #[serde(rename = "network.http")]
+    NetworkHttp {
+        method: String,
+        url: String,
+        #[serde(with = "crate::frames::b64")]
+        data_b64: Vec<u8>,
+    },
+    #[serde(rename = "epix.connect")]
+    EpixConnect(PeerAction),
 }
 
 impl Request {
@@ -92,6 +148,11 @@ impl Request {
             Request::TerminalIo { .. } => Capability::TerminalIo,
             Request::ProgramRead { .. } => Capability::ProgramRead,
             Request::NetworkPing { .. } => Capability::NetworkPing,
+            Request::SessionBinary { .. } => Capability::SessionBinary,
+            Request::NetworkTcp(_) => Capability::NetworkTcp,
+            Request::NetworkUdp(_) => Capability::NetworkUdp,
+            Request::NetworkHttp { .. } => Capability::NetworkHttp,
+            Request::EpixConnect(_) => Capability::EpixConnect,
         }
     }
 
@@ -109,25 +170,48 @@ impl Request {
             .and_then(strict::Value::as_str)
             .ok_or_else(|| Denied::new("capability denied"))?;
         let capability = Capability::parse(op).ok_or_else(|| Denied::new("capability denied"))?;
-        // Exact field sets. serde's deny_unknown_fields does not cover unit
-        // variants of internally tagged enums, so the shape is checked here.
-        let expected: &[&str] = match capability {
-            Capability::TerminalIo => &["op", "output", "wait_ms"],
-            Capability::ProgramRead => &["op", "offset"],
-            Capability::NetworkPing => &["op", "host"],
-            Capability::WorkspaceRead => &["op", "path"],
-            Capability::WorkspaceWrite => &["op", "path", "text"],
-            Capability::GameScoreGet | Capability::TrackersRefresh => &["op"],
-        };
-        let keys: Vec<&str> = object.keys().map(String::as_str).collect();
-        let mut expected_sorted = expected.to_vec();
-        expected_sorted.sort_unstable();
-        if keys != expected_sorted {
+        // deny_unknown_fields covers all struct and nested action variants.
+        // Internally tagged unit variants need this additional check.
+        if matches!(
+            capability,
+            Capability::GameScoreGet | Capability::TrackersRefresh
+        ) && object.len() != 1
+        {
             return Err(Denied::new("unknown operation or fields"));
         }
         let request: Request =
             strict::parse_typed(raw).map_err(|_| Denied::new("unknown operation or fields"))?;
-        match &request {
+        request.validate()?;
+        Ok(request)
+    }
+
+    fn validate(&self) -> Result<(), Denied> {
+        match self {
+            Request::SessionBinary {
+                output_b64,
+                wait_ms,
+            } => {
+                if output_b64.len() > 3000 || *wait_ms > 250 {
+                    return Err(Denied::new("invalid binary exchange"));
+                }
+            }
+            Request::NetworkTcp(a) if a.valid(network::PAYLOAD) => {}
+            Request::NetworkUdp(a) if a.valid(network::DATAGRAM) => {}
+            Request::EpixConnect(a) if a.valid() => {}
+            Request::NetworkHttp {
+                method,
+                url,
+                data_b64,
+            } if url.len() <= 1024
+                && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+                && data_b64.len() <= network::PAYLOAD
+                && matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") => {}
+            Request::NetworkTcp(_)
+            | Request::NetworkUdp(_)
+            | Request::NetworkHttp { .. }
+            | Request::EpixConnect(_) => {
+                return Err(Denied::new("invalid network request"));
+            }
             Request::WorkspaceRead { path } => {
                 validate_relative_path(path)?;
             }
@@ -159,7 +243,7 @@ impl Request {
             }
             Request::ProgramRead { .. } | Request::GameScoreGet | Request::TrackersRefresh => {}
         }
-        Ok(request)
+        Ok(())
     }
 }
 
@@ -168,6 +252,32 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    Binary {
+        ok: bool,
+        input_b64: String,
+    },
+    Open {
+        ok: bool,
+        handle: u32,
+    },
+    Received {
+        ok: bool,
+        data_b64: String,
+        bytes: usize,
+        eof: bool,
+    },
+    Http {
+        ok: bool,
+        status: u16,
+        data_b64: String,
+        truncated: bool,
+    },
+    Message {
+        ok: bool,
+        id: u32,
+        address: String,
+        data_b64: String,
+    },
     Terminal {
         ok: bool,
         input: String,
@@ -212,7 +322,12 @@ impl Response {
 
     pub fn is_ok(&self) -> bool {
         match self {
-            Response::Terminal { ok, .. }
+            Response::Binary { ok, .. }
+            | Response::Open { ok, .. }
+            | Response::Received { ok, .. }
+            | Response::Http { ok, .. }
+            | Response::Message { ok, .. }
+            | Response::Terminal { ok, .. }
             | Response::Pong { ok, .. }
             | Response::Read { ok, .. }
             | Response::Write { ok, .. }

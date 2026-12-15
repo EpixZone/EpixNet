@@ -425,7 +425,8 @@ impl Inspection {
         self.live_grant(now).is_some_and(|(grant, _)| {
             grant.runtime_profiles.contains(RUNTIME_PROFILE)
                 && self.requested_capabilities().iter().all(|capability| {
-                    *capability == Capability::TrackersRefresh || grant.capabilities.contains(capability)
+                    *capability == Capability::TrackersRefresh || (grant.capabilities.contains(capability)
+                        && (!capability.is_network() || grant.network_digest.as_ref() == Some(&self.digest)))
                 })
         })
     }
@@ -1141,18 +1142,18 @@ impl EvxService {
                 }
             }
         }
-        // Interactive I/O and direct pings must never become background
+        // Interactive I/O and network calls must never become background
         // effects. A terminal cannot also request file helpers.
         for (id, program) in &declaration.programs {
             let caps = &program.capabilities;
-            if !caps.iter().any(|cap| matches!(cap, Capability::TerminalIo | Capability::ProgramRead | Capability::NetworkPing)) {
+            if !caps.iter().any(|cap| cap.is_interactive()) {
                 continue;
             }
             let reason = if cfg!(mobile_evx) {
                 Some("interactive EVX requires a desktop worker")
-            } else if !caps.contains(&Capability::TerminalIo) || !program.allow_run_once
+            } else if caps.iter().filter(|cap| cap.is_channel()).count() != 1 || !program.allow_run_once
                 || declaration.jobs.values().any(|job| &job.program == id)
-                || caps.iter().any(|cap| !matches!(cap, Capability::TerminalIo | Capability::ProgramRead | Capability::NetworkPing)) {
+                || caps.iter().any(|cap| !cap.is_interactive()) {
                 Some("interactive capabilities require a foreground terminal program")
             } else {
                 None
@@ -1502,6 +1503,7 @@ impl EvxService {
                     xite: xite.to_string(),
                     tracker_signer,
                     tracker_urls,
+                    network_digest: capabilities.iter().any(|cap| cap.is_network()).then(|| inspection.digest.clone()),
                     publisher: xite.to_string(),
                     enabled: true,
                     capabilities,
@@ -2007,7 +2009,7 @@ impl EvxService {
         let declared = usable_program(&inspection, program)?.clone();
         #[cfg(not(mobile_evx))]
         {
-            if declared.capabilities.contains(&Capability::TerminalIo) != terminal.is_some() {
+            if declared.capabilities.iter().any(|cap| cap.is_channel()) != terminal.is_some() {
                 return Err("open this program from the xite's terminal".into());
             }
             if let Some(session) = &terminal {
@@ -2083,6 +2085,10 @@ impl EvxService {
                     if !grant.tracker_urls.as_ref().is_some_and(|approved| requested.is_subset(approved)) {
                         return Err("Tracker feed URLs need fresh consent".into());
                     }
+                }
+                if declared.capabilities.iter().any(|cap| cap.is_network())
+                    && grant.network_digest.as_ref() != Some(&inspection.digest) {
+                    return Err("Network destinations need fresh consent".into());
                 }
                 if !declared.capabilities.is_subset(&grant.capabilities) {
                     return Err(format!("program {program} asks for capabilities beyond the grant"));
@@ -2930,6 +2936,7 @@ mod tests {
         let grant = XiteGrant {
             xite: xite.into(),
             tracker_signer: None,
+            network_digest: None,
             tracker_urls: None,
             publisher: xite.into(),
             enabled: true,

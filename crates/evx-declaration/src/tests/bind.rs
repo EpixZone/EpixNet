@@ -252,6 +252,7 @@ fn hand_built(entry: &str, dependencies: &[&str]) -> Declaration {
         dependencies: dependencies.iter().map(ToString::to_string).collect(),
         allow_run_once: false,
         capabilities: BTreeSet::new(),
+        destinations: BTreeMap::new(),
         limits: Limits::default(),
     };
     Declaration {

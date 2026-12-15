@@ -833,12 +833,7 @@ impl<'a> Loop<'a> {
                     Ok(request) => request,
                     Err(_) => return self.reply(Response::error("request or capability denied")),
                 };
-                if matches!(
-                    decoded,
-                    Request::TerminalIo { .. }
-                        | Request::ProgramRead { .. }
-                        | Request::NetworkPing { .. }
-                ) {
+                if decoded.capability().is_interactive() {
                     let Some(handler) = &self.options.interactive else {
                         return self.reply(Response::error("terminal unavailable"));
                     };

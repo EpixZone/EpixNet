@@ -2326,7 +2326,7 @@ if (window.getComputedStyle(document.body).transform) {
           var xite;
           xite = _this.xite_info.address;
           return _this.ws.cmd("evxInspect", {"xite": xite}, function (payload) {
-            var choices, digest, enable, once, onceTracker, shown, tracker, terminal, openTerminal;
+            var choices, digest, enable, once, onceTracker, shown, tracker, session, openSession;
             if (!payload || typeof payload !== "object" || typeof payload.declaration_digest !== "string" || !payload.declaration_digest) {
               // Without the digest nothing can be granted at all, so there
               // is no dialog to show: the page learns why and that is all.
@@ -2334,32 +2334,41 @@ if (window.getComputedStyle(document.body).transform) {
               return answer({"error": payload && typeof payload.error === "string" ? payload.error : "EVX inspection returned no declaration digest"});
             }
             digest = payload.declaration_digest;
+            var programs = _this.evxDeclaration(payload).programs || {};
+            // Enable covers all usable programs, including ones the page
+            // didn't select. Never ask for a grant with an undisclosed scope.
+            for (var entry of Object.values(programs)) {
+              var consent = _this.evxSessionConsent(entry);
+              if (consent && consent.error) return answer({error: consent.error});
+            }
             tracker = _this.evxTrackerConsent(payload);
             enable = !tracker || tracker.canEnable;
             once = program !== null && _this.evxRunnableOnce(payload, program);
             if (once) {
-              var caps = _this.evxDeclaration(payload).programs[program].capabilities;
-              terminal = !chromeReply && Array.isArray(caps) && caps.indexOf("terminal.io") !== -1;
+              var caps = programs[program].capabilities;
+              session = !chromeReply && _this.evxSessionConsent(programs[program]);
               onceTracker = Array.isArray(caps) && caps.indexOf("trackers.refresh") !== -1;
               once = !onceTracker || (tracker && tracker.ready);
             }
             // Capture what this prompt shows before the decision. A subsequent
             // inspection or page message cannot substitute another destination.
             shown = _this.evxShown(payload, tracker);
-            openTerminal = function (mode, token) {
+            openSession = function (mode, token) {
               var start = {xite: xite, program: program, terminal_digest: digest};
               if (token) start.token = token;
               return _this.ws.cmd("evxRunOnce", start, function (result) {
                 if (!result || !result.terminal) {
-                  return answer({granted: true, mode: mode, error: (result && result.error) || "EVX terminal unavailable"});
+                  return answer({granted: true, mode: mode, error: (result && result.error) || "EVX session unavailable"});
                 }
-                return answer({granted: true, mode: mode, terminal: result.terminal, wall_seconds: result.wall_seconds});
+                var reply = {granted: true, mode: mode, terminal: result.terminal, wall_seconds: result.wall_seconds};
+                if (result.binary === true) reply.binary = true;
+                return answer(reply);
               });
             };
-            // Reopening a terminal still needs a trusted click. Reuse a
+            // Reopening a session still needs a trusted click. Reuse a
             // covering grant without writing over the operator's limits.
             var grant = payload.grant;
-            var saved = terminal && !tracker &&
+            var saved = session && !tracker &&
               payload.integrity === "verified" &&
               grant && grant.enabled === true && grant.expired === false &&
               grant.allow_run_once === true && grant.covers_declaration === true && grant.limits &&
@@ -2369,11 +2378,11 @@ if (window.getComputedStyle(document.body).transform) {
               return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker, grant.limits), actions, function (choice) {
                 if (settled || chosen) return false;
                 chosen = true;
-                if (choice === "start") return openTerminal("enable");
+                if (choice === "start") return openSession("enable");
                 return answer({"granted": false});
               });
             }
-            choices = enable ? [{"caption": terminal ? "Enable and start" : "Enable EVX for this xite", "value": "enable"}] : [];
+            choices = enable ? [{"caption": session ? "Enable and start" : "Enable EVX for this xite", "value": "enable"}] : [];
             if (once) {
               // Allow once is offered only when it could do something: a
               // named program that is usable and declared run-once. A button
@@ -2393,7 +2402,7 @@ if (window.getComputedStyle(document.body).transform) {
               chosen = true;
               if (choice === "enable" && enable) {
                 return _this.ws.cmd("evxGrant", {"xite": xite, "declaration_digest": digest, "mode": "enable", "shown": shown}, function (res) {
-                  if (terminal && res && res.granted === true) return openTerminal("enable");
+                  if (session && res && res.granted === true) return openSession("enable");
                   return answer(_this.evxGrantOutcome(res, "enable"));
                 });
               } else if (choice === "once" && once) {
@@ -2412,7 +2421,7 @@ if (window.getComputedStyle(document.body).transform) {
                   }
                   // The token is consumed here and never shown to the page:
                   // the page asked for a run, not for a credential.
-                  if (terminal) return openTerminal("once", res.token);
+                  if (session) return openSession("once", res.token);
                   return _this.ws.cmd("evxRunOnce", {"xite": xite, "program": program, "token": res.token}, function (result) {
                     if (result && typeof result === "object" && result.error !== void 0 && result.error !== null) {
                       // The grant happened; the run did not. Say both, so
@@ -2523,6 +2532,69 @@ if (window.getComputedStyle(document.body).transform) {
       return decl && typeof decl === "object" ? decl : {};
     };
 
+    // Only the node's inspected program can name a mode and destinations.
+    // The original network.ping capability implicitly allowed all echo targets.
+    Wrapper.prototype.evxSessionConsent = function (entry) {
+      if (!entry || entry.usable !== true || !Array.isArray(entry.capabilities)) return null;
+      var caps = entry.capabilities;
+      var binary = caps.includes("session.binary"), text = caps.includes("terminal.io");
+      var scopes = [], destinations = entry.destinations || {};
+      for (var api of ["network.ping", "network.tcp", "network.udp", "network.http", "epix.connect"]) {
+        if (!caps.includes(api)) continue;
+        var targets = destinations[api];
+        if (api === "network.ping" && targets === undefined) targets = ["*"];
+        if (!Array.isArray(targets) || !targets.length || targets.length > 16 ||
+            (targets.includes("*") && targets.length !== 1) || !targets.every(function (target) {
+          return typeof target === "string" && /^[!-~]+$/.test(target);
+        })) {
+          return {error: "Cannot verify EVX network destinations. Inspect the signed declaration again."};
+        }
+        scopes.push({api:api, targets:targets});
+      }
+      if (!text && !binary && !scopes.length) return null;
+      if (text === binary) return {error: "An interactive EVX program must use either text or binary input and output."};
+      return {binary:binary, scopes:scopes};
+    };
+
+    // Render each program's complete destinations as inert, selectable text.
+    // Unlike descriptive fields, destinations must never be shortened.
+    Wrapper.prototype.evxSessionHtml = function (session) {
+      if (!session) return "";
+      if (session.error) return "<b>Session permissions unavailable</b>";
+      var html = "<span class='evx-session-consent'>";
+      html += session.binary
+        ? "The xite can send and receive binary data through its own controls."
+        : "The xite can read and send terminal text through its own controls.";
+      html += " Keep passwords and private keys out of this session.";
+      var labels = {"network.ping":"ping", "network.tcp":"TCP", "network.udp":"UDP",
+        "network.http":"HTTP and HTTPS", "epix.connect":"EpixNet peer messages"};
+      var internet = false;
+      for (var scope of session.scopes) {
+        var wildcard = scope.targets.includes("*");
+        html += "<span class='evx-session-scope'><b>" +
+          (wildcard ? "Wildcard network access (*) for " : "Destinations for ") + labels[scope.api] + "</b>";
+        for (var target of scope.targets) {
+          if (target === "*") continue;
+          var escaped = target.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          html += "<code class='evx-session-target' dir='ltr'>" + escaped + "</code>";
+        }
+        if (scope.api === "network.ping") {
+          html += wildcard ? "<br>The program can ping public Internet hosts and EpixNet addresses. " : "<br>";
+          html += "Direct DNS and ICMP can reveal your IP address. While running, an owned xite can sign EpixNet ping replies with its key.";
+        } else if (scope.api === "epix.connect") {
+          html += "<br>Both sides can send requests and replies. Peers learn this xite’s address. Discovery may use trackers and the DHT.";
+        } else {
+          internet = true;
+        }
+        html += "</span>";
+      }
+      if (internet) {
+        html += "<span class='evx-session-scope'>These connections can send data to public Internet hosts and reveal your IP address. Local addresses are blocked. They share a limit of 4 open sockets, 32 connections and 1 MiB per session.</span>";
+      }
+      if (session.scopes.length) html += "<small>Changes to the signed EVX declaration, including destinations, require new network approval.</small>";
+      return html + "</span>";
+    };
+
     // Only an inspected, signed configuration can name download destinations.
     // Keep the exact normalized strings and fallback order the node returned.
     Wrapper.prototype.evxTrackerConsent = function (payload) {
@@ -2614,8 +2686,8 @@ if (window.getComputedStyle(document.body).transform) {
     // re-enables <br>, <b>, <u>, <i> and <small>), so a publisher-chosen
     // string in an id, a path, a limit key, a schedule value or an
     // unsupported reason is shown as literal text and never rendered, and
-    // cannot restyle or hide the chrome's own lines. Each rendered string
-    // is capped at 200 characters. Lists what the user is deciding on: the
+    // cannot restyle or hide the chrome's own lines. Descriptive fields
+    // are capped at 200 characters. Destinations stay intact. Lists the
     // xite and its publisher, each program with its entry hash prefix,
     // capabilities and limits, the declared triggers, what this node cannot
     // honour, and that enabling also covers the publisher's authenticated
@@ -2689,37 +2761,29 @@ if (window.getComputedStyle(document.body).transform) {
         }
         return "on a " + esc(value && typeof value === "object" ? value.type : value) + " schedule";
       };
-      var requested = payload.requested && payload.requested.capabilities;
       decl = this.evxDeclaration(payload);
       // Starting with saved permissions runs only the selected program.
       // New grants for multiple programs still disclose the full declaration.
-      var terminalNotice = "The xite can read and send terminal text through its own controls. Keep passwords and private keys out of this session.";
-      var names = ids(decl.programs), selected = names.length === 1 && decl.programs[names[0]];
-      if (savedLimits || (selected && selected.usable && Array.isArray(requested) && requested.includes("terminal.io") &&
+      var names = ids(decl.programs), selectedId = savedLimits ? program : names.length === 1 && names[0];
+      var selected = selectedId && decl.programs[selectedId];
+      var session = this.evxSessionConsent(selected);
+      if (savedLimits || (session &&
           !ids(decl.jobs).length && !(decl.unsupported || []).length && !tracker &&
           payload.effective && payload.effective.limits && !payload.effective.allow_background)) {
         var budget = savedLimits || payload.effective.limits;
-        if (savedLimits) {
-          selected = decl.programs[program];
-          requested = selected.capabilities;
-          body = "<b>Start an interactive session with your saved EVX permissions?</b>";
-        } else {
-          body = "<b>Allow an interactive EVX session?</b>";
-        }
-        body += "<br>" + terminalNotice;
-        if (requested.includes("network.ping")) {
-          body += "<br><br><b>Wildcard network access (*) for ping</b><br>Direct DNS and ICMP can reach public hosts and reveal your IP address. The guest can ping EpixNet hosts. While running, an owned clone can sign replies with its xite key.";
-        }
-        body += "<br><br><b>Session limits</b><br>" + esc(budget.wall_seconds) + " s of run time, " +
+        body = savedLimits ? "<b>Start an interactive session with your saved EVX permissions?</b>" :
+          "<b>Allow an interactive EVX session?</b>";
+        body += "<br><b>" + esc(selectedId) + "</b> &middot; " + esc(payload.integrity) + " &middot; " +
+          esc(selected.runtime_profile) + this.evxSessionHtml(session);
+        body += "<b>Session limits</b><br>" + esc(budget.wall_seconds) + " s of run time, " +
           esc(budget.process_cpu_seconds) + " s of CPU time<br>" +
           esc(budget.memory_bytes / 1048576) + " MiB Wasm memory, " +
           esc(budget.process_rss_bytes / 1048576) + " MiB process memory<br>" +
           "<small>" + esc(budget.host_calls) + " host calls, up to " + esc(budget.host_call_seconds) +
           " s each. Fuel limit " + esc(budget.fuel) + ". No workspace storage.</small>";
-        body += "<br><br><b>" + esc(savedLimits ? program : names[0]) + "</b> &middot; " + esc(payload.integrity) + " &middot; " +
-          esc(selected.runtime_profile) + "<br><small>Publisher " + esc(payload.publisher) +
+        body += "<br><small>Publisher " + esc(payload.publisher) +
           "<br>" + file(selected.files && selected.files.entry || selected.entry) + "<br>" +
-          list(requested, ", ") + "</small>";
+          list(selected.capabilities, ", ") + "</small>";
         body += "<details><summary>Signed files and declaration</summary><small>";
         if (payload.publisher !== payload.xite) body += "Xite " + esc(payload.xite) + "<br>";
         body += "Declaration " + esc(String(payload.declaration_digest).slice(0, 16)) + "…";
@@ -2728,16 +2792,10 @@ if (window.getComputedStyle(document.body).transform) {
           for (var dep of dependencies) body += "<br>" + file(dep);
         }
         body += "</small></details>";
-        if (!savedLimits) body += "<br><small>Enable saves these permissions for signed updates from this publisher. Allow once applies to this session only.</small>";
+        if (!savedLimits) body += "<br><small>Enable saves these permissions for this publisher." + (once ? " Allow once applies to this session only." : "") + "</small>";
         return body;
       }
       body = "This xite asks to run EVX programs on this node.";
-      if (Array.isArray(requested) && requested.includes("terminal.io")) {
-        body += "<br><br><b>Interactive text input and output</b><br>" + terminalNotice;
-      }
-      if (Array.isArray(requested) && requested.includes("network.ping")) {
-        body += "<br><br><b>Wildcard network access (*) for ping</b><br>The guest can ping any public host through direct DNS and ICMP. This reveals your IP address. It can also ping EpixNet hosts. While running, an owned clone can sign replies with its xite key.";
-      }
       if (payload.host && payload.host.mobile_interpreter === true) {
         body += "<br><br><b>Mobile execution</b><br>Only allow publishers you trust. Programs run in a bounded Wasm interpreter inside this app. A flaw in the interpreter could expose your node or wallet. Memory limits apply to the guest, not the entire app.";
         if (payload.effective && payload.effective.allow_background === true) {
@@ -2784,6 +2842,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       decl = this.evxDeclaration(payload);
       body += "<br><br><b>Programs</b>";
+      var hasNetworkSession = false;
       lines = ids(decl.programs);
       if (!lines.length) {
         body += "<br>&bull; none declared";
@@ -2809,6 +2868,9 @@ if (window.getComputedStyle(document.body).transform) {
         body += "<br><small>capabilities: " + (Array.isArray(entry.capabilities) && entry.capabilities.length ? list(entry.capabilities, ", ") : "none");
         body += " &middot; limits: " + limits(entry.limits);
         body += " &middot; run once: " + (entry.allow_run_once === true ? "allowed" : "not allowed") + "</small>";
+        var interactive = this.evxSessionConsent(entry);
+        if (interactive && interactive.scopes && interactive.scopes.length) hasNetworkSession = true;
+        body += this.evxSessionHtml(interactive);
       }
       body += "<br><br><b>Triggers</b>";
       background = [];
@@ -2865,7 +2927,11 @@ if (window.getComputedStyle(document.body).transform) {
           body += "<br><br>This xite also declares scheduled jobs. Enabling lets them run in the background on this node, even when no page of this xite is open.";
         }
       }
-      body += "<br><br><small>Enabling also covers authenticated updates to this xite from the same publisher within these capabilities and limits, without another prompt. Nothing beyond them runs until you are asked again.</small>";
+      if (hasNetworkSession) {
+        body += "<br><br><small>Enable saves the listed permissions for this publisher.</small>";
+      } else {
+        body += "<br><br><small>Enabling also covers authenticated updates to this xite from the same publisher within these capabilities and limits, without another prompt. Nothing beyond them runs until you are asked again.</small>";
+      }
       if (program !== null) {
         if (once) {
           body += "<br><small>Allow once runs <b>" + esc(program) + "</b> one time now and grants nothing further.</small>";
@@ -2998,7 +3064,7 @@ if (window.getComputedStyle(document.body).transform) {
         return settle(null);
       });
       if (safe) {
-        if (elem[0] && elem[0].querySelector(".evx-feed-consent")) {
+        if (elem[0] && elem[0].querySelector(".evx-feed-consent, .evx-session-consent")) {
           // Keep Deny as the keyboard default while opening a long list at
           // its beginning, where the operator can read each destination.
           safe[0].focus({preventScroll:true});

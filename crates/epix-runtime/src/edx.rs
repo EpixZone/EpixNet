@@ -35,6 +35,8 @@ use epix_ui::AppState;
 
 mod incoming_session;
 #[cfg(test)]
+mod evx_connect_tests;
+#[cfg(test)]
 mod evx_ping_tests;
 #[cfg(test)]
 mod peer_fallback_tests;
@@ -82,6 +84,7 @@ fn req_kind(req: &Req) -> &'static str {
         Req::GetBitfield { .. } => "GetBitfield",
         Req::HasXite { .. } => "HasXite",
         Req::EvxPing { .. } => "EvxPing",
+        Req::EvxConnect(_) => "EvxConnect",
         Req::HasShards { .. } => "HasShards",
         Req::HaveRanges { .. } => "HaveRanges",
         Req::Update { .. } => "Update",
@@ -1117,6 +1120,10 @@ impl InboundEdxSource for LiveUpdateSource {
 
 #[async_trait::async_trait]
 impl SignedProvider for AppStateProvider {
+    async fn evx_connect(&self, packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
+        self.state.answer_evx_connect(packet).await
+    }
+
     async fn evx_ping(&self, xite: &str, nonce: [u8; 32]) -> Option<Vec<u8>> {
         self.state.answer_evx_ping(xite, nonce).await
     }
@@ -1489,7 +1496,7 @@ fn serve_ctx(
     // This runtime verifies and durably unions bounded merge deltas before it
     // acknowledges an Update. Publishers use the bit to distinguish that
     // guarantee from an older peer that decodes `inline` but ignores it.
-    ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING;
+    ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING | caps::EVX_CONNECT;
     ctx
 }
 
@@ -2583,7 +2590,7 @@ impl RuntimeEdxFetcher {
         if let Some(choker) = &self.choker {
             ctx = ctx.with_choker(choker.clone());
         }
-        ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING;
+        ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING | caps::EVX_CONNECT;
         let ctx = Arc::new(ctx);
         // An overlay dial is a circuit build (and, for an onion peer, a
         // descriptor fetch and a rendezvous), so the number in flight at once
@@ -5613,6 +5620,18 @@ async fn send_update_request(
 
 #[async_trait::async_trait]
 impl EdxFetcher for RuntimeEdxFetcher {
+    async fn evx_exchange(&self, peer: PeerAddr, packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
+        let (conn, identity, reg, _activity) = self.link(&peer).await.ok()?;
+        if !caps::supports(identity.caps, caps::EVX_CONNECT) {
+            return None;
+        }
+        reg.note_cmd_sent("EvxConnect", None);
+        match conn.request(Req::EvxConnect(packet)).await.ok()? {
+            epix_edx::msg::Resp::Payload { bytes } => Some(bytes),
+            _ => None,
+        }
+    }
+
     async fn evx_ping(
         &self,
         peer: PeerAddr,

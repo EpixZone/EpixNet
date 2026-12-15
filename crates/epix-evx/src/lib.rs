@@ -186,6 +186,17 @@ impl Plugin for EvxPlugin {
         #[cfg(not(mobile_evx))]
         {
             let reader = Arc::downgrade(&service);
+            let delivery = reader.clone();
+            let check = reader.clone();
+            state.set_evx_connect_responder(
+                move |target, source| check.upgrade().is_some_and(|service| {
+                    service.terminals.accepts_peer(target, source)
+                }),
+                move |target, source, data| {
+                    let service = delivery.upgrade();
+                    async move { service?.terminals.deliver(&target, source, data).await }
+                },
+            );
             state.set_evx_ping_responder(move |address| {
                 reader.upgrade().is_some_and(|service| service.terminals.can_answer(address))
             });

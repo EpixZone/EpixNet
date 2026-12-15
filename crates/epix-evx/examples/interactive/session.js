@@ -1,7 +1,8 @@
 "use strict";
 
 // Copy this file into a Xite. Pass its promise-based wrapper command
-// function, the signed program name, and a callback for UTF-8 output.
+// function, the signed program name, and an output callback. terminal.io
+// exchanges strings. session.binary exchanges Uint8Array chunks.
 async function openEvxSession(command, program, onOutput) {
   const reply = await command("evxRequest", { program });
   if (reply?.error) throw new Error(reply.error);
@@ -9,30 +10,59 @@ async function openEvxSession(command, program, onOutput) {
   if (!reply.terminal) throw new Error("The node did not open an interactive session.");
 
   const terminal = reply.terminal;
+  const binary = reply.binary === true;
+  const bytes = binary ? new Uint8Array(8192) : null;
+  let length = 0;
   let pending = "";
   let closing = false;
   const encoder = new TextEncoder();
 
-  function write(text) {
+  function write(value) {
     if (closing) throw new Error("Session closed");
-    if (typeof text !== "string") throw new TypeError("Expected text");
-    if (encoder.encode(pending + text).length > 8192) throw new Error("Input queue full");
-    pending += text;
+    if (binary) {
+      if (!(value instanceof Uint8Array)) throw new TypeError("Expected Uint8Array");
+      if (value.length > bytes.length - length) throw new Error("Input queue full");
+      bytes.set(value, length);
+      length += value.length;
+      return;
+    }
+    if (typeof value !== "string") throw new TypeError("Expected text");
+    if (value.length > 8192 || encoder.encode(pending + value).length > 8192) throw new Error("Input queue full");
+    pending += value;
+  }
+
+  function takeInput() {
+    if (binary) {
+      const n = Math.min(1024, length);
+      const encoded = btoa(String.fromCharCode(...bytes.subarray(0, n)));
+      bytes.copyWithin(0, n, length);
+      length -= n;
+      return { input_b64: encoded };
+    }
+    // At most 1,024 UTF-8 bytes, without splitting a code point.
+    const input = Array.from(pending).slice(0, 256).join("");
+    pending = pending.slice(input.length);
+    return { input };
+  }
+
+  function receive(part) {
+    if (part.error) throw new Error(part.error);
+    if (binary) {
+      if (part.output_b64) onOutput(Uint8Array.from(atob(part.output_b64), c => c.charCodeAt(0)));
+    } else if (part.output) {
+      onOutput(part.output);
+    }
   }
 
   async function exchange() {
     try {
       while (!closing) {
-        // At most 1,024 UTF-8 bytes, without splitting a code point.
-        const input = Array.from(pending).slice(0, 256).join("");
-        pending = pending.slice(input.length);
-        const part = await command("evxTerminal", { terminal, input });
-        if (part.error) throw new Error(part.error);
-        if (part.output) onOutput(part.output);
+        const part = await command("evxTerminal", { terminal, ...takeInput() });
+        receive(part);
         if (part.done) return part.message;
       }
       const end = await command("evxTerminal", { terminal, stop: true });
-      if (end.error) throw new Error(end.error);
+      receive(end);
       return end.message;
     } catch (error) {
       // A failed exchange can have consumed its input. Never replay it.
@@ -40,6 +70,7 @@ async function openEvxSession(command, program, onOutput) {
       throw error;
     } finally {
       pending = "";
+      bytes?.fill(0);
       closing = true;
     }
   }
@@ -48,6 +79,7 @@ async function openEvxSession(command, program, onOutput) {
   return {
     write,
     finished,
+    binary,
     wallSeconds: reply.wall_seconds,
     stop() {
       closing = true;
