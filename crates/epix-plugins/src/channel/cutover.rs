@@ -116,8 +116,17 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
         // holds the sessions that could still open its records.
         if let Some(private) = &private {
             let parked = private.join("channels").join("old-pool");
-            for dir in &pool_dirs {
-                park_dir(dir.clone(), parked.join("directory")).await?;
+            for (i, dir) in pool_dirs.iter().enumerate() {
+                // The historical pool is always first. Give any other
+                // declared folders their own stable destination on retries.
+                let target = if i == 0 {
+                    parked.join("directory")
+                } else {
+                    use sha2::{Digest, Sha256};
+                    let key = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+                    parked.join(format!("directory-{}", hex::encode(key)))
+                };
+                park_dir(dir.clone(), target).await?;
             }
         }
         ms.identity_db
@@ -240,12 +249,22 @@ async fn park_dir(from: PathBuf, to: PathBuf) -> Result<(), String> {
         match std::fs::rename(&from, &to) {
             Ok(()) => Ok(()),
             // Another filesystem: copy, then let the caller remove the source.
-            Err(_) => copy_dir(&from, &to),
+            Err(_) => copy_pool_into_place(&from, &to),
         }
     })
     .await
     .map_err(|e| format!("parking the old pool failed: {e}"))?
     .map_err(|e| format!("could not park the old pool: {e}"))
+}
+
+/// A retry treats the presence of `to` as proof that it can remove the
+/// source. Publish the destination only after every file has been copied.
+fn copy_pool_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
+    let parent = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let copy = staging.path().join("pool");
+    copy_dir(from, &copy)?;
+    std::fs::rename(copy, to)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -302,6 +321,23 @@ pub(super) async fn remove_weeks_before_the_pool(state: &Arc<AppState>, ms: &Cha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_copy_cannot_look_like_a_parked_pool_on_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let parked = root.path().join("directory");
+        // read_dir fails after the destination directory has been created.
+        std::fs::write(&source, b"not a directory").unwrap();
+        assert!(copy_pool_into_place(&source, &parked).is_err());
+        assert!(!parked.exists());
+        std::fs::remove_file(&source).unwrap();
+        std::fs::create_dir_all(source.join("w1")).unwrap();
+        std::fs::write(source.join("w1/00.json"), b"old shard").unwrap();
+        copy_pool_into_place(&source, &parked).unwrap();
+        assert_eq!(std::fs::read(parked.join("w1/00.json")).unwrap(), b"old shard");
+        assert!(source.join("w1/00.json").exists());
+    }
 
     #[test]
     fn what_the_cutover_kept_goes_after_thirty_days_and_not_before() {
