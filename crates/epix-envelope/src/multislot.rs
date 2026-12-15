@@ -20,11 +20,13 @@
 //!   no random tail: the size class (one of the pool's buckets) is all that
 //!   shows.
 //!
-//! The 114 bytes of a slot's payload:
+//! An established control uses version 2, kind 2, a one-byte reply budget,
+//! the 32-byte hash of a cover body and zero padding. It never carries mail.
+//! The 114 used bytes of a mail slot follow this layout.
 //!
 //! | Bytes | Contents |
 //! |---|---|
-//! | 0 | version, 1 |
+//! | 0 | version, 2 |
 //! | 1 | kind: 0 a message, 1 a copy of this identity's own sent mail for a sibling device |
 //! | 2 to 33 | `K_msg` |
 //! | 34 to 65 | BLAKE3 of `body_ct` |
@@ -58,7 +60,8 @@ pub const BODY_OVERHEAD: usize = FIXED_LEN + 4 + BODY_AEAD_TAG;
 
 const _: () = assert!(FIXED_LEN == 15_360 && BODY_OVERHEAD == 15_380);
 
-const PAYLOAD_V: u8 = 1;
+const PAYLOAD_V: u8 = 2;
+const KIND_CONTROL: u8 = 2;
 const KIND_MESSAGE: u8 = 0;
 const KIND_SENT_COPY: u8 = 1;
 /// Bytes of a slot payload that carry something. The rest is zero.
@@ -495,8 +498,8 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
         };
         let existing =
             store.sending_session(req.identity_id, &session_conv, &peer_ik, &dest.incarnation)?;
-        let (session_id, session_blob, recv_tags, facts) = match existing {
-            Some(sid) => (Some(sid), store.session_ratchet(sid)?, Vec::new(), None),
+        let (session_id, session_blob, facts) = match existing {
+            Some(sid) => (Some(sid), store.session_ratchet(sid)?, None),
             None => {
                 if !dest.may_open {
                     return Err(Error::Protocol(
@@ -516,12 +519,7 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
                 let facts = engine
                     .session_facts(&begun.session)
                     .map_err(crate::indexer::eng_err)?;
-                (
-                    None,
-                    begun.session,
-                    crate::indexer::to_tag_vecs(&begun.recv_tags),
-                    Some(facts),
-                )
+                (None, begun.session, Some(facts))
             }
         };
         let payload = sent_copy.unwrap_or(&message_payload);
@@ -548,7 +546,7 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
             ratchet_before: session_id.map(|_| session_blob),
             ratchet_after: sealed.session_after,
             established_ms: req.now_ms,
-            recv_tags,
+            recv_tags: crate::indexer::to_tag_vecs(&sealed.recv_tags),
             facts,
             first_contact: sealed.first_contact,
             opener_exp: sealed.first_contact.then_some(info.exp),
@@ -557,6 +555,140 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
         slots.push(sealed.slot);
     }
 
+    let sent = req.record_own.then(|| crate::store::OutboundMessage {
+        source_id: req.mail_origin.map(|origin| origin.source_id.clone()),
+        identity_id: req.identity_id,
+        conv_id: conv_hex,
+        peer_xid: None,
+        members: req.members.to_vec(),
+        sender_xid: req.my_xid.to_string(),
+        subject: req.subject.to_string(),
+        body: req.body.to_string(),
+        sent_ms,
+    });
+    finish_record(
+        rule,
+        req.now_ms,
+        req.next_attempt_ms,
+        req.rln_prover,
+        RecordParts {
+            tags,
+            slots,
+            sessions,
+            body_ct,
+            bucket,
+            sent,
+        },
+    )
+}
+
+/// Automatic replies cannot reserve RLN units or bid above the ordinary
+/// 20-bit, 20 KiB budget, even when prepared outside the Mail worker.
+pub fn control_bucket(rule: &PoolRule) -> Option<usize> {
+    if !rule.is_class_2() || !rule.is_bound() || rule.rln_required || rule.pow_bits > 20 {
+        return None;
+    }
+    bucket_for(0, &rule.pad_buckets).filter(|&size| size <= 20_480)
+}
+
+fn control_payload(remaining: u8, body: &[u8]) -> Result<[u8; SLOT_PAYLOAD]> {
+    if !(1..=crate::MAX_CONTROL_HOPS).contains(&remaining) {
+        return Err(Error::Protocol("invalid ratchet reply budget".into()));
+    }
+    let mut payload = [0u8; SLOT_PAYLOAD];
+    payload[..3].copy_from_slice(&[PAYLOAD_V, KIND_CONTROL, remaining - 1]);
+    payload[3..35].copy_from_slice(blake3::hash(body).as_bytes());
+    Ok(payload)
+}
+
+/// Send one authenticated control on an established leg, including the
+/// reverse direction of a sibling leg. The body is cover bytes. Its digest
+/// inside the slot prevents moving this slot to a different body.
+pub fn prepare_control<E: Engine + ?Sized>(
+    engine: &E,
+    session: &crate::SessionMatch,
+    remaining: u8,
+    rule: &PoolRule,
+    now_ms: i64,
+    next_attempt_ms: i64,
+    rln_prover: Option<&RlnProver<'_>>,
+) -> Result<PreparedSend> {
+    let bucket = control_bucket(rule)
+        .ok_or_else(|| Error::Protocol("pool outside ratchet control budget".into()))?;
+    let body_ct = rand_bytes(bucket - FIXED_LEN);
+    let payload = control_payload(remaining, &body_ct)?;
+    let sealed = engine
+        .seal_slot(&session.ratchet, &payload)
+        .map_err(crate::indexer::eng_err)?;
+    if sealed.first_contact || sealed.slot.len() != SLOT_LEN {
+        return Err(Error::Protocol(
+            "ratchet control requires an established session".into(),
+        ));
+    }
+    let change = crate::store::OutboundSession {
+        session_id: Some(session.session_id),
+        identity_id: session.identity_id,
+        conv_id: session.conv_id.clone(),
+        peer_xid: session.peer_xid.clone(),
+        peer_ik: session.peer_ik.clone(),
+        peer_auth: session.peer_auth.clone(),
+        sent_copy: false,
+        ratchet_before: Some(session.ratchet.clone()),
+        ratchet_after: sealed.session_after,
+        established_ms: now_ms,
+        recv_tags: crate::indexer::to_tag_vecs(&sealed.recv_tags),
+        facts: None,
+        first_contact: false,
+        opener_exp: None,
+    };
+    finish_record(
+        rule,
+        now_ms,
+        next_attempt_ms,
+        rln_prover,
+        RecordParts {
+            tags: vec![sealed.tag],
+            slots: vec![sealed.slot],
+            sessions: vec![change],
+            body_ct,
+            bucket,
+            sent: None,
+        },
+    )
+}
+
+pub(crate) fn control_remaining(payload: &[u8; SLOT_PAYLOAD], body: &[u8]) -> Option<u8> {
+    (payload[..2] == [PAYLOAD_V, KIND_CONTROL]
+        && payload[2] < crate::MAX_CONTROL_HOPS
+        && payload[35..].iter().all(|&b| b == 0)
+        && payload[3..35] == blake3::hash(body).as_bytes()[..])
+        .then_some(payload[2])
+}
+
+struct RecordParts {
+    tags: Vec<[u8; 32]>,
+    slots: Vec<Vec<u8>>,
+    sessions: Vec<crate::store::OutboundSession>,
+    body_ct: Vec<u8>,
+    bucket: usize,
+    sent: Option<crate::store::OutboundMessage>,
+}
+
+fn finish_record(
+    rule: &PoolRule,
+    now_ms: i64,
+    next_attempt_ms: i64,
+    rln_prover: Option<&RlnProver<'_>>,
+    parts: RecordParts,
+) -> Result<PreparedSend> {
+    let RecordParts {
+        mut tags,
+        mut slots,
+        sessions,
+        body_ct,
+        bucket,
+        sent,
+    } = parts;
     while tags.len() < SLOTS {
         tags.push(rand32());
         slots.push(rand_bytes(SLOT_LEN));
@@ -573,7 +705,7 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
 
     // The public record: a fresh random routing tag under a fresh throwaway
     // author.
-    let epoch = pool::epoch_now(req.now_ms);
+    let epoch = pool::epoch_now(now_ms);
     let route_tag = rand32();
     let author_pk = epix_crypt::new_seed();
     let author = epix_crypt::privatekey_to_address(&author_pk).map_err(Error::Crypt)?;
@@ -589,7 +721,7 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
     // the proof of work and the signature, so that both cover it.
     let mut rln_reservation = None;
     if rule.rln_required {
-        let prove = req.rln_prover.ok_or_else(|| {
+        let prove = rln_prover.ok_or_else(|| {
             Error::Protocol("pool requires an RLN proof but no prover was supplied".into())
         })?;
         let material = prove(&ct, epoch)
@@ -604,23 +736,12 @@ pub fn prepare_send<E: Engine + ?Sized, S: EnvelopeStore>(
     record["sign"] = json!(sig);
 
     let shard_path = pool::shard_path(rule, epoch, &route_tag);
-    let sent = req.record_own.then(|| crate::store::OutboundMessage {
-        source_id: req.mail_origin.map(|origin| origin.source_id.clone()),
-        identity_id: req.identity_id,
-        conv_id: conv_hex,
-        peer_xid: None,
-        members: req.members.to_vec(),
-        sender_xid: req.my_xid.to_string(),
-        subject: req.subject.to_string(),
-        body: req.body.to_string(),
-        sent_ms,
-    });
     let commit = crate::store::OutboundCommit {
         sessions,
         record,
         shard_path,
-        created_ms: req.now_ms,
-        next_attempt_ms: req.next_attempt_ms,
+        created_ms: now_ms,
+        next_attempt_ms,
         recovery: crate::store::OutboundRecovery {
             author_private_key: author_pk,
             rln: rln_reservation,
@@ -753,7 +874,7 @@ mod tests {
         }
 
         let mut other_version = bytes;
-        other_version[0] = 2;
+        other_version[0] = 1;
         assert_eq!(SlotPayload::decode(&other_version), None);
         let mut unknown_kind = bytes;
         unknown_kind[1] = 2;
@@ -765,6 +886,45 @@ mod tests {
         let mut origin_on_message = bytes;
         origin_on_message[90] = 1;
         assert_eq!(SlotPayload::decode(&origin_on_message), None);
+    }
+
+    #[test]
+    fn control_budgets_decrement_exactly_once_and_never_decode_as_mail() {
+        let body = b"cover";
+        // Pin the wire cap independently of the implementation constant.
+        for budget in 0..=u8::MAX {
+            let result = control_payload(budget, body);
+            if !(1..=10).contains(&budget) {
+                assert!(result.is_err());
+                continue;
+            }
+            let payload = result.unwrap();
+            assert_eq!(payload[..3], [2, 2, budget - 1]);
+            assert_eq!(control_remaining(&payload, body), Some(budget - 1));
+            assert!(SlotPayload::decode(&payload).is_none());
+        }
+    }
+
+    #[test]
+    fn only_canonical_body_bound_controls_can_schedule_an_answer() {
+        let body = b"cover";
+        let payload = control_payload(10, body).unwrap();
+        assert!(control_remaining(&payload, b"different").is_none());
+        for budget in 0..=u8::MAX {
+            let mut wire = payload;
+            wire[2] = budget;
+            assert_eq!(
+                control_remaining(&wire, body),
+                (budget < 10).then_some(budget)
+            );
+        }
+        for index in 0..SLOT_PAYLOAD {
+            if index != 2 {
+                let mut changed = payload;
+                changed[index] ^= 1;
+                assert!(control_remaining(&changed, body).is_none());
+            }
+        }
     }
 
     #[test]

@@ -72,8 +72,8 @@ generation**: an X25519 key and an ML-KEM-1024 key, numbered by `pk_idx`.
   one last time and scanned its copy to the end, and no later than 6 weeks
   after `exp`.
 - A device holds at most four generations.
-- Generations are random and are never part of a backup. Once one is deleted,
-  nothing on the device can open a conversation opener that was sealed to it.
+- The seed backup omits the random generation secrets. Deleting them
+  limits exposure only if no copies survive in storage or other backups.
 
 ### One identity on two computers
 
@@ -120,10 +120,10 @@ Mail page of v0.7.0 does); the node ignores it.
    the bus, tries each record against the local identities, stores what opens
    in the private files, and serves the `channel*` commands.
 3. **Engine** (`epix-pairwise-engine`). A hybrid handshake (X25519 with
-   ML-KEM-1024) to a prekey generation, then a Double Ratchet with header
-   encryption and a forward-secure detection tag per direction. Every slot is
-   1888 bytes and looks like random bytes, whether it starts a conversation or
-   continues one.
+   ML-KEM-1024) to a prekey generation, then a Triple Ratchet that also
+   refreshes header keys and detection tags in each direction. Every slot is
+   1888 bytes. The encodings aim to hide whether a slot starts a conversation
+   or continues one. This privacy property remains unproved.
 
 ## Private files
 
@@ -135,6 +135,11 @@ peer can fetch them:
 | `<channel address>.db` | conversations, messages, search index, sessions, the outbox |
 | `identity.db` | identities and their setup state, prekey generations with their private halves, the pinned bundle of each peer device, the list of conversation openers already used |
 | `unclaimed.db` | conversations of other apps that an earlier release kept in the single file; no page can open it |
+
+`channel_encrypt_at_rest` defaults to off. When enabled, the node encrypts
+selected private values including prekey secrets, message bodies and live
+session state. Lookup tags and other metadata remain visible. Protect device
+storage and backups even when this option is enabled.
 
 `identity.db` is opened with `secure_delete` on and its write-ahead log is
 truncated after a generation is deleted. This is best effort: file-system
@@ -179,16 +184,46 @@ session was stored is done, and any other is accepted on the next scan.
 A pool record carries a fresh throwaway signing key. It has no public
 sender, recipient or thread identifier. Nodes scan the replicated pool locally.
 
-Every new device session requires both X25519 and ML-KEM-1024. The first
-header and the session secret depend on both. Later messages use fresh
-symmetric keys derived from that session. This design aims to keep recorded
-mail confidential even if an observer can break X25519 in the future.
+Each new session starts with X25519 and ML-KEM-1024. After the handshake,
+each message combines a Double Ratchet key and an independent post-quantum
+chain key. Fresh ML-KEM exchanges also replace the keys that locate and
+open headers. Recovery after a one-time session leak requires both devices
+to contribute fresh randomness and exchange enough traffic. A stolen
+identity key, a device that stays compromised or an active attacker can
+defeat recovery. Device signatures still use classical secp256k1. The
+[protocol and limits](channel-crypto-spec.md#8-limits) await external review.
 
-The distinction matters after a compromise. Only the handshake adds an
-ML-KEM secret. The Double Ratchet adds fresh X25519 secrets as the parties
-exchange messages. Someone who copies live session state and later breaks
-X25519 can follow that session. Device bundles also rely on classical
-secp256k1 signatures for authentication. See the [protocol limits](channel-crypto-spec.md#8-limits).
+Upgrading retires earlier sessions. Indexed conversations stay readable.
+Unpublished version 4 ciphertext cannot be sent to a version 5 session.
+Check mail marked **Not sent** and resend as needed after peers upgrade.
+Old mail that a device had never indexed may be missed. The original
+single-hub migration's 30-day retention policy is unchanged.
+
+### Automatic ratchet replies
+
+Established messages carry the next exchange component. Each eligible mail
+delivery can fund up to ten new encrypted controls across both honest
+devices on that session. This allows two exchanges under normal alternating
+delivery. Multiple deliveries and sessions can overlap. A reply is
+permitted only on a session the local user has already sent on or a verified
+linked-device leg. Strangers who send an opener cannot solicit a reply.
+The name, current keys, active device status and local send policy are
+checked before the reply is committed.
+
+Controls do not create mail, notifications or read receipts. A peer can
+infer that a device processed traffic. A new request receives a random
+30–90 second scheduling delay. Polling, the five-minute per-session
+cooldown, proof work and publication jitter can delay delivery further.
+The worker attempts at most one control per minute per channel. Ordinary
+sends supersede pending requests. The worker checks a 24-hour local
+freshness window. Controls use the smallest fitting Mail bucket up to
+20 KiB, at most 20 proof-of-work bits and no RLN allowance. Retries must
+meet the current limits. The existing ciphertext must match the current
+smallest fitting bucket. The worker drops controls rejected for capacity
+without bidding for more space.
+
+An offline peer, dropped records or a suspended mobile app can delay the
+next key change. The exchange can continue on later mail.
 
 ### Limits on privacy
 
@@ -204,8 +239,8 @@ secp256k1 signatures for authentication. See the [protocol limits](channel-crypt
 ## What the node knows about a sent message
 
 A message of the user's own is in one of these states for each recipient
-name. The node never knows that a recipient got or opened a message, and no
-state says so.
+name. No state reports that a recipient read a message. A storage
+acknowledgement only confirms delivery to a pool peer.
 
 | state | meaning | what the page shows |
 |---|---|---|

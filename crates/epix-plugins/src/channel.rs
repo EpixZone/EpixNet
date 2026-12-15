@@ -14,9 +14,11 @@
 //!
 //! ## Engine
 //! The plugin runs `epix_pairwise_engine::PairwiseEngine`: a hybrid handshake
-//! (X25519 with ML-KEM-1024) and a Double Ratchet. There is no other engine.
+//! (X25519 with ML-KEM-1024) and a Triple Ratchet. There is no other engine.
 
 mod cutover;
+mod ratchet_control;
+mod rescan;
 pub(crate) mod prekeys;
 mod sent_history;
 pub(crate) mod siblings;
@@ -191,11 +193,10 @@ pub struct ChannelState {
     /// Coalesces failed index attempts into one persistent retained-shard scan
     /// worker. Notify keeps one wakeup while the worker is already retrying.
     pub index_retry: tokio::sync::Notify,
-    /// When the last full pool rescan started, and whether a coalesced one is
-    /// already scheduled: new sessions force at most one full rescan per
-    /// [`RESCAN_MIN_GAP`].
-    rescan_last: std::sync::Mutex<Option<std::time::Instant>>,
-    rescan_pending: std::sync::atomic::AtomicBool,
+    /// The mobile barrier joins the same cold scan as the boot task.
+    initial_scan: tokio::sync::OnceCell<()>,
+    /// Earlier shard records that have become decryptable.
+    rescans: rescan::Rescans,
     /// Full rescans run, for the rescan test.
     #[cfg(test)]
     full_rescans: std::sync::atomic::AtomicUsize,
@@ -226,8 +227,8 @@ impl ChannelState {
             waiting_retry_ms: std::sync::atomic::AtomicI64::new(0),
             rln_usage_ready: std::sync::atomic::AtomicBool::new(false),
             index_retry: tokio::sync::Notify::new(),
-            rescan_last: std::sync::Mutex::new(None),
-            rescan_pending: std::sync::atomic::AtomicBool::new(false),
+            initial_scan: tokio::sync::OnceCell::new(),
+            rescans: rescan::Rescans::default(),
             #[cfg(test)]
             full_rescans: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -715,7 +716,7 @@ pub(crate) mod test_support {
     use epix_pairwise_engine::PairwiseEngine;
     use serde_json::{json, Value};
 
-    /// The signed version 4 bundle of a device with this seed, under `xid`,
+    /// The signed version 5 bundle of a device with this seed, under `xid`,
     /// with the linked auth key given. Returns the bundle and the prekey it
     /// publishes.
     pub(crate) fn signed_bundle_with_key(
@@ -850,7 +851,7 @@ fn bundle_xid_matches_directory(bundle: &Value, canonical_dir: &str) -> bool {
 }
 
 /// Bind a secondary filename to the cryptographically authenticated `auth`
-/// address carried by a v3 bundle. The engine verifies `auth_sig`; this helper
+/// address carried by a signed bundle. The engine verifies `auth_sig`; this helper
 /// only prevents a signed bundle from being copied under another device path.
 fn bundle_filename_matches_auth(file: &str, bundle: &Value) -> bool {
     let Some(auth) = bundle.get("auth").and_then(Value::as_str) else {
@@ -1379,6 +1380,7 @@ enum IndexBatch {
 enum Scan {
     Batch(IndexBatch),
     Pool,
+    Shards(Vec<String>),
 }
 
 /// What a pass needs besides records and identities: the channel the pool is
@@ -1407,6 +1409,7 @@ fn process_batch_blocking(
     bundles: &PublishedBundles,
     meta: &std::collections::HashMap<i64, (String, String)>,
     send_lock: &tokio::sync::Mutex<()>,
+    rescans: &rescan::Rescans,
 ) -> Result<(Vec<Value>, IndexProgress), String> {
     let ctx = epix_envelope::ProcessContext {
         channel,
@@ -1435,9 +1438,10 @@ fn process_batch_blocking(
     };
     let (outcomes, pending_errors) = match batch {
         IndexBatch::Records(records) => {
-            epix_envelope::scan_batch(db, identity_db, engine, identities, records, &ctx, || {
-                send_lock.blocking_lock()
-            })
+            epix_envelope::indexer::scan_batch_observed(
+                db, identity_db, engine, identities, records, &ctx,
+                || send_lock.blocking_lock(), &|event| rescans.observe(event),
+            )
             .map(|outcomes| (outcomes, Vec::new()))
         }
         IndexBatch::PendingOpeners => {
@@ -1456,6 +1460,9 @@ fn process_batch_blocking(
         } else if let Some(ev) = indexed_event(outcome, &mut progress.new_session, meta) {
             events.push(ev);
         }
+    }
+    if progress.new_session {
+        rescans.all();
     }
     Ok((events, progress))
 }
@@ -1557,11 +1564,21 @@ async fn index_batch(
 async fn index_pool(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
+    seen: Option<&mut Vec<ScannedRecord>>,
+) -> Result<IndexProgress, String> {
+    let paths = state.pool_scan_paths(&ms.xite).await;
+    index_shards(state, ms, paths, seen).await
+}
+
+async fn index_shards(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    paths: Vec<String>,
     mut seen: Option<&mut Vec<ScannedRecord>>,
 ) -> Result<IndexProgress, String> {
     let mut total = IndexProgress::default();
     let mut context = None;
-    for path in state.pool_scan_paths(&ms.xite).await {
+    for path in paths {
         let records = state.pool_shard_records(&ms.xite, &path).await;
         if let Some(seen) = seen.as_deref_mut() {
             seen.extend(records.iter().filter_map(ScannedRecord::of));
@@ -1594,6 +1611,7 @@ async fn index_scan(
     match scan {
         Scan::Batch(batch) => index_batch(state, ms, batch).await,
         Scan::Pool => index_pool(state, ms, None).await,
+        Scan::Shards(paths) => index_shards(state, ms, paths, None).await,
     }
 }
 
@@ -1626,6 +1644,7 @@ async fn index_with(
                 &context.bundles,
                 &identities.meta,
                 &ms.send_lock,
+                &ms.rescans,
             )
         })
         .await
@@ -1710,7 +1729,7 @@ async fn retry_index_records(state: Arc<AppState>, ms: Arc<ChannelState>) {
                 if !state.config_bool("channel_enabled", true).await {
                     return true;
                 }
-                match index_with_rescan(&state, &ms, Scan::Pool).await {
+                match index_and_prune(&state, &ms, Scan::Pool).await {
                     Ok(progress) => !progress.deferred_sent_copy,
                     Err(error) => {
                         state
@@ -1733,14 +1752,14 @@ async fn retry_index_records(state: Arc<AppState>, ms: Arc<ChannelState>) {
     }
 }
 
-/// The shortest gap between two full pool rescans that new sessions force.
+/// Minimum interval between background rescans, including new sessions.
 #[cfg(not(test))]
 const RESCAN_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(test)]
 const RESCAN_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Discover earlier arrivals that become decryptable once the opener is indexed.
-async fn index_with_rescan(
+/// The indexer drains any rescan requests separately from this pass.
+async fn index_and_prune(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     scan: Scan,
@@ -1751,7 +1770,6 @@ async fn index_with_rescan(
         if let Err(error) = prune_sessions(ms).await {
             state.log("WARNING", format!("channels: could not remove old sessions: {error}")).await;
         }
-        return rescan_coalesced(state, ms).await;
     }
     Ok(progress)
 }
@@ -1774,64 +1792,25 @@ pub(crate) async fn prune_sessions(ms: &Arc<ChannelState>) -> Result<usize, Stri
     .map_err(|error| format!("session clean-up task failed: {error}"))?
 }
 
-/// One full rescan of the retained pool after a new session formed, at most
-/// once per [`RESCAN_MIN_GAP`]: every first contact used to rescan the whole
-/// pool, so a sender paying one PoW per record forced one full rescan each.
-/// The first rescan in a window runs at once, as
-/// before; later ones in the same window collapse into a single rescan at
-/// its end, so an out-of-order follow-up lands at most that much later.
-async fn rescan_coalesced(
-    state: &Arc<AppState>,
-    ms: &Arc<ChannelState>,
-) -> Result<IndexProgress, String> {
-    let wait = {
-        let mut last = ms.rescan_last.lock().expect("rescan_last");
-        match *last {
-            Some(at) if at.elapsed() < RESCAN_MIN_GAP => Some(RESCAN_MIN_GAP - at.elapsed()),
-            _ => {
-                *last = Some(std::time::Instant::now());
-                None
+async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, scan: Scan) -> bool {
+    match index_and_prune(state, ms, scan).await {
+        Ok(progress) => {
+            // A sibling's proof can arrive without a new pool delta.
+            if progress.deferred_sent_copy {
+                ms.index_retry.notify_one();
             }
+            true
         }
-    };
-    let Some(delay) = wait else {
-        #[cfg(test)]
-        ms.full_rescans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return index_pool(state, ms, None).await;
-    };
-    if !ms.rescan_pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        let (state, ms) = (state.clone(), ms.clone());
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            ms.rescan_pending.store(false, std::sync::atomic::Ordering::Release);
-            *ms.rescan_last.lock().expect("rescan_last") = Some(std::time::Instant::now());
-            #[cfg(test)]
-            ms.full_rescans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match index_pool(&state, &ms, None).await {
-                Ok(progress) if progress.deferred_sent_copy => ms.index_retry.notify_one(),
-                Ok(_) => {}
-                Err(error) => {
-                    state.log("ERROR", &format!("channel coalesced rescan failed: {error}")).await
-                }
-            }
-        });
+        Err(error) => {
+            state.log("ERROR", &format!("channel index failed: {error}")).await;
+            ms.index_retry.notify_one();
+            false
+        }
     }
-    Ok(IndexProgress::default())
-}
-
-async fn index_records(state: &Arc<AppState>, ms: &Arc<ChannelState>, scan: Scan) {
-    match index_with_rescan(state, ms, scan).await {
-        Ok(progress) if !progress.deferred_sent_copy => return,
-        Ok(_) => {}
-        Err(error) => state.log("ERROR", &format!("channel index failed: {error}")).await,
-    }
-    // The verified record is already on disk. Retry with backoff when another
-    // device's bundle or finality proof becomes available, even without a delta.
-    ms.index_retry.notify_one();
 }
 
 /// The node always uses the hybrid X25519 and ML-KEM-1024 handshake
-/// followed by the Double Ratchet.
+/// followed by the Triple Ratchet.
 fn build_engine() -> Arc<dyn Engine> {
     Arc::new(epix_pairwise_engine::PairwiseEngine)
 }
@@ -2309,12 +2288,16 @@ async fn run_channel_indexer(
                 }
                 continue;
             }
+            _ = ms.rescans.due() => {
+                let scan = ms.rescans.take(state, ms).await;
+                index_records(state, ms, scan).await;
+                continue;
+            }
             event = rx.recv() => event,
             Some(reply) = barriers.recv() => {
-                // A mobile wake can end before the coalesced retry fires.
-                // Check any keys that arrived in this sync before acknowledging.
-                index_records(state, ms, Scan::Batch(IndexBatch::PendingOpeners)).await;
-                let _ = reply.send(());
+                if finish_mobile_index(state, ms).await {
+                    let _ = reply.send(());
+                }
                 continue;
             }
             Ok(change) = changes.recv() => {
@@ -2570,26 +2553,63 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     // committed together, so retry remains idempotent.
     spawn_channel_outbox_worker(state.clone(), ms.clone());
     tokio::spawn(sent_history::run(state.clone(), ms.clone()));
+    // Keep the directory refresh and proof off the indexing and outbox tasks.
+    let (control_state, control_channel) = (state.clone(), ms.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            if let Err(error) = ratchet_control::send_due(&control_state, &control_channel).await {
+                control_state.log("WARNING", &format!("channel ratchet control failed: {error}")).await;
+            }
+        }
+    });
 
     tokio::spawn(run_channel_pool(state.clone(), ms.clone()));
     run_channel_indexer(&state, &ms, rx, barriers).await;
 }
 
-/// What a channel's pool needs once its xite is on the node: one scan of what
-/// is already on disk, the historical backfill and the periodic sweep.
+/// Boot and mobile refresh share a single pass over retained shards.
+async fn ensure_initial_scan(state: &Arc<AppState>, ms: &Arc<ChannelState>) -> bool {
+    // Network discovery may take arbitrarily long. A wake can retry later.
+    if !ms.channel_ready.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    ms.initial_scan.get_or_try_init(|| async {
+        // The gate was built before the root was there to describe it.
+        if let Some(rln) = state.capability::<crate::rln::RlnAdmission>(crate::rln::RLN_CAP) {
+            rln.refresh(state, &ms.xite).await;
+        }
+        cutover::remove_weeks_before_the_pool(state, ms).await;
+        // A crash after a shard commit but before indexing generates no
+        // delta at the next boot. Join this scan before confirming a wake.
+        index_records(state, ms, Scan::Pool).await.then_some(()).ok_or(())
+    }).await.is_ok()
+}
+
+async fn finish_mobile_index(state: &Arc<AppState>, ms: &Arc<ChannelState>) -> bool {
+    if !ensure_initial_scan(state, ms).await
+        || !index_records(state, ms, Scan::Batch(IndexBatch::PendingOpeners)).await
+    {
+        return false;
+    }
+    // A wake may end before a coalesced pass would fire. Bypass its timer
+    // and drain to a fixed point. Leave a longer cascade queued and the
+    // wake due instead of looping indefinitely or reporting success.
+    for _ in 0..8 {
+        if !ms.rescans.pending() {
+            return true;
+        }
+        let scan = ms.rescans.take(state, ms).await;
+        if !index_records(state, ms, scan).await {
+            return false;
+        }
+    }
+    !ms.rescans.pending()
+}
+
 async fn run_channel_pool(state: Arc<AppState>, ms: Arc<ChannelState>) {
     ensure_channel_xite(&state, &ms).await;
-    // The gate was built before the root was there to describe it.
-    if let Some(rln) = state.capability::<crate::rln::RlnAdmission>(crate::rln::RLN_CAP) {
-        rln.refresh(&state, &ms.xite).await;
-    }
-    cutover::remove_weeks_before_the_pool(&state, &ms).await;
-
-    // A shard can have committed durably just before a crash, after its delta
-    // was emitted but before the private index consumed it. No new delta is
-    // generated on restart, so scan the verified local pool once before
-    // waiting for network activity.
-    index_records(&state, &ms, Scan::Pool).await;
+    ensure_initial_scan(&state, &ms).await;
 
     // Newest-first historical backfill and the periodic anti-entropy sweep.
     let weeks = state
@@ -2637,13 +2657,16 @@ pub(crate) async fn own_committed_bundle(
         };
         use sha2::Digest as _;
         let digest = hex::encode(sha2::Sha512::digest(&file_bytes));
-        if !digest.starts_with(declared) {
+        if declared.len() != 64 || !digest.starts_with(declared) {
             continue; // on-disk draft differs from the signed declaration
         }
         let Ok(bundle) = serde_json::from_slice::<Value>(&file_bytes) else {
             continue;
         };
-        if bundle.get("auth").and_then(Value::as_str) != Some(auth) || !engine.verify_bundle(&bundle) {
+        if bundle.get("auth").and_then(Value::as_str) != Some(auth)
+            || !bundle_xid_matches_directory(&bundle, dir)
+            || !engine.verify_bundle(&bundle)
+        {
             continue;
         }
         let Some(pk_idx) = engine.bundle_info(&bundle).map(|info| info.pk_idx) else {
@@ -3387,7 +3410,7 @@ async fn recover_outbound_representation(
     state: &Arc<AppState>,
     ms: &ChannelState,
     pending: &PendingOutbound,
-) -> Result<PendingOutbound, String> {
+) -> Result<Option<PendingOutbound>, String> {
     let rule = state
         .pool_rules_for(&ms.xite)
         .await
@@ -3399,9 +3422,24 @@ async fn recover_outbound_representation(
     let mut recovery = pending.recovery.clone();
     if recovery.author_private_key.is_empty() {
         validate_legacy_outbound(state, ms, pending, &record, &rule).await?;
-        return Ok(pending.clone());
+        return Ok(Some(pending.clone()));
     }
     let (epoch, ct) = recovered_record_material(&record, &recovery)?;
+    // Automatic replies never consume an RLN allowance, even after a
+    // pool rule change. A control that lost a capacity race must not bid
+    // higher or hold later mail hostage. Retain the committed ratchet step
+    // exactly as for a dropped packet. The next send repeats its component.
+    let capacity_retry = pending
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("capacity") || error.contains("evicted"));
+    let age_ms = now_ms().saturating_sub(pending.created_ms);
+    if !ratchet_control::may_retry(&rule, ct.len(), age_ms, capacity_retry)
+        && ms.db.is_outbound_control(pending.outbox_id).map_err(|e| e.to_string())?
+    {
+        ms.db.retire_outbound_control(pending.outbox_id).map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
     let representation_changed = refresh_recovered_rln(
         state,
         ms,
@@ -3414,10 +3452,6 @@ async fn recover_outbound_representation(
     )
     .await?;
 
-    let capacity_retry = pending
-        .last_error
-        .as_deref()
-        .is_some_and(|error| error.contains("capacity") || error.contains("evicted"));
     let strengthen = capacity_retry || representation_changed;
     let target_work = rule
         .pow_bits
@@ -3454,7 +3488,7 @@ async fn recover_outbound_representation(
     recovered.shard_path = shard_path;
     recovered.recovery = recovery;
     recovered.last_error = None;
-    Ok(recovered)
+    Ok(Some(recovered))
 }
 
 /// Append one durable-outbox record and acknowledge it only after its current
@@ -3492,7 +3526,9 @@ async fn append_outbound(
     {
         return Err("RLN usage reconciliation is incomplete; channel outbox remains queued".into());
     }
-    let pending = recover_outbound_representation(state, ms, pending).await?;
+    let Some(pending) = recover_outbound_representation(state, ms, pending).await? else {
+        return Ok(());
+    };
     let cleanup_shards = ms
         .db
         .outbound_route_cleanup(pending.outbox_id)
@@ -4467,7 +4503,7 @@ mod multi_device_tests {
     }
 
     fn dev(auth: &str, ik: &str, pk_idx: u64) -> serde_json::Value {
-        json!({ "v": 4, "xid": "mud.epix", "auth": auth, "ik": ik, "spk": "s", "pk_idx": pk_idx })
+        json!({ "v": 5, "xid": "mud.epix", "auth": auth, "ik": ik, "spk": "s", "pk_idx": pk_idx })
     }
 
     #[test]
@@ -4539,7 +4575,7 @@ mod multi_device_tests {
         let phone_auth = epix_crypt::privatekey_to_address(&key).unwrap();
         let phone = super::test_support::signed_bundle_with_key([6; 32], name, &key, 1).0;
         assert!(engine.verify_bundle(&phone));
-        let devices = vec![phone.clone(), json!({"v": 4, "auth": phone_auth})];
+        let devices = vec![phone.clone(), json!({"v": 5, "auth": phone_auth})];
         let mut request = super::ChannelSendRequest {
             recipients: vec!["bob.epix".into()], subject: String::new(), body: String::new(),
             conv_hint: None,
@@ -4815,7 +4851,8 @@ mod multi_device_tests {
         let pending = db.pending_outbound(1).unwrap().remove(0);
         let recovered = super::recover_outbound_representation(&state, &channel, &pending)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("mail is retained");
         assert_ne!(recovered.shard_path, shard);
         assert!(
             pool::record_work_bits(&recovered.record, &rule) > original_work,
@@ -4888,7 +4925,8 @@ mod multi_device_tests {
             .unwrap();
         let unchanged = super::recover_outbound_representation(&state, &restarted_channel, &legacy)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("mail is retained");
         assert_eq!(unchanged.record, legacy.record);
         assert_eq!(unchanged.shard_path, legacy.shard_path);
         let concurrent_refresh =
@@ -5299,8 +5337,8 @@ mod default_config_tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::{
-        channel_client_ok, process_batch_blocking, rescan_coalesced,
-        ChannelState, PublishedBundles, RESCAN_MIN_GAP,
+        channel_client_ok, process_batch_blocking, run_channel_indexer, ChannelState,
+        PublishedBundles, RESCAN_MIN_GAP,
     };
 
     /// Second trigger: every new
@@ -5315,10 +5353,25 @@ mod hardening_tests {
         let state = epix_ui::state::AppState::with_data_dir("hardening", dir.path());
         let db = Arc::new(ChannelDb::memory().unwrap());
         let ms = Arc::new(ChannelState::for_test(db, Arc::new(PairwiseEngine), "epix1hub".into()));
-        for _ in 0..50 {
-            rescan_coalesced(&state, &ms).await.unwrap();
+        let (_barrier, requests) = tokio::sync::mpsc::channel(1);
+        let indexer = {
+            let (state, ms) = (state.clone(), ms.clone());
+            tokio::spawn(async move {
+                let records = state.subscribe_pool_deltas();
+                run_channel_indexer(&state, &ms, records, requests).await;
+            })
+        };
+        ms.rescans.all();
+        tokio::time::timeout(RESCAN_MIN_GAP * 4, async {
+            while ms.full_rescans.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        for _ in 1..50 {
+            ms.rescans.all();
         }
         tokio::time::sleep(RESCAN_MIN_GAP * 2).await;
+        indexer.abort();
         let rescans = ms.full_rescans.load(Ordering::Relaxed);
         eprintln!("50 new sessions in a burst -> {rescans} full pool rescans");
         assert_eq!(rescans, 2, "one rescan at once, one coalesced");
@@ -5546,6 +5599,7 @@ mod hardening_tests {
                 bundles,
                 &Default::default(),
                 &tokio::sync::Mutex::new(()),
+                &Default::default(),
             )
             .unwrap()
         };

@@ -13,7 +13,7 @@ Two computers that run copies of one seed are not two devices; that case is
 ## The model
 
 - **Each device publishes its own bundle.** A device's identity key comes from
-  its own seed, so two devices have different keys. The bundle (version 4)
+  its own seed, so two devices have different keys. The bundle (version 5)
   names the device's linked address in `auth` and is signed by it.
 - **A send reaches every device in one record.** `channelSend` reads every
   published bundle of each recipient name, drops the ones the chain no longer

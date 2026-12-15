@@ -1,4 +1,4 @@
-//! The published key bundle, version 4, and the prekey generation behind it.
+//! The published key bundle, version 5, and the prekey generation behind it.
 //!
 //! A device publishes one bundle: its permanent identity key `ik`, and one
 //! prekey generation, which is an X25519 prekey `spk` together with an
@@ -8,7 +8,7 @@
 //! identity's linked auth key and stores it in the directory.
 //!
 //! ```json
-//! {"v":4,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
+//! {"v":5,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
 //!  "pk_idx":7,"exp":2986,"inst":"<16 bytes, base64>","auth":"...","auth_sig":"..."}
 //! ```
 //!
@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// The only bundle version this build reads or writes.
-pub const BUNDLE_V: i64 = 4;
+/// Version 5 commits the signer to the Triple Ratchet. There is no optional
+/// capability bit or fallback to a version 4 conversation.
+pub const BUNDLE_V: i64 = 5;
 
 /// The exact field set of a signed bundle.
 const FIELDS: &[&str] = &[
@@ -37,7 +39,7 @@ const FIELDS: &[&str] = &[
 pub const MAX_EXP_AHEAD_WEEKS: i64 = 17;
 
 const PREKEY_INFO: &str = "epix-channel/prekey/v2";
-const AUTH_PREFIX: &str = "epix-channel/bundle-auth/v2";
+const AUTH_PREFIX: &str = "epix-channel/bundle-auth/v3";
 const INST_PREFIX: &[u8] = b"epix-channel/inst/v2";
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
@@ -126,6 +128,9 @@ pub fn build_bundle(
 /// that neither the order of the JSON nor an unknown field can change what was
 /// signed.
 pub fn bundle_auth_payload(bundle: &Value) -> Option<String> {
+    if bundle.get("v")?.as_i64()? != BUNDLE_V {
+        return None;
+    }
     let payload = json!({
         "auth": bundle.get("auth")?.as_str()?,
         "exp": bundle.get("exp")?.as_i64()?,
@@ -134,7 +139,7 @@ pub fn bundle_auth_payload(bundle: &Value) -> Option<String> {
         "pk_idx": bundle.get("pk_idx")?.as_u64()?,
         "pqk": bundle.get("pqk")?.as_str()?,
         "spk": bundle.get("spk")?.as_str()?,
-        "v": bundle.get("v")?.as_i64()?,
+        "v": BUNDLE_V,
         "xid": bundle.get("xid")?.as_str()?,
     });
     Some(format!(
@@ -163,7 +168,7 @@ pub struct BundleKeys {
     pub hash: [u8; 32],
 }
 
-/// Read the keys of a version 4 bundle. `None` when a field is missing or
+/// Read the keys of a version 5 bundle. `None` when a field is missing or
 /// malformed, when `ik` or `spk` is a point of small order (every exchange
 /// with such a key gives a public constant), or when `pqk` is not a valid
 /// ML-KEM-1024 key. The signature is checked by [`verify_bundle`].
@@ -195,33 +200,36 @@ pub fn bundle_keys(bundle: &Value) -> Option<BundleKeys> {
     })
 }
 
-/// Validate a signed version 4 bundle: exactly the ten fields, usable keys,
+/// Validate a signed version 5 bundle: exactly the ten fields, usable keys,
 /// and the linked auth key's signature over [`bundle_auth_payload`]. The
 /// loader separately binds the signed xID and auth address to the directory
 /// entry the bundle came from.
 pub fn verify_bundle(bundle: &Value) -> bool {
-    let Some(object) = bundle.as_object() else {
-        return false;
-    };
+    verified_keys(bundle).is_some()
+}
+
+/// Authenticate the exact payload before using a peer's keys for a new session.
+pub(crate) fn verified_keys(bundle: &Value) -> Option<BundleKeys> {
+    let object = bundle.as_object()?;
     if object.len() != FIELDS.len() || !FIELDS.iter().all(|field| object.contains_key(*field)) {
-        return false;
+        return None;
     }
-    let text = |name: &str| bundle.get(name).and_then(Value::as_str);
-    let (Some(auth), Some(auth_sig)) = (text("auth"), text("auth_sig")) else {
-        return false;
-    };
-    text("xid").is_some()
-        && bundle_keys(bundle).is_some()
-        && epix_crypt::is_canonical_recoverable_signature(auth_sig)
-        && bundle_auth_payload(bundle)
-            .is_some_and(|payload| epix_crypt::verify_keccak(&payload, auth, auth_sig))
+    let auth = bundle.get("auth")?.as_str()?;
+    let auth_sig = bundle.get("auth_sig")?.as_str()?;
+    if !epix_crypt::is_canonical_recoverable_signature(auth_sig) {
+        return None;
+    }
+    let keys = bundle_keys(bundle)?;
+    let payload = bundle_auth_payload(bundle)?;
+    epix_crypt::verify_keccak(&payload, auth, auth_sig).then_some(keys)
 }
 
 /// Whether a sender may start a thread with a bundle of expiry `exp` in a
 /// record stamped with `record_week`: not after `exp`, and not with an `exp`
 /// further ahead than a device ever publishes.
 pub fn may_open_in_week(exp: i64, record_week: i64) -> bool {
-    record_week <= exp && exp - record_week <= MAX_EXP_AHEAD_WEEKS
+    exp.checked_sub(record_week)
+        .is_some_and(|ahead| (0..=MAX_EXP_AHEAD_WEEKS).contains(&ahead))
 }
 
 /// The 8-byte incarnation tag of a device: a hash of its `inst`. A first
@@ -270,12 +278,49 @@ pub(crate) mod tests {
         let (bundle, prekey) = signed_bundle(&seed, "bob.epix", 3, 2990, &inst);
         assert!(verify_bundle(&bundle));
         assert_eq!(bundle.as_object().unwrap().len(), 10);
+        assert_eq!(bundle["v"], 5);
+        assert!(bundle_auth_payload(&bundle)
+            .unwrap()
+            .starts_with("epix-channel/bundle-auth/v3\n"));
         let keys = bundle_keys(&bundle).unwrap();
         assert_eq!(keys.ik, curve::public_key(&ik_priv(&seed)));
         assert_eq!(keys.spk, prekey.spk());
         assert_eq!(*keys.pqk, prekey.pqk());
         assert_eq!((keys.pk_idx, keys.exp, keys.inst), (3, 2990, inst));
         assert_eq!(Some(keys.hash), bundle_hash(&bundle));
+    }
+
+    #[test]
+    fn a_signed_v4_bundle_cannot_be_relabelled_or_used_for_v5() {
+        let key = epix_crypt::new_seed();
+        let mut bundle = signed_bundle(&rand32(), "bob.epix", 2, 2990, &[7; 16]).0;
+        bundle.as_object_mut().unwrap().remove("auth_sig");
+        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
+        bundle["v"] = json!(4);
+        bundle.as_object_mut().unwrap().sort_keys();
+        let payload = format!("epix-channel/bundle-auth/v2\n{bundle}");
+        let signature = epix_crypt::sign_keccak(&payload, &key).unwrap();
+        assert!(epix_crypt::verify_keccak(
+            &payload,
+            bundle["auth"].as_str().unwrap(),
+            &signature
+        ));
+        bundle["auth_sig"] = json!(signature);
+        assert!(bundle_auth_payload(&bundle).is_none());
+        assert!(bundle_hash(&bundle).is_none());
+        assert!(bundle_keys(&bundle).is_none());
+        assert!(!verify_bundle(&bundle));
+
+        bundle["v"] = json!(5);
+        assert!(!verify_bundle(&bundle));
+        // Even a signature over all v5 fields in the retired domain must fail.
+        let payload = bundle_auth_payload(&bundle).unwrap().replacen(
+            "epix-channel/bundle-auth/v3",
+            "epix-channel/bundle-auth/v2",
+            1,
+        );
+        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        assert!(!verify_bundle(&bundle));
     }
 
     #[test]
@@ -374,6 +419,8 @@ pub(crate) mod tests {
         assert!(may_open_in_week(3000, 3000));
         assert!(may_open_in_week(3000, 2983));
         assert!(!may_open_in_week(3000, 3001), "after exp");
+        assert!(!may_open_in_week(i64::MAX, -1));
+        assert!(!may_open_in_week(i64::MIN, 1));
         assert!(
             !may_open_in_week(3000, 2982),
             "exp more than 17 weeks ahead"

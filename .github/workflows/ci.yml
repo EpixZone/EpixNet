@@ -16,6 +16,23 @@ on:
 permissions: {}
 
 jobs:
+  ecx-protocol:
+    name: ECX symbolic protocol and state proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Z3 and the OCaml compiler
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT \
+            python3 scripts/ci_install_apt_deps.py ocaml z3
+      - name: Check ECX properties and reachability witnesses
+        run: bash verification/ecx/verify.sh
+
   sqlite-wrapper-regressions:
     name: SQLite wrapper regressions
     runs-on: ubuntu-latest

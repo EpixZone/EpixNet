@@ -1,5 +1,10 @@
 # Per-xite channels: every xite owns its pool, xID keeps only identities
 
+> **Protocol update.** Sections 1–15 preserve the version 4 design and the
+> original cutover decisions. The current [cryptographic protocol](channel-crypto-spec.md)
+> supersedes their key schedule, reserved fields and bundle version. Version 5
+> uses the reserved space for ML-KEM Braid. Slot and bucket sizes are unchanged.
+
 Status: design, approved by the owner on 2026-12-14 and built on the branch
 `feat/ecx-upgrade`. The design was written from code read at `54f612a7`,
 before anything was built. Section 15 lists where the build differs from the

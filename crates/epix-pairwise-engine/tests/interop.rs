@@ -191,5 +191,23 @@ fn a_bad_session_blob_or_an_oversized_payload_is_an_error_not_a_panic() {
         .begin_session(&alice.id, &alice.inst, &json!({}), CHANNEL, 1)
         .is_err());
     assert!(e.bundle_info(&json!({"v": 3})).is_none());
-    assert!(!e.verify_bundle(&json!({"v": 4})));
+    assert!(!e.verify_bundle(&json!({"v": 5})));
+}
+
+#[test]
+fn a_new_session_requires_an_authenticated_v5_bundle() {
+    let e = PairwiseEngine;
+    let alice = device(&e, "alice.epix", 1, 3000);
+    let bob = device(&e, "bob.epix", 5, 3004);
+    let start = |bundle: &Value| e.begin_session(&alice.id, &alice.inst, bundle, CHANNEL, 1);
+    let mut changed = bob.bundle.clone();
+    changed["v"] = json!(4);
+    assert!(e.bundle_info(&changed).is_none());
+    assert!(start(&changed).is_err());
+    changed["v"] = json!(5);
+    changed["auth_sig"] = alice.bundle["auth_sig"].clone();
+    assert!(start(&changed).is_err());
+    changed.as_object_mut().unwrap().remove("auth_sig");
+    assert!(start(&changed).is_err());
+    assert!(start(&bob.bundle).is_ok());
 }

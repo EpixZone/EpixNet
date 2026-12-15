@@ -1,0 +1,65 @@
+(* Two honest enrolled identities. The network controls scheduling, has
+   the public device and verification keys and can submit arbitrary traffic.
+   Model the complete assembled ciphertext on the wire, giving away its
+   encoding. The signed tuple represents the canonical bundle payload. *)
+fun vk(bitstring): bitstring.
+fun sign(bitstring,bitstring): bitstring.
+reduc forall m:bitstring,k:bitstring; check(sign(m,k),vk(k)) = m.
+free secretBody: bitstring [private].
+
+event published(bitstring).
+event selected(bitstring).
+event sent(bitstring,bitstring,bitstring,bitstring,bitstring).
+event accepted(bitstring,bitstring,bitstring,bitstring,bitstring).
+query attacker(secretBody).
+query b:bitstring; event(selected(b)) ==> event(published(b)).
+query ch:bitstring,b:bitstring,t:bitstring,k:bitstring,m:bitstring;
+    event(accepted(ch,b,t,k,m)) ==> event(sent(ch,b,t,k,m)).
+(* Reachability witness. Replays are possible at the cryptographic layer. *)
+query ch:bitstring,b:bitstring,t:bitstring,k:bitstring,m:bitstring;
+    event(accepted(ch,b,t,k,m)).
+
+let sender(ikA:scalar,authB:bitstring) =
+    in(net,(ch:bitstring,sigB:bitstring));
+    let bundle = check(sigB,authB) in
+    let (=v5,=bob,ib:bitstring,sp:bitstring,pq:bitstring,generation:bitstring) = bundle in
+    event selected(bundle);
+    new e:scalar; new r:bitstring; new rat:scalar; new stamp:bitstring;
+    new instance:bitstring; new bodyKey:bitstring;
+    let tag = pub(e) in
+    let kem = ct(pq,r) in
+    let d2 = dh(ib,e) in let d3 = dh(sp,e) in let shared = ss(pq,r) in
+    let h1 = digest((digest((ch,digest(bundle))),tag,kem)) in
+    let fields = (pub(ikA),pub(rat),stamp,instance) in
+    let hdr = seal(fields,fc(h1,d2,d3,shared),zero,h1) in
+    let h2 = digest((h1,fields,hs3)) in
+    let root = sk3(dh(sp,ikA),d2,d3,shared,h2) in
+    let mk = initialMK(root,dh(sp,rat)) in
+    let body = seal((alice,secretBody),bodyKey,zero,empty) in
+    let slot = seal((payload2,mail,bodyKey,digest(body)),key(mk),nonce(mk),h2) in
+    event sent(ch,bundle,h2,root,body);
+    out(net,(ch,tag,kem,hdr,slot,body)).
+
+let receiver(ia:bitstring,ikB:scalar,spB:scalar,pqB:bitstring,bundle:bitstring) =
+    in(net,(ch:bitstring,tag:bitstring,kem:bitstring,hdr:bitstring,
+            slot:bitstring,body:bitstring));
+    let d2 = dh(tag,ikB) in let d3 = dh(tag,spB) in let shared = decap(kem,pqB) in
+    let h1 = digest((digest((ch,digest(bundle))),tag,kem)) in
+    let fields = unseal(hdr,fc(h1,d2,d3,shared),zero,h1) in
+    let (=ia,rat:bitstring,stamp:bitstring,instance:bitstring) = fields in
+    let h2 = digest((h1,fields,hs3)) in
+    let root = sk3(dh(ia,spB),d2,d3,shared,h2) in
+    let mk = initialMK(root,dh(rat,spB)) in
+    let (=payload2,=mail,bk:bitstring,=digest(body)) = unseal(slot,key(mk),nonce(mk),h2) in
+    let (=alice,m:bitstring) = unseal(body,bk,zero,empty) in
+    event accepted(ch,bundle,h2,root,body).
+
+process
+    new ikA:scalar; new ikB:scalar; new signingB:bitstring;
+    out(net,(pub(ikA),pub(ikB),vk(signingB)));
+    ( (!sender(ikA,vk(signingB))) |
+      (! new spB:scalar; new pqB:bitstring; new generation:bitstring;
+         let bundle = (v5,bob,pub(ikB),pub(spB),ek(pqB),generation) in
+         event published(bundle);
+         out(net,(bundle,sign(bundle,signingB)));
+         !receiver(pub(ikA),ikB,spB,pqB,bundle)) )

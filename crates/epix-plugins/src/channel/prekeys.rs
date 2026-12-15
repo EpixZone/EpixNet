@@ -65,6 +65,13 @@ pub(crate) fn rotation_due(newest: &PrekeyRow, now_ms: i64) -> bool {
     now_ms >= newest.created_ms + ROTATE_AFTER_MS + rotation_jitter_ms(&newest.secret)
 }
 
+/// Never wrap a signed generation number to a value a peer has already seen.
+pub(crate) fn next_generation(highest: u32) -> Result<u32, String> {
+    highest
+        .checked_add(1)
+        .ok_or_else(|| "channel prekey generation counter exhausted".to_string())
+}
+
 /// Make a new generation for an identity and return its `pk_idx`: one more
 /// than every generation this device has made, and at least `at_least`. When
 /// that leaves more than [`MAX_GENERATIONS`], the oldest are deleted at once.
@@ -76,12 +83,12 @@ pub(crate) fn add_generation(
     now_ms: i64,
 ) -> Result<u32, String> {
     let db_err = |e: epix_core::Error| e.to_string();
-    let pk_idx = ms
+    let highest = ms
         .identity_db
         .highest_own_pk_idx(identity_id)
         .map_err(db_err)?
-        .map_or(1, |highest| highest + 1)
-        .max(at_least);
+        .unwrap_or(0);
+    let pk_idx = next_generation(highest)?.max(at_least);
     let week = week_of_ms(now_ms);
     let prekey = ms.engine.new_prekey(secret, &random_bytes::<32>()?, pk_idx);
     ms.identity_db
@@ -519,6 +526,16 @@ mod tests {
     }
 
     #[test]
+    fn an_exhausted_generation_never_wraps_or_replaces_keys() {
+        let (ms, id, secret) = state_with_identity();
+        assert_eq!(next_generation(u32::MAX - 1).unwrap(), u32::MAX);
+        assert!(next_generation(u32::MAX).is_err());
+        add_generation(&ms, id, &secret, u32::MAX, NOW).unwrap();
+        assert!(add_generation(&ms, id, &secret, 1, NOW).is_err());
+        assert_eq!(held(&ms, id), [u32::MAX]);
+    }
+
+    #[test]
     fn a_fifth_generation_deletes_the_oldest_at_once() {
         let (ms, id, secret) = state_with_identity();
         for _ in 0..4 {
@@ -716,6 +733,29 @@ mod tests {
         let again = publish(&ms, id, &key, "alice.epix", 0);
         assert_eq!(first, again);
         assert_eq!(held(&ms, id), [1]);
+    }
+
+    #[test]
+    fn a_published_v4_generation_is_replaced_once_when_the_suite_changes() {
+        let key = epix_crypt::new_seed();
+        let (ms, id, _) = computer(&key);
+        let mut old = publish(&ms, id, &key, "alice.epix", 0);
+        old["v"] = serde_json::json!(4);
+        old.as_object_mut().unwrap().remove("auth_sig");
+        old.as_object_mut().unwrap().sort_keys();
+        let old_payload = format!("epix-channel/bundle-auth/v2\n{old}");
+        old["auth_sig"] = serde_json::json!(epix_crypt::sign_keccak(&old_payload, &key).unwrap());
+        let old_hash = sha2::Sha256::digest(old_payload).into();
+        ms.identity_db.set_prekey_bundle_hash(id, 1, &old_hash).unwrap();
+        assert_eq!(classify_own_slot(&ms, id, Some(&old)).unwrap(), OwnSlot::Missing);
+        let current = publish(&ms, id, &key, "alice.epix", 0);
+        assert_eq!(current["v"], 5);
+        assert_eq!(current["pk_idx"], 2);
+        assert_eq!(current["ik"], old["ik"]);
+        assert_ne!(current["spk"], old["spk"]);
+        assert_ne!(current["pqk"], old["pqk"]);
+        assert_eq!(current, publish(&ms, id, &key, "alice.epix", 0));
+        assert_eq!(held(&ms, id), [1, 2]);
     }
 
     #[test]

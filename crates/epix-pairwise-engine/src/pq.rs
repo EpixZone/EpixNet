@@ -1,8 +1,7 @@
 //! ML-KEM-1024 (FIPS 203), the post-quantum half of the hybrid handshake.
 //!
-//! This is the only file that names the ML-KEM crate, so the implementation can
-//! be swapped here without touching the handshake. Callers store the 64-byte
-//! seed (`d | z`), never the expanded private key.
+//! This file wraps the whole KEM API. Braid uses the incremental API.
+//! Callers store the 64-byte seed (`d | z`), never the expanded private key.
 
 // The library builds its AVX2 backend on every x86_64 target (its build script
 // turns it on, unless LIBCRUX_DISABLE_SIMD256 is set in the environment, which

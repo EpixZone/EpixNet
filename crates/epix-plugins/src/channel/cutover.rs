@@ -97,6 +97,9 @@ pub(super) async fn migrate_files(state: &Arc<AppState>, mail: &str) -> Result<(
 /// before any worker of the plugin starts.
 pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(), String> {
     let db_err = |e: epix_core::Error| e.to_string();
+    if let Some(notice) = ms.db.upgrade_notice() {
+        state.log("WARNING", notice).await;
+    }
     // One test xite can play both roles; a pool that is in use is never
     // retired.
     let directory_has_no_pool = ms.directory != ms.xite;

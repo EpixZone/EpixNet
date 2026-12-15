@@ -107,6 +107,9 @@ pub struct SessionFacts {
 /// One sealed slot.
 #[derive(Debug, Clone)]
 pub struct SealedSlot {
+    /// Complete replacement receive window when changed, including skipped
+    /// keys. Empty leaves the stored window untouched.
+    pub recv_tags: Vec<(u32, [u8; 32])>,
     /// The slot's public detection tag.
     pub tag: [u8; 32],
     /// [`SLOT_LEN`] bytes.

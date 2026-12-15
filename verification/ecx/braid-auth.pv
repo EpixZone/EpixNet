@@ -1,0 +1,60 @@
+(* One negotiated Braid epoch per fresh authenticator. Independent copies
+   may interleave. The network even sees all the components directly.
+   Header is the validated commitment (rho,H(ek)) represented by a hash.
+   Confirmation is checked on the decapsulator. The encapsulator has no
+   proof of receipt until the subsequent outer authenticated message. *)
+fun firstPart(bitstring,bitstring): bitstring.
+fun lastPart(bitstring,bitstring): bitstring.
+fun incrementalSecret(bitstring,bitstring): bitstring.
+reduc forall d:bitstring,r:bitstring;
+    finish(firstPart(digest(ek(d)),r),lastPart(ek(d),r),d) =
+        incrementalSecret(digest(ek(d)),r).
+fun authKey(bitstring): bitstring.
+fun offerMAC(bitstring,bitstring,bitstring): bitstring.
+fun exportKey(bitstring,bitstring): bitstring.
+fun advanceAuth(bitstring,bitstring,bitstring): bitstring.
+fun cipherMAC(bitstring,bitstring,bitstring,bitstring): bitstring.
+
+event offered(bitstring,bitstring).
+event sawOffer(bitstring,bitstring).
+event completed(bitstring,bitstring,bitstring,bitstring,bitstring).
+event confirmed(bitstring,bitstring,bitstring,bitstring,bitstring).
+query e:bitstring,h:bitstring; event(sawOffer(e,h)) ==> event(offered(e,h)).
+query e:bitstring,p:bitstring,a:bitstring,b:bitstring,k:bitstring;
+    event(confirmed(e,p,a,b,k)) ==> event(completed(e,p,a,b,k)).
+query e:bitstring,p:bitstring,a:bitstring,b:bitstring,k:bitstring;
+    event(confirmed(e,p,a,b,k)) && attacker(k).
+query e:bitstring,p:bitstring,a:bitstring,b:bitstring,k:bitstring;
+    event(confirmed(e,p,a,b,k)).
+
+let offer(rk:bitstring,e:bitstring) =
+    new d:bitstring;
+    let h = digest(ek(d)) in
+    event offered(e,h);
+    out(net,(h,offerMAC(authKey(rk),e,h)));
+    in(net,one:bitstring);
+    out(net,ek(d));
+    in(net,(two:bitstring,mac:bitstring));
+    let q = exportKey(finish(one,two,d),e) in
+    let ak = advanceAuth(rk,q,e) in
+    if mac = cipherMAC(ak,e,one,two) then
+        event confirmed(e,ek(d),one,two,q).
+
+let encapsulate(rk:bitstring,e:bitstring) =
+    in(net,(h:bitstring,mac:bitstring));
+    if mac = offerMAC(authKey(rk),e,h) then
+    event sawOffer(e,h);
+    new r:bitstring;
+    let one = firstPart(h,r) in
+    let q = exportKey(incrementalSecret(h,r),e) in
+    let ak = advanceAuth(rk,q,e) in
+    out(net,one);
+    in(net,p:bitstring);
+    if digest(p) = h then
+    let two = lastPart(p,r) in
+    event completed(e,p,one,two,q);
+    out(net,(two,cipherMAC(ak,e,one,two))).
+
+process
+    ! new rk:bitstring; in(net,e:bitstring);
+      (offer(rk,e) | encapsulate(rk,e))

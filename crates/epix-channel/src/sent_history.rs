@@ -112,7 +112,9 @@ pub(super) fn record_live_sibling_slots(
 impl ChannelDb {
     pub(super) fn migrate_sent_history(&self) -> Result<()> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let Some(tx) = Self::begin_migration(&mut conn, 8)? else {
+            return Ok(());
+        };
         if !Self::table_columns(&tx, "msg")?.contains("source_id") {
             tx.execute_batch("ALTER TABLE msg ADD COLUMN source_id TEXT")
                 .map_err(db_err)?;

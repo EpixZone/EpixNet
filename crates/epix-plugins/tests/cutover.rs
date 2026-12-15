@@ -274,7 +274,8 @@ async fn first_and_second_start(xites: Xites) {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(bundle["v"], 4, "{bundle}");
+    assert_eq!(bundle["v"], 5, "{bundle}");
+    assert!(epix_pairwise_engine::bundle::verify_bundle(&bundle));
     assert_eq!(bundle["auth"], alice);
     assert!(
         bundle["pqk"].is_string(),
