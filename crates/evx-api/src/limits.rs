@@ -17,7 +17,7 @@ pub struct Limits {
     pub fuel: u64,
     /// Maximum broker calls per invocation.
     pub host_calls: u32,
-    /// Workspace storage quota in bytes, including staging copies.
+    /// Workspace quota including staging copies, or terminal snapshot size.
     pub storage_bytes: u64,
     /// Supervisor wall-clock deadline for the whole invocation, in seconds.
     pub wall_seconds: f64,
@@ -45,6 +45,20 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Intersect two valid budgets without widening any individual field.
+    pub fn restricted_to(&self, ceiling: &Self) -> Self {
+        Self {
+            memory_bytes: self.memory_bytes.min(ceiling.memory_bytes),
+            fuel: self.fuel.min(ceiling.fuel),
+            host_calls: self.host_calls.min(ceiling.host_calls),
+            storage_bytes: self.storage_bytes.min(ceiling.storage_bytes),
+            wall_seconds: self.wall_seconds.min(ceiling.wall_seconds),
+            host_call_seconds: self.host_call_seconds.min(ceiling.host_call_seconds),
+            process_cpu_seconds: self.process_cpu_seconds.min(ceiling.process_cpu_seconds),
+            process_rss_bytes: self.process_rss_bytes.min(ceiling.process_rss_bytes),
+        }
+    }
+
     /// Reject values outside the supported envelope. Ranges are deliberately
     /// generous upper bounds for a desktop host; production policy narrows them.
     pub fn validate(&self) -> Result<(), Denied> {

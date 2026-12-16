@@ -20,18 +20,24 @@ use std::collections::BTreeSet;
 /// foreground grant with no file helpers can use these higher limits.
 #[cfg(not(mobile_evx))]
 const TERMINAL_CEILING: Limits = Limits {
-    fuel: 300_000_000_000,
-    host_calls: 16_000,
-    wall_seconds: 300.0,
-    process_cpu_seconds: 60.0,
+    memory_bytes: 192 * 1024 * 1024,
+    fuel: 1_000_000_000_000,
+    host_calls: 16_384,
+    wall_seconds: 600.0,
+    host_call_seconds: 30.0,
+    process_cpu_seconds: 180.0,
+    process_rss_bytes: 1024 * 1024 * 1024,
     storage_bytes: 0,
-    ..HOST_CEILING
 };
 
 pub(crate) fn ceiling(caps: &BTreeSet<Capability>) -> Limits {
     #[cfg(not(mobile_evx))]
     if caps.iter().any(|cap| cap.is_channel()) && caps.iter().all(|cap| cap.is_interactive()) {
-        return TERMINAL_CEILING;
+        let mut limit = TERMINAL_CEILING;
+        if caps.contains(&Capability::TerminalStorage) {
+            limit.storage_bytes = 4 * 1024 * 1024;
+        }
+        return limit;
     }
     let _ = caps;
     HOST_CEILING
@@ -106,26 +112,24 @@ pub(crate) fn clamp_for(requested: &Limits, caps: &BTreeSet<Capability>) -> Resu
     requested
         .validate()
         .map_err(|denied| format!("requested limits refused: {denied}"))?;
-    let clamped = Limits {
-        memory_bytes: requested.memory_bytes.min(ceiling.memory_bytes),
-        fuel: requested.fuel.min(ceiling.fuel),
-        host_calls: requested.host_calls.min(ceiling.host_calls),
-        storage_bytes: requested.storage_bytes.min(ceiling.storage_bytes),
-        wall_seconds: requested.wall_seconds.min(ceiling.wall_seconds),
-        host_call_seconds: requested
-            .host_call_seconds
-            .min(ceiling.host_call_seconds),
-        process_cpu_seconds: requested
-            .process_cpu_seconds
-            .min(ceiling.process_cpu_seconds),
-        process_rss_bytes: requested
-            .process_rss_bytes
-            .min(ceiling.process_rss_bytes),
-    };
+    let clamped = requested.restricted_to(&ceiling);
     clamped
         .validate()
         .map_err(|denied| format!("host limit ceiling is not a valid limits object: {denied}"))?;
     Ok(clamped)
+}
+
+/// Earlier terminal.storage grants predate configurable quotas. They
+/// record zero workspace bytes and allow the original 2 MiB snapshot.
+/// Only the dedicated persistent program has this capability.
+pub(crate) fn approved_limits(grant: &Limits, caps: &BTreeSet<Capability>) -> Result<Limits, String> {
+    let mut approved = clamp_for(grant, caps)?;
+    if approved.storage_bytes == 0 && caps.contains(&Capability::TerminalStorage)
+        && ceiling(caps).storage_bytes > 0
+    {
+        approved.storage_bytes = 2 * 1024 * 1024;
+    }
+    Ok(approved)
 }
 
 /// The field-wise largest of several requests: what a whole xite asks for

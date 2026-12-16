@@ -60,6 +60,7 @@ pub fn execute_module(
         .map_err(|_| "Wasm validation or compilation failed".to_string())?;
     let options = RunOptions {
         limits,
+        unlimited_runtime: false,
         artifact_sha256: artifact.sha256,
         engine_key: artifact.engine_key,
     };

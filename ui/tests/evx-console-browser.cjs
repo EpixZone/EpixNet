@@ -11,13 +11,13 @@ const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,w
 
 // Use the shipped wrapper link and consent renderers in both routing modes.
 const wrapperSource = fs.readFileSync(path.resolve(__dirname,"../media/all.js"),"utf8");
-const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxSessionHtml","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice"].map(name => {
+const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice"].map(name => {
   const start = wrapperSource.indexOf("Wrapper.prototype."+name+" = function");
   const end = wrapperSource.indexOf("\n    };",start);
   assert.ok(start>0 && end>start);
   return wrapperSource.slice(start,end+"\n    };".length);
 });
-const wrapperMethods = "window.Wrapper=function(){};"+methods.join("\n");
+const wrapperMethods = "window.Wrapper=function(){};var indexOf=[].indexOf;"+methods.join("\n");
 async function openFixture(page,url) {
   await page.route(url,route => route.fulfill({contentType:"text/html",body:"<main></main>"}));
   await page.goto(url);
@@ -228,6 +228,47 @@ async function main() {
     assert.ok(await page.locator(".notifications").evaluate(node=>node.scrollTop<32));
     assert.ok(await page.locator(".notifications .evx-session-target").evaluateAll(nodes=>nodes.every(node=>node.scrollWidth<=node.clientWidth+1)));
     await page.evaluate(()=>document.querySelector(".notifications").remove());
+    // The resource prompt is a native wrapper modal. The selected budget and
+    // controls must remain readable even when the permission list scrolls.
+    await page.evaluate(({m,limits})=>{
+      Object.assign(fixture.wrapper,{allowed_event_constructors:[MouseEvent,KeyboardEvent,PointerEvent],CHOICE_GUARD_MS:0});
+      const data=fixture.data;
+      const program=data.declaration.programs.pull;
+      const previous={...limits,memory_bytes:64*m};
+      const next={...previous,memory_bytes:128*m,storage_bytes:4*m};
+      Object.assign(program,{capabilities:["terminal.io","terminal.storage","network.http"],
+        destinations:{"network.http":["*"]},effective_limits:previous,host_ceiling:next});
+      data.host.terminal_resources=true;
+      data.publisher=data.xite;
+      const options={persistent_storage:true,resource_limits:next,guest_ram_bytes:96*m};
+      const resources=fixture.wrapper.evxTerminalResources(data,"pull",options,previous,{});
+      const body=fixture.wrapper.evxPromptBody(data,"pull",true,null,null,options,resources);
+      fixture.review=()=>{
+        fixture.answer="pending";
+        fixture.wrapper.displayChoice("evx-prompt-budget",body,[
+          {caption:"Allow and remember",value:"enable"},{caption:"Allow once",value:"once"},
+          {caption:"Deny",value:"deny",safe:true}
+        ],value=>{fixture.answer=value;});
+      };
+    },{m,limits});
+    for (const [width,height,choice] of [[320,540,"deny"],[390,740,"once"],[1280,800,"enable"],[740,420,null]]) {
+      await page.setViewportSize({width,height});
+      await page.evaluate(()=>fixture.review());
+      const dialog=page.getByRole("dialog",{name:"Allow higher limits?"});
+      await dialog.waitFor();
+      assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Deny");
+      assert.equal(await dialog.locator(".evx-raised").count(),3);
+      assert.match(await dialog.innerText(),/96 MiB/);
+      assert.ok(await dialog.locator(".message").evaluate(n=>n.scrollTop===0 && n.scrollWidth<=n.clientWidth+1));
+      assert.ok(await dialog.locator(".buttons a").evaluateAll(nodes=>nodes.every(node=>{
+        const rect=node.getBoundingClientRect();
+        return rect.left>=0 && rect.right<=innerWidth && rect.bottom<=innerHeight && rect.top>=0;
+      })));
+      if (choice) await dialog.locator(".button-choice-"+choice).click();
+      else await page.keyboard.press("Escape");
+      await dialog.waitFor({state:"detached"});
+      assert.equal(await page.evaluate(()=>fixture.answer),choice);
+    }
     await page.evaluate(()=>{fixture.uiState="absent";fixture.view.show();});
     assert.match(await page.locator("main").innerText(),/no EVX declaration/);
     assert.equal(await page.getByRole("button",{name:"Review and enable EVX"}).count(),0);

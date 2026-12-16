@@ -70,6 +70,7 @@ fn run(artifact: &[u8], artifact_sha256: &str, engine_key: &str) -> WorkerResult
         artifact_sha256: artifact_sha256.into(),
         engine_key: engine_key.into(),
         limits: Limits::default(),
+        unlimited_runtime: false,
     })
     .unwrap();
     match strict::parse_typed::<FromWorker>(&worker("run", &init)).unwrap() {

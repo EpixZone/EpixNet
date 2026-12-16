@@ -47,6 +47,8 @@ pub enum ToWorker {
         /// may have been replaced since the artifact was built.
         engine_key: String,
         limits: Limits,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unlimited_runtime: bool,
     },
     /// Reply to one broker call.
     #[serde(rename = "response")]
@@ -261,6 +263,7 @@ mod tests {
             artifact_sha256: "0".repeat(64),
             engine_key: "fixture".into(),
             limits: Limits::default(),
+            unlimited_runtime: false,
         };
         assert!(encode(&init).is_err());
         assert!(encode_worker_init(&init).is_ok());
@@ -292,6 +295,7 @@ mod tests {
             artifact_sha256: "0".repeat(64),
             engine_key: String::new(),
             limits: Limits::default(),
+            unlimited_runtime: false,
         };
         let padding = MAX_ARTIFACT_FRAME - serde_json::to_vec(&init).unwrap().len();
         if let ToWorker::Init { engine_key, .. } = &mut init {
@@ -313,6 +317,7 @@ mod tests {
             artifact_sha256: "0".repeat(64),
             engine_key: "evx-core-v1/fixture".into(),
             limits: Limits::default(),
+            unlimited_runtime: false,
         };
         let mut value = serde_json::to_value(&init).unwrap();
         assert_eq!(value["engine_key"], "evx-core-v1/fixture");

@@ -89,6 +89,10 @@ pub struct RunOptions {
     pub accepts_tracker_refresh: bool,
     /// Only for a user-opened foreground session.
     pub interactive: Option<Box<InteractiveHost>>,
+    /// An explicitly approved foreground session can run without a wall deadline.
+    pub unlimited_runtime: bool,
+    /// Persistent snapshots need more IPC bandwidth than a text terminal.
+    pub persistent_terminal_storage: bool,
     pub revoke_before_call: Option<u32>,
     pub stall_broker: bool,
     pub revoke_at_file_commit: bool,
@@ -102,6 +106,15 @@ pub struct RunOptions {
     /// never derives from guest input, like `before_file_commit` above.
     pub after_file_commit_authorized: Option<Box<FileCommitHook>>,
     pub after_file_result: Option<Box<FileCommitHook>>,
+}
+
+impl RunOptions {
+    fn terminal_output_quota(&self) -> Option<usize> {
+        self.interactive.as_ref().map(|_| {
+            let mib = if self.persistent_terminal_storage { 64 } else { 8 };
+            mib * 1024 * 1024
+        })
+    }
 }
 
 const POLL: Duration = Duration::from_millis(20);
@@ -135,6 +148,9 @@ pub fn run_guest_with_admission(
     options: RunOptions,
     admit: impl FnOnce(&evx_api::Grant) -> Result<(), Denied>,
 ) -> RunResult {
+    if options.unlimited_runtime && options.interactive.is_none() {
+        return RunResult::denied("unlimited runtime requires an interactive session");
+    }
     if let Err(error) = broker.check_backend(config) {
         return RunResult::from_denial(error);
     }
@@ -253,6 +269,7 @@ fn execute(
         artifact_sha256: artifact.sha256.clone(),
         engine_key: artifact.engine_key.clone(),
         limits: limits.clone(),
+        unlimited_runtime: options.unlimited_runtime,
     }) {
         Ok(frame) => frame,
         Err(e) => return RunResult::from_denial(e),
@@ -272,7 +289,7 @@ fn execute(
             Role::Guest,
             tx.clone(),
             None,
-            options.interactive.is_some(),
+            options.terminal_output_quota(),
         ) {
             Ok(peer) => peer,
             Err(e) => return RunResult::from_denial(e),
@@ -544,7 +561,9 @@ impl<'a> Loop<'a> {
         if self.revoked() {
             return Err(Denied::Cancelled("execution grant revoked".into()));
         }
-        if now.duration_since(self.started).as_secs_f64() >= limits.wall_seconds {
+        if !self.options.unlimited_runtime
+            && now.duration_since(self.started).as_secs_f64() >= limits.wall_seconds
+        {
             return Ok(Some((
                 Status::Timeout,
                 None,
@@ -663,7 +682,7 @@ impl<'a> Loop<'a> {
     ) -> Result<(), Denied> {
         match event {
             Some(Event::Stderr(role, _, chunk)) => {
-                let (_, quota) = output_limits(role, self.options.interactive.is_some());
+                let (_, quota) = output_limits(role, self.options.terminal_output_quota());
                 if let Some(peer) = self.peer_mut(role) {
                     peer.output_bytes += chunk.len();
                     if peer.output_bytes > quota {
@@ -682,7 +701,7 @@ impl<'a> Loop<'a> {
                 let _ = stream;
             }
             Some(Event::Frame(role, _, body)) => {
-                let (max_frames, quota) = output_limits(role, self.options.interactive.is_some());
+                let (max_frames, quota) = output_limits(role, self.options.terminal_output_quota());
                 let peer = self
                     .peer_mut(role)
                     .ok_or_else(|| Denied::new("stale helper message"))?;
@@ -837,9 +856,11 @@ impl<'a> Loop<'a> {
                     let Some(handler) = &self.options.interactive else {
                         return self.reply(Response::error("terminal unavailable"));
                     };
-                    let deadline = (Instant::now()
-                        + Duration::from_secs_f64(limits.host_call_seconds))
-                    .min(self.started + Duration::from_secs_f64(limits.wall_seconds));
+                    let mut deadline =
+                        Instant::now() + Duration::from_secs_f64(limits.host_call_seconds);
+                    if !self.options.unlimited_runtime {
+                        deadline = deadline.min(self.started + Duration::from_secs_f64(limits.wall_seconds));
+                    }
                     self.exchange = Some((deadline, handler(decoded, deadline)));
                     return Ok(());
                 }

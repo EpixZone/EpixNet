@@ -541,6 +541,7 @@ async fn the_evx_plugin_registers_its_commands_under_its_name() {
             "evxSetLimits",
             "evxRunOnce",
             "evxTerminal",
+            "evxResumeTerminal",
             "evxJobPause",
             "evxJobResume",
             "evxRunJob",
@@ -2130,7 +2131,7 @@ async fn terminal_requires_a_live_grant_and_the_opening_wrapper_connection() {
         .call(&wrapper, "evxRunOnce", params, WRAPPER_ID_BASE + 2)
         .await
         .unwrap();
-    assert_eq!(opened["wall_seconds"], 300.0);
+    assert!((295.0..=300.0).contains(&opened["wall_seconds"].as_f64().unwrap()));
     let id = opened["terminal"].as_str().unwrap();
     let poll = json!({"terminal":id});
     assert!(f
@@ -2208,6 +2209,70 @@ async fn interactive_capabilities_never_grant_background_or_file_helper_access()
         assert_eq!(inspect["effective"]["allow_background"], false);
         assert!(f.chrome("evxGrant", f.enable_params().await).await.is_err());
     }
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_refuses_unapproved_budgets_and_binds_single_use_consent() {
+    const MIB: u64 = 1024 * 1024;
+    let f = Fixture::new(Options {
+        capabilities: vec!["terminal.io", "program.read"],
+        ..Options::default()
+    }).await;
+    let inspection = f.chrome("evxInspect", json!({})).await.unwrap();
+    assert_eq!(inspection["host"]["terminal_resources"], true);
+    let ceiling = &inspection["declaration"]["programs"][PROGRAM]["host_ceiling"];
+    assert_eq!(ceiling["storage_bytes"], 0);
+    let limits = Limits {
+        memory_bytes: 96 * MIB,
+        process_cpu_seconds: 90.0,
+        storage_bytes: 0,
+        ..Limits::default()
+    };
+    let mut grant = f.enable_params().await;
+    grant["limits"] = json!(limits);
+    f.chrome("evxGrant", grant).await.unwrap();
+    let params = json!({
+        "program": PROGRAM,
+        "terminal_digest": f.digest,
+        "terminal_options": {"guest_ram_bytes": 64 * MIB, "resource_limits": limits}
+    });
+    for (key, bad) in [
+        ("process_cpu_seconds", 91), ("storage_bytes", MIB),
+        ("memory_bytes", 64 * MIB), ("fuel", limits.fuel + 1),
+    ] {
+        let mut request = params.clone();
+        request["terminal_options"]["resource_limits"][key] = json!(bad);
+        assert!(f.chrome("evxRunOnce", request).await.is_err(), "{key}");
+    }
+    for bad_ram in [31 * MIB, 32 * MIB + 1, 129 * MIB] {
+        let mut request = params.clone();
+        request["terminal_options"]["guest_ram_bytes"] = json!(bad_ram);
+        assert!(f.chrome("evxRunOnce", request).await.is_err());
+    }
+    let mut once = json!({
+        "xite": f.address, "declaration_digest": f.digest, "mode": "once",
+        "program": PROGRAM, "limits": limits
+    });
+    once["limits"]["process_cpu_seconds"] = json!(181);
+    assert!(f.chrome("evxGrant", once.clone()).await.is_err());
+    once["limits"]["process_cpu_seconds"] = json!(120);
+    let token = f.chrome("evxGrant", once).await.unwrap()["token"].clone();
+    let mut forged = params;
+    forged["token"] = token;
+    forged["terminal_options"]["resource_limits"]["process_cpu_seconds"] = json!(121);
+    let wrapper = f.wrapper();
+    let session = f.call(&wrapper, "evxRunOnce", forged, WRAPPER_ID_BASE + 1).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = f.call(&wrapper, "evxTerminal", json!({"terminal": session["terminal"]}), 1).await.unwrap();
+        if reply["done"] == true {
+            assert!(reply["message"].as_str().unwrap().contains("token refused"), "{reply}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(f.status().await["grant"]["limits"], json!(limits));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

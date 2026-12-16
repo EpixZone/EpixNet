@@ -241,7 +241,7 @@ pub(crate) fn activate(
                 return Ok(Response::error("capability denied"));
             }
             Ok(match request {
-                Request::TerminalIo { .. } | Request::SessionBinary { .. } | Request::ProgramRead { .. }
+                Request::TerminalIo { .. } | Request::SessionBinary { .. } | Request::ProgramRead { .. } | Request::TerminalStorage { .. }
                 | Request::NetworkPing { .. } | Request::NetworkTcp(_) | Request::NetworkUdp(_)
                 | Request::NetworkHttp { .. } | Request::EpixConnect(_) =>
                     Response::error("interactive EVX requires a desktop worker"),

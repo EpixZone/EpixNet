@@ -200,6 +200,7 @@ impl WindowsExecutor {
             artifact_sha256: artifact.sha256.clone(),
             engine_key: artifact.engine.clone(),
             limits: limits.clone(),
+            unlimited_runtime: false,
         })
         .map_err(|e| fail(&e.to_string()))?;
         let mut invocation = Invocation::spawn(&self.worker, "run", limits, cancel)?;
@@ -298,6 +299,7 @@ pub fn worker_main() -> io::Result<()> {
                         artifact_sha256,
                         engine_key,
                         limits,
+                        unlimited_runtime: false,
                     } => (artifact, artifact_sha256, engine_key, limits),
                     _ => return Err(fail("artifact initialization required")),
                 };
@@ -311,6 +313,7 @@ pub fn worker_main() -> io::Result<()> {
                     // own, so a replaced worker refuses an older artifact.
                     &evx_runtime::RunOptions {
                         limits,
+                        unlimited_runtime: false,
                         artifact_sha256,
                         engine_key,
                     },

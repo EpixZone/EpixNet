@@ -18,6 +18,7 @@ fn execute(dir: &Path, name: &str, limits: Limits) -> evx_runtime::ExecReport {
     let artifact = std::fs::read(dir.join(format!("{name}.artifact"))).unwrap();
     let options = RunOptions {
         limits,
+        unlimited_runtime: false,
         artifact_sha256: std::fs::read_to_string(dir.join(format!("{name}.sha256"))).unwrap(),
         engine_key: std::fs::read_to_string(dir.join(format!("{name}.engine"))).unwrap(),
     };

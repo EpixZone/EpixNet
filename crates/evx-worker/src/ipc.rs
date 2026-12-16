@@ -73,6 +73,7 @@ mod tests {
             artifact_sha256: "0".repeat(64),
             engine_key: "fixture".into(),
             limits: evx_api::Limits::default(),
+            unlimited_runtime: false,
         };
         let encoded = encode_worker_init(&init).unwrap();
         assert_eq!(read_worker_init(&mut Cursor::new(&encoded)).unwrap(), init);
