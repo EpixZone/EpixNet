@@ -279,7 +279,7 @@ impl Peer {
         events: SyncSender<Event>,
         lease: Option<RawLease>,
     ) -> Result<Peer, Denied> {
-        Self::spawn_with_io(config, mode, cwd, role, events, lease, false)
+        Self::spawn_with_io(config, mode, cwd, role, events, lease, None)
     }
 
     pub(crate) fn spawn_with_io(
@@ -289,7 +289,7 @@ impl Peer {
         role: Role,
         events: SyncSender<Event>,
         lease: Option<RawLease>,
-        interactive: bool,
+        terminal_quota: Option<usize>,
     ) -> Result<Peer, Denied> {
         // Hold through spawn so quarantine and admission have one order.
         // No broker callbacks occur while holding this lock.
@@ -347,7 +347,7 @@ impl Peer {
             return Err(error);
         }
         let tx = events.clone();
-        std::thread::spawn(move || read_frames(role, id, stdout, tx, interactive));
+        std::thread::spawn(move || read_frames(role, id, stdout, tx, terminal_quota));
         std::thread::spawn(move || read_stderr(role, id, stderr, events));
         if resume_thread(thread.raw()).is_err() {
             peer.close(Duration::from_millis(50), Duration::from_secs(2))

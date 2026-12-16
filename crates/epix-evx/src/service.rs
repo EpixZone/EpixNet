@@ -73,7 +73,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::checkpoint;
-use crate::limits::{ceiling, clamp, clamp_for, combine, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS};
+use crate::limits::{approved_limits, ceiling, clamp, clamp_for, combine, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS};
 #[cfg(not(mobile_evx))]
 use crate::terminal::{Session, Terminals};
 use crate::scheduler::{backoff, Scheduler};
@@ -470,6 +470,7 @@ impl Inspection {
             if let Some(program) = self.declaration.programs.get(id) {
                 let effective = clamp_for(&program.limits, &program.capabilities).ok();
                 entry.insert("effective_limits".into(), limits_json(effective.as_ref()));
+                entry.insert("host_ceiling".into(), limits_json(Some(&ceiling(&program.capabilities))));
             }
         }
         let mut unsupported = summary
@@ -577,8 +578,8 @@ pub struct GrantRequest {
     /// The program an `once` grant covers; refused for `enable`.
     #[serde(default)]
     pub program: Option<String>,
-    /// Limits the wrapper proposes for an `enable` grant, clamped to the
-    /// host ceiling; the declaration's own request when absent.
+    /// Proposed limits for a saved grant or one interactive invocation.
+    /// Without an override the declaration supplies the request.
     #[serde(default)]
     pub limits: Option<Limits>,
     /// Free-text label stored with an `enable` grant.
@@ -770,7 +771,7 @@ pub struct EvxService {
     pub(crate) state: DurableState,
     #[cfg(not(mobile_evx))]
     pub(crate) terminals: Terminals,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     /// Keeps an in-memory node's throwaway state directory alive.
     _scratch: Option<tempfile::TempDir>,
     /// The worker binary, when one was found at start.
@@ -1388,6 +1389,13 @@ impl EvxService {
         }
         let asked_unix = self.asked.lock().ok().and_then(|asked| asked.get(xite).copied());
         let running = !self.run_lock_free(xite).await;
+        // The saved grant can be larger than this boot's actual budget.
+        #[cfg(not(mobile_evx))]
+        let active_limits = self.running.lock().ok()
+            .and_then(|brokers| brokers.get(xite).cloned())
+            .map(|broker| broker.limits());
+        #[cfg(mobile_evx)]
+        let active_limits: Option<Limits> = None;
         let busy_workers = self.scheduler.busy();
         let jobs_json: Vec<Value> = jobs
             .iter()
@@ -1445,6 +1453,7 @@ impl EvxService {
             "runs": runs.iter().take(STATUS_RUNS).map(run_json).collect::<Vec<_>>(),
             "run_count": runs.len(),
             "running": running,
+            "active_limits": active_limits,
             "reasons": reasons,
             "asked_unix": asked_unix,
             "host": host_json(execution.clone(), &stored.as_ref().map(|(grant, _)| grant.capabilities.clone()).unwrap_or_default()),
@@ -1564,8 +1573,8 @@ impl EvxService {
                 }))
             }
             GrantMode::Once => {
-                if request.limits.is_some() || request.label.is_some() {
-                    return Err("limits and label apply to mode enable only".into());
+                if request.label.is_some() {
+                    return Err("label applies to mode enable only".into());
                 }
                 let program = request
                     .program
@@ -1584,7 +1593,10 @@ impl EvxService {
                     return Err("shown applies to mode enable only for this program".into());
                 }
                 let scope = signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
-                let binding = token_binding(&inspection.digest, signer.as_deref().zip(scope.as_ref()));
+                if let Some(selected) = &request.limits {
+                    crate::limits::validate_once_limits(selected, &declared.capabilities)?;
+                }
+                let binding = token_binding(&inspection.digest, signer.as_deref().zip(scope.as_ref()), request.limits.as_ref());
                 let token = self
                     .state
                     .allow_once(xite, &binding, program)
@@ -2045,9 +2057,13 @@ impl EvxService {
         let revocations = self.revocations_of(xite);
         let tracker_signer = tracker_signer_for(&declared.capabilities, &inspection)?;
         let requested_urls = tracker_signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
+        #[cfg(not(mobile_evx))]
+        let selected = terminal.as_ref().and_then(|session| session.resource_limits.as_ref());
+        #[cfg(mobile_evx)]
+        let selected: Option<&Limits> = None;
         let (capabilities, limits, generation, authority, approved_urls) = match (trigger, token) {
             (Trigger::Once, Some(token)) => {
-                let binding = token_binding(&inspection.digest, tracker_signer.as_deref().zip(requested_urls.as_ref()));
+                let binding = token_binding(&inspection.digest, tracker_signer.as_deref().zip(requested_urls.as_ref()), selected);
                 let spent = self.state.consume_allow_once(xite, token, &binding, program)
                     .map_err(|error| format!("EVX state: {error}"))?;
                 if !spent {
@@ -2058,7 +2074,8 @@ impl EvxService {
                     .as_ref()
                     .map(|(_, generations)| generations.generation)
                     .unwrap_or(1);
-                (declared.capabilities.clone(), clamp_for(&declared.limits, &declared.capabilities)?, generation, Authority::Once, requested_urls)
+                let budget = approved_limits(selected.unwrap_or(&declared.limits), &declared.capabilities)?;
+                (declared.capabilities.clone(), budget, generation, Authority::Once, requested_urls)
             }
             (trigger, _) => {
                 let (grant, generations) = inspection
@@ -2098,11 +2115,20 @@ impl EvxService {
                 }
                 // A grant covers a Xite. Each worker receives only its own
                 // capabilities, so a sibling can't inherit terminal budgets.
-                let limits = clamp_for(&grant.limits, &declared.capabilities)?;
+                let limits = approved_limits(&grant.limits, &declared.capabilities)?;
                 (declared.capabilities.clone(), limits, generations.generation, authority, grant.tracker_urls.clone())
             }
         };
 
+        // Recheck the selection after the asynchronous file reads. A grant
+        // may have been reduced since the wrapper opened this terminal.
+        let limits = match selected {
+            Some(request) if request.restricted_to(&limits) != *request => {
+                return Err("EVX limits changed. Review the resource settings and boot again.".into());
+            }
+            Some(request) => request.clone(),
+            None => limits,
+        };
         let service = Arc::clone(self);
         let xite_owned = xite.to_string();
         let content = inspection.content.clone();
@@ -2417,7 +2443,7 @@ impl EvxService {
                     && active.generation == generations.generation
                     && active.capabilities.is_subset(&grant.capabilities)
                     && active.runtime_profiles.is_subset(&grant.runtime_profiles) => {
-                        let limits = clamp_for(&grant.limits, &active.capabilities)?;
+                        let limits = approved_limits(&grant.limits, &active.capabilities)?;
                         broker.set_limits(limits).map_err(|error| format!("EVX broker: {error}"))?;
                     }
                 _ => broker.revoke(),
@@ -2504,6 +2530,10 @@ impl EvxService {
         };
         let (broker, config) = self.prepare_backend(xite, broker_grant, admitted.limits.clone(), true)?
             .ok_or("execution workspace unavailable")?;
+        #[cfg(not(mobile_evx))]
+        if terminal.as_ref().is_some_and(|session| session.resource_limits.is_some()) {
+            broker.cap_at_initial_limits();
+        }
         let _policy = self.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
         {
             let mut running = self.running.lock().map_err(|_| "EVX running state unavailable")?;
@@ -2763,7 +2793,16 @@ fn tracker_signer_for(capabilities: &BTreeSet<Capability>, inspection: &Inspecti
     }
 }
 
-fn token_binding(digest: &str, tracker: Option<(&str, &BTreeSet<String>)>) -> String {
+fn token_binding(digest: &str, tracker: Option<(&str, &BTreeSet<String>)>, selected: Option<&Limits>) -> String {
+    // Interactive programs cannot request tracker capabilities. Bind the
+    // exact one-time budget so its token cannot authorize a larger run.
+    if let Some(limits) = selected {
+        let mut hash = Sha256::new();
+        hash.update(b"evx-terminal-limits-v1");
+        hash.update(digest.as_bytes());
+        hash.update(serde_json::to_vec(limits).expect("validated EVX limits"));
+        return hex::encode(hash.finalize());
+    }
     let Some((signer, urls)) = tracker else { return digest.to_owned() };
     // A sorted, length-delimited scope binds exact canonical destinations
     // independent of source order and never matches a legacy tracker token.
@@ -2808,6 +2847,8 @@ fn host_json(execution: Result<(), String>, caps: &BTreeSet<Capability>) -> Valu
     json!({
         "execution": execution.is_ok(),
         "mobile_interpreter": cfg!(mobile_evx),
+        "terminal_options": !cfg!(mobile_evx),
+        "terminal_resources": !cfg!(mobile_evx),
         "reason": execution.err(),
         "ceiling": limits_json(Some(&ceiling(caps))),
         "background": {

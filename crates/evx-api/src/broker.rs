@@ -27,6 +27,8 @@ pub enum Capability {
     TrackersRefresh,
     #[serde(rename = "terminal.io")]
     TerminalIo,
+    #[serde(rename = "terminal.storage")]
+    TerminalStorage,
     #[serde(rename = "program.read")]
     ProgramRead,
     #[serde(rename = "network.ping")]
@@ -58,15 +60,16 @@ impl Capability {
         matches!(self, Self::TerminalIo | Self::SessionBinary)
     }
     pub fn is_interactive(self) -> bool {
-        self.is_channel() || self.is_network() || self == Self::ProgramRead
+        self.is_channel() || self.is_network() || matches!(self, Self::ProgramRead | Self::TerminalStorage)
     }
-    pub fn all() -> [Capability; 12] {
+    pub fn all() -> [Capability; 13] {
         [
             Capability::WorkspaceRead,
             Capability::WorkspaceWrite,
             Capability::GameScoreGet,
             Capability::TrackersRefresh,
             Capability::TerminalIo,
+            Capability::TerminalStorage,
             Capability::ProgramRead,
             Capability::NetworkPing,
             Capability::SessionBinary,
@@ -84,6 +87,7 @@ impl Capability {
             Capability::GameScoreGet => "game.score.get",
             Capability::TrackersRefresh => "trackers.refresh",
             Capability::TerminalIo => "terminal.io",
+            Capability::TerminalStorage => "terminal.storage",
             Capability::ProgramRead => "program.read",
             Capability::NetworkPing => "network.ping",
             Capability::SessionBinary => "session.binary",
@@ -113,6 +117,8 @@ pub enum Request {
     TrackersRefresh,
     #[serde(rename = "terminal.io")]
     TerminalIo { output: String, wait_ms: u32 },
+    #[serde(rename = "terminal.storage")]
+    TerminalStorage { operation: StorageOperation },
     #[serde(rename = "program.read")]
     ProgramRead { offset: u32 },
     #[serde(rename = "network.ping")]
@@ -138,6 +144,21 @@ pub enum Request {
     EpixConnect(PeerAction),
 }
 
+/// An opaque snapshot belonging to the selected terminal program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StorageOperation {
+    Status {},
+    Read { offset: u32 },
+    Begin {},
+    Append {
+        offset: u32,
+        #[serde(with = "crate::frames::b64")]
+        data_b64: Vec<u8>,
+    },
+    Commit { bytes: u32 },
+}
+
 impl Request {
     pub fn capability(&self) -> Capability {
         match self {
@@ -146,6 +167,7 @@ impl Request {
             Request::GameScoreGet => Capability::GameScoreGet,
             Request::TrackersRefresh => Capability::TrackersRefresh,
             Request::TerminalIo { .. } => Capability::TerminalIo,
+            Request::TerminalStorage { .. } => Capability::TerminalStorage,
             Request::ProgramRead { .. } => Capability::ProgramRead,
             Request::NetworkPing { .. } => Capability::NetworkPing,
             Request::SessionBinary { .. } => Capability::SessionBinary,
@@ -241,7 +263,13 @@ impl Request {
                     return Err(Denied::new("invalid ping destination"));
                 }
             }
-            Request::ProgramRead { .. } | Request::GameScoreGet | Request::TrackersRefresh => {}
+            Request::TerminalStorage { operation: StorageOperation::Append { data_b64, .. } }
+                if data_b64.is_empty() || data_b64.len() > 2048 =>
+            {
+                return Err(Denied::new("invalid terminal storage chunk"));
+            }
+            Request::TerminalStorage { .. } | Request::ProgramRead { .. } |
+                Request::GameScoreGet | Request::TrackersRefresh => {}
         }
         Ok(())
     }
@@ -282,9 +310,22 @@ pub enum Response {
         ok: bool,
         input: String,
     },
+    StorageStatus {
+        ok: bool,
+        enabled: bool,
+        shutdown: bool,
+    },
     Pong {
         ok: bool,
         micros: u64,
+    },
+    // First program.read reply when a guest memory size was selected.
+    // Keep the more specific variant before Read for untagged decoding.
+    ProgramStart {
+        ok: bool,
+        data_b64: String,
+        bytes: usize,
+        guest_ram_bytes: u32,
     },
     Read {
         ok: bool,
@@ -328,7 +369,9 @@ impl Response {
             | Response::Http { ok, .. }
             | Response::Message { ok, .. }
             | Response::Terminal { ok, .. }
+            | Response::StorageStatus { ok, .. }
             | Response::Pong { ok, .. }
+            | Response::ProgramStart { ok, .. }
             | Response::Read { ok, .. }
             | Response::Write { ok, .. }
             | Response::Queued { ok, .. }

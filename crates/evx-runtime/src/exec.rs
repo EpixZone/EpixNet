@@ -43,6 +43,7 @@ pub trait HostCalls: Send {
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub limits: Limits,
+    pub unlimited_runtime: bool,
     /// Expected artifact digest; execution refuses a mismatch.
     pub artifact_sha256: String,
     /// Expected engine key; execution refuses a mismatch.
@@ -295,7 +296,11 @@ pub unsafe fn run(artifact: &[u8], options: &RunOptions, host: Box<dyn HostCalls
     }
     // Epoch deadline: a ticker thread advances the engine epoch every 10 ms
     // and the store traps once the wall budget elapses.
-    let ticks = ((options.limits.wall_seconds / EPOCH_TICK.as_secs_f64()).ceil() as u64).max(1);
+    let ticks = if options.unlimited_runtime {
+        u64::MAX
+    } else {
+        ((options.limits.wall_seconds / EPOCH_TICK.as_secs_f64()).ceil() as u64).max(1)
+    };
     store.set_epoch_deadline(ticks);
     store.epoch_deadline_trap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -382,6 +387,7 @@ mod tests {
     fn options(artifact: &crate::Artifact, limits: Limits) -> RunOptions {
         RunOptions {
             limits,
+            unlimited_runtime: false,
             artifact_sha256: artifact.sha256.clone(),
             engine_key: artifact.engine_key.clone(),
         }

@@ -1997,6 +1997,8 @@ if (window.getComputedStyle(document.body).transform) {
         return this.actionPermissionAdd(message);
       } else if (cmd === "evxRequest") {
         return this.actionEvxRequest(message);
+      } else if (cmd === "evxResumeTerminal") {
+        return this.actionEvxResumeTerminal(message);
       } else if (cmd === "evxRecoverWorkspace" || cmd === "evxRequestRevoke") {
         return this.actionEvxManage(message);
       } else if (cmd === "evxGrant" || cmd === "evxRunOnce") {
@@ -2289,8 +2291,144 @@ if (window.getComputedStyle(document.body).transform) {
     // every failure answer the page and send nothing. The answer closure
     // settles once: the dialog's close cross and its buttons both route
     // through it.
+    Wrapper.prototype.evxTerminalTickets = function (xite, ticket) {
+      var key = "evx-terminal:" + xite;
+      var tickets = [];
+      for (var name of ["sessionStorage", "localStorage"]) {
+        try {
+          var storage = window[name];
+          if (ticket === null) storage.removeItem(key);
+          else if (typeof ticket === "string") storage.setItem(key, ticket);
+          else {
+            var saved = storage.getItem(key);
+            if (saved && !tickets.includes(saved)) tickets.push(saved);
+          }
+        } catch (error) {}
+      }
+      return tickets;
+    };
+
+    Wrapper.prototype.actionEvxResumeTerminal = function (message) {
+      var wrapper = this;
+      var settled = false;
+      var answer = function (result) {
+        if (settled) return;
+        settled = true;
+        return wrapper.sendInner({cmd: "response", to: message.id, result: result});
+      };
+      if (window.ui_restrict) return answer(null);
+      return $.when(this.event_xite_info).done(function () {
+        var xite = wrapper.xite_info.address;
+        var tickets = wrapper.evxTerminalTickets(xite);
+        var sendTerminal = function (result, ticket) {
+          wrapper.evxTerminalTickets(xite, result.resume_key || ticket);
+          return answer({
+            terminal: result.terminal,
+            wall_seconds: result.wall_seconds,
+            unlimited_runtime: result.unlimited_runtime === true,
+            persistent_storage: result.persistent_storage === true,
+            guest_ram_bytes: result.guest_ram_bytes,
+            resource_limits: result.resource_limits,
+            output: result.output
+          });
+        };
+        var reconnect = function () {
+          var ticket = tickets.shift();
+          return wrapper.ws.cmd("evxResumeTerminal", ticket ? {resume_key: ticket} : {}, function (result) {
+            if (!result) {
+              wrapper.evxTerminalTickets(xite, null);
+              return answer(null);
+            }
+            if (result.error) return answer(result);
+            if (result.terminal) return sendTerminal(result, ticket);
+            if (tickets.length) return reconnect();
+            if (!result.running || !message.params || message.params.recover !== true) {
+              return answer(result.running ? {running: true} : null);
+            }
+            wrapper.evx_prompt_count = (wrapper.evx_prompt_count || 0) + 1;
+            var chosen = false;
+            return wrapper.displayChoice("evx-resume-" + wrapper.evx_prompt_count,
+              "<b>Reconnect to the running terminal?</b><br>This Xite can read its existing output and send input.",
+              [{caption: "Reconnect", value: "reconnect"}, {caption: "Cancel", value: "deny", safe: true}],
+              function (choice) {
+                if (chosen || settled) return;
+                chosen = true;
+                if (choice !== "reconnect") return answer({running: true});
+                return wrapper.ws.cmd("evxResumeTerminal", {recover: true}, function (recovered) {
+                  return recovered && recovered.terminal ? sendTerminal(recovered) : answer(recovered);
+                });
+              }, function () { if (!chosen) return answer({running: true}); });
+          });
+        };
+        return reconnect();
+      });
+    };
+
+    // Keep the budget for this invocation separate from the permission saved
+    // on the node. Lowering one setting must not discard prior approvals.
+    Wrapper.prototype.evxTerminalResources = function (payload, program, request, saved, preferences) {
+      var decl = this.evxDeclaration(payload), entry = decl.programs[program];
+      var session = this.evxSessionConsent(entry);
+      var supported = payload.host && payload.host.terminal_resources === true &&
+        session && !session.binary && payload.effective && !payload.effective.allow_background &&
+        !Object.keys(decl.jobs || {}).length && !(decl.unsupported || []).length &&
+        Object.values(decl.programs).every(function (candidate) {
+          var other = this.evxSessionConsent(candidate);
+          return other && !other.binary && candidate.allow_run_once === true && candidate.effective_limits &&
+            JSON.stringify(other.scopes) === JSON.stringify(session.scopes) &&
+            candidate.capabilities.every(function (api) {
+              return ["terminal.io", "terminal.storage", "program.read", "network.ping",
+                "network.tcp", "network.udp", "network.http", "epix.connect"].includes(api);
+            });
+        }, this);
+      var custom = request && (request.resource_limits !== undefined || request.guest_ram_bytes !== undefined);
+      if (!supported) return custom ? {error: "This terminal does not support custom resource limits."} : null;
+      var MiB = 1048576;
+      var previous = saved && Object.assign({}, saved);
+      if (previous && previous.storage_bytes === 0 && preferences.persistent_storage === true) {
+        previous.storage_bytes = 2 * MiB; // Legacy permission for terminal snapshots.
+      }
+      var persistent = request && request.persistent_storage === true;
+      var ram = custom ? request.guest_ram_bytes : 32 * MiB;
+      var approvedRam = Number.isSafeInteger(preferences.guest_ram_bytes) ? preferences.guest_ram_bytes : 32 * MiB;
+      var budget = Object.assign({}, previous || entry.effective_limits);
+      if (!persistent) budget.storage_bytes = 0;
+      else if (!budget.storage_bytes) budget.storage_bytes = 2 * MiB;
+      var fields = ["memory_bytes", "process_cpu_seconds", "storage_bytes", "wall_seconds",
+        "process_rss_bytes", "host_calls", "host_call_seconds", "fuel"];
+      if (custom) {
+        var values = request.resource_limits;
+        if (!values || Object.keys(values).length !== fields.length ||
+            !fields.every(function (key) {
+              var n = values[key];
+              return Number.isFinite(n) && n >= (key === "storage_bytes" ? 0 : 0.05) &&
+                (key.endsWith("_seconds") || Number.isSafeInteger(n)) &&
+                entry.host_ceiling && n <= entry.host_ceiling[key];
+            }) || values.wall_seconds < 0.1 || values.process_rss_bytes < 16 * MiB ||
+            values.host_call_seconds > values.wall_seconds ||
+            (persistent ? values.storage_bytes === 0 : values.storage_bytes !== 0) ||
+            !Number.isSafeInteger(ram) || ram % MiB || ram < 32 * MiB || ram > 128 * MiB ||
+            values.memory_bytes < ram + MiB) {
+          return {error: "The requested resources are outside this node’s limits."};
+        }
+        budget = Object.fromEntries(fields.map(function (key) { return [key, values[key]]; }));
+      }
+      var remembered = Object.assign({}, budget);
+      var increases = [];
+      if (previous) {
+        for (var key of fields) {
+          if (budget[key] > previous[key]) increases.push(key);
+          remembered[key] = Math.max(previous[key], budget[key]);
+        }
+        if (ram > approvedRam) increases.push("guest_ram_bytes");
+        if (request && request.unlimited_runtime === true && !preferences.unlimited_runtime) increases.push("unlimited_runtime");
+      }
+      return {custom: custom, budget: budget, remembered: remembered, previous: previous,
+        increases: increases, ram: ram, approvedRam: approvedRam, session: session};
+    };
+
     Wrapper.prototype.actionEvxRequest = function (message, chromeReply) {
-      var answer, chosen, program, prompt_id, settled;
+      var answer, chosen, program, prompt_id, settled, sessionOptions;
       settled = false;
       chosen = false;
       // The dialog's notification id comes from a chrome-private counter,
@@ -2316,6 +2454,17 @@ if (window.getComputedStyle(document.body).transform) {
       // The program the page wants run once, if it named one. Only a string
       // id is a request; anything else is no program, not a guess.
       program = message.params && typeof message.params === "object" && typeof message.params.program === "string" ? message.params.program : null;
+      var requestedOptions = message.params && message.params.terminal_options;
+      var bootClick = !chromeReply && message.cmd === "evxRequest" &&
+        message.params && message.params.boot_intent === true &&
+        window.navigator && window.navigator.userActivation && window.navigator.userActivation.isActive;
+      var bootClickDeadline = bootClick ? Date.now() + 2500 : 0;
+      if (!chromeReply && requestedOptions && typeof requestedOptions === "object") {
+        sessionOptions = {
+          unlimited_runtime: requestedOptions.unlimited_runtime === true,
+          persistent_storage: requestedOptions.persistent_storage === true
+        };
+      }
       if (window.ui_restrict) {
         // A public gateway grants nothing to anyone (every grant is the
         // operator's), so a dialog here could only dead-end. Show nothing.
@@ -2350,39 +2499,91 @@ if (window.getComputedStyle(document.body).transform) {
               onceTracker = Array.isArray(caps) && caps.indexOf("trackers.refresh") !== -1;
               once = !onceTracker || (tracker && tracker.ready);
             }
+            if (sessionOptions && (sessionOptions.unlimited_runtime || sessionOptions.persistent_storage)) {
+              if (!session || !payload.host || payload.host.terminal_options !== true) {
+                return answer({error: "This EpixNet node does not support the selected session options."});
+              }
+              if (sessionOptions.persistent_storage && !programs[program].capabilities.includes("terminal.storage")) {
+                return answer({error: "The signed program does not support persistent storage."});
+              }
+            }
             // Capture what this prompt shows before the decision. A subsequent
             // inspection or page message cannot substitute another destination.
             shown = _this.evxShown(payload, tracker);
-            openSession = function (mode, token) {
-              var start = {xite: xite, program: program, terminal_digest: digest};
-              if (token) start.token = token;
-              return _this.ws.cmd("evxRunOnce", start, function (result) {
-                if (!result || !result.terminal) {
-                  return answer({granted: true, mode: mode, error: (result && result.error) || "EVX session unavailable"});
-                }
-                var reply = {granted: true, mode: mode, terminal: result.terminal, wall_seconds: result.wall_seconds};
-                if (result.binary === true) reply.binary = true;
-                return answer(reply);
-              });
-            };
-            // Reopening a session still needs a trusted click. Reuse a
-            // covering grant without writing over the operator's limits.
+            var preferencesKey = "evx-session-options:" + xite;
             var grant = payload.grant;
+            var preferences;
+            try {
+              preferences = JSON.parse(window.localStorage.getItem(preferencesKey) || "null");
+            } catch (error) {}
+            if (!preferences || preferences.digest !== digest || !grant || preferences.generation !== grant.generation) {
+              preferences = {};
+            }
             var saved = session && !tracker &&
               payload.integrity === "verified" &&
               grant && grant.enabled === true && grant.expired === false &&
               grant.allow_run_once === true && grant.covers_declaration === true && grant.limits &&
-              grant.limits.storage_bytes === 0;
+              (grant.limits.storage_bytes === 0 || (payload.host && payload.host.terminal_resources === true &&
+                payload.requested.capabilities.includes("terminal.storage")));
+            if (!saved) preferences = {};
+            var resources = session && !tracker && _this.evxTerminalResources(payload, program,
+              requestedOptions, saved && grant.limits, preferences);
+            if (!resources && sessionOptions && (requestedOptions.resource_limits !== undefined || requestedOptions.guest_ram_bytes !== undefined)) {
+              return answer({error: "This program does not support custom terminal resources."});
+            }
+            if (resources && resources.error) return answer({error: resources.error});
+            if (resources && resources.custom) {
+              sessionOptions.resource_limits = resources.budget;
+              sessionOptions.guest_ram_bytes = resources.ram;
+            }
+            var needsOptions = sessionOptions &&
+              ((sessionOptions.unlimited_runtime && preferences.unlimited_runtime !== true) ||
+               (sessionOptions.persistent_storage && preferences.persistent_storage !== true));
+            openSession = function (mode, token, saveOptionsGeneration) {
+              var start = {xite: xite, program: program, terminal_digest: digest};
+              if (token) start.token = token;
+              if (sessionOptions) start.terminal_options = sessionOptions;
+              return _this.ws.cmd("evxRunOnce", start, function (result) {
+                if (!result || !result.terminal) {
+                  return answer({granted: true, mode: mode, error: (result && result.error) || "EVX session unavailable"});
+                }
+                if (typeof result.resume_key === "string" && result.resume_key) {
+                  _this.evxTerminalTickets(xite, result.resume_key);
+                }
+                if (Number.isSafeInteger(saveOptionsGeneration) && (sessionOptions || resources)) {
+                  try {
+                    window.localStorage.setItem(preferencesKey, JSON.stringify({
+                      digest: digest,
+                      generation: saveOptionsGeneration,
+                      guest_ram_bytes: resources ? Math.max(resources.ram, resources.approvedRam) : undefined,
+                      unlimited_runtime: preferences.unlimited_runtime === true || !!(sessionOptions && sessionOptions.unlimited_runtime),
+                      persistent_storage: preferences.persistent_storage === true || !!(sessionOptions && sessionOptions.persistent_storage)
+                    }));
+                  } catch (error) {}
+                }
+                var reply = {granted: true, mode: mode, terminal: result.terminal, wall_seconds: result.wall_seconds};
+                if (result.binary === true) reply.binary = true;
+                if (result.resource_limits) reply.resource_limits = result.resource_limits;
+                if (result.guest_ram_bytes) reply.guest_ram_bytes = result.guest_ram_bytes;
+                if (result.unlimited_runtime === true) reply.unlimited_runtime = true;
+                if (result.persistent_storage === true) reply.persistent_storage = true;
+                return answer(reply);
+              });
+            };
+            // A browser-verified click can use a covering grant. A page
+            // without a click can ask the trusted wrapper to confirm.
+            if (resources && resources.increases.length) saved = false;
+            if (saved && !needsOptions && bootClickDeadline > Date.now()) return openSession("enable");
             if (saved) {
-              var actions = [{"caption":"Start session", "value":"start"}, {"caption":"Cancel", "value":"deny", "safe":true}];
-              return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker, grant.limits), actions, function (choice) {
+              var actions = [{"caption":needsOptions ? "Allow and start" : "Start session", "value":"start"}, {"caption":"Cancel", "value":"deny", "safe":true}];
+              return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker, grant.limits, sessionOptions, resources), actions, function (choice) {
                 if (settled || chosen) return false;
                 chosen = true;
-                if (choice === "start") return openSession("enable");
+                if (choice === "start") return openSession("enable", null, needsOptions ? grant.generation : undefined);
                 return answer({"granted": false});
               });
             }
-            choices = enable ? [{"caption": session ? "Enable and start" : "Enable EVX for this xite", "value": "enable"}] : [];
+            choices = enable ? [{"caption": resources ? "Allow and remember" : session ? "Enable and start" : "Enable EVX for this xite", "value": "enable"}] : [];
             if (once) {
               // Allow once is offered only when it could do something: a
               // named program that is usable and declared run-once. A button
@@ -2392,7 +2593,7 @@ if (window.getComputedStyle(document.body).transform) {
             // Deny is the only button that may take keyboard focus: a
             // keystroke the user is already typing can at worst deny.
             choices.push({"caption": "Deny", "value": "deny", "safe": true});
-            return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker), choices, function (choice) {
+            return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker, undefined, sessionOptions, resources), choices, function (choice) {
               if (settled || chosen) {
                 // One choice per request: a dialog that fires again (or a
                 // caller that does), even while the first grant is still in
@@ -2401,13 +2602,23 @@ if (window.getComputedStyle(document.body).transform) {
               }
               chosen = true;
               if (choice === "enable" && enable) {
-                return _this.ws.cmd("evxGrant", {"xite": xite, "declaration_digest": digest, "mode": "enable", "shown": shown}, function (res) {
-                  if (session && res && res.granted === true) return openSession("enable");
+                var approval = {xite:xite, declaration_digest:digest, mode:"enable", shown:shown};
+                if (resources) approval.limits = resources.remembered;
+                return _this.ws.cmd("evxGrant", approval, function (res) {
+                  if (session && res && res.granted === true) {
+                    return openSession("enable", null, res.grant && res.grant.generation);
+                  }
                   return answer(_this.evxGrantOutcome(res, "enable"));
                 });
               } else if (choice === "once" && once) {
                 var params = {"xite": xite, "declaration_digest": digest, "mode": "once", "program": program};
                 if (onceTracker) params.shown = shown;
+                // A new option can require consent even when the user kept
+                // the operator's limits. Bind that exact budget to the token.
+                if (resources && (resources.custom || resources.previous)) {
+                  params.limits = resources.budget;
+                  sessionOptions.resource_limits = resources.budget;
+                }
                 return _this.ws.cmd("evxGrant", params, function (res) {
                   var outcome;
                   outcome = _this.evxGrantOutcome(res, "once");
@@ -2681,6 +2892,97 @@ if (window.getComputedStyle(document.body).transform) {
       return outcome;
     };
 
+    // Programs sharing an identical, inspected network scope can be reviewed
+    // together. Keep differing scopes on the per-program consent screen.
+    Wrapper.prototype.evxTerminalPrompt = function (payload, program, resources, options, saved, esc, file) {
+      var programs = this.evxDeclaration(payload).programs;
+      var names = saved ? [program] : Object.keys(programs).sort();
+      var budget = resources.budget, previous = resources.previous, changes = resources.increases;
+      var values = {
+        guest_ram_bytes: "Guest RAM", process_cpu_seconds: "CPU time",
+        wall_seconds: "Runtime", storage_bytes: "Storage",
+        memory_bytes: "Wasm memory", process_rss_bytes: "Process memory",
+        host_calls: "Host calls", host_call_seconds: "Per call", fuel: "Instruction fuel"
+      };
+      function amount(key, n) {
+        if (key === "storage_bytes" && n === 0) return "Temporary";
+        if (key.endsWith("_bytes")) return n % 1048576 === 0 ? (n / 1048576) + " MiB" : n.toLocaleString("en-US") + " bytes";
+        if (key === "wall_seconds" && n % 60 === 0) return (n / 60) + " min";
+        if (key.endsWith("_seconds")) return String(n) + " s";
+        if (key === "fuel" && n % 1000000000 === 0) return (n / 1000000000) + " billion";
+        return n.toLocaleString("en-US");
+      }
+      function field(key, value) {
+        var raised = changes.includes(key) || (key === "wall_seconds" && changes.includes("unlimited_runtime"));
+        var before = key === "guest_ram_bytes" ? resources.approvedRam : previous && previous[key];
+        var label = value || amount(key, budget[key]);
+        if (raised) label = "<span class='evx-before'>" + amount(key, before) + " → </span>" + label;
+        return "<span" + (raised ? " class='evx-raised'" : "") + ">" + values[key] + "<strong>" + label + "</strong></span>";
+      }
+      var html = "<section class='evx-review'><header><span class='evx-label'>" +
+        "<svg width='16' height='16' viewBox='0 0 24 24' aria-hidden='true' fill='none' stroke='currentColor' stroke-width='2' stroke-linejoin='round'><path d='M12 2 3 6v5c0 6 5 9 9 11 4-2 9-5 9-11V6z'/><path d='m8 12 3 3 5-6'/></svg>" +
+        "EpixNet &nbsp; / &nbsp; EVX permissions</span><h2 id='evx-review-title'>" +
+        (changes.length ? "Allow higher limits?" : saved ? "Start this session?" : "Allow a terminal session?") + "</h2>" +
+        "<bdi>" + esc(program) + "</bdi> &middot; <bdi>" + esc(payload.xite) + "</bdi></header>";
+      html += "<div class='evx-budget'>" +
+        (resources.custom ? field("guest_ram_bytes", amount("guest_ram_bytes", resources.ram)) : field("memory_bytes")) +
+        field("process_cpu_seconds") + field("wall_seconds", options.unlimited_runtime ? "Infinite" : "") +
+        field("storage_bytes", options.persistent_storage ? "" : "Temporary") + "</div>";
+      var advanced = ["process_rss_bytes", "host_calls", "host_call_seconds", "fuel"];
+      if (resources.custom) advanced.unshift("memory_bytes");
+      html += "<details" + (advanced.some(function (key) { return changes.includes(key); }) ? " open" : "") +
+        "><summary>EVX limits</summary><div class='evx-budget evx-advanced'>";
+      for (var key of advanced) html += field(key);
+      html += "</div></details>";
+      if (options.unlimited_runtime) html += "<p>No wall-clock limit. CPU limits still apply. Timed sessions allow " + amount("wall_seconds", budget.wall_seconds) + ".</p>";
+      if (options.persistent_storage) html += "<p>Up to " + amount("storage_bytes", budget.storage_bytes) + " of persistent terminal storage.</p>";
+      html += "<div class='evx-permissions'><b>Terminal access</b><p>The Xite can read and send terminal text. Keep passwords and private keys out of the session.</p>";
+      var scopes = resources.session.scopes;
+      if (scopes.length) {
+        var wildcard = scopes.every(function (scope) { return scope.targets[0] === "*"; });
+        var labels = {"network.ping":"ping", "network.tcp":"TCP", "network.udp":"UDP",
+          "network.http":"HTTP and HTTPS", "epix.connect":"EpixNet peer messages"};
+        html += "<b>" + (wildcard ? "Wildcard network access (*)" : "Network destinations") + "</b><div class='evx-network-scopes'>";
+        for (var scope of scopes) {
+          html += "<span>" + labels[scope.api] + "</span>";
+          if (!wildcard) {
+            for (var target of scope.targets) {
+              html += "<code class='evx-session-target' dir='ltr'>" + target.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</code>";
+            }
+          }
+        }
+        html += "</div>";
+        var internet = scopes.some(function (scope) { return ["network.tcp", "network.udp", "network.http"].includes(scope.api); });
+        var ping = scopes.some(function (scope) { return scope.api === "network.ping"; });
+        if (internet || ping) {
+          var access = internet && ping ? "Public connections, DNS and ping" : internet ? "Public connections" : "DNS and ping";
+          html += "<p>" + access + " can reveal your IP address. Local addresses are blocked.";
+          if (internet) html += " Each session allows 4 open sockets, 32 connections and 1 MiB of traffic.";
+          html += "</p>";
+        }
+        if (ping) html += "<p>An owned Xite can sign EpixNet ping replies with its key.</p>";
+        if (scopes.some(function (scope) { return scope.api === "epix.connect"; })) {
+          html += "<p>EpixNet signs peer connections with the Xite’s key. Peers can exchange messages and see this Xite’s address. Discovery may use trackers and the DHT.</p>";
+        }
+      }
+      html += "</div><details><summary>Signed programs and publisher</summary><p>Publisher <bdi>" + esc(payload.publisher) +
+        "</bdi><br>Integrity " + esc(payload.integrity) + " &middot; Declaration " + esc(payload.declaration_digest.slice(0, 16)) + "…</p>";
+      for (var id of names) {
+        var entry = programs[id], files = entry.files || entry;
+        html += "<p><b>" + esc(id) + "</b> &middot; " + esc(entry.runtime_profile) + "<br>" +
+          entry.capabilities.map(esc).join(", ") + "<br>" + file(files.entry);
+        for (var dep of files.dependencies || []) html += "<br>" + file(dep);
+        html += "</p>";
+      }
+      html += "</details>";
+      if (!saved) {
+        html += "<p class='evx-note'><b>Allow and remember</b> covers " + names.map(esc).join(", ") +
+          " from this publisher. " + (previous ? "Existing higher approvals stay in place. " : "") +
+          "Higher limits or changes to the signed permissions need approval.</p>";
+      }
+      return html + "</section>";
+    };
+
     // The consent text, built only from the inspect payload and escaped
     // field by field with a strict local escaper (not toHtmlSafe, which
     // re-enables <br>, <b>, <u>, <i> and <small>), so a publisher-chosen
@@ -2698,7 +3000,7 @@ if (window.getComputedStyle(document.body).transform) {
     // mode "enable" confers for such a declaration, so the user must read
     // it before granting; a declaration without a usable job confers none
     // and the paragraph is absent, not empty.
-    Wrapper.prototype.evxPromptBody = function (payload, program, once, tracker, savedLimits) {
+    Wrapper.prototype.evxPromptBody = function (payload, program, once, tracker, savedLimits, sessionOptions, resources) {
       var background, body, cadence, decl, effective, entry, esc, file, grant, i, id, ids, j, job, len, limits, lines, list, max, schedule;
       max = 200;
       esc = function (value) {
@@ -2762,11 +3064,15 @@ if (window.getComputedStyle(document.body).transform) {
         return "on a " + esc(value && typeof value === "object" ? value.type : value) + " schedule";
       };
       decl = this.evxDeclaration(payload);
+      if (resources) return this.evxTerminalPrompt(payload, program, resources, sessionOptions || {}, savedLimits, esc, file);
       // Starting with saved permissions runs only the selected program.
       // New grants for multiple programs still disclose the full declaration.
       var names = ids(decl.programs), selectedId = savedLimits ? program : names.length === 1 && names[0];
       var selected = selectedId && decl.programs[selectedId];
       var session = this.evxSessionConsent(selected);
+      var selectedOptions = "";
+      if (sessionOptions && sessionOptions.unlimited_runtime) selectedOptions += "No wall-clock limit. ";
+      if (sessionOptions && sessionOptions.persistent_storage) selectedOptions += "Up to 2 MiB of persistent terminal storage.";
       if (savedLimits || (session &&
           !ids(decl.jobs).length && !(decl.unsupported || []).length && !tracker &&
           payload.effective && payload.effective.limits && !payload.effective.allow_background)) {
@@ -2775,12 +3081,16 @@ if (window.getComputedStyle(document.body).transform) {
           "<b>Allow an interactive EVX session?</b>";
         body += "<br><b>" + esc(selectedId) + "</b> &middot; " + esc(payload.integrity) + " &middot; " +
           esc(selected.runtime_profile) + this.evxSessionHtml(session);
-        body += "<b>Session limits</b><br>" + esc(budget.wall_seconds) + " s of run time, " +
+        var runtime = sessionOptions && sessionOptions.unlimited_runtime
+          ? "No wall-clock limit, " : esc(budget.wall_seconds) + " s of run time, ";
+        var storage = sessionOptions && sessionOptions.persistent_storage
+          ? " Up to 2 MiB of persistent terminal storage." : " No workspace storage.";
+        body += "<b>Session limits</b><br>" + runtime +
           esc(budget.process_cpu_seconds) + " s of CPU time<br>" +
           esc(budget.memory_bytes / 1048576) + " MiB Wasm memory, " +
           esc(budget.process_rss_bytes / 1048576) + " MiB process memory<br>" +
           "<small>" + esc(budget.host_calls) + " host calls, up to " + esc(budget.host_call_seconds) +
-          " s each. Fuel limit " + esc(budget.fuel) + ". No workspace storage.</small>";
+          " s each. Fuel limit " + esc(budget.fuel) + "." + storage + "</small>";
         body += "<br><small>Publisher " + esc(payload.publisher) +
           "<br>" + file(selected.files && selected.files.entry || selected.entry) + "<br>" +
           list(selected.capabilities, ", ") + "</small>";
@@ -2795,7 +3105,7 @@ if (window.getComputedStyle(document.body).transform) {
         if (!savedLimits) body += "<br><small>Enable saves these permissions for this publisher." + (once ? " Allow once applies to this session only." : "") + "</small>";
         return body;
       }
-      body = "This xite asks to run EVX programs on this node.";
+      body = "This xite asks to run EVX programs on this node." + (selectedOptions ? "<p>" + selectedOptions + "</p>" : "");
       if (payload.host && payload.host.mobile_interpreter === true) {
         body += "<br><br><b>Mobile execution</b><br>Only allow publishers you trust. Programs run in a bounded Wasm interpreter inside this app. A flaw in the interpreter could expose your node or wallet. Memory limits apply to the guest, not the entire app.";
         if (payload.effective && payload.effective.allow_background === true) {
@@ -3059,6 +3369,19 @@ if (window.getComputedStyle(document.body).transform) {
         }
       }
       outer.append(buttons);
+      if (typeof body === "string" && body.startsWith("<section class='evx-review'>") && window.HTMLDialogElement) {
+        // Keep terminal consent in the trusted top layer. Cancel takes focus
+        // before the browser can focus any of the granting controls.
+        if (document.querySelector("dialog.evx-approval[open]")) return settle(null);
+        elem = $("<dialog class='evx-approval' aria-labelledby='evx-review-title'></dialog>").append(outer);
+        if (safe) safe.attr("autofocus", "");
+        buttons.find("a").on("click", function () { elem[0].close(); });
+        elem.on("close", function () { elem.remove(); settle(null); });
+        elem.appendTo(document.body);
+        elem[0].showModal();
+        outer.find(".message").scrollTop(0);
+        return elem;
+      }
       elem = this.notifications.add("notification-" + id, "ask", outer);
       $(".close", elem).on("click", function () {
         return settle(null);

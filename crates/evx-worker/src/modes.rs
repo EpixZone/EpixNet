@@ -83,13 +83,14 @@ fn run_confined() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let init = read_worker_init(&mut stdin.lock())?;
-    let (artifact, artifact_sha256, engine_key, limits) = match init {
+    let (artifact, artifact_sha256, engine_key, limits, unlimited_runtime) = match init {
         ToWorker::Init {
             artifact,
             artifact_sha256,
             engine_key,
             limits,
-        } => (artifact, artifact_sha256, engine_key, limits),
+            unlimited_runtime,
+        } => (artifact, artifact_sha256, engine_key, limits, unlimited_runtime),
         ToWorker::Response { .. } => return Err("expected init frame".into()),
     };
     limits.validate().map_err(|e| e.to_string())?;
@@ -99,6 +100,7 @@ fn run_confined() -> Result<(), String> {
     // notices a worker of the same major replaced since the compile.
     let options = RunOptions {
         limits,
+        unlimited_runtime,
         artifact_sha256,
         engine_key,
     };

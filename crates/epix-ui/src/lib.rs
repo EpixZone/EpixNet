@@ -69,6 +69,15 @@ use std::sync::Arc;
 /// The wrapper runtime (all.js / all.css / img / lib), embedded at build time.
 static UIMEDIA: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../ui/media");
 const WRAPPER_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/wrapper.html"));
+static WRAPPER_MEDIA_REV: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut hash = blake3::Hasher::new();
+    for name in ["all.js", "all.css"] {
+        if let Some(file) = UIMEDIA.get_file(name) {
+            hash.update(file.contents());
+        }
+    }
+    hash.finalize().to_hex()[..16].to_owned()
+});
 
 /// Authenticated node endpoint used by the separate native-messaging process.
 pub const NMH_RESOLVE_PATH: &str = "/EpixNet-Internal/Resolve";
@@ -1398,7 +1407,7 @@ async fn serve_uimedia(State(ctx): State<Ctx>, Path(path): Path<String>) -> Resp
                     body.extend_from_slice(append);
                 }
             }
-            return ([(header::CONTENT_TYPE, ct)], body).into_response();
+            return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response();
         }
     }
     // Plugin-provided static files (e.g. globe assets) - only for enabled plugins.
@@ -2025,7 +2034,7 @@ async fn render_wrapper(
     };
     let vars: Vec<(&str, String)> = vec![
         ("title", html_escape(&title)),
-        ("rev", "1".into()),
+        ("rev", WRAPPER_MEDIA_REV.clone()),
         ("meta_tags", meta_tags),
         ("body_style", body_style),
         ("themeclass", html_escape(&themeclass)),

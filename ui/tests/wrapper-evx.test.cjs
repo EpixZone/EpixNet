@@ -84,9 +84,13 @@ function wrapper(windowOverrides, results) {
     ${method("setXiteInfo")}
     ${method("handleMessage")}
     ${method("actionEvxRequest")}
+    ${method("actionEvxResumeTerminal")}
+    ${method("evxTerminalTickets")}
     ${method("actionEvxManage")}
     ${method("evxDeclaration")}
     ${method("evxSessionConsent")}
+    ${method("evxTerminalResources")}
+    ${method("evxTerminalPrompt")}
     ${method("evxSessionHtml")}
     ${method("evxTrackerConsent")}
     ${method("evxTrackerFeedHtml")}
@@ -707,8 +711,12 @@ function dialogWrapper(results) {
     ${method("setXiteInfo")}
     ${method("handleMessage")}
     ${method("actionEvxRequest")}
+    ${method("actionEvxResumeTerminal")}
+    ${method("evxTerminalTickets")}
     ${method("evxDeclaration")}
     ${method("evxSessionConsent")}
+    ${method("evxTerminalResources")}
+    ${method("evxTerminalPrompt")}
     ${method("evxSessionHtml")}
     ${method("evxTrackerConsent")}
     ${method("evxTrackerFeedHtml")}
@@ -1142,6 +1150,72 @@ test("a saved terminal starts only from a trusted click and keeps the operator's
   }
 });
 
+test("a browser-verified boot reuses a covering grant and keeps the reconnect ticket in chrome", () => {
+  const payload = savedTerminalPayload();
+  const tab = new Map();
+  const browser = new Map();
+  const storage = data => ({
+    getItem: key => data.get(key),
+    setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key)
+  });
+  const {instance, dialogs, commands, replies} = wrapper({
+    navigator: {userActivation: {isActive: true}},
+    sessionStorage: storage(tab),
+    localStorage: storage(browser),
+  }, {
+    evxInspect: () => payload,
+    evxRunOnce: () => ({terminal: "running", resume_key: "private-ticket", wall_seconds: 125}),
+    evxResumeTerminal: params => {
+      assert.equal(params.resume_key, "private-ticket");
+      return {terminal: "running", wall_seconds: 120, output: "previous command output"};
+    },
+  });
+  instance.handleMessage({cmd:"evxRequest", params:{program:"lookup", boot_intent:true}, id:38});
+  assert.equal(dialogs.length, 0);
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect","evxRunOnce"]);
+  assert.ok(!JSON.stringify(replies).includes("private-ticket"));
+  tab.clear();
+  instance.handleMessage({cmd:"evxResumeTerminal", params:{resume_key:"forged"}, id:39});
+  assert.equal(replies[1].result.output, "previous command output");
+  assert.ok(!JSON.stringify(replies).includes("private-ticket"));
+});
+
+test("a missing terminal ticket requires a wrapper confirmation before taking over", () => {
+  const {instance, dialogs, commands, replies} = wrapper({}, {
+    evxResumeTerminal: params => params.recover === true
+      ? {terminal: "existing", resume_key: "new-private-ticket", output: "still running"}
+      : {running: true},
+  });
+  instance.handleMessage({cmd:"evxResumeTerminal", params:{resume_key:"forged"}, id:40});
+  assert.equal(dialogs.length, 0);
+  assert.deepEqual(plain(commands[0].params), {});
+  assert.deepEqual(plain(replies[0].result), {running:true});
+  instance.handleMessage({cmd:"evxResumeTerminal", params:{recover:true}, id:41});
+  assert.equal(commands.length, 2);
+  assert.deepEqual(captions(dialogs[0]), ["Reconnect", "Cancel"]);
+  dialogs[0].cb("reconnect");
+  dialogs[0].cb("reconnect");
+  assert.equal(commands.length, 3);
+  assert.deepEqual(plain(commands[2].params), {recover:true});
+  assert.equal(replies[1].result.output, "still running");
+  assert.ok(!JSON.stringify(replies).includes("new-private-ticket"));
+});
+
+test("saved terminal permissions do not cover a newly requested runtime setting", () => {
+  const payload = savedTerminalPayload();
+  payload.host = {terminal_options: true};
+  const {instance, dialogs, commands} = wrapper({navigator: {userActivation: {isActive: true}}}, {
+    evxInspect: () => payload,
+  });
+  instance.handleMessage({cmd:"evxRequest", params:{
+    program:"lookup", boot_intent:true, terminal_options:{unlimited_runtime:true},
+  }, id:38});
+  assert.deepEqual(commands.map(c => c.command), ["evxInspect"]);
+  assert.deepEqual(captions(dialogs[0]), ["Allow and start", "Cancel"]);
+  assert.match(dialogs[0].body, /No wall-clock limit/);
+});
+
 test("a saved grant for two interactive programs starts and discloses only the selected program", () => {
   const payload = savedTerminalPayload();
   payload.requested.programs.push("writer");
@@ -1186,6 +1260,129 @@ test("a saved grant for two interactive programs starts and discloses only the s
   assert.match(dialogs[1].body, /Wildcard network access/);
   assert.match(dialogs[1].body, /evx\/lookup\.wasm/);
   assert.match(dialogs[1].body, /evx\/writer\.wasm/);
+});
+
+function configurableTerminal(saved, approved = {}) {
+  const payload = terminalPayload();
+  const MiB = 1048576;
+  const defaults = {...payload.effective.limits,storage_bytes:0};
+  const ceiling = {memory_bytes:192*MiB, storage_bytes:4*MiB, process_cpu_seconds:180,
+    wall_seconds:600, process_rss_bytes:1024*MiB, host_call_seconds:30, host_calls:16384, fuel:1e12};
+  const program = payload.programs.lookup;
+  program.effective_limits = defaults;
+  program.host_ceiling = {...ceiling, storage_bytes:0};
+  payload.programs.writer = {...program, capabilities:[...program.capabilities,"terminal.storage"],host_ceiling:ceiling};
+  payload.requested.programs.push("writer");
+  payload.requested.capabilities = payload.programs.writer.capabilities;
+  payload.host = {terminal_resources:true,terminal_options:true};
+  const previous = {...savedTerminalPayload().grant,generation:1,capabilities:payload.requested.capabilities};
+  if (saved) payload.grant = {...previous,limits:{...defaults,...saved}};
+  const key = "evx-session-options:game.epix";
+  const local = new Map([[key,JSON.stringify({digest:DIGEST,generation:1,...approved})]]);
+  const ui = wrapper({
+    navigator:{userActivation:{isActive:true}},
+    localStorage:{getItem:k=>local.get(k),setItem:(k,v)=>local.set(k,v),removeItem:k=>local.delete(k)},
+  }, {
+    evxInspect:()=>payload,
+    evxGrant: params=>{
+      if (params.mode === "once") return {granted:true,mode:"once",token:"private-token"};
+      payload.grant = {...previous,generation:(payload.grant?.generation || 0)+1,limits:plain(params.limits)};
+      return {granted:true,mode:"enable",grant:payload.grant};
+    },
+    evxRunOnce: params=>({terminal:"opened",...params.terminal_options}),
+    evxResumeTerminal: ()=>({terminal:"opened",resume_key:"private-ticket",resource_limits:defaults,guest_ram_bytes:32*MiB}),
+  });
+  function boot(options) {
+    const params = {program:options?.persistent_storage ? "writer" : "lookup",boot_intent:true,terminal_options:options};
+    ui.instance.handleMessage({cmd:"evxRequest",params,id:ui.replies.length});
+  }
+  return {...ui,payload,defaults,MiB,boot};
+}
+
+test("remembering an approval reuses its high limits while each boot receives only the chosen resources", () => {
+  const {boot, defaults, MiB, dialogs, commands, replies, payload} = configurableTerminal();
+  const high = {guest_ram_bytes:64*MiB,persistent_storage:true,unlimited_runtime:true,
+    resource_limits:{...defaults,memory_bytes:96*MiB,process_cpu_seconds:120,storage_bytes:4*MiB}};
+  boot(high);
+  assert.deepEqual(captions(dialogs[0]),["Allow and remember","Allow once","Deny"]);
+  assert.match(dialogs[0].body,/64 MiB/);
+  assert.match(dialogs[0].body,/4 MiB of persistent terminal storage/);
+  assert.match(dialogs[0].body,/No wall-clock limit/);
+  assert.match(dialogs[0].body,/Wildcard network access/);
+  assert.equal(dialogs[0].body.match(/Wildcard network access/g).length,1,"shared destinations appear once");
+  dialogs[0].cb("enable");
+  assert.deepEqual(payload.grant.limits,high.resource_limits);
+  const low = {guest_ram_bytes:32*MiB,persistent_storage:false,unlimited_runtime:false,resource_limits:defaults};
+  for (const next of [high,low,high]) {
+    boot(next);
+    assert.deepEqual(commands.slice(-2).map(c=>c.command),["evxInspect","evxRunOnce"]);
+    assert.deepEqual(plain(commands.at(-1).params.terminal_options),next);
+    assert.deepEqual(plain(replies.at(-1).result.resource_limits),next.resource_limits);
+    assert.equal(replies.at(-1).result.guest_ram_bytes,next.guest_ram_bytes);
+  }
+  assert.equal(dialogs.length,1);
+  const mixed = {...low,resource_limits:{...defaults,process_cpu_seconds:160}};
+  boot(mixed);
+  assert.match(dialogs[1].body,/Allow higher limits/);
+  assert.match(dialogs[1].body,/120 s → <\/span>160 s/);
+  assert.equal(dialogs[1].body.match(/class='evx-raised'/g).length,1);
+  dialogs[1].cb("enable");
+  assert.deepEqual(payload.grant.limits,{...high.resource_limits,process_cpu_seconds:160});
+  assert.deepEqual(plain(commands.at(-1).params.terminal_options),mixed);
+  boot(high);
+  assert.equal(dialogs.length,2,"the prior RAM, runtime and storage approvals survive the CPU change");
+});
+
+test("allow once binds exactly the shown increase and keeps the old approval and credential private", () => {
+  const {boot,defaults,MiB,dialogs,commands,replies,payload} = configurableTerminal({wall_seconds:100});
+  const config = {guest_ram_bytes:48*MiB,resource_limits:{...defaults,wall_seconds:100}};
+  boot(config);
+  assert.match(dialogs[0].body,/32 MiB → <\/span>48 MiB/);
+  const displayed = {...config.resource_limits};
+  config.resource_limits.fuel = 1e12;
+  dialogs[0].cb("once");
+  assert.deepEqual(plain(commands[1].params.limits),displayed);
+  assert.deepEqual(plain(commands[2].params.terminal_options.resource_limits),displayed);
+  assert.equal(commands[2].params.token,"private-token");
+  assert.equal(payload.grant.generation,1);
+  assert.ok(!JSON.stringify(replies).includes("private-token"));
+  boot({...config,resource_limits:displayed});
+  assert.equal(dialogs.length,2);
+  dialogs[1].cb("deny");
+  assert.equal(commands.at(-1).command,"evxInspect");
+  boot({persistent_storage:true,unlimited_runtime:true});
+  dialogs[2].cb("once");
+  assert.deepEqual(plain(commands.at(-2).params.limits),{...displayed,storage_bytes:2*MiB});
+  assert.deepEqual(plain(commands.at(-1).params.terminal_options.resource_limits),{...displayed,storage_bytes:2*MiB});
+});
+
+test("a legacy zero-byte grant covers a previously approved 2 MiB snapshot, then asks for a larger one", () => {
+  const {boot,defaults,MiB,dialogs,commands,instance,replies} = configurableTerminal({}, {persistent_storage:true});
+  const config = {persistent_storage:true,guest_ram_bytes:32*MiB,resource_limits:{...defaults,storage_bytes:2*MiB}};
+  boot(config);
+  assert.equal(dialogs.length,0);
+  assert.equal(commands.at(-1).command,"evxRunOnce");
+  boot({...config,resource_limits:{...defaults,storage_bytes:3*MiB}});
+  assert.match(dialogs[0].body,/2 MiB → <\/span>3 MiB/);
+  dialogs[0].cb("deny");
+  instance.handleMessage({cmd:"evxResumeTerminal",params:{},id:5});
+  assert.deepEqual(plain(replies.at(-1).result.resource_limits),defaults);
+  assert.equal(replies.at(-1).result.guest_ram_bytes,32*MiB);
+  assert.ok(!JSON.stringify(replies).includes("private-ticket"));
+});
+
+test("malformed, unsigned or excessive terminal settings fail before offering a grant", () => {
+  const {boot,defaults,MiB,dialogs,commands,replies,payload} = configurableTerminal({});
+  for (const override of [{host_calls:1.1},{wall_seconds:1},{fuel:Infinity},{storage_bytes:1},
+    {fuel:"400"},{memory_bytes:32*MiB},{process_cpu_seconds:181},{host_calls:0},{unexpected_limit:1}]) {
+    boot({guest_ram_bytes:32*MiB,resource_limits:{...defaults,...override}});
+    assert.match(replies.at(-1).result.error,/outside/);
+  }
+  payload.host.terminal_resources = false;
+  boot({guest_ram_bytes:32*MiB,resource_limits:defaults});
+  assert.match(replies.at(-1).result.error,/does not support/);
+  assert.equal(dialogs.length,0);
+  assert.ok(commands.every(c=>c.command==="evxInspect"));
 });
 
 function binaryPayload(destinations) {

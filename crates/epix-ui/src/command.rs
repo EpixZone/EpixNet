@@ -166,6 +166,7 @@ pub const EVX_WRAPPER_COMMANDS: &[&str] = &[
     "evxRevoke",
     "evxSetLimits",
     "evxRunOnce",
+    "evxResumeTerminal",
     "evxJobPause",
     "evxJobResume",
     "evxRunJob",

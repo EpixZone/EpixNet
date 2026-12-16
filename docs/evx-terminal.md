@@ -21,22 +21,27 @@ file helpers and the mobile interpreter cannot use interactive programs.
    program, publisher, limits, capabilities and network implications.
 2. Denial starts nothing. After approval the wrapper passes the inspected
    declaration digest to `evxRunOnce`. A one-use token stays in the wrapper.
-   Enable stores a grant. Later boots offer **Start session** if that grant
-   is still valid and covers the declaration. This keeps the saved limits
-   and requires a new click. The service rechecks the declaration and grant
-   before execution.
+   Enable stores a grant. Later boots can reuse it with `boot_intent: true`
+   when the wrapper sees a browser user gesture and the grant covers the
+   declaration and session settings. The service rechecks the declaration
+   and grant before execution.
 3. The page receives a random `terminal` identifier and `wall_seconds`.
    Send `evxTerminal` with the identifier and optional UTF-8 `input`.
    Each response contains `output`, `done` and an optional `message`.
    Keep one exchange in flight, polling with empty input between keys.
 4. Send `stop: true` with the identifier to terminate. Revocation, worker
-   exit, resource exhaustion and a lack of polling for about 15 seconds
+   exit, resource exhaustion and a lack of polling for about 30 seconds
    also end the session.
 
-The channel is bound to its original socket and Xite. Gateway visitors
-cannot open or attach to it. The page can send and receive arbitrary
-terminal text. Treat input as visible to its publisher's code.
-Session handles, terminal input and output stay out of EVX run history.
+The channel is bound to a single socket and its Xite. A page can call
+`evxResumeTerminal` after refresh. The wrapper supplies a private ticket
+from session storage or the same browser profile's local storage. The node
+transfers ownership to the new socket and replays up to 64 KiB of output.
+If the ticket is unavailable, the node reports that a terminal is running.
+The local wrapper can ask the user to confirm reconnecting and issue a
+replacement ticket. Gateway visitors cannot open or attach to a session.
+Treat terminal input as visible to the Xite's code. The node holds the
+ticket and transcript in memory and leaves them out of EVX run history.
 
 ## Example with two buttons
 
@@ -123,20 +128,48 @@ The node allows one live terminal per Xite and four per service. The
 input queue holds 8 KiB, with at most 1,024 bytes per exchange. Pending
 output is bounded at 256 KiB. Overflow stops the run. A single attached
 worker has an 8 MiB aggregate output quota and at most 16,385 frames.
+Approved persistent sessions have a 64 MiB aggregate IPC quota to transfer
+snapshots within the same frame and call limits.
 Ordinary workers keep their existing quotas.
 
 | Limit | Ordinary desktop | Interactive desktop |
 | --- | ---: | ---: |
-| Wall time | 30 s | 300 s |
-| CPU time | 30 s | 60 s |
-| Fuel | 1 billion | 300 billion |
-| Broker calls | 256 | 16,000 |
-| Time per call | 5 s | 5 s |
-| Linear memory | 64 MiB | 64 MiB |
-| Resident memory | 512 MiB | 512 MiB |
+| Timed session | 30 s | 600 s |
+| CPU time | 30 s | 180 s |
+| Fuel | 1 billion | 1,000 billion |
+| Broker calls | 256 | 16,384 |
+| Time per call | 5 s | 30 s |
+| Linear memory | 64 MiB | 192 MiB |
+| Resident memory | 512 MiB | 1,024 MiB |
 | Workspace | 16 MiB | 0 |
+| Persistent terminal snapshot | 0 | 4 MiB |
 
-These are ceilings. Signed requests and operator limits can lower them.
+These are ceilings. The signed declaration supplies default limits.
+On desktop nodes with `evxInspect.host.terminal_resources`, a text terminal
+can submit a full `terminal_options.resource_limits` object using the same
+fields as its declaration. The wrapper also accepts `guest_ram_bytes`
+in whole MiB from 32 to 128, leaving at least 1 MiB of extra Wasm memory.
+Check `declaration.programs[program].host_ceiling` before requesting limits.
+
+The wrapper shows increases before boot. **Allow and remember** keeps the
+highest approved value for each field. **Allow once** binds that boot's
+budget to its single-use token. The node checks the selected limits again
+at admission. A smaller budget remains in force for the invocation even
+after a policy refresh. `evxStatus.active_limits` reports the live broker
+budget separately from `grant.limits`. Session and reconnect responses
+include the chosen resource settings and the remaining wall time.
+
+A local wrapper can explicitly request an unlimited wall clock for the chosen
+foreground session. The approval dialog describes the request. Fuel, CPU,
+memory, broker quotas, detachment and revocation continue to apply.
+
+A signed program can declare `terminal.storage`. If the user enables
+persistent storage, the broker uses `storage_bytes` for the current Xite
+and program. Earlier grants with zero workspace bytes retain their original
+2 MiB snapshot allowance. A smaller quota than the saved archive blocks
+the boot and leaves the archive intact. The guest can read the prior snapshot,
+stage sequential chunks of up to 2 KiB and commit a complete replacement.
+The node checks live authority before replacing the saved file.
 The supervisor checks policy and resource use while waiting on the host.
 The worker uses the existing `evx.call` import.
 
@@ -144,7 +177,8 @@ The worker uses the existing `evx.call` import.
 | --- | --- |
 | `terminal.io` | Send up to 3,000 output bytes as hex. Wait up to `wait_ms` (0 to 250) for input. Return up to 1,024 bytes as hex. |
 | `session.binary` | Send up to 3,000 bytes as `output_b64`. Wait 0 to 250 ms with `wait_ms` and get up to 1,024 bytes as `input_b64`. |
-| `program.read` | Read at most 3,000 bytes from `offset` in the concatenation of signed dependencies. Return `data_b64` and `bytes`. |
+| `terminal.storage` | Check the session storage mode or transfer a snapshot with a bounded request. |
+| `program.read` | Read at most 3,000 bytes from `offset` in the concatenation of signed dependencies. Return `data_b64` and `bytes`, plus the selected `guest_ram_bytes` at offset zero when configured. |
 | `network.ping` | Request a single echo by `host`. Return broker-measured `micros` or an error. |
 
 Only programs declaring `program.read` may include opaque dependency

@@ -12,6 +12,8 @@ use evx_workspace::{Dir, Lease};
 pub struct Inner {
     pub grant: Grant,
     pub limits: Limits,
+    /// Per-boot selections remain an upper bound when policy is refreshed.
+    invocation_ceiling: Option<Limits>,
     /// Advances on every limits change. Paired with each limits snapshot a
     /// helper receives, so a change during a helper's lifetime denies its
     /// commit rather than applying stale quota values.
@@ -70,6 +72,7 @@ impl Broker {
             inner: Mutex::new(Inner {
                 grant,
                 limits,
+                invocation_ceiling: None,
                 limits_generation: 1,
                 running: false,
                 quarantined: false,
@@ -187,11 +190,21 @@ impl Broker {
         self.lock().grant.revoke();
     }
 
+    /// Freeze the initial budget as this invocation's upper bound. The
+    /// operator can still reduce live limits or revoke the grant.
+    pub fn cap_at_initial_limits(&self) {
+        let mut inner = self.lock();
+        inner.invocation_ceiling = Some(inner.limits.clone());
+    }
+
     /// Trusted limits adjustment; advances the limits generation.
     pub fn set_limits(&self, limits: Limits) -> Result<(), Denied> {
         limits.validate()?;
         let mut inner = self.lock();
-        inner.limits = limits;
+        inner.limits = match &inner.invocation_ceiling {
+            Some(ceiling) => limits.restricted_to(ceiling),
+            None => limits,
+        };
         inner.limits_generation += 1;
         Ok(())
     }

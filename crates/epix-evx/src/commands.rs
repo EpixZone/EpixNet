@@ -134,7 +134,7 @@ pub fn redact_for_gateway(mut payload: Value) -> Value {
                 .collect();
             object.insert("reasons".into(), Value::Array(kept));
         }
-        for key in ["generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
+        for key in ["active_limits", "generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
             object.remove(key);
         }
     }
@@ -311,6 +311,8 @@ struct RunOnceParams {
     token: Option<String>,
     #[cfg(not(mobile_evx))]
     terminal_digest: Option<String>,
+    #[cfg(not(mobile_evx))]
+    terminal_options: Option<crate::terminal::TerminalOptions>,
 }
 
 /// `evxRunOnce {xite?, program, token?, terminal_digest?}`.
@@ -327,7 +329,14 @@ impl WsCommand for EvxRunOnce {
         #[cfg(not(mobile_evx))]
         if let Some(digest) = params.terminal_digest {
             require_local_management(s, self.name()).await?;
-            return service(&s.state)?.open_terminal(&s.state, s.id, xite, params.program, params.token, digest).await;
+            let request = crate::terminal::TerminalRequest {
+                xite,
+                program: params.program,
+                token: params.token,
+                digest,
+                options: params.terminal_options.unwrap_or_default(),
+            };
+            return service(&s.state)?.open_terminal(&s.state, s.id, request).await;
         }
         service(&s.state)?
             .run_once(&s.state, &xite, &params.program, params.token.as_deref())
@@ -363,6 +372,36 @@ impl WsCommand for EvxTerminal {
             let params: Exchange = object_params(p)?;
             let xite = target_xite(s, None)?;
             service(&s.state)?.terminals.exchange(s.id, &xite, &params.terminal, params.input, params.input_b64, params.stop).await
+        }
+    }
+}
+
+/// Reattach a local wrapper to a running text terminal using its private ticket.
+pub struct EvxResumeTerminal;
+#[async_trait]
+impl WsCommand for EvxResumeTerminal {
+    fn name(&self) -> &'static str { "evxResumeTerminal" }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        require_local_management(s, self.name()).await?;
+        #[cfg(mobile_evx)]
+        {
+            let _ = p;
+            Ok(Value::Null)
+        }
+        #[cfg(not(mobile_evx))]
+        {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Resume {
+                resume_key: Option<String>,
+                #[serde(default)]
+                recover: bool,
+            }
+            let Resume { resume_key, recover } = object_params(p)?;
+            let xite = target_xite(s, None)?;
+            let result = service(&s.state)?.terminals.resume(s.id, &xite, resume_key.as_deref(), recover);
+            Ok(result.unwrap_or(Value::Null))
         }
     }
 }
@@ -449,6 +488,7 @@ pub fn all() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EvxSetLimits),
         Arc::new(EvxRunOnce),
         Arc::new(EvxTerminal),
+        Arc::new(EvxResumeTerminal),
         Arc::new(EvxJobPause),
         Arc::new(EvxJobResume),
         Arc::new(EvxRunJob),
