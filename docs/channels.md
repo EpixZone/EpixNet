@@ -399,11 +399,15 @@ session under the same conversation.
 
 ## Settings
 
+The dashboard feed shows the latest received message in each unarchived
+Mail conversation. Sending a message or syncing sent mail from another
+device leaves the feed entry and its timestamp unchanged.
+
 | key | meaning |
 |---|---|
 | `channel_enabled` | channels on or off for the node |
 | `channel_feed_per_identity` | one unread badge per identity on the dashboard; off shows one badge for all |
-| `channel_feed_snippets` | show the first words of a message in the feed |
+| `channel_feed_snippets` | include the received message's subject alongside its sender in the feed |
 | `channel_backfill_weeks` | weeks of pool history fetched at start (0 = all). A node that was away longer fetches everything since peers last answered |
 | `channel_send_jitter_max_secs` | delay each send by a random time up to this (default 0) |
 | `channel_burst_jitter_max_secs` | random gap between the records of one large send (default 60); see [`channel-count-privacy.md`](channel-count-privacy.md) |

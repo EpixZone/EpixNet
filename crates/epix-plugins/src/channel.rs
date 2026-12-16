@@ -1874,23 +1874,6 @@ async fn open_db(
     Ok((Arc::new(db), Arc::new(identity_db)))
 }
 
-/// Who a conversation went to, for a feed row: its members other than
-/// `own_xid`, else its peer, else "someone".
-fn recipients_of(thread: &Value, own_xid: &str) -> String {
-    let others: Vec<String> = thread
-        .get("members")
-        .and_then(|v| v.as_str())
-        .and_then(|m| serde_json::from_str::<Vec<String>>(m).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|xid| xid != own_xid)
-        .collect();
-    if !others.is_empty() {
-        return others.join(", ");
-    }
-    thread.get("peer_xid").and_then(|v| v.as_str()).unwrap_or("someone").to_string()
-}
-
 /// A dashboard feed + badge source backed by the PRIVATE channel index. Nothing it
 /// returns is ever shared — it is computed and rendered only on this node.
 struct ChannelFeedSource {
@@ -1943,21 +1926,20 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
         let several = accounts.len() > 1;
         for (xid, ids) in &accounts {
             // Each key of the account holds its own copy of a conversation;
-            // list it once, from the copy with the latest activity.
+            // list it once, from the copy with the latest incoming mail.
             let mut threads: Vec<Value> = ids
                 .iter()
-                .filter_map(|id| self.db.threads(*id, "all", 0, limit).ok())
+                .filter_map(|id| self.db.received_mail_feed(*id, limit, self.snippets).ok())
                 .flatten()
                 .collect();
-            threads.sort_by_key(|t| std::cmp::Reverse(t.get("last_ms").and_then(Value::as_i64).unwrap_or(0)));
+            threads.sort_by_key(|t| std::cmp::Reverse(t["sent_ms"].as_i64().unwrap_or(0)));
             let mut seen = std::collections::HashSet::new();
             threads.retain(|t| seen.insert(t.get("conv_id").and_then(Value::as_str).unwrap_or("").to_string()));
             threads.truncate(limit.max(0) as usize);
             let title = self.title_for(xid, several);
             for t in threads {
-                let peer = t.get("peer_xid").and_then(|v| v.as_str()).unwrap_or("someone");
-                let subject = t.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let last_ms = t.get("last_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                let peer = t["sender_xid"].as_str().unwrap_or("someone");
+                let last_ms = t["sent_ms"].as_i64().unwrap_or(0);
                 // The row's headline opens the conversation: Mail routes
                 // `?Thread/<conv_id>`. Without a url the dashboard links to
                 // `<xite>/undefined`.
@@ -1967,16 +1949,8 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                 } else {
                     format!("?Thread/{conv_id}")
                 };
-                // When the latest message is the user's own, say who it went
-                // to rather than announcing a new message from "someone".
-                let body = if t.get("last_dir").and_then(|v| v.as_str()) == Some("out") {
-                    let to = recipients_of(&t, xid);
-                    if self.snippets {
-                        format!("You to {to}: {subject}")
-                    } else {
-                        format!("You wrote to {to}")
-                    }
-                } else if self.snippets {
+                let body = if self.snippets {
+                    let subject = t["subject"].as_str().unwrap_or("");
                     format!("{peer}: {subject}")
                 } else {
                     format!("New message from {peer}")
@@ -5037,7 +5011,7 @@ mod feed_row_tests {
     async fn feed_rows_deep_link_into_the_mail_thread() {
         let db = Arc::new(ChannelDb::memory().unwrap());
         let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
-        db.insert_sent(idn, "cv1", Some("b.epix"), &[], "a.epix", "hi", "body", 10).unwrap();
+        db.import_legacy(idn, "cv1", "b.epix", false, &[], "hi", "body", 10, &[1; 16]).unwrap();
         let source = ChannelFeedSource {
             db: db.clone(),
             client_xite: EPIX_MAIL_XITE.to_string(),
@@ -5048,14 +5022,13 @@ mod feed_row_tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["site"], EPIX_MAIL_XITE);
         assert_eq!(rows[0]["url"], "?Thread/cv1");
-        assert_eq!(rows[0]["body"], "You wrote to b.epix");
+        assert_eq!(rows[0]["body"], "New message from b.epix");
     }
 
-    /// A conversation whose latest message is the user's own is not a "new
-    /// message from someone": the row says who the user wrote to. A reply
-    /// turns it back into a new message from the peer.
+    /// Neither a local send nor a copy from another device creates a feed
+    /// entry. Only a received message can create or advance one.
     #[tokio::test]
-    async fn feed_rows_name_the_direction_of_the_latest_message() {
+    async fn feed_rows_only_change_on_incoming_mail() {
         let db = Arc::new(ChannelDb::memory().unwrap());
         let idn = db.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
         let members = ["a.epix".to_string(), "b.epix".to_string(), "c.epix".to_string()];
@@ -5066,12 +5039,31 @@ mod feed_row_tests {
             snippets,
             per_identity: true,
         };
-        let body = |rows: Vec<serde_json::Value>| rows[0]["body"].as_str().unwrap().to_string();
-        assert_eq!(body(source(false).feed_rows(10).await), "You wrote to b.epix, c.epix");
-        assert_eq!(body(source(true).feed_rows(10).await), "You to b.epix, c.epix: hi");
+        db.import_legacy(idn, "copy", "a.epix", true, &members, "synced", "body", 15, &[6; 16]).unwrap();
+        for snippets in [false, true] {
+            assert!(source(snippets).feed_rows(10).await.is_empty());
+        }
 
         db.import_legacy(idn, "cv1", "b.epix", false, &members, "re: hi", "reply", 20, &[7u8; 16]).unwrap();
-        assert_eq!(body(source(false).feed_rows(10).await), "New message from b.epix");
+        let plain = source(false).feed_rows(10).await;
+        let detailed = source(true).feed_rows(10).await;
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0]["body"], "New message from b.epix");
+        assert_eq!(plain[0]["date_added"], 0.020);
+        assert_eq!(detailed[0]["body"], "b.epix: re: hi");
+
+        db.insert_sent(idn, "cv1", None, &members, "a.epix", "my reply", "body", 30).unwrap();
+        db.insert_sent(idn, "cv2", None, &members, "a.epix", "my new thread", "body", 40).unwrap();
+        assert_eq!(source(false).feed_rows(1).await, plain);
+        assert_eq!(source(true).feed_rows(1).await, detailed);
+
+        db.import_legacy(idn, "cv1", "c.epix", false, &members, "update", "reply", 50, &[8; 16]).unwrap();
+        let updated = source(true).feed_rows(10).await;
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0]["body"], "c.epix: update");
+        assert_eq!(updated[0]["date_added"], 0.050);
+        db.set_conv_state(idn, "cv1", None, Some(true)).unwrap();
+        assert!(source(false).feed_rows(10).await.is_empty());
     }
 
     /// One xID linked from two computers is two identities on this node, and
@@ -5086,7 +5078,7 @@ mod feed_row_tests {
         let second = db.upsert_identity("a.epix", "epix1second", 1, None).unwrap();
         let other = db.upsert_identity("b.epix", "epix1other", 2, None).unwrap();
         let unread = |idn: i64, conv: &str, ms: i64| {
-            db.insert_sent(idn, conv, Some("c.epix"), &[], "c.epix", "hi", "body", ms).unwrap();
+            db.import_legacy(idn, conv, "c.epix", false, &[], "hi", "body", ms, &ms.to_le_bytes()).unwrap();
             db.mark_read(idn, conv, false).unwrap();
         };
         // cv1 reached both of a.epix's keys and was read under the first.
