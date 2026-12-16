@@ -161,9 +161,7 @@ fn rand32() -> [u8; 32] {
 }
 
 fn arr32(s: &[u8]) -> [u8; 32] {
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&s[..32]);
-    a
+    *s.first_chunk::<32>().expect("32-byte prefix")
 }
 
 // No operation should accept or commit a state outside the two ratchets'
