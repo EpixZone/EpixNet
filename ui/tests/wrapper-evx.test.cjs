@@ -82,6 +82,7 @@ function wrapper(windowOverrides, results) {
   });
   vm.runInContext(`var Wrapper = function() {}; var indexOf = [].indexOf;
     ${method("setXiteInfo")}
+    ${method("cmd")}
     ${method("handleMessage")}
     ${method("actionEvxRequest")}
     ${method("actionEvxResumeTerminal")}
@@ -400,6 +401,55 @@ test("a raw inner evxRunOnce is routed to the prompt and evxRevoke or evxSetLimi
   assert.deepEqual(replies.map(r => r.to), [19, 20]);
   assert.match(replies[0].result.error, /evxRevoke/);
   assert.match(replies[1].result.error, /evxSetLimits/);
+});
+
+test("a page can request source operations but cannot report a build or set policy", async () => {
+  const calls = [];
+  const {instance, commands, dialogs, forwarded, replies} = wrapper({
+    EvxSource: {async cmd(owner, cmd, params) {
+      assert.equal(owner, instance);
+      calls.push([cmd, params]);
+      if (cmd === "evxVerify") throw new Error("Signed program changed");
+      return {status:"ok"};
+    }}
+  });
+  for (const [id, cmd] of ["evxCompile", "evxSource", "evxVerify", "evxCheckBuild", "evxSetSourcePolicy"].entries()) {
+    const params = cmd === "evxCompile" ? {source:"export function run(): i32 { return 0; }"} : {program:"presence"};
+    await instance.handleMessage({cmd, params, id});
+  }
+  await instance.handleMessage({cmd:"evxCompile", params:{source:"missing message id"}});
+  assert.deepEqual(plain(calls), [
+    ["evxCompile", {source:"export function run(): i32 { return 0; }"}],
+    ["evxSource", {program:"presence"}],
+    ["evxVerify", {program:"presence"}],
+  ]);
+  assert.deepEqual(plain(replies), [
+    {cmd:"response", to:0, result:{status:"ok"}},
+    {cmd:"response", to:1, result:{status:"ok"}},
+    {cmd:"response", to:2, result:{error:"Signed program changed"}},
+    {cmd:"response", to:3, result:{error:"evxCheckBuild is not available to a page"}},
+    {cmd:"response", to:4, result:{error:"evxSetSourcePolicy is not available to a page"}},
+  ]);
+  assert.deepEqual([commands, dialogs, forwarded], [[], [], []]);
+});
+
+test("wrapper source responses settle their own callbacks without sending results to the page", async () => {
+  const {instance, replies, forwarded} = wrapper({
+    EvxSource: {async cmd(owner, name) {
+      if (name === "evxVerify") throw new Error("Unavailable");
+      return {source:"local program"};
+    }}
+  });
+  instance.next_cmd_message_id = -1;
+  instance.ws.waiting_cb = {};
+  const results = [];
+  for (const name of ["evxSource", "evxVerify"]) {
+    await instance.cmd(name, {program:"presence"}, result => results.push(result));
+  }
+  await instance.cmd("evxSource", {program:"presence"});
+  assert.deepEqual(plain(results), [{source:"local program"}, {error:"Unavailable"}]);
+  assert.deepEqual(instance.ws.waiting_cb, {});
+  assert.deepEqual([replies, forwarded], [[], []]);
 });
 
 test("on a public gateway the page is told and no dialog or command follows", () => {
@@ -1299,6 +1349,26 @@ function configurableTerminal(saved, approved = {}) {
   return {...ui,payload,defaults,MiB,boot};
 }
 
+test("a saved boot offers required source review before reusing terminal limits", () => {
+  const {boot,defaults,MiB,dialogs,commands,payload} = configurableTerminal({});
+  const options = {guest_ram_bytes:32*MiB,resource_limits:defaults};
+  payload.require_verified_source = true;
+  payload.source_digest = "b".repeat(64);
+  for (const source of [undefined, {fingerprint:"f".repeat(64),status:"unverified"}]) {
+    payload.programs.lookup.source = source;
+    boot(options);
+    assert.equal(commands.at(-1).command,"evxInspect");
+    assert.deepEqual(captions(dialogs.at(-1)),["Start session","Cancel"]);
+    dialogs.at(-1).cb("deny");
+  }
+  payload.programs.lookup.source.status = "verified";
+  boot(options);
+  assert.equal(dialogs.length,2);
+  assert.equal(commands.at(-1).command,"evxRunOnce");
+  assert.equal(commands.at(-1).params.source_digest,payload.source_digest);
+  assert.deepEqual(plain(commands.at(-1).params.terminal_options.resource_limits),defaults);
+});
+
 test("remembering an approval reuses its high limits while each boot receives only the chosen resources", () => {
   const {boot, defaults, MiB, dialogs, commands, replies, payload} = configurableTerminal();
   const high = {guest_ram_bytes:64*MiB,persistent_storage:true,unlimited_runtime:true,
@@ -1394,6 +1464,24 @@ function binaryPayload(destinations) {
   payload.requested.capabilities = capabilities;
   return payload;
 }
+
+test("grants, tokens and saved sessions use the inspected build even if only files change", () => {
+  const sourceDigest = "b".repeat(64);
+  for (const [choice, session] of [["enable", false], ["once", false], ["start", true], ["enable", true], ["once", true]]) {
+    const payload = session ? savedTerminalPayload() : inspectPayload();
+    if (choice !== "start") payload.grant = null;
+    payload.source_digest = sourceDigest;
+    const {instance,dialogs,commands} = wrapper({}, {evxInspect: () => payload});
+    const program = session ? "lookup" : "presence";
+    instance.handleMessage({cmd:"evxRequest", id:50, params:{program, source_digest:"forged"}});
+    payload.source_digest = "c".repeat(64);
+    dialogs[0].cb(choice);
+    const writes = commands.slice(1);
+    assert.deepEqual(writes.map(c => c.command), choice === "start" ? ["evxRunOnce"] :
+      !session && choice === "enable" ? ["evxGrant"] : ["evxGrant", "evxRunOnce"]);
+    for (const write of writes) assert.equal(write.params.source_digest, sourceDigest);
+  }
+});
 
 test("binary sessions show exact signed scopes on first approval and restart", () => {
   const peer = "epix1" + "q".repeat(38);

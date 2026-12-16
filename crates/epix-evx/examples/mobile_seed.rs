@@ -78,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .grant(
             &app,
             GrantRequest {
+                source_digest: None,
                 xite: xite.clone(),
                 declaration_digest: view.digest.clone(),
                 mode: GrantMode::Enable,

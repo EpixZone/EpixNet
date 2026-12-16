@@ -9,8 +9,8 @@ use serde_json::json;
 use crate::xite::check_xite_grant;
 use crate::{
     connect, DeliveryStatus, DurableState, Effect, Error, GrantPolicy, MockDestination, RunRecord,
-    XiteGrant, ALLOW_ONCE_TTL, MAX_ALLOW_ONCE, MAX_MESSAGE, MAX_RUNS, MAX_RUNTIME_PROFILES, SCHEMA,
-    SCHEMA_VERSION, XITE_BUDGET_LIMIT,
+    SourcePolicy, XiteGrant, ALLOW_ONCE_TTL, MAX_ALLOW_ONCE, MAX_MESSAGE, MAX_RUNS,
+    MAX_RUNTIME_PROFILES, MAX_SOURCE_CHECKS, SCHEMA, SCHEMA_VERSION, XITE_BUDGET_LIMIT,
 };
 
 const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -700,6 +700,109 @@ fn reopening_keeps_xite_grant_tokens_and_runs() {
         .unwrap());
     assert_eq!(reopened.runs("game-a").unwrap().len(), 1);
     assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
+}
+
+#[test]
+fn source_policy_survives_restart_without_granting_or_crossing_xites() {
+    let f = fixture();
+    assert_eq!(f.state.source_policy("a").unwrap(), SourcePolicy::default());
+    f.state.set_source_required("a", true).unwrap();
+    f.state
+        .record_source_check("a", "main", DIGEST_A, true)
+        .unwrap();
+    f.state
+        .record_source_check("b", "main", DIGEST_B, false)
+        .unwrap();
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    let a = reopened.source_policy("a").unwrap();
+    let b = reopened.source_policy("b").unwrap();
+    assert!(a.required);
+    assert!(!b.required);
+    assert_eq!(a.checks["main"], (DIGEST_A.to_owned(), true));
+    assert_eq!(b.checks["main"], (DIGEST_B.to_owned(), false));
+    assert!(reopened.snapshot("a").unwrap().grant.is_none());
+    assert!(reopened.xite_grant("a").unwrap().is_none());
+    reopened
+        .record_source_check("a", "main", DIGEST_B, false)
+        .unwrap();
+    assert!(reopened.source_policy("a").unwrap().required);
+    reopened.set_source_required("a", false).unwrap();
+    assert_eq!(f.state.source_policy("a").unwrap(), b);
+}
+
+#[test]
+fn source_checks_keep_the_most_recent_programs_for_each_xite() {
+    let f = fixture();
+    f.state
+        .record_source_check("b", "p1", DIGEST_A, true)
+        .unwrap();
+    for i in 0..MAX_SOURCE_CHECKS {
+        f.state
+            .record_source_check("a", &format!("p{i}"), DIGEST_A, true)
+            .unwrap();
+    }
+    f.state
+        .record_source_check("a", "p0", DIGEST_B, false)
+        .unwrap();
+    f.state
+        .record_source_check("a", "new", DIGEST_A, true)
+        .unwrap();
+    let checks = f.state.source_policy("a").unwrap().checks;
+    assert_eq!(checks.len(), MAX_SOURCE_CHECKS);
+    assert!(checks.contains_key("new"));
+    assert_eq!(checks["p0"], (DIGEST_B.to_owned(), false));
+    assert!(!checks.contains_key("p1"));
+    assert!(f
+        .state
+        .source_policy("b")
+        .unwrap()
+        .checks
+        .contains_key("p1"));
+}
+
+#[test]
+fn source_policy_rejects_invalid_ids_and_noncanonical_fingerprints() {
+    let f = fixture();
+    assert_err!(f.state.source_policy(""), Error::Invalid(_));
+    assert_err!(f.state.set_source_required("a/b", true), Error::Invalid(_));
+    let upper = DIGEST_A.to_ascii_uppercase();
+    for (xite, program, fingerprint) in [
+        ("../b", "main", DIGEST_A),
+        ("a", "main/child", DIGEST_A),
+        ("a", "main", "abcdef"),
+        ("a", "main", upper.as_str()),
+    ] {
+        assert_err!(
+            f.state
+                .record_source_check(xite, program, fingerprint, true),
+            Error::Invalid(_)
+        );
+    }
+    assert_eq!(f.state.source_policy("a").unwrap(), SourcePolicy::default());
+}
+
+#[test]
+fn source_policy_v12_migration_keeps_consent_and_defaults_to_optional() {
+    let f = fixture();
+    f.state.set_xite_grant(&grant("game-a")).unwrap();
+    let before = f.state.xite_grant("game-a").unwrap();
+    connect(&f.db_path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE source_required; DROP TABLE source_checks; PRAGMA user_version=12;",
+        )
+        .unwrap();
+    let upgraded = DurableState::open(&f.db_path).unwrap();
+    assert_eq!(upgraded.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(
+        upgraded.source_policy("game-a").unwrap(),
+        SourcePolicy::default()
+    );
+    upgraded.set_source_required("game-a", true).unwrap();
+    upgraded
+        .record_source_check("game-a", "main", DIGEST_A, true)
+        .unwrap();
+    assert_eq!(upgraded.xite_grant("game-a").unwrap(), before);
 }
 
 #[test]

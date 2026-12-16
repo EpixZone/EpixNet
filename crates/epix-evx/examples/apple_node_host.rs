@@ -95,7 +95,7 @@ async fn main() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("scheduler observed disabled setup");
-    service.grant(&app, GrantRequest { xite:xite.clone(), declaration_digest:inspection.digest.clone(), mode:GrantMode::Enable,
+    service.grant(&app, GrantRequest { source_digest:None, xite:xite.clone(), declaration_digest:inspection.digest.clone(), mode:GrantMode::Enable,
         program:None, limits:None, label:None, shown:Some(Shown::of(&inspection)) }).await.unwrap();
     service.job_pause(&app, &xite, "refresh").await.unwrap();
     app.set_plugin_enabled(PLUGIN_NAME, true).await;

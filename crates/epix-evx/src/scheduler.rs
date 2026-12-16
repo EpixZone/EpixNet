@@ -838,7 +838,7 @@ fn spawn_occurrence(service: &Arc<EvxService>, app: &Arc<AppState>, occurrence: 
     let app = Arc::clone(app);
     tokio::spawn(async move {
         let result = service
-            .execute(&app, &xite, &program, Run::Job { occurrence: Box::new(occurrence), trigger: Trigger::Job, #[cfg(mobile_evx)] epoch })
+            .execute(&app, &xite, &program, Run::Job { source_digest: None, occurrence: Box::new(occurrence), trigger: Trigger::Job, #[cfg(mobile_evx)] epoch })
             .await;
         if let Err(error) = result {
             app.log("WARN", format!("EVX scheduler: job {job} of {xite} refused: {error}")).await;

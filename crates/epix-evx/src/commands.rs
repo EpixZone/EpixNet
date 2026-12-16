@@ -134,7 +134,13 @@ pub fn redact_for_gateway(mut payload: Value) -> Value {
                 .collect();
             object.insert("reasons".into(), Value::Array(kept));
         }
-        for key in ["active_limits", "generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
+        if let Some(programs) = object.get_mut("declaration")
+            .and_then(|v| v.get_mut("programs")).and_then(Value::as_object_mut) {
+            for program in programs.values_mut().filter_map(Value::as_object_mut) {
+                program.remove("source");
+            }
+        }
+        for key in ["active_limits", "require_verified_source", "source_digest", "generations", "runs", "run_count", "asked_unix", "tracker_signer"] {
             object.remove(key);
         }
     }
@@ -188,6 +194,89 @@ async fn require_local_management(s: &WsSession, cmd: &str) -> Result<(), String
         return Err(format!("{cmd} is unavailable to gateway visitors"));
     }
     Ok(())
+}
+
+/// Read only the signed source files belonging to this program.
+pub struct EvxSource;
+#[async_trait]
+impl WsCommand for EvxSource {
+    fn name(&self) -> &'static str { "evxSource" }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        require_local_management(s, self.name()).await?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            xite: Option<String>,
+            program: String,
+            fingerprint: Option<String>,
+        }
+        let params: Params = object_params(p)?;
+        let xite = target_xite(s, params.xite.as_deref())?;
+        service(&s.state)?.read_source(&s.state, &xite, &params.program, params.fingerprint.as_deref()).await
+    }
+}
+
+/// Private wrapper transport. A caller supplying an arbitrary existing
+/// binary must never be able to present it as a trusted compilation.
+pub struct EvxCheckBuild;
+#[async_trait]
+impl WsCommand for EvxCheckBuild {
+    fn name(&self) -> &'static str { "evxCheckBuild" }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        require_local_management(s, self.name()).await?;
+        if !s.wrapper || s.trusted {
+            return Err("Only the local compiler wrapper can report a build".into());
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            xite: Option<String>,
+            program: Option<String>,
+            fingerprint: Option<String>,
+            compiler_sha256: String,
+            wasm_b64: String,
+        }
+        let params: Params = object_params(p)?;
+        let xite = target_xite(s, params.xite.as_deref())?;
+        if params.compiler_sha256 != epix_ui::evx_compiler_hash() {
+            return Err("The EVX compiler changed. Reload EpixNet.".into());
+        }
+        let target = match (params.program.as_deref(), params.fingerprint.as_deref()) {
+            (None, None) => None,
+            (Some(program), Some(key)) => Some((program, key)),
+            _ => return Err("Expected both program and source fingerprint".into()),
+        };
+        const MAX_BYTES: usize = 512 * 1024;
+        if params.wasm_b64.len() > MAX_BYTES.div_ceil(3) * 4 {
+            return Err("Compiled Wasm exceeds 512 KiB".into());
+        }
+        let bytes = STANDARD.decode(params.wasm_b64).map_err(|_| "Invalid base64 Wasm")?;
+        if bytes.len() > MAX_BYTES { return Err("Compiled Wasm exceeds 512 KiB".into()); }
+        service(&s.state)?.check_build(&s.state, &xite, target, bytes).await
+    }
+}
+
+/// Local per-Xite requirement. Only the wrapper's settings or the operator can change it.
+pub struct EvxSetSourcePolicy;
+#[async_trait]
+impl WsCommand for EvxSetSourcePolicy {
+    fn name(&self) -> &'static str { "evxSetSourcePolicy" }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        require_local_management(s, self.name()).await?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            xite: Option<String>,
+            required: bool,
+        }
+        let params: Params = object_params(p)?;
+        let xite = target_xite(s, params.xite.as_deref())?;
+        service(&s.state)?.set_source_policy(&s.state, &xite, params.required).await
+    }
 }
 
 /// Node-wide activity is private to the local operator.
@@ -309,6 +398,7 @@ struct RunOnceParams {
     program: String,
     #[serde(default)]
     token: Option<String>,
+    source_digest: Option<String>,
     #[cfg(not(mobile_evx))]
     terminal_digest: Option<String>,
     #[cfg(not(mobile_evx))]
@@ -334,12 +424,13 @@ impl WsCommand for EvxRunOnce {
                 program: params.program,
                 token: params.token,
                 digest,
+                source_digest: params.source_digest,
                 options: params.terminal_options.unwrap_or_default(),
             };
             return service(&s.state)?.open_terminal(&s.state, s.id, request).await;
         }
         service(&s.state)?
-            .run_once(&s.state, &xite, &params.program, params.token.as_deref())
+            .run_once_reviewed(&s.state, &xite, &params.program, params.token.as_deref(), params.source_digest)
             .await
     }
 }
@@ -454,9 +545,16 @@ impl WsCommand for EvxRunJob {
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         require_wrapper_or_operator(s, self.name())?;
-        let params: JobParams = object_params(p)?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            xite: Option<String>,
+            job: String,
+            source_digest: Option<String>,
+        }
+        let params: Params = object_params(p)?;
         let xite = target_xite(s, params.xite.as_deref())?;
-        service(&s.state)?.run_job(&s.state, &xite, &params.job).await
+        service(&s.state)?.run_job_reviewed(&s.state, &xite, &params.job, params.source_digest).await
     }
 }
 
@@ -482,6 +580,9 @@ pub fn all() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EvxStatus),
         Arc::new(EvxActivity),
         Arc::new(EvxWorkspaceUsage),
+        Arc::new(EvxSource),
+        Arc::new(EvxCheckBuild),
+        Arc::new(EvxSetSourcePolicy),
         Arc::new(EvxRequest),
         Arc::new(EvxGrant),
         Arc::new(EvxRevoke),

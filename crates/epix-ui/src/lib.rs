@@ -79,6 +79,17 @@ static WRAPPER_MEDIA_REV: std::sync::LazyLock<String> = std::sync::LazyLock::new
     hash.finalize().to_hex()[..16].to_owned()
 });
 
+// The compiler is a separate, lazily loaded worker. Its URL and the EVX
+// verification records both follow the actual bytes embedded in this binary.
+static EVX_COMPILER: &[u8] = include_bytes!("../../../tools/evx-compiler/evx-compiler.js.gz");
+
+/// Digest of the bundled EVX compiler, including the SDK and optimizer.
+pub fn evx_compiler_hash() -> &'static str {
+    use sha2::Digest as _;
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| hex::encode(sha2::Sha256::digest(EVX_COMPILER)))
+}
+
 /// Authenticated node endpoint used by the separate native-messaging process.
 pub const NMH_RESOLVE_PATH: &str = "/EpixNet-Internal/Resolve";
 pub const NMH_STATUS_PATH: &str = "/EpixNet-Internal/NmhStatus";
@@ -1374,6 +1385,18 @@ async fn redirect_to_slash(
 /// contributions: `all.js`/`all.css` get each plugin's client code appended,
 /// and plugins can add extra files (e.g. the sidebar's `globe/*`).
 async fn serve_uimedia(State(ctx): State<Ctx>, Path(path): Path<String>) -> Response {
+    if path.starts_with("evx-compiler-") {
+        if path != format!("evx-compiler-{}.js", evx_compiler_hash()) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return ([
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'none'"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+        ], EVX_COMPILER).into_response();
+    }
     if path == "avatar-processor.html" {
         // Keep the decoder and its source together in one static, opaque
         // document. It never inherits the wrapper's origin or credentials.
@@ -2039,6 +2062,7 @@ async fn render_wrapper(
         ("body_style", body_style),
         ("themeclass", html_escape(&themeclass)),
         ("script_nonce", script_nonce.clone()),
+        ("evx_compiler", evx_compiler_hash().into()),
         ("homepage", html_escape(&homepage)),
         ("site_file_server", script_string(&site_file_server)),
         ("file_url", script_string(&file_url)),
@@ -4294,7 +4318,7 @@ fn wrapper_csp(script_nonce: &str) -> String {
     format!(
         "default-src 'none'; script-src 'nonce-{script_nonce}' 'wasm-unsafe-eval'; \
          img-src * blob: data:; media-src * blob: data:; font-src * data:; \
-         style-src 'self' blob: 'unsafe-inline'; connect-src *; frame-src * blob:; frame-ancestors 'none'"
+         style-src 'self' blob: 'unsafe-inline'; worker-src 'self'; connect-src *; frame-src * blob:; frame-ancestors 'none'"
     )
 }
 

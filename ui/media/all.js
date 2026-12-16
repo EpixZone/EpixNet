@@ -1995,6 +1995,15 @@ if (window.getComputedStyle(document.body).transform) {
         // chrome. Route a raw permissionAdd through the same prompt instead of
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionPermissionAdd(message);
+      } else if (cmd === "evxCompile" || cmd === "evxSource" || cmd === "evxVerify") {
+        if (!Number.isSafeInteger(message.id)) return false;
+        var respond = (result) => {
+          if (message.id >= 0) return this.sendInner({cmd: "response", to: message.id, result: result});
+          var callback = this.ws.waiting_cb[message.id];
+          delete this.ws.waiting_cb[message.id];
+          if (callback) callback(result);
+        };
+        return window.EvxSource.cmd(this, cmd, message.params).then(respond, (error) => respond({error: error.message}));
       } else if (cmd === "evxRequest") {
         return this.actionEvxRequest(message);
       } else if (cmd === "evxResumeTerminal") {
@@ -2007,7 +2016,7 @@ if (window.getComputedStyle(document.body).transform) {
         // wrapper-only command through the same consent prompt instead of
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionEvxRequest(message);
-      } else if (cmd === "evxRevoke" || cmd === "evxSetLimits") {
+      } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy") {
         // Wrapper-only management with no consent prompt to route through:
         // nothing a page says can narrow, widen or end a grant. Dropped and
         // the page told, never forwarded.
@@ -2483,6 +2492,13 @@ if (window.getComputedStyle(document.body).transform) {
               return answer({"error": payload && typeof payload.error === "string" ? payload.error : "EVX inspection returned no declaration digest"});
             }
             digest = payload.declaration_digest;
+            // The declaration can remain identical across new signed builds.
+            // Tie every decision, including a later token spend, to this view.
+            var sourceDigest = payload.source_digest;
+            function bindSource(params) {
+              if (sourceDigest) params.source_digest = sourceDigest;
+              return params;
+            }
             var programs = _this.evxDeclaration(payload).programs || {};
             // Enable covers all usable programs, including ones the page
             // didn't select. Never ask for a grant with an undisclosed scope.
@@ -2543,7 +2559,7 @@ if (window.getComputedStyle(document.body).transform) {
               var start = {xite: xite, program: program, terminal_digest: digest};
               if (token) start.token = token;
               if (sessionOptions) start.terminal_options = sessionOptions;
-              return _this.ws.cmd("evxRunOnce", start, function (result) {
+              return _this.ws.cmd("evxRunOnce", bindSource(start), function (result) {
                 if (!result || !result.terminal) {
                   return answer({granted: true, mode: mode, error: (result && result.error) || "EVX session unavailable"});
                 }
@@ -2573,7 +2589,10 @@ if (window.getComputedStyle(document.body).transform) {
             // A browser-verified click can use a covering grant. A page
             // without a click can ask the trusted wrapper to confirm.
             if (resources && resources.increases.length) saved = false;
-            if (saved && !needsOptions && bootClickDeadline > Date.now()) return openSession("enable");
+            var needsVerification = saved && payload.require_verified_source === true &&
+              (!programs[program].source || programs[program].source.status !== "verified");
+            if (saved && !needsOptions && !needsVerification && bootClickDeadline > Date.now()) return openSession("enable");
+            var review = {payload:payload, xite:xite, program:program, saved:saved, session:!!session};
             if (saved) {
               var actions = [{"caption":needsOptions ? "Allow and start" : "Start session", "value":"start"}, {"caption":"Cancel", "value":"deny", "safe":true}];
               return _this.displayChoice(prompt_id, _this.evxPromptBody(payload, program, once, tracker, grant.limits, sessionOptions, resources), actions, function (choice) {
@@ -2581,7 +2600,7 @@ if (window.getComputedStyle(document.body).transform) {
                 chosen = true;
                 if (choice === "start") return openSession("enable", null, needsOptions ? grant.generation : undefined);
                 return answer({"granted": false});
-              });
+              }, review);
             }
             choices = enable ? [{"caption": resources ? "Allow and remember" : session ? "Enable and start" : "Enable EVX for this xite", "value": "enable"}] : [];
             if (once) {
@@ -2604,7 +2623,7 @@ if (window.getComputedStyle(document.body).transform) {
               if (choice === "enable" && enable) {
                 var approval = {xite:xite, declaration_digest:digest, mode:"enable", shown:shown};
                 if (resources) approval.limits = resources.remembered;
-                return _this.ws.cmd("evxGrant", approval, function (res) {
+                return _this.ws.cmd("evxGrant", bindSource(approval), function (res) {
                   if (session && res && res.granted === true) {
                     return openSession("enable", null, res.grant && res.grant.generation);
                   }
@@ -2619,7 +2638,7 @@ if (window.getComputedStyle(document.body).transform) {
                   params.limits = resources.budget;
                   sessionOptions.resource_limits = resources.budget;
                 }
-                return _this.ws.cmd("evxGrant", params, function (res) {
+                return _this.ws.cmd("evxGrant", bindSource(params), function (res) {
                   var outcome;
                   outcome = _this.evxGrantOutcome(res, "once");
                   if (!outcome.granted) {
@@ -2633,7 +2652,7 @@ if (window.getComputedStyle(document.body).transform) {
                   // The token is consumed here and never shown to the page:
                   // the page asked for a run, not for a credential.
                   if (session) return openSession("once", res.token);
-                  return _this.ws.cmd("evxRunOnce", {"xite": xite, "program": program, "token": res.token}, function (result) {
+                  return _this.ws.cmd("evxRunOnce", bindSource({"xite": xite, "program": program, "token": res.token}), function (result) {
                     if (result && typeof result === "object" && result.error !== void 0 && result.error !== null) {
                       // The grant happened; the run did not. Say both, so
                       // the page never takes a refusal for a result.
@@ -2645,7 +2664,7 @@ if (window.getComputedStyle(document.body).transform) {
               }
               // Deny, or the dialog dismissed (null): nothing is sent.
               return answer({"granted": false});
-            });
+            }, review);
           });
         };
       })(this));
@@ -3328,7 +3347,7 @@ if (window.getComputedStyle(document.body).transform) {
     // land on a button that has only just appeared.
     Wrapper.prototype.CHOICE_GUARD_MS = 500;
 
-    Wrapper.prototype.displayChoice = function (id, body, choices, cb) {
+    Wrapper.prototype.displayChoice = function (id, body, choices, cb, review) {
       var answered, button, buttons, choice, elem, fn, i, j, len, outer, safe, settle, shown;
       outer = $("<span class='message-outer'><span class='message'>" + body + "</span></span>");
       buttons = $("<span class='buttons'></span>");
@@ -3345,7 +3364,7 @@ if (window.getComputedStyle(document.body).transform) {
         return function (button, value) {
           return button.on("click", function (e) {
             _this.verifyEvent(button, e);
-            if (Date.now() - shown < _this.CHOICE_GUARD_MS) {
+            if (button[0].ariaDisabled === "true" || Date.now() - shown < _this.CHOICE_GUARD_MS) {
               e.stopImmediatePropagation();
               return false;
             }
@@ -3369,6 +3388,12 @@ if (window.getComputedStyle(document.body).transform) {
         }
       }
       outer.append(buttons);
+      if (review && window.EvxSourcePrompt) {
+        window.EvxSourcePrompt(this, review, outer[0].querySelector(".evx-review") || outer[0].querySelector(".message"), buttons[0], function () {
+          // Loading source or finishing verification can move these buttons.
+          shown = Date.now();
+        });
+      }
       if (typeof body === "string" && body.startsWith("<section class='evx-review'>") && window.HTMLDialogElement) {
         // Keep terminal consent in the trusted top layer. Cancel takes focus
         // before the browser can focus any of the granting controls.
@@ -3387,7 +3412,7 @@ if (window.getComputedStyle(document.body).transform) {
         return settle(null);
       });
       if (safe) {
-        if (elem[0] && elem[0].querySelector(".evx-feed-consent, .evx-session-consent")) {
+        if (elem[0] && elem[0].querySelector(".evx-feed-consent, .evx-session-consent, .evx-console-source-prompt")) {
           // Keep Deny as the keyboard default while opening a long list at
           // its beginning, where the operator can read each destination.
           safe[0].focus({preventScroll:true});

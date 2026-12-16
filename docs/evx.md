@@ -74,6 +74,101 @@ up to the host ceiling. Lowering it preserves stored files. A staged replacement
 both the existing file and the new bytes until commit. An allow-once token uses the program's
 signed limits, clamped to the host ceiling.
 
+## Compile and verify source
+
+Open **EVX > This xite > Compile AssemblyScript**. Enter a program, choose
+**Compile to Wasm**, then download `program.ts`, `program.wasm` and
+`build.json`. Compilation runs locally in a disposable browser worker.
+It needs no npm install and never runs the program. The compiler accepts
+AssemblyScript, a TypeScript variant with explicit Wasm types. For example,
+
+```ts
+export function run(): i32 {
+  return 19 + 23;
+}
+```
+
+Put the three files together in the Xite's `evx/` directory. Sign them as
+required files in the root `content.json`. The source and Wasm must share
+a base name. Use the following `evx` value for a program called `calc`.
+
+```json
+{
+  "version": 1,
+  "programs": {
+    "calc": {
+      "runtime_profile": "wasm-core-v1",
+      "entry": "evx/program.wasm",
+      "allow_run_once": true,
+      "capabilities": []
+    }
+  }
+}
+```
+
+The [compiler guide](../tools/evx-compiler/README.md) covers the offline
+CLI, the built-in `./evx` SDK and the fixed build profile. The current
+profile accepts a single UTF-8 source file up to 64 KiB and produces
+at most 512 KiB of Wasm. Ordinary JavaScript packages and browser APIs
+are unavailable.
+
+### Check a published program
+
+In the EVX console or permission prompt, choose **View source** to read the
+signed source, recipe and bundled SDK. Choose **Verify source** to rebuild.
+The node checks the signed files again, validates the rebuilt module against
+EVX rules and compares every byte with the published Wasm entry.
+
+| Status | Meaning |
+| --- | --- |
+| Source unavailable | The signed program lacks an eligible source and recipe pair. |
+| Source not checked | There is no current result for these inputs. |
+| Source verified | The rebuilt entry matches the signed Wasm exactly. |
+| Source mismatch | The rebuilt bytes differ from the signed Wasm. |
+
+Verification grants no capabilities. Review what the program does, the
+permissions it requests and any other scripts or data it uses. The check
+covers only the Wasm entry. Different source files can produce the same
+optimized Wasm.
+
+**Require verified source** is off by default. Turn it on for a Xite to
+block new runs, interactive sessions and scheduled jobs until each program
+has a match. Changes to the declaration, signed entry, dependencies, source,
+recipe, SDK or bundled compiler invalidate the corresponding result. A Xite
+can request verification itself. A match can resume jobs you previously
+approved without another prompt. Pause those jobs if you want to review
+each update first.
+
+### Call the compiler from a Xite
+
+Use a promise-based EpixFrame command function in the local wrapper.
+The example builds a draft, then independently verifies the signed
+`calc` program. Passing the fingerprint rejects a change between reading
+and verifying the source.
+
+```js
+const built = await command("evxCompile", {
+  source: "export function run(): i32 { return 19 + 23; }"
+});
+if (built.error) throw new Error(built.error);
+const wasm = Uint8Array.from(atob(built.wasm_b64), c => c.charCodeAt(0));
+
+const input = await command("evxSource", {program: "calc"});
+if (input.error || !input.fingerprint) throw new Error(input.error || "Source unavailable");
+const checked = await command("evxVerify", {
+  program: "calc", fingerprint: input.fingerprint
+});
+if (checked.error) throw new Error(checked.error);
+console.log(checked.status, checked.wasm_sha256, checked.rebuilt_sha256);
+```
+
+`evxCompile` returns the Wasm in base64, its SHA-256, byte size, profile,
+recipe text, SDK and compiler digest. A draft build cannot mark a program
+verified. `evxSource` and `evxVerify` use the current Xite's signed files.
+The wrapper accepts no replacement source or Wasm for verification.
+Shared gateways cannot use these tools. The local operator can change the
+setting through `evxSetSourcePolicy` with `xite` and `required`.
+
 ## Crates
 
 | Crate | Role | Trust |

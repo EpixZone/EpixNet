@@ -11,7 +11,7 @@ const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,w
 
 // Use the shipped wrapper link and consent renderers in both routing modes.
 const wrapperSource = fs.readFileSync(path.resolve(__dirname,"../media/all.js"),"utf8");
-const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice"].map(name => {
+const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice","evxShown","evxGrantOutcome","evxTerminalTickets","actionEvxRequest"].map(name => {
   const start = wrapperSource.indexOf("Wrapper.prototype."+name+" = function");
   const end = wrapperSource.indexOf("\n    };",start);
   assert.ok(start>0 && end>start);
@@ -23,6 +23,159 @@ async function openFixture(page,url) {
   await page.goto(url);
   await page.addScriptTag({content:wrapperMethods});
   await page.addScriptTag({path:path.resolve(__dirname,"../media/evx-console.js")});
+}
+
+// Exercise the shipped compiler and wrapper offline. Only the node's signed
+// files and comparison replies are simulated here.
+async function sourceChecks(browser) {
+  const page = await browser.newPage({viewport:{width:360,height:800}});
+  page.setDefaultTimeout(15000);
+  const errors = []; page.on("pageerror", err => errors.push(err.message));
+  const tools = path.resolve(__dirname,"../../tools/evx-compiler");
+  const compiler = fs.readFileSync(path.join(tools,"evx-compiler.sha256"),"utf8").trim();
+  const profile = "assemblyscript-0.28.21-evx-v1";
+  const origin = "http://127.0.0.1:42222";
+  await page.route(origin + "/uimedia/evx-compiler-" + compiler + ".js", route => route.fulfill({
+    contentType:"text/javascript", body:require("node:zlib").gunzipSync(fs.readFileSync(path.join(tools,"evx-compiler.js.gz")))
+  }));
+  await openFixture(page, origin + "/" + address + "/");
+  await page.addScriptTag({path:path.resolve(__dirname,"../media/lib/00-jquery.min.js")});
+  await page.addStyleTag({path:path.resolve(__dirname,"../media/all.css")});
+  await page.addStyleTag({path:path.resolve(__dirname,"../../crates/epix-plugins/media/sidebar/all.css")});
+  await page.evaluate(({address, code, compiler, profile, limits}) => {
+    const script = document.createElement("script");
+    script.dataset.compiler = compiler; script.textContent = code; document.head.append(script);
+    const f = window.fixture = {calls:[],declaration:false};
+    const source = {fingerprint:"b".repeat(64),status:"unverified"};
+    const program = {runtime_profile:"wasm-core-v1",entry:"program.wasm",allow_run_once:true,usable:true,capabilities:[],limits,source};
+    f.data = {xite:address, publisher:address, integrity:"verified", declaration_digest:"a".repeat(64), source_digest:"c".repeat(64),
+      declaration:{programs:{calc:program},jobs:{daily:{program:"calc",usable:true}}}, requested:{programs:["calc"]}, require_verified_source:false,
+      grant:{enabled:true,allow_run_once:true,allow_background:true,covers_declaration:true,limits}};
+    const notifications = $('<div class="notifications"></div>').appendTo(document.body);
+    f.wrapper = Object.assign(new Wrapper(), {
+      xite_info:{address}, CHOICE_GUARD_MS:500, allowed_event_constructors:[MouseEvent,PointerEvent],
+      notifications:{elem:notifications,add(id,type,body) {
+        return $('<div class="notification notification-ask"></div>').append(body).appendTo(notifications);
+      }},
+      sendInner(msg){ f.reply=msg; },
+      ws:{cmd(command, params, cb) {
+        f.calls.push([command, structuredClone(params)]);
+        const metadata = {profile, compiler_sha256:compiler, recipe:JSON.stringify({profile}), sdk:"// SDK <svg>"};
+        if (command === "evxInspect") return cb(f.declaration ? structuredClone(f.data) : {error:"No EVX section"});
+        if (command === "evxStatus") return cb({jobs:f.declaration ? [{job:"daily",program:"calc",enabled:true}] : []});
+        if (command === "evxSetSourcePolicy") f.data.require_verified_source = params.required;
+        if (command === "evxSource") return cb({...source, ...metadata, source:f.text, source_path:"program.ts",
+          recipe_path:"build.json", fingerprint:f.stale ? "e".repeat(64) : source.fingerprint});
+        if (command === "evxCheckBuild") {
+          if (!params.program) { f.binary = params.wasm_b64; return cb(metadata); }
+          source.status = f.binary === params.wasm_b64 ? "verified" : "mismatch";
+          return cb({...metadata,...source});
+        }
+        if (command === "evxGrant") return cb({granted:true,token:"test-only"});
+        cb({status:command === "evxRunOnce" ? "ok" : undefined});
+      }}
+    });
+    const main = document.querySelector("main");
+    const shell = document.createElement("div");
+    shell.className = "console-container"; shell.style.position = "static";
+    document.body.append(shell); shell.append(main);
+    main.className = "console-evx"; main.style.height = "100vh";
+    f.view = new EvxConsoleView(f.wrapper, main);
+    f.view.show();
+  }, {address, code:fs.readFileSync(path.resolve(__dirname,"../media/evx-source.js"),"utf8"), compiler, profile, limits});
+  const button = name => page.locator("main").getByRole("button",{name, exact:true});
+  const code = "// <img src=x onerror=alert(1)>\u202e\nexport function run(): i32 { return 42; }";
+  await button("Pause updates").click();
+  await page.getByText("Compile AssemblyScript",{exact:true}).click();
+  const editor = page.getByLabel("AssemblyScript source");
+  await editor.fill(code);
+  await button("Compile to Wasm").click();
+  await button("Download program.wasm").waitFor();
+  for (const filename of ["program.ts","program.wasm","build.json"]) {
+    const [download] = await Promise.all([page.waitForEvent("download"),button("Download "+filename).click()]);
+    assert.equal(download.suggestedFilename(),filename);
+    const contents = fs.readFileSync(await download.path());
+    if (filename === "program.ts") assert.equal(contents.toString(),code);
+    if (filename === "program.wasm") assert.equal(WebAssembly.validate(contents),true);
+    if (filename === "build.json") assert.deepEqual(JSON.parse(contents),{profile});
+  }
+  await editor.fill(code+"\n// changed");
+  assert.equal(await button("Download program.wasm").count(),0);
+  await page.evaluate(code=>{fixture.text=code;fixture.declaration=true;fixture.view.show();},code);
+  const policy = page.getByLabel("Require verified source");
+  await policy.check();
+  assert.equal(await button("Run once").isDisabled(),true);
+  assert.equal(await button("Run now").isDisabled(),true);
+  await button("View source").click();
+  const files = page.locator("main .evx-console-source-files");
+  assert.equal(await files.locator("pre").count(),3);
+  assert.equal(await files.locator("img,svg,script").count(),0);
+  assert.ok((await files.textContent()).includes("\\u202e"));
+  await button("Verify source").click();
+  await page.getByText("Source verified",{exact:true}).waitFor();
+  assert.equal(await button("Run once").isEnabled(),true);
+  assert.equal(await files.isVisible(),true);
+  for (const [label,cmd] of [["Run once","evxRunOnce"],["Run now","evxRunJob"]]) {
+    await button(label).click();
+    assert.equal(await page.evaluate(cmd=>fixture.calls.find(([name])=>name===cmd)[1].source_digest,cmd),"c".repeat(64));
+  }
+  await page.evaluate(()=>{fixture.binary="changed";});
+  await button("Verify again").click();
+  await page.getByText("Source mismatch",{exact:true}).waitFor();
+  assert.equal(await button("Run once").isDisabled(),true);
+  await page.evaluate(()=>{fixture.stale=true;});
+  await button("Verify again").click();
+  await page.getByText(/The (program|source) changed/).waitFor();
+  assert.equal(await files.count(),0);
+  await page.evaluate(()=>{
+    fixture.stale=false;
+    fixture.binary=fixture.calls.find(([name])=>name==="evxCheckBuild")[1].wasm_b64;
+    fixture.wrapper.actionEvxRequest({id:27,params:{program:"calc",fingerprint:"forged"}});
+  });
+  const prompt = page.locator(".notification");
+  assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Deny");
+  const once = prompt.locator(".button-choice-once");
+  assert.equal(await once.getAttribute("aria-disabled"),"true");
+  await prompt.getByRole("button",{name:"View source"}).click();
+  assert.equal(await prompt.locator("pre").count(),3);
+  assert.equal(await prompt.locator("img,svg,script").count(),0);
+  assert.ok(await prompt.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
+  await prompt.getByRole("button",{name:"Verify again"}).click();
+  await prompt.getByText("Source verified",{exact:true}).waitFor();
+  assert.equal(await once.getAttribute("aria-disabled"),"false");
+  assert.equal(await page.evaluate(()=>fixture.calls.some(([name])=>name==="evxGrant")),false);
+  await page.waitForTimeout(550);
+  await once.click();
+  assert.equal(await page.evaluate(()=>fixture.reply.result.granted),true);
+  // Resource approval uses a native dialog. Source review must stay inside
+  // that dialog and gate both kinds of terminal launch.
+  await page.evaluate(()=>{
+    const {data,wrapper} = fixture;
+    const program = data.declaration.programs.calc;
+    program.source.status = "unverified";
+    program.capabilities = ["terminal.io"];
+    program.effective_limits = {...program.limits, storage_bytes:0};
+    data.declaration.jobs = {};
+    data.grant = null;
+    data.host = {terminal_resources:true};
+    data.effective = {allow_background:false,limits:program.effective_limits};
+    wrapper.actionEvxRequest({cmd:"evxRequest",id:28,params:{program:"calc"}});
+  });
+  const modal = page.getByRole("dialog",{name:"Allow a terminal session?"});
+  await modal.waitFor();
+  const launches = modal.locator(".button-choice-once, .button-choice-enable");
+  const disabled = () => launches.evaluateAll(nodes=>nodes.map(n=>n.getAttribute("aria-disabled")));
+  assert.deepEqual(await disabled(),["true","true"]);
+  await modal.getByRole("button",{name:"View source"}).click();
+  assert.equal(await modal.locator("pre").count(),3);
+  await modal.getByRole("button",{name:"Verify source"}).click();
+  await modal.getByText("Source verified",{exact:true}).waitFor();
+  assert.deepEqual(await disabled(),["false","false"]);
+  await page.keyboard.press("Escape");
+  await page.locator("dialog.evx-approval").waitFor({state:"detached"});
+  assert.equal(await page.evaluate(()=>fixture.reply.result.granted),false);
+  assert.deepEqual(errors,[]);
+  await page.close();
 }
 
 async function main() {
@@ -266,7 +419,9 @@ async function main() {
       })));
       if (choice) await dialog.locator(".button-choice-"+choice).click();
       else await page.keyboard.press("Escape");
-      await dialog.waitFor({state:"detached"});
+      // Closing removes the accessible role before the close listener
+      // settles the request and removes the dialog from the document.
+      await page.locator("dialog.evx-approval").waitFor({state:"detached"});
       assert.equal(await page.evaluate(()=>fixture.answer),choice);
     }
     await page.evaluate(()=>{fixture.uiState="absent";fixture.view.show();});
@@ -286,6 +441,7 @@ async function main() {
     },address);
     await desktop.getByRole("combobox").selectOption("all");
     assert.equal(await desktop.getByRole("link",{name:address}).getAttribute("href"),"https://"+address+".epix/#EpixNet:Console:EVX");
+    await sourceChecks(browser);
     console.log("EVX Console browser checks passed");
   } finally { await browser.close(); }
 }

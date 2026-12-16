@@ -16,6 +16,7 @@ epix-ui = { path = "../epix-ui" }
 epix-xite = { path = "../epix-xite" }
 epix-content = { path = "../epix-content" }
 evx-api = { path = "../evx-api" }
+evx-validation = { path = "../evx-validation" }
 evx-declaration = { path = "../evx-declaration" }
 evx-activation = { path = "../evx-activation" }
 evx-state = { path = "../evx-state" }

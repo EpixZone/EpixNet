@@ -524,11 +524,11 @@ a {
 /* Give multi-protocol prompts enough room for the scope and the actions.
    Long lists scroll within the prompt, keeping the choices reachable. */
 @media screen and (min-width: 720px) {
-    .notifications:has(.evx-session-consent) { width: 596px; }
-    .notifications:has(.evx-session-consent) .notification { margin-left: auto; }
-    .notification:has(.evx-session-consent) { width: 580px !important; }
+    .notifications:has(.evx-session-consent, .evx-console-source-prompt) { width: 596px; }
+    .notifications:has(.evx-session-consent, .evx-console-source-prompt) .notification { margin-left: auto; }
+    .notification:has(.evx-session-consent, .evx-console-source-prompt) { width: 580px !important; }
 }
-.notification .message:has(.evx-session-consent) {
+.notification .message:has(.evx-session-consent, .evx-console-source-prompt) {
     max-height: max(140px, calc(100dvh - 152px));
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -642,6 +642,101 @@ a {
 	.evx-approval .buttons { padding: 12px 16px; }
 	.evx-approval .buttons .button { flex: 1; min-height: 44px; padding: 8px; }
 	.evx-approval .buttons .button-choice-enable { flex-basis: 100%; }
+}
+
+/* Source controls share the Console and the trusted permission prompt. */
+.evx-console-source-prompt, .evx-console-source-review, .evx-console-source-files {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 6px;
+	overflow-wrap: anywhere;
+}
+.evx-console-source-prompt {
+	margin-top: 14px;
+	padding-top: 12px;
+	border-top: 1px solid var(--epix-border);
+}
+.evx-console-source-review > :empty { display: none; }
+.evx-console-detail + .evx-console-program { margin-top: 12px; }
+.evx-console-source-files { margin-block: 5px; }
+.evx-console-source-prompt .evx-console-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 7px;
+}
+.evx-approval .buttons a[aria-disabled="true"],
+.notification .buttons a[aria-disabled="true"], .evx-console-source-prompt button:disabled {
+	opacity: .65;
+	cursor: not-allowed;
+}
+.evx-console-source-prompt .evx-console-button {
+	font: 550 13px/1.35 var(--epix-font-sans);
+	border: 1px solid var(--epix-border);
+	background: var(--epix-surface-2);
+	color: var(--epix-text);
+	padding: 6px 10px;
+	border-radius: var(--epix-radius-sm);
+	min-height: 36px;
+	cursor: pointer;
+}
+.evx-console-source-prompt .evx-console-button:hover { border-color: var(--epix-focus); }
+.evx-console-source-status {
+	font-weight: 600;
+	color: var(--console-muted, var(--epix-text-mid));
+}
+.evx-console-source-status[data-state="verified"] {
+	color: var(--console-ok, color-mix(in srgb, var(--epix-success) 45%, var(--epix-text)));
+}
+.evx-console-source-status[data-state="unavailable"] {
+	color: var(--console-warn, color-mix(in srgb, var(--epix-warning) 50%, var(--epix-text)));
+}
+.evx-console-source-status[data-state="mismatch"], .evx-console-source-prompt .evx-console-error {
+	color: var(--console-error, color-mix(in srgb, var(--epix-danger) 68%, var(--epix-text)));
+}
+.evx-console-source-code {
+	box-sizing: border-box;
+	display: block;
+	width: 100%;
+	min-width: 0;
+	margin: 0;
+	border: 1px solid var(--console-line, var(--epix-border));
+	border-radius: 5px;
+	color: var(--console-ink, var(--epix-text));
+	background: var(--console-bg, var(--epix-surface-2));
+	font: 400 13px/1.5 var(--epix-font-mono);
+	padding: 10px;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	tab-size: 2;
+	user-select: text;
+}
+pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
+.evx-console-source-policy {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	margin: 9px 0 2px;
+	min-height: 32px;
+	width: fit-content;
+	cursor: pointer;
+}
+.evx-console-source-policy input { accent-color: var(--console-accent); margin: 0; }
+.evx-console-compiler summary {
+	color: var(--console-accent);
+	cursor: pointer;
+	font-weight: 600;
+}
+.evx-console-compiler > :not(summary) { margin: 9px 0 0; }
+.evx-console-compiler > textarea { resize: vertical; min-height: 6em; }
+.evx-console-compiler [aria-live], .evx-console-source-review [role="alert"] {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.evx-console-compiler > :empty:not(textarea) { display: none; }
+@media (pointer: coarse) {
+	.evx-console-source-policy, .evx-console-source-prompt .evx-console-button { min-height: 44px; }
+	textarea.evx-console-source-code { font-size: 16px; }
 }
 
 /* Signed destination strings are selectable text, including long encoded paths. */

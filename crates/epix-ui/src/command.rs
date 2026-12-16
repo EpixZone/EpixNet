@@ -162,6 +162,9 @@ pub fn is_admin_command(cmd: &str) -> bool {
 pub const EVX_WRAPPER_COMMANDS: &[&str] = &[
     "evxActivity",
     "evxWorkspaceUsage",
+    "evxSource",
+    "evxCheckBuild",
+    "evxSetSourcePolicy",
     "evxGrant",
     "evxRevoke",
     "evxSetLimits",
@@ -742,6 +745,11 @@ impl CommandRegistry {
                 .to_string();
             if matches!(inner_cmd.as_str(), "mobileNotificationStatus" | "mobileNotificationSet") {
                 return Err("Mobile notification preferences cannot be accessed through as".into());
+            }
+            // Rebinding converts an operator into a wrapper session. Only the
+            // original compiler wrapper may submit a local build for comparison.
+            if inner_cmd == "evxCheckBuild" {
+                return Err("EVX compiler output cannot be submitted through as".into());
             }
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());

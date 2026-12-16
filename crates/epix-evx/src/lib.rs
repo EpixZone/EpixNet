@@ -25,8 +25,11 @@
 //! | `evxJobResume` | wrapper / operator only | resumes a paused job |
 //! | `evxRunJob` | wrapper / operator only | runs a job's current occurrence now |
 //! | `evxRecoverWorkspace` | wrapper / operator only | reconciles interrupted manual writes without executing a program |
+//! | `evxSource` | local wrapper / operator | reads the signed build inputs |
+//! | `evxCheckBuild` | local wrapper | validates compiler output and optionally compares a signed entry |
+//! | `evxSetSourcePolicy` | local wrapper / operator | requires source matches for future runs |
 //!
-//! The last eight are gated in `epix_ui::command::CommandRegistry::dispatch`
+//! The management commands are gated in `epix_ui::command::CommandRegistry::dispatch`
 //! through `EVX_WRAPPER_COMMANDS`, exactly as `permissionAdd` is, so no page
 //! id can reach them; the handlers re-check the session shape as well.
 //! `ADMIN` plays no part: an ADMIN xite cannot grant EVX, and an EVX grant
@@ -74,6 +77,7 @@ mod mobile_host;
 #[cfg(mobile_evx)]
 mod mobile;
 mod checkpoint;
+mod source;
 mod backend_binding;
 #[cfg(all(target_os = "macos", feature = "apple-xpc"))]
 pub mod apple_backend;

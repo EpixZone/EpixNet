@@ -199,6 +199,7 @@ mod tests {
             "first",
             "main",
             &Run::Once {
+                source_digest: None,
                 #[cfg(not(mobile_evx))]
                 terminal: None,
                 token: None,
@@ -211,6 +212,7 @@ mod tests {
             "second",
             "main",
             &Run::Once {
+                source_digest: None,
                 #[cfg(not(mobile_evx))]
                 terminal: None,
                 token: Some("private-code".into()),

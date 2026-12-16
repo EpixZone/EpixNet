@@ -53,6 +53,7 @@ mod destination;
 mod jobs;
 #[cfg(test)]
 mod jobs_tests;
+mod source;
 #[cfg(test)]
 mod tests;
 mod xite;
@@ -77,6 +78,7 @@ pub use jobs::{
     MAX_JOB_CONCURRENCY, MAX_JOB_ID, OCCURRENCE_SEPARATOR, RETAINED_OCCURRENCES_PER_JOB,
     SECONDS_PER_DAY,
 };
+pub use source::{SourcePolicy, MAX_SOURCE_CHECKS};
 pub use xite::{
     RunRecord, XiteGrant, ALLOW_ONCE_TTL, MAX_ALLOW_ONCE, MAX_MESSAGE, MAX_RUNS,
     MAX_RUNTIME_PROFILES, MAX_TEXT, XITE_BUDGET_LIMIT,
@@ -96,10 +98,11 @@ pub use xite::{
 /// Version 10 binds tracker publication consent to the selected signing identity.
 /// Version 11 records the exact canonical feed URLs the operator approved.
 /// Version 12 pins interactive network grants to the approved declaration.
+/// Version 13 stores source verification results and the per-xite requirement.
 /// [`DurableState::open`]
 /// applies every step up to this version with `IF NOT EXISTS` statements
 /// and guarded `ADD COLUMN`s only, so an older file keeps all of its rows.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// Most invocations or outbox rows retained per xite, and most receipts or
 /// published entries retained by the mock destination.
@@ -1013,6 +1016,7 @@ impl DurableState {
         )? {
             conn.execute_batch("ALTER TABLE xite_grants ADD COLUMN network_digest TEXT;")?;
         }
+        conn.execute_batch(source::SCHEMA_V13)?;
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};COMMIT;"))?;
         Ok(state)
     }

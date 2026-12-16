@@ -166,6 +166,7 @@ async fn fixture_with_program(
     };
     let inspection = service.inspect(&app, &xite).await.unwrap();
     service.grant(&app, GrantRequest {
+        source_digest: None,
         xite: xite.clone(), declaration_digest: inspection.digest.clone(), mode: GrantMode::Enable,
         program: None, limits: None, label: None, shown: Some(Shown::of(&inspection)),
     }).await.unwrap();
@@ -283,6 +284,7 @@ fn replace_tracker_feeds(storage: &XiteStorage, owner: &str, sources: serde_json
 fn tracker_consent(inspection: &crate::service::Inspection, mode: GrantMode) -> GrantRequest {
     let once = matches!(mode, GrantMode::Once);
     GrantRequest {
+        source_digest: None,
         xite: inspection.xite.clone(), declaration_digest: inspection.digest.clone(), mode,
         program: once.then(|| "calc".into()), limits: None, label: None,
         shown: Some(Shown::of(inspection)),
@@ -461,6 +463,7 @@ async fn tracker_grants_and_once_tokens_bind_the_selected_identity() {
     let first = service.inspect(&app, &xite).await.unwrap();
     let shown = Shown::of(&first);
     let request = || GrantRequest {
+        source_digest: None,
         xite: xite.clone(), declaration_digest: first.digest.clone(), mode: GrantMode::Once,
         program: Some("calc".into()), limits: None, label: None, shown: Some(shown.clone()),
     };
