@@ -275,7 +275,7 @@ fn trusted_channel_framework(bytes: &[u8]) -> bool {
     use object::read::macho::{FatArch, MachOFatFile32};
 
     // ChannelPrefsGetChannel returns "esr" on both architectures in Firefox ESR
-    // 153.7.0 and 153.8.0. Update these hashes after reviewing a changed payload.
+    // 153.7.0 through 153.9.0. Update these hashes after reviewing a changed payload.
     const EXPECTED: [(object::macho::CpuType, &str); 2] = [
         (
             CPU_TYPE_X86_64,
