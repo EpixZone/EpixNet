@@ -75,17 +75,25 @@ mod tests {
 
     #[test]
     fn aead_roundtrip_and_tamper() {
-        let key = [7u8; 32];
-        let nonce = [3u8; 12];
-        let ct = aead_seal(&key, &nonce, b"ad", b"secret ZXQ1");
+        use chacha20poly1305::aead::Generate;
+
+        let key: [u8; 32] = Generate::generate();
+        let nonce: [u8; 12] = Generate::generate();
+        let plaintext = b"secret ZXQ1";
+        let ct = aead_seal(&key, &nonce, b"ad", plaintext);
         assert!(
-            !ct.windows(4).any(|w| w == b"ZXQ1"),
+            !ct.windows(plaintext.len()).any(|w| w == plaintext),
             "plaintext not in ciphertext"
         );
-        assert_eq!(aead_open(&key, &nonce, b"ad", &ct).unwrap(), b"secret ZXQ1");
-        // Wrong AD, wrong key, and tampered ct all fail to open.
+        assert_eq!(aead_open(&key, &nonce, b"ad", &ct).unwrap(), plaintext);
+
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        let mut wrong_nonce = nonce;
+        wrong_nonce[0] ^= 1;
         assert!(aead_open(&key, &nonce, b"other", &ct).is_none());
-        assert!(aead_open(&[8u8; 32], &nonce, b"ad", &ct).is_none());
+        assert!(aead_open(&wrong_key, &nonce, b"ad", &ct).is_none());
+        assert!(aead_open(&key, &wrong_nonce, b"ad", &ct).is_none());
         let mut bad = ct.clone();
         bad[0] ^= 1;
         assert!(aead_open(&key, &nonce, b"ad", &bad).is_none());
