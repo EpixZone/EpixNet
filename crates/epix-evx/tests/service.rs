@@ -1843,22 +1843,22 @@ mod execution {
             let f = Arc::clone(&f);
             async move { f.chrome("evxRunOnce", json!({ "program": PROGRAM })).await }
         });
-        let started = std::time::Instant::now();
-        loop {
-            let status = f.call(&f.page(), "evxStatus", json!({}), 1).await.unwrap();
-            if status["running"] == true {
-                break;
-            }
-            assert!(started.elapsed() < std::time::Duration::from_secs(20), "run 1 never started: {status}");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Status reports the run lock before there is a broker to stop.
+        // This fresh fixture gets its first checkpoint at admission, after
+        // the broker has registered for revocation.
+        let checkpoint = f.service.checkpoint_path(&f.address);
+        wait_for(Duration::from_secs(20), "first run admission", || async {
+            checkpoint.is_file().then_some(())
+        }).await;
         let second = tokio::spawn({
             let f = Arc::clone(&f);
             async move { f.chrome("evxRunOnce", json!({ "program": PROGRAM })).await }
         });
-        // Long enough for run 2 to reach the lock; run 1 is held for the
-        // wall ceiling if nothing stops it.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        wait_for(Duration::from_secs(10), "second run queued behind the first", || async {
+            let activity = f.service.activity(&f.state, Some(&f.address)).await.unwrap();
+            (activity["running"][0]["program"] == PROGRAM && activity["queued"][0]["program"] == PROGRAM)
+                .then_some(())
+        }).await;
 
         // The revocation stops run 1 through its broker; run 2, whose turn
         // comes afterwards, must see the revoked grant, not the one it was
@@ -1867,9 +1867,6 @@ mod execution {
         let first = first.await.unwrap().unwrap();
         assert_eq!(revoked["stopped_run"], true, "{revoked}; run 1: {first}");
         assert_ne!(first["status"], serde_json::to_value(Status::Ok).unwrap(), "{first}");
-        // Status becomes running while compilation is active too. Cancellation
-        // there carries the same typed cause as stopping an admitted guest.
-        // A grant already disabled at admission reports "opt-in required".
         let error = first["error"].as_str().unwrap_or_default();
         assert!(first["host_cancellation"] == "authority_changed"
             || error.contains("revoked") || error.contains("opt-in"), "{first}");
