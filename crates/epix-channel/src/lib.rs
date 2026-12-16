@@ -20,10 +20,12 @@ pub mod identity_db;
 mod identity_rows;
 
 pub use cutover::{
-    delete_unclaimed, migrate_private_files, unclaimed_apps, CutoverReport, UnclaimedApp,
+    delete_unclaimed, forget_unclaimed_identity, migrate_private_files, unclaimed_apps,
+    CutoverReport, UnclaimedApp,
+    SUPERSEDED_COPY,
 };
 pub use db::{
     ChannelDb, FailedOpeners, IdentityRow, IdentitySetup, OutboxSummary, RevokedDevice,
-    SentHistoryRow, SessionPeer, StoredMessage,
+    SendMarks, SentHistoryRow, SessionPeer, StoredMessage,
 };
 pub use identity_db::{ConsumedOpener, CutoverStep, IdentityDb, PeerPin, PrekeyRow};

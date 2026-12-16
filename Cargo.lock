@@ -3031,6 +3031,7 @@ dependencies = [
  "epix-content",
  "epix-core",
  "epix-crypt",
+ "epix-db",
  "epix-discovery",
  "epix-envelope",
  "epix-pairwise-engine",

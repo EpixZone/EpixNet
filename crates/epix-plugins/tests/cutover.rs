@@ -8,7 +8,7 @@
 
 mod common;
 
-use epix_channel::{ChannelDb, CutoverStep, IdentityDb, IdentitySetup};
+use epix_channel::{CutoverStep, IdentityDb};
 use epix_plugin::Plugin;
 use epix_plugins::channel::ChannelPlugin;
 use epix_ui::state::{AppState, XiteEntry};
@@ -20,6 +20,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const CONVERSATION: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+/// The tables of the released v0.7.0, as the channel crate's own tests use
+/// them.
+const RELEASED_SCHEMA: &str =
+    include_str!("../../epix-channel/src/fixtures/released_v0_7_0.sql");
 
 struct Xites {
     directory_key: String,
@@ -126,52 +130,32 @@ async fn first_and_second_start(xites: Xites) {
     let (state, directory_files, mail_files) = start_node(home, &xites, true).await;
     let alice = state.test_support_link_identity("alice").await;
 
-    // The single private file of the earlier release: alice's identity, set
-    // up and published with a bundle this release cannot use, and her mail.
+    // The single private file of the earlier release, with the tables that
+    // release made: alice's identity, set up and published with a bundle this
+    // release cannot use, and her mail. Every later change of the tables runs
+    // on it as the node starts.
     {
-        let old = ChannelDb::open(private.join("channels.db")).unwrap();
-        let id = old
-            .upsert_identity(
-                "alice.epix",
-                &alice,
-                0,
-                Some(r#"{"v":3,"xid":"alice.epix"}"#),
-            )
-            .unwrap();
-        old.set_identity_setup(
-            id,
-            &IdentitySetup {
-                state: "published".into(),
-                published_path: Some("data/users/alice.epix/data.json".into()),
-                published_ms: 5,
-                published_peers: 3,
-                ..IdentitySetup::default()
-            },
-        )
-        .unwrap();
-        let members = vec!["alice.epix".to_string(), "bob.epix".to_string()];
-        old.insert_sent(
-            id,
-            CONVERSATION,
-            Some("bob.epix"),
-            &members,
-            "alice.epix",
-            "Plans",
-            "sent before the upgrade",
-            1_700_000_000_000,
-        )
-        .unwrap();
-        old.import_legacy(
-            id,
-            CONVERSATION,
-            "bob.epix",
-            false,
-            &members,
-            "Plans",
-            "received before the upgrade",
-            1_700_000_100_000,
-            &[9u8; 16],
-        )
+        std::fs::create_dir_all(&private).unwrap();
+        let old = epix_db::Database::open(private.join("channels.db")).unwrap();
+        old.execute_batch(RELEASED_SCHEMA).unwrap();
+        old.execute_batch(&format!(
+            r#"INSERT INTO identity (identity_id, xid, auth_address, derive_index, bundle_json,
+                                     setup_state, published_path, published_ms, published_peers)
+                   VALUES (1, 'alice.epix', '{alice}', 0, '{{"v":3,"xid":"alice.epix"}}',
+                           'published', 'data/users/alice.epix/data.json', 5, 3);
+               INSERT INTO thread (thread_id, identity_id, conv_id, peer_xid, members, subject,
+                                   snippet, last_ms, msg_count)
+                   VALUES (1, 1, '{CONVERSATION}', 'bob.epix', '["alice.epix","bob.epix"]',
+                           'Plans', 'received before the upgrade', 1700000100000, 2);
+               INSERT INTO msg (msg_id, identity_id, thread_id, conv_id, dir, sender_xid, subject,
+                                body, sent_ms, received_ms, sign_h)
+                   VALUES (1, 1, 1, '{CONVERSATION}', 'out', 'alice.epix', 'Plans',
+                           'sent before the upgrade', 1700000000000, 0, NULL),
+                          (2, 1, 1, '{CONVERSATION}', 'in', 'bob.epix', 'Plans',
+                           'received before the upgrade', 1700000100000, 1700000100000,
+                           x'09090909090909090909090909090909');
+               PRAGMA user_version = 8;"#
+        ))
         .unwrap();
     }
     // The old bundle in the directory, in alice's own folder.
@@ -294,7 +278,7 @@ async fn first_and_second_start(xites: Xites) {
     })
     .await;
 
-    // A message alice writes now goes into Mail's pool, never the directory's.
+    // The channel alice's pages write to is Mail's, never the directory's.
     let info = command("channelSessionInfo")
         .handle(&mail_page, &json!([{}]))
         .await
@@ -306,8 +290,18 @@ async fn first_and_second_start(xites: Xites) {
     // still there.
     drop(mail_page);
     let before = std::fs::read(private.join("channels.db.pre-split")).unwrap();
+    let published = directory_files
+        .read("data/users/alice.epix/data.json")
+        .unwrap();
+    let keys = identity_keys(&private);
+    assert_eq!(keys.1, "published");
+    assert_eq!(keys.2.len(), 1, "one generation: {:?}", keys.2);
     let (again, directory_files, _mail_files) = start_node(home, &xites, false).await;
-    again.test_support_link_identity("alice").await;
+    // The node reads its identities from its own file: alice is the same
+    // identity, with the same address.
+    let linked = again.identities().await;
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].auth_address, alice);
     ChannelPlugin.start(&again);
     let page = WsSession::new(again.clone(), Some(xites.mail.clone()));
     wait_for("the channel plugin after a restart", || async {
@@ -329,4 +323,26 @@ async fn first_and_second_start(xites: Xites) {
     assert!(!private.join("channels.db").exists());
     assert!(again.pool_rules_for(&xites.directory).await.is_empty());
     assert!(directory_files.read(old_shard).is_err());
+    // The keys alice published are the ones she keeps: no new bundle and no
+    // new generation.
+    assert_eq!(identity_keys(&private), keys);
+    assert_eq!(
+        directory_files
+            .read("data/users/alice.epix/data.json")
+            .unwrap(),
+        published
+    );
+}
+
+/// What publishing new keys changes for the node's one identity: its bundle,
+/// its setup state and the numbers of its prekey generations.
+fn identity_keys(private: &Path) -> (Option<String>, String, Vec<u32>) {
+    let identity_db = IdentityDb::open(private.join("channels/identity.db")).unwrap();
+    let row = identity_db.identities().unwrap().remove(0);
+    let generations = identity_db.prekeys(row.identity_id).unwrap();
+    (
+        row.bundle_json,
+        row.setup.state,
+        generations.iter().map(|generation| generation.pk_idx).collect(),
+    )
 }

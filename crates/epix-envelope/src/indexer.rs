@@ -47,6 +47,9 @@ pub enum ProcessOutcome {
     /// A sent-copy slot from a sibling whose chain status is not known yet.
     /// It is left for a retry.
     DeferredSentCopy,
+    /// A record on a session whose peer device is blocked for now, with no
+    /// revocation on record. It is left for a retry.
+    DeferredBlockedPeer,
     /// The record was settled for this identity before.
     AlreadyProcessed,
     /// Nothing in the record is for a local identity.
@@ -542,9 +545,19 @@ where
             .and_then(|xid| (ctx.peer_active)(xid, &sm.peer_ik));
         if status == Some(false) {
             // The tag proves the record is for a session whose peer device
-            // was revoked. Drop it for good, without advancing the ratchet.
-            store.mark_processed(&rec.id, sm.identity_id)?;
+            // is blocked. The ratchet does not advance, and the first
+            // contact tier has nothing to try: the record is the session's.
             delivered.insert(sm.identity_id);
+            let xid = sm.peer_xid.as_deref().unwrap_or_default();
+            if store.peer_revoked(xid, sm.peer_auth.as_deref(), &sm.peer_ik)? {
+                // A revocation is on record: drop the record for good.
+                store.mark_processed(&rec.id, sm.identity_id)?;
+            } else {
+                // A block with no revocation on record can end at the next
+                // look at the chain (an incomplete snapshot, a device linked
+                // a moment ago). The record waits for it.
+                outcomes.push(ProcessOutcome::DeferredBlockedPeer);
+            }
             continue;
         }
         let sibling_status = || {

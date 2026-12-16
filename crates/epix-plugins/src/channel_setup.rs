@@ -253,14 +253,15 @@ pub(crate) async fn run_setup_worker(state: Arc<AppState>, ms: Arc<ChannelState>
             _ = tokio::time::sleep(wait) => {}
             event = events.recv() => {
                 if let Ok(IdentityEvent::Removed(auth)) = event {
-                    forget_identity(&ms, &auth);
+                    forget_identity(&state, &ms, &auth);
                 }
             }
         }
     }
 }
 
-fn forget_identity(ms: &ChannelState, auth: &str) {
+fn forget_identity(state: &AppState, ms: &ChannelState, auth: &str) {
+    crate::channel::unclaimed::forget_identity(state, auth);
     if let Ok(Some(row)) = ms.identity_db.identity_by_auth(auth) {
         let _ = crate::channel::delete_identity(ms, row.identity_id);
     }
@@ -272,7 +273,7 @@ pub(crate) async fn reconcile_identities(
     ms: &Arc<ChannelState>,
 ) {
     let linked = state.identities().await;
-    drop_unlinked_rows(ms, &linked);
+    drop_unlinked_rows(state, ms, &linked);
     for identity in &linked {
         reconcile_identity(state, ms, identity).await;
     }
@@ -280,10 +281,11 @@ pub(crate) async fn reconcile_identities(
 
 /// Rows for identities this node no longer holds are dropped (the removal
 /// event may have been missed while the worker was busy).
-fn drop_unlinked_rows(ms: &ChannelState, linked: &[epix_user::Identity]) {
+fn drop_unlinked_rows(state: &AppState, ms: &ChannelState, linked: &[epix_user::Identity]) {
     let Ok(rows) = ms.identity_db.identities() else { return };
     for row in rows {
         if !linked.iter().any(|i| i.auth_address == row.auth_address) {
+            crate::channel::unclaimed::forget_identity(state, &row.auth_address);
             let _ = crate::channel::delete_identity(ms, row.identity_id);
         }
     }
@@ -785,6 +787,56 @@ mod tests {
                 published_peers: 1,
             },
         }
+    }
+
+    #[test]
+    fn an_identity_the_node_no_longer_holds_leaves_nothing_set_aside() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("forget", home.path());
+        let folder = home.path().join("private").join("channels");
+        std::fs::create_dir_all(&folder).unwrap();
+        // What an earlier release kept for two identities, as the move to
+        // one file per xite sets it aside.
+        let set_aside = epix_channel::ChannelDb::open(folder.join("unclaimed.db")).unwrap();
+        let ms = ChannelState::for_test(
+            Arc::new(epix_channel::ChannelDb::memory().unwrap()),
+            Arc::new(epix_pairwise_engine::PairwiseEngine),
+            "epix1xite".into(),
+        );
+        for (xid, auth) in [("gone.epix", "epix1gone"), ("kept.epix", "epix1kept")] {
+            let id = ms.identity_db.upsert_identity(xid, auth, 0, None).unwrap();
+            ms.db.mirror_identity(id, xid, auth, true).unwrap();
+            set_aside.mirror_identity(id, xid, auth, true).unwrap();
+            set_aside
+                .store_own_message(&epix_envelope::OutboundMessage {
+                    source_id: None,
+                    identity_id: id,
+                    conv_id: format!("talk-{id}"),
+                    peer_xid: None,
+                    members: vec![xid.to_string(), "bob.epix".to_string()],
+                    sender_xid: xid.to_string(),
+                    subject: "dm".into(),
+                    body: "set aside".into(),
+                    sent_ms: 1,
+                })
+                .unwrap();
+        }
+        drop(set_aside);
+        let private = home.path().join("private");
+        let messages = || -> i64 {
+            let apps = epix_channel::unclaimed_apps(&private).unwrap();
+            apps.iter().map(|app| app.messages).sum()
+        };
+        assert_eq!(messages(), 2);
+
+        // The removal event names the address.
+        forget_identity(&state, &ms, "epix1gone");
+        assert!(ms.identity_db.identity_by_auth("epix1gone").unwrap().is_none());
+        assert_eq!(messages(), 1);
+        // A removal the worker missed is caught by the next pass.
+        drop_unlinked_rows(&state, &ms, &[]);
+        assert!(ms.identity_db.identities().unwrap().is_empty());
+        assert_eq!(messages(), 0);
     }
 
     #[test]

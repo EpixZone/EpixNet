@@ -27,17 +27,32 @@ use std::sync::Arc;
 /// wakes them sooner through the channel indexer.
 pub(crate) const RETRY_EVERY_MS: i64 = 60 * 1000;
 
-/// Fail the queued thread openers whose bundle has expired, with what
-/// depended on them (see `ChannelDb::fail_expired_openers`). Returns whether
-/// a message changed, so that the caller tells the page.
+/// Fail the queued records that can never be published: the thread openers
+/// whose bundle has expired and the records of a week the pool no longer
+/// holds, with what depended on them (see `ChannelDb::fail_unpublishable`).
+/// Returns whether a message changed, so that the caller tells the page.
 pub(crate) async fn fail_expired_openers(state: &Arc<AppState>, ms: &ChannelState) -> bool {
+    // The first week of the pool this node sends to, as delivery reads it.
+    // With no pool rule loaded nothing is failed for its week.
+    let first_week = state
+        .pool_rules_for(&ms.xite)
+        .await
+        .first()
+        .map(|rule| rule.since_week);
+    let week = week_of_ms(now_ms());
+    // Nearly every pass finds nothing. It must not wait for the locks then:
+    // a send holds one for as long as it seals, and delivery runs after
+    // this pass.
+    if matches!(ms.db.has_unpublishable(week, first_week), Ok(false)) {
+        return false;
+    }
     // Delivery, staging and sealing are all excluded: the pass deletes
     // queued records and sessions.
     let failed = {
         let _delivery = ms.delivery_lock.lock().await;
         let _staging = ms.outbox_lock.lock().await;
         let _send = ms.send_lock.lock().await;
-        ms.db.fail_expired_openers(week_of_ms(now_ms()))
+        ms.db.fail_unpublishable(week, first_week)
     };
     match failed {
         Ok(done) if done.rows == 0 && done.unsent.is_empty() => false,
@@ -46,8 +61,9 @@ pub(crate) async fn fail_expired_openers(state: &Arc<AppState>, ms: &ChannelStat
                 .log(
                     "INFO",
                     &format!(
-                        "channels: {} queued record(s) were sealed to keys that have expired and \
-                         are not published; {} message(s) are marked as not sent",
+                        "channels: {} queued record(s) can no longer be published (sealed to \
+                         keys that have expired, or older than the pool keeps); {} message(s) \
+                         are marked as not sent",
                         done.rows,
                         done.unsent
                             .iter()
@@ -130,6 +146,16 @@ pub(crate) async fn send_stored_message(
         .next()
         .ok_or("this xite has no pool configured")?;
     let rln = channel_rln_send_context(state, ms, &rule, &sender.auth).await?;
+    // A message its writer addressed to their own name is delivered to that
+    // name like to any other, as in the first send. Sealed as sent copies its
+    // devices would count for no recipient, the name would never stop
+    // waiting, and every retry would seal the message again.
+    let to_own_name = sendable.contains(&super::norm_xid(&sender.xid));
+    // The copies carry the time the message was written.
+    let mail_origin = (!to_own_name).then(|| epix_envelope::MailOrigin {
+        source_id: stored.source_id.clone(),
+        sent_ms: stored.sent_ms,
+    });
     prepare_outbound_records(
         state,
         ms,
@@ -142,11 +168,7 @@ pub(crate) async fn send_stored_message(
         rln,
         0,
         now_ms(),
-        // The copies carry the time the message was written.
-        Some(epix_envelope::MailOrigin {
-            source_id: stored.source_id.clone(),
-            sent_ms: stored.sent_ms,
-        }),
+        mail_origin,
         OwnCopy::Stored(stored.msg_id),
     )
     .await
@@ -325,10 +347,15 @@ impl WsCommand for ChannelWaitingCancel {
         let ms = super::channel_state(s).await?;
         let msg_id = msg_id_param(p, "channelWaitingCancel")?;
         let ctx = super::require_identity(s, &ms, p).await?;
-        let names = ms
-            .db
-            .cancel_waiting(ctx.identity_id, msg_id)
-            .map_err(|e| e.to_string())?;
+        // Not while a pass seals the message for one of these names: that
+        // pass holds this lock from the look at the names to the queued
+        // record, so a name is never both sent to and marked as not sent.
+        let names = {
+            let _staging = ms.outbox_lock.lock().await;
+            ms.db
+                .cancel_waiting(ctx.identity_id, msg_id)
+                .map_err(|e| e.to_string())?
+        };
         deliver_channel_event(
             &s.state,
             json!({ "type": "outbox", "app": super::DEFAULT_APP }),
@@ -391,6 +418,104 @@ mod tests {
         list.iter().map(|name| name.to_string()).collect()
     }
 
+    /// One queued record of pool day `epoch` for a session bob's device
+    /// began, with its own message. Returns the message.
+    fn queue_on_day(ms: &ChannelState, identity_id: i64, conv: &str, epoch: i64) -> i64 {
+        use epix_envelope::{OutboundCommit, OutboundMessage, OutboundRecovery, OutboundSession};
+        let (_, msg_id) = ms
+            .db
+            .commit_outbound(&OutboundCommit {
+                sessions: vec![OutboundSession {
+                    sent_copy: false,
+                    session_id: None,
+                    identity_id,
+                    conv_id: conv.into(),
+                    peer_xid: Some("bob.epix".into()),
+                    peer_ik: "bob-ik".into(),
+                    peer_auth: None,
+                    ratchet_before: None,
+                    ratchet_after: b"opened".to_vec(),
+                    established_ms: 1,
+                    recv_tags: Vec::new(),
+                    facts: Some(epix_envelope::SessionFacts {
+                        initiator: false,
+                        hs_ms: 1,
+                        initiator_ik: [7u8; 32],
+                        peer_incarnation: [0u8; 8],
+                    }),
+                    first_contact: false,
+                    opener_exp: None,
+                }],
+                record: serde_json::json!({ "sign": format!("record-{conv}"), "epoch": epoch }),
+                shard_path: "pool/w0/00.json".into(),
+                created_ms: 1,
+                next_attempt_ms: 1,
+                recovery: OutboundRecovery {
+                    author_private_key: epix_crypt::new_seed(),
+                    rln: None,
+                },
+                sent: Some(OutboundMessage {
+                    source_id: None,
+                    identity_id,
+                    conv_id: conv.into(),
+                    peer_xid: None,
+                    members: names(&["a.epix", "bob.epix"]),
+                    sender_xid: "a.epix".into(),
+                    subject: "hello".into(),
+                    body: "the body".into(),
+                    sent_ms: 1,
+                }),
+            })
+            .unwrap();
+        msg_id
+    }
+
+    /// A record that stayed queued until its week left the pool (here the
+    /// owner keeps four weeks) can never be published. The worker fails it
+    /// and marks its message as not sent, instead of trying it for ever. A
+    /// record of a week the pool holds stays queued.
+    #[tokio::test]
+    async fn the_worker_fails_a_record_older_than_the_pool_keeps() {
+        use epix_ui::state::XiteEntry;
+        use epix_xite::XiteStorage;
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let root = serde_json::json!({
+            "address": address, "files": {},
+            "pool": { "channels": {
+                "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+                "pow_bits": 20, "pad_buckets": [20480, 40960, 131072],
+                "max_record_bytes": 200000, "max_shard_bytes": 6000000,
+                "retention_weeks": 4
+            }}
+        });
+        state
+            .add_xite(
+                &address,
+                XiteEntry { storage: XiteStorage::new(dir.path()), content: Some(root) },
+            )
+            .await;
+        let first_week = state.pool_rules_for(&address).await[0].since_week;
+        let week = week_of_ms(super::now_ms());
+        assert!(first_week > 0 && first_week <= week, "{first_week} {week}");
+
+        let db = Arc::new(ChannelDb::memory().unwrap());
+        let ms = ChannelState::for_test(db, Arc::new(PairwiseEngine), address);
+        let sender = sender_on(&ms);
+        let old = queue_on_day(&ms, sender.identity_id, "cv-old", (first_week - 1) * 7 + 6);
+        let fresh = queue_on_day(&ms, sender.identity_id, "cv-new", week * 7);
+
+        assert!(super::fail_expired_openers(&state, &ms).await);
+        let queued = ms.db.pending_outbound(10).unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].record["sign"], "record-cv-new");
+        assert_eq!(ms.db.unsent_to(old).unwrap(), ["bob.epix"]);
+        assert!(ms.db.unsent_to(fresh).unwrap().is_empty());
+        // Nothing is left to fail.
+        assert!(!super::fail_expired_openers(&state, &ms).await);
+    }
+
     /// A name whose every device has an expired bundle is waited for. The
     /// names that can be written to are written to at once.
     #[test]
@@ -418,6 +543,33 @@ mod tests {
         // there is no name to wait for: it is refused as before.
         let sibling = [old("a.epix")];
         assert!(writable_destinations(&ms, &sender, [3u8; 16], &sibling, true, week).is_err());
+    }
+
+    /// A send that carries no sent copies was addressed to the sender's own
+    /// name: its devices are recipients, so the name is reached or waited for
+    /// and a message sent again to it stops waiting. With sent copies the
+    /// same devices count for no recipient.
+    #[test]
+    fn the_senders_own_name_is_a_recipient_when_it_was_addressed() {
+        let db = Arc::new(ChannelDb::memory().unwrap());
+        let ms = ChannelState::for_test(db, Arc::new(PairwiseEngine), "epix1mail".into());
+        let sender = sender_on(&ms);
+        let week = week_of_ms(super::now_ms());
+        let own = [signed_bundle(seed(), "a.epix")];
+
+        let addressed = writable_destinations(&ms, &sender, [4u8; 16], &own, false, week).unwrap();
+        assert_eq!(addressed.dests.len(), 1);
+        assert_eq!(addressed.reached, ["a.epix"]);
+        assert!(addressed.waiting.is_empty());
+
+        let copy = writable_destinations(&ms, &sender, [4u8; 16], &own, true, week).unwrap();
+        assert_eq!(copy.dests.len(), 1);
+        assert!(copy.reached.is_empty() && copy.waiting.is_empty());
+
+        let old = [signed_bundle_until(seed(), "a.epix", &epix_crypt::new_seed(), 1, week - 1).0];
+        let waits = writable_destinations(&ms, &sender, [5u8; 16], &old, false, week).unwrap();
+        assert!(waits.dests.is_empty() && waits.reached.is_empty());
+        assert_eq!(waits.waiting, ["a.epix"]);
     }
 
     /// A message to two names, one of which has only an expired bundle, is
@@ -489,7 +641,7 @@ mod tests {
 
         // Bob publishes a new generation.
         let bob_new = signed_bundle_until(bob_seed, "bob.epix", &bob_auth, 2, week + 8).0;
-        let later = send(vec![bob_new], OwnCopy::Stored(msg_id)).await.unwrap();
+        let later = send(vec![bob_new.clone()], OwnCopy::Stored(msg_id)).await.unwrap();
         assert_eq!(later.records.len(), 1);
         assert!(later.waiting.is_empty());
         assert_eq!(later.msg_id, Some(msg_id));
@@ -501,6 +653,15 @@ mod tests {
         let rows = db.messages(sender.identity_id, &hex::encode(conv)).unwrap();
         assert_eq!(rows.len(), 1, "one own copy");
         assert!(rows[0].get("waiting").is_none(), "{}", rows[0]);
+
+        // A second pass that read the names before the first one sealed (the
+        // worker's retry and "send again" at once) seals nothing: the
+        // message waits for bob no longer, and he gets it once.
+        let queued = db.pending_outbound(usize::MAX).unwrap().len();
+        let stale = send(vec![bob_new], OwnCopy::Stored(msg_id)).await.unwrap();
+        assert!(stale.records.is_empty());
+        assert_eq!(stale.msg_id, Some(msg_id));
+        assert_eq!(db.pending_outbound(usize::MAX).unwrap().len(), queued);
     }
 
     /// A message whose every name waits is kept without any record, and its

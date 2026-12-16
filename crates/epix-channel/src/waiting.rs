@@ -101,6 +101,42 @@ fn names_of(conn: &rusqlite::Connection, table: &str, msg_id: i64) -> Result<Vec
     rows.map(|row| row.map_err(db_err)).collect()
 }
 
+/// What a send changes about the names its message waits for. It is written
+/// in the transaction that stages the records of the send, so that a crash
+/// never leaves a queued message without the names it still waits for, or a
+/// name waiting for a record that is already queued for it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SendMarks<'a> {
+    /// The stored message the records carry, for one that is sent again. A
+    /// new message is the own copy its first record writes.
+    pub stored: Option<i64>,
+    /// The names the records have a slot for: waited for no longer.
+    pub reached: &'a [String],
+    /// The names no record reaches yet: waited for.
+    pub waiting: &'a [String],
+    pub now_ms: i64,
+}
+
+impl SendMarks<'_> {
+    pub(super) fn write(&self, tx: &rusqlite::Transaction<'_>, msg_id: i64) -> Result<()> {
+        for name in self.reached {
+            tx.execute(
+                "DELETE FROM waiting WHERE msg_id=?1 AND peer_xid=?2",
+                params![msg_id, name],
+            )
+            .map_err(db_err)?;
+        }
+        for name in self.waiting {
+            tx.execute(
+                "INSERT OR IGNORE INTO waiting (msg_id, peer_xid, created_ms) VALUES (?1, ?2, ?3)",
+                params![msg_id, name, self.now_ms],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+}
+
 impl ChannelDb {
     /// An own message of `identity_id`, or `None` when there is no such
     /// message (it was deleted, or it is not this identity's).
@@ -171,10 +207,28 @@ impl ChannelDb {
     /// Store the sender's own copy of a message that no record carries yet,
     /// because every recipient name is waited for. Returns the message.
     pub fn store_own_message(&self, sent: &epix_envelope::OutboundMessage) -> Result<i64> {
+        self.store_waiting_message(sent, &[], 0)
+    }
+
+    /// [`Self::store_own_message`], with the names the message waits for in
+    /// the same write: a stored message that no record carries is never
+    /// without them.
+    pub fn store_waiting_message(
+        &self,
+        sent: &epix_envelope::OutboundMessage,
+        names: &[String],
+        now_ms: i64,
+    ) -> Result<i64> {
         let mut conn = self.db.conn()?;
         let tx = conn.transaction().map_err(db_err)?;
         super::reject_revoked_local_identity(&tx, sent.identity_id)?;
         let msg_id = self.insert_outbound_message_tx(&tx, Some(sent))?;
+        let marks = SendMarks {
+            waiting: names,
+            now_ms,
+            ..SendMarks::default()
+        };
+        marks.write(&tx, msg_id)?;
         tx.commit().map_err(db_err)?;
         Ok(msg_id)
     }
@@ -294,20 +348,6 @@ impl ChannelDb {
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(names)
-    }
-
-    /// Name the own message that these queued records carry, so that a
-    /// record that fails marks that message.
-    pub fn name_outbound_message(&self, outbox_ids: &[i64], msg_id: i64) -> Result<()> {
-        let conn = self.db.conn()?;
-        for outbox_id in outbox_ids {
-            conn.execute(
-                "UPDATE outbound SET msg_id=?1 WHERE outbox_id=?2",
-                params![msg_id, outbox_id],
-            )
-            .map_err(db_err)?;
-        }
-        Ok(())
     }
 
     /// The own message a queued record carries, if it names one.
@@ -616,6 +656,121 @@ mod tests {
         assert!(db.outbox_messages(z, 0, 10).unwrap().is_empty());
         assert_eq!(db.outbox_summary(z).unwrap().queued, 3);
         assert_eq!(db.outbox_summary(z).unwrap().pending_messages, 0);
+    }
+
+    /// One record that opens a thread with `name`'s device, with the own copy
+    /// of a new message when `own_copy`.
+    fn record_for(idn: i64, conv: &str, name: &str, own_copy: bool) -> epix_envelope::OutboundCommit {
+        use epix_envelope::{OutboundCommit, OutboundMessage, OutboundRecovery, OutboundSession};
+        OutboundCommit {
+            sessions: vec![OutboundSession {
+                sent_copy: false,
+                session_id: None,
+                identity_id: idn,
+                conv_id: conv.into(),
+                peer_xid: Some(format!("{name}.epix")),
+                peer_ik: format!("{name}-ik"),
+                peer_auth: None,
+                ratchet_before: None,
+                ratchet_after: b"opened".to_vec(),
+                established_ms: 1,
+                recv_tags: Vec::new(),
+                facts: Some(epix_envelope::SessionFacts {
+                    initiator: true,
+                    hs_ms: 1,
+                    initiator_ik: [7u8; 32],
+                    peer_incarnation: [0u8; 8],
+                }),
+                first_contact: true,
+                opener_exp: Some(90),
+            }],
+            record: json!({ "sign": format!("record-{conv}-{name}") }),
+            shard_path: "pool/w0/00.json".into(),
+            created_ms: 1,
+            next_attempt_ms: 1,
+            recovery: OutboundRecovery {
+                author_private_key: epix_crypt::new_seed(),
+                rln: None,
+            },
+            sent: own_copy.then(|| OutboundMessage {
+                source_id: None,
+                identity_id: idn,
+                conv_id: conv.into(),
+                peer_xid: None,
+                members: names(&["a.epix", "bob.epix", "carol.epix", "dave.epix"]),
+                sender_xid: "a.epix".into(),
+                subject: "hello".into(),
+                body: "the body".into(),
+                sent_ms: 1,
+            }),
+        }
+    }
+
+    /// The records of a send and what the send changes about the names its
+    /// message waits for are one write: a message is never queued without
+    /// the names it still waits for, and a name is never left waiting for a
+    /// record that is already queued for it.
+    #[test]
+    fn a_send_writes_its_marks_with_its_records() {
+        use super::SendMarks;
+        let d = ChannelDb::memory().unwrap();
+        let idn = d.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+
+        // A new message: sealed for bob, carol and dave have no usable keys.
+        let marks = SendMarks {
+            stored: None,
+            reached: &names(&["bob.epix"]),
+            waiting: &names(&["carol.epix", "dave.epix"]),
+            now_ms: 5,
+        };
+        let staged = d
+            .commit_outbound_batch_marked(&[record_for(idn, "cv", "bob", true)], marks)
+            .unwrap();
+        let (_, msg) = staged[0];
+        assert_eq!(d.waiting_for(msg).unwrap(), ["carol.epix", "dave.epix"]);
+
+        // Carol's keys arrived: the stored message is sealed for her. The
+        // record names the message, and only dave is still waited for.
+        let marks = SendMarks {
+            stored: Some(msg),
+            reached: &names(&["carol.epix"]),
+            waiting: &names(&["dave.epix"]),
+            now_ms: 6,
+        };
+        let staged = d
+            .commit_outbound_batch_marked(&[record_for(idn, "cv", "carol", false)], marks)
+            .unwrap();
+        assert_eq!(d.outbound_message(staged[0].0).unwrap(), Some(msg));
+        assert_eq!(d.waiting_for(msg).unwrap(), ["dave.epix"]);
+
+        // A send that is refused changes nothing: here the second record
+        // continues a session that does not exist.
+        let mut broken = record_for(idn, "cv", "erin", false);
+        broken.sessions[0].session_id = Some(9_999);
+        broken.sessions[0].ratchet_before = Some(b"gone".to_vec());
+        broken.sessions[0].facts = None;
+        broken.sessions[0].first_contact = false;
+        let marks = SendMarks {
+            stored: Some(msg),
+            reached: &names(&["dave.epix"]),
+            waiting: &names(&["erin.epix"]),
+            now_ms: 7,
+        };
+        let queued_before = d.pending_outbound(10).unwrap().len();
+        assert!(d
+            .commit_outbound_batch_marked(&[record_for(idn, "cv", "dave", false), broken], marks)
+            .is_err());
+        assert_eq!(d.pending_outbound(10).unwrap().len(), queued_before);
+        assert_eq!(d.waiting_for(msg).unwrap(), ["dave.epix"]);
+
+        // A message no record carries yet is stored with the names it waits
+        // for.
+        let sent = record_for(idn, "cv2", "erin", true).sent.unwrap();
+        let whole = d
+            .store_waiting_message(&sent, &names(&["erin.epix"]), 8)
+            .unwrap();
+        assert_eq!(d.waiting_for(whole).unwrap(), ["erin.epix"]);
+        assert_eq!(d.messages(idn, "cv2").unwrap().len(), 1);
     }
 
     /// A message waits for the names it could not be sealed to, the user can

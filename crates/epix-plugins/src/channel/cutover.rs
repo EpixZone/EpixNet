@@ -143,9 +143,14 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
             )
             .await;
     }
-    // On every start: the directory holds no pool here.
+    // On every start: the directory holds no pool here. The pool is retired
+    // and parked by now, so a folder that cannot be removed (a file another
+    // program holds open) is reported and tried again on the next start. It
+    // is no reason to keep channels off.
     for dir in pool_dirs {
-        remove_dir(dir).await?;
+        if let Err(error) = remove_dir(dir).await {
+            state.log("WARNING", format!("channels: {error}")).await;
+        }
     }
     if step == Some(CutoverStep::Keys) {
         // The old bundle names keys the new handshake does not use. Each
@@ -192,7 +197,9 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
                 .map_err(db_err)?
                 .and_then(|value| value.parse::<i64>().ok());
             if kept_long_enough(done_ms, now_ms()) {
-                remove_kept_files(private.clone()).await?;
+                for error in remove_kept_files(private.clone()).await {
+                    state.log("WARNING", format!("channels: {error}")).await;
+                }
             }
         }
     }
@@ -294,22 +301,35 @@ async fn remove_dir(dir: PathBuf) -> Result<(), String> {
     .map_err(|e| format!("removing a retired pool folder failed: {e}"))?
 }
 
-/// Remove the copy of the old private file and the parked old pool.
-async fn remove_kept_files(private: PathBuf) -> Result<(), String> {
-    remove_dir(private.join("channels").join("old-pool")).await?;
-    tokio::task::spawn_blocking(move || {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = private.join(format!("channels.db.pre-split{suffix}"));
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("could not remove {}: {e}", path.display())),
+/// Remove the copy of the old private file, a copy that fell behind it (see
+/// `epix_channel::SUPERSEDED_COPY`), and the parked old pool. Returns what
+/// could not be removed. None of it is needed by the node, so a failure is
+/// reported and tried again on the next start; it never stops the others.
+async fn remove_kept_files(private: PathBuf) -> Vec<String> {
+    let mut failed = Vec::new();
+    if let Err(error) = remove_dir(private.join("channels").join("old-pool")).await {
+        failed.push(error);
+    }
+    let files = tokio::task::spawn_blocking(move || {
+        let mut failed = Vec::new();
+        for copy in ["", epix_channel::SUPERSEDED_COPY] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = private.join(format!("channels.db.pre-split{copy}{suffix}"));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => failed.push(format!("could not remove {}: {e}", path.display())),
+                }
             }
         }
-        Ok(())
+        failed
     })
-    .await
-    .map_err(|e| format!("removing the copy of the old private file failed: {e}"))?
+    .await;
+    match files {
+        Ok(more) => failed.extend(more),
+        Err(e) => failed.push(format!("removing the copy of the old private file failed: {e}")),
+    }
+    failed
 }
 
 /// Remove the weeks of the channel's pool from before the first week this
@@ -354,6 +374,49 @@ mod tests {
         // No recorded time, or a clock that went backwards: keep.
         assert!(!kept_long_enough(None, done));
         assert!(!kept_long_enough(Some(done), done - DAY_MS));
+    }
+
+    /// After thirty days everything the cutover kept goes: the copy of the
+    /// old private file, a copy that fell behind it, and the parked pool.
+    #[tokio::test]
+    async fn every_kept_copy_of_the_old_private_file_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let private = home.path().join("private");
+        std::fs::create_dir_all(private.join("channels/old-pool/directory")).unwrap();
+        let kept = [
+            "channels.db.pre-split",
+            "channels.db.pre-split-wal",
+            "channels.db.pre-split.superseded",
+        ];
+        for name in kept {
+            std::fs::write(private.join(name), b"old mail").unwrap();
+        }
+        std::fs::write(private.join("channels/identity.db"), b"stays").unwrap();
+
+        assert!(remove_kept_files(private.clone()).await.is_empty());
+        for name in kept {
+            assert!(!private.join(name).exists(), "{name}");
+        }
+        assert!(!private.join("channels/old-pool").exists());
+        assert!(private.join("channels/identity.db").exists());
+    }
+
+    /// One thing that cannot be removed (a file another program holds open,
+    /// here a folder where the file should be) is reported and does not
+    /// keep the rest: the mail of the node does not depend on any of it.
+    #[tokio::test]
+    async fn a_kept_file_that_cannot_be_removed_does_not_keep_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        let private = home.path().join("private");
+        std::fs::create_dir_all(private.join("channels/old-pool/directory")).unwrap();
+        std::fs::create_dir_all(private.join("channels.db.pre-split")).unwrap();
+        std::fs::write(private.join("channels.db.pre-split.superseded"), b"old").unwrap();
+
+        let failed = remove_kept_files(private.clone()).await;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("channels.db.pre-split"), "{failed:?}");
+        assert!(!private.join("channels.db.pre-split.superseded").exists());
+        assert!(!private.join("channels/old-pool").exists());
     }
 
     #[test]

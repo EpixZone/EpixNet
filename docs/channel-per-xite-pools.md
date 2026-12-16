@@ -1763,7 +1763,7 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   shard path. A generation can therefore go 2 weeks after its `exp` although
   one path was never really answered.
 - **Refreshing a name's folder before signing (14.6).** The node asks for an
-  update of the directory xite and waits one pass, at most 1 hour. It does not
+  update of the directory xite and waits 2 minutes for it. It does not
   compare file by file with peers. Two devices of one name that sign in the
   same second can each miss the other's bundle. Each then signs again, up to
   3 times, when it sees that a sibling's bundle in its copy is one no sender
@@ -1824,6 +1824,31 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   verified bundle matches, the node can show the message even after the
   source shard or original prekey has gone. The session keeps the peer
   incarnation from the original handshake.
+- **A queued record older than the pool (7).** Retention raises the first
+  week of the pool, and no node accepts a record of an earlier week. A record
+  still queued when its week leaves the pool is failed like one whose opener
+  expired: its message is marked as not sent to the names it was for, the
+  sessions that record itself opened are removed, and a copy for a linked
+  device goes back to the history sync.
+- **A sender whose device is blocked for now (8).** A device can be absent
+  from the chain view of one refresh without being revoked. A record of a
+  session with such a device waits and is tried again when the view is read
+  again. Only a device on record as revoked has its record dropped for good.
+- **An old file that changed after its copy (14.8 step 1).** When
+  `private/channels.db` and its copy both exist and differ, an earlier release
+  ran again after a cutover that did not finish. Everything is built again
+  from the old file, and the copy that fell behind is kept as
+  `channels.db.pre-split.superseded` until the 30 days are over.
+- **Removing an identity (8).** Its rows go from the channel file, from
+  `identity.db` and from `unclaimed.db`. The 30-day copy of the old file keeps
+  them until it is removed.
+- **A lost `identity.db` (8).** When a channel file is opened and
+  `identity.db` has no row for an address the file holds, the row is taken
+  over with the id the file uses, before any id is given out. The keys went
+  with the lost file, so each identity sets up again from "keys".
+- **Turning at-rest encryption on (8).** The prekey secrets `identity.db`
+  already holds are sealed on the next start, in one transaction, and the
+  write-ahead log is truncated after it.
 
 ### 15.2 Deferred work
 

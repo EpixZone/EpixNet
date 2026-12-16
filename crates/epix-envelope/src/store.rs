@@ -187,6 +187,12 @@ pub trait EnvelopeStore {
 
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>>;
 
+    /// Whether a revocation of this peer device is on record: of its name's
+    /// address `peer_auth`, or of its identity key. A record of a session
+    /// with such a device is dropped for good. A device that is only blocked
+    /// for now has none, and its records wait.
+    fn peer_revoked(&self, xid: &str, peer_auth: Option<&str>, peer_ik: &str) -> Result<bool>;
+
     /// Probe all slots without loading ratchets when the store can check
     /// membership directly. A record may be settled for only one identity.
     fn has_unprocessed_tag(&self, record_id: &[u8], tags: &[[u8; 32]]) -> Result<bool> {
