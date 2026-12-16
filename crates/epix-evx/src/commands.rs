@@ -329,12 +329,14 @@ impl WsCommand for EvxRunOnce {
         #[cfg(not(mobile_evx))]
         if let Some(digest) = params.terminal_digest {
             require_local_management(s, self.name()).await?;
-            return service(&s.state)?
-                .open_terminal(
-                    &s.state, s.id, xite, params.program, params.token, digest,
-                    params.terminal_options.unwrap_or_default(),
-                )
-                .await;
+            let request = crate::terminal::TerminalRequest {
+                xite,
+                program: params.program,
+                token: params.token,
+                digest,
+                options: params.terminal_options.unwrap_or_default(),
+            };
+            return service(&s.state)?.open_terminal(&s.state, s.id, request).await;
         }
         service(&s.state)?
             .run_once(&s.state, &xite, &params.program, params.token.as_deref())

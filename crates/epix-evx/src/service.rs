@@ -1594,11 +1594,7 @@ impl EvxService {
                 }
                 let scope = signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
                 if let Some(selected) = &request.limits {
-                    if !declared.capabilities.iter().any(|cap| cap.is_channel())
-                        || clamp_for(selected, &declared.capabilities)? != *selected
-                    {
-                        return Err("custom one-time limits require a supported terminal budget".into());
-                    }
+                    crate::limits::validate_once_limits(selected, &declared.capabilities)?;
                 }
                 let binding = token_binding(&inspection.digest, signer.as_deref().zip(scope.as_ref()), request.limits.as_ref());
                 let token = self

@@ -119,6 +119,18 @@ pub(crate) fn clamp_for(requested: &Limits, caps: &BTreeSet<Capability>) -> Resu
     Ok(clamped)
 }
 
+/// A one-time token binds the exact terminal budget, so refuse any request
+/// that would change when the host applies its ceiling.
+pub(crate) fn validate_once_limits(
+    selected: &Limits,
+    caps: &BTreeSet<Capability>,
+) -> Result<(), String> {
+    if !caps.iter().any(|cap| cap.is_channel()) || clamp_for(selected, caps)? != *selected {
+        return Err("custom one-time limits require a supported terminal budget".into());
+    }
+    Ok(())
+}
+
 /// Earlier terminal.storage grants predate configurable quotas. They
 /// record zero workspace bytes and allow the original 2 MiB snapshot.
 /// Only the dedicated persistent program has this capability.
@@ -172,6 +184,17 @@ mod tests {
     fn a_request_within_the_ceiling_is_kept_as_asked() {
         let requested = Limits::default();
         assert_eq!(clamp(&requested).unwrap(), requested);
+    }
+
+    #[test]
+    fn one_time_limits_require_a_channel_and_an_exact_budget() {
+        let caps = BTreeSet::from([Capability::TerminalIo]);
+        let mut selected = Limits { storage_bytes: 0, ..Limits::default() };
+        validate_once_limits(&selected, &caps).unwrap();
+        assert!(validate_once_limits(&selected, &BTreeSet::new()).is_err());
+        selected.process_cpu_seconds = ceiling(&caps).process_cpu_seconds + 1.0;
+        selected.validate().unwrap();
+        assert!(validate_once_limits(&selected, &caps).is_err());
     }
 
     #[test]

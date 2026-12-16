@@ -17,6 +17,14 @@ mod network;
 mod ping;
 mod storage;
 
+pub(crate) struct TerminalRequest {
+    pub(crate) xite: String,
+    pub(crate) program: String,
+    pub(crate) token: Option<String>,
+    pub(crate) digest: String,
+    pub(crate) options: TerminalOptions,
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TerminalOptions {
@@ -95,13 +103,10 @@ impl EvxService {
         self: &Arc<Self>,
         app: &Arc<AppState>,
         socket: u64,
-        xite: String,
-        program: String,
-        token: Option<String>,
-        digest: String,
-        options: TerminalOptions,
+        request: TerminalRequest,
     ) -> Result<Value, String> {
         self.execution_ready()?;
+        let TerminalRequest { xite, program, token, digest, options } = request;
         let inspection = self.inspect(app, &xite).await?;
         let declared = inspection
             .declaration
