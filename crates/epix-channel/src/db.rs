@@ -35,7 +35,7 @@ pub use outbox_fail::FailedOpeners;
 mod pending;
 #[path = "waiting.rs"]
 mod waiting;
-pub use waiting::{OutboxSummary, StoredMessage};
+pub use waiting::{OutboxSummary, SendMarks, StoredMessage};
 use crate::identity_rows::{self, canonical_xid};
 pub use sent_history::SentHistoryRow;
 
@@ -661,6 +661,24 @@ impl ChannelDb {
         }
         let opened = Self::initialize_file(path, db, key)?;
         if initialized {
+            // `identity.db` gives out the ids this file's rows refer to. One
+            // that was lost takes them back before it gives any out again, so
+            // that no identity is handed the id of another. The keys went with
+            // the lost file: each identity sets up again.
+            for row in opened.identities()? {
+                if identities.identity_by_auth(&row.auth_address)?.is_some() {
+                    continue;
+                }
+                let state = if row.enabled { "keys" } else { "off" };
+                identities.adopt_identity(&IdentityRow {
+                    bundle_json: None,
+                    setup: IdentitySetup {
+                        state: state.into(),
+                        ..Default::default()
+                    },
+                    ..row
+                })?;
+            }
             // Only an intact index can tell which claimed sessions were stored.
             identities.settle_claimed_openers(channel, |opener| {
                 opened.is_processed(&opener.record_id, opener.identity_id)
@@ -1999,6 +2017,16 @@ impl ChannelDb {
     /// Atomically stage every chunk of one logical message. No earlier chunk is
     /// visible if a later chunk fails validation, proof generation, or storage.
     pub fn commit_outbound_batch(&self, commits: &[OutboundCommit]) -> Result<Vec<(i64, i64)>> {
+        self.commit_outbound_batch_marked(commits, SendMarks::default())
+    }
+
+    /// [`Self::commit_outbound_batch`], with what the send changes about the
+    /// names its message waits for in the same transaction.
+    pub fn commit_outbound_batch_marked(
+        &self,
+        commits: &[OutboundCommit],
+        marks: SendMarks<'_>,
+    ) -> Result<Vec<(i64, i64)>> {
         if commits.is_empty() {
             return Ok(Vec::new());
         }
@@ -2009,8 +2037,12 @@ impl ChannelDb {
         for commit in commits {
             results.push(self.commit_outbound_tx(&tx, commit)?);
         }
-        // Every chunk of the message names the one own copy.
-        if let Some(msg_id) = results.iter().map(|(_, msg_id)| *msg_id).find(|id| *id > 0) {
+        // Every chunk of the message names the one own copy: the stored
+        // message that is sent again, else the copy the first chunk wrote.
+        let own = marks
+            .stored
+            .or_else(|| results.iter().map(|(_, msg_id)| *msg_id).find(|id| *id > 0));
+        if let Some(msg_id) = own {
             for (outbox_id, _) in &results {
                 tx.execute(
                     "UPDATE outbound SET msg_id=?1 WHERE outbox_id=?2",
@@ -2018,6 +2050,7 @@ impl ChannelDb {
                 )
                 .map_err(db_err)?;
             }
+            marks.write(&tx, msg_id)?;
         }
         sent_history::record_live_sibling_slots(&tx, commits, &results)?;
         tx.commit().map_err(db_err)?;
@@ -3584,6 +3617,9 @@ impl EnvelopeStore for ChannelDb {
     fn session_for_tag(&self, tag: &[u8]) -> Result<Option<SessionMatch>> {
         ChannelDb::session_for_tag(self, tag)
     }
+    fn peer_revoked(&self, xid: &str, peer_auth: Option<&str>, peer_ik: &str) -> Result<bool> {
+        ChannelDb::is_device_revoked(self, xid, peer_auth, peer_ik)
+    }
     fn has_unprocessed_tag(&self, record_id: &[u8], tags: &[[u8; 32]]) -> Result<bool> {
         // One checkout and one indexed query for the usual eight slots.
         // Keep the statement reusable for short batches by padding with NULL.
@@ -3660,28 +3696,19 @@ impl EnvelopeStore for ChannelDb {
 /// Files as released nodes leave them, for the tests of the cutover.
 #[cfg(test)]
 pub(crate) mod fixtures {
-    /// The session table as released nodes have it, with one session per leg.
-    const OLD_SESSION_TABLE: &str = "CREATE TABLE session (
-        session_id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-        identity_id INTEGER NOT NULL, conv_id TEXT NOT NULL, peer_xid TEXT,
-        peer_ik TEXT NOT NULL DEFAULT '', peer_auth TEXT, role TEXT NOT NULL,
-        ratchet BLOB NOT NULL, enc INTEGER NOT NULL DEFAULT 0,
-        established_ms INTEGER NOT NULL, UNIQUE(identity_id, conv_id, peer_ik));";
+    /// Every table, index and trigger of a file a v0.7.0 node leaves, as
+    /// read from such a file. The cutover runs over these definitions on
+    /// every node that is upgraded, not over today's.
+    const RELEASED_SCHEMA: &str = include_str!("fixtures/released_v0_7_0.sql");
 
     /// A file as a released node leaves it: schema 8, one identity, a thread
     /// with two own messages, sessions to two peer devices and to a sibling
     /// device, and three queued records.
     pub(crate) fn released_file(path: &std::path::Path) {
         let raw = epix_db::Database::open(path).unwrap();
-        raw.execute_batch(OLD_SESSION_TABLE).unwrap();
-        raw.execute_batch(super::SCHEMA).unwrap();
+        raw.execute_batch(RELEASED_SCHEMA).unwrap();
         raw.execute_batch(
-            "ALTER TABLE msg ADD COLUMN source_id TEXT;
-             CREATE TABLE mail_sync_cursor (identity_id INTEGER NOT NULL, xid TEXT NOT NULL,
-                 peer_ik TEXT NOT NULL, through_msg_id INTEGER NOT NULL,
-                 PRIMARY KEY(identity_id, xid, peer_ik));
-             CREATE TABLE mail_sync_staged (msg_id INTEGER NOT NULL, peer_ik TEXT NOT NULL,
-                 PRIMARY KEY(peer_ik, msg_id));
+            "
              INSERT INTO identity (identity_id, xid, auth_address, derive_index)
                  VALUES (1, 'me.epix', 'epix1me', 0);
              INSERT INTO thread (thread_id, identity_id, conv_id, subject, last_ms)
@@ -3749,6 +3776,47 @@ mod tests {
         assert_ne!(inst, next);
         assert!(!open().1);
         assert_eq!(identities.inst(id).unwrap(), Some(next));
+    }
+
+    #[test]
+    fn a_lost_identity_file_takes_back_the_ids_the_channel_file_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel.db");
+        let identities = crate::IdentityDb::memory().unwrap();
+        let (db, _) = ChannelDb::open_tracked(&path, None, &identities, "chat", 1).unwrap();
+        let mut ids = Vec::new();
+        for (xid, auth) in [("alice.epix", "epix1alice"), ("bob.epix", "epix1bob")] {
+            let bundle = Some(r#"{"v":5}"#);
+            let id = identities.upsert_identity(xid, auth, 0, bundle).unwrap();
+            db.mirror_identity(id, xid, auth, auth == "epix1alice").unwrap();
+            ids.push(id);
+        }
+        drop(db);
+
+        // The identity file is gone and the channel file is not. Its rows
+        // still refer to the two ids.
+        let identities = crate::IdentityDb::memory().unwrap();
+        let (db, lost) = ChannelDb::open_tracked(&path, None, &identities, "chat", 2).unwrap();
+        assert!(!lost);
+        // The node asks for the second identity first.
+        let bob = identities.identity_by_auth("epix1bob").unwrap().unwrap();
+        assert_eq!(bob.identity_id, ids[1]);
+        db.mirror_identity(bob.identity_id, "bob.epix", "epix1bob", bob.enabled)
+            .unwrap();
+        let alice = identities.identity_by_auth("epix1alice").unwrap().unwrap();
+        assert_eq!(alice.identity_id, ids[0]);
+        // The keys went with the file, so each identity sets up again.
+        assert_eq!((alice.enabled, alice.setup.state.as_str()), (true, "keys"));
+        assert_eq!((bob.enabled, bob.setup.state.as_str()), (false, "off"));
+        assert!(alice.bundle_json.is_none() && bob.bundle_json.is_none());
+        // An identity the file already has is left as it is.
+        identities
+            .set_identity_bundle(alice.identity_id, Some(r#"{"v":5}"#))
+            .unwrap();
+        drop(db);
+        ChannelDb::open_tracked(&path, None, &identities, "chat", 3).unwrap();
+        let alice = identities.identity_by_auth("epix1alice").unwrap().unwrap();
+        assert!(alice.bundle_json.is_some());
     }
 
     /// A session as these tests make one: in one call, with a role.

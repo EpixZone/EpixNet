@@ -271,11 +271,43 @@ impl IdentityDb {
             me.retire_v4_bundles(&tx)?;
             tx.execute_batch("PRAGMA user_version=1").map_err(db_err)?;
         }
+        let sealed = me.seal_plain_prekeys(&tx)?;
         tx.commit().map_err(db_err)?;
-        if version == 0 {
+        if version == 0 || sealed {
             truncate_wal(&conn);
         }
         Ok(me)
+    }
+
+    /// Seal the prekeys an earlier start kept in the clear. Turning at-rest
+    /// encryption on must cover the secrets already in the file, as it does in
+    /// a channel's file. `secure_delete` wipes the old cell and the caller
+    /// truncates the log, so the plain bytes do not stay behind either.
+    fn seal_plain_prekeys(&self, tx: &rusqlite::Transaction<'_>) -> Result<bool> {
+        use zeroize::Zeroize;
+        if self.enc_key.is_none() {
+            return Ok(false);
+        }
+        let plain: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare("SELECT rowid, secret FROM prekey WHERE enc=0")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db_err)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
+        };
+        let found = !plain.is_empty();
+        for (rowid, mut secret) in plain {
+            let (stored, enc) = self.seal_secret(&secret);
+            secret.zeroize();
+            tx.execute(
+                "UPDATE prekey SET secret=?1, enc=?2 WHERE rowid=?3",
+                rusqlite::params![stored, enc, rowid],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(found)
     }
 
     /// Retire v4 prekeys and pins together. A restored peer can legitimately
@@ -1106,6 +1138,58 @@ mod tests {
             exp_week: 2986,
             created_ms: 1,
         }
+    }
+
+    /// Every byte of the identity file and of the files SQLite keeps beside
+    /// it.
+    fn file_bytes(path: &std::path::Path) -> Vec<u8> {
+        let mut all = std::fs::read(path).unwrap();
+        for sidecar in ["-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(sidecar);
+            all.extend(std::fs::read(std::path::PathBuf::from(name)).unwrap_or_default());
+        }
+        all
+    }
+
+    #[test]
+    fn turning_encryption_on_seals_the_prekeys_already_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity.db");
+        let secret = vec![0xA7u8; 96];
+        let db = IdentityDb::open(&path).unwrap();
+        let id = db.upsert_identity("alice.epix", ADDR, 0, None).unwrap();
+        db.insert_prekey(id, &prekey(7, 0xA7)).unwrap();
+        drop(db);
+        let holds_secret = |bytes: &[u8]| bytes.windows(secret.len()).any(|w| w == &secret[..]);
+        assert!(holds_secret(&file_bytes(&path)));
+
+        let db = IdentityDb::open_encrypted(&path, [17; 32]).unwrap();
+        let enc: i64 = db
+            .db
+            .conn()
+            .unwrap()
+            .query_row("SELECT enc FROM prekey", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(enc, 1);
+        assert_eq!(db.prekeys(id).unwrap()[0].secret, secret);
+        // Gone from the file and from its log while the node still runs.
+        assert!(!holds_secret(&file_bytes(&path)));
+        drop(db);
+        assert!(!holds_secret(&file_bytes(&path)));
+        // Sealed rows need the key from then on.
+        assert!(IdentityDb::open_encrypted(&path, [18; 32])
+            .unwrap()
+            .prekeys(id)
+            .is_err());
+        assert_eq!(
+            IdentityDb::open_encrypted(&path, [17; 32])
+                .unwrap()
+                .prekeys(id)
+                .unwrap()[0]
+                .secret,
+            secret
+        );
     }
 
     #[test]

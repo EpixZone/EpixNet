@@ -122,6 +122,17 @@ fn migrate(
     prepare_channel_db_path(&files.mail)?;
     if files.old.exists() {
         checkpoint(&files.old)?;
+        if files.copy.exists() && !same_bytes(&files.old, &files.copy)? {
+            // The old file changed after the copy was made: an earlier
+            // release ran again after a start of the cutover that did not
+            // finish, and it holds mail the copy lacks. Everything is built
+            // again from the old file. What an unfinished step built is
+            // derived from the copy and never used. The copy that fell
+            // behind is kept beside the new one, and goes with it.
+            remove_database(&files.mail)?;
+            remove_database(&files.unclaimed)?;
+            std::fs::rename(&files.copy, sidecar(&files.copy, SUPERSEDED_COPY)).map_err(Error::Io)?;
+        }
         if !files.copy.exists() {
             copy_into_place(&files.old, &files.copy)?;
         }
@@ -269,6 +280,32 @@ fn checkpoint(path: &Path) -> Result<()> {
         .map_err(db_err)
 }
 
+/// The name suffix of a copy of the old private file that fell behind the
+/// old file (see [`migrate`]). It is removed with the copy.
+pub const SUPERSEDED_COPY: &str = ".superseded";
+
+/// Whether two files hold the same bytes.
+fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    let len = |path: &Path| std::fs::metadata(path).map(|meta| meta.len());
+    if len(a).map_err(Error::Io)? != len(b).map_err(Error::Io)? {
+        return Ok(false);
+    }
+    let mut a = std::io::BufReader::new(std::fs::File::open(a).map_err(Error::Io)?);
+    let mut b = std::io::BufReader::new(std::fs::File::open(b).map_err(Error::Io)?);
+    let (mut left, mut right) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = a.read(&mut left).map_err(Error::Io)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut right[..n]).map_err(Error::Io)?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
@@ -349,6 +386,40 @@ pub fn delete_unclaimed(private: &Path) -> Result<bool> {
     let existed = path.exists();
     remove_database(&path)?;
     Ok(existed)
+}
+
+/// Remove what `unclaimed.db` holds for one identity, by its linked address:
+/// the node no longer has the identity, so nothing of it stays in the folder.
+/// Returns whether the file held anything of it.
+pub fn forget_unclaimed_identity(private: &Path, auth_address: &str) -> Result<bool> {
+    let path = private.join("channels").join("unclaimed.db");
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut conn = rusqlite::Connection::open(&path).map_err(db_err)?;
+    // `secure_delete` overwrites what is removed, so nothing of it is left in
+    // the file's free pages.
+    conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA secure_delete=ON;")
+        .map_err(db_err)?;
+    let tx = conn.transaction().map_err(db_err)?;
+    let mut removed = 0;
+    for sql in [
+        "DELETE FROM msg WHERE identity_id IN
+             (SELECT identity_id FROM identity WHERE auth_address=?1)",
+        "DELETE FROM thread WHERE identity_id IN
+             (SELECT identity_id FROM identity WHERE auth_address=?1)",
+        "DELETE FROM identity WHERE auth_address=?1",
+    ] {
+        removed += tx.execute(sql, [auth_address]).map_err(db_err)?;
+    }
+    if removed > 0 && has_table(&tx, "msg_fts")? {
+        // The search index keeps the words of a deleted message until it is
+        // built again.
+        tx.execute_batch("INSERT INTO msg_fts(msg_fts) VALUES('rebuild')")
+            .map_err(db_err)?;
+    }
+    tx.commit().map_err(db_err)?;
+    Ok(removed > 0)
 }
 
 /// Build `unclaimed.db` from the copy of the old file: the threads of every
@@ -437,6 +508,55 @@ mod tests {
                             (91, 1, 9, 'talk1', 'out', 'me.epix', 'dm', 'talk body two', 51);",
             )
             .unwrap();
+    }
+
+    #[test]
+    fn removing_an_identity_takes_what_was_set_aside_for_it() {
+        let (_home, private) = released_node();
+        assert!(!forget_unclaimed_identity(&private, "epix1me").unwrap(), "no file");
+        add_talk_thread(&private);
+        raw(&private.join("channels.db"))
+            .execute_batch(
+                "INSERT INTO identity (identity_id, xid, auth_address, derive_index)
+                     VALUES (2, 'other.epix', 'epix1other', 0);
+                 INSERT INTO thread (thread_id, identity_id, conv_id, subject, last_ms, app)
+                     VALUES (10, 2, 'talk2', 'dm', 60, 'talk');
+                 INSERT INTO msg (msg_id, identity_id, thread_id, conv_id, dir, sender_xid,
+                                  subject, body, sent_ms)
+                     VALUES (92, 2, 10, 'talk2', 'in', 'bob.epix', 'dm', 'kept talk body', 60);",
+            )
+            .unwrap();
+        migrate_private_files(&private, MAIL, None).unwrap().unwrap();
+        let file = private.join("channels/unclaimed.db");
+        let holds = |text: &[u8]| {
+            let bytes = std::fs::read(&file).unwrap();
+            bytes.windows(text.len()).any(|w| w == text)
+        };
+        assert!(holds(b"talk body one"));
+
+        assert!(!forget_unclaimed_identity(&private, "epix1nobody").unwrap());
+        assert!(forget_unclaimed_identity(&private, "epix1me").unwrap());
+        let unclaimed = raw(&file);
+        let text = |sql: &str| -> Vec<String> {
+            let mut stmt = unclaimed.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        };
+        assert_eq!(text("SELECT conv_id FROM thread"), ["talk2"]);
+        assert_eq!(text("SELECT body FROM msg"), ["kept talk body"]);
+        assert_eq!(text("SELECT auth_address FROM identity"), ["epix1other"]);
+        // Not in the file's free pages either, and the search index of the
+        // set-aside messages has lost them too.
+        assert!(!holds(b"talk body one") && !holds(b"talk body two"));
+        assert!(holds(b"kept talk body"));
+        assert_eq!(
+            unclaimed_apps(&private).unwrap(),
+            vec![UnclaimedApp {
+                app: "talk".into(),
+                threads: 1,
+                messages: 1
+            }]
+        );
     }
 
     #[test]
@@ -599,6 +719,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(again, report);
+    }
+
+    /// The first start of the cutover did not finish (the copy was made and
+    /// Mail's file built from it), the user went back to the earlier release,
+    /// and that release received more mail into the old file. The next start
+    /// builds everything from the old file: nothing it holds is lost, and the
+    /// copy that fell behind is kept beside the new one.
+    #[test]
+    fn mail_an_earlier_release_received_after_a_failed_start_is_kept() {
+        let (_home, private) = released_node();
+        let files = Files::new(&private, MAIL);
+        prepare_channel_db_path(&files.mail).unwrap();
+        IdentityDb::open(&files.identity)
+            .unwrap()
+            .set_cutover_step(CutoverStep::Migrate)
+            .unwrap();
+        checkpoint(&files.old).unwrap();
+        copy_into_place(&files.old, &files.copy).unwrap();
+        copy_into_place(&files.copy, &files.mail).unwrap();
+        let behind = std::fs::read(&files.copy).unwrap();
+        // The earlier release runs again and takes in one more message.
+        raw(&files.old)
+            .execute_batch(
+                "INSERT INTO msg (identity_id, thread_id, conv_id, dir, sender_xid, subject,
+                                  body, sent_ms)
+                     SELECT identity_id, thread_id, conv_id, 'in', 'bob.epix', 'late',
+                            'arrived in between', 99
+                     FROM thread WHERE conv_id='c1';",
+            )
+            .unwrap();
+
+        let report = migrate_private_files(&private, MAIL, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((report.threads, report.messages), (1, 4));
+        let mail = ChannelDb::open(&files.mail).unwrap();
+        let bodies: Vec<String> = mail
+            .messages(1, "c1")
+            .unwrap()
+            .iter()
+            .map(|m| m["body"].as_str().unwrap().to_string())
+            .collect();
+        assert!(bodies.contains(&"arrived in between".to_string()), "{bodies:?}");
+        assert!(!files.old.exists());
+        // The copy is the file the new ones were built from, and the one
+        // that fell behind is still there.
+        assert_eq!(Counts::read(&files.copy).unwrap().mail_messages, 4);
+        assert_eq!(std::fs::read(sidecar(&files.copy, ".superseded")).unwrap(), behind);
     }
 
     /// An earlier binary that is started again recreates the old file. It is

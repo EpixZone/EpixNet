@@ -1453,9 +1453,16 @@ fn process_batch_blocking(
     let mut events: Vec<Value> = Vec::new();
     let mut progress = IndexProgress { pending_errors, ..Default::default() };
     for outcome in outcomes {
-        if matches!(outcome, ProcessOutcome::DeferredSentCopy) {
+        if matches!(
+            outcome,
+            ProcessOutcome::DeferredSentCopy | ProcessOutcome::DeferredBlockedPeer
+        ) {
             // A staged copy has its own retry. Only an unprocessed pool
-            // record needs to keep the retained-shard retry loop running.
+            // record needs to keep the retained-shard retry loop running:
+            // a sent copy that waits for its sibling's proof, or a record of
+            // a peer device that is blocked for now. Each retry looks at the
+            // chain again, which ends the block or puts a revocation on
+            // record.
             progress.deferred_sent_copy = matches!(batch, IndexBatch::Records(_));
         } else if let Some(ev) = indexed_event(outcome, &mut progress.new_session, meta) {
             events.push(ev);
@@ -3068,7 +3075,11 @@ fn writable_destinations(
         let Some(xid) = bundle.get("xid").and_then(Value::as_str).map(norm_xid) else {
             continue;
         };
-        let sibling = xid == norm_xid(&sender.xid);
+        // A device of the sender's own name gets a sent copy and is no
+        // recipient, unless the send carries no sent copies: then the user
+        // addressed the name, and it is delivered to and waited for like any
+        // other.
+        let sibling = with_sent_copies && xid == norm_xid(&sender.xid);
         if !sibling {
             wanted.insert(xid.clone());
         }
@@ -3080,7 +3091,7 @@ fn writable_destinations(
         let may_open = !pin.conflict
             && pin.bundle_hash == info.hash
             && epix_pairwise_engine::bundle::may_open_in_week(info.exp, week);
-        let leg_conv = if sibling && with_sent_copies {
+        let leg_conv = if sibling {
             format!("{}{conv_hex}", epix_envelope::SENT_COPY_OUT)
         } else {
             conv_hex.clone()
@@ -3976,12 +3987,13 @@ async fn stage_prepared_outbound(
     rule: &epix_content::pool::PoolRule,
     prepared: Vec<epix_envelope::PreparedSend>,
     rln_batch: Option<&crate::rln::RlnReservationBatch>,
+    marks: epix_channel::SendMarks<'_>,
 ) -> Result<Vec<PendingOutbound>, String> {
     validate_prepared_record_sizes(&prepared, rule)?;
     let commits: Vec<_> = prepared.iter().map(|value| value.commit.clone()).collect();
     let staged = ms
         .db
-        .commit_outbound_batch(&commits)
+        .commit_outbound_batch_marked(&commits, marks)
         .map_err(|error| error.to_string())?;
     finalize_rln_send_batch(state, ms, rln_batch).await;
     Ok(prepared
@@ -4026,6 +4038,31 @@ async fn prepare_outbound_records(
     let inst = local_keys(ms, sender.identity_id)?
         .ok_or("this identity has not published its channel keys yet")?
         .inst;
+    // A stored message is sealed only for the names it still waits for. The
+    // caller read them before it held the staging lock, and another pass
+    // (the worker's retry, or "send again") may have sealed the message for
+    // some of them since: sealing again would deliver it twice.
+    let still_waited: Vec<Value>;
+    let destinations = match own {
+        OwnCopy::Stored(msg_id) => {
+            let names = ms.db.waiting_for(msg_id).map_err(|error| error.to_string())?;
+            still_waited = destinations
+                .iter()
+                .filter(|bundle| {
+                    bundle
+                        .get("xid")
+                        .and_then(Value::as_str)
+                        .is_some_and(|xid| names.contains(&norm_xid(xid)))
+                })
+                .cloned()
+                .collect();
+            if still_waited.is_empty() {
+                return Ok(StagedSend { records: Vec::new(), msg_id: Some(msg_id), waiting: names });
+            }
+            still_waited.as_slice()
+        }
+        OwnCopy::Write | OwnCopy::None => destinations,
+    };
     // The sender rules decide which devices are written to: under the send
     // lock, so the sessions they look at are the ones the seal will use.
     let Writable { dests, reached, waiting } = writable_destinations(
@@ -4038,29 +4075,36 @@ async fn prepare_outbound_records(
     )?;
     let db_err = |error: epix_core::Error| error.to_string();
     if dests.is_empty() {
-        // Every name waits: nothing is sealed, the message is kept.
+        // Every name waits: nothing is sealed, the message is kept. A new
+        // message is stored with the names it waits for in one write.
         let msg_id = match own {
             OwnCopy::Write => Some(
                 ms.db
-                    .store_own_message(&epix_envelope::OutboundMessage {
-                        source_id: mail_origin.as_ref().map(|origin| origin.source_id.clone()),
-                        identity_id: sender.identity_id,
-                        conv_id: hex::encode(conv),
-                        peer_xid: None,
-                        members,
-                        sender_xid: sender.xid.clone(),
-                        subject: request.subject.clone(),
-                        body: request.body.clone(),
-                        sent_ms: mail_origin.as_ref().map_or_else(now_ms, |origin| origin.sent_ms),
-                    })
+                    .store_waiting_message(
+                        &epix_envelope::OutboundMessage {
+                            source_id: mail_origin.as_ref().map(|origin| origin.source_id.clone()),
+                            identity_id: sender.identity_id,
+                            conv_id: hex::encode(conv),
+                            peer_xid: None,
+                            members,
+                            sender_xid: sender.xid.clone(),
+                            subject: request.subject.clone(),
+                            body: request.body.clone(),
+                            sent_ms: mail_origin
+                                .as_ref()
+                                .map_or_else(now_ms, |origin| origin.sent_ms),
+                        },
+                        &waiting,
+                        now_ms(),
+                    )
                     .map_err(db_err)?,
             ),
-            OwnCopy::Stored(msg_id) => Some(msg_id),
+            OwnCopy::Stored(msg_id) => {
+                ms.db.hold_for_bundle(msg_id, &waiting, now_ms()).map_err(db_err)?;
+                Some(msg_id)
+            }
             OwnCopy::None => None,
         };
-        if let Some(msg_id) = msg_id {
-            ms.db.hold_for_bundle(msg_id, &waiting, now_ms()).map_err(db_err)?;
-        }
         return Ok(StagedSend { records: Vec::new(), msg_id, waiting });
     }
     let destinations = dests.as_slice();
@@ -4101,25 +4145,30 @@ async fn prepare_outbound_records(
             .await?,
         );
     }
-    let records = stage_prepared_outbound(state, ms, &rule, prepared, rln_batch.as_ref()).await?;
+    // The records are staged with what the send changes about the names the
+    // message waits for, in one write: they name the message they carry, the
+    // names they have a slot for are waited for no longer, and the names
+    // with no device are waited for. A send with no own message has no
+    // names to wait for.
+    let marks = epix_channel::SendMarks {
+        stored: match own {
+            OwnCopy::Stored(msg_id) => Some(msg_id),
+            OwnCopy::Write | OwnCopy::None => None,
+        },
+        reached: &reached,
+        waiting: &waiting,
+        now_ms: now_ms(),
+    };
+    let records =
+        stage_prepared_outbound(state, ms, &rule, prepared, rln_batch.as_ref(), marks).await?;
     let msg_id = match own {
         OwnCopy::Write => match records.first() {
             Some(first) => ms.db.outbound_message(first.outbox_id).map_err(db_err)?,
             None => None,
         },
-        OwnCopy::Stored(msg_id) => {
-            // The records name the message they carry, and the names they
-            // have a slot for are waited for no longer.
-            let rows: Vec<i64> = records.iter().map(|record| record.outbox_id).collect();
-            ms.db.name_outbound_message(&rows, msg_id).map_err(db_err)?;
-            ms.db.settle_waiting(msg_id, &reached).map_err(db_err)?;
-            Some(msg_id)
-        }
+        OwnCopy::Stored(msg_id) => Some(msg_id),
         OwnCopy::None => None,
     };
-    if let Some(msg_id) = msg_id {
-        ms.db.hold_for_bundle(msg_id, &waiting, now_ms()).map_err(db_err)?;
-    }
     Ok(StagedSend { records, msg_id, waiting })
 }
 

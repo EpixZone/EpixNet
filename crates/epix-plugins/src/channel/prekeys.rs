@@ -38,6 +38,9 @@ pub(crate) const MAX_GENERATIONS: usize = 4;
 /// The first pass waits for the node to have synced what it missed.
 const FIRST_PASS_DELAY: Duration = Duration::from_secs(600);
 const PASS_INTERVAL: Duration = Duration::from_secs(3600);
+/// How long a rotation that is due waits for the directory it asked to be
+/// refreshed before the pass that makes the generation.
+const REFRESH_WAIT: Duration = Duration::from_secs(120);
 /// Running time after which a pool no peer answers for, or a catch-up that
 /// does not finish, stops delaying a deletion.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 3600);
@@ -234,7 +237,11 @@ pub(crate) fn delete_due(
     for row in held.iter().take(held.len().saturating_sub(1)) {
         let goes = match deletion_state(row.exp_week, week) {
             Deletion::Keep => false,
-            Deletion::AtTheLimit => catch_up.scanned || catch_up.gave_up,
+            // Whatever is left unsettled, but not before one catch-up: a
+            // pass that a peer answered and a scan of what it brought. A
+            // device back from months away holds, before that, none of the
+            // records sealed to this generation while it was gone.
+            Deletion::AtTheLimit => (catch_up.answered && catch_up.scanned) || catch_up.gave_up,
             Deletion::WhenSettled => {
                 (catch_up.answered || catch_up.gave_up)
                     && catch_up.scanned
@@ -287,19 +294,34 @@ struct Worker {
     catching_up_since: Option<Instant>,
 }
 
+/// How long the worker rests after a pass. A pass that asked for a refresh
+/// of the directory because a rotation is due is followed soon by the pass
+/// that makes the generation. Waiting a whole interval for it would mean
+/// that a node which never runs that long never replaces its keys: they
+/// would expire, and nobody could start a thread to it any more.
+fn pause_after_pass(worker: &Worker) -> Duration {
+    if worker.refreshed {
+        REFRESH_WAIT
+    } else {
+        PASS_INTERVAL
+    }
+}
+
 /// Rotate and delete prekey generations for as long as the node runs.
 pub(crate) async fn run_prekey_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
     let mut worker = Worker::default();
     tokio::time::sleep(FIRST_PASS_DELAY).await;
     loop {
+        let mut pause = PASS_INTERVAL;
         if state.config_bool("channel_enabled", true).await
             && ms
                 .directory_ready
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             pass(&state, &ms, &mut worker).await;
+            pause = pause_after_pass(&worker);
         }
-        tokio::time::sleep(PASS_INTERVAL).await;
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -499,6 +521,22 @@ mod tests {
         gave_up: false,
     };
 
+    /// A rotation that is due waits for one refresh of the directory, not
+    /// for the next hourly pass: a node that only ever runs for a short
+    /// while (a phone, a desktop app opened briefly) must still get to
+    /// replace its keys before they expire.
+    #[test]
+    fn a_rotation_that_waits_for_the_directory_is_tried_again_soon() {
+        let waiting = Worker {
+            refreshed: true,
+            catching_up_since: None,
+        };
+        assert_eq!(pause_after_pass(&waiting), REFRESH_WAIT);
+        assert_eq!(pause_after_pass(&Worker::default()), PASS_INTERVAL);
+        // From the start of the node to the new generation.
+        assert!(FIRST_PASS_DELAY + REFRESH_WAIT <= Duration::from_secs(15 * 60));
+    }
+
     #[test]
     fn a_generation_is_replaced_between_8_and_9_weeks() {
         let (ms, id, secret) = state_with_identity();
@@ -683,12 +721,23 @@ mod tests {
         assert!(delete_due(&ms, id, &records, not_yet, now)
             .unwrap()
             .is_empty());
-        let scanned = CatchUp {
+        // A scan of the local copy alone is no catch-up: a device back from
+        // months away, with no peer reached yet, holds none of the records
+        // that were sealed to this generation while it was gone.
+        let nobody_answered = CatchUp {
             answered: false,
             scanned: true,
             gave_up: false,
         };
-        assert_eq!(delete_due(&ms, id, &records, scanned, now).unwrap(), [1]);
+        assert!(delete_due(&ms, id, &records, nobody_answered, now)
+            .unwrap()
+            .is_empty());
+        let caught_up = CatchUp {
+            answered: true,
+            scanned: true,
+            gave_up: false,
+        };
+        assert_eq!(delete_due(&ms, id, &records, caught_up, now).unwrap(), [1]);
     }
 
     #[test]

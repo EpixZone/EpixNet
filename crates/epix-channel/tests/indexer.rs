@@ -392,6 +392,37 @@ fn a_thread_opens_and_continues_in_both_directions() {
     assert_eq!(bob.bodies(conv).len(), 3);
 }
 
+/// A record that is never published takes the threads it opened with it, and
+/// no other. With the sessions of a real send: Alice's first record to Bob is
+/// published, the second (more for Bob, and a thread opener for Carol) never
+/// is. Failing the second leaves the thread with Bob, so the answer Bob
+/// writes to the first record still opens at Alice.
+#[test]
+fn a_record_that_fails_takes_only_the_threads_it_opened() {
+    let directory = Directory::default();
+    let alice = Node::new("alice.epix", &directory);
+    let (bob, carol) = (Node::new("bob.epix", &directory), Node::new("carol.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [11u8; 16];
+
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "one", "published", NOW);
+    alice.db.ack_outbound(first.outbox_id).unwrap();
+    alice.send_to(&rule, &[&bob.bundle, &carol.bundle], conv, "two", "never published", NOW + 5_000);
+    assert_eq!(alice.sessions(conv, &bob).len(), 1);
+    assert_eq!(alice.sessions(conv, &carol).len(), 1);
+
+    // A week in which every bundle the second record opened with has expired.
+    let later = pool::week_of(pool::epoch_now(NOW)) + 1_000;
+    let done = alice.db.fail_unpublishable(later, None).unwrap();
+    assert_eq!((done.rows, done.sessions), (1, 1), "{done:?}");
+    assert_eq!(alice.sessions(conv, &bob).len(), 1);
+    assert!(alice.sessions(conv, &carol).is_empty());
+
+    assert_eq!(indexed(&bob.receive(&rule, &first.record, &directory)), Some(("one", true)));
+    let answer = bob.send_to(&rule, &[&alice.bundle], conv, "re", "got the first", NOW + 9_000);
+    assert_eq!(indexed(&alice.receive(&rule, &answer.record, &directory)), Some(("re", false)));
+}
+
 fn base64_decode(s: &str) -> Vec<u8> {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.decode(s).unwrap()
@@ -658,8 +689,13 @@ fn a_record_from_a_revoked_device_is_dropped_once() {
     let second = alice.send_to(&rule, &[&bob.bundle], conv, "re", "two", NOW + 1).record;
     let id = record_id(second["sign"].as_str().unwrap());
 
-    // Alice's device is revoked before her second record is scanned. Its tag
-    // names her session, so it is dropped for good and nothing is opened.
+    // Alice's device is revoked before her second record is scanned, and the
+    // revocation is on record. Its tag names her session, so it is dropped
+    // for good and nothing is opened.
+    let alice_ik = hex::encode(bob.engine.identity_key(&alice.secret));
+    bob.db
+        .remember_revoked_device("alice.epix", None, &alice_ik, NOW)
+        .unwrap();
     let locks = Cell::new(0);
     let batch = [second];
     assert_eq!(bob.scan_as(&rule, &batch, &directory, &locks, Some(false)), []);
@@ -670,6 +706,39 @@ fn a_record_from_a_revoked_device_is_dropped_once() {
     // It is settled: a later pass does not take the lock for it again.
     assert_eq!(bob.scan_as(&rule, &batch, &directory, &locks, Some(false)), []);
     assert_eq!(locks.get(), 1);
+}
+
+/// A device can be blocked for one look at the chain with no revocation on
+/// record: the snapshot was incomplete, or the device was linked a moment
+/// ago. Its record is neither opened nor dropped. It waits, the session does
+/// not move, and the record opens once the block is gone.
+#[test]
+fn a_record_from_a_device_blocked_for_now_waits() {
+    let directory = Directory::default();
+    let (alice, bob) = (Node::new("alice.epix", &directory), Node::new("bob.epix", &directory));
+    let rule = rule_for(&channel_address());
+    let conv = [8u8; 16];
+    let first = alice.send_to(&rule, &[&bob.bundle], conv, "Hi", "one", NOW).record;
+    assert_eq!(indexed(&bob.receive(&rule, &first, &directory)), Some(("Hi", true)));
+    let second = alice.send_to(&rule, &[&bob.bundle], conv, "re", "two", NOW + 1).record;
+    let id = record_id(second["sign"].as_str().unwrap());
+
+    let locks = Cell::new(0);
+    let batch = [second];
+    for _ in 0..2 {
+        assert_eq!(
+            bob.scan_as(&rule, &batch, &directory, &locks, Some(false)),
+            [ProcessOutcome::DeferredBlockedPeer]
+        );
+        assert!(!bob.db.is_processed(&id, bob.identity_id).unwrap());
+        assert!(!bob.db.no_first_contact(&id, bob.identity_id).unwrap());
+        assert_eq!(bob.bodies(conv), ["one"]);
+    }
+
+    // The next look at the chain shows the device as active.
+    let outcomes = bob.scan_as(&rule, &batch, &directory, &locks, Some(true));
+    assert_eq!(indexed(&outcomes), Some(("re", false)));
+    assert_eq!(bob.bodies(conv), ["one", "two"]);
 }
 
 /// A scan rules out nearly every record of a shard. Their marks are written

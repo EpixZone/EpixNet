@@ -70,7 +70,11 @@ generation**: an X25519 key and an ML-KEM-1024 key, numbered by `pk_idx`.
 - A generation may start conversations for 16 weeks (`exp`).
 - It is deleted 2 weeks after that, once the node has asked peers for the pool
   one last time and scanned its copy to the end, and no later than 6 weeks
-  after `exp`.
+  after `exp`. A node that starts with a generation already past the 6 weeks
+  still waits for one answer from a peer and one scan, or for 24 hours of
+  running time, before it deletes.
+- When a new generation is due the node first asks for an update of the
+  directory, and makes the generation about 2 minutes later.
 - A device holds at most four generations.
 - The seed backup omits the random generation secrets. Deleting them
   limits exposure only if no copies survive in storage or other backups.
@@ -139,7 +143,12 @@ peer can fetch them:
 `channel_encrypt_at_rest` defaults to off. When enabled, the node encrypts
 selected private values including prekey secrets, message bodies and live
 session state. Lookup tags and other metadata remain visible. Protect device
-storage and backups even when this option is enabled.
+storage and backups even when this option is enabled. Turning it on also
+encrypts what the files already hold, on the next start.
+
+A node whose `identity.db` is lost while a channel file is kept gives each
+identity the id it had, and each identity publishes new keys. Mail sent to the
+old keys before the new ones arrive is lost.
 
 `identity.db` is opened with `secure_delete` on and its write-ahead log is
 truncated after a generation is deleted. This is best effort: file-system
@@ -157,6 +166,9 @@ available to the operator and to a xite with the ADMIN permission:
 
 - `channelUnclaimed()` returns `{apps: [{app, threads, messages}]}`.
 - `channelUnclaimedDelete()` deletes the file and returns `{deleted}`.
+
+Removing an identity from the node removes its conversations from this file
+too.
 
 Epix Mail's own pages are refused both.
 
@@ -247,7 +259,7 @@ acknowledgement only confirms delivery to a pool peer.
 | queued | A record is sealed and the node is waiting for a peer to confirm storage. It retries failed offers after 10 seconds | "Queued" in Outbox |
 | sent | One other node stored the record | nothing more |
 | waiting | No device of the name can be opened to now: each has keys that expired, or keys in conflict with the ones this node pinned. Nothing is sealed for the name. The node retries when a bundle arrives and once a minute while it waits | "Waiting for <name>", with "Stop waiting" |
-| not sent | A record that starts a conversation was still queued when the keys it was sealed to expired. The recipient may have deleted them, so the record is never published. Or the user stopped a wait | "Not sent to <name>", with "Send again" |
+| not sent | A record that starts a conversation was still queued when the keys it was sealed to expired. The recipient may have deleted them, so the record is never published. Or a record was still queued when its week left the pool, so no node would accept it. Or the user stopped a wait | "Not sent to <name>", with "Send again" |
 
 - A message to several names goes at once to the names that can be written
   to, and waits only for the others. The answer of `channelSend` lists them in
@@ -389,6 +401,15 @@ no prompt:
 The node removes the old database copy and pool folder on its first start
 after 30 days. If the filesystems differ, it finishes copying the pool into
 a temporary folder before moving it into place and removing the original.
+A file that cannot be removed is reported in the log and tried again on the
+next start; channels stay on. The copy still holds the mail of an identity
+that is removed from the node during those 30 days.
+
+If the move is interrupted and the earlier release is started again, it can
+receive mail into `private/channels.db` that the copy lacks. The next start of
+this release sees that the two differ, builds everything again from the old
+file, and keeps the copy that fell behind as
+`private/channels.db.pre-split.superseded` for the same 30 days.
 
 This release cannot read records of the old pool. Mail that was already in the
 node's inbox is kept. Mail that sat in the old pool and had not been opened by

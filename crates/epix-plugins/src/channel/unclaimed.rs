@@ -52,6 +52,16 @@ pub(crate) async fn set_aside(state: &Arc<AppState>) -> Vec<UnclaimedApp> {
         .unwrap_or_default()
 }
 
+/// What was set aside for an identity goes when the node no longer has the
+/// identity, like its mail and its keys. The file is in the node's private
+/// folder and not in any channel's, so it is cleaned here.
+pub(crate) fn forget_identity(state: &AppState, auth_address: &str) {
+    let Some(private) = private_folder(state) else {
+        return;
+    };
+    let _ = epix_channel::forget_unclaimed_identity(&private, auth_address);
+}
+
 /// `channelUnclaimed()` - the conversations of other apps that the move from
 /// an earlier release set aside: `{apps: [{app, threads, messages}]}`.
 pub struct ChannelUnclaimed;
