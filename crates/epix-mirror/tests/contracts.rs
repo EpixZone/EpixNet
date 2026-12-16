@@ -9,13 +9,14 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Cursor, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread,
+    time::Duration,
 };
 use time::format_description::well_known::Rfc3339;
 
@@ -350,6 +351,31 @@ fn bounded_catalog_read_refuses_sparse_oversize() {
     drop(file);
     assert!(validate(&f.snapshot).is_err());
 }
+
+#[test]
+fn http_server_waits_for_the_rest_of_a_split_request() {
+    let f = Fixture::new();
+    let running = Running::new(&f.snapshot);
+    let mut client = TcpStream::connect(("127.0.0.1", running.port)).unwrap();
+    client
+        .write_all(b"GET /fixture.1.nupkg HTTP/1.1\r\n")
+        .unwrap();
+
+    // Give the server several accept polls to read the incomplete request.
+    thread::sleep(Duration::from_millis(100));
+    write!(client, "Host: 127.0.0.1:{}\r\n\r\n", running.port).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert_eq!(
+        response.split_once("\r\n\r\n").unwrap().1,
+        "native fixture bytes\n"
+    );
+}
+
 #[test]
 fn http_server_enforces_host_methods_ranges_and_exact_catalog() {
     let f = Fixture::new();

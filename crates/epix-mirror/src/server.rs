@@ -87,6 +87,9 @@ impl Server {
         while !stop.load(Ordering::Acquire) {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Windows can inherit the listener's nonblocking mode.
+                    // The HTTP reader and writer rely on blocking I/O with timeouts.
+                    stream.set_nonblocking(false)?;
                     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
                     let _ = self.reply(&mut stream);
