@@ -3107,6 +3107,35 @@ impl ChannelDb {
         self.threads_in_app(identity_id, None, folder, offset, limit)
     }
 
+    /// The latest received mail in each unarchived conversation. A reply or
+    /// linked-device sent copy can change the thread summary, so take the
+    /// sender, time and optional subject from the incoming message itself.
+    pub fn received_mail_feed(
+        &self,
+        identity_id: i64,
+        limit: i64,
+        include_subject: bool,
+    ) -> Result<Vec<Value>> {
+        let rows = self.db.query(
+            "SELECT t.conv_id, m.sender_xid, m.sent_ms, m.enc,
+                    CASE WHEN ?3 THEN m.subject END AS subject
+             FROM thread t JOIN msg m ON m.msg_id=(
+                 SELECT r.msg_id FROM msg r
+                 WHERE r.identity_id=t.identity_id AND r.conv_id=t.conv_id AND r.dir='in'
+                 ORDER BY r.sent_ms DESC, r.msg_id DESC LIMIT 1
+             )
+             WHERE t.identity_id=?1 AND t.app=?2 AND t.archived=0
+             ORDER BY m.sent_ms DESC, m.msg_id DESC LIMIT ?4",
+            &[
+                identity_id.into(),
+                MAIL_APP.into(),
+                i64::from(include_subject).into(),
+                limit.max(0).into(),
+            ],
+        )?;
+        self.decrypt_rows(rows, &["subject"])
+    }
+
     /// Bind an identity-scoped, optionally app-scoped, paged query:
     /// `identity_id`, then the app when the query carries its clause, then
     /// `LIMIT ?` and `OFFSET ?`. `app_clause` is the SQL fragment to splice
@@ -4163,6 +4192,35 @@ mod tests {
         d.set_conv_state(idn, "cs", None, Some(false)).unwrap();
         assert_eq!(d.threads(idn, "all", 0, 10).unwrap().len(), 1);
         assert_eq!(d.threads(idn, "starred", 0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn received_mail_feed_orders_by_incoming_activity_and_only_opens_requested_subjects() {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).unwrap();
+        let d = ChannelDb::memory_encrypted(key).unwrap();
+        let me = d.upsert_identity("a.epix", "epix1a", 0, None).unwrap();
+        let other = d.upsert_identity("b.epix", "epix1b", 0, None).unwrap();
+        let receive = |id, conv: &str, subject: &str, ms, tag| {
+            d.import_legacy(id, conv, "c.epix", false, &[], subject, "private", ms, &[tag; 16])
+                .unwrap();
+        };
+        receive(me, "older", "first", 10, 1);
+        receive(me, "newer", "second", 20, 2);
+        receive(me, "newer", "same timestamp", 20, 3);
+        receive(other, "older", "other account", 30, 4);
+        d.insert_sent(me, "older", None, &[], "a.epix", "my reply", "body", 40).unwrap();
+
+        let brief = d.received_mail_feed(me, 1, false).unwrap();
+        assert_eq!(brief.len(), 1);
+        assert_eq!(brief[0]["conv_id"], "newer");
+        assert!(brief[0]["subject"].is_null());
+        let rows = d.received_mail_feed(me, 10, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["subject"], "same timestamp");
+        assert_eq!(rows[1]["subject"], "first");
+        assert!(rows.iter().all(|r| r.get("body").is_none()));
+        assert_eq!(d.threads(me, "all", 0, 1).unwrap()[0]["subject"], "my reply");
     }
 
     #[test]
