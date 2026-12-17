@@ -38,7 +38,13 @@ enum BleMeshProtocol {
         bytes.suffix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
     }
 
-    static func hello(_ local: UInt64) -> Data { magic + encode(local) }
+    static func hello(_ local: UInt64, wifi: Bool = false) -> Data {
+        (wifi ? Data("EPIXWIF1".utf8) : magic) + encode(local)
+    }
+
+    static func supportsWifi(_ remote: UInt64, android: Bool) -> Bool {
+        android && remote >> 40 == 0xE94157
+    }
 
     static func readHello(_ bytes: Data) -> UInt64? {
         guard bytes.count == helloSize, bytes.starts(with: magic) else { return nil }
@@ -70,6 +76,7 @@ enum BleMeshProtocol {
     private var attempts: [UUID: TimeInterval] = [:]
     private var peers: [Peer] = []
     private let limit = 4
+    private var canRetryPermission = true
 
     // A slot covers the whole connection, including GATT and the hello.
     private final class Peer {
@@ -80,6 +87,9 @@ enum BleMeshProtocol {
         var remote: UInt64?
         var channel: CBL2CAPChannel?
         var link: BleMeshLink?
+        var supportsWifi = false
+        var upgrade: WifiUpgrade?
+        var retryPermissionAt = TimeInterval.infinity
         var deadline = ProcessInfo.processInfo.systemUptime + 15
 
         init(_ peripheral: CBPeripheral?, caller: UInt64) {
@@ -97,6 +107,7 @@ enum BleMeshProtocol {
         dispatchPrecondition(condition: .onQueue(.main))
         guard central == nil else { return }
         nonce = .random(in: .min ... .max)
+        canRetryPermission = true
         central = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionShowPowerAlertKey: false])
         listener = CBPeripheralManager(delegate: self, queue: .main,
@@ -131,8 +142,14 @@ enum BleMeshProtocol {
 
     private func expire() {
         let now = ProcessInfo.processInfo.systemUptime
-        for peer in peers where now >= peer.deadline || peer.link?.expired(at: now) == true {
-            release(peer)
+        let wifi = peers.contains(where: { $0.upgrade != nil }) ? WifiSubnet.current() : nil
+        for peer in peers {
+            if now >= peer.deadline || peer.link?.expired(at: now) == true {
+                release(peer)
+            } else if now >= peer.retryPermissionAt || peer.upgrade?.needsReconnect(on: wifi) == true {
+                if let id = peer.peripheral?.identifier { attempts[id] = nil }
+                release(peer)
+            }
         }
     }
 
@@ -145,6 +162,7 @@ enum BleMeshProtocol {
                 central?.cancelPeripheralConnection(device)
             }
         }
+        peer.upgrade?.close()
         peer.link?.close()
     }
 
@@ -171,6 +189,7 @@ enum BleMeshProtocol {
         peer.caller = caller
         peer.expected = hint
         peer.remote = hint.nonce
+        peer.supportsWifi = BleMeshProtocol.supportsWifi(hint.nonce, android: android)
         peer.peripheral?.openL2CAPChannel(hint.psm)
     }
 
@@ -182,7 +201,7 @@ enum BleMeshProtocol {
         }
         peer.channel = channel
         peer.deadline = ProcessInfo.processInfo.systemUptime + 10
-        let link = BleMeshLink(input: input, output: output, caller: peer.caller,
+        let link = BleMeshLink(input: input, output: output, caller: peer.caller, wifi: peer.supportsWifi,
             ready: { [weak self, weak peer] remote in
                 guard let self, let peer else { return }
                 self.admit(peer, remote: remote)
@@ -201,8 +220,31 @@ enum BleMeshProtocol {
             return
         }
         peer.remote = remote
-        peer.deadline = .infinity
-        onLink(link)
+        guard peer.supportsWifi else {
+            peer.deadline = .infinity
+            onLink(link)
+            return
+        }
+        peer.deadline = ProcessInfo.processInfo.systemUptime + 7
+        let upgrade = WifiUpgrade(ble: link) { [weak self, weak peer] bearer in
+            guard let self, let peer, self.peers.contains(where: { $0 === peer }) else {
+                bearer.close()
+                return
+            }
+            peer.deadline = .infinity
+            // iOS may still be showing its Local Network prompt when
+            // the initial TCP budget expires. Retry once per radio run.
+            if !(bearer is FastWifiLink), peer.upgrade?.permissionBlocked == true {
+                if self.canRetryPermission {
+                    self.canRetryPermission = false
+                    peer.retryPermissionAt = ProcessInfo.processInfo.systemUptime + 10
+                }
+                self.onStatus("Using Bluetooth. Allow Local Network access for faster Wi-Fi links.")
+            }
+            self.onLink(bearer)
+        }
+        peer.upgrade = upgrade
+        upgrade.begin()
     }
 }
 
@@ -383,18 +425,21 @@ extension BleMeshTransport: @preconcurrency CBPeripheralDelegate {
     private var stopped = false
     private var admitted = false
     private var hello = Data()
+    private var control = Data()
+    private var controlLength = 0
+    private var controlReady: ((Data) -> Void)?
     private var pending: Data
     private var offset = 0
     private var deadline = ProcessInfo.processInfo.systemUptime + 10
     private static let chunk = 4096
 
-    init(input: InputStream, output: OutputStream, caller: UInt64,
+    init(input: InputStream, output: OutputStream, caller: UInt64, wifi: Bool = false,
          ready: @escaping (UInt64) -> Void, ended: @escaping () -> Void) {
         self.input = input
         self.output = output
         self.ready = ready
         self.ended = ended
-        pending = BleMeshProtocol.hello(caller)
+        pending = BleMeshProtocol.hello(caller, wifi: wifi)
     }
 
     func open() {
@@ -406,7 +451,7 @@ extension BleMeshTransport: @preconcurrency CBPeripheralDelegate {
     }
 
     func start(receive: @escaping (Data) -> Void, closed: @escaping () -> Void) {
-        guard !stopped, admitted, self.receive == nil else { closed(); return }
+        guard !stopped, admitted, self.receive == nil, controlReady == nil else { closed(); return }
         self.receive = receive
         self.closed = closed
         deadline = .infinity
@@ -415,7 +460,29 @@ extension BleMeshTransport: @preconcurrency CBPeripheralDelegate {
     }
 
     func send(_ data: Data, completion: @escaping (Bool) -> Void) {
-        guard !stopped, receive != nil, pending.isEmpty, data.count <= Self.chunk else {
+        guard receive != nil else { completion(false); return }
+        enqueue(data, completion: completion)
+    }
+
+    // Bounded, exact-length reads before Rust attaches. In particular, do
+    // not consume a payload following the final confirmation byte.
+    func readControl(_ count: Int, completion: @escaping (Data) -> Void) {
+        guard !stopped, admitted, receive == nil, controlReady == nil,
+              (1...Self.chunk).contains(count) else { close(); return }
+        controlLength = count
+        controlReady = completion
+        DispatchQueue.main.async { [weak self] in self?.readAvailable() }
+    }
+
+    func sendControl(_ byte: UInt8, then next: @escaping () -> Void) {
+        guard admitted, receive == nil else { close(); return }
+        enqueue(Data([byte])) { [weak self] success in
+            if success { next() } else { self?.close() }
+        }
+    }
+
+    private func enqueue(_ data: Data, completion: @escaping (Bool) -> Void) {
+        guard !stopped, pending.isEmpty, data.count <= Self.chunk else {
             completion(false)
             return
         }
@@ -440,6 +507,8 @@ extension BleMeshTransport: @preconcurrency CBPeripheralDelegate {
         let completion = sent
         let notify = closed
         receive = nil
+        controlReady = nil
+        control.removeAll()
         closed = nil
         sent = nil
         pending = Data()
@@ -468,13 +537,26 @@ extension BleMeshTransport: @preconcurrency CBPeripheralDelegate {
 
     private func readAvailable() {
         guard !stopped, input.hasBytesAvailable else { return }
-        let size = receive == nil ? BleMeshProtocol.helloSize - hello.count : Self.chunk
+        let size: Int
+        if receive != nil { size = Self.chunk }
+        else if controlReady != nil { size = controlLength - control.count }
+        else { size = BleMeshProtocol.helloSize - hello.count }
         guard size > 0 else { return }
         var buffer = [UInt8](repeating: 0, count: size)
         let n = input.read(&buffer, maxLength: size)
         guard n > 0 else { close(); return }
         if let receive {
             receive(Data(buffer.prefix(n)))
+        } else if let ready = controlReady {
+            control.append(contentsOf: buffer.prefix(n))
+            if control.count == controlLength {
+                let packet = control
+                control = Data()
+                controlReady = nil
+                ready(packet)
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.readAvailable() }
+            }
         } else {
             hello.append(contentsOf: buffer.prefix(n))
             finishHello()

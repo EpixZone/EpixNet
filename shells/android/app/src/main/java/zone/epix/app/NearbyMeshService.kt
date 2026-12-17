@@ -37,6 +37,8 @@ internal data class NearbyUiState(
     val policy: String = "Nearby connections are off",
     val statuses: Map<NearbyKind, NearbyStatus> = emptyMap(),
     val connections: Map<NearbyKind, Int> = emptyMap(),
+    val fastWifi: Int = 0,
+    val hotspot: NearbyHotspotStatus = NearbyHotspotStatus(),
 )
 
 internal object NearbyMeshSettings {
@@ -73,6 +75,8 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
     @Volatile private var generation = 0L
     private var poll: Job? = null
     private var lastPublished: NearbyUiState? = null
+    private var hotspotLocation = false
+    private lateinit var hotspot: NearbyHotspot
 
     private class Link(val connection: NearbyConnection) {
         @Volatile var native: NativeRadioStream? = null
@@ -87,6 +91,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
     override fun onCreate() {
         super.onCreate()
         owner = NearbyMeshSettings.claim()
+        hotspot = NearbyHotspot(this, ::canHost, ::hotspotChanged)
         transports = mapOf(NearbyKind.BLE to BleMeshTransport(this), NearbyKind.WIFI_AWARE to WifiAwareMeshTransport(this))
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Nearby mesh", NotificationManager.IMPORTANCE_LOW).apply {
@@ -97,28 +102,55 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun canHost() = !destroyed && ready && NearbyKind.BLE in started &&
+        NearbyMeshSettings.wanted(this, NearbyKind.BLE) &&
+        NearbyMeshSettings.missing(this, NearbyKind.BLE).isEmpty() &&
+        statuses[NearbyKind.BLE]?.state == NearbyState.DISCOVERING
+
+    private fun foreground(hosting: Boolean) {
+        if (Build.VERSION.SDK_INT < 29) {
+            startForeground(NOTIFICATION_ID, notification())
+            return
+        }
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val wanted = NearbyKind.entries.filter { NearbyMeshSettings.wanted(this, it) }.toSet()
+        val fine = checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == PackageManager.PERMISSION_GRANTED
+        val discoveryLocation = nearbyNeedsLocationService(wanted, Build.VERSION.SDK_INT, fine)
+        val sharingLocation = hosting && Build.VERSION.SDK_INT <= 32 && fine
+        if (discoveryLocation || sharingLocation) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        startForeground(NOTIFICATION_ID, notification(), types)
+        hotspotLocation = sharingLocation && !discoveryLocation
+    }
+
+    private fun hotspotChanged() {
+        if (hotspotLocation && !hotspot.status.requested && !destroyed) {
+            // Drop the extra legacy type when the reservation ends.
+            runCatching { foreground(hosting = false) }
+        }
+        publish()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             NearbyKind.entries.forEach { NearbyMeshSettings.setWanted(this, it, false) }
+            hotspot.stop()
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_HOTSPOT) {
+            // This action never starts discovery or changes the node's mesh policy.
+            if (poll == null) stopSelf()
+            else if (intent.getBooleanExtra(HOST, false)) hotspot.start { foreground(hosting = true) }
+            else hotspot.stop()
+            return START_NOT_STICKY
+        }
+        if (!NearbyMeshSettings.wanted(this, NearbyKind.BLE)) hotspot.stop()
         if (!NearbyMeshSettings.anyWanted(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                val wanted = NearbyKind.entries.filter { NearbyMeshSettings.wanted(this, it) }.toSet()
-                val fine = checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == PackageManager.PERMISSION_GRANTED
-                if (nearbyNeedsLocationService(wanted, Build.VERSION.SDK_INT, fine)) {
-                    types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                }
-                startForeground(NOTIFICATION_ID, notification(), types)
-            } else {
-                startForeground(NOTIFICATION_ID, notification())
-            }
+            foreground(hosting = hotspot.status.requested)
         } catch (_: RuntimeException) {
             policy = "Open EpixNet to start nearby connections"
             publish()
@@ -179,6 +211,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
             stopRadios()
         } else {
             for ((kind, transport) in transports) reconcileTransport(kind, transport)
+            hotspot.checkAccess()
         }
         publish()
     }
@@ -209,6 +242,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
             started.remove(kind)
             retryAt[kind] = android.os.SystemClock.elapsedRealtime() + 20_000
         }
+        if (kind == NearbyKind.BLE) hotspot.checkAccess()
         publish()
     }
 
@@ -253,6 +287,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
     }
 
     private fun stopTransport(kind: NearbyKind) {
+        if (kind == NearbyKind.BLE) hotspot.stop()
         transports.getValue(kind).stop()
         started.remove(kind)
         val closing = links.values.filter { it.connection.kind == kind }
@@ -268,8 +303,12 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
     }
 
     private fun publish() {
-        val next = NearbyUiState(policy, statuses.toMap(),
-            NearbyKind.entries.associateWith { kind -> links.values.count { it.connection.kind == kind } })
+        val next = NearbyUiState(
+            policy, statuses.toMap(),
+            NearbyKind.entries.associateWith { kind -> links.values.count { it.connection.kind == kind } },
+            fastWifi = links.values.count { it.connection.fastWifi },
+            hotspot = hotspot.status,
+        )
         if (next == lastPublished) return
         lastPublished = next
         NearbyMeshSettings.publish(owner, next)
@@ -286,6 +325,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
             .setContentTitle("EpixNet nearby mesh")
             .setContentText(when {
                 !ready -> policy
+                hotspot.status.credentials != null -> "Local Wi-Fi hotspot is on"
                 links.size == 1 -> "1 nearby connection"
                 else -> "${links.size} nearby connections"
             })
@@ -311,8 +351,16 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
         private const val NOTIFICATION_ID = 719
         private const val ENABLE_CORE = "enable_core_mesh"
         private const val ACTION_STOP = "zone.epix.app.STOP_NEARBY_MESH"
+        private const val ACTION_HOTSPOT = "zone.epix.app.NEARBY_HOTSPOT"
+        private const val HOST = "host"
         // Socket closure must survive cancellation of a destroyed service's scope.
         private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun setHotspot(context: Context, enabled: Boolean): Boolean = try {
+            // Only a visible panel sends this command to the existing radio service.
+            context.startService(Intent(context, NearbyMeshService::class.java)
+                .setAction(ACTION_HOTSPOT).putExtra(HOST, enabled)) != null
+        } catch (_: RuntimeException) { false }
 
         fun resumeIfWanted(context: Context, explicit: Boolean = false): Boolean {
             if (!NearbyMeshSettings.anyWanted(context)) {

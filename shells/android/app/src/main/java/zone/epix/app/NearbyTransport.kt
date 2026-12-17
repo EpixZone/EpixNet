@@ -27,6 +27,7 @@ internal class NearbyConnection(
     val label: String,
     val input: InputStream,
     val output: OutputStream,
+    val fastWifi: Boolean = false,
     private val closeTransport: () -> Unit,
 ) : Closeable {
     private val closed = AtomicBoolean(false)

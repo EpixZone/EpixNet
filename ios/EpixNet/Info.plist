@@ -72,7 +72,7 @@
 	  discovery is actually switched on - the feature ships disabled.
 	-->
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>EpixNet uses the local network to find other EpixNet peers nearby, so xites can sync directly between your devices - including with no internet connection. This is off unless you turn on local network discovery in Config.</string>
+	<string>When you enable nearby Bluetooth or local discovery, EpixNet can find nearby peers and use a faster Wi-Fi connection to sync xites, even without internet access.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>EpixNet uses Bluetooth to discover nearby peers and sync xites when you turn on Bluetooth in Nearby mesh.</string>
 	<key>WiFiAwareServices</key>

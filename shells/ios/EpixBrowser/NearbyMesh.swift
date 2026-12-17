@@ -22,6 +22,7 @@ import UIKit
     @Published private(set) var requested = Set<NativeRadioKind>()
     @Published private(set) var messages: [NativeRadioKind: String] = [:]
     @Published private(set) var connections: [NativeRadioKind: Int] = [:]
+    @Published private(set) var fastWifi = 0
     @Published private(set) var sent = 0
     @Published private(set) var received = 0
 
@@ -179,6 +180,7 @@ import UIKit
                     link.close()
                     return
                 }
+                let usingWifi = link is FastWifiLink
                 let relay = NearbyRelay(link: link, stream: stream, chunkSize: status.maxChunkBytes,
                     traffic: { [weak self] sent, received in
                         self?.sent += sent
@@ -187,9 +189,11 @@ import UIKit
                         guard let self else { return }
                         self.relays.removeValue(forKey: id)
                         self.connections[kind, default: 0] -= 1
+                        if usingWifi { self.fastWifi -= 1 }
                     })
                 self.relays[id] = (kind, relay)
                 self.connections[kind, default: 0] += 1
+                if usingWifi { self.fastWifi += 1 }
                 relay.start()
             }
         }
@@ -235,7 +239,7 @@ private struct NearbyPanel: View {
                 } header: {
                     Text("Nearby radios")
                 } footer: {
-                    Text("Nearby devices can see you during discovery. Radios pause in the background and reset when EpixNet quits.")
+                    Text("Bluetooth discovers peers and switches to shared Wi-Fi when faster. For offline use, join the Android hotspot in Settings. Nearby devices can see you during discovery. Radios pause in the background and reset on quit.")
                 }
                 .disabled(mesh.status?.state != .ready || mesh.saving)
                 Section("Radio traffic this session") {
@@ -260,6 +264,14 @@ private struct NearbyPanel: View {
         }
     }
 
+    private func connectionLabel(_ kind: NativeRadioKind, count: Int) -> String {
+        guard kind == .ble else { return count == 1 ? "1 device connected" : "\(count) devices connected" }
+        let wifi = min(mesh.fastWifi, count)
+        if wifi == 0 { return "\(count) via Bluetooth" }
+        if wifi == count { return "\(wifi) via Wi-Fi" }
+        return "\(wifi) via Wi-Fi · \(count - wifi) via Bluetooth"
+    }
+
     private func radio(_ kind: NativeRadioKind, _ name: String, _ icon: String) -> some View {
         let count = mesh.connections[kind, default: 0]
         return Toggle(isOn: Binding(get: { mesh.requested.contains(kind) },
@@ -268,7 +280,7 @@ private struct NearbyPanel: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(name)
                     if count > 0 {
-                        Text(count == 1 ? "1 device connected" : "\(count) devices connected")
+                        Text(connectionLabel(kind, count: count))
                             .font(.footnote).foregroundStyle(.green)
                     } else if let message = mesh.messages[kind] {
                         Text(message).font(.footnote).foregroundStyle(.secondary)

@@ -11,7 +11,10 @@ const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'epix-nearby-pump-'));
 const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java';
 const source = path.resolve(__dirname, '../app/src/main/java/zone/epix/app');
 const output = path.join(temporary, 'pump-tests.jar');
-const args = ['NearbyTransport.kt', 'NearbyPump.kt', 'NearbyPermissions.kt', 'NearbyMeshControls.kt'].map(name => path.join(source, name));
+const args = ['NearbyTransport.kt', 'NearbyPump.kt', 'NearbyPermissions.kt', 'NearbyMeshControls.kt', 'NearbyHotspot.kt'].map(name => path.join(source, name));
+const stubs = path.join(__dirname, 'hotspot-stubs');
+args.push(path.join(__dirname, 'NearbyHotspotTests.kt'),
+  ...fs.readdirSync(stubs).filter(name => name.endsWith('.kt')).sort().map(name => path.join(stubs, name)));
 args.push(path.join(__dirname, 'NearbyPumpTests.kt'), path.join(__dirname, 'NearbyMeshUiTests.kt'), '-classpath', coroutines,
   '-jvm-target', '17', '-include-runtime', '-d', output);
 
@@ -28,7 +31,7 @@ try {
   } else {
     run(process.env.KOTLINC || 'kotlinc', args);
   }
-  for (const suite of ['NearbyPumpTestsKt', 'NearbyMeshUiTestsKt']) {
+  for (const suite of ['NearbyPumpTestsKt', 'NearbyMeshUiTestsKt', 'NearbyHotspotTestsKt']) {
     run(java, ['-cp', [output, coroutines].join(path.delimiter), 'zone.epix.app.' + suite]);
   }
 } finally {

@@ -33,6 +33,7 @@ internal class NearbyMeshUi(
     private var summary: TextView? = null
     private var actionButton: Button? = null
     private var failure: String? = null
+    private val hotspot = NearbyHotspotPanel(activity)
     private val permissionPrompt = activity.registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
@@ -49,7 +50,7 @@ internal class NearbyMeshUi(
         }
         content.addView(label("Connect directly to nearby EpixNet devices without internet. Your device can relay mesh traffic while connected."))
         if (Build.VERSION.SDK_INT in 29..32) {
-            val discovery = if (Build.VERSION.SDK_INT <= 30) "nearby discovery" else "Wi-Fi Aware discovery"
+            val discovery = if (Build.VERSION.SDK_INT <= 30) "nearby discovery and hotspots" else "Wi-Fi Aware and hotspots"
             content.addView(label("Android requires location permission for $discovery on this version. Nearby mesh does not read your position."))
         }
         summary = label("").apply {
@@ -80,6 +81,10 @@ internal class NearbyMeshUi(
             details[kind] = label(capability.detail).apply { setPadding(0, 0, 0, dp(16)) }
             content.addView(details.getValue(kind))
         }
+        val sheet = AlertDialog.Builder(activity).setTitle("Nearby mesh")
+            .setView(ScrollView(activity).apply { addView(content) })
+            .setPositiveButton("Done", null).create()
+        hotspot.attach(content, sheet)
         actionButton = Button(activity).apply {
             isAllCaps = false
             minimumHeight = dp(48)
@@ -94,11 +99,9 @@ internal class NearbyMeshUi(
                     .onFailure { activity.startActivity(Intent(Settings.ACTION_SETTINGS)) }
             }
         }, LinearLayout.LayoutParams(-1, -2))
-        val sheet = AlertDialog.Builder(activity).setTitle("Nearby mesh")
-            .setView(ScrollView(activity).apply { addView(content) })
-            .setPositiveButton("Done", null).create()
         dialog = sheet
         showDialog(sheet) {
+            hotspot.detach()
             observer?.cancel()
             observer = null
             dialog = null
@@ -176,10 +179,16 @@ internal class NearbyMeshUi(
                 !supported.supported -> supported.detail
                 kind !in selected -> "Off"
                 NearbyMeshSettings.missing(activity, kind).isNotEmpty() -> "Nearby permission is needed"
+                kind == NearbyKind.BLE && state.fastWifi > 0 -> if (count == 1) {
+                    "1 nearby connection over Wi-Fi"
+                } else {
+                    "$count nearby connections · ${state.fastWifi} over Wi-Fi"
+                }
                 count > 0 -> if (count == 1) "1 nearby connection" else "$count nearby connections"
                 else -> state.statuses[kind]?.detail ?: "Starting"
             }
         }
+        hotspot.render(state, NearbyKind.BLE in selected)
         updating = false
     }
 

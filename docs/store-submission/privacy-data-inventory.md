@@ -15,7 +15,7 @@ without evaluating the actual release and service relationships.**
 | Analytics | Source includes an install-event path and analytics SDKs; credentials/endpoints are configurable | Configuration-specific | Default analytics credentials are empty. `epix-mobile-build.json` records a boolean, never secrets. Verify the pinned artifact and network traffic before declaring collection/tracking |
 | Diagnostics | `epix.log` and `native-stderr.log` under app data; may contain network/error details | Local files; retention/rotation must be checked | No automatic support-log upload was added. Do not request vault/seed data in support |
 | Camera | Hardware-wallet QR frames processed by the wallet scanning flow | Permission can be denied/revoked | Active iOS plist has a purpose string; native wallet frame restriction; physical-device grant/deny QA pending |
-| Nearby networking | Optional LAN discovery; Android also declares Bluetooth scan/connect/advertise | OS permissions and feature settings | Test actual support and denied permissions; declarations do not prove every feature works |
+| Nearby networking | Optional LAN discovery, Bluetooth and Wi-Fi Aware. Android can host a temporary local-only hotspot. Bluetooth peers can exchange local Wi-Fi endpoints and an ephemeral key for a speed test | OS permissions and feature settings | Test discovery, denied permissions and Wi-Fi fallback. Hotspot details are shown on request and stay out of the Bluetooth exchange |
 
 ## Apple privacy manifest
 
