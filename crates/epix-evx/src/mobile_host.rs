@@ -6,6 +6,7 @@ use crate::terminal::MobileOptions;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use evx_activation::{
     ActivationCheckpoint, ActivationLoader, AuthenticationError, BoundProgram, ContentReadFn,
+    PendingActivation,
 };
 use evx_api::{Denied, Grant, Limits, Request, Response, RunResult, Status, MAX_ENTRIES, MAX_FILE};
 use evx_workspace::{Dir, Kind, Lease};
@@ -180,6 +181,118 @@ pub(crate) struct ActivationOutcome {
     pub(crate) result: RunResult,
 }
 
+fn authority_expired() -> Denied {
+    Denied::Cancelled("mobile execution authority expired".into())
+}
+
+fn prepare_guest(
+    pending: &PendingActivation,
+    terminal: Option<&MobileOptions>,
+    limits: &Limits,
+    dir: &Dir,
+) -> Result<(evx_mobile::Prepared, Workspace), Denied> {
+    if let Some(session) = terminal {
+        session.check(pending)?;
+        let guest = evx_mobile::prepare_terminal(pending.entry_bytes(), limits)?;
+        return Ok((guest, Workspace::default()));
+    }
+    if pending
+        .capabilities()
+        .iter()
+        .any(|cap| cap.is_interactive())
+    {
+        return Err(Denied::new(
+            "interactive EVX requires a foreground terminal",
+        ));
+    }
+    let guest = evx_mobile::prepare(pending.entry_bytes(), limits)?;
+    let files = load(dir)?;
+    // The prior snapshot counts against the quota until the atomic rename.
+    let committed_bytes = bytes(&files);
+    Ok((
+        guest,
+        Workspace {
+            files,
+            committed_bytes,
+            dirty: false,
+        },
+    ))
+}
+
+#[derive(Default)]
+struct Workspace {
+    files: Files,
+    committed_bytes: u64,
+    dirty: bool,
+}
+
+impl Workspace {
+    fn respond(&mut self, request: Request, quota: u64) -> Response {
+        match request {
+            Request::TerminalIo { .. }
+            | Request::SessionBinary { .. }
+            | Request::ProgramRead { .. }
+            | Request::TerminalStorage { .. }
+            | Request::NetworkPing { .. }
+            | Request::NetworkTcp(_)
+            | Request::NetworkUdp(_)
+            | Request::NetworkHttp { .. }
+            | Request::EpixConnect(_) => {
+                Response::error("interactive EVX requires a foreground terminal")
+            }
+            Request::GameScoreGet => Response::Score {
+                ok: true,
+                score: 42,
+            },
+            Request::TrackersRefresh => Response::Queued {
+                ok: true,
+                queued: true,
+            },
+            Request::WorkspaceRead { path } => match self.files.get(&path) {
+                Some(text) => Response::Read {
+                    ok: true,
+                    bytes: text.len(),
+                    data_b64: STANDARD.encode(text),
+                },
+                None => Response::error("file unavailable"),
+            },
+            Request::WorkspaceWrite { path, text } => {
+                let response = write_file(&mut self.files, path, text, self.committed_bytes, quota);
+                self.dirty |= response.is_ok();
+                response
+            }
+        }
+    }
+
+    fn commit(
+        &self,
+        dir: &Dir,
+        broker: &Broker,
+        result: &mut RunResult,
+        authorized: impl FnOnce(&Grant) -> bool,
+    ) -> Result<(), Denied> {
+        stage(dir, &self.files)?;
+        // Keep revocation and the final rename ordered by the same lock.
+        let state = broker.0.lock().unwrap();
+        if !authorized(&state.0) {
+            let _ = dir.unlink(STAGING);
+            return Err(authority_expired());
+        }
+        if dir
+            .rename(STAGING, SNAPSHOT)
+            .and_then(|_| dir.sync())
+            .is_err()
+        {
+            result.status = Status::EffectUnknown;
+            result.effect_outcome_unknown = true;
+            result.tracker_refresh_requested = false;
+            result.value = None;
+            result.error = Some("workspace commit could not be confirmed".into());
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn activate(
     config: &Config,
@@ -202,31 +315,20 @@ pub(crate) fn activate(
         let context = pending.grant_context(loader.grant());
         let expired = || interrupted() || terminal.as_ref().is_some_and(MobileOptions::cancelled);
         let cancelled = || expired() || !broker.0.lock().unwrap().0.enabled;
-        let lost = || Denied::Cancelled("mobile execution authority expired".into());
         let policy = |grant: &Grant| grant.enabled && context.matches(grant) && !expired();
         let limits = {
             let state = broker.0.lock().unwrap();
             if !policy(&state.0) {
-                return Err(lost());
+                return Err(authority_expired());
             }
             state.1.clone()
         };
-        let (prepared, mut files) = if let Some(session) = &terminal {
-            session.check(&pending)?;
-            (evx_mobile::prepare_terminal(pending.entry_bytes(), &limits)?, Files::new())
-        } else {
-            if context.capabilities.iter().any(|cap| cap.is_interactive()) {
-                return Err(Denied::new("interactive EVX requires a foreground terminal"));
-            }
-            (evx_mobile::prepare(pending.entry_bytes(), &limits)?, load(&config.dir)?)
-        };
-        // The existing snapshot stays on disk until rename. The quota
-        // includes both it and the final staged set of guest bytes.
-        let committed_bytes = bytes(&files);
+        let (prepared, mut workspace) =
+            prepare_guest(&pending, terminal.as_ref(), &limits, &config.dir)?;
         let admitted = {
             let state = broker.0.lock().unwrap();
             if !policy(&state.0) {
-                return Err(lost());
+                return Err(authority_expired());
             }
             let admitted = loader.admit(pending).map_err(denied)?;
             persist(loader.checkpoint()).map_err(denied)?;
@@ -245,10 +347,9 @@ pub(crate) fn activate(
             artifact_format: admitted.artifact_format().name(),
             engine: "mobile-wasmi-v1",
         });
-        let mut dirty = false;
         let mut result = prepared.run(cancelled, |request| {
             if !policy(&broker.0.lock().unwrap().0) {
-                return Err(lost());
+                return Err(authority_expired());
             }
             if !context.capabilities.contains(&request.capability()) {
                 return Ok(Response::error("capability denied"));
@@ -258,63 +359,16 @@ pub(crate) fn activate(
                 // Never hold the grant lock while polling a session.
                 let reply = session.exchange(request, bound, &admitted, &limits)?;
                 if !policy(&broker.0.lock().unwrap().0) {
-                    return Err(lost());
+                    return Err(authority_expired());
                 }
                 return Ok(reply);
             }
-            Ok(match request {
-                Request::TerminalIo { .. } | Request::SessionBinary { .. } | Request::ProgramRead { .. } | Request::TerminalStorage { .. }
-                | Request::NetworkPing { .. } | Request::NetworkTcp(_) | Request::NetworkUdp(_)
-                | Request::NetworkHttp { .. } | Request::EpixConnect(_) =>
-                    Response::error("interactive EVX requires a foreground terminal"),
-                Request::GameScoreGet => Response::Score {
-                    ok: true,
-                    score: 42,
-                },
-                Request::TrackersRefresh => Response::Queued {
-                    ok: true,
-                    queued: true,
-                },
-                Request::WorkspaceRead { path } => match files.get(&path) {
-                    Some(text) => Response::Read {
-                        ok: true,
-                        bytes: text.len(),
-                        data_b64: STANDARD.encode(text),
-                    },
-                    None => Response::error("file unavailable"),
-                },
-                Request::WorkspaceWrite { path, text } => {
-                    let response = write_file(
-                        &mut files,
-                        path,
-                        text,
-                        committed_bytes,
-                        limits.storage_bytes,
-                    );
-                    dirty |= response.is_ok();
-                    response
-                }
-            })
+            Ok(workspace.respond(request, limits.storage_bytes))
         });
-        if dirty && result.status == Status::Ok {
-            stage(&config.dir, &files)?;
-            let state = broker.0.lock().unwrap();
-            if !policy(&state.0) || started.elapsed().as_secs_f64() >= limits.wall_seconds {
-                let _ = config.dir.unlink(STAGING);
-                return Err(lost());
-            }
-            if config
-                .dir
-                .rename(STAGING, SNAPSHOT)
-                .and_then(|_| config.dir.sync())
-                .is_err()
-            {
-                result.status = Status::EffectUnknown;
-                result.effect_outcome_unknown = true;
-                result.tracker_refresh_requested = false;
-                result.value = None;
-                result.error = Some("workspace commit could not be confirmed".into());
-            }
+        if workspace.dirty && result.status == Status::Ok {
+            workspace.commit(&config.dir, broker, &mut result, |grant| {
+                policy(grant) && started.elapsed().as_secs_f64() < limits.wall_seconds
+            })?;
         }
         Ok(result)
     })()
