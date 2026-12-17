@@ -4472,6 +4472,8 @@ pub struct AppState {
     /// Network-stats chart database (feeds the dashboard's Stats page). A
     /// background collector snapshots node metrics into it.
     chart: Arc<crate::chart::ChartDb>,
+    /// Serialize snapshots so overlapping collectors apply counter deltas in order.
+    chart_collection: Arc<tokio::sync::Mutex<()>>,
     /// The optional-files size cap (`optionalLimitStats`/`optionalLimitSet`).
     /// Either a percentage of free disk (e.g. `"10%"`) or a GB number
     /// (e.g. `"5"`). Persisted so it survives restarts.
@@ -6222,6 +6224,7 @@ impl AppState {
             grants: RwLock::new(persist.grants),
             grants_path: persist.grants_path,
             chart: Arc::new(persist.chart),
+            chart_collection: Arc::new(tokio::sync::Mutex::new(())),
             optional_limit: RwLock::new(persist.optional_limit),
             optional_limit_path: persist.optional_limit_path,
             geoip: RwLock::new(None),
@@ -21231,7 +21234,8 @@ impl AppState {
     /// Enforce chart-db retention (drop old datapoints, reclaim space). Called
     /// periodically by the runtime so `chart.db` does not grow without bound.
     pub async fn archive_chart(&self) {
-        self.chart.archive(now_secs());
+        let chart = self.chart.clone();
+        let _ = tokio::task::spawn_blocking(move || chart.archive(now_secs())).await;
     }
 
     /// Snapshot current node metrics into the chart db: one global datapoint
@@ -21239,6 +21243,7 @@ impl AppState {
     /// runtime so the dashboard's Stats page has data to draw.
     pub async fn collect_chart(&self) {
         use crate::chart::Metric;
+        let collection = self.chart_collection.clone().lock_owned().await;
         let now = now_secs();
         let optional_limit = self.optional_limit_bytes().await;
         let conns = self.connection_stats().await;
@@ -21253,7 +21258,17 @@ impl AppState {
         let mut unique_peers = std::collections::HashSet::new();
         let mut onion_peers = std::collections::HashSet::new();
         let mut content = std::collections::HashSet::new();
+        let mut per_xite = Vec::with_capacity(xites.len());
         for (addr, x) in xites.iter() {
+            let metrics = [
+                Metric::now("site_size", x.settings.size as f64),
+                Metric::now("site_size_optional", x.settings.size_optional as f64),
+                Metric::now("site_optional_downloaded", x.settings.optional_downloaded as f64),
+                Metric::now("site_peer", x.peers.len() as f64),
+                Metric::change("site_bytes_recv", x.bytes_recv as f64),
+                Metric::change("site_bytes_sent", x.bytes_sent as f64),
+            ];
+            per_xite.push((addr.clone(), metrics));
             size += x.settings.size;
             size_optional += x.settings.size_optional;
             optional_used += x.settings.optional_downloaded;
@@ -21274,6 +21289,9 @@ impl AppState {
             }
         }
 
+        // SQLite can stall for minutes on a slow disk at login. A queued
+        // writer behind this read guard would block even the watchdog (#817).
+        drop(xites);
         let global = [
             Metric::now("peer", unique_peers.len() as f64),
             Metric::now("peer_onion", onion_peers.len() as f64),
@@ -21295,22 +21313,17 @@ impl AppState {
             Metric::change("request_num_sent", req_sent as f64),
             Metric::change("request_num_recv", req_recv as f64),
         ];
-        self.chart.record(now, None, &global);
-
-        for (addr, x) in xites.iter() {
-            let Some(xite_id) = self.chart.xite_id(addr) else { continue;
-            };
-            let xite = [
-                Metric::now("site_size", x.settings.size as f64),
-                Metric::now("site_size_optional", x.settings.size_optional as f64),
-                Metric::now("site_optional_downloaded", x.settings.optional_downloaded as f64,
-                ),
-                Metric::now("site_peer", x.peers.len() as f64),
-                Metric::change("site_bytes_recv", x.bytes_recv as f64),
-                Metric::change("site_bytes_sent", x.bytes_sent as f64),
-            ];
-            self.chart.record(now, Some(xite_id), &xite);
-        }
+        let chart = self.chart.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _collection = collection;
+            chart.record(now, None, &global);
+            for (addr, metrics) in per_xite {
+                if let Some(id) = chart.xite_id(&addr) {
+                    chart.record(now, Some(id), &metrics);
+                }
+            }
+        })
+        .await;
     }
 
     /// The `merged_type` a xite's content.json declares, if any (the mark of a
@@ -38235,6 +38248,29 @@ mod tests {
             vec![onion.to_string()],
             "the grace holds: no eviction minutes after the first real try"
         );
+    }
+
+    #[tokio::test]
+    async fn chart_writes_leave_xites_available() {
+        let state = AppState::new("test");
+        let dir = tempdir().unwrap();
+        state.add_xite("1SizeXite", XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+
+        // Probe inside SQLite so the test covers both global and per-xite
+        // inserts without depending on disk speed or watchdog timing.
+        let weak = Arc::downgrade(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.chart.observe_writes(move || {
+            let state = weak.upgrade().unwrap();
+            let _ = tx.send(state.xites.try_write().is_ok());
+        });
+        state.collect_chart().await;
+        let writes: Vec<_> = rx.try_iter().collect();
+        assert!(!writes.is_empty());
+        assert!(writes.into_iter().all(|available| available), "chart I/O blocked a xites writer");
     }
 
     #[tokio::test]

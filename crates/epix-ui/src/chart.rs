@@ -73,6 +73,14 @@ impl ChartDb {
         })
     }
 
+    // In-memory charts have a single pooled connection, so the hook sees every write.
+    #[cfg(test)]
+    pub(crate) fn observe_writes(&self, mut callback: impl FnMut() + Send + 'static) {
+        self.db.conn().unwrap().update_hook(Some(
+            move |_, _: &str, _: &str, _| callback(),
+        ));
+    }
+
     /// The id of a metric name, inserting it on first use.
     fn type_id(&self, name: &str) -> Option<i64> {
         if let Some(id) = self.types.lock().unwrap().get(name) {
