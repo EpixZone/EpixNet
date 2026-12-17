@@ -178,6 +178,49 @@ async function sourceChecks(browser) {
   await page.close();
 }
 
+async function mobileTerminalChecks(page) {
+  const enable = page.getByRole("button",{name:"Review and enable EVX"});
+  const consent = page.locator(".evx-console-site .evx-session-consent");
+  await page.evaluate(limits=>{
+    const data = fixture.data;
+    data.grant = null;
+    data.host = {mobile_interpreter:true, ceiling:limits};
+    data.requested = {programs:[]};
+    data.declaration = {jobs:{}, programs:{
+      shell:{capabilities:["terminal.io","network.http"],destinations:{"network.http":["*"]},
+        usable:true,allow_run_once:true,limits,effective_limits:limits}
+    }};
+    fixture.view.show();
+  }, limits);
+  assert.equal(await enable.count(),0);
+  assert.match(await consent.innerText(), /Guest network access is blocked/);
+  assert.match(await consent.innerText(), /Allow once/);
+  assert.doesNotMatch(await consent.innerText(), /Wildcard network access/);
+
+  // Only the ordinary sibling can be enabled and use the saved limits.
+  await page.evaluate(limits=>{
+    const data = fixture.data;
+    data.declaration.programs.calc = {usable:true,allow_run_once:true,capabilities:[],limits,effective_limits:limits};
+    data.requested.programs = ["calc"];
+    fixture.view.show();
+  }, limits);
+  await enable.click();
+  assert.deepEqual(await page.evaluate(()=>fixture.consent),{cmd:"evxRequest",params:{}});
+  await page.evaluate(limits=>{
+    fixture.data.grant = {enabled:true,allow_run_once:true,covers_declaration:true,limits};
+    fixture.view.show();
+  }, limits);
+  const grantCell = id => page.locator('[data-evx-detail="'+id+'"] tbody tr').first().locator("td").last();
+  assert.equal(await grantCell("shell").textContent(), "Not applicable");
+  assert.equal(await grantCell("calc").textContent(), "4 MiB");
+  await page.evaluate(()=>{
+    delete fixture.data.declaration.programs.shell;
+    fixture.data.grant = null;
+    fixture.view.show();
+  });
+  assert.equal(await enable.count(),1);
+}
+
 async function main() {
   const browser = await chromium.launch({headless:true, ...(process.env.EPIX_CHROMIUM ? {executablePath:process.env.EPIX_CHROMIUM} : {})});
   try {
@@ -424,6 +467,7 @@ async function main() {
       await page.locator("dialog.evx-approval").waitFor({state:"detached"});
       assert.equal(await page.evaluate(()=>fixture.answer),choice);
     }
+    await mobileTerminalChecks(page);
     await page.evaluate(()=>{fixture.uiState="absent";fixture.view.show();});
     assert.match(await page.locator("main").innerText(),/no EVX declaration/);
     assert.equal(await page.getByRole("button",{name:"Review and enable EVX"}).count(),0);

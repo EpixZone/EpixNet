@@ -208,3 +208,145 @@ fn enforces_stack_depth_and_charges_large_translations() {
         .run(|| false, unused);
     assert_eq!(too_little.error.as_deref(), Some("fuel exhausted"));
 }
+
+fn terminal_module(calls: usize) -> Vec<u8> {
+    let request = r#"{"op":"terminal.io","output":"","wait_ms":100}"#;
+    let call = format!(
+        "i32.const 0 i32.const {} i32.const 128 i32.const 4096 call $call drop ",
+        request.len()
+    );
+    wat::parse_str(format!(
+        r#"(module
+            (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) {request:?})
+            (func (export "run") (result i32) {} i32.const 0))"#,
+        call.repeat(calls)
+    ))
+    .unwrap()
+}
+
+#[test]
+fn terminal_profile_admits_large_entry_and_ram_only_within_its_own_ceiling() {
+    let large = Limits {
+        memory_bytes: 128 << 20,
+        fuel: 1_000_000_000_000,
+        host_calls: 16_384,
+        wall_seconds: 600.0,
+        process_cpu_seconds: 120.0,
+        process_rss_bytes: 1 << 30,
+        host_call_seconds: 15.0,
+        storage_bytes: 4096,
+    };
+    // The Linux guest uses a >10 KiB function and grows memory by 32 MiB.
+    let body = compile(&format!(
+        "{} i32.const 512 memory.grow",
+        "nop ".repeat(10_654)
+    ));
+    assert!(prepare(&body, &large).is_err());
+    let result = prepare_terminal(&body, &large)
+        .unwrap()
+        .run(|| false, unused);
+    assert_eq!(result.value, Some(1), "{result:?}");
+    assert_eq!(result.memory_bytes, 513 * 65_536);
+    assert_eq!(result.effective_limits, Some(TERMINAL_CEILING));
+    assert!(result.fuel_used > SLICE);
+    let over = prepare_terminal(&compile("i32.const 1024 memory.grow"), &large)
+        .unwrap()
+        .run(|| false, unused);
+    assert_eq!(over.value, Some(-1));
+    let oversized = compile(&format!("{} i32.const 0", "nop ".repeat(16_384)));
+    assert!(prepare_terminal(&oversized, &large).is_err());
+    assert!(prepare_terminal(b"(module)", &large).is_err());
+}
+
+#[test]
+fn terminal_charges_each_call_without_retaining_input_or_allowing_job_effects() {
+    let limits = Limits {
+        host_calls: 65,
+        ..TERMINAL_CEILING
+    };
+    let terminal = prepare_terminal(&terminal_module(66), &limits).unwrap();
+    let result = terminal.run(
+        || false,
+        |request| {
+            assert!(matches!(request, Request::TerminalIo { .. }));
+            Ok(Response::Terminal {
+                ok: true,
+                input: "4142".into(),
+            })
+        },
+    );
+    assert_eq!(result.error.as_deref(), Some("host call budget exhausted"));
+    assert_eq!(result.broker_calls, 65);
+    assert!(result.responses.is_empty());
+    let job = prepare_terminal(&compile(ASK), &limits)
+        .unwrap()
+        .run(|| false, unused);
+    assert_eq!(job.broker_calls, 1);
+    assert!(!job.tracker_refresh_requested);
+}
+
+#[test]
+fn terminal_idle_waits_consume_wall_and_call_time_but_not_guest_cpu() {
+    let mut limits = Limits {
+        process_cpu_seconds: 0.05,
+        ..TERMINAL_CEILING
+    };
+    let request = terminal_module(1);
+    let run = |limits: &Limits| {
+        prepare_terminal(&request, limits).unwrap().run(
+            || false,
+            |_| {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(Response::Terminal {
+                    ok: true,
+                    input: String::new(),
+                })
+            },
+        )
+    };
+    assert_eq!(run(&limits).status, Status::Ok);
+    limits.host_call_seconds = 0.05;
+    assert_eq!(run(&limits).status, Status::Timeout);
+    limits.host_call_seconds = 0.1;
+    limits.wall_seconds = 0.1;
+    assert_eq!(run(&limits).status, Status::Timeout);
+}
+
+#[test]
+fn terminal_revocation_interrupts_compute_and_pending_input() {
+    let polls = Cell::new(0);
+    let compute = prepare_terminal(&compile(SPIN), &TERMINAL_CEILING)
+        .unwrap()
+        .run(
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() >= 2
+            },
+            unused,
+        );
+    assert_eq!(
+        compute.host_cancellation,
+        Some(HostCancellation::AuthorityChanged)
+    );
+    assert!(compute.fuel_used > 0 && compute.fuel_used <= 2 * SLICE);
+    let stopped = Cell::new(false);
+    let input = prepare_terminal(&terminal_module(2), &TERMINAL_CEILING)
+        .unwrap()
+        .run(
+            || stopped.get(),
+            |_| {
+                stopped.set(true);
+                Ok(Response::Terminal {
+                    ok: true,
+                    input: String::new(),
+                })
+            },
+        );
+    assert_eq!(
+        input.host_cancellation,
+        Some(HostCancellation::AuthorityChanged)
+    );
+    assert_eq!(input.broker_calls, 1);
+}

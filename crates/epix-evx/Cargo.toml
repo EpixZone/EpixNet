@@ -29,6 +29,7 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net", "io-util"] }
 sha2 = "0.10"
 hex = "0.4"
+getrandom = "0.4"
 base64 = "0.22"
 # An in-memory node (no data root) keeps its EVX state in a throwaway
 # directory that lives as long as the service; nothing is persisted for it.
@@ -38,7 +39,6 @@ tempfile = "3"
 evx-mobile = { path = "../evx-mobile" }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
-getrandom = "0.4"
 socket2 = "0.6"
 evx-host = { path = "../evx-host" }
 evx-supervisor = { path = "../evx-supervisor" }

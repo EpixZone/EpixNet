@@ -2,7 +2,7 @@
 //!
 //! A declaration *requests* limits and the wrapper may *propose* them; what a
 //! grant stores and a broker enforces is the host's own ceiling applied on
-//! top. Ordinary programs use [`HOST_CEILING`]. Interactive desktop terminals
+//! top. Ordinary programs use [`HOST_CEILING`]. Interactive terminals
 //! have a separate ceiling for the lifetime of one foreground session.
 //! Within the ceiling the publisher's request is honoured as asked,
 //! because a program tuned for a 2 MiB heap does not become safer by being
@@ -31,6 +31,16 @@ const TERMINAL_CEILING: Limits = Limits {
 };
 
 pub(crate) fn ceiling(caps: &BTreeSet<Capability>) -> Limits {
+    // Only a foreground text terminal without workspace or job helpers
+    // may use the larger interpreter budget. Ordinary grants keep their cap.
+    #[cfg(mobile_evx)]
+    if caps.contains(&Capability::TerminalIo)
+        && !caps.contains(&Capability::SessionBinary)
+        && !caps.contains(&Capability::TerminalStorage)
+        && caps.iter().all(|cap| cap.is_interactive())
+    {
+        return evx_mobile::TERMINAL_CEILING;
+    }
     #[cfg(not(mobile_evx))]
     if caps.iter().any(|cap| cap.is_channel()) && caps.iter().all(|cap| cap.is_interactive()) {
         let mut limit = TERMINAL_CEILING;

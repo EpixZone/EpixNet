@@ -4,7 +4,7 @@
 //! guest code. The host persists admission before consuming [`Prepared`].
 //! Only `evx.call` can suspend for a typed broker operation. The host owns
 //! consent, effect publication and durable state. Its callbacks must be bounded
-//! and nonblocking. No guest callbacks, timers or engine state survive a run.
+//! by the call deadline. No guest callbacks, timers or engine state survive a run.
 //!
 //! These are guest resource limits. They cannot contain a native engine failure
 //! or measure per-process RSS or CPU time.
@@ -29,9 +29,28 @@ pub const MAX_MEMORY: u64 = 4 * 1024 * 1024;
 pub const MAX_FUEL: u64 = 10_000_000;
 /// Maximum calls, including malformed requests.
 pub const MAX_CALLS: u32 = 64;
+/// Foreground-only guest budget. RSS is a policy estimate because Wasmi
+/// executes in the shared app process.
+pub const TERMINAL_CEILING: Limits = Limits {
+    memory_bytes: 64 * 1024 * 1024,
+    fuel: 300_000_000_000,
+    host_calls: 16_384,
+    storage_bytes: 0,
+    wall_seconds: 300.0,
+    host_call_seconds: 5.0,
+    process_cpu_seconds: 60.0,
+    process_rss_bytes: 512 * 1024 * 1024,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Ordinary,
+    Terminal,
+}
+
 // Bound between cancellation checks for a tight guest loop. The first
-// slice must cover lazy translation of the largest entry function (8 KiB,
-// seven fuel per byte), which happens before the call can be resumed.
+// slice must cover lazy translation of the largest entry function at seven
+// fuel per byte. Terminals get twice the initial slice for a 16 KiB body.
 const SLICE: u64 = 65_536;
 
 struct State {
@@ -47,6 +66,7 @@ pub struct Prepared {
     limits: Limits,
     started: Instant,
     deadline: Instant,
+    profile: Profile,
 }
 
 fn suspend(
@@ -65,27 +85,45 @@ fn suspend(
 /// Verify the EVX ABI and instantiate a fresh interpreter. This never accepts
 /// text, native code or a serialized engine artifact.
 pub fn prepare(module: &[u8], limits: &Limits) -> Result<Prepared, Denied> {
+    prepare_for(module, limits, Profile::Ordinary)
+}
+
+/// Prepare a separately approved foreground terminal. The host must revoke
+/// execution on loss of foreground authority and bound every broker wait.
+pub fn prepare_terminal(module: &[u8], limits: &Limits) -> Result<Prepared, Denied> {
+    prepare_for(module, limits, Profile::Terminal)
+}
+
+fn prepare_for(module: &[u8], limits: &Limits, profile: Profile) -> Result<Prepared, Denied> {
     let started = Instant::now();
     limits.validate()?;
     if module.len() > MAX_BINARY {
         return Err(Denied::new("mobile Wasm binary limit"));
     }
-    let mut limits = limits.clone();
-    limits.memory_bytes = limits.memory_bytes.min(MAX_MEMORY);
-    limits.fuel = limits.fuel.min(MAX_FUEL);
-    limits.host_calls = limits.host_calls.min(MAX_CALLS);
-    limits.wall_seconds = limits.wall_seconds.min(30.0);
-    limits.host_call_seconds = limits.host_call_seconds.min(limits.wall_seconds);
-    // A single-threaded guest also stops at the CPU budget measured as wall
-    // time. The host remains responsible for any separate process accounting.
-    let deadline =
-        started + Duration::from_secs_f64(limits.wall_seconds.min(limits.process_cpu_seconds));
+    let (limits, wall, body_bytes) = match profile {
+        Profile::Ordinary => {
+            let mut limits = limits.clone();
+            limits.memory_bytes = limits.memory_bytes.min(MAX_MEMORY);
+            limits.fuel = limits.fuel.min(MAX_FUEL);
+            limits.host_calls = limits.host_calls.min(MAX_CALLS);
+            limits.wall_seconds = limits.wall_seconds.min(30.0);
+            limits.host_call_seconds = limits.host_call_seconds.min(limits.wall_seconds);
+            let wall = limits.wall_seconds.min(limits.process_cpu_seconds);
+            (limits, wall, 8192)
+        }
+        Profile::Terminal => {
+            let limits = limits.restricted_to(&TERMINAL_CEILING);
+            let wall = limits.wall_seconds;
+            (limits, wall, 16_384)
+        }
+    };
+    let deadline = started + Duration::from_secs_f64(wall);
     let caps = Caps {
         max_functions: 512,
         max_params: 32,
         max_locals_per_function: 256,
         max_total_locals: 4096,
-        max_body_bytes: 8192,
+        max_body_bytes: body_bytes,
         max_weighted_complexity: 100_000,
         max_table_elements: 256,
         max_data_segments: 128,
@@ -148,6 +186,7 @@ pub fn prepare(module: &[u8], limits: &Limits) -> Result<Prepared, Denied> {
         limits,
         started,
         deadline,
+        profile,
     })
 }
 
@@ -169,8 +208,8 @@ impl From<wasmi::Error> for Stop {
 
 impl Prepared {
     /// Execute once. Check cancellation around every broker request, before
-    /// every fuel refill and on completion. A request can only queue a tracker
-    /// refresh. The host must still recheck authority before any network I/O.
+    /// every fuel refill and on completion. The host must still recheck
+    /// authority before any network I/O or other external effect.
     pub fn run(
         mut self,
         cancelled: impl Fn() -> bool,
@@ -178,27 +217,41 @@ impl Prepared {
     ) -> RunResult {
         let mut report = RunResult::denied("execution cancelled");
         let mut unissued = self.limits.fuel;
-        let check = || {
+        let terminal = self.profile == Profile::Terminal;
+        let mut host_time = Duration::ZERO;
+        let check = |host_time: Duration| {
             if cancelled() {
                 return Err(Stop::Denied(Denied::Cancelled(
                     "mobile execution cancelled".into(),
                 )));
             }
-            if Instant::now() >= self.deadline {
+            // Active elapsed time bounds the single-threaded interpreter.
+            // Waiting for user input still consumes the overall wall budget.
+            let now = Instant::now();
+            if now >= self.deadline
+                || (terminal
+                    && now
+                        .duration_since(self.started)
+                        .saturating_sub(host_time)
+                        .as_secs_f64()
+                        >= self.limits.process_cpu_seconds)
+            {
                 return Err(Stop::Timeout);
             }
             Ok(())
         };
         let mut queued = false;
         let outcome = (|| {
-            check()?;
-            let initial = unissued.min(SLICE);
+            check(host_time)?;
+            // A terminal may have a 16 KiB entry function. Charge its lazy
+            // translation before resuming at the usual cancellation cadence.
+            let initial = unissued.min(if terminal { 2 * SLICE } else { SLICE });
             self.store.set_fuel(initial)?;
             unissued -= initial;
             report.worker_started = true;
             let mut step = self.entry.call_resumable(&mut self.store, ())?;
             loop {
-                check()?;
+                check(host_time)?;
                 step = match step {
                     TypedResumableCall::Finished(value) => return Ok(value),
                     TypedResumableCall::OutOfFuel(paused) => {
@@ -218,14 +271,21 @@ impl Prepared {
                         }
                         report.broker_calls += 1;
                         let start = Instant::now();
+                        let mut timed_broker = |request| {
+                            let before = Instant::now();
+                            let result = broker(request);
+                            host_time += before.elapsed();
+                            result
+                        };
                         let len = dispatch(
                             &mut self.store,
                             self.memory,
-                            &mut broker,
+                            &mut timed_broker,
                             &mut report,
                             &mut queued,
+                            self.profile,
                         )?;
-                        check()?;
+                        check(host_time)?;
                         if start.elapsed().as_secs_f64() >= self.limits.host_call_seconds {
                             return Err(Stop::Timeout);
                         }
@@ -273,6 +333,7 @@ fn dispatch(
     broker: &mut impl FnMut(Request) -> Result<Response, Denied>,
     report: &mut RunResult,
     queued: &mut bool,
+    profile: Profile,
 ) -> Result<i32, Stop> {
     let [rp, rl, op, oc] = store
         .data_mut()
@@ -291,6 +352,9 @@ fn dispatch(
     }
     // Typed decoding owns all data before the reply can overlap its input.
     let response = match Request::decode(&bytes[rp as usize..rp as usize + rl as usize]) {
+        Ok(request) if profile == Profile::Terminal && !request.capability().is_interactive() => {
+            Response::error("not an interactive capability")
+        }
         Ok(request) => {
             let refresh = request == Request::TrackersRefresh;
             let response = broker(request).map_err(Stop::Denied)?;
@@ -311,7 +375,10 @@ fn dispatch(
     if encoded.len() > MAX_RESPONSE {
         return Ok(-2);
     }
-    report.responses.push(response);
+    // Do not retain terminal input or copies of image and network payloads.
+    if profile == Profile::Ordinary {
+        report.responses.push(response);
+    }
     memory
         .write(store, op as usize, &encoded)
         .map_err(|_| Stop::Fault("invalid reply buffer"))?;

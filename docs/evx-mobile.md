@@ -36,7 +36,12 @@ execution for a typed request. The guest has no direct network, filesystem
 or native API access. The app loads no publisher-supplied engine artifacts
 and uses neither WASI nor a JIT.
 
-| Resource | Mobile ceiling |
+For a [temporary text terminal](evx-terminal.md#running-a-temporary-terminal-on-a-phone)
+such as `linux.epix`, start the session from the xite and choose **Allow once**.
+A separate budget applies to this foreground interpreter session. Guest
+network requests are blocked and the app stops the session on backgrounding.
+
+| Resource | Ordinary mobile program ceiling |
 | --- | --- |
 | Wasm binary | 64 KiB |
 | Linear memory | 4 MiB |
@@ -48,8 +53,8 @@ and uses neither WASI nor a JIT.
 | Workspace per xite | 128 text entries of 2 KiB each, 256 KiB total |
 
 The effective grant can set lower limits. The interpreter checks cancellation
-at fuel refills and broker calls. It also treats the CPU allowance as a wall
-time limit. Guest limits do not cap the whole app's memory or measure CPU
+at fuel refills and broker calls. For ordinary programs it treats the CPU allowance
+as a wall time limit. Guest limits do not cap the whole app's memory or measure CPU
 and resident memory separately for each program. The desktop worker runs
 in a separate process. The [mobile isolation experiments](evx-mobile-isolation.md)
 and [Android isolated service](evx-android.md) remain separate from the apps.

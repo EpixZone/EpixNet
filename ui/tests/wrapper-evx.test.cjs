@@ -92,6 +92,7 @@ function wrapper(windowOverrides, results) {
     ${method("evxSessionConsent")}
     ${method("evxTerminalResources")}
     ${method("evxTerminalPrompt")}
+    ${method("evxMobileTerminalPrompt")}
     ${method("evxSessionHtml")}
     ${method("evxTrackerConsent")}
     ${method("evxTrackerFeedHtml")}
@@ -767,6 +768,7 @@ function dialogWrapper(results) {
     ${method("evxSessionConsent")}
     ${method("evxTerminalResources")}
     ${method("evxTerminalPrompt")}
+    ${method("evxMobileTerminalPrompt")}
     ${method("evxSessionHtml")}
     ${method("evxTrackerConsent")}
     ${method("evxTrackerFeedHtml")}
@@ -1122,6 +1124,74 @@ function terminalPayload() {
     jobs: {}, unsupported: []
   });
 }
+
+test("mobile terminals grant only one temporary offline session for the selected program", () => {
+  const payload = terminalPayload();
+  payload.host = {mobile_interpreter:true, terminal_options:false, terminal_resources:false};
+  payload.programs.lookup.effective_limits = {...payload.effective.limits, wall_seconds:240};
+  payload.effective.limits = null;
+  payload.programs.lookup.dependencies[0].path = "evx/<table>.bin";
+  payload.requested.programs = [];
+  payload.programs.persist = {usable:false, capabilities:["terminal.io", "terminal.storage"]};
+  payload.unsupported = ["programs.persist"];
+  payload.grant = {enabled:true, expired:false, allow_run_once:true, covers_declaration:true,
+    limits:{...payload.effective.limits, storage_bytes:0}};
+  for (const choice of ["once", "deny", "enable"]) {
+    const {instance, dialogs, commands, replies} = wrapper({}, {
+      evxInspect: () => payload,
+      evxRunOnce: () => ({terminal:"mobile", wall_seconds:240}),
+    });
+    instance.handleMessage({cmd:"evxRequest", params:{program:"lookup", boot_intent:true}, id:41});
+    const dialog = dialogs[0];
+    assert.deepEqual(captions(dialog), ["Allow once", "Deny"]);
+    assert.match(dialog.body, /240 seconds/);
+    assert.match(dialog.body, /Leaving EpixNet stops/);
+    assert.match(dialog.body, /Guest network access is blocked/);
+    assert.match(dialog.body, /read and send terminal text/);
+    assert.match(dialog.body, /evx\/&lt;table&gt;.bin/);
+    assert.doesNotMatch(dialog.body, /<table>|Wildcard network access|process memory|Enable/);
+    assert.ok(dialog.body.includes(DIGEST));
+    dialog.cb(choice);
+    if (choice === "once") {
+      assert.equal(commands[1].params.mode, "once");
+      assert.equal(commands[2].params.terminal_digest, DIGEST);
+      assert.equal(commands[2].params.token, "one-shot-token");
+      assert.equal(replies[0].result.terminal, "mobile");
+    } else {
+      assert.equal(commands.length, 1);
+    }
+  }
+});
+
+test("mobile terminal requests reject persistent, unlimited or unnamed sessions before consent", () => {
+  const payload = terminalPayload();
+  payload.host = {mobile_interpreter:true, terminal_options:false};
+  payload.requested.programs = [];
+  payload.programs.persist = {usable:false, capabilities:["terminal.io", "terminal.storage"]};
+  for (const params of [{}, {program:"persist"}, {program:"lookup", terminal_options:{unlimited_runtime:true}},
+    {program:"lookup", terminal_options:{persistent_storage:true}}]) {
+    const {instance, dialogs, commands, replies} = wrapper({}, {evxInspect: () => payload});
+    instance.handleMessage({cmd:"evxRequest", params, id:42});
+    assert.equal(commands.length, 1);
+    assert.equal(dialogs.length, 0);
+    assert.ok(replies[0].result.error);
+  }
+});
+
+test("a mobile terminal stays outside a sibling program's durable grant", () => {
+  const payload = inspectPayload();
+  payload.host = {mobile_interpreter:true};
+  payload.requested = {programs:["presence"], jobs:["refresh"]};
+  payload.programs.lookup = terminalPayload().programs.lookup;
+  const {instance, dialogs, commands} = wrapper({}, {evxInspect: () => payload});
+  instance.handleMessage({cmd:"evxRequest", params:{}, id:43});
+  assert.deepEqual(captions(dialogs[0]), ["Enable EVX for this xite", "Deny"]);
+  assert.match(dialogs[0].body, /excluded from Enable/);
+  assert.doesNotMatch(dialogs[0].body, /Wildcard network access/);
+  dialogs[0].cb("enable");
+  assert.deepEqual(plain(commands[1].params.shown.programs), payload.requested.programs);
+  assert.ok(!commands[1].params.shown.programs.includes("lookup"));
+});
 
 test("the inspected terminal needs a choice, keeps tokens in chrome and shows wildcard ping", () => {
   const payload = terminalPayload();

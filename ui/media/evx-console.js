@@ -551,8 +551,12 @@
       const absent = /no evx section/i.test(inspect.error || "");
       const available = !inspect.error;
       const tracker = wrapper.evxTrackerConsent(inspect);
+      const mobile = inspect.host && inspect.host.mobile_interpreter === true;
+      // Mobile terminals are approved per launch. Only the other programs
+      // listed in the inspected grant request can be enabled together.
+      const canEnable = !mobile || rows(inspect.requested && inspect.requested.programs).length > 0;
       const needsReview = on && (grant.covers_declaration === false || (tracker && tracker.review));
-      paint(summary.contents, [xite,inspect.error,inspect.integrity,inspect.declaration_digest,inspect.require_verified_source,tracker && tracker.canEnable,inspect.tracker_signer,inspect.tracker_feeds,inspect.tracker_feeds_error,grant,status.running,status.reasons,status.error,status.host], () => {
+      paint(summary.contents, [xite,inspect.error,inspect.integrity,inspect.declaration_digest,inspect.require_verified_source,canEnable,tracker && tracker.canEnable,inspect.tracker_signer,inspect.tracker_feeds,inspect.tracker_feeds_error,grant,status.running,status.reasons,status.error,status.host], () => {
         const addr = el("p", xite, "address");
         const lines = [addr];
         if (inspect.error) lines.push(el("p", absent ? "This xite has no EVX declaration." : inspect.error, absent ? "empty" : "error"));
@@ -587,7 +591,7 @@
             lines.push(label, el("p", "Each changed build must match before it can run. The xite can request a check and a match can resume jobs you already approved.", "detail"));
           }
           const actions = el("div", null, "actions");
-          if (verified && (!tracker || tracker.canEnable) && (!on || needsReview)) actions.append(consent(on ? "Review changes" : "Review and enable EVX", xite, "evxRequest"));
+          if (verified && canEnable && (!tracker || tracker.canEnable) && (!on || needsReview)) actions.append(consent(on ? "Review changes" : "Review and enable EVX", xite, "evxRequest"));
           if (on) actions.append(consent("Turn off EVX", xite, "evxRequestRevoke"));
           if (rows(status.jobs).some(job => /uncertain|recovery|interrupted|reconcil|quarant/.test(job.paused_reason || "")) || rows(status.runs).some(run => run.status === "effect_unknown")) {
             actions.append(consent("Recover workspace", xite, "evxRecoverWorkspace"));
@@ -601,7 +605,7 @@
       programs.node.hidden = !available; jobs.node.hidden = !available && !rows(status.jobs).length;
       quota.node.hidden = !available; history.node.hidden = !available && !rows(status.runs).length;
       if (available) {
-        paint(programs.contents, [xite, decl.programs, grant, status.host, inspect.integrity, tracker && tracker.ready, needsReview, required, binding], () => {
+        paint(programs.contents, [xite, decl.programs, grant, status.host, mobile, inspect.integrity, tracker && tracker.ready, needsReview, required, binding], () => {
           const entries = Object.entries(decl.programs || {});
           for (const id of reviews.keys()) if (!Object.hasOwn(decl.programs || {}, id)) reviews.delete(id);
           if (!entries.length) return [el("p", "No programs declared.", "empty")];
@@ -627,26 +631,30 @@
               article.append(review.node);
             }
             if (blocked(p)) article.append(el("p", "Verified source is required to run this program.", "detail"));
+            const session = wrapper.evxSessionConsent(p);
+            const onceOnly = mobile && session;
             if (p.limits) {
               const limits = el("details", null, "program-limits");
               limits.dataset.evxDetail = id;
               const label = el("summary", "Program limits");
               label.dataset.evxKey = "program-limits/" + id;
+              const noGrant = onceOnly ? "Not applicable" : "No active grant";
               limits.append(label, table(["Resource", "Signed request", "Allow-once token", "Enabled xite grant"],
                 fields.map(([key, resource, suffix, divisor]) => [
                   resource,
                   metric(p.limits, key, divisor, suffix),
                   p.allow_run_once ? metric(p.effective_limits, key, divisor, suffix) : "Not requested",
-                  on ? metric(grant.limits, key, divisor, suffix) : "No active grant"
+                  on && !onceOnly ? metric(grant.limits, key, divisor, suffix) : noGrant
                 ])));
-              limits.append(el("p", "An allow-once token uses the program request within the host ceiling. Runs and jobs under an enabled xite use its current grant.", "detail"));
+              const note = onceOnly ? "Each temporary terminal requires Allow once. The xite grant does not apply." :
+                "An allow-once token uses the program request within the host ceiling. Runs and jobs under an enabled xite use its current grant.";
+              limits.append(el("p", note, "detail"));
               article.append(limits);
             }
             const trackerProgram = rows(p.capabilities).includes("trackers.refresh");
-            const session = wrapper.evxSessionConsent(p);
             if (session) {
               const template = document.createElement("template");
-              template.innerHTML = wrapper.evxSessionHtml(session);
+              template.innerHTML = wrapper.evxSessionHtml(session, mobile);
               article.append(template.content);
               article.append(el("p", session.error || "Start an interactive session from the xite.", "detail"));
             } else if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {
