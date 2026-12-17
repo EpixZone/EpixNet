@@ -191,7 +191,9 @@ async fn run_generation<F: std::future::Future<Output = ()> + Unpin>(
                 let candidates = generation.bridge.candidates().await;
                 if candidates != previous {
                     previous = candidates;
-                    state.request_all_xite_updates().await;
+                    if !previous.is_empty() {
+                        state.request_nearby_updates().await;
+                    }
                 }
             }
         }

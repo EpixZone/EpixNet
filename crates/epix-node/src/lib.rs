@@ -3529,7 +3529,13 @@ impl epix_ui::ContentSyncer for OnDemand {
         if !xite.load_content().unwrap_or(false) || xite.includes().is_empty() {
             return (0, Vec::new());
         }
-        let mut peers = self.state.connectable_peers(address, 20).await;
+        let mut peers = self.state.nearby_profile_candidates(address).await;
+        for peer in self.state.connectable_peers(address, 20).await {
+            if !peers.contains(&peer) {
+                peers.push(peer);
+            }
+        }
+        peers.truncate(20);
         if peers.is_empty() {
             // A rarely-visited xite may have no warm peers yet: announce for
             // some, then fall back to the DHT. Use the full tracker set (shared

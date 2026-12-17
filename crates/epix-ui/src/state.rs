@@ -18835,6 +18835,9 @@ impl AppState {
             }
         }
         self.save_grants().await;
+        if permission == "LOCAL_PROFILE" && !self.nearby_profile_candidates(address).await.is_empty() {
+            self.request_xite_update(address).await;
+        }
         if permission.starts_with("Merger:") {
             self.rebuild_merger_dbs().await;
         }
@@ -21115,12 +21118,11 @@ impl AppState {
     /// that were buffered while nothing was bound, so the caller can flush them
     /// to this connection. Called once when a websocket binds to a xite.
     pub fn register_bound_conn(&self, address: &str, conn_id: u64) -> Vec<String> {
-        self.bound_conns
-            .lock()
-            .unwrap()
-            .entry(address.to_string())
-            .or_default()
-            .insert(conn_id);
+        let first_viewer = {
+            let mut bound = self.bound_conns.lock().unwrap();
+            let viewers = bound.entry(address.to_string()).or_default();
+            viewers.insert(conn_id) && viewers.len() == 1
+        };
         // A viewer just arrived: let the retry loop re-examine this xite on
         // its next tick instead of waiting out the backoff. The retention
         // prompt only fires with a viewer bound, so without this a xite
@@ -21133,6 +21135,9 @@ impl AppState {
             let state = self.owned_state();
             let address = address.to_string();
             runtime.spawn(async move {
+                if first_viewer && !state.nearby_profile_candidates(&address).await.is_empty() {
+                    state.request_xite_update(&address).await;
+                }
                 if state.has_on_demand().await {
                     state.request_xite_domain(&address).await;
                 }
@@ -22257,7 +22262,18 @@ impl AppState {
         since: u64,
     ) -> Option<Result<Option<Vec<(String, u64, u64)>>, String>> {
         let fetcher = self.edx_fetcher.read().await.clone()?;
-        Some(fetcher.list_signed(peer, address, since).await)
+        let generation = if matches!(peer, PeerAddr::Rns(_)) {
+            self.xite_membership_generation(address).await
+        } else {
+            None
+        };
+        let result = fetcher.list_signed(peer.clone(), address, since).await;
+        if let Some(generation) = generation {
+            if matches!(&result, Ok(Some(entries)) if !entries.is_empty()) {
+                self.note_nearby_profile_listing(address, generation, peer).await;
+            }
+        }
+        Some(result)
     }
 
     /// Peer exchange with one peer over EDX via the installed fetcher.

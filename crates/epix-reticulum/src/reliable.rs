@@ -1,5 +1,6 @@
 //! Bounded, acknowledged byte streams over the Reticulum Channel protocol.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -10,13 +11,16 @@ use std::time::Duration;
 use reticulum::channel::{Channel, Message, MessageStatus};
 use reticulum::destination::link::{Link, LinkId};
 use reticulum::error::RnsError;
+use reticulum::hash::Hash;
 use reticulum::transport::Transport;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::task::JoinHandle;
+use tokio::time::{timeout_at, Instant};
 
 const PAYLOAD: usize = 400;
 const QUEUE: usize = 4;
+const MAX_IN_FLIGHT: usize = 4;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -246,50 +250,119 @@ impl AsyncWrite for ReliableStream {
     }
 }
 
-async fn deliver(
-    channel: &Channel<StreamMessage>,
-    message: &StreamMessage,
-) -> Result<(), &'static str> {
-    let hash = channel
-        .send(message)
-        .await
-        .map_err(|_| "mesh channel cannot send")?;
-    let delivered = tokio::time::timeout(DELIVERY_TIMEOUT, async {
-        loop {
-            if matches!(
-                channel.message_status(&hash).await,
-                MessageStatus::Delivered
-            ) {
-                channel.forget_delivered(&hash).await;
-                return Ok(());
+struct Delivery {
+    sequence: u64,
+    hash: Hash,
+    deadline: Instant,
+    proof: Option<broadcast::Receiver<bool>>,
+}
+
+impl Delivery {
+    async fn send(
+        channel: &Channel<StreamMessage>,
+        write: WriteMessage,
+    ) -> Result<Self, &'static str> {
+        let hash = channel
+            .send(&write.message)
+            .await
+            .map_err(|_| "mesh channel cannot send")?;
+        Ok(Self {
+            sequence: write.sequence,
+            hash,
+            deadline: Instant::now() + DELIVERY_TIMEOUT,
+            proof: channel.watch_message_delivery(hash).await,
+        })
+    }
+
+    async fn wait(&mut self, channel: &Channel<StreamMessage>) -> Result<(), &'static str> {
+        if let Some(proof) = &mut self.proof {
+            loop {
+                tokio::select! {
+                    result = proof.recv() => match result {
+                        Ok(true) => return Ok(()),
+                        _ => break,
+                    },
+                    // Link closure cancels the channel but can leave its proof sender alive.
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if channel.is_closed().await { break; }
+                    }
+                }
             }
-            if channel.is_closed().await {
-                return Err("mesh channel closed before acknowledgment");
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    })
-    .await;
-    delivered.unwrap_or(Err("mesh delivery timed out"))
+        // A proof can arrive between send and subscription. Reticulum keeps
+        // that result under the original hash, including across retries.
+        if channel.message_status(&self.hash).await == MessageStatus::Delivered {
+            Ok(())
+        } else if channel.is_closed().await {
+            Err("mesh channel closed before acknowledgment")
+        } else {
+            Err("mesh delivery proof lost")
+        }
+    }
+}
+
+async fn write_messages(
+    channel: &Channel<StreamMessage>,
+    mut outgoing: mpsc::Receiver<WriteMessage>,
+    progress: &StdMutex<Progress>,
+) -> Result<(), &'static str> {
+    let mut pending = VecDeque::<Delivery>::with_capacity(MAX_IN_FLIGHT);
+    let mut finish = None;
+    loop {
+        let room = pending.len() < MAX_IN_FLIGHT && finish.is_none();
+        let write = if let Some(first) = pending.front_mut() {
+            // Only the head may advance flush. Later proofs stay buffered
+            // while a lost packet is retried, keeping the reorder span bounded.
+            tokio::select! {
+                biased;
+                result = timeout_at(first.deadline, first.wait(channel)) => {
+                    result.map_err(|_| "mesh delivery timed out")??;
+                    channel.forget_delivered(&first.hash).await;
+                    let mut progress = progress.lock().unwrap();
+                    progress.delivered = first.sequence;
+                    progress.wake();
+                    pending.pop_front();
+                    continue;
+                }
+                Some(write) = outgoing.recv(), if room && channel.is_ready().await => {
+                    if matches!(write.message, StreamMessage::Finish) {
+                        // A peer can close as soon as it receives the end marker.
+                        finish = Some(write);
+                        continue;
+                    }
+                    write
+                }
+            }
+        } else if let Some(write) = finish.take() {
+            write
+        } else if let Some(write) = outgoing.recv().await {
+            write
+        } else {
+            return Ok(());
+        };
+        // Never race send against a proof: cancellation mid-send could skip a
+        // channel sequence. Only a terminal delivery timeout can interrupt it.
+        let deadline = pending
+            .front()
+            .map_or_else(|| Instant::now() + DELIVERY_TIMEOUT, |first| first.deadline);
+        let sent = timeout_at(deadline, Delivery::send(channel, write))
+            .await
+            .map_err(|_| "mesh delivery timed out")??;
+        pending.push_back(sent);
+    }
 }
 
 fn spawn_writer(
     channel: Arc<Channel<StreamMessage>>,
-    mut outgoing: mpsc::Receiver<WriteMessage>,
+    outgoing: mpsc::Receiver<WriteMessage>,
     progress: Arc<StdMutex<Progress>>,
     transport: Arc<Mutex<Transport>>,
     link: Arc<Mutex<Link>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        while let Some(message) = outgoing.recv().await {
-            if let Err(error) = deliver(&channel, &message.message).await {
-                progress.lock().unwrap().fail(error);
-                close_link(&transport, &link).await;
-                return;
-            }
-            let mut progress = progress.lock().unwrap();
-            progress.delivered = message.sequence;
-            progress.wake();
+        if let Err(error) = write_messages(&channel, outgoing, &progress).await {
+            progress.lock().unwrap().fail(error);
+            close_link(&transport, &link).await;
         }
     })
 }

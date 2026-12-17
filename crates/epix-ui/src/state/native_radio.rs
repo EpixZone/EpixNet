@@ -211,6 +211,76 @@ impl AppState {
         bridge.open(kind).await
     }
 
+    /// A nearby peer can serve a chat before its first successful exchange
+    /// has populated the xite peer registry. Only probe for a viewed xite
+    /// with a local profile grant. Keep discovery separate from publishing.
+    pub async fn nearby_profile_candidates(&self, address: &str) -> Vec<PeerAddr> {
+        if !self.has_bound_conn(address)
+            || !self
+                .xite_permissions(address)
+                .await
+                .iter()
+                .any(|p| p == "LOCAL_PROFILE")
+        {
+            return Vec::new();
+        }
+        self.native_mesh_candidates(address)
+            .await
+            .into_iter()
+            .take(4)
+            .collect()
+    }
+
+    /// A successful nonempty ListSigned reply identifies a reachable peer
+    /// for this xite. Make it eligible for pushes. Its files must still pass
+    /// the normal signature checks before they are displayed.
+    pub(super) async fn note_nearby_profile_listing(
+        &self,
+        address: &str,
+        generation: u64,
+        peer: PeerAddr,
+    ) {
+        if !self
+            .nearby_profile_candidates(address)
+            .await
+            .contains(&peer)
+        {
+            return;
+        }
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        if self.xite_update_is_current(address, generation).await {
+            self.add_peers(address, [peer]).await;
+        }
+    }
+
+    /// A new radio peer should not force an open chat to wait for a sweep
+    /// of every installed xite. Periodic reconciliation still covers them.
+    pub async fn request_nearby_updates(&self) {
+        let active: Vec<_> = self
+            .xites
+            .read()
+            .await
+            .iter()
+            .filter(|(key, xite)| {
+                xite.settings.serving
+                    && self.has_bound_conn(key)
+                    && xite
+                        .settings
+                        .permissions
+                        .iter()
+                        .any(|p| p == "LOCAL_PROFILE")
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if active.is_empty() {
+            self.request_all_xite_updates().await;
+        } else {
+            for address in active {
+                self.request_xite_update(&address).await;
+            }
+        }
+    }
+
     /// Announcements describe a node, not its xites. They are fallback candidates
     /// only for an existing requested registration, never a reason to join a xite.
     pub async fn native_mesh_candidates(&self, address: &str) -> Vec<PeerAddr> {

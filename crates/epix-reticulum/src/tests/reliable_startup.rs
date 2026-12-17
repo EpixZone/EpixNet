@@ -8,9 +8,15 @@ use reticulum::identity::PrivateIdentity;
 use reticulum::iface::udp::UdpInterface;
 use reticulum::transport::TransportConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+// Distinct fragments make reordering or duplication visible in the byte stream.
+fn fragments(count: usize) -> Vec<u8> {
+    (0..count).flat_map(|i| [i as u8; PAYLOAD]).collect()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn early_channel_bytes_retry_until_delayed_server_wrap_and_flush_waits_for_ack() {
+async fn window_respects_channel_capacity_and_flush_waits_for_retried_bytes() {
     tokio::time::timeout(Duration::from_secs(15), early_send())
         .await
         .unwrap();
@@ -31,7 +37,9 @@ async fn early_send() {
         UdpInterface::spawn,
     );
     let mut events = server.lock().await.in_link_events();
-    let (bind_tx, bind_rx) = tokio::sync::oneshot::channel();
+    let (bind_tx, bind_rx) = oneshot::channel();
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
     let accept = tokio::spawn({
         let server = server.clone();
         async move {
@@ -45,13 +53,24 @@ async fn early_send() {
             // here yet, so Link must not ACK and lose those early bytes.
             bind_rx.await.unwrap();
             let link = server.lock().await.find_in_link(&id).await.unwrap();
-            let mut stream = ReliableStream::wrap(server, link, id).await.unwrap();
-            let mut request = [0; 5];
+            let mut stream = ReliableStream::wrap(server, link.clone(), id)
+                .await
+                .unwrap();
+            let mut request = vec![0; (QUEUE + 2) * PAYLOAD];
             stream.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request, b"early");
+            assert_eq!(request, fragments(QUEUE + 2));
             stream.write_all(b"ready").await.unwrap();
             stream.flush().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The channel has now grown beyond four. Pause processing on the
+            // actual link so no proofs can free additional slots.
+            let guard = link.lock().await;
+            paused_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            drop(guard);
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, fragments(QUEUE + 4));
+            stream.shutdown().await.unwrap();
         }
     });
     let announce = tokio::spawn({
@@ -77,7 +96,8 @@ async fn early_send() {
         .dial(&PeerAddr::Rns(bytes))
         .await
         .unwrap();
-    stream.write_all(b"early").await.unwrap();
+    // Two packets fit the initial Reticulum window before the queue fills.
+    stream.write_all(&fragments(QUEUE + 2)).await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(100), stream.flush())
             .await
@@ -89,6 +109,18 @@ async fn early_send() {
     let mut response = [0; 5];
     stream.read_exact(&mut response).await.unwrap();
     assert_eq!(&response, b"ready");
+    paused_rx.await.unwrap();
+    stream.write_all(&fragments(QUEUE + 4)).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), stream.write(b"extra"))
+            .await
+            .is_err(),
+        "a fifth outstanding packet would exceed the stream window"
+    );
+    resume_tx.send(()).unwrap();
+    stream.shutdown().await.unwrap();
+    assert!(stream.write(b"after finish").await.is_err());
+    assert_eq!(stream.read(&mut response).await.unwrap(), 0);
     accept.await.unwrap();
     announce.abort();
 }

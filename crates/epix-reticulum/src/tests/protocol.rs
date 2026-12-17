@@ -71,13 +71,22 @@ fn announcement_descriptor_cache_is_bounded_and_replaces_oldest() {
     assert!(known.contains_key(&desc.address_hash));
 }
 
-#[tokio::test]
-async fn departed_nodes_stop_being_automatic_candidates() {
+fn discovery_transport() -> ReticulumTransport {
     let identity = PrivateIdentity::new_from_rand(OsRng);
     let inner = Arc::new(Mutex::new(RnsTransport::new(
         reticulum::transport::TransportConfig::new("candidate-test", &identity, false),
     )));
-    let transport = ReticulumTransport::new(inner);
+    ReticulumTransport::new(inner)
+}
+
+fn peer(desc: DestinationDesc) -> PeerAddr {
+    PeerAddr::Rns(desc.address_hash.as_slice().try_into().unwrap())
+}
+
+#[tokio::test]
+async fn departed_nodes_stop_being_automatic_candidates() {
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let transport = discovery_transport();
     let desc = descriptor(&identity, "node.v2");
     remember_announce(
         &mut *transport.known.lock().await,
@@ -87,6 +96,54 @@ async fn departed_nodes_stop_being_automatic_candidates() {
     assert!(transport.candidates().await.is_empty());
     remember_announce(&mut *transport.known.lock().await, desc, Instant::now());
     assert_eq!(transport.candidates().await.len(), 1);
+}
+
+#[tokio::test]
+async fn candidates_upgrade_legacy_only_for_a_fresh_supported_descriptor() {
+    let transport = discovery_transport();
+    let owner = PrivateIdentity::new_from_rand(OsRng);
+    let legacy = descriptor(&owner, "node");
+    let reliable = descriptor(&owner, "node.v2");
+    let now = Instant::now();
+    let stale = now - Duration::from_secs(121);
+    {
+        let mut known = transport.known.lock().await;
+        remember_announce(&mut known, legacy, stale);
+        remember_announce(&mut known, reliable, stale);
+        remember_announce(&mut known, descriptor(&owner, "node.v3"), now);
+    }
+    assert!(transport.candidates().await.is_empty());
+    remember_announce(&mut *transport.known.lock().await, legacy, now);
+    assert_eq!(transport.candidates().await, vec![peer(legacy)]);
+    let dial = transport.await_desc(&legacy.address_hash).await.unwrap();
+    assert_eq!(dial.address_hash, legacy.address_hash);
+    remember_announce(&mut *transport.known.lock().await, reliable, now);
+    assert_eq!(transport.candidates().await, vec![peer(reliable)]);
+    let dial = transport.await_desc(&legacy.address_hash).await.unwrap();
+    assert_eq!(dial.address_hash, reliable.address_hash);
+}
+
+#[tokio::test]
+async fn legacy_peers_do_not_crowd_out_reliable_candidates() {
+    let transport = discovery_transport();
+    let owner = PrivateIdentity::new_from_rand(OsRng);
+    let reliable = descriptor(&owner, "node.v2");
+    let legacy = descriptor(&owner, "node");
+    let now = Instant::now();
+    {
+        let mut known = transport.known.lock().await;
+        remember_announce(&mut known, reliable, now);
+        remember_announce(&mut known, legacy, now);
+        for _ in 0..33 {
+            let other = PrivateIdentity::new_from_rand(OsRng);
+            remember_announce(&mut known, descriptor(&other, "node"), now);
+        }
+    }
+    let candidates = transport.candidates().await;
+    assert_eq!(candidates.len(), 32);
+    assert_eq!(candidates[0], peer(reliable));
+    assert!(!candidates.contains(&peer(legacy)));
+    assert_eq!(transport.candidates().await, candidates);
 }
 
 /// RFC 7748 section 6.1 (X25519) and RFC 8032 section 7.1 test 2 (Ed25519).
