@@ -804,7 +804,8 @@ mod tests {
 
         // macOS usually places TMPDIR under the /var symlink. Signed
         // authority checks deliberately refuse symlinks in the fixture path.
-        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let temp = fixture.path().canonicalize().unwrap();
         let root = tempfile::tempdir_in(&temp).unwrap();
         let profile = tempfile::tempdir_in(&temp).unwrap();
         std::fs::create_dir(root.path().join("private")).unwrap();

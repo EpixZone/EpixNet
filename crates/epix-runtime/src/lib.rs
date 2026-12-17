@@ -2160,7 +2160,14 @@ mod seed_binding_tests {
                 assert_eq!(actual, occupied_port + 1);
             }
             assert_eq!(state.self_advert().await.port, actual);
-            let conflict = tokio::net::TcpListener::bind(("127.0.0.1", actual)).await;
+            // BSD SO_REUSEADDR permits a loopback listener beside a wildcard
+            // listener. On Apple platforms, probe the exact clearnet binding.
+            let host = if cfg!(target_vendor = "apple") {
+                std::net::Ipv4Addr::UNSPECIFIED
+            } else {
+                std::net::Ipv4Addr::LOCALHOST
+            };
+            let conflict = tokio::net::TcpListener::bind((host, actual)).await;
             // Windows refuses a bind on an exclusively held port with WSAEACCES.
             let refused = if cfg!(windows) {
                 std::io::ErrorKind::PermissionDenied
