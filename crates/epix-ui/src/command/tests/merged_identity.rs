@@ -653,9 +653,16 @@ async fn another_spelling_of_another_xids_folder_is_refused_too() {
             .unwrap(),
         manifest
     );
+    // A lookup of "Data" can find "data" on a case-insensitive volume.
+    // Check the actual spelling of each directory entry instead.
+    let names = std::fs::read_dir(f.storage.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(names.contains(std::ffi::OsStr::new("data")));
     for folder in ["Data", "DATA", "data."] {
         assert!(
-            !f.storage.root().join(folder).exists(),
+            !names.contains(std::ffi::OsStr::new(folder)),
             "nothing was written under {folder}/"
         );
     }

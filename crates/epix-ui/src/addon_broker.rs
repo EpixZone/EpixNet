@@ -802,8 +802,11 @@ mod tests {
         use std::io::{Cursor, Write};
         use std::time::Duration;
 
-        let root = tempfile::tempdir().unwrap();
-        let profile = tempfile::tempdir().unwrap();
+        // macOS usually places TMPDIR under the /var symlink. Signed
+        // authority checks deliberately refuse symlinks in the fixture path.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = tempfile::tempdir_in(&temp).unwrap();
+        let profile = tempfile::tempdir_in(&temp).unwrap();
         std::fs::create_dir(root.path().join("private")).unwrap();
         let state = AppState::with_data_dir("test", root.path());
         let key = epix_crypt::new_private_key();

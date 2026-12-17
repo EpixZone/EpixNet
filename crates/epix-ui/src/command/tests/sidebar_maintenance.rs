@@ -19,13 +19,15 @@ async fn sidebar_directory_opener_reports_missing_directory_and_launcher() {
 #[tokio::test]
 async fn sidebar_directory_opener_observes_the_actual_exit_status() {
     let directory = tempfile::tempdir().unwrap();
-    launch_directory_opener("/bin/true", directory.path())
+    let script = directory.path().join("file-manager.sh");
+    std::fs::write(&script, "exit 0\n").unwrap();
+    launch_directory_opener("/bin/sh", &script).await.unwrap();
+    std::fs::write(&script, "echo 'fixture failed' >&2\nexit 7\n").unwrap();
+    let error = launch_directory_opener("/bin/sh", &script)
         .await
-        .unwrap();
-    assert!(launch_directory_opener("/bin/false", directory.path())
-        .await
-        .unwrap_err()
-        .contains("could not open"));
+        .unwrap_err();
+    assert!(error.contains("could not open"), "{error}");
+    assert!(error.contains("fixture failed"), "{error}");
 }
 
 #[cfg(unix)]
