@@ -7,6 +7,10 @@ use epix_discovery::{
 
 pub use epix_discovery::Tracker;
 
+/// Whether this announcer can contact BitTorrent trackers. The UI's optional
+/// media engine is a separate feature and does not establish discovery support.
+pub const BITTORRENT_TRACKERS_ENABLED: bool = cfg!(feature = "bittorrent");
+
 /// How we advertise ourselves to trackers, so they hand our address to other
 /// nodes. Overlay addresses are the only way onion/i2p-only nodes get found.
 #[derive(Clone)]

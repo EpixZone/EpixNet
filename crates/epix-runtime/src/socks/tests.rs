@@ -4,6 +4,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
+fn bind_for_test(shutdown: Arc<Notify>) -> io::Result<(SocksControl, tokio::task::JoinHandle<()>)> {
+    SocksControl::bind(
+        0,
+        shutdown,
+        #[cfg(target_os = "ios")]
+        tokio::sync::watch::channel(()).1,
+    )
+}
+
 struct Echo(u8);
 
 #[async_trait::async_trait]
@@ -29,7 +38,7 @@ async fn read(stream: &mut TcpStream) -> io::Result<u8> {
 
 #[tokio::test]
 async fn unavailable_route_rejects_without_releasing_the_listener() {
-    let (control, task) = SocksControl::bind(0, Arc::new(Notify::new())).unwrap();
+    let (control, task) = bind_for_test(Arc::new(Notify::new())).unwrap();
     let port = control.port();
     for _ in 0..3 {
         let mut stream = connect(port).await;
@@ -46,7 +55,7 @@ async fn unavailable_route_rejects_without_releasing_the_listener() {
 
 #[tokio::test]
 async fn recovery_cancels_old_connections_and_keeps_the_same_owned_port() {
-    let (control, task) = SocksControl::bind(0, Arc::new(Notify::new())).unwrap();
+    let (control, task) = bind_for_test(Arc::new(Notify::new())).unwrap();
     let port = control.port();
     control.route.send_replace(Some(Arc::new(Echo(1))));
     let mut original = connect(port).await;
@@ -71,7 +80,7 @@ async fn recovery_cancels_old_connections_and_keeps_the_same_owned_port() {
 #[tokio::test]
 async fn stalled_connections_are_bounded_and_shutdown_cancels_them() {
     let stop = Arc::new(Notify::new());
-    let (control, task) = SocksControl::bind(0, stop.clone()).unwrap();
+    let (control, task) = bind_for_test(stop.clone()).unwrap();
     control.route.send_replace(Some(Arc::new(Echo(1))));
     let mut held = Vec::new();
     for _ in 0..MAX_CONNECTIONS {
@@ -93,7 +102,7 @@ async fn stalled_connections_are_bounded_and_shutdown_cancels_them() {
 
 #[tokio::test]
 async fn stopping_before_the_accept_task_first_runs_is_not_lost() {
-    let (control, task) = SocksControl::bind(0, Arc::new(Notify::new())).unwrap();
+    let (control, task) = bind_for_test(Arc::new(Notify::new())).unwrap();
     let port = control.port();
     control.stop();
     tokio::time::timeout(Duration::from_secs(2), task)

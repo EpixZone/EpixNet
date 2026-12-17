@@ -4879,6 +4879,8 @@ pub struct AppState {
     /// Fired when the runtime-contributed tracker set changes, so the announce
     /// loop can run early instead of waiting out its period.
     trackers_changed: Arc<tokio::sync::Notify>,
+    #[cfg(any(target_os = "ios", test))]
+    listener_wake: tokio::sync::watch::Sender<()>,
     /// Coalesced update requests belong to a registration, so deletion and
     /// re-add cannot turn an old wake into work for the replacement xite.
     xite_update_requests: std::sync::Mutex<HashMap<String, u64>>,
@@ -5879,6 +5881,17 @@ fn tracker_stat_key(tracker: &epix_xite::Tracker) -> String {
     tracker.to_string()
 }
 
+// Bootstrap and imported lists can contain protocols absent from this build.
+// They can never be tried, so exclude them even from the planned tracker list.
+fn tracker_supported(tracker: &epix_xite::Tracker) -> bool {
+    match tracker {
+        epix_xite::Tracker::Epix(_) => true,
+        epix_xite::Tracker::Bt(_) | epix_xite::Tracker::CommunityBt(_) => {
+            epix_xite::announcer::BITTORRENT_TRACKERS_ENABLED
+        }
+    }
+}
+
 /// Whether the overlay state makes `tracker` unusable this pass. Tor Always
 /// routes every peer dial through Tor - but BitTorrent announces do their own
 /// networking (UDP cannot ride Tor at all, and a direct HTTP announce would
@@ -6318,6 +6331,8 @@ impl AppState {
             gossip_trackers: RwLock::new(Vec::new()),
             bootstrap_trackers: RwLock::new(Vec::new()),
             trackers_changed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(any(target_os = "ios", test))]
+            listener_wake: tokio::sync::watch::channel(()).0,
             xite_update_requests: std::sync::Mutex::new(HashMap::new()),
             update_requests_changed: Arc::new(tokio::sync::Notify::new()),
             tor_config_changed: Arc::new(tokio::sync::Notify::new()),
@@ -6781,7 +6796,7 @@ impl AppState {
         let (tor_on, tor_st) = self.tor_status().await;
         let i2p_on = self.dialable_networks().await.i2p;
         let mut usable = Vec::with_capacity(all.len());
-        for t in all {
+        for t in all.into_iter().filter(tracker_supported) {
             if tracker_gated(&t, tor_on, &tor_st, i2p_on) {
                 self.mark_tracker_gated(&t).await;
             } else {
@@ -10385,7 +10400,8 @@ impl AppState {
         let mut set = tokio::task::JoinSet::new();
         let mut skipped = 0;
         let mut seeded = false;
-        for tracker in trackers.iter().cloned() {
+        // Direct callers can supply individual trackers without all_trackers.
+        for tracker in trackers.iter().filter(|t| tracker_supported(t)).cloned() {
             if tracker_gated(&tracker, tor_on, &tor_st, i2p_on) {
                 self.mark_tracker_gated(&tracker).await;
                 continue;
@@ -11046,6 +11062,11 @@ impl AppState {
     /// `<b32>.b32`) once the I2P inbound session is ready.
     pub async fn set_i2p_address(&self, host: &str) {
         *self.i2p_address.write().await = Some(host.to_string());
+    }
+
+    /// Stop advertising the destination while the embedded router restarts.
+    pub async fn clear_i2p_address(&self) {
+        *self.i2p_address.write().await = None;
     }
 
     /// Our `.b32.i2p` address (host without `.i2p`), if I2P inbound is ready.
@@ -12502,10 +12523,18 @@ impl AppState {
         })
     }
 
+    /// Each loopback server receives wake signals even between accepts.
+    #[cfg(any(target_os = "ios", test))]
+    pub fn listener_wake(&self) -> tokio::sync::watch::Receiver<()> {
+        self.listener_wake.subscribe()
+    }
+
     /// The network came back (the OS said so, or the user tapped Retry):
     /// wake everything that was waiting on it instead of letting the backoff
     /// timers run out.
     pub async fn network_changed(self: &Arc<Self>) {
+        #[cfg(any(target_os = "ios", test))]
+        self.listener_wake.send_replace(());
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
         self.request_all_xite_updates().await;
@@ -23146,15 +23175,27 @@ impl AppState {
 
     async fn edx_register_xite_activated(&self, address: &str) -> Option<(usize, usize)> {
         let store = self.edx_store().await?;
-        let candidate = {
+        let (candidate, awaiting_root) = {
             let xites = self.xites.read().await;
             let xite = self.resolve_xite(&xites, address)?;
-            StoreXiteCandidate {
+            let candidate = StoreXiteCandidate {
                 accounting_key: address.to_string(),
                 canonical: canonical_address(xite.content.as_ref(), address),
                 storage: xite.storage.clone(),
-            }
+            };
+            (candidate, xite.content.is_none())
         };
+        // The resolver registers a placeholder before downloading anything.
+        // Defer only an absent first manifest. An existing root still needs
+        // verification even before its content is loaded into memory.
+        if awaiting_root
+            && matches!(
+                tokio::fs::symlink_metadata(candidate.storage.root().join("content.json")).await,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            return None;
+        }
         match self
             .verify_and_register_store_xite_activated(&candidate, store)
             .await
@@ -38034,6 +38075,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tracker_health_excludes_protocols_absent_from_this_build() {
+        use epix_xite::Tracker;
+
+        let state = AppState::new("test");
+        let tcp = Tracker::parse("tcp://1.2.3.4:15441").unwrap();
+        let udp = Tracker::parse("udp://boot.example:6969/announce").unwrap();
+        let community = Tracker::community_bt("https://shared.example/announce").unwrap();
+        state.set_extra_trackers(vec![community.clone()]).await;
+        let planned = state.all_trackers(&[tcp.clone(), udp.clone()]).await;
+        if epix_xite::announcer::BITTORRENT_TRACKERS_ENABLED {
+            assert_eq!(planned, vec![tcp, udp, community]);
+            return;
+        }
+        assert_eq!(planned, vec![tcp.clone()]);
+
+        // A direct clone can bypass all_trackers. Its real Epix failure must
+        // still count, while the two unsupported entries get no verdict.
+        state
+            .set_edx_fetcher(Arc::new(HardeningFetcher {
+                tried: Default::default(),
+                stall: Default::default(),
+                release: Default::default(),
+                pex_reply: Vec::new(),
+            }))
+            .await;
+        state.announce_to_trackers("epix1xyz", &[tcp.clone(), udp, community]).await;
+        let stats = state.announcer_stats_planned().await;
+        assert_eq!(stats.as_object().unwrap().len(), 1);
+        assert_eq!(stats[tracker_stat_key(&tcp)]["status"], "error");
+        assert_eq!(state.announcer_stats().await, stats);
+    }
+
+    #[tokio::test]
     async fn gated_trackers_are_skipped_and_marked() {
         let state = AppState::new("test");
         let tcp = epix_xite::Tracker::parse("tcp://1.2.3.4:15441").unwrap();
@@ -46857,7 +46931,7 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_trackers_feed_state_initiated_announces() {
         let state = AppState::new("test");
-        let t = epix_xite::Tracker::parse("udp://boot.example:6969").unwrap();
+        let t = epix_xite::Tracker::parse("tcp://1.2.3.4:15441").unwrap();
         state.set_bootstrap_trackers(vec![t.clone()]).await;
         // The stored bootstrap list flows into the same full set the announce
         // loop builds (all_trackers already deduped shared+extra on top).

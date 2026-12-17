@@ -5291,12 +5291,22 @@ async fn serve(
         plugins.media_bundle(),
     )
     .with_bound_listener(ui_listener);
-    // Local operator channel: a filesystem-guarded admin socket so a locked-down
-    // (restricted / NoNewSites) node can still be administered server-side.
     #[cfg(unix)]
-    server.spawn_admin_socket(opts.data_root.join("admin.sock"));
+    if let Some(path) = admin_socket_path(&opts.data_root, std::env::consts::OS) {
+        server.spawn_admin_socket(path);
+    }
     report(BootStage::Prepared);
     Ok((server, RunningNode { state, display, address, ui_addr: bind }))
+}
+
+// The sandboxed mobile apps have no operator CLI. Skip its trusted listener
+// entirely: even the fallback path can exceed the Unix socket limit on iOS.
+#[cfg(unix)]
+fn admin_socket_path(data_root: &std::path::Path, target_os: &str) -> Option<PathBuf> {
+    match target_os {
+        "ios" | "android" => None,
+        _ => Some(data_root.join("admin.sock")),
+    }
 }
 
 fn resolve_cache_path(data_root: &std::path::Path) -> PathBuf {
@@ -5956,6 +5966,22 @@ mod standalone_launch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_socket_skips_mobile_apps_and_preserves_unix_cli_path() {
+        let root = std::path::Path::new("/data/epix");
+        for os in ["ios", "android"] {
+            assert_eq!(admin_socket_path(root, os), None, "{os}");
+        }
+        for os in ["macos", "linux", "freebsd"] {
+            assert_eq!(
+                admin_socket_path(root, os),
+                Some(root.join("admin.sock")),
+                "{os}"
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
