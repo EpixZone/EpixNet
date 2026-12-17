@@ -162,6 +162,9 @@ pub fn is_admin_command(cmd: &str) -> bool {
 pub const EVX_WRAPPER_COMMANDS: &[&str] = &[
     "evxActivity",
     "evxWorkspaceUsage",
+    "evxSource",
+    "evxCheckBuild",
+    "evxSetSourcePolicy",
     "evxGrant",
     "evxRevoke",
     "evxSetLimits",
@@ -742,6 +745,11 @@ impl CommandRegistry {
                 .to_string();
             if matches!(inner_cmd.as_str(), "mobileNotificationStatus" | "mobileNotificationSet") {
                 return Err("Mobile notification preferences cannot be accessed through as".into());
+            }
+            // Rebinding converts an operator into a wrapper session. Only the
+            // original compiler wrapper may submit a local build for comparison.
+            if inner_cmd == "evxCheckBuild" {
+                return Err("EVX compiler output cannot be submitted through as".into());
             }
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
@@ -6296,17 +6304,17 @@ mod tests {
         let page = WsSession::new(state.clone(), Some(dashboard.into()));
         let params = json!({ "xite": target, "declaration_digest": "0".repeat(64), "mode": "enable" });
 
-        // ADMIN grants nothing here: the rebound session is a page-level one
-        // with the page's own id, so the EVX gate refuses it for any target,
-        // the dashboard's own xite included.
-        for cmd in EVX_WRAPPER_COMMANDS {
+        // ADMIN cannot bypass the prompt. Compiler results have a stricter
+        // rule and are rejected before the dispatcher rebinds the session.
+        for &cmd in EVX_WRAPPER_COMMANDS {
+            let refusal = if cmd == "evxCheckBuild" { "cannot be submitted through as" } else { "prompt" };
             for rebound_to in [target, dashboard] {
                 let via_as = registry.dispatch(&page, "as", &json!([rebound_to, cmd, params.clone()]), 8).await;
-                assert!(via_as.as_ref().unwrap_err().contains("prompt"), "{cmd} as {rebound_to}: {via_as:?}");
+                assert!(via_as.as_ref().unwrap_err().contains(refusal), "{cmd} as {rebound_to}: {via_as:?}");
                 let keyed = registry
                     .dispatch(&page, "as", &json!({ "address": rebound_to, "cmd": cmd, "params": params.clone() }), 9)
                     .await;
-                assert!(keyed.as_ref().unwrap_err().contains("prompt"), "{cmd} as {rebound_to}: {keyed:?}");
+                assert!(keyed.as_ref().unwrap_err().contains(refusal), "{cmd} as {rebound_to}: {keyed:?}");
             }
         }
         // Nor does ADMIN stand in for the permission prompt on another xite.
@@ -6334,8 +6342,14 @@ mod tests {
         assert_eq!(granted.unwrap(), "ok");
         assert!(state.xite_permissions(target).await.iter().any(|p| p == "Merger:EpixPost"));
         let operator = WsSession::new_trusted(state.clone(), None);
-        for cmd in EVX_WRAPPER_COMMANDS {
-            assert!(registry.dispatch(&operator, "as", &json!([target, cmd, params.clone()]), 1).await.is_ok(), "{cmd}");
+        for &cmd in EVX_WRAPPER_COMMANDS {
+            let result = registry.dispatch(&operator, "as", &json!([target, cmd, params.clone()]), 1).await;
+            if cmd == "evxCheckBuild" {
+                // Only the original compiler wrapper can submit a build.
+                assert!(result.unwrap_err().contains("cannot be submitted through as"));
+            } else {
+                assert!(result.is_ok(), "{cmd}: {result:?}");
+            }
         }
     }
 

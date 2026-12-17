@@ -2820,6 +2820,7 @@ dependencies = [
  "evx-runtime",
  "evx-state",
  "evx-supervisor",
+ "evx-validation",
  "evx-workspace",
  "getrandom 0.4.3",
  "hex",

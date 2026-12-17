@@ -22,6 +22,7 @@ pub(crate) struct TerminalRequest {
     pub(crate) program: String,
     pub(crate) token: Option<String>,
     pub(crate) digest: String,
+    pub(crate) source_digest: Option<String>,
     pub(crate) options: TerminalOptions,
 }
 
@@ -106,8 +107,10 @@ impl EvxService {
         request: TerminalRequest,
     ) -> Result<Value, String> {
         self.execution_ready()?;
-        let TerminalRequest { xite, program, token, digest, options } = request;
+        let TerminalRequest { xite, program, token, digest, source_digest, options } = request;
         let inspection = self.inspect(app, &xite).await?;
+        inspection.check_review(source_digest.as_deref())?;
+        inspection.source_proof(app, &program).await?;
         let declared = inspection
             .declaration
             .programs
@@ -207,6 +210,7 @@ impl EvxService {
         let app = app.clone();
         tokio::spawn(async move {
             let run = Run::Once {
+                source_digest,
                 token,
                 terminal: Some(session.clone()),
             };

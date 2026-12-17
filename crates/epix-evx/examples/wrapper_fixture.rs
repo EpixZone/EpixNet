@@ -110,8 +110,13 @@ async fn main() {
     let port: u16 = args.iter().find_map(|a| a.parse().ok()).unwrap_or(0);
     let dir = tempfile::tempdir().unwrap();
     let storage = XiteStorage::new(dir.path());
-    let module = evx_runtime::text_to_binary(CALC).expect("fixture program");
-    let files: Vec<(&str, &[u8])> = vec![
+    let include_source = args.iter().any(|a| a == "--source");
+    // The compiler folds the expression to 42, exports run first and
+    // allocates zero pages for this program. Exercise a real byte match.
+    let module = evx_runtime::text_to_binary(if include_source {
+        r#"(module (memory 0) (func (export "run") (result i32) i32.const 42) (export "memory" (memory 0)))"#
+    } else { CALC }).expect("fixture program");
+    let mut files: Vec<(&str, &[u8])> = vec![
         ("evx/calc.wasm", &module),
         ("index.html", INDEX.as_bytes()),
         ("style.css", b"#p { color: rgb(0, 128, 0); }"),
@@ -120,6 +125,12 @@ async fn main() {
         ("data.json", br#"{"fixture":true}"#),
         ("sw.js", b"self.addEventListener('fetch', function () {});"),
     ];
+    if include_source {
+        files.push(("evx/calc.ts", b"export function run(): i32 { return 19 + 23; }"));
+        files.push(("evx/changed.ts", b"export function run(): i32 { return 43; }"));
+        files.push(("evx/changed.wasm", &module));
+        files.push(("evx/build.json", include_bytes!("../../../tools/evx-compiler/example/build.json")));
+    }
     let mut manifest_files = serde_json::Map::new();
     for (name, bytes) in &files {
         storage.write(name, bytes).unwrap();
@@ -147,6 +158,10 @@ async fn main() {
             }
         }
     });
+    if include_source {
+        root["evx"]["programs"]["changed"] = root["evx"]["programs"]["calc"].clone();
+        root["evx"]["programs"]["changed"]["entry"] = json!("evx/changed.wasm");
+    }
     epix_content::sign(&mut root, &key).unwrap();
     storage
         .write("content.json", epix_content::dumps_content(&root).as_bytes())
@@ -164,6 +179,10 @@ async fn main() {
     let mut plugins = PluginRegistry::new();
     plugins.register(std::sync::Arc::new(EvxPlugin::default()));
     plugins.start_all(&state);
+    if include_source {
+        let service = state.capability::<epix_evx::EvxService>(epix_evx::CAPABILITY_KEY).unwrap();
+        service.durable().set_source_required(&address, true).unwrap();
+    }
     let registry = plugins.command_registry();
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();

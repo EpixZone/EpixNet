@@ -82,6 +82,9 @@ use crate::PLUGIN_NAME;
 #[path = "service_activity.rs"]
 mod activity;
 
+#[path = "service_source.rs"]
+mod review;
+
 #[path = "service_recovery.rs"]
 mod recovery;
 
@@ -181,6 +184,8 @@ pub enum PauseReason {
     /// The job's program can no longer be bound to the signed manifest on
     /// this node (a pinned file past the size bound, a missing entry).
     ProgramUnsupported,
+    /// The local source requirement has no exact match for this version.
+    SourceRequired,
     /// The scheduler could not read the declaration of a xite with due jobs:
     /// `content.json` unreadable or no longer valid, no `evx` section, or a
     /// signature that does not verify. The jobs wait for a content change
@@ -200,6 +205,7 @@ impl PauseReason {
             PauseReason::ReconcileRequired => "reconcile_required",
             PauseReason::DeclarationOutgrewGrant => "declaration_outgrew_grant",
             PauseReason::ProgramUnsupported => "program_unsupported",
+            PauseReason::SourceRequired => "source_required",
             PauseReason::DeclarationUnavailable => "declaration_unavailable",
             PauseReason::ContentIncomplete => "content_incomplete",
         }
@@ -213,6 +219,7 @@ impl PauseReason {
             "reconcile_required" => Some(PauseReason::ReconcileRequired),
             "declaration_outgrew_grant" => Some(PauseReason::DeclarationOutgrewGrant),
             "program_unsupported" => Some(PauseReason::ProgramUnsupported),
+            "source_required" => Some(PauseReason::SourceRequired),
             "declaration_unavailable" => Some(PauseReason::DeclarationUnavailable),
             "content_incomplete" => Some(PauseReason::ContentIncomplete),
             _ => None,
@@ -226,6 +233,7 @@ impl PauseReason {
             self,
             PauseReason::DeclarationOutgrewGrant
                 | PauseReason::ProgramUnsupported
+                | PauseReason::SourceRequired
                 | PauseReason::DeclarationUnavailable
                 | PauseReason::ContentIncomplete
         )
@@ -329,6 +337,10 @@ pub struct Inspection {
     pub declaration: Declaration,
     /// SHA-256 of the canonical `evx` object: the expected-version token.
     pub digest: String,
+    /// Exact manifest, compiler and source requirement shown by the wrapper.
+    pub source_digest: String,
+    /// Local requirement and rebuild results, independent of capabilities.
+    pub source_policy: evx_state::SourcePolicy,
     /// Usable programs pinned to the manifest, by id.
     pub bound: BTreeMap<String, BoundProgram>,
     /// Usable programs the manifest could not pin, with the reason. They are
@@ -573,6 +585,8 @@ pub struct GrantRequest {
     pub xite: String,
     /// The digest the operator saw in the prompt; must still be current.
     pub declaration_digest: String,
+    /// Optional expected signed file and compiler snapshot shown at consent.
+    pub source_digest: Option<String>,
     /// Persistent consent or a single run.
     pub mode: GrantMode,
     /// The program an `once` grant covers; refused for `enable`.
@@ -704,6 +718,7 @@ pub(crate) enum Run {
     /// `evxRunOnce`: under the grant's `allow_run_once`, or by spending the
     /// token.
     Once {
+        source_digest: Option<String>,
         token: Option<String>,
         #[cfg(not(mobile_evx))] terminal: Option<Arc<Session>>,
         #[cfg(mobile_evx)] epoch: u64,
@@ -712,6 +727,7 @@ pub(crate) enum Run {
     /// occurrence carries the job row and the invocation, many times the
     /// size of a token, and the enum travels into a spawned task.
     Job {
+        source_digest: Option<String>,
         occurrence: Box<Occurrence>,
         trigger: Trigger,
         #[cfg(mobile_evx)] epoch: u64,
@@ -724,6 +740,7 @@ pub(crate) enum Run {
 /// and the capabilities, profiles and limits the broker enforces.
 #[derive(Clone)]
 struct Admitted {
+    source_proof: Option<String>,
     #[cfg(mobile_evx)]
     epoch: u64,
     authority: Authority,
@@ -735,6 +752,7 @@ struct Admitted {
 }
 
 struct ExecutionContext<'a> {
+    source_digest: Option<String>,
     #[cfg(not(mobile_evx))]
     terminal: Option<Arc<Session>>,
     #[cfg(mobile_evx)] epoch: u64,
@@ -798,6 +816,9 @@ pub struct EvxService {
     /// Orders durable policy changes with broker registration and propagation.
     /// Never held across an await or guest execution.
     policy_lock: Mutex<()>,
+    // Admission runs under a broker lock. Keep this separate from
+    // policy_lock, whose holders can themselves need the broker.
+    source_lock: Mutex<()>,
     /// One run at a time per xite. The cross-process workspace lease also
     /// protects the final checkpoint comparison and admission write.
     run_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -934,6 +955,7 @@ impl EvxService {
             activity: activity::LiveActivity::default(),
             running: Mutex::new(HashMap::new()),
             policy_lock: Mutex::new(()),
+            source_lock: Mutex::new(()),
             run_locks: tokio::sync::Mutex::new(HashMap::new()),
             revocations: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
@@ -1188,9 +1210,12 @@ impl EvxService {
             }
             None => None,
         };
+        let source_policy = self.source_policy(xite)?;
         let inspection = Inspection {
             tracker_signer,
             tracker_feeds,
+            source_digest: review::digest(&raw, source_policy.required),
+            source_policy,
             xite: xite.to_string(),
             integrity,
             content,
@@ -1258,6 +1283,8 @@ impl EvxService {
             let Some(job) = inspection.declaration.jobs.get(&row.job) else { continue };
             let wanted = if !inspection.bound.contains_key(&job.program) {
                 Some(PauseReason::ProgramUnsupported)
+            } else if inspection.source_blocks(&job.program) {
+                Some(PauseReason::SourceRequired)
             } else if !inspection.covers_program(now, &job.program) {
                 Some(PauseReason::DeclarationOutgrewGrant)
             } else {
@@ -1309,7 +1336,13 @@ impl EvxService {
     /// The inspect payload for `xite`.
     pub async fn inspect_json(&self, app: &AppState, xite: &str) -> Result<Value, String> {
         let inspection = self.inspect(app, xite).await?;
-        Ok(inspection.to_json(now_unix()?, self.execution_ready()))
+        let mut result = inspection.to_json(now_unix()?, self.execution_ready());
+        result["source_digest"] = json!(inspection.source_digest);
+        result["require_verified_source"] = json!(inspection.source_policy.required);
+        for id in inspection.bound.keys() {
+            result["declaration"]["programs"][id]["source"] = inspection.checked_summary(app, id).await;
+        }
+        Ok(result)
     }
 
     /// Record that `xite`'s page asked for consent and return what the
@@ -1480,6 +1513,7 @@ impl EvxService {
                 inspection.integrity.name()
             ));
         }
+        inspection.check_review(request.source_digest.as_deref())?;
         if request.declaration_digest != inspection.digest {
             return Err("declaration_digest does not match the current declaration; inspect again".into());
         }
@@ -1596,7 +1630,8 @@ impl EvxService {
                 if let Some(selected) = &request.limits {
                     crate::limits::validate_once_limits(selected, &declared.capabilities)?;
                 }
-                let binding = token_binding(&inspection.digest, signer.as_deref().zip(scope.as_ref()), request.limits.as_ref());
+                let key = crate::source::fingerprint(&inspection, program);
+                let binding = token_binding(key.as_deref().unwrap_or(&inspection.digest), signer.as_deref().zip(scope.as_ref()), request.limits.as_ref());
                 let token = self
                     .state
                     .allow_once(xite, &binding, program)
@@ -1755,13 +1790,19 @@ impl EvxService {
         program: &str,
         token: Option<&str>,
     ) -> Result<Value, String> {
+        self.run_once_reviewed(app, xite, program, token, None).await
+    }
+
+    pub(crate) async fn run_once_reviewed(
+        self: &Arc<Self>, app: &Arc<AppState>, xite: &str, program: &str, token: Option<&str>, source_digest: Option<String>,
+    ) -> Result<Value, String> {
         #[cfg(mobile_evx)]
         let epoch = self.mobile.epoch();
         #[cfg(mobile_evx)]
         if !self.mobile.foreground() {
             return Err("manual EVX execution requires the foreground".into());
         }
-        self.execute(app, xite, program, Run::Once { token: token.map(str::to_string), #[cfg(not(mobile_evx))] terminal: None, #[cfg(mobile_evx)] epoch }).await
+        self.execute(app, xite, program, Run::Once { source_digest, token: token.map(str::to_string), #[cfg(not(mobile_evx))] terminal: None, #[cfg(mobile_evx)] epoch }).await
     }
 
     /// Run `job` of `xite` now (`evxRunJob`) as the occurrence of its
@@ -1774,6 +1815,12 @@ impl EvxService {
     /// claim rather than run behind the pause. The daily budget is not
     /// spent: it bounds what the node starts by itself.
     pub async fn run_job(self: &Arc<Self>, app: &Arc<AppState>, xite: &str, job: &str) -> Result<Value, String> {
+        self.run_job_reviewed(app, xite, job, None).await
+    }
+
+    pub(crate) async fn run_job_reviewed(
+        self: &Arc<Self>, app: &Arc<AppState>, xite: &str, job: &str, source_digest: Option<String>,
+    ) -> Result<Value, String> {
         xite_id(xite)?;
         #[cfg(mobile_evx)]
         let epoch = self.mobile.epoch();
@@ -1785,6 +1832,7 @@ impl EvxService {
         // Registration first, so a job of a freshly re-signed declaration
         // is claimed under its current digest.
         let inspection = self.inspect(app, xite).await?;
+        inspection.check_review(source_digest.as_deref())?;
         if inspection.integrity != Integrity::Verified {
             return Err(format!(
                 "declaration is {}; only a verified, complete xite can run",
@@ -1830,7 +1878,7 @@ impl EvxService {
         let program = row.program.clone();
         let occurrence = Box::new(Occurrence { invocation, row, slot });
         let result = self
-            .execute(app, xite, &program, Run::Job { occurrence, trigger: Trigger::ManualJob, #[cfg(mobile_evx)] epoch })
+            .execute(app, xite, &program, Run::Job { source_digest, occurrence, trigger: Trigger::ManualJob, #[cfg(mobile_evx)] epoch })
             .await;
         self.wake();
         let mut payload = result?;
@@ -1910,9 +1958,10 @@ impl EvxService {
         // not by a worker result or an unrelated plugin notification.
         let plugin_interrupted = Arc::new(AtomicBool::new(false));
         match run {
-            Run::Once { token, #[cfg(not(mobile_evx))] terminal, #[cfg(mobile_evx)] epoch } => {
+            Run::Once { source_digest, token, #[cfg(not(mobile_evx))] terminal, #[cfg(mobile_evx)] epoch } => {
                 let executed = self
                     .execute_inner(app, xite, program, Trigger::Once, token.as_deref(), ExecutionContext {
+                        source_digest,
                         #[cfg(mobile_evx)] epoch,
                         #[cfg(not(mobile_evx))] terminal,
                         occurrence: None, plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
@@ -1920,9 +1969,10 @@ impl EvxService {
                     .await?;
                 Ok(executed.payload)
             }
-            Run::Job { occurrence, trigger, #[cfg(mobile_evx)] epoch } => {
+            Run::Job { source_digest, occurrence, trigger, #[cfg(mobile_evx)] epoch } => {
                 let executed = self
                     .execute_inner(app, xite, program, trigger, None, ExecutionContext {
+                        source_digest,
                         #[cfg(mobile_evx)] epoch,
                         #[cfg(not(mobile_evx))] terminal: None,
                         occurrence: Some(&occurrence), plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
@@ -1988,7 +2038,7 @@ impl EvxService {
         token: Option<&str>,
         context: ExecutionContext<'_>,
     ) -> Result<Executed, String> {
-        let ExecutionContext { #[cfg(not(mobile_evx))] terminal, occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
+        let ExecutionContext { source_digest, #[cfg(not(mobile_evx))] terminal, occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
         // A new opportunity cannot authorize a run queued in an expired one.
         #[cfg(mobile_evx)]
         if !self.mobile.valid(epoch) || (trigger != Trigger::Job && !self.mobile.foreground()) {
@@ -2009,6 +2059,7 @@ impl EvxService {
         }
 
         let inspection = self.inspect(app, xite).await?;
+        inspection.check_review(source_digest.as_deref())?;
         if inspection.integrity != Integrity::Verified {
             return Err(format!(
                 "declaration is {}; only a verified, complete xite can run",
@@ -2019,6 +2070,7 @@ impl EvxService {
             self.validate_occurrence(xite, program, &inspection, occurrence)?;
         }
         let declared = usable_program(&inspection, program)?.clone();
+        let source_proof = inspection.source_proof(app, program).await?;
         #[cfg(not(mobile_evx))]
         {
             if declared.capabilities.iter().any(|cap| cap.is_channel()) != terminal.is_some() {
@@ -2063,7 +2115,8 @@ impl EvxService {
         let selected: Option<&Limits> = None;
         let (capabilities, limits, generation, authority, approved_urls) = match (trigger, token) {
             (Trigger::Once, Some(token)) => {
-                let binding = token_binding(&inspection.digest, tracker_signer.as_deref().zip(requested_urls.as_ref()), selected);
+                let key = crate::source::fingerprint(&inspection, program);
+                let binding = token_binding(key.as_deref().unwrap_or(&inspection.digest), tracker_signer.as_deref().zip(requested_urls.as_ref()), selected);
                 let spent = self.state.consume_allow_once(xite, token, &binding, program)
                     .map_err(|error| format!("EVX state: {error}"))?;
                 if !spent {
@@ -2139,7 +2192,7 @@ impl EvxService {
         let started_instant = std::time::Instant::now();
         let admitted = Admitted {
             #[cfg(mobile_evx)] epoch,
-            authority, generation, revocations, capabilities, profiles, limits,
+            source_proof, authority, generation, revocations, capabilities, profiles, limits,
         };
         let guest_authority = admitted.clone();
         let guest_changes = plugin_changes.clone();
@@ -2576,6 +2629,9 @@ impl EvxService {
                 plugin_interrupted.store(true, Ordering::Release);
                 return Err(AuthenticationError::new("mobile execution expired before admission"));
             }
+            let _source = self.source_lock.lock().map_err(|_| AuthenticationError::new("EVX source policy unavailable"))?;
+            self.check_source_admission(xite, &bound.program, admitted.source_proof.as_deref())
+                .map_err(AuthenticationError::new)?;
             persisted = checkpoint::admit(&checkpoints, xite, &floor, candidate);
             persisted.clone().map_err(AuthenticationError::new)?;
             if let Some(invocation) = invocation {
@@ -2904,6 +2960,7 @@ mod tests {
         app.add_xite(&xite, epix_ui::XiteEntry { storage: storage.clone(), content: Some(content.clone()) }).await;
         let first = service.inspect(&app, &xite).await.unwrap();
         let request = |inspection: &Inspection| GrantRequest {
+            source_digest: None,
             xite: xite.clone(), declaration_digest: inspection.digest.clone(), mode: GrantMode::Enable,
             program: None, limits: None, label: None, shown: Some(Shown::of(inspection)),
         };
@@ -2933,6 +2990,7 @@ mod tests {
             PauseReason::ReconcileRequired,
             PauseReason::DeclarationOutgrewGrant,
             PauseReason::ProgramUnsupported,
+            PauseReason::SourceRequired,
             PauseReason::DeclarationUnavailable,
             PauseReason::ContentIncomplete,
         ] {
@@ -3141,6 +3199,7 @@ mod tests {
         let interrupted = AtomicBool::new(false);
         let admitted = Admitted {
             #[cfg(mobile_evx)] epoch: 0,
+            source_proof: None,
             authority: Authority::Scheduled,
             generation: generations.generation,
             revocations: 0,

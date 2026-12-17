@@ -9,6 +9,9 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
+#[path = "service/source_check.rs"]
+mod source_check;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -535,6 +538,9 @@ async fn the_evx_plugin_registers_its_commands_under_its_name() {
             "evxStatus",
             "evxActivity",
             "evxWorkspaceUsage",
+            "evxSource",
+            "evxCheckBuild",
+            "evxSetSourcePolicy",
             "evxRequest",
             "evxGrant",
             "evxRevoke",

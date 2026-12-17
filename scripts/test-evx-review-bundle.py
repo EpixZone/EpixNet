@@ -77,6 +77,16 @@ class ReviewBundleTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 bundle.snapshot(self.root, [name])
 
+    def test_compiler_scope_includes_worker_hash_and_sources_only(self):
+        for name in ["tools/evx-compiler/compiler.mjs", "tools/evx-compiler/evx-compiler.sha256",
+                     "tools/evx-compiler/package-lock.json", "ui/media/evx-sdk.ts",
+                     "ui/media/evx-console.js", "ui/media/evx-source.js", "ui/wrapper.html"]:
+            self.assertTrue(bundle.eligible(name), name)
+        for name in ["tools/evx-compiler/evx-compiler.js.gz",
+                     "tools/evx-compiler/node_modules/assemblyscript/index.js",
+                     "tools/evx-compiler/sample.wasm", "tools/evx-compiler/tmp.js.gz"]:
+            self.assertFalse(bundle.eligible(name), name)
+
     def test_mobile_scope_contains_sources_without_sdk_or_build_outputs(self):
         for name in ["packaging/android/evx-fixture/src/zone/epix/GameService.java",
                      "packaging/android/evx-fixture/sdk-provenance.json",

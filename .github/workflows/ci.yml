@@ -202,6 +202,12 @@ jobs:
           node --test packaging/firefox-addons/tests/*.test.mjs
           python3 packaging/firefox-wallet/test-signing.py
           node --test ui/tests/*.test.cjs
+      - name: Reproduce and test the bundled EVX compiler
+        working-directory: tools/evx-compiler
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm test
       # Run the deterministic crypto vectors (sslcrypto + Python interop), so a
       # change that compiles but breaks byte-compatibility is caught too.
       - name: Test crypto byte-compatibility

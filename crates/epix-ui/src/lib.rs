@@ -79,6 +79,17 @@ static WRAPPER_MEDIA_REV: std::sync::LazyLock<String> = std::sync::LazyLock::new
     hash.finalize().to_hex()[..16].to_owned()
 });
 
+// The compiler is a separate, lazily loaded worker. Its URL and the EVX
+// verification records both follow the actual bytes embedded in this binary.
+static EVX_COMPILER: &[u8] = include_bytes!("../../../tools/evx-compiler/evx-compiler.js.gz");
+
+/// Digest of the bundled EVX compiler, including the SDK and optimizer.
+pub fn evx_compiler_hash() -> &'static str {
+    use sha2::Digest as _;
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| hex::encode(sha2::Sha256::digest(EVX_COMPILER)))
+}
+
 /// Authenticated node endpoint used by the separate native-messaging process.
 pub const NMH_RESOLVE_PATH: &str = "/EpixNet-Internal/Resolve";
 pub const NMH_STATUS_PATH: &str = "/EpixNet-Internal/NmhStatus";
@@ -1370,10 +1381,42 @@ async fn redirect_to_slash(
     }
 }
 
+/// Assemble the wrapper scripts or styles on each request so changes to
+/// enabled plugins take effect on reload.
+async fn wrapper_bundle(ctx: &Ctx, path: &str) -> Option<Vec<u8>> {
+    if !matches!(path, "all.js" | "all.css") {
+        return None;
+    }
+    let mut body = UIMEDIA.get_file(path)?.contents().to_vec();
+    for plugin in &ctx.media.plugins {
+        if !plugin.name.is_empty() && !ctx.state.plugin_enabled(&plugin.name).await {
+            continue;
+        }
+        let append = if path == "all.js" { &plugin.append_js } else { &plugin.append_css };
+        if !append.is_empty() {
+            body.push(b'\n');
+            body.extend_from_slice(append);
+        }
+    }
+    Some(body)
+}
+
 /// Serve `/uimedia/*` from the embedded wrapper runtime, with plugin
 /// contributions: `all.js`/`all.css` get each plugin's client code appended,
 /// and plugins can add extra files (e.g. the sidebar's `globe/*`).
 async fn serve_uimedia(State(ctx): State<Ctx>, Path(path): Path<String>) -> Response {
+    if path.starts_with("evx-compiler-") {
+        if path != format!("evx-compiler-{}.js", evx_compiler_hash()) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return ([
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'none'"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+        ], EVX_COMPILER).into_response();
+    }
     if path == "avatar-processor.html" {
         // Keep the decoder and its source together in one static, opaque
         // document. It never inherits the wrapper's origin or credentials.
@@ -1392,23 +1435,8 @@ async fn serve_uimedia(State(ctx): State<Ctx>, Path(path): Path<String>) -> Resp
         ], PROCESSOR).into_response();
     }
     let ct = content_type(&path);
-    // Base bundle + each *enabled* plugin's appended JS/CSS (assembled per
-    // request, so enabling/disabling a plugin takes effect on the next reload).
-    if path == "all.js" || path == "all.css" {
-        if let Some(file) = UIMEDIA.get_file(&path) {
-            let mut body = file.contents().to_vec();
-            for pm in &ctx.media.plugins {
-                if !pm.name.is_empty() && !ctx.state.plugin_enabled(&pm.name).await {
-                    continue;
-                }
-                let append = if path == "all.js" { &pm.append_js } else { &pm.append_css };
-                if !append.is_empty() {
-                    body.push(b'\n');
-                    body.extend_from_slice(append);
-                }
-            }
-            return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response();
-        }
+    if let Some(body) = wrapper_bundle(&ctx, &path).await {
+        return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response();
     }
     // Plugin-provided static files (e.g. globe assets) - only for enabled plugins.
     for pm in &ctx.media.plugins {
@@ -2039,6 +2067,7 @@ async fn render_wrapper(
         ("body_style", body_style),
         ("themeclass", html_escape(&themeclass)),
         ("script_nonce", script_nonce.clone()),
+        ("evx_compiler", evx_compiler_hash().into()),
         ("homepage", html_escape(&homepage)),
         ("site_file_server", script_string(&site_file_server)),
         ("file_url", script_string(&file_url)),
@@ -4294,7 +4323,7 @@ fn wrapper_csp(script_nonce: &str) -> String {
     format!(
         "default-src 'none'; script-src 'nonce-{script_nonce}' 'wasm-unsafe-eval'; \
          img-src * blob: data:; media-src * blob: data:; font-src * data:; \
-         style-src 'self' blob: 'unsafe-inline'; connect-src *; frame-src * blob:; frame-ancestors 'none'"
+         style-src 'self' blob: 'unsafe-inline'; worker-src 'self'; connect-src *; frame-src * blob:; frame-ancestors 'none'"
     )
 }
 

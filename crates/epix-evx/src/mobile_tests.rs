@@ -94,6 +94,7 @@ async fn add_guest(
         .grant(
             app,
             GrantRequest {
+                source_digest: None,
                 xite: xite.clone(),
                 declaration_digest: view.digest.clone(),
                 mode: GrantMode::Enable,
