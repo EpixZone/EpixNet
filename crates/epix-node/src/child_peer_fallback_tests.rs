@@ -1,4 +1,7 @@
-use crate::sync_included_content;
+use crate::{
+    merge_child_manifest_listing, sync_included_content, user_content_sources, ChildListProbes,
+    CHILD_LIST_PROBES,
+};
 use epix_blob::{Ns, ObjId};
 use epix_core::{Address, PeerAddr};
 use epix_runtime::edx::{ensure_edx_serve, new_serve_cell, ControlHandles};
@@ -14,6 +17,105 @@ const COMPLETE_SIBLING: &str = "sibling/content.json";
 const MANIFEST: &str = "section/content.json";
 const FILE: &str = "section/data.json";
 const PAYLOAD: &[u8] = br#"{"listings":["Test listing"]}"#;
+
+#[tokio::test]
+async fn nearby_chat_combines_author_lists_after_a_base_only_reply_without_announcing() {
+    let peers = vec![
+        PeerAddr::Rns([1; 16]),
+        PeerAddr::Rns([2; 16]),
+        PeerAddr::Rns([3; 16]),
+    ];
+    let author_path = || {
+        let author = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        format!("data/users/{author}/content.json")
+    };
+    let first = author_path();
+    let second = author_path();
+    let (sources, listing) = user_content_sources(
+        peers.clone(),
+        Vec::new(),
+        |candidates| {
+            assert_eq!(candidates, peers.as_slice());
+            let mut probes = ChildListProbes::new();
+            let [base, phone, other] = candidates else {
+                unreachable!()
+            };
+            let base = base.clone();
+            probes
+                .spawn(async move { (base, Some(vec![("data/users/content.json".into(), 1.0)])) });
+            for (peer, entries) in [
+                (phone.clone(), vec![(first.clone(), 2.0)]),
+                (
+                    other.clone(),
+                    vec![(first.clone(), 3.0), (second.clone(), 4.0)],
+                ),
+            ] {
+                probes.spawn(async move {
+                    tokio::task::yield_now().await;
+                    (peer, Some(entries))
+                });
+            }
+            probes
+        },
+        async { panic!("local chat must not wait on trackers") },
+    )
+    .await;
+    let (single, entries) = listing.unwrap();
+    assert_eq!(sources, peers);
+    assert!(single.is_none(), "the manifest walk needs both sources");
+    let mut paths = std::collections::HashMap::new();
+    merge_child_manifest_listing(&mut paths, entries);
+    assert_eq!(paths[&first], 3.0);
+    assert_eq!(paths[&second], 4.0);
+}
+
+#[tokio::test]
+async fn unrelated_nearby_peers_leave_room_for_regular_discovery() {
+    let nearby = vec![PeerAddr::Rns([1; 16]), PeerAddr::Rns([2; 16])];
+    let asked = std::cell::Cell::new(0);
+    let (peers, listing) = user_content_sources(
+        nearby.clone(),
+        Vec::new(),
+        |candidates| {
+            asked.set(asked.get() + candidates.len());
+            let mut probes = ChildListProbes::new();
+            for peer in candidates.iter().cloned() {
+                probes.spawn(async move {
+                    let response = match &peer {
+                        PeerAddr::Rns(hash) if hash[0] == 1 => None,
+                        PeerAddr::Rns(_) => Some(Vec::new()),
+                        _ => Some(vec![(MANIFEST.into(), 7.0)]),
+                    };
+                    (peer, response)
+                });
+            }
+            probes
+        },
+        async {
+            let mut found = nearby.clone();
+            found.extend((1000..1010).map(|port| PeerAddr::Ip(([127, 0, 0, 1], port).into())));
+            found
+        },
+    )
+    .await;
+    assert_eq!(asked.get(), CHILD_LIST_PROBES);
+    assert!(peers.iter().all(|peer| !nearby.contains(peer)));
+    assert_eq!(listing.unwrap().1, vec![(MANIFEST.into(), 7.0)]);
+}
+
+#[tokio::test]
+async fn ordinary_child_discovery_keeps_its_existing_single_race() {
+    let registry = vec![PeerAddr::Rns([1; 16])];
+    let (sources, listing) = user_content_sources(
+        Vec::new(),
+        registry.clone(),
+        |_| panic!("ordinary sync runs its own listing race"),
+        async { panic!("already have a registered peer") },
+    )
+    .await;
+    assert_eq!(sources, registry);
+    assert!(listing.is_none());
+}
 
 struct Node {
     profile: tempfile::TempDir,
@@ -156,6 +258,7 @@ async fn child_payload_uses_second_peer_in_same_sync_pass() {
             Some(&reader.state),
             &address,
             start,
+            None,
         ),
     )
     .await
