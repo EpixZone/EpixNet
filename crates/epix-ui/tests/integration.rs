@@ -102,6 +102,35 @@ async fn the_avatar_processor_is_sandboxed_by_its_own_response() {
 }
 
 #[tokio::test]
+async fn the_evx_compiler_serves_only_the_pinned_gzip_bundle() {
+    use sha2::{Digest, Sha256};
+
+    let (addr, _, _, _dir) = start_server().await;
+    let client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let url = |hash: &str| format!("http://{addr}/uimedia/evx-compiler-{hash}.js");
+    let hash = include_str!("../../../tools/evx-compiler/evx-compiler.sha256").trim();
+    let response = client.get(url(hash)).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let headers = response.headers();
+    assert_eq!(headers["content-type"], "application/javascript; charset=utf-8");
+    assert_eq!(headers["content-encoding"], "gzip");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["cache-control"], "private, max-age=31536000, immutable");
+    assert_eq!(
+        headers["content-security-policy"],
+        "default-src 'none'; script-src 'wasm-unsafe-eval'; connect-src 'none'"
+    );
+    let bytes = response.bytes().await.unwrap();
+    assert!(bytes.starts_with(&[0x1f, 0x8b, 0x08]));
+    assert_eq!(hex::encode(Sha256::digest(&bytes)), hash);
+
+    let stale = client.get(url(&"0".repeat(64))).send().await.unwrap();
+    assert_eq!(stale.status(), 404);
+    // The reserved route rejects a stale hash before the generic media fallback.
+    assert!(stale.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn the_wrapper_runs_the_xite_in_an_opaque_origin() {
     let (addr, xite, key, state, _dir) = start_server_with_state().await;
     let wrapper = || async {

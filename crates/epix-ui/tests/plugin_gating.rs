@@ -9,6 +9,35 @@ use serde_json::json;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn wrapper_bundles_follow_plugin_toggles_on_each_request() {
+    use epix_ui::{CommandRegistry, MediaBundle, PluginMedia};
+
+    let state = AppState::new("gate-test");
+    let plugin = PluginMedia {
+        name: "Sidebar".into(),
+        append_js: b"// sidebar test script".to_vec(),
+        append_css: b"/* sidebar test style */".to_vec(),
+        ..Default::default()
+    };
+    let media = MediaBundle { plugins: vec![plugin] };
+    let router = UiServer::with_registry_and_media(state.clone(), CommandRegistry::with_defaults(), media).router();
+    for enabled in [true, false, true] {
+        state.set_plugin_enabled("Sidebar", enabled).await;
+        for (path, suffix) in [("all.js", "// sidebar test script"), ("all.css", "/* sidebar test style */")] {
+            let request = axum::extract::Request::builder()
+                .uri(format!("/uimedia/{path}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["cache-control"], "no-cache");
+            let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+            assert_eq!(body.ends_with(suffix.as_bytes()), enabled, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn content_filter_toggle_gates_mutes_and_blocks() {
     let state = AppState::new("gate-test");
     state.mute_add("epix1baduser", "bad@epixid.epix", "spam").await;

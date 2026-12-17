@@ -1381,6 +1381,26 @@ async fn redirect_to_slash(
     }
 }
 
+/// Assemble the wrapper scripts or styles on each request so changes to
+/// enabled plugins take effect on reload.
+async fn wrapper_bundle(ctx: &Ctx, path: &str) -> Option<Vec<u8>> {
+    if !matches!(path, "all.js" | "all.css") {
+        return None;
+    }
+    let mut body = UIMEDIA.get_file(path)?.contents().to_vec();
+    for plugin in &ctx.media.plugins {
+        if !plugin.name.is_empty() && !ctx.state.plugin_enabled(&plugin.name).await {
+            continue;
+        }
+        let append = if path == "all.js" { &plugin.append_js } else { &plugin.append_css };
+        if !append.is_empty() {
+            body.push(b'\n');
+            body.extend_from_slice(append);
+        }
+    }
+    Some(body)
+}
+
 /// Serve `/uimedia/*` from the embedded wrapper runtime, with plugin
 /// contributions: `all.js`/`all.css` get each plugin's client code appended,
 /// and plugins can add extra files (e.g. the sidebar's `globe/*`).
@@ -1415,23 +1435,8 @@ async fn serve_uimedia(State(ctx): State<Ctx>, Path(path): Path<String>) -> Resp
         ], PROCESSOR).into_response();
     }
     let ct = content_type(&path);
-    // Base bundle + each *enabled* plugin's appended JS/CSS (assembled per
-    // request, so enabling/disabling a plugin takes effect on the next reload).
-    if path == "all.js" || path == "all.css" {
-        if let Some(file) = UIMEDIA.get_file(&path) {
-            let mut body = file.contents().to_vec();
-            for pm in &ctx.media.plugins {
-                if !pm.name.is_empty() && !ctx.state.plugin_enabled(&pm.name).await {
-                    continue;
-                }
-                let append = if path == "all.js" { &pm.append_js } else { &pm.append_css };
-                if !append.is_empty() {
-                    body.push(b'\n');
-                    body.extend_from_slice(append);
-                }
-            }
-            return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response();
-        }
+    if let Some(body) = wrapper_bundle(&ctx, &path).await {
+        return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response();
     }
     // Plugin-provided static files (e.g. globe assets) - only for enabled plugins.
     for pm in &ctx.media.plugins {
