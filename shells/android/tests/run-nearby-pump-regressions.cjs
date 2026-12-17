@@ -11,8 +11,8 @@ const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'epix-nearby-pump-'));
 const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java';
 const source = path.resolve(__dirname, '../app/src/main/java/zone/epix/app');
 const output = path.join(temporary, 'pump-tests.jar');
-const args = ['NearbyTransport.kt', 'NearbyPump.kt', 'NearbyPermissions.kt'].map(name => path.join(source, name));
-args.push(path.join(__dirname, 'NearbyPumpTests.kt'), '-classpath', coroutines,
+const args = ['NearbyTransport.kt', 'NearbyPump.kt', 'NearbyPermissions.kt', 'NearbyMeshControls.kt'].map(name => path.join(source, name));
+args.push(path.join(__dirname, 'NearbyPumpTests.kt'), path.join(__dirname, 'NearbyMeshUiTests.kt'), '-classpath', coroutines,
   '-jvm-target', '17', '-include-runtime', '-d', output);
 
 function run(command, commandArgs) {
@@ -28,7 +28,9 @@ try {
   } else {
     run(process.env.KOTLINC || 'kotlinc', args);
   }
-  run(java, ['-cp', [output, coroutines].join(path.delimiter), 'zone.epix.app.NearbyPumpTestsKt']);
+  for (const suite of ['NearbyPumpTestsKt', 'NearbyMeshUiTestsKt']) {
+    run(java, ['-cp', [output, coroutines].join(path.delimiter), 'zone.epix.app.' + suite]);
+  }
 } finally {
   fs.rmSync(temporary, { recursive: true });
 }

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -30,13 +31,14 @@ internal class NearbyMeshUi(
     private val switches = mutableMapOf<NearbyKind, Switch>()
     private val details = mutableMapOf<NearbyKind, TextView>()
     private var summary: TextView? = null
+    private var actionButton: Button? = null
     private var failure: String? = null
     private val permissionPrompt = activity.registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         val kinds = pendingEnable
         pendingEnable = emptySet()
-        if (!activity.isDestroyed && !activity.isFinishing) enableGranted(kinds)
+        if (kinds.isNotEmpty() && !activity.isDestroyed && !activity.isFinishing) enableGranted(kinds)
     }
 
     fun show() {
@@ -45,12 +47,15 @@ internal class NearbyMeshUi(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(12), dp(24), dp(12))
         }
-        content.addView(label("Connect directly to nearby EpixNet devices without Internet. Your device can relay mesh traffic while connected. Enable the radios you want to use."))
+        content.addView(label("Connect directly to nearby EpixNet devices without internet. Your device can relay mesh traffic while connected."))
         if (Build.VERSION.SDK_INT in 29..32) {
             val discovery = if (Build.VERSION.SDK_INT <= 30) "nearby discovery" else "Wi-Fi Aware discovery"
             content.addView(label("Android requires location permission for $discovery on this version. Nearby mesh does not read your position."))
         }
-        summary = label("").apply { setPadding(0, dp(16), 0, dp(12)) }
+        summary = label("").apply {
+            setPadding(0, dp(16), 0, dp(12))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         content.addView(summary)
         for (kind in NearbyKind.entries) {
             val capability = capability(kind)
@@ -75,18 +80,11 @@ internal class NearbyMeshUi(
             details[kind] = label(capability.detail).apply { setPadding(0, 0, 0, dp(16)) }
             content.addView(details.getValue(kind))
         }
-        content.addView(Button(activity).apply {
-            text = "Start nearby mesh"
+        actionButton = Button(activity).apply {
             isAllCaps = false
             minimumHeight = dp(48)
-            setOnClickListener {
-                val wanted = NearbyKind.entries.filter { NearbyMeshSettings.wanted(activity, it) }.toSet()
-                if (wanted.isEmpty()) {
-                    failure = "Choose Bluetooth or Wi-Fi Aware first."
-                    render(NearbyMeshSettings.state.value)
-                } else requestEnable(wanted)
-            }
-        }, LinearLayout.LayoutParams(-1, -2))
+        }
+        content.addView(actionButton, LinearLayout.LayoutParams(-1, -2))
         content.addView(Button(activity).apply {
             text = "Android radio settings"
             isAllCaps = false
@@ -105,6 +103,7 @@ internal class NearbyMeshUi(
             observer = null
             dialog = null
             summary = null
+            actionButton = null
             switches.clear()
             details.clear()
         }
@@ -147,21 +146,50 @@ internal class NearbyMeshUi(
 
     private fun render(state: NearbyUiState) {
         updating = true
-        summary?.text = failure ?: state.policy
+        val selected = NearbyKind.entries.filter { NearbyMeshSettings.wanted(activity, it) }.toSet()
+        val action = nearbyMeshAction(selected, state.statuses, state.connections, failure != null)
+        val message = failure ?: when {
+            selected.isEmpty() -> "Turn on a radio to start nearby mesh."
+            action == null -> "The selected radios are unavailable."
+            action == NearbyMeshAction.STOP -> "Nearby mesh is on."
+            action == NearbyMeshAction.RETRY -> "Nearby mesh could not start."
+            else -> state.policy
+        }
+        if (summary?.text != message) summary?.text = message
+        actionButton?.apply {
+            visibility = if (action == null) View.GONE else View.VISIBLE
+            text = action?.label
+            setOnClickListener {
+                when (action) {
+                    NearbyMeshAction.STOP -> stopNearby()
+                    NearbyMeshAction.START, NearbyMeshAction.RETRY -> requestEnable(selected)
+                    null -> Unit
+                }
+            }
+        }
         for (kind in NearbyKind.entries) {
             val supported = capability(kind)
             switches[kind]?.isEnabled = supported.supported
-            switches[kind]?.isChecked = NearbyMeshSettings.wanted(activity, kind)
+            switches[kind]?.isChecked = kind in selected
             val count = state.connections[kind] ?: 0
             details[kind]?.text = when {
                 !supported.supported -> supported.detail
-                !NearbyMeshSettings.wanted(activity, kind) -> "Off"
+                kind !in selected -> "Off"
                 NearbyMeshSettings.missing(activity, kind).isNotEmpty() -> "Nearby permission is needed"
                 count > 0 -> if (count == 1) "1 nearby connection" else "$count nearby connections"
                 else -> state.statuses[kind]?.detail ?: "Starting"
             }
         }
         updating = false
+    }
+
+    private fun stopNearby() {
+        // Match the notification's Stop action. Leave global mesh policy alone.
+        pendingEnable = emptySet()
+        failure = null
+        NearbyKind.entries.forEach { NearbyMeshSettings.setWanted(activity, it, false) }
+        NearbyMeshService.resumeIfWanted(activity)
+        render(NearbyMeshSettings.state.value)
     }
 
     private fun capability(kind: NearbyKind): NearbyCapability = when {
