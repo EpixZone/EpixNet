@@ -105,7 +105,8 @@ internal class GeckoResult<T> {
 }
 internal class GeckoSession {
     var navigationDelegate: Any? = Any()
-    var progressDelegate: Any? = Any()
+    interface ProgressDelegate
+    var progressDelegate: ProgressDelegate? = null
     var contentDelegate: Any? = Any()
     var promptDelegate: Any? = Any()
     var permissionDelegate: Any? = Any()
@@ -266,9 +267,10 @@ internal class Shell(private val manager: ConnectivityManager?) : Activity() {
         addonDialogContent = Any()
         wallet = Any()
         val main = GeckoSession()
-        val popup = GeckoSession()
+        val popup = newPopupSession()
+        check(ownsSession(popup) && popup.progressDelegate != null) { "popup must receive progress events before binding" }
         sessions.addAll(listOf(main, popup))
-        ownedSessions.addAll(sessions)
+        ownedSessions.add(main)
         tabs.add(Tab(main))
         geckoView = GeckoView(main)
         val popupView = GeckoView(popup)

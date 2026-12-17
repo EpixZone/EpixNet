@@ -228,6 +228,9 @@ impl EpixNode {
             };
             let app = tower::ServiceExt::<axum::extract::Request>::map_request(
                 server.router(), epix_ui::rewrite_proxy_host);
+            #[cfg(target_os = "ios")]
+            let listener = epix_ui::ios_listener::IosListener::new(listener, running.state.listener_wake())
+                .map_err(|e| format!("browser proxy: {e}"))?;
             tokio::spawn(proxy::serve(listener, app, ca,
                 Arc::new(std::sync::atomic::AtomicBool::new(true))));
             tokio::spawn(async move {

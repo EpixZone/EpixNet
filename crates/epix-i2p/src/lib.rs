@@ -31,6 +31,8 @@ use tokio::sync::{mpsc, Mutex, RwLock};
 use yosemite::{style::Stream, DestinationKind, RouterApi, Session, SessionOptions};
 
 mod eepsite;
+#[cfg(all(feature = "embedded", any(target_os = "ios", test)))]
+mod ios_wake;
 #[cfg(feature = "embedded")]
 mod netdb_prune;
 mod router;
@@ -133,6 +135,7 @@ impl I2pStatus {
 }
 
 /// I2P startup configuration.
+#[derive(Clone)]
 pub struct I2pConfig {
     pub mode: I2pMode,
     /// External router's SAM TCP port (I2P's default is 7656). Ignored for the
@@ -158,6 +161,8 @@ pub(crate) type SharedStatus = Arc<RwLock<I2pStatus>>;
 pub struct I2p {
     status: SharedStatus,
     transport: I2pTransport,
+    #[cfg(all(feature = "embedded", any(target_os = "ios", test)))]
+    _router_stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl I2p {
@@ -178,7 +183,13 @@ impl I2p {
                 }
             });
         }
-        (Self { status, transport }, rx)
+        let handle = Self {
+            status,
+            transport,
+            #[cfg(all(feature = "embedded", any(target_os = "ios", test)))]
+            _router_stop: None,
+        };
+        (handle, rx)
     }
 
     /// A snapshot of the I2P status for the UI.
@@ -213,11 +224,17 @@ async fn bringup(config: I2pConfig, status: SharedStatus, tx: mpsc::Sender<PeerS
 
     // Inbound: a server session on our persistent destination - our advertised
     // I2P address; accept forever and hand streams to the node's server.
-    let mut inbound = Some(
-        new_persistent_session(sam_port, &identity.private_key)
-            .await
-            .map_err(|e| Error::Protocol(format!("i2p inbound session: {e}")))?,
-    );
+    let mut session = new_persistent_session(sam_port, &identity.private_key).await;
+    // Suspension can interrupt just the initial handshake while the embedded
+    // SAM listener survives. Retry once with the same destination in that case.
+    if cfg!(target_os = "ios")
+        && config.mode == I2pMode::Embedded
+        && matches!(&session, Err(yosemite::Error::IoError(_)))
+    {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        session = new_persistent_session(sam_port, &identity.private_key).await;
+    }
+    let mut inbound = Some(session.map_err(|e| Error::Protocol(format!("i2p inbound session: {e}")))?);
     let b32 = b32_address(&identity.destination).unwrap_or_default();
     {
         let mut s = status.write().await;

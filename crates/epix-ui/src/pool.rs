@@ -888,8 +888,13 @@ impl AppState {
             return rules.clone();
         }
         let local_weeks = self.pool_retention_weeks(address).await;
-        let rules =
-            self.declared_pool_rules(self.content(address).await.as_ref(), address, local_weeks);
+        // The channel worker polls before the first clone. A missing root
+        // has no rules yet, but caching that answer would hide the first
+        // descriptor when a registered placeholder loads from disk.
+        let Some(content) = self.content(address).await else {
+            return Vec::new();
+        };
+        let rules = self.declared_pool_rules(Some(&content), address, local_weeks);
         self.pool_rules.write().await.insert(address.to_string(), rules.clone());
         if !self.pool_is_retired(address) {
             if let Some(why) = self.pool_floor_refusal(address).await {

@@ -36,6 +36,10 @@ def declaration(name):
     return matches[0]
 
 
+for popup in ("onAddonPopup", "openPopupSession"):
+    if "newPopupSession()" not in method(popup).partition("setSession(")[0]:
+        raise SystemExit(f"{popup} must initialize progress handling before attaching its view")
+
 polls = re.findall(r"        // Reflect the Tor state[^\n]*\n(        scope.launch \{.*?^        })", source, re.M | re.S)
 if len(polls) != 1:
     raise SystemExit("Expected one production Tor-status poller")
@@ -44,7 +48,7 @@ replacements = {
         "activityJob", "scope", "ownsSession")),
     "// INSERT_PRODUCTION_METHODS": "\n".join(method(name) for name in (
         "watchConnectivity", "onDestroy", "disposeSession", "cancelSessionRequests", "showOwnedDialog",
-        "registerPrompt", "dismissFilePrompt")),
+        "registerPrompt", "dismissFilePrompt", "newPopupSession")),
     "// INSERT_PRODUCTION_TOR_POLLER": polls[0],
 }
 kotlin = (root / "tests/run-activity-lifecycle-regressions.kt").read_text()

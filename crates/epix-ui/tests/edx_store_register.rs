@@ -53,6 +53,11 @@ async fn loading_a_xite_registers_its_files_into_the_edx_store() {
     state
         .add_xite(&address, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
         .await;
+    let index = epix_blob::manifest::edx_entry(&content, "index.html").unwrap();
+    assert!(
+        store.contains(index.b3).unwrap(),
+        "an existing manifest must register even before the in-memory root loads"
+    );
     assert!(state.load_content_from_disk(&address).await, "verified load from disk");
 
     // Every declared file's own BLAKE3 object is now in the store, so EDX
@@ -70,6 +75,46 @@ async fn loading_a_xite_registers_its_files_into_the_edx_store() {
     for id in epix_blob::manifest::bundles(&content).keys() {
         assert!(store.contains(*id).unwrap(), "declared bundle {id} should be registered");
     }
+}
+
+#[tokio::test]
+async fn edx_registration_waits_for_a_placeholder_manifest_then_registers_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pending");
+    let storage = XiteStorage::new(&root);
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let store = Arc::new(Store::open(dir.path().join("store")).unwrap());
+    let state = AppState::new("test");
+    state.set_edx_store(store.clone()).await.unwrap();
+    state
+        .add_xite(
+            &address,
+            XiteEntry {
+                storage: storage.clone(),
+                content: None,
+            },
+        )
+        .await;
+    assert!(state.has_xite(&address).await);
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(state.edx_register_xite(&address).await.is_none());
+    let warning = format!("edx_register {address}:");
+    assert!(!state.console_log_read("").await.to_string().contains(&warning));
+
+    let mut xite = Xite::new(Address::parse(address.clone()).unwrap(), storage);
+    xite.storage.write("index.html", b"first download").unwrap();
+    xite.sign(&key, 1000.0).unwrap();
+    let entry =
+        epix_blob::manifest::edx_entry(xite.content.as_ref().unwrap(), "index.html").unwrap();
+    assert!(state.load_content_from_disk(&address).await);
+    assert!(store.contains(entry.b3).unwrap());
+    assert!(!state.console_log_read("").await.to_string().contains(&warning));
+
+    // Losing an already-loaded manifest is a real error.
+    std::fs::remove_file(root.join("content.json")).unwrap();
+    assert!(state.edx_register_xite(&address).await.is_none());
+    assert!(state.console_log_read("").await.to_string().contains(&warning));
 }
 
 #[tokio::test]

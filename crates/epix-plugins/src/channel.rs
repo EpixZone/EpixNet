@@ -2085,7 +2085,12 @@ async fn install_channel_rln(
             .store(true, std::sync::atomic::Ordering::Release);
     }
     state.set_pool_admission(rln.clone()).await;
-    rln.refresh(state, xite).await;
+    // A cold clone may not even have a storage entry yet. Keep admission
+    // closed until the first scan sees a root, without treating a placeholder
+    // as a signed decision to disable RLN and discard its root history.
+    if state.content(xite).await.is_some() {
+        rln.refresh(state, xite).await;
+    }
     state.install_capability(crate::rln::RLN_CAP, rln.clone());
     tokio::spawn(crate::rln::monitor_xid_roster(
         state.clone(),
@@ -2557,7 +2562,7 @@ async fn ensure_initial_scan(state: &Arc<AppState>, ms: &Arc<ChannelState>) -> b
         return false;
     }
     ms.initial_scan.get_or_try_init(|| async {
-        // The gate was built before the root was there to describe it.
+        // A fresh clone had no root when we installed admission at startup.
         if let Some(rln) = state.capability::<crate::rln::RlnAdmission>(crate::rln::RLN_CAP) {
             rln.refresh(state, &ms.xite).await;
         }
@@ -5011,6 +5016,67 @@ mod readiness_tests {
     use epix_xite::XiteStorage;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn cold_mail_admission_waits_for_the_first_root_and_recovers_without_restart() {
+        use crate::rln::{RlnAdmission, RLN_CAP};
+        use epix_rln::{commitment_to_hex, RlnIdentity};
+
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let state = AppState::new("test");
+        let ms = Arc::new(ChannelState::new(
+            Arc::new(ChannelDb::memory().unwrap()),
+            Arc::new(epix_channel::IdentityDb::memory().unwrap()),
+            Arc::new(epix_pairwise_engine::PairwiseEngine),
+            super::DIRECTORY_XITE.into(),
+            address.clone(),
+        ));
+        super::install_channel_rln(&state, &ms, &address).await;
+        let admission = state.capability::<RlnAdmission>(RLN_CAP).unwrap();
+        assert!(ms.rln_usage_ready.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!admission.has_gate(&address));
+        assert!(state.server_errors().await.is_empty());
+        assert_eq!(channel_readiness(&state, &ms).await.0, "absent");
+
+        let dir = tempfile::tempdir().unwrap();
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: XiteStorage::new(dir.path()),
+                    content: None,
+                },
+            )
+            .await;
+        assert_eq!(channel_readiness(&state, &ms).await.0, "downloading");
+        assert!(!super::ensure_initial_scan(&state, &ms).await);
+        let member = RlnIdentity::from_seed(b"mail startup");
+        let mut root = json!({
+            "address": address, "files": {},
+            "pool": { "channels": {
+                "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+                "pow_bits": 20, "pad_buckets": [20480, 40960, 131072],
+                "max_record_bytes": 200000, "max_shard_bytes": 6000000,
+                "rln_required": true, "rln_limit": 2,
+                "rln_roster": [commitment_to_hex(&member.commitment())]
+            }}
+        });
+        state.update_content(&address, Some(root.clone())).await;
+        assert_eq!(channel_readiness(&state, &ms).await.0, "ready");
+        super::ensure_channel_xite(&state, &ms).await;
+        assert!(super::ensure_initial_scan(&state, &ms).await);
+        assert!(admission.is_member(&address, &member));
+        assert!(state.server_errors().await.is_empty());
+
+        // A real refresh failure still revokes the previously working gate.
+        root["pool"]["channels"]["rln_roster_source"] = json!("invalid");
+        state.update_content(&address, Some(root)).await;
+        state.refresh_pool_rules(&address).await;
+        assert!(!admission.has_gate(&address));
+        assert!(state.server_errors().await.iter().any(|line| {
+            line[2].as_str().is_some_and(|s| s.contains("unknown RLN roster source"))
+        }));
+    }
 
     /// A channel pool that asks for less than the node's floors is not
     /// carried, and the page is told so with the reason, not left with "no

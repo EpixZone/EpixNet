@@ -146,6 +146,13 @@ class Node {
 data class StartupRequest(val dataDir: String, val target: String, val version: String,
                           val torClearnet: Boolean, val uiPort: Int)
 data class BootResult(val attemptId: Long, val state: NodeState?, val error: String?, val succeeded: Boolean, val uiBase: String? = "http://127.0.0.1:42222")
+object EmbeddedBrowserHost {
+    var installation: CompletableDeferred<Unit>? = null
+    suspend fun awaitWalletInstallation() {
+        check(Scheduler.lane == "MAIN")
+        installation?.await()
+    }
+}
 object EmbeddedNodeHost {
     data class Pending(val request: StartupRequest, val retryOf: Long?, val resetConfig: Boolean,
                        val result: CompletableDeferred<BootResult> = CompletableDeferred())
@@ -457,6 +464,21 @@ fun main() {
         val request = EmbeddedNodeHost.requests.single().request
         verify(request.target == "dashboard.epix" && request.torClearnet && request.uiPort == 42222,
             "shared boot receives target, saved routing and expected port")
+    }
+    for (dispose in listOf(false, true)) scenario { shell ->
+        val installing = CompletableDeferred<Unit>()
+        EmbeddedBrowserHost.installation = installing
+        shell.restoredUrls = listOf("http://127.0.0.1:42222/dashboard.epix", "https://example.test")
+        shell.bootAndOpen("dashboard.epix"); Scheduler.drain()
+        EmbeddedNodeHost.complete(NodeState.SERVING); Scheduler.drain()
+        verify(shell.proxyUpdates == 1 && shell.tabs.single().session.urls.isEmpty(),
+            "proxy installed while restored requests wait for wallet replacement")
+        if (dispose) shell.dispose()
+        verify(installing.complete(Unit), "disposing a waiter does not cancel process installation")
+        Scheduler.drain()
+        verify(shell.tabs.sumOf { it.session.urls.size } == (if (dispose) 0 else 2),
+            "wallet replacement releases only the active startup")
+        EmbeddedBrowserHost.installation = null
     }
     scenario { selected ->
         selected.bootAndOpen("dashboard.epix"); Scheduler.drain()

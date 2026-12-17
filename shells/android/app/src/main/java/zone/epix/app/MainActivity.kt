@@ -1941,6 +1941,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             wakeNodeForForeground()
             updateSplash(SplashStage.CONNECTING)
             val ready = awaitUiPort()
+            if (ready) EmbeddedBrowserHost.awaitWalletInstallation()
             if (disposed || generation != startupGeneration) return@launch
             if (ready) {
                 updateSplash(SplashStage.OPENING)
@@ -2265,11 +2266,20 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         return true
     }
 
+    private fun newPopupSession(): GeckoSession {
+        val session = GeckoSession()
+        // GeckoView's progress actors send paint and page events to every window
+        // once a tab enables them. Enable the receiving module before Gecko opens
+        // this window, without recording ephemeral extension pages in tab history.
+        session.progressDelegate = object : GeckoSession.ProgressDelegate {}
+        ownedSessions.add(session)
+        return session
+    }
+
     override fun onAddonPopup(source: WebExtension, action: WebExtension.Action): GeckoResult<GeckoSession>? {
         if (disposed) return null
         addonPopups[source.id]?.let { it.dismiss(); return null }
-        val session = GeckoSession()
-        ownedSessions.add(session)
+        val session = newPopupSession()
         session.promptDelegate = buildPromptDelegate()
         session.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<org.mozilla.geckoview.AllowOrDeny>? =
@@ -2557,8 +2567,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         // sign approval) replaces the popup's dialog.
         walletDialog?.dismiss()
         check(!disposed)
-        val popupSession = GeckoSession()
-        ownedSessions.add(popupSession)
+        val popupSession = newPopupSession()
         lateinit var dialog: AlertDialog
         popupSession.permissionDelegate = walletPermissionDelegate
         popupSession.promptDelegate = buildPromptDelegate()

@@ -27,19 +27,20 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
 /// Serve the browser proxy on `listener`: TLS-terminate `CONNECT` (https) and
 /// serve plain http, both feeding `app` (the node's UI router, already wrapped
-/// with the transparent-proxy host rewrite). Runs until the listener errors.
+/// with the transparent-proxy host rewrite). The listener handles accept errors.
 /// `secure` is shared with the launcher: it flips to `true` once the local CA is
 /// confirmed trusted (so `https://*.epix` validates). While it is `false` we
 /// must serve plain http, because the browser cannot complete the TLS handshake
 /// yet; once true, plain-http xite loads are upgraded to https.
 pub async fn serve<S>(
-    listener: TcpListener,
+    mut listener: impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr>,
     app: S,
     ca: Arc<LocalCa>,
     secure: Arc<AtomicBool>,
@@ -64,7 +65,7 @@ where
     let tls = TlsAcceptor::from(Arc::new(tls_config));
 
     loop {
-        let (sock, _peer) = listener.accept().await?;
+        let (sock, _peer) = listener.accept().await;
         let _ = sock.set_nodelay(true);
         let app = app.clone();
         let tls = tls.clone();

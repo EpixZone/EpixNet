@@ -24,6 +24,8 @@ mod file_revert;
 mod xite_zip;
 mod xite_zip_http;
 pub mod geoip;
+#[cfg(any(target_os = "ios", test))]
+pub mod ios_listener;
 pub mod local_feed;
 mod nmh_auth;
 mod nmh_status;
@@ -334,6 +336,13 @@ impl UiServer {
             rewrite_proxy_host,
         );
         let app = Router::new().fallback_service(rewritten);
+        #[cfg(target_os = "ios")]
+        let listener = {
+            // Axum provides SocketAddr connect info for custom listeners via TapIo.
+            use axum::serve::ListenerExt;
+            ios_listener::IosListener::new(listener, self.ctx.state.listener_wake())?
+                .tap_io(|stream| { let _ = stream.set_nodelay(true); })
+        };
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),

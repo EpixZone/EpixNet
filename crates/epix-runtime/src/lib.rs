@@ -201,7 +201,12 @@ impl NodeRuntime {
         // Reserve before returning, including offline and no-Tor builds. No
         // shell can accidentally send traffic to somebody else's fixed port.
         if let Some(port) = self.config.tor_socks_port {
-            let (control, task) = socks::SocksControl::bind(port, self.shutdown.clone())?;
+            let (control, task) = socks::SocksControl::bind(
+                port,
+                self.shutdown.clone(),
+                #[cfg(target_os = "ios")]
+                self.state.listener_wake(),
+            )?;
             self.state.set_tor_socks_port(Some(control.port())).await;
             self.socks = Some(control);
             self.handles.push(task);
@@ -2870,6 +2875,9 @@ async fn i2p_loop(
         data_dir,
     };
     state.log("INFO", format!("I2P: starting ({mode} router) in the background")).await;
+    #[cfg(all(target_os = "ios", feature = "i2p-embedded"))]
+    let (i2p, mut inbound) = epix_i2p::I2p::spawn_with_wake(config, state.listener_wake());
+    #[cfg(not(all(target_os = "ios", feature = "i2p-embedded")))]
     let (i2p, mut inbound) = epix_i2p::I2p::spawn(config);
     let inbound_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2938,6 +2946,11 @@ async fn i2p_loop(
         // node can dial I2P but must not announce an unserved destination.
         // Once ready, publish our `.b32.i2p` (minus the `.i2p` suffix) so PEX
         // advertises us and peers can reach + gossip us over I2P.
+        if announced_b32 && s.b32.is_empty() {
+            state.clear_i2p_address().await;
+            epix_protocol::update_self_advert(|a| a.i2p = None);
+            announced_b32 = false;
+        }
         if !announced_b32 && inbound_ready.load(std::sync::atomic::Ordering::Acquire) {
             if let Some(host) = s.b32.strip_suffix(".i2p") {
                 state.set_i2p_address(host).await;

@@ -30,10 +30,16 @@ pub(crate) struct SocksControl {
 }
 
 impl SocksControl {
-    pub(crate) fn bind(start: u16, shutdown: Arc<Notify>) -> io::Result<(Self, JoinHandle<()>)> {
+    pub(crate) fn bind(
+        start: u16,
+        shutdown: Arc<Notify>,
+        #[cfg(target_os = "ios")] wake: watch::Receiver<()>,
+    ) -> io::Result<(Self, JoinHandle<()>)> {
         let listener = epix_core::ports::bind_loopback_listener(start)?;
         let port = listener.local_addr()?.port();
         let listener = TcpListener::from_std(listener)?;
+        #[cfg(target_os = "ios")]
+        let listener = epix_ui::ios_listener::IosListener::new(listener, wake)?;
         let (route, receiver) = watch::channel(None);
         let (stopped, stop_receiver) = watch::channel(false);
         let task = tokio::spawn(serve(listener, receiver, stop_receiver, shutdown));
@@ -67,7 +73,8 @@ impl SocksControl {
 }
 
 async fn serve(
-    listener: TcpListener,
+    #[cfg(not(target_os = "ios"))] listener: TcpListener,
+    #[cfg(target_os = "ios")] mut listener: epix_ui::ios_listener::IosListener,
     mut route: watch::Receiver<Route>,
     mut stopped: watch::Receiver<bool>,
     shutdown: Arc<Notify>,
