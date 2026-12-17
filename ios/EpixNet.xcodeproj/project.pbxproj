@@ -8,6 +8,10 @@
 
 /* Begin PBXBuildFile section */
 		E000000000000000000000A3 /* NodeLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = E000000000000000000000A2 /* NodeLifecycle.swift */; };
+		E000000000000000000000B1 /* NearbyRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = E000000000000000000000B0 /* NearbyRelay.swift */; };
+		E000000000000000000000B3 /* NearbyMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = E000000000000000000000B2 /* NearbyMesh.swift */; };
+		E000000000000000000000B5 /* BleMeshTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = E000000000000000000000B4 /* BleMeshTransport.swift */; };
+		E000000000000000000000B7 /* WifiAwareMeshTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = E000000000000000000000B6 /* WifiAwareMeshTransport.swift */; };
 		E000000000000000000000A1 /* RefusingTorProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E000000000000000000000A0 /* RefusingTorProxy.swift */; };
 		E00000000000000000000029 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000017 /* PrivacyInfo.xcprivacy */; };
 		E00000000000000000000020 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000010 /* AppDelegate.swift */; };
@@ -21,6 +25,10 @@
 
 /* Begin PBXFileReference section */
 		E000000000000000000000A2 /* NodeLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NodeLifecycle.swift; path = "../../shells/ios/EpixBrowser/NodeLifecycle.swift"; sourceTree = "<group>"; };
+		E000000000000000000000B0 /* NearbyRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NearbyRelay.swift; path = "../../shells/ios/EpixBrowser/NearbyRelay.swift"; sourceTree = "<group>"; };
+		E000000000000000000000B2 /* NearbyMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NearbyMesh.swift; path = "../../shells/ios/EpixBrowser/NearbyMesh.swift"; sourceTree = "<group>"; };
+		E000000000000000000000B4 /* BleMeshTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BleMeshTransport.swift; path = "../../shells/ios/EpixBrowser/BleMeshTransport.swift"; sourceTree = "<group>"; };
+		E000000000000000000000B6 /* WifiAwareMeshTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WifiAwareMeshTransport.swift; path = "../../shells/ios/EpixBrowser/WifiAwareMeshTransport.swift"; sourceTree = "<group>"; };
 		E000000000000000000000A0 /* RefusingTorProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RefusingTorProxy.swift; path = "../../shells/ios/EpixBrowser/RefusingTorProxy.swift"; sourceTree = "<group>"; };
 		E00000000000000000000017 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		E00000000000000000000010 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppDelegate.swift; path = "../../shells/ios/EpixBrowser/AppDelegate.swift"; sourceTree = "<group>"; };
@@ -49,6 +57,10 @@
 			children = (
 				E00000000000000000000010 /* AppDelegate.swift */,
 				E000000000000000000000A2 /* NodeLifecycle.swift */,
+				E000000000000000000000B0 /* NearbyRelay.swift */,
+				E000000000000000000000B2 /* NearbyMesh.swift */,
+				E000000000000000000000B4 /* BleMeshTransport.swift */,
+				E000000000000000000000B6 /* WifiAwareMeshTransport.swift */,
 				E000000000000000000000A0 /* RefusingTorProxy.swift */,
 				E00000000000000000000015 /* epix-icon.png */,
 				E00000000000000000000025 /* epix-mark-white.png */,
@@ -172,6 +184,10 @@
 			files = (
 				E00000000000000000000020 /* AppDelegate.swift in Sources */,
 				E000000000000000000000A3 /* NodeLifecycle.swift in Sources */,
+				E000000000000000000000B1 /* NearbyRelay.swift in Sources */,
+				E000000000000000000000B3 /* NearbyMesh.swift in Sources */,
+				E000000000000000000000B5 /* BleMeshTransport.swift in Sources */,
+				E000000000000000000000B7 /* WifiAwareMeshTransport.swift in Sources */,
 				E000000000000000000000A1 /* RefusingTorProxy.swift in Sources */,
 				E00000000000000000000021 /* epix_ffi.swift in Sources */,
 			);
@@ -238,6 +254,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = EpixNet/EpixNet.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -275,6 +292,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = EpixNet/EpixNet.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;
