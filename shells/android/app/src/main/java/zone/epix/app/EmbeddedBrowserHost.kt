@@ -5,6 +5,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
@@ -47,8 +49,7 @@ internal object EmbeddedBrowserHost {
     private var wallet: WebExtension? = null
     private var activity: WeakReference<WalletHost>? = null
     private var attachmentToken = 0L
-    private var installationToken = 0L
-    private var pendingInstallation: Long? = null
+    private var pendingInstallation: CompletableDeferred<Unit>? = null
     private var walletIdentity: Pair<String, String>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -94,7 +95,7 @@ internal object EmbeddedBrowserHost {
         walletIdentity = identity
         if (wallet != null || pendingInstallation != null) return
 
-        val token = ++installationToken
+        val token = CompletableDeferred<Unit>()
         pendingInstallation = token
         val installation = try {
             runtime.webExtensionController.ensureBuiltIn(
@@ -108,7 +109,7 @@ internal object EmbeddedBrowserHost {
         // callbacks capture only process state and resolve the current host.
         installation.withHandler(mainHandler).accept({ extension ->
             requireMainThread()
-            if (pendingInstallation != token) return@accept
+            if (pendingInstallation !== token) return@accept
             if (extension == null) {
                 installFailed(token, IllegalStateException("Wallet installation returned no extension"))
                 return@accept
@@ -124,16 +125,29 @@ internal object EmbeddedBrowserHost {
             wallet = extension
             pendingInstallation = null
             currentHost()?.onWalletInstalled(extension)
+            token.complete(Unit)
         }, { error ->
             installFailed(token, error ?: IllegalStateException("Wallet installation failed"))
         })
     }
 
-    private fun installFailed(token: Long, error: Throwable) {
+    private fun installFailed(token: CompletableDeferred<Unit>, error: Throwable) {
         requireMainThread()
-        if (pendingInstallation != token) return
+        if (pendingInstallation !== token) return
         pendingInstallation = null
         Log.w("EpixWallet", "wallet install failed", error)
+        token.complete(Unit)
+    }
+
+    // On an upgrade Gecko retires the previous extension's primed proxy listeners.
+    // Let that handoff finish before issuing page requests. A stuck optional wallet
+    // must not prevent startup or change the browser's independently applied proxy.
+    suspend fun awaitWalletInstallation(timeoutMillis: Long = 5_000L) {
+        requireMainThread()
+        val installation = pendingInstallation ?: return
+        if (withTimeoutOrNull(timeoutMillis) { installation.await() } == null) {
+            Log.w("EpixWallet", "Wallet installation pending, retaining browser proxy settings")
+        }
     }
 
     private fun currentHost(): WalletHost? {

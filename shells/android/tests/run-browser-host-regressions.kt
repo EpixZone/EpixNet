@@ -5,6 +5,9 @@ import android.os.Looper
 import android.util.Log
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
@@ -195,11 +198,37 @@ private fun detachedInstall() {
     noHost(extension)
 }
 
+private fun startup() = runBlocking {
+    val controller = runtime().webExtensionController
+    val host = Host()
+    EmbeddedBrowserHost.attach(host)
+    EmbeddedBrowserHost.ensureWallet("wallet@test", "test.native")
+    val failed = launch(start = CoroutineStart.UNDISPATCHED) { EmbeddedBrowserHost.awaitWalletInstallation() }
+    verify(failed.isActive, "first navigation waits for pending install")
+    controller.installs.single().completeExceptionally(IllegalStateException("install failed"))
+    Looper.drain()
+    failed.join()
+    verify(Log.failures.size == 1 && Log.timeouts == 0, "failure releases waiting navigation immediately")
+
+    EmbeddedBrowserHost.ensureWallet("wallet@test", "test.native")
+    EmbeddedBrowserHost.awaitWalletInstallation(timeoutMillis = 0)
+    verify(Log.timeouts == 1, "stalled install has a bounded wait")
+    val waiting = launch(start = CoroutineStart.UNDISPATCHED) { EmbeddedBrowserHost.awaitWalletInstallation() }
+    verify(waiting.isActive, "timeout leaves process installation intact")
+    val extension = WebExtension()
+    controller.installs.last().complete(extension)
+    Looper.drain()
+    waiting.join()
+    EmbeddedBrowserHost.awaitWalletInstallation(timeoutMillis = 0)
+    verify(host.installed.single() === extension && Log.timeouts == 1, "successful installation releases this and future navigations")
+}
+
 fun main(args: Array<String>) {
     Looper.getMainLooper()
     when (args.single()) {
         "replacement" -> replacement()
         "detached-install" -> detachedInstall()
+        "startup" -> startup()
         else -> error("unknown scenario")
     }
     println("0 Android browser-host regression failures, $checks checks (${args.single()})")

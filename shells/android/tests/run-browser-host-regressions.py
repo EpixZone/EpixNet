@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile the real process browser host with narrow Android/Gecko doubles.
 
-Set KOTLINC and JAVA_HOME. These deterministic JVM tests check ownership and
+Set KOTLINC, JAVA_HOME and COROUTINES_JAR. These JVM tests check ownership and
 callback ordering; they do not substitute for Gecko/device lifecycle testing.
 """
 import argparse
@@ -14,6 +14,7 @@ here = pathlib.Path(__file__).resolve()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--android-root", type=pathlib.Path, default=here.parents[1])
 root = parser.parse_args().android_root
+coroutines = os.environ["COROUTINES_JAR"]
 production = root / "app/src/main/java/zone/epix/app/EmbeddedBrowserHost.kt"
 tests = root / "tests/run-browser-host-regressions.kt"
 
@@ -49,6 +50,11 @@ class Handler(val looper: Looper) {
 package android.util
 object Log {
     val failures = mutableListOf<Throwable>()
+    var timeouts = 0
+    @JvmStatic fun w(tag: String, message: String): Int {
+        check(tag == "EpixWallet" && message.contains("pending"))
+        return ++timeouts
+    }
     @JvmStatic fun w(tag: String, message: String, error: Throwable): Int {
         check(tag == "EpixWallet" && message == "wallet install failed")
         failures.add(error)
@@ -172,8 +178,9 @@ with tempfile.TemporaryDirectory(prefix="epix-browser-host-tests-") as directory
     jar = temporary / "tests.jar"
     subprocess.run([
         os.environ["KOTLINC"], *sources, str(production), str(tests),
-        "-no-reflect", "-include-runtime", "-d", str(jar),
+        "-cp", coroutines, "-no-reflect", "-include-runtime", "-d", str(jar),
     ], check=True, timeout=120)
     java = str(pathlib.Path(os.environ["JAVA_HOME"]) / "bin/java")
-    for scenario in ("replacement", "detached-install"):
-        subprocess.run([java, "-jar", str(jar), scenario], check=True, timeout=20)
+    for scenario in ("replacement", "detached-install", "startup"):
+        subprocess.run([java, "-cp", os.pathsep.join((str(jar), coroutines)),
+                        "zone.epix.app.Run_browser_host_regressionsKt", scenario], check=True, timeout=20)

@@ -1,6 +1,11 @@
+import com.android.build.api.artifact.SingleArtifact
 import java.io.FileInputStream
-import java.util.Properties
 import java.security.MessageDigest
+import java.util.Properties
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import javax.inject.Inject
 
 plugins {
     id("com.android.application")
@@ -229,6 +234,61 @@ val validateStoreWallet by tasks.registering(Exec::class) {
 }
 tasks.matching { it.name == "bundleRelease" }.configureEach {
     dependsOn(validatePlaySigning, validateStoreWallet)
+}
+
+// GeckoView 161 can deliver a final history update after the browsing context
+// has lost both references to its window (Mozilla bug 1891706, comment 53).
+// Only skip dispatch when no window remains. Live dispatch errors still surface.
+// Review this workaround when updating GeckoView. Never edit the cached AAR.
+abstract class GuardDetachedGeckoWindow : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceAssets: DirectoryProperty
+    @get:OutputDirectory
+    abstract val outputAssets: DirectoryProperty
+    @get:Inject
+    abstract val files: FileSystemOperations
+
+    @TaskAction
+    fun transform() {
+        files.sync {
+            from(sourceAssets)
+            into(outputAssets)
+            exclude("omni.ja")
+        }
+        patchSessionStore(sourceAssets.file("omni.ja").get().asFile, outputAssets.file("omni.ja").get().asFile)
+    }
+
+    private fun patchSessionStore(archive: File, output: File) {
+        ZipFile(archive).use { zip ->
+            val module = zip.getEntry("modules/GeckoViewSessionStore.sys.mjs")
+            val source = zip.getInputStream(module).use { it.readBytes() }
+            val digest = MessageDigest.getInstance("SHA-256").digest(source).joinToString("") { "%02x".format(it) }
+            check(digest == "929163ca2d8f48065987a6b9c1f52305f03174991410c8b409e4c8a052f55fb8") {
+                "GeckoView session store changed. Review the detached window guard before upgrading."
+            }
+            val updated = source.toString(Charsets.UTF_8).replace("win.WindowEventDispatcher", "win?.WindowEventDispatcher")
+            ZipOutputStream(output.outputStream().buffered()).use { patched ->
+                for (entry in zip.entries()) {
+                    // Keep the upstream order, compression method and local ZIP timestamps.
+                    val target = if (entry.method == ZipEntry.STORED) ZipEntry(entry)
+                        else ZipEntry(entry.name).apply { timeLocal = entry.timeLocal }
+                    patched.putNextEntry(target)
+                    if (entry.name == module.name) patched.write(updated.toByteArray())
+                    else zip.getInputStream(entry).use { it.copyTo(patched) }
+                    patched.closeEntry()
+                }
+            }
+        }
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val variantName = variant.name.replaceFirstChar { it.uppercase() }
+    val guard = tasks.register<GuardDetachedGeckoWindow>("guardDetachedGeckoWindow$variantName")
+    variant.artifacts.use(guard)
+        .wiredWithDirectories(GuardDetachedGeckoWindow::sourceAssets, GuardDetachedGeckoWindow::outputAssets)
+        .toTransform(SingleArtifact.ASSETS)
 }
 
 dependencies {
