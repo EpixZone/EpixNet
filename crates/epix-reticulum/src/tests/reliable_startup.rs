@@ -3,12 +3,49 @@ use crate::ReticulumTransport;
 use epix_core::PeerAddr;
 use epix_transport::Transport as PeerTransport;
 use rand_core::OsRng;
-use reticulum::destination::{link::LinkEvent, DestinationName};
+use reticulum::destination::{link::LinkEvent, DestinationName, SingleInputDestination};
 use reticulum::identity::PrivateIdentity;
 use reticulum::iface::udp::UdpInterface;
 use reticulum::transport::TransportConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
+
+#[tokio::test]
+async fn delivery_deadline_bounds_readiness_and_proof_cleanup() {
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let config = TransportConfig::new("stalled-channel", &identity, false);
+    let transport = Arc::new(Mutex::new(Transport::new(config)));
+    let dest = SingleInputDestination::new(identity, DestinationName::new("epix", "node.v2"));
+    let link = Arc::new(Mutex::new(Link::new(dest.desc, broadcast::channel(1).0)));
+    let (channel, _incoming) = Channel::new(link.clone(), &transport).await.unwrap();
+    let (_tx, mut outgoing) = mpsc::channel(1);
+
+    // Poll is_ready first so it holds the outbound lock waiting for the link.
+    // With room, the writer stalls at readiness. Without room it takes the
+    // buffered proof immediately and stalls at forget_delivered instead.
+    let _held = link.lock().await;
+    tokio::select! {
+        biased;
+        _ = channel.is_ready() => panic!("the link lock should be held"),
+        _ = async {
+            for room in [true, false] {
+                let (tx, proof) = broadcast::channel(1);
+                tx.send(true).unwrap();
+                let mut first = Delivery {
+                    sequence: 1,
+                    hash: Hash::new_empty(),
+                    deadline: Instant::now() + Duration::from_millis(20),
+                    proof: Some(proof),
+                };
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    first.wait_or_write(&channel, &mut outgoing, room),
+                ).await.expect("writer ignored the delivery deadline");
+                assert!(matches!(result, Err("mesh delivery timed out")));
+            }
+        } => {}
+    }
+}
 
 // Distinct fragments make reordering or duplication visible in the byte stream.
 fn fragments(count: usize) -> Vec<u8> {

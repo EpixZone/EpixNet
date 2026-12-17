@@ -299,6 +299,31 @@ impl Delivery {
             Err("mesh delivery proof lost")
         }
     }
+
+    /// Return another write if there is capacity, or None once this proof is consumed.
+    async fn wait_or_write(
+        &mut self,
+        channel: &Channel<StreamMessage>,
+        outgoing: &mut mpsc::Receiver<WriteMessage>,
+        room: bool,
+    ) -> Result<Option<WriteMessage>, &'static str> {
+        // A retry can hold the outbound lock while an interface is stalled.
+        // Readiness, waiting for proof and cleanup share the original deadline.
+        timeout_at(self.deadline, async {
+            let ready = room && channel.is_ready().await;
+            tokio::select! {
+                biased;
+                result = self.wait(channel) => {
+                    result?;
+                    channel.forget_delivered(&self.hash).await;
+                    Ok(None)
+                }
+                Some(write) = outgoing.recv(), if ready => Ok(Some(write)),
+            }
+        })
+        .await
+        .unwrap_or(Err("mesh delivery timed out"))
+    }
 }
 
 async fn write_messages(
@@ -313,26 +338,19 @@ async fn write_messages(
         let write = if let Some(first) = pending.front_mut() {
             // Only the head may advance flush. Later proofs stay buffered
             // while a lost packet is retried, keeping the reorder span bounded.
-            tokio::select! {
-                biased;
-                result = timeout_at(first.deadline, first.wait(channel)) => {
-                    result.map_err(|_| "mesh delivery timed out")??;
-                    channel.forget_delivered(&first.hash).await;
-                    let mut progress = progress.lock().unwrap();
-                    progress.delivered = first.sequence;
-                    progress.wake();
-                    pending.pop_front();
-                    continue;
-                }
-                Some(write) = outgoing.recv(), if room && channel.is_ready().await => {
-                    if matches!(write.message, StreamMessage::Finish) {
-                        // A peer can close as soon as it receives the end marker.
-                        finish = Some(write);
-                        continue;
-                    }
-                    write
-                }
+            let Some(write) = first.wait_or_write(channel, &mut outgoing, room).await? else {
+                let mut progress = progress.lock().unwrap();
+                progress.delivered = first.sequence;
+                progress.wake();
+                pending.pop_front();
+                continue;
+            };
+            if matches!(write.message, StreamMessage::Finish) {
+                // A peer can close as soon as it receives the end marker.
+                finish = Some(write);
+                continue;
             }
+            write
         } else if let Some(write) = finish.take() {
             write
         } else if let Some(write) = outgoing.recv().await {
