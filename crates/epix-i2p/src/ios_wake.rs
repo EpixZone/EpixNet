@@ -2,10 +2,14 @@
 //! Emissary spawns its own SAM server and other detached tasks. Giving the
 //! router a private runtime lets us stop them all before reusing its keys.
 
-use super::*;
+use super::{bringup, I2p, I2pConfig, I2pMode, I2pPhase, I2pStatus, I2pTransport, SharedStatus};
+use epix_core::Result;
+use epix_transport::PeerStream;
 use std::future::Future;
 use std::net::Ipv4Addr;
-use tokio::sync::{oneshot, watch};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
 
 #[cfg(test)]
 mod tests;
