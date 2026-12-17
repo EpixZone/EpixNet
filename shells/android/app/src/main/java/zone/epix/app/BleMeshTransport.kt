@@ -26,6 +26,7 @@ import android.os.SystemClock
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.UUID
@@ -44,6 +45,12 @@ internal object BleMeshProtocol {
     const val ADVERTISEMENT_SIZE = 11
     const val HELLO_SIZE = 16
     private val magic = "EPIXBLE1".toByteArray(Charsets.US_ASCII)
+
+    private val wifiMagic = "EPIXWIF1".toByteArray(Charsets.US_ASCII)
+    // Keep v1 advertising and the server hello byte-compatible. The opt-in
+    // prefix is a capability hint only, leaving 40 random bits per run.
+    fun serverNonce(random: Long): Long = (0xE94157L shl 40) or (random and 0xFFFFFFFFFFL)
+    data class Greeting(val nonce: Long, val wifi: Boolean)
 
     data class Advertisement(val psm: Int, val nonce: Long)
 
@@ -64,7 +71,9 @@ internal object BleMeshProtocol {
 
     fun hello(nonce: Long): ByteArray = ByteBuffer.allocate(HELLO_SIZE).put(magic).putLong(nonce).array()
 
-    fun readHello(input: InputStream): Long {
+    fun readHello(input: InputStream): Long = greeting(input, false).nonce
+
+    fun greeting(input: InputStream, allowUpgrade: Boolean): Greeting {
         val bytes = ByteArray(HELLO_SIZE)
         var offset = 0
         while (offset < bytes.size) {
@@ -72,8 +81,10 @@ internal object BleMeshProtocol {
             if (count <= 0) throw EOFException("Incomplete nearby handshake")
             offset += count
         }
-        if (!bytes.copyOfRange(0, magic.size).contentEquals(magic)) throw IOException("Unknown nearby protocol")
-        return ByteBuffer.wrap(bytes, magic.size, 8).long
+        val header = bytes.copyOfRange(0, magic.size)
+        val upgrade = allowUpgrade && header.contentEquals(wifiMagic)
+        if (!upgrade && !header.contentEquals(magic)) throw IOException("Unknown nearby protocol")
+        return Greeting(ByteBuffer.wrap(bytes, magic.size, 8).long, upgrade)
     }
 }
 
@@ -139,7 +150,13 @@ internal class BleMeshTransport(context: Context) : NearbyTransport {
     private var current: Run? = null
 
     private class Run(val generation: Long, val listener: NearbyTransport.Listener) {
-        val nonce = SecureRandom().nextLong()
+        val nonce = BleMeshProtocol.serverNonce(SecureRandom().nextLong())
+        val wifiSockets = mutableMapOf<Int, Socket>()
+        val networkChecks = mutableMapOf<Int, ScheduledFuture<*>>()
+        // Two local interfaces per slot. Probes cannot starve the accept worker.
+        val probes = ThreadPoolExecutor(8, 8, 5, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(8)) { task ->
+            Thread(task, "epix-wifi-probe").apply { isDaemon = true }
+        }.apply { allowCoreThreadTimeOut(true) }
         val peers = BlePeerGate()
         val attempts = BleAttemptWindow()
         val sockets = mutableMapOf<Int, BluetoothSocket>()
@@ -371,15 +388,43 @@ internal class BleMeshTransport(context: Context) : NearbyTransport {
             val output = socket.outputStream
             output.write(BleMeshProtocol.hello(run.nonce))
             output.flush()
-            val remote = BleMeshProtocol.readHello(input)
+            val greeting = BleMeshProtocol.greeting(input, allowUpgrade = !connect)
+            val remote = greeting.nonce
             val valid = if (expectedNonce != null) remote == expectedNonce
                 else BleMeshProtocol.shouldDial(remote, run.nonce)
             if (!valid || !run.peers.identify(slot, remote) || !active(run)) throw IOException("Unexpected nearby handshake")
+            val networks = if (greeting.wifi) WifiEndpoint.available() else emptyList()
+            val wifi = if (greeting.wifi) WifiUpgrade.select(input, output, networks, run.probes) else null
+            var wifiOutput: WifiOutput? = null
+            if (greeting.wifi) {
+                synchronized(lock) {
+                    if (current !== run || run.sockets[slot] !== socket) {
+                        wifi?.close()
+                        throw IOException("Bluetooth link stopped")
+                    }
+                    if (wifi != null) run.wifiSockets[slot] = wifi
+                    wifiOutput = wifi?.let { WifiOutput(it.getOutputStream()) }
+                    // Re-run discovery if Android joins or leaves a network after
+                    // the handshake. Do not change bearer mid-frame.
+                    run.networkChecks[slot] = deadlines.scheduleWithFixedDelay({
+                        if (wifiOutput?.stalled() == true || WifiEndpoint.available() != networks) release(run, slot)
+                    }, 4, 4, TimeUnit.SECONDS)
+                }
+            }
             // Cancel before handing the streams to the coordinator, which owns its IO pumps.
             if (!finished.compareAndSet(false, true)) throw IOException("Nearby handshake timed out")
             deadline.cancel(false)
-            val connection = NearbyConnection("ble-${run.generation}-$slot", kind, "Bluetooth peer ${slot + 1}", input, output) {
-                release(run, slot)
+            val connection = NearbyConnection(
+                "ble-${run.generation}-$slot", kind, "Bluetooth peer ${slot + 1}",
+                wifi?.getInputStream() ?: input, wifiOutput ?: output, fastWifi = wifi != null,
+            ) { release(run, slot) }
+            if (wifi != null) {
+                // Bluetooth remains the control channel. If it disappears the
+                // provisional TCP session must not outlive the nearby peer.
+                run.probes.execute {
+                    try { input.read() } catch (_: IOException) { /* peer disconnected */ }
+                    finally { connection.close() }
+                }
             }
             main.post {
                 if (active(run)) {
@@ -394,7 +439,11 @@ internal class BleMeshTransport(context: Context) : NearbyTransport {
     }
 
     private fun release(run: Run, slot: Int) {
-        val socket = synchronized(lock) { run.sockets.remove(slot) }
+        val (socket, wifi) = synchronized(lock) {
+            run.networkChecks.remove(slot)?.cancel(false)
+            run.sockets.remove(slot) to run.wifiSockets.remove(slot)
+        }
+        runCatching { wifi?.close() }
         run.peers.release(slot)
         socket?.let(::closeQuietly)
     }
@@ -403,9 +452,10 @@ internal class BleMeshTransport(context: Context) : NearbyTransport {
         run.peers.stop()
         try { run.server?.close() } catch (_: IOException) { /* Already closed or unavailable. */ }
         catch (_: RuntimeException) { /* Radio service or permission already removed. */ }
-        val sockets = synchronized(lock) { run.sockets.values.toList().also { run.sockets.clear() } }
-        sockets.forEach(::closeQuietly)
+        val slots = synchronized(lock) { run.sockets.keys.toList() }
+        slots.forEach { release(run, it) }
         run.workers.shutdownNow()
+        run.probes.shutdownNow()
         try { run.scan?.let { run.scanner?.stopScan(it) } }
         catch (_: SecurityException) { /* Permission was removed before cleanup. */ }
         catch (_: RuntimeException) { /* Radio service is already unavailable. */ }

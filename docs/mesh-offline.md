@@ -19,6 +19,66 @@ use a LAN without a WAN connection or route, or an isolated radio gateway.
 The node may still attempt its configured Internet services; an empty tracker
 field restores default trackers and is not an Internet-blocking setting.
 
+## Connect an iPhone to a nearby phone
+
+Use **Bluetooth** for iPhone to Android. Both devices need Bluetooth LE
+L2CAP support. Open the same signed xite on both phones, or use its canonical
+address to fetch it once connected.
+
+1. On iPhone, press and hold the Epix icon beside the address bar and open
+   **Nearby mesh**. Turn on **Reticulum mesh** and then **Bluetooth**.
+   Allow Bluetooth when iOS prompts. The system Bluetooth pairing screen is
+   unnecessary.
+2. On Android 10 or later, open **Nearby mesh** and enable **Bluetooth** as
+   described below. On another iPhone, repeat step 1.
+3. Keep EpixNet in the foreground on iPhone. Check the connected device count
+   and radio traffic. A radio link can be active while signed node discovery
+   and content verification are still in progress.
+4. Turn off the radio to end discovery. iOS pauses discovery and closes the
+   links in the background. It resumes selected radios on return. Quitting
+   the app clears radio selections. The global **Reticulum mesh** preference
+   persists and controls TCP too.
+
+**Wi-Fi Aware** requires iOS 26 or later, compatible hardware and a signed
+build with the [Wi-Fi Aware capability](https://developer.apple.com/documentation/wifiaware/adopting-wi-fi-aware).
+On two supported iPhones, enable Wi-Fi Aware and tap **Pair a device**.
+Make one phone discoverable and choose **Find a nearby device** on the other.
+Complete the system pairing prompts. EpixNet reconnects to paired peers
+using the declared `_epixnet-mesh-v1._tcp` service. Android's existing
+unpaired Wi-Fi Aware protocol uses a different discovery and setup exchange.
+Mixed pairs should select Bluetooth.
+
+### Speed up an Android–iPhone connection
+
+Leave **Bluetooth** enabled on both phones. When they share a private Wi-Fi
+network, allow Local Network access on iPhone. Look under **Bluetooth** on
+each phone to see whether data is travelling over Wi-Fi or Bluetooth.
+
+Without a router, keep Android Bluetooth discovery running and tap **Start
+Wi-Fi hotspot**. On Android 10–12, allow location access and turn on system
+Location if prompted. Tap **Show joining details** and join that temporary
+network from **Settings → Wi-Fi** on the iPhone. Stay connected even if iOS
+reports no internet, then return to EpixNet. Starting a local-only hotspot
+can disconnect the Android device from its current network. Use **Stop Wi-Fi hotspot**
+when finished. The hotspot is optional and requires a new start each session.
+
+On connection, Android offers up to two local Wi-Fi endpoints over Bluetooth.
+Only addresses on the iPhone’s private Wi-Fi subnet are eligible. The two
+devices check a fresh session key and compare a 2 KiB sample over each
+reachable path. The fastest successful transfer wins. Hotspot credentials
+stay out of the exchange. EpixNet keeps Bluetooth open for the lifetime of
+the session. Network changes trigger rediscovery and a fresh choice, so
+there can be a short interruption. If no suitable Wi-Fi path is available,
+chat can continue over Bluetooth. The speed check estimates link performance
+at connection time. It does not measure ongoing chat delivery time.
+
+For a chat with **LOCAL_PROFILE** permission, keep the page open on both
+phones. A newly discovered node can be queried for its list of signed
+manifests. EpixNet considers up to four nearby candidates for this lookup.
+A nonempty listing lets EpixNet try sending updates to that peer. Individual
+records still require signature checks. If both addresses are announced for
+one identity, EpixNet prefers its reliable v2 address.
+
 ## Connect nearby Android devices
 
 On Android 10 or later, hold the Epix icon beside the address bar, then open
@@ -53,12 +113,20 @@ Radio discovery is visible to nearby observers; mesh is not an anonymity layer.
 Each radio has at most four pending or active links, with eight native links
 across both radios. Permission revocation and unavailable radios close links.
 
+## Use Epix Mesh Chat
+
 For offline chat, install the signed
 [EpixMeshChat xite](https://github.com/EpixZone/EpixMeshChat-Xite) before leaving
 your existing network, or obtain its canonical address from a nearby host.
 Create a local profile in the xite and grant the native profile permission.
 An xID link is optional. Public rooms and encrypted private groups work without
-an Internet account; never paste a private key into the xite.
+an Internet account. Never paste a private key into the xite.
+
+A local save means the signed record exists on this phone. If a peer takes
+more than five seconds to acknowledge a profile update or message, EpixNet
+returns the local save result while the bounded push continues. Check the
+other device to confirm delivery. Large background syncs can delay messages
+on Bluetooth.
 
 ## Connect two nodes over a LAN
 
@@ -90,8 +158,10 @@ This is ordinary IP networking. Native Android radio links use the separate
 Nearby mesh controls above. USB LoRa still requires an external adapter. Do not
 expose the mesh listener to the Internet merely to connect nearby devices.
 
-The reliable v2 destination uses small acknowledged Channel messages. The
-legacy `rns:` destination remains available for existing EpixNet peers and
+The reliable v2 destination uses acknowledged Channel messages of up to
+400 bytes each. Up to four can be in flight within the peer's current
+window. A flush waits for every earlier proof, even if later proofs arrive
+first. The legacy `rns:` destination remains available for existing EpixNet peers and
 uses the older raw stream. Prefer `mesh_endpoints.reliable_v2` for radio links.
 A new client upgrades a legacy endpoint only after receiving a verified v2
 announcement with the same public identity. It does not silently fall back
@@ -192,6 +262,17 @@ node shells/android/tests/run-wifi-aware-regressions.cjs
 COROUTINES_JAR=/path/to/kotlinx-coroutines-core-jvm-1.9.0.jar \
   node shells/android/tests/run-nearby-pump-regressions.cjs
 ```
+
+Run the iOS stream, handshake and relay tests on macOS with
+`bash shells/ios/tests/test-nearby-mesh.sh`. For an end-to-end test, disconnect
+both phones from internet access, leave only Bluetooth selected, and exchange
+files with different hashes in both directions. Check the mesh connections
+in `/Stats` and compare the received bytes. Use a disposable signed chat xite
+and a two-member private group to verify delivery on both screens.
+Compare the same message flow with Wi-Fi off, with the iPhone on the
+Android hotspot, and after stopping the hotspot. Check the connection label
+on both devices and time receipt after decryption. A local save or a peer
+acknowledgment alone cannot confirm that the recipient has the message.
 
 Software tests do not measure physical radio range, interference, or BLE
 support on a particular phone. The available emulator advertises Bluetooth

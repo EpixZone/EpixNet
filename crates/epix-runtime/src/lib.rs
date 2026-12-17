@@ -1222,7 +1222,11 @@ async fn update_xite(
     {
         return None;
     }
-    if !request.periodic {
+    // On a live profile page the signed child manifests carry the messages.
+    // Consult nearby peers before waiting for an unrelated root download or
+    // for a peer to appear in the per-xite registry.
+    let nearby_profile = !state.nearby_profile_candidates(&address).await.is_empty();
+    if !request.periodic && !nearby_profile {
         let networks = state.dialable_networks().await;
         // connectable_peers intentionally has a last-resort fallback to peers
         // on unavailable overlays. Eager checks must not consume that fallback
@@ -1235,11 +1239,20 @@ async fn update_xite(
     }
     let phase = UpdatePhase::begin(state.clone(), address.clone());
     state.push_xite_info_event(&address, UPDATE_PHASE_CHECKING).await;
+    let mut user_bytes = 0;
+    if nearby_profile {
+        user_bytes = state.sync_user_content_for_registration(&address, request.generation).await;
+        if !state.xite_update_is_current(&address, request.generation).await {
+            return None;
+        }
+    }
     let applied = state.resync_xite_for_registration(&address, request.generation).await;
     if !state.xite_update_is_current(&address, request.generation).await {
         return None;
     }
-    let user_bytes = state.sync_user_content_for_registration(&address, request.generation).await;
+    if !nearby_profile || matches!(applied, Ok(true)) {
+        user_bytes += state.sync_user_content_for_registration(&address, request.generation).await;
+    }
     if !state.xite_update_is_current(&address, request.generation).await {
         return None;
     }
@@ -2147,7 +2160,14 @@ mod seed_binding_tests {
                 assert_eq!(actual, occupied_port + 1);
             }
             assert_eq!(state.self_advert().await.port, actual);
-            let conflict = tokio::net::TcpListener::bind(("127.0.0.1", actual)).await;
+            // BSD SO_REUSEADDR permits a loopback listener beside a wildcard
+            // listener. On Apple platforms, probe the exact clearnet binding.
+            let host = if cfg!(target_vendor = "apple") {
+                std::net::Ipv4Addr::UNSPECIFIED
+            } else {
+                std::net::Ipv4Addr::LOCALHOST
+            };
+            let conflict = tokio::net::TcpListener::bind((host, actual)).await;
             // Windows refuses a bind on an exclusively held port with WSAEACCES.
             let refused = if cfg!(windows) {
                 std::io::ErrorKind::PermissionDenied

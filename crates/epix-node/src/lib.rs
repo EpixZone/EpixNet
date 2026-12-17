@@ -1769,7 +1769,7 @@ async fn sync_clone_children(
     if peers.is_empty() {
         return (0, Vec::new());
     }
-    sync_included_content(xite, &peers, progress, address, t0).await
+    sync_included_content(xite, &peers, progress, address, t0, None).await
 }
 
 /// Clone a xite into `data_dir` from the network (skipping the fetch if it is
@@ -2655,19 +2655,23 @@ async fn fetch_child_data_files(
     arrived
 }
 
+const CHILD_LIST_PROBES: usize = 8;
+type ChildListProbes = tokio::task::JoinSet<(PeerAddr, Option<Vec<(String, f64)>>)>;
+type ChildListing = (Option<PeerAddr>, Vec<(String, f64)>);
+
 fn start_child_list_probes(
     peers: &[PeerAddr],
     progress: Option<&Arc<AppState>>,
     address: &str,
-) -> tokio::task::JoinSet<(PeerAddr, Option<Vec<(String, f64)>>)> {
+) -> ChildListProbes {
     let mut probes = tokio::task::JoinSet::new();
-    for peer in peers.iter().take(8).cloned() {
+    for peer in peers.iter().take(CHILD_LIST_PROBES).cloned() {
         let state = progress.cloned();
         let address = address.to_string();
         probes.spawn(async move {
             // A probe that can hang (a Tor circuit that neither answers nor
             // errors) must not stall the whole user-content pass; observed
-            // live on Android. The listing race only needs ONE answer.
+            // live on Android.
             let list = match state {
                 Some(state) => tokio::time::timeout(
                     std::time::Duration::from_secs(20),
@@ -2684,9 +2688,7 @@ fn start_child_list_probes(
     probes
 }
 
-async fn first_child_manifest_listing(
-    mut probes: tokio::task::JoinSet<(PeerAddr, Option<Vec<(String, f64)>>)>,
-) -> (Option<PeerAddr>, Vec<(String, f64)>) {
+async fn first_child_manifest_listing(mut probes: ChildListProbes) -> ChildListing {
     let mut live_peer = None;
     while let Some(result) = probes.join_next().await {
         let Ok((peer, Some(list))) = result else {
@@ -2703,6 +2705,79 @@ async fn first_child_manifest_listing(
     }
     probes.abort_all();
     (live_peer, Vec::new())
+}
+
+/// A peer with just the root and user-content rules must not win the race
+/// against a phone holding profiles. After an author appears, briefly collect
+/// other replies without waiting out a stalled peer's full dial timeout.
+async fn nearby_child_listing(mut probes: ChildListProbes) -> ChildListing {
+    use tokio::time::{timeout_at, Duration, Instant};
+    // Keep the aggregate within the existing EDX ListSigned entry bound.
+    const MAX_ENTRIES: usize = 100_000;
+    let mut entries = Vec::new();
+    let mut sources = Vec::new();
+    let mut deadline = Instant::now() + Duration::from_secs(20);
+    while let Ok(Some(reply)) = timeout_at(deadline, probes.join_next()).await {
+        let Ok((peer, Some(list))) = reply else {
+            continue;
+        };
+        if list.is_empty() {
+            continue;
+        }
+        if list.iter().any(|(path, _)| {
+            path.strip_prefix("data/users/")
+                .and_then(|tail| tail.strip_suffix("/content.json"))
+                .is_some_and(|author| Address::parse(author).is_ok())
+        }) {
+            deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+        }
+        sources.push(peer);
+        entries.extend(list.into_iter().take(MAX_ENTRIES - entries.len()));
+    }
+    // Multiple sources may hold disjoint authors. Let the manifest walk
+    // use the swarm instead of pinning every path to a single responder.
+    let single = if sources.len() == 1 {
+        sources.pop()
+    } else {
+        None
+    };
+    (single, entries)
+}
+
+async fn user_content_sources(
+    mut nearby: Vec<PeerAddr>,
+    registered: Vec<PeerAddr>,
+    probe: impl Fn(&[PeerAddr]) -> ChildListProbes,
+    fallback: impl std::future::Future<Output = Vec<PeerAddr>>,
+) -> (Vec<PeerAddr>, Option<ChildListing>) {
+    if nearby.is_empty() {
+        let peers = if registered.is_empty() {
+            fallback.await
+        } else {
+            registered
+        };
+        return (peers, None);
+    }
+    let has_registry = !registered.is_empty();
+    for peer in registered {
+        if !nearby.contains(&peer) {
+            nearby.push(peer);
+        }
+    }
+    nearby.truncate(20);
+    let listing = nearby_child_listing(probe(&nearby)).await;
+    if has_registry || !listing.1.is_empty() {
+        return (nearby, Some(listing));
+    }
+    // Announcements identify nearby nodes, not holders of this xite. If
+    // none served a listing, retain the ordinary discovery fallback and
+    // spend only the probe slots left over from the nearby attempt.
+    let mut peers = fallback.await;
+    peers.retain(|peer| !nearby.contains(peer));
+    peers.truncate(20usize.saturating_sub(nearby.len()));
+    let remaining = CHILD_LIST_PROBES.saturating_sub(nearby.len());
+    let probes = probe(&peers[..remaining.min(peers.len())]);
+    (peers, Some(first_child_manifest_listing(probes).await))
 }
 
 fn merge_child_manifest_listing(
@@ -2726,6 +2801,7 @@ async fn discover_child_manifest_paths(
     progress: Option<&Arc<AppState>>,
     address: &str,
     t0: std::time::Instant,
+    listing: Option<ChildListing>,
 ) -> (std::collections::HashMap<String, f64>, Option<PeerAddr>) {
     let mut paths: std::collections::HashMap<String, f64> = xite
         .includes()
@@ -2735,8 +2811,12 @@ async fn discover_child_manifest_paths(
     for path in walk_disk_content_json(xite.storage().root()) {
         paths.entry(path).or_insert(0.0);
     }
-    let probes = start_child_list_probes(peers, progress, address);
-    let (live_peer, list) = first_child_manifest_listing(probes).await;
+    let (live_peer, list) = match listing {
+        Some(list) => list,
+        None => {
+            first_child_manifest_listing(start_child_list_probes(peers, progress, address)).await
+        }
+    };
     merge_child_manifest_listing(&mut paths, list);
     trace_clone!(t0, "listModified race done, {} path(s) known", paths.len());
     (paths, live_peer)
@@ -2850,13 +2930,14 @@ async fn sync_included_content(
     progress: Option<&Arc<AppState>>,
     address: &str,
     t0: std::time::Instant,
+    listing: Option<ChildListing>,
 ) -> (u64, Vec<String>) {
     let feed_order = xite
         .content
         .as_ref()
         .and_then(|content| epix_blob::policy::OrderPolicy::from_content(content).feed_order);
     let (paths, live_peer) =
-        discover_child_manifest_paths(xite, peers, progress, address, t0).await;
+        discover_child_manifest_paths(xite, peers, progress, address, t0, listing).await;
     if paths.is_empty() {
         return (0, Vec::new());
     }
@@ -3529,18 +3610,21 @@ impl epix_ui::ContentSyncer for OnDemand {
         if !xite.load_content().unwrap_or(false) || xite.includes().is_empty() {
             return (0, Vec::new());
         }
-        let mut peers = self.state.connectable_peers(address, 20).await;
-        if peers.is_empty() {
-            // A rarely-visited xite may have no warm peers yet: announce for
-            // some, then fall back to the DHT. Use the full tracker set (shared
-            // + Beacon-discovered), not just the bootstrap list, or a peer known
-            // only to a shared tracker is never found.
-            let trackers = self.state.all_trackers(&self.trackers).await;
-            peers = self.state.announce_to_trackers(address, &trackers).await;
-            if peers.is_empty() {
-                peers = self.state.find_peers_dht(address).await;
-            }
-        }
+        let (peers, listing) = user_content_sources(
+            self.state.nearby_profile_candidates(address).await,
+            self.state.connectable_peers(address, 20).await,
+            |peers| start_child_list_probes(peers, Some(&self.state), address),
+            async {
+                let trackers = self.state.all_trackers(&self.trackers).await;
+                let peers = self.state.announce_to_trackers(address, &trackers).await;
+                if peers.is_empty() {
+                    self.state.find_peers_dht(address).await
+                } else {
+                    peers
+                }
+            },
+        )
+        .await;
         if peers.is_empty() {
             return (0, Vec::new());
         }
@@ -3550,6 +3634,7 @@ impl epix_ui::ContentSyncer for OnDemand {
             Some(&self.state),
             address,
             std::time::Instant::now(),
+            listing,
         )
         .await
     }

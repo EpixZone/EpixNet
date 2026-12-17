@@ -244,3 +244,65 @@ async fn late_candidates_do_not_cross_replaced_xite_or_mesh_generations() {
         assert!(pending.await.unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn new_mesh_peers_prioritize_viewed_profile_xites_without_creating_peer_claims() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new("radio-test");
+    state.configure_native_mesh(true, false, true);
+    let remotes: Vec<_> = (3..=8).map(|n| PeerAddr::Rns([n; 16])).collect();
+    install(&state, remotes.clone()).await;
+    let chat = "viewed";
+    let other = "background";
+    for key in [chat, other] {
+        state
+            .add_xite(
+                key,
+                XiteEntry {
+                    storage: epix_xite::XiteStorage::new(root.path().join(key)),
+                    content: None,
+                },
+            )
+            .await;
+    }
+    state.register_bound_conn(chat, 42);
+    assert!(state.nearby_profile_candidates(chat).await.is_empty());
+    for key in [chat, other] {
+        state
+            .xites
+            .write()
+            .await
+            .get_mut(key)
+            .unwrap()
+            .settings
+            .permissions
+            .push("LOCAL_PROFILE".into());
+    }
+    state.take_xite_update_requests();
+    assert_eq!(state.nearby_profile_candidates(chat).await, remotes[..4]);
+    assert!(state.nearby_profile_candidates(other).await.is_empty());
+    assert!(state.xites.read().await[chat].peers.is_empty());
+    state.request_nearby_updates().await;
+    let requested = state.take_xite_update_requests();
+    assert!(requested.contains_key(chat));
+    assert!(!requested.contains_key(other));
+    let generation = requested[chat];
+    state
+        .note_nearby_profile_listing(chat, generation + 1, remotes[0].clone())
+        .await;
+    state
+        .note_nearby_profile_listing(chat, generation, remotes[5].clone())
+        .await;
+    assert!(state.xites.read().await[chat].peers.is_empty());
+    state
+        .note_nearby_profile_listing(chat, generation, remotes[0].clone())
+        .await;
+    assert!(state.xites.read().await[chat]
+        .peers
+        .get(&remotes[0])
+        .is_some());
+    state.unregister_bound_conn(chat, 42);
+    assert!(state.nearby_profile_candidates(chat).await.is_empty());
+    state.request_nearby_updates().await;
+    assert_eq!(state.take_xite_update_requests().len(), 2);
+}

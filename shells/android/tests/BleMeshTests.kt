@@ -270,6 +270,7 @@ private fun pendingDialAndDeadline() {
 }
 
 fun main() {
+    wifiUpgradeChecks()
     val workerErrors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
     Thread.setDefaultUncaughtExceptionHandler { _, error -> workerErrors.add(error) }
     protocol()

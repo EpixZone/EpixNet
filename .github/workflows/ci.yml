@@ -387,6 +387,8 @@ jobs:
       - run: python3 shells/ios/tests/run-regressions.py
       - name: Test iOS foreground and EVX background lifecycle
         run: python3 shells/ios/tests/run-foreground-regressions.py
+      - name: Test iOS nearby mesh adapters and relay
+        run: bash shells/ios/tests/test-nearby-mesh.sh
       - name: Test selected UI and Tor proxy ports
         run: node shells/ios/tests/run-port-regressions.cjs
 

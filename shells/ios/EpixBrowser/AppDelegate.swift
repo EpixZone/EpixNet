@@ -36,6 +36,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
     var window: UIWindow?
     let node = EpixNode()
     private lazy var lifecycle = NodeLifecycle(node: node)
+    private lazy var nearbyMesh = NearbyMesh(node: node)
     /// Open tabs, in creation order. Never empty once the chrome is built.
     var tabs: [BrowserTab] = []
     var currentTabIndex = 0
@@ -832,13 +833,28 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         badgeLabel.text = "Show an app icon badge during background sync and EVX jobs"
         badgeLabel.font = .systemFont(ofSize: 14)
         badgeLabel.numberOfLines = 0
+        badgeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let badge = UISwitch()
+        badge.setContentCompressionResistancePriority(.required, for: .horizontal)
         badge.accessibilityLabel = badgeLabel.text
         badge.isOn = lifecycle.badgeEnabled
         badge.addTarget(self, action: #selector(badgeChanged(_:)), for: .valueChanged)
         let badgeRow = UIStackView(arrangedSubviews: [badgeLabel, badge])
         badgeRow.alignment = .center
         badgeRow.spacing = 8
+
+        let nearby = UIButton(type: .system)
+        var nearbyStyle = UIButton.Configuration.plain()
+        nearbyStyle.title = "Nearby mesh"
+        nearbyStyle.image = UIImage(systemName: "antenna.radiowaves.left.and.right")
+        nearbyStyle.imagePadding = 8
+        nearbyStyle.contentInsets = .init(top: 10, leading: 0, bottom: 10, trailing: 0)
+        nearby.configuration = nearbyStyle
+        nearby.contentHorizontalAlignment = .leading
+        nearby.isEnabled = nativeSocksPort != nil
+        nearby.addAction(UIAction { [weak self, weak vc] _ in
+            if let vc { self?.nearbyMesh.present(from: vc) }
+        }, for: .touchUpInside)
 
         let sync = UIButton(type: .system)
         sync.setTitle("Background sync", for: .normal)
@@ -851,7 +867,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         done.addTarget(self, action: #selector(dismissPanel), for: .touchUpInside)
         done.contentHorizontalAlignment = .trailing
 
-        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, badgeRow, sync, done])
+        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, badgeRow, nearby, sync, done])
         stack.axis = .vertical
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false

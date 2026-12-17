@@ -34,6 +34,24 @@ Or from the command line:
 The first build compiles the whole Rust workspace for iOS (a few
 minutes); afterwards only changed crates rebuild.
 
+## Nearby mesh on devices
+
+The standard target uses the Wi-Fi Aware capability for publishing and
+subscribing. Use an App ID and provisioning profile with that entitlement.
+On iOS 26 or later, supported hardware can pair through Apple's system
+picker. Bluetooth LE also works on earlier supported iOS releases. Neither
+radio starts until the user enables it.
+
+For a development profile without Wi-Fi Aware, run the Bluetooth-only debug
+build from the repository root. Supply your test phone, team and development
+bundle ID. The script removes the Wi-Fi Aware service declaration and
+capability in temporary build inputs and disables the corresponding UI.
+
+    bash ios/build-bluetooth-only.sh -destination "platform=iOS,id=$UDID" \
+      DEVELOPMENT_TEAM="$TEAM" PRODUCT_BUNDLE_IDENTIFIER="$TEST_BUNDLE_ID"
+
+See [offline mesh](../docs/mesh-offline.md) for pairing and device tests.
+
 ## How the build works
 
 The Xcode target's first build phase runs `build-rust.sh`, which:
@@ -58,7 +76,7 @@ profile disables the inbound fileserver and dials a loopback peer.
 
 ## Background sync, notifications and scheduled EVX jobs
 
-Tap the toolbar network icon and choose **Background sync** to open
+Press and hold the Epix toolbar icon and choose **Background sync** to open
 Config. Set the sync interval in minutes to check active xites. Zero
 turns periodic sync off and is the default.
 

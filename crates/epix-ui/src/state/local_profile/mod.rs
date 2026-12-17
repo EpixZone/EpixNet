@@ -17,6 +17,9 @@ use std::{
     time::Duration,
 };
 use storage::{Document, Documents};
+use tokio::time::{timeout_at, Instant};
+
+const PUBLISH_REPLY_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(crate) enum LocalProfileCommand {
@@ -215,17 +218,93 @@ impl LocalProfileCommand {
                 "Signed profile update failed; reload and check this xite's user-content rules"
             })?;
         resolve_profile_xid(&mut typed).await;
-        drop(_operation);
+        // Pin the accepted bytes before another profile operation can change
+        // the author or replace this document. Never reopen a path in a
+        // detached task, or hold the permission guard for network I/O.
         let manifest = format!("data/users/{}/content.json", keys.author);
-        let publish = match state.publish(address, &manifest, Some(origin), false).await {
-            Ok(peers) => {
-                json!({"status":if peers>0 {"accepted_by_peers"}else{"local_only"},"peers":peers})
+        let deadline = Instant::now() + PUBLISH_REPLY_BUDGET;
+        let signed = timeout_at(
+            deadline,
+            state.edx_read_verified_signed(address, &manifest, storage::MAX_DOCUMENT),
+        )
+        .await;
+        drop(_operation);
+        let publish = match signed {
+            Ok(Some(body)) => {
+                publish_profile(
+                    state,
+                    address.to_owned(),
+                    &keys.xite,
+                    manifest,
+                    body,
+                    deadline,
+                )
+                .await
             }
-            Err(_) => {
-                json!({"status":"local_only","peers":0,"error":"Peer publication failed; the signed update is saved locally"})
-            }
+            _ => publish_failed(),
         };
         Ok(json!({"record":typed,"publish":publish}))
+    }
+}
+
+async fn publish_profile(
+    state: Arc<AppState>,
+    address: String,
+    canonical: &str,
+    manifest: String,
+    body: Vec<u8>,
+    deadline: Instant,
+) -> Value {
+    let Ok(slot) = state.child_announcements.clone().try_acquire_owned() else {
+        // Keep this revision discoverable through normal sync even if
+        // every child announcement slot is occupied. Do not queue a retry.
+        if let Some(modified) = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|content| content["modified"].as_f64())
+        {
+            let _ = timeout_at(
+                deadline,
+                state.record_update_hint(canonical, modified as i64),
+            )
+            .await;
+        }
+        return json!({"status":"local_only","peers":0,"busy":true});
+    };
+    // Local profiles sign ordinary data.json, with no merge deltas or
+    // diffs. Leave page progress off for this potentially long-lived push.
+    publish_reply(slot, deadline, async move {
+        state
+            .publish_bytes_to(&address, &manifest, body, 20, false, HashMap::new(), None)
+            .await
+    })
+    .await
+}
+
+fn publish_failed() -> Value {
+    json!({"status":"local_only","peers":0,"error":"Peer publication failed; the signed update is saved locally"})
+}
+
+async fn publish_reply(
+    slot: tokio::sync::OwnedSemaphorePermit,
+    deadline: Instant,
+    push: impl std::future::Future<Output = Result<usize, String>> + Send + 'static,
+) -> Value {
+    let mut push = Box::pin(push);
+    match timeout_at(deadline, &mut push).await {
+        Ok(Ok(peers)) => {
+            json!({"status":if peers>0 {"accepted_by_peers"}else{"local_only"},"peers":peers})
+        }
+        Ok(Err(_)) => publish_failed(),
+        Err(_) => {
+            // The receiver may already be pulling data over the Update
+            // session. Let that same bounded attempt finish without replaying
+            // it, retaining its announcement slot until completion.
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = push.await;
+            });
+            json!({"status":"local_only","peers":0,"pending":true})
+        }
     }
 }
 

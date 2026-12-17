@@ -332,6 +332,73 @@ impl Fixture {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn publish_reply_requires_a_peer_ack_and_keeps_a_slow_push_alive() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    for peers in [0, 2] {
+        let slot = slots.clone().try_acquire_owned().unwrap();
+        let deadline = tokio::time::Instant::now() + super::PUBLISH_REPLY_BUDGET;
+        let reply = super::publish_reply(slot, deadline, async move { Ok(peers) }).await;
+        let status = if peers == 0 {
+            "local_only"
+        } else {
+            "accepted_by_peers"
+        };
+        assert_eq!(reply, json!({"status":status,"peers":peers}));
+    }
+    let slot = slots.clone().try_acquire_owned().unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let start = tokio::time::Instant::now();
+    let deadline = start + super::PUBLISH_REPLY_BUDGET;
+    let reply = super::publish_reply(slot, deadline, async move {
+        wait.await.unwrap();
+        finished.send(()).unwrap();
+        Ok(1)
+    })
+    .await;
+    assert!((Duration::from_secs(5)..Duration::from_secs(6)).contains(&start.elapsed()));
+    assert_eq!(
+        reply,
+        json!({"status":"local_only","peers":0,"pending":true})
+    );
+    assert_eq!(slots.available_permits(), 0);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn busy_announcement_slots_keep_a_verified_commit_and_hint_without_queueing() {
+    let f = Fixture::new().await;
+    let hints = Arc::new(tokio::sync::Mutex::new(
+        epix_propagation::PropagationStore::new(),
+    ));
+    f.state.set_prop_store(hints.clone());
+    let slots = &f.state.child_announcements;
+    let capacity = slots.available_permits();
+    let hold = slots.try_acquire_many(capacity as u32).unwrap();
+    let created = f.create().await;
+    assert_eq!(
+        created["publish"],
+        json!({"status":"local_only","peers":0,"busy":true})
+    );
+    let path = format!("data/users/{}/content.json", key(7, &f.address).author);
+    let signed: Value = serde_json::from_slice(&f.storage.read(&path).unwrap()).unwrap();
+    let (updates, _) = hints.lock().await.since(0);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].xite, f.address);
+    assert_eq!(
+        updates[0].modified,
+        signed["modified"].as_f64().unwrap() as i64
+    );
+    drop(hold);
+    assert_eq!(slots.available_permits(), capacity);
+}
+
 #[tokio::test]
 async fn opt_in_permission_gateway_and_as_boundaries_are_enforced() {
     let f = Fixture::new().await;

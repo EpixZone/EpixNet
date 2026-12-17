@@ -10,8 +10,9 @@ const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'ja
 const source = path.resolve(__dirname, '../app/src/main/java/zone/epix/app');
 const output = path.join(temporary, 'ble-tests.jar');
 const stubs = path.join(__dirname, 'ble-stubs');
-const args = [path.join(source, 'NearbyTransport.kt'), path.join(source, 'BleMeshTransport.kt'),
-  path.join(__dirname, 'BleMeshTests.kt'), ...fs.readdirSync(stubs).filter(name => name.endsWith('.kt')).sort().map(name => path.join(stubs, name)),
+const args = [path.join(source, 'NearbyTransport.kt'), path.join(source, 'BleMeshTransport.kt'), path.join(source, 'WifiUpgrade.kt'),
+  path.join(__dirname, 'BleMeshTests.kt'), path.join(__dirname, 'WifiUpgradeTests.kt'),
+  ...fs.readdirSync(stubs).filter(name => name.endsWith('.kt')).sort().map(name => path.join(stubs, name)),
   '-jvm-target', '17', '-include-runtime', '-d', output];
 
 function run(command, commandArgs) {

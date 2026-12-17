@@ -75,7 +75,13 @@ private class TestSocket(holdConnect: Boolean = false) : Socket() {
     override fun connect(endpoint: SocketAddress, timeout: Int) {
         check(timeout in 1..10000)
         destination = endpoint
-        check(connectGate.await(2, TimeUnit.SECONDS)) { "fixture connect was not released" }
+        // Match Socket.connect's IOException contract if shutdown races the latch.
+        try {
+            check(connectGate.await(2, TimeUnit.SECONDS)) { "fixture connect was not released" }
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw java.io.InterruptedIOException("connect interrupted").apply { initCause(interrupted) }
+        }
     }
     override fun getInputStream() = ByteArrayInputStream(byteArrayOf(1, 2, 3))
     override fun getOutputStream() = ByteArrayOutputStream()

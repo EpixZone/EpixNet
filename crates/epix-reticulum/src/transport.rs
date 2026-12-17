@@ -9,7 +9,7 @@
 //! table, and [`dial`](ReticulumTransport::dial) waits (up to a timeout) for the
 //! target to appear there before opening the link.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,10 +83,7 @@ impl ReticulumTransport {
             {
                 let known = self.known.lock().await;
                 if let Some((desc, _)) = known.get(hash).copied() {
-                    return Ok(preferred_descriptor(
-                        desc,
-                        known.values().map(|(desc, _)| desc),
-                    ));
+                    return Ok(preferred_descriptor(desc, fresh_descriptors(&known)));
                 }
             }
             if Instant::now() >= deadline {
@@ -102,22 +99,27 @@ impl ReticulumTransport {
     /// which xites the remote node serves. Prefer reliable radio streams.
     pub async fn candidates(&self) -> Vec<PeerAddr> {
         let known = self.known.lock().await;
-        let now = Instant::now();
-        let mut candidates: Vec<_> = known
-            .values()
-            .filter(|(desc, seen)| {
-                now.duration_since(*seen) <= Duration::from_secs(120)
-                    && matches!(stream_protocol(&desc.name), Ok(StreamProtocol::Reliable))
+        let mut candidates: Vec<_> = fresh_descriptors(&known)
+            .filter_map(|desc| {
+                let protocol = stream_protocol(&desc.name).ok()?;
+                Some((matches!(protocol, StreamProtocol::Legacy), desc))
             })
-            .map(|(desc, _)| {
+            .collect();
+        // Put v2 first so a legacy announcement neither hides its upgrade
+        // nor uses up a second slot in the discovery budget.
+        candidates.sort_unstable_by_key(|(legacy, desc)| (*legacy, desc.address_hash));
+        let mut identities = HashSet::new();
+        candidates
+            .into_iter()
+            .map(|(_, desc)| desc)
+            .filter(|desc| identities.insert(identity_keys(desc)))
+            .take(32)
+            .map(|desc| {
                 let mut hash = [0; 16];
                 hash.copy_from_slice(desc.address_hash.as_slice());
                 PeerAddr::Rns(hash)
             })
-            .collect();
-        candidates.sort_by_key(ToString::to_string);
-        candidates.truncate(32);
-        candidates
+            .collect()
     }
 }
 
@@ -144,6 +146,22 @@ fn remember_announce(
     known.insert(desc.address_hash, (desc, now));
 }
 
+fn fresh_descriptors(
+    known: &HashMap<AddressHash, (DestinationDesc, Instant)>,
+) -> impl Iterator<Item = &DestinationDesc> {
+    let now = Instant::now();
+    known.values().filter_map(move |(desc, seen)| {
+        (now.duration_since(*seen) <= Duration::from_secs(120)).then_some(desc)
+    })
+}
+
+fn identity_keys(desc: &DestinationDesc) -> (&[u8], &[u8]) {
+    (
+        desc.identity.public_key_bytes(),
+        desc.identity.verifying_key_bytes(),
+    )
+}
+
 fn preferred_descriptor<'a>(
     desc: DestinationDesc,
     mut known: impl Iterator<Item = &'a DestinationDesc>,
@@ -156,9 +174,7 @@ fn preferred_descriptor<'a>(
             matches!(
                 stream_protocol(&candidate.name),
                 Ok(StreamProtocol::Reliable)
-            ) && candidate.identity.public_key.as_bytes() == desc.identity.public_key.as_bytes()
-                && candidate.identity.verifying_key.as_bytes()
-                    == desc.identity.verifying_key.as_bytes()
+            ) && identity_keys(candidate) == identity_keys(&desc)
         })
         .copied()
         .unwrap_or(desc)
