@@ -2,6 +2,7 @@
 //! has no native I/O. Writes commit together after a clean return and a final
 //! authority check, never from a callback.
 
+use crate::terminal::MobileOptions;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use evx_activation::{
     ActivationCheckpoint, ActivationLoader, AuthenticationError, BoundProgram, ContentReadFn,
@@ -28,6 +29,9 @@ pub(crate) struct Config {
 }
 
 impl Broker {
+    pub(crate) fn limits(&self) -> Limits {
+        self.0.lock().unwrap().1.clone()
+    }
     pub(crate) fn grant(&self) -> Grant {
         self.0.lock().unwrap().0.clone()
     }
@@ -184,6 +188,7 @@ pub(crate) fn activate(
     bound: &BoundProgram,
     read: &mut ContentReadFn<'_>,
     broker: &Broker,
+    terminal: Option<MobileOptions>,
     persist: &mut dyn FnMut(&ActivationCheckpoint) -> Result<(), AuthenticationError>,
     interrupted: impl Fn() -> bool,
 ) -> ActivationOutcome {
@@ -195,9 +200,10 @@ pub(crate) fn activate(
             .verify_content(content, bound, read)
             .map_err(denied)?;
         let context = pending.grant_context(loader.grant());
-        let cancelled = || interrupted() || !broker.0.lock().unwrap().0.enabled;
+        let expired = || interrupted() || terminal.as_ref().is_some_and(MobileOptions::cancelled);
+        let cancelled = || expired() || !broker.0.lock().unwrap().0.enabled;
         let lost = || Denied::Cancelled("mobile execution authority expired".into());
-        let policy = |grant: &Grant| grant.enabled && context.matches(grant) && !interrupted();
+        let policy = |grant: &Grant| grant.enabled && context.matches(grant) && !expired();
         let limits = {
             let state = broker.0.lock().unwrap();
             if !policy(&state.0) {
@@ -205,8 +211,15 @@ pub(crate) fn activate(
             }
             state.1.clone()
         };
-        let prepared = evx_mobile::prepare(pending.entry_bytes(), &limits)?;
-        let mut files = load(&config.dir)?;
+        let (prepared, mut files) = if let Some(session) = &terminal {
+            session.check(&pending)?;
+            (evx_mobile::prepare_terminal(pending.entry_bytes(), &limits)?, Files::new())
+        } else {
+            if context.capabilities.iter().any(|cap| cap.is_interactive()) {
+                return Err(Denied::new("interactive EVX requires a foreground terminal"));
+            }
+            (evx_mobile::prepare(pending.entry_bytes(), &limits)?, load(&config.dir)?)
+        };
         // The existing snapshot stays on disk until rename. The quota
         // includes both it and the final staged set of guest bytes.
         let committed_bytes = bytes(&files);
@@ -240,11 +253,20 @@ pub(crate) fn activate(
             if !context.capabilities.contains(&request.capability()) {
                 return Ok(Response::error("capability denied"));
             }
+            if let Some(session) = &terminal {
+                // A stop or lifecycle transition can occur during a UART wait.
+                // Never hold the grant lock while polling a session.
+                let reply = session.exchange(request, bound, &admitted, &limits)?;
+                if !policy(&broker.0.lock().unwrap().0) {
+                    return Err(lost());
+                }
+                return Ok(reply);
+            }
             Ok(match request {
                 Request::TerminalIo { .. } | Request::SessionBinary { .. } | Request::ProgramRead { .. } | Request::TerminalStorage { .. }
                 | Request::NetworkPing { .. } | Request::NetworkTcp(_) | Request::NetworkUdp(_)
                 | Request::NetworkHttp { .. } | Request::EpixConnect(_) =>
-                    Response::error("interactive EVX requires a desktop worker"),
+                    Response::error("interactive EVX requires a foreground terminal"),
                 Request::GameScoreGet => Response::Score {
                     ok: true,
                     score: 42,

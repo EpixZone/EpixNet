@@ -2507,6 +2507,7 @@ if (window.getComputedStyle(document.body).transform) {
               if (consent && consent.error) return answer({error: consent.error});
             }
             tracker = _this.evxTrackerConsent(payload);
+            var mobile = payload.host && payload.host.mobile_interpreter === true;
             enable = !tracker || tracker.canEnable;
             once = program !== null && _this.evxRunnableOnce(payload, program);
             if (once) {
@@ -2535,7 +2536,15 @@ if (window.getComputedStyle(document.body).transform) {
             if (!preferences || preferences.digest !== digest || !grant || preferences.generation !== grant.generation) {
               preferences = {};
             }
-            var saved = session && !tracker &&
+            // A phone's terminal requires a fresh token. Other programs in
+            // the same declaration can still have a durable grant.
+            if (mobile) {
+              enable = enable && !session && shown.programs.length > 0;
+              if (!enable && !once && !tracker) {
+                return answer({error: "Choose a temporary, time-limited program to run once on this phone."});
+              }
+            }
+            var saved = !mobile && session && !tracker &&
               payload.integrity === "verified" &&
               grant && grant.enabled === true && grant.expired === false &&
               grant.allow_run_once === true && grant.covers_declaration === true && grant.limits &&
@@ -2788,7 +2797,7 @@ if (window.getComputedStyle(document.body).transform) {
 
     // Render each program's complete destinations as inert, selectable text.
     // Unlike descriptive fields, destinations must never be shortened.
-    Wrapper.prototype.evxSessionHtml = function (session) {
+    Wrapper.prototype.evxSessionHtml = function (session, mobile) {
       if (!session) return "";
       if (session.error) return "<b>Session permissions unavailable</b>";
       var html = "<span class='evx-session-consent'>";
@@ -2796,6 +2805,7 @@ if (window.getComputedStyle(document.body).transform) {
         ? "The xite can send and receive binary data through its own controls."
         : "The xite can read and send terminal text through its own controls.";
       html += " Keep passwords and private keys out of this session.";
+      if (mobile) return html + " Guest network access is blocked on this phone. Each session requires Allow once.</span>";
       var labels = {"network.ping":"ping", "network.tcp":"TCP", "network.udp":"UDP",
         "network.http":"HTTP and HTTPS", "epix.connect":"EpixNet peer messages"};
       var internet = false;
@@ -3002,6 +3012,26 @@ if (window.getComputedStyle(document.body).transform) {
       return html + "</section>";
     };
 
+    Wrapper.prototype.evxMobileTerminalPrompt = function (payload, program, entry, esc, file) {
+      var budget = entry.effective_limits || payload.effective.limits;
+      var files = entry.files || entry;
+      var body = "<b>Start a temporary terminal?</b><br>" +
+        "Run <b>" + esc(program) + "</b> once for up to " + esc(budget.wall_seconds) +
+        " seconds. Leaving EpixNet stops the session. Files are temporary." +
+        "<p>The xite can read and send terminal text. Keep passwords and private keys out of this session.</p>" +
+        "The guest can read its signed files. Guest network access is blocked on this phone." +
+        "<p>Only allow publishers you trust. The Wasm interpreter runs inside EpixNet. A flaw could expose your node or wallet.</p>" +
+        "<small>Publisher " + esc(payload.publisher) + " &middot; " + esc(payload.integrity) +
+        "<br>" + esc(budget.memory_bytes / 1048576) + " MiB Wasm memory &middot; " +
+        esc(budget.process_cpu_seconds) + " seconds of active execution</small>" +
+        "<details><summary>Signed files and limits</summary><small>Xite " + esc(payload.xite) +
+        "<br>Declaration " + esc(payload.declaration_digest) + "<br>" + file(files.entry);
+      for (var dep of files.dependencies || []) body += "<br>" + file(dep);
+      return body + "<br>Requested APIs " + entry.capabilities.map(esc).join(", ") +
+        "<br>" + esc(budget.host_calls) + " host calls of up to " + esc(budget.host_call_seconds) +
+        " seconds each. Fuel limit " + esc(budget.fuel) + ".</small></details>";
+    };
+
     // The consent text, built only from the inspect payload and escaped
     // field by field with a strict local escaper (not toHtmlSafe, which
     // re-enables <br>, <b>, <u>, <i> and <small>), so a publisher-chosen
@@ -3084,6 +3114,10 @@ if (window.getComputedStyle(document.body).transform) {
       };
       decl = this.evxDeclaration(payload);
       if (resources) return this.evxTerminalPrompt(payload, program, resources, sessionOptions || {}, savedLimits, esc, file);
+      if (once && payload.host && payload.host.mobile_interpreter === true &&
+          this.evxSessionConsent(decl.programs[program])) {
+        return this.evxMobileTerminalPrompt(payload, program, decl.programs[program], esc, file);
+      }
       // Starting with saved permissions runs only the selected program.
       // New grants for multiple programs still disclose the full declaration.
       var names = ids(decl.programs), selectedId = savedLimits ? program : names.length === 1 && names[0];
@@ -3187,6 +3221,11 @@ if (window.getComputedStyle(document.body).transform) {
           body += " &mdash; unsupported: " + (Array.isArray(entry.reasons) && entry.reasons.length ? list(entry.reasons, "; ") : "no reason given");
           continue;
         }
+        var interactive = this.evxSessionConsent(entry);
+        if (interactive && payload.host && payload.host.mobile_interpreter === true) {
+          body += " &mdash; excluded from Enable." + this.evxSessionHtml(interactive, true);
+          continue;
+        }
         body += " &mdash; entry " + file(entry.files && entry.files.entry ? entry.files.entry : entry.entry);
         if (Array.isArray(entry.dependencies) && entry.dependencies.length) {
           body += "; depends on ";
@@ -3197,7 +3236,6 @@ if (window.getComputedStyle(document.body).transform) {
         body += "<br><small>capabilities: " + (Array.isArray(entry.capabilities) && entry.capabilities.length ? list(entry.capabilities, ", ") : "none");
         body += " &middot; limits: " + limits(entry.limits);
         body += " &middot; run once: " + (entry.allow_run_once === true ? "allowed" : "not allowed") + "</small>";
-        var interactive = this.evxSessionConsent(entry);
         if (interactive && interactive.scopes && interactive.scopes.length) hasNetworkSession = true;
         body += this.evxSessionHtml(interactive);
       }

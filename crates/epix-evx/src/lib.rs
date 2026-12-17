@@ -88,7 +88,6 @@ pub mod limits;
 pub mod scheduler;
 pub mod service;
 mod trackers;
-#[cfg(not(mobile_evx))]
 mod terminal;
 #[cfg(test)]
 mod tracker_fixture;

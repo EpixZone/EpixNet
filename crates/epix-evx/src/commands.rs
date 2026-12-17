@@ -399,9 +399,7 @@ struct RunOnceParams {
     #[serde(default)]
     token: Option<String>,
     source_digest: Option<String>,
-    #[cfg(not(mobile_evx))]
     terminal_digest: Option<String>,
-    #[cfg(not(mobile_evx))]
     terminal_options: Option<crate::terminal::TerminalOptions>,
 }
 
@@ -416,7 +414,6 @@ impl WsCommand for EvxRunOnce {
         require_wrapper_or_operator(s, self.name())?;
         let params: RunOnceParams = object_params(p)?;
         let xite = target_xite(s, params.xite.as_deref())?;
-        #[cfg(not(mobile_evx))]
         if let Some(digest) = params.terminal_digest {
             require_local_management(s, self.name()).await?;
             let request = crate::terminal::TerminalRequest {
@@ -444,12 +441,6 @@ impl WsCommand for EvxTerminal {
 
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         require_local_management(s, self.name()).await?;
-        #[cfg(mobile_evx)]
-        {
-            let _ = p;
-            Err("interactive EVX requires a desktop worker".into())
-        }
-        #[cfg(not(mobile_evx))]
         {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -475,12 +466,6 @@ impl WsCommand for EvxResumeTerminal {
 
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         require_local_management(s, self.name()).await?;
-        #[cfg(mobile_evx)]
-        {
-            let _ = p;
-            Ok(Value::Null)
-        }
-        #[cfg(not(mobile_evx))]
         {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

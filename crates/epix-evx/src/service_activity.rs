@@ -200,7 +200,6 @@ mod tests {
             "main",
             &Run::Once {
                 source_digest: None,
-                #[cfg(not(mobile_evx))]
                 terminal: None,
                 token: None,
                 #[cfg(mobile_evx)]
@@ -213,7 +212,6 @@ mod tests {
             "main",
             &Run::Once {
                 source_digest: None,
-                #[cfg(not(mobile_evx))]
                 terminal: None,
                 token: Some("private-code".into()),
                 #[cfg(mobile_evx)]
@@ -250,8 +248,21 @@ mod tests {
         assert_eq!(usage["entries"], 0);
         assert_eq!(usage["host_ceiling_bytes"], HOST_CEILING.storage_bytes);
         assert!(usage["limit_bytes"].is_null());
-        std::fs::create_dir_all(workspace.join("sub")).unwrap();
-        std::fs::write(workspace.join("sub").join("data"), b"stored").unwrap();
+        #[cfg(not(mobile_evx))]
+        {
+            std::fs::create_dir_all(workspace.join("sub")).unwrap();
+            std::fs::write(workspace.join("sub").join("data"), b"stored").unwrap();
+        }
+        #[cfg(mobile_evx)]
+        {
+            // The interpreter accounts for logical files in its one snapshot.
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::write(
+                workspace.join("workspace.json"),
+                br#"{"sub/data":"stored","empty":""}"#,
+            )
+            .unwrap();
+        }
         let usage = service.workspace_usage("example").unwrap();
         assert_eq!(usage["used_bytes"], 6);
         assert_eq!(usage["entries"], 2);

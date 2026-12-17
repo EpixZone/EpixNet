@@ -74,7 +74,6 @@ use sha2::{Digest as _, Sha256};
 
 use crate::checkpoint;
 use crate::limits::{approved_limits, ceiling, clamp, clamp_for, combine, BACKGROUND_RUNS_PER_DAY, BACKGROUND_WORKERS};
-#[cfg(not(mobile_evx))]
 use crate::terminal::{Session, Terminals};
 use crate::scheduler::{backoff, Scheduler};
 use crate::PLUGIN_NAME;
@@ -356,32 +355,34 @@ pub struct Inspection {
 }
 
 impl Inspection {
-    /// Capabilities every bound program together asks for: what an `enable`
-    /// grant stores, so one grant covers the whole declaration.
+    /// Mobile terminals remain bound for inspection and one-time approval.
+    /// Their interactive capabilities and budgets never enter a saved grant.
+    fn grant_program(&self, id: &str) -> Option<&evx_declaration::Program> {
+        self.bound.get(id)?;
+        self.declaration.programs.get(id).filter(|program| {
+            !cfg!(mobile_evx) || !program.capabilities.iter().any(|cap| cap.is_interactive())
+        })
+    }
+
+    fn grant_programs(&self) -> impl Iterator<Item = (&String, &evx_declaration::Program)> {
+        self.bound.keys().filter_map(|id| self.grant_program(id).map(|program| (id, program)))
+    }
+
+    /// The capabilities requested together under an `enable` grant.
     pub fn requested_capabilities(&self) -> BTreeSet<Capability> {
-        self.bound
-            .keys()
-            .filter_map(|id| self.declaration.programs.get(id))
-            .flat_map(|program| program.capabilities.iter().copied())
+        self.grant_programs()
+            .flat_map(|(_, program)| program.capabilities.iter().copied())
             .collect()
     }
 
-    /// The limits the bound programs together ask for, before the ceiling.
+    /// The limits requested under an `enable` grant, before the ceiling.
     pub fn requested_limits(&self) -> Option<Limits> {
-        combine(
-            self.bound
-                .keys()
-                .filter_map(|id| self.declaration.programs.get(id))
-                .map(|program| &program.limits),
-        )
+        combine(self.grant_programs().map(|(_, program)| &program.limits))
     }
 
-    /// Whether any bound program asks to be runnable on demand.
+    /// Whether a saved grant should permit running a program on demand.
     pub fn requests_run_once(&self) -> bool {
-        self.bound
-            .keys()
-            .filter_map(|id| self.declaration.programs.get(id))
-            .any(|program| program.allow_run_once)
+        self.grant_programs().any(|(_, program)| program.allow_run_once)
     }
 
     /// The declared jobs whose program is bound: the ones that can run in
@@ -394,7 +395,7 @@ impl Inspection {
         self.declaration
             .jobs
             .iter()
-            .filter(|(_, job)| self.bound.contains_key(&job.program))
+            .filter(|(_, job)| self.grant_program(&job.program).is_some())
             .map(|(id, job)| (id.as_str(), job))
             .collect()
     }
@@ -444,16 +445,16 @@ impl Inspection {
     }
 
     pub(crate) fn covers_program(&self, now: u64, program: &str) -> bool {
-        self.bound.contains_key(program) && self.capabilities_covered(now)
-            && self.declaration.programs.get(program).is_some_and(|declared| {
+        self.capabilities_covered(now)
+            && self.grant_program(program).is_some_and(|declared| {
                 !declared.capabilities.contains(&Capability::TrackersRefresh)
                     || self.live_grant(now).is_some_and(|(grant, _)| self.tracker_consent_covers(grant))
             })
     }
 
-    /// Whether every bound program has the local consent it needs.
+    /// Whether the saved grant covers the programs eligible for it.
     pub fn covers_declaration(&self, now: u64) -> bool {
-        !self.bound.is_empty() && self.capabilities_covered(now)
+        self.grant_programs().next().is_some() && self.capabilities_covered(now)
             && (!self.requested_capabilities().contains(&Capability::TrackersRefresh)
                 || self.live_grant(now).is_some_and(|(grant, _)| self.tracker_consent_covers(grant)))
     }
@@ -547,7 +548,7 @@ impl Inspection {
                 "capabilities": capability_names(&requested_capabilities),
                 "limits": limits_json(requested_limits.as_ref()),
                 "allow_run_once": self.requests_run_once(),
-                "programs": self.bound.keys().cloned().collect::<Vec<_>>(),
+                "programs": self.grant_programs().map(|(id, _)| id).collect::<Vec<_>>(),
                 "jobs": usable_jobs.keys().copied().collect::<Vec<_>>(),
             },
             "effective": {
@@ -619,7 +620,7 @@ pub struct GrantRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shown {
-    /// The usable programs, by id (`requested.programs`).
+    /// The programs eligible for a saved grant, by id (`requested.programs`).
     pub programs: Vec<String>,
     /// The usable jobs, by id (`requested.jobs`).
     pub jobs: Vec<String>,
@@ -640,7 +641,7 @@ impl Shown {
     pub fn of(inspection: &Inspection) -> Shown {
         let usable_jobs = inspection.usable_jobs();
         Shown {
-            programs: inspection.bound.keys().cloned().collect(),
+            programs: inspection.grant_programs().map(|(id, _)| id.clone()).collect(),
             jobs: usable_jobs.keys().map(|id| (*id).to_string()).collect(),
             allow_run_once: inspection.requests_run_once(),
             allow_background: !usable_jobs.is_empty(),
@@ -720,7 +721,7 @@ pub(crate) enum Run {
     Once {
         source_digest: Option<String>,
         token: Option<String>,
-        #[cfg(not(mobile_evx))] terminal: Option<Arc<Session>>,
+        terminal: Option<Arc<Session>>,
         #[cfg(mobile_evx)] epoch: u64,
     },
     /// A job occurrence under the grant's `allow_background`. Boxed: the
@@ -753,7 +754,6 @@ struct Admitted {
 
 struct ExecutionContext<'a> {
     source_digest: Option<String>,
-    #[cfg(not(mobile_evx))]
     terminal: Option<Arc<Session>>,
     #[cfg(mobile_evx)] epoch: u64,
     occurrence: Option<&'a Occurrence>,
@@ -763,7 +763,6 @@ struct ExecutionContext<'a> {
 }
 
 struct BlockingPolicy<'a> {
-    #[cfg(not(mobile_evx))]
     terminal: Option<Arc<Session>>,
     admitted: Admitted,
     invocation: Option<&'a Invocation>,
@@ -787,7 +786,6 @@ struct Executed {
 /// shared with its commands through `AppState::install_capability`.
 pub struct EvxService {
     pub(crate) state: DurableState,
-    #[cfg(not(mobile_evx))]
     pub(crate) terminals: Terminals,
     pub(crate) root: PathBuf,
     /// Keeps an in-memory node's throwaway state directory alive.
@@ -873,6 +871,11 @@ impl EvxService {
                     .prefix("epix-evx-")
                     .tempdir()
                     .map_err(|error| format!("EVX scratch directory: {error}"))?;
+                // The mobile backend must create its own marked state directory.
+                // Keep rejecting existing unmarked roots, including empty ones.
+                #[cfg(mobile_evx)]
+                let root = scratch.path().join("evx");
+                #[cfg(not(mobile_evx))]
                 let root = scratch.path().to_path_buf();
                 Self::build(root, worker, Some(scratch), None)
             }
@@ -936,7 +939,6 @@ impl EvxService {
         };
         Ok(EvxService {
             state,
-            #[cfg(not(mobile_evx))]
             terminals: Terminals::default(),
             root,
             _scratch: scratch,
@@ -1172,8 +1174,10 @@ impl EvxService {
             if !caps.iter().any(|cap| cap.is_interactive()) {
                 continue;
             }
-            let reason = if cfg!(mobile_evx) {
-                Some("interactive EVX requires a desktop worker")
+            let reason = if cfg!(mobile_evx)
+                && (caps.contains(&Capability::SessionBinary) || caps.contains(&Capability::TerminalStorage))
+            {
+                Some("mobile EVX supports temporary text terminals only")
             } else if caps.iter().filter(|cap| cap.is_channel()).count() != 1 || !program.allow_run_once
                 || declaration.jobs.values().any(|job| &job.program == id)
                 || caps.iter().any(|cap| !cap.is_interactive()) {
@@ -1423,12 +1427,9 @@ impl EvxService {
         let asked_unix = self.asked.lock().ok().and_then(|asked| asked.get(xite).copied());
         let running = !self.run_lock_free(xite).await;
         // The saved grant can be larger than this boot's actual budget.
-        #[cfg(not(mobile_evx))]
         let active_limits = self.running.lock().ok()
             .and_then(|brokers| brokers.get(xite).cloned())
             .map(|broker| broker.limits());
-        #[cfg(mobile_evx)]
-        let active_limits: Option<Limits> = None;
         let busy_workers = self.scheduler.busy();
         let jobs_json: Vec<Value> = jobs
             .iter()
@@ -1530,12 +1531,13 @@ impl EvxService {
                 if shown.sorted() != Shown::of(&inspection) {
                     return Err(SHOWN_CHANGED.into());
                 }
-                if inspection.bound.is_empty() {
-                    return Err("no usable program to grant".into());
-                }
-                let requested = inspection
-                    .requested_limits()
-                    .ok_or_else(|| "no usable program to grant".to_string())?;
+                let requested = inspection.requested_limits().ok_or_else(|| {
+                    if cfg!(mobile_evx) && !inspection.bound.is_empty() {
+                        "Mobile terminals require Allow once for every session.".to_string()
+                    } else {
+                        "no usable program to grant".to_string()
+                    }
+                })?;
                 let limits = clamp_for(request.limits.as_ref().unwrap_or(&requested), &inspection.requested_capabilities())?;
                 let label = request.label.unwrap_or_else(|| DEFAULT_LABEL.to_string());
                 let usable_jobs: Vec<&str> = inspection.usable_jobs().keys().copied().collect();
@@ -1802,7 +1804,7 @@ impl EvxService {
         if !self.mobile.foreground() {
             return Err("manual EVX execution requires the foreground".into());
         }
-        self.execute(app, xite, program, Run::Once { source_digest, token: token.map(str::to_string), #[cfg(not(mobile_evx))] terminal: None, #[cfg(mobile_evx)] epoch }).await
+        self.execute(app, xite, program, Run::Once { source_digest, token: token.map(str::to_string), terminal: None, #[cfg(mobile_evx)] epoch }).await
     }
 
     /// Run `job` of `xite` now (`evxRunJob`) as the occurrence of its
@@ -1958,12 +1960,12 @@ impl EvxService {
         // not by a worker result or an unrelated plugin notification.
         let plugin_interrupted = Arc::new(AtomicBool::new(false));
         match run {
-            Run::Once { source_digest, token, #[cfg(not(mobile_evx))] terminal, #[cfg(mobile_evx)] epoch } => {
+            Run::Once { source_digest, token, terminal, #[cfg(mobile_evx)] epoch } => {
                 let executed = self
                     .execute_inner(app, xite, program, Trigger::Once, token.as_deref(), ExecutionContext {
                         source_digest,
                         #[cfg(mobile_evx)] epoch,
-                        #[cfg(not(mobile_evx))] terminal,
+                        terminal,
                         occurrence: None, plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
                     })
                     .await?;
@@ -1974,7 +1976,7 @@ impl EvxService {
                     .execute_inner(app, xite, program, trigger, None, ExecutionContext {
                         source_digest,
                         #[cfg(mobile_evx)] epoch,
-                        #[cfg(not(mobile_evx))] terminal: None,
+                        terminal: None,
                         occurrence: Some(&occurrence), plugin_interrupted: Arc::clone(&plugin_interrupted), plugin_changes, lease: Arc::clone(&lease),
                     })
                     .await;
@@ -2038,7 +2040,7 @@ impl EvxService {
         token: Option<&str>,
         context: ExecutionContext<'_>,
     ) -> Result<Executed, String> {
-        let ExecutionContext { source_digest, #[cfg(not(mobile_evx))] terminal, occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
+        let ExecutionContext { source_digest, terminal, occurrence, plugin_interrupted, plugin_changes, lease, #[cfg(mobile_evx)] epoch } = context;
         // A new opportunity cannot authorize a run queued in an expired one.
         #[cfg(mobile_evx)]
         if !self.mobile.valid(epoch) || (trigger != Trigger::Job && !self.mobile.foreground()) {
@@ -2071,7 +2073,6 @@ impl EvxService {
         }
         let declared = usable_program(&inspection, program)?.clone();
         let source_proof = inspection.source_proof(app, program).await?;
-        #[cfg(not(mobile_evx))]
         {
             if declared.capabilities.iter().any(|cap| cap.is_channel()) != terminal.is_some() {
                 return Err("open this program from the xite's terminal".into());
@@ -2109,10 +2110,7 @@ impl EvxService {
         let revocations = self.revocations_of(xite);
         let tracker_signer = tracker_signer_for(&declared.capabilities, &inspection)?;
         let requested_urls = tracker_signer.as_ref().map(|_| inspection.tracker_urls()).transpose()?;
-        #[cfg(not(mobile_evx))]
         let selected = terminal.as_ref().and_then(|session| session.resource_limits.as_ref());
-        #[cfg(mobile_evx)]
-        let selected: Option<&Limits> = None;
         let (capabilities, limits, generation, authority, approved_urls) = match (trigger, token) {
             (Trigger::Once, Some(token)) => {
                 let key = crate::source::fingerprint(&inspection, program);
@@ -2200,7 +2198,7 @@ impl EvxService {
         let run = tokio::task::spawn_blocking(move || {
             let _lease = lease;
             service.run_blocking(&xite_owned, content, bound, files, BlockingPolicy {
-                #[cfg(not(mobile_evx))] terminal,
+                terminal,
                 admitted: guest_authority, invocation: invocation.as_ref(), plugin_changes: &guest_changes, plugin_interrupted: &guest_interrupted,
             })
         })
@@ -2558,7 +2556,7 @@ impl EvxService {
         files: BTreeMap<String, Vec<u8>>,
         policy: BlockingPolicy<'_>,
     ) -> Result<(ActivationOutcome, Result<(), String>), String> {
-        let BlockingPolicy { #[cfg(not(mobile_evx))] terminal, admitted, invocation, plugin_changes, plugin_interrupted } = policy;
+        let BlockingPolicy { terminal, admitted, invocation, plugin_changes, plugin_interrupted } = policy;
         #[cfg(mobile_evx)]
         let _interpreter = self.interpreter.try_lock().map_err(|_| "mobile EVX is busy")?;
         let checkpoints = self.root.join("checkpoints");
@@ -2657,10 +2655,16 @@ impl EvxService {
             &mut persist,
         );
         #[cfg(mobile_evx)]
-        let outcome = crate::mobile_host::activate(
-            &config, &mut loader, &content, &bound, &mut read, &broker, &mut persist,
-            || self.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true) || !self.mobile.valid(admitted.epoch),
-        );
+        let outcome = {
+            let interactive = terminal.is_some();
+            let options = terminal.map(|session| session.options(&broker));
+            crate::mobile_host::activate(
+                &config, &mut loader, &content, &bound, &mut read, &broker, options, &mut persist,
+                || self.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true)
+                    || !self.mobile.valid(admitted.epoch)
+                    || (interactive && !self.mobile.foreground()),
+            )
+        };
         #[cfg(test)]
         if let Some(hook) = self.before_run_classification.lock().unwrap().take() {
             hook(&broker, &outcome.result);
@@ -3215,7 +3219,7 @@ mod tests {
         };
         let (outcome, _) = service.run_blocking(
             &xite, Value::Null, bound,
-            BTreeMap::new(), BlockingPolicy { #[cfg(not(mobile_evx))] terminal: None, admitted, invocation: None, plugin_changes: &receiver, plugin_interrupted: &interrupted },
+            BTreeMap::new(), BlockingPolicy { terminal: None, admitted, invocation: None, plugin_changes: &receiver, plugin_interrupted: &interrupted },
         ).unwrap();
         assert_eq!(outcome.result.status, Status::Denied);
         assert!(!interrupted.load(Ordering::Acquire), "a later policy stop must not replace the earlier refusal's cause");

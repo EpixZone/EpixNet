@@ -9,12 +9,33 @@ The local wrapper handles consent. The parent node brokers the stream
 and separately approved data reads and network operations. The worker keeps
 its filesystem, process and network confinement.
 
+## Running a temporary terminal on a phone
+
+In EpixNet on Android or iOS, open `linux.epix`, leave **5 minutes** and
+**Temporary** selected, tap **Boot Linux** and choose **Allow once**.
+Keep EpixNet in the foreground. At the BusyBox prompt, try `uname -sr`.
+Use **Stop** to end the session. Files in guest RAM disappear when it ends.
+
+The in-app interpreter accepts one text terminal at a time. Each launch
+requires fresh consent. Only `terminal.io` and reads from the verified
+`program.read` dependencies are served. A cross-platform program can
+declare network APIs, but mobile returns an error for those requests.
+Binary sessions, persistent snapshots, custom resources and unlimited
+runtime are unavailable. Moving the app to the background stops the guest.
+
+The mobile terminal ceiling is 64 MiB of Wasm memory, 300 billion fuel,
+16,384 calls, 5 seconds per call, 60 seconds of active execution and
+300 seconds elapsed. Active execution excludes waits for the broker.
+The guest shares the app process. These limits do not measure or cap
+the memory of the whole app. Ordinary mobile programs retain their
+smaller budgets. The remaining session options below describe desktop.
+
 ## Opening a session
 
 Declare a program with `allow_run_once` and exactly one of `terminal.io`
 or `session.binary`. It can also request `program.read` and the
-[network capabilities](#network-permissions). Scheduled jobs, native
-file helpers and the mobile interpreter cannot use interactive programs.
+[network capabilities](#network-permissions). Scheduled jobs
+and native file helpers cannot use interactive programs.
 
 1. On a user action, send `evxRequest` with the program name to the local
    wrapper. The wrapper inspects the signed declaration and presents the

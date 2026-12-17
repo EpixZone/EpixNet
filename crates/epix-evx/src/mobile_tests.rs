@@ -13,7 +13,9 @@ use std::time::Duration;
 enum Guest<'a> {
     Tracker,
     Workspace(&'a str),
+    Terminal,
     Calculation,
+    CalculationWithTerminal,
 }
 
 async fn fixture(guest: Guest<'_>) -> (tempfile::TempDir, Arc<AppState>, Arc<EvxService>, String) {
@@ -38,7 +40,33 @@ async fn add_guest(
     let source = match guest {
         Guest::Tracker => TRACKER_REQUEST,
         Guest::Workspace(source) => source,
-        Guest::Calculation => {
+        // Check the compact broker replies a text guest receives. Only say
+        // "ready" after reading ABC across two image parts, seeing a refused
+        // ping and receiving the user's A (hex 41) on the opening socket.
+        Guest::Terminal => {
+            r#"(module
+            (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{\"op\":\"program.read\",\"offset\":0}")
+            (data (i32.const 64) "{\"op\":\"network.ping\",\"host\":\"127.0.0.1\"}")
+            (data (i32.const 128) "{\"op\":\"terminal.io\",\"output\":\"\",\"wait_ms\":100}")
+            (data (i32.const 192) "{\"op\":\"terminal.io\",\"output\":\"7265616479\",\"wait_ms\":100}")
+            (func (export "run") (result i32)
+                (drop (call $call (i32.const 0) (i32.const 32) (i32.const 4096) (i32.const 4096)))
+                ;; Read.data_b64 = QUJD (ABC)
+                (if (i32.ne (i32.load (i32.const 4119)) (i32.const 0x444a5551)) (then unreachable))
+                (drop (call $call (i32.const 64) (i32.const 40) (i32.const 4096) (i32.const 4096)))
+                ;; Error.ok = false
+                (if (i32.ne (i32.load8_u (i32.const 4102)) (i32.const 102)) (then unreachable))
+                (loop $input
+                    (drop (call $call (i32.const 128) (i32.const 46) (i32.const 4096) (i32.const 4096)))
+                    (br_if $input (i32.ne (i32.load16_u (i32.const 4116)) (i32.const 0x3134))))
+                (loop $again
+                    (drop (call $call (i32.const 192) (i32.const 56) (i32.const 4096) (i32.const 4096)))
+                    (br $again))
+                i32.const 0))"#
+        }
+        Guest::Calculation | Guest::CalculationWithTerminal => {
             r#"(module (memory (export "memory") 1)
             (func (export "run") (result i32) i32.const 42))"#
         }
@@ -65,8 +93,42 @@ async fn add_guest(
             evx["programs"]["calc"]["capabilities"] = json!([{"api":"workspace.write"}]);
             evx["programs"]["calc"]["limits"] = json!({"storage_bytes": 16});
         }
-        Guest::Calculation => {
+        Guest::Terminal => {
+            for (name, data) in [
+                ("evx/z.bin", b"AB".as_slice()),
+                ("evx/a.bin", b"C".as_slice()),
+            ] {
+                storage.write(name, data).unwrap();
+                content["files"][name] = json!({
+                    "size": data.len(), "sha512": XiteStorage::hash_bytes(data)
+                });
+            }
+            let evx = &mut content["evx"];
+            evx["jobs"] = json!({});
+            let program = &mut evx["programs"]["calc"];
+            program["dependencies"] = json!(["evx/z.bin", "evx/a.bin"]);
+            program["capabilities"] = json!([
+                {"api":"terminal.io"}, {"api":"program.read"}, {"api":"network.ping"}
+            ]);
+            program["limits"] =
+                json!({"wall_seconds":300, "host_calls":16000, "fuel":300000000000u64});
+        }
+        Guest::Calculation | Guest::CalculationWithTerminal => {
             content["evx"]["programs"]["calc"]["capabilities"] = json!([]);
+            if matches!(guest, Guest::CalculationWithTerminal) {
+                let programs = &mut content["evx"]["programs"];
+                programs["calc"]["allow_run_once"] = json!(false);
+                programs["calc"]["capabilities"] = json!([{"api": "workspace.read"}]);
+                programs["calc"]["limits"] = json!({"host_calls": 5});
+                programs["console"] = json!({
+                    "runtime_profile": "wasm-core-v1", "entry": "evx/main.wasm",
+                    "allow_run_once": true, "limits": {"host_calls": 16000},
+                    "capabilities": [
+                        {"api":"terminal.io"}, {"api":"program.read"},
+                        {"api":"network.tcp","destinations":["*"]}
+                    ]
+                });
+            }
             // Keep all wake attempts in the same slot even across a minute boundary.
             let now = crate::service::now_unix().unwrap();
             content["evx"]["jobs"]["sync"]["schedule"] = json!({
@@ -89,6 +151,10 @@ async fn add_guest(
         },
     )
     .await;
+    if matches!(guest, Guest::Terminal) {
+        // Even a signed mobile console needs a fresh single-use approval.
+        return xite;
+    }
     let view = service.inspect(app, &xite).await.unwrap();
     service
         .grant(
@@ -119,6 +185,175 @@ async fn add_guest(
         .unwrap();
     assert_eq!(service.next_wake_ms(app).await, Some(0));
     xite
+}
+
+#[tokio::test]
+async fn mobile_terminal_only_cannot_be_enabled() {
+    let (_dir, app, service, xite) = fixture(Guest::Terminal).await;
+    let view = service.inspect(&app, &xite).await.unwrap();
+    let payload = service.inspect_json(&app, &xite).await.unwrap();
+    assert_eq!(payload["requested"]["programs"], json!([]));
+    assert_eq!(payload["requested"]["capabilities"], json!([]));
+    assert!(payload["effective"]["limits"].is_null());
+    assert_eq!(payload["effective"]["allow_run_once"], false);
+    let terminal = &payload["declaration"]["programs"]["calc"];
+    assert_eq!(terminal["usable"], true);
+    assert_eq!(terminal["allow_run_once"], true);
+    assert_eq!(terminal["effective_limits"]["host_calls"], 16000);
+    let request = GrantRequest {
+        xite: xite.clone(),
+        declaration_digest: view.digest.clone(),
+        source_digest: None,
+        mode: GrantMode::Enable,
+        program: None,
+        limits: None,
+        label: None,
+        shown: Some(Shown::of(&view)),
+    };
+    let error = service.grant(&app, request).await.unwrap_err();
+    assert!(error.contains("Allow once"), "{error}");
+    assert!(service.durable().xite_grant(&xite).unwrap().is_none());
+    service.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_saved_grant_covers_the_job_without_terminal_or_network_authority() {
+    let (dir, app, service, xite) = fixture(Guest::CalculationWithTerminal).await;
+    let view = service.inspect(&app, &xite).await.unwrap();
+    let now = crate::service::now_unix().unwrap();
+    assert!(view.covers_declaration(now));
+    assert!(view.covers_program(now, "calc"));
+    assert!(!view.covers_program(now, "console"));
+    let shown = Shown::of(&view);
+    assert_eq!(shown.programs, ["calc"]);
+    assert_eq!(shown.jobs, ["sync"]);
+    assert!(shown.allow_background);
+    assert!(!shown.allow_run_once);
+    let payload = service.inspect_json(&app, &xite).await.unwrap();
+    assert_eq!(payload["requested"]["programs"], json!(["calc"]));
+    assert_eq!(payload["requested"]["limits"]["host_calls"], 5);
+    assert_eq!(
+        payload["effective"]["capabilities"],
+        json!(["workspace.read"])
+    );
+    let terminal = &payload["declaration"]["programs"]["console"];
+    assert_eq!(terminal["usable"], true);
+    assert_eq!(terminal["effective_limits"]["host_calls"], 16000);
+    assert_eq!(terminal["destinations"]["network.tcp"], json!(["*"]));
+    let (grant, _) = view.grant.unwrap();
+    assert_eq!(
+        grant.capabilities,
+        [evx_api::Capability::WorkspaceRead].into()
+    );
+    assert!(grant.network_digest.is_none());
+    assert_eq!(grant.limits.host_calls, 5);
+    assert!(!grant.allow_run_once);
+    assert!(grant.allow_background);
+    connect_fixture_peer(&dir, &app, &xite).await;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    assert!(service.run_background(rx, Duration::from_secs(10)).await);
+    assert_one_run(&service, &xite);
+    service.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_terminal_reads_signed_parts_offline_and_stops_on_revocation_or_background() {
+    use crate::terminal::{TerminalOptions, TerminalRequest};
+    for revoke in [true, false] {
+        let (_dir, app, service, xite) = fixture(Guest::Terminal).await;
+        let view = service.inspect(&app, &xite).await.unwrap();
+        let grant = service
+            .grant(
+                &app,
+                GrantRequest {
+                    source_digest: None,
+                    xite: xite.clone(),
+                    declaration_digest: view.digest.clone(),
+                    mode: GrantMode::Once,
+                    program: Some("calc".into()),
+                    limits: None,
+                    label: None,
+                    shown: None,
+                },
+            )
+            .await
+            .unwrap();
+        let request = || TerminalRequest {
+            xite: xite.clone(),
+            program: "calc".into(),
+            token: Some(grant["token"].as_str().unwrap().into()),
+            digest: view.digest.clone(),
+            source_digest: None,
+            options: TerminalOptions::default(),
+        };
+        assert!(service.open_terminal(&app, 1, request()).await.is_err());
+        service.set_foreground(true);
+        let no_consent = TerminalRequest {
+            token: None,
+            ..request()
+        };
+        assert!(service.open_terminal(&app, 1, no_consent).await.is_err());
+        assert!(service.run_once(&app, &xite, "calc", None).await.is_err());
+        for invalid in [
+            json!({"unlimited_runtime":true}),
+            json!({"persistent_storage":true}),
+            json!({"resource_limits": evx_api::Limits::default()}),
+            json!({"guest_ram_bytes":33554432}),
+        ] {
+            let mut req = request();
+            req.options = serde_json::from_value(invalid).unwrap();
+            assert!(service.open_terminal(&app, 1, req).await.is_err());
+        }
+        let handle = service.open_terminal(&app, 1, request()).await.unwrap();
+        assert_eq!(handle["persistent_storage"], false);
+        assert_eq!(handle["unlimited_runtime"], false);
+        let id = handle["terminal"].as_str().unwrap();
+        let poll = |socket, input| {
+            service
+                .terminals
+                .exchange(socket, &xite, id, input, None, false)
+        };
+        assert!(poll(2, Some("A".into())).await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut reply = poll(1, Some("A".into())).await.unwrap();
+            loop {
+                assert_eq!(reply["done"], false, "{reply}");
+                if reply["output"].as_str().unwrap().contains("ready") {
+                    break;
+                }
+                reply = poll(1, None).await.unwrap();
+            }
+            if revoke {
+                service.revoke(&app, &xite).await.unwrap();
+            } else {
+                service.set_foreground(false);
+                service.set_foreground(true);
+            }
+            while poll(1, None).await.unwrap()["done"] != true {}
+            if !revoke {
+                // Opening allocates the channel first. Execution must reject
+                // reuse of its token before the first guest instruction.
+                let replay = service.open_terminal(&app, 1, request()).await.unwrap();
+                let id = replay["terminal"].as_str().unwrap();
+                loop {
+                    let reply = service
+                        .terminals
+                        .exchange(1, &xite, id, None, None, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(reply["output"], "");
+                    if reply["done"] == true {
+                        assert!(reply["message"].as_str().unwrap().contains("token refused"));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!service.workspace_dir(&xite).join("workspace.json").exists());
+        service.shutdown();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

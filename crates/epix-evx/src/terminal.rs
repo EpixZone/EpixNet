@@ -1,20 +1,37 @@
 //! One terminal per Xite and one attached socket at a time. Only an approved
 //! foreground run gets a channel. Its reconnect ticket and transcript stay in memory.
 use crate::service::{EvxService, Run};
+#[cfg(mobile_evx)]
+use crate::mobile_host::Broker;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use epix_ui::AppState;
+#[cfg(not(mobile_evx))]
 use evx_activation::BoundProgram;
-use evx_api::{Capability, Limits, Request, Response};
+use evx_api::{Capability, Limits, Response};
+#[cfg(not(mobile_evx))]
+use evx_api::Request;
+#[cfg(not(mobile_evx))]
 use evx_supervisor::{Broker, RunOptions};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(not(mobile_evx))]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+#[cfg(not(mobile_evx))]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+#[cfg(mobile_evx)]
+mod mobile;
+#[cfg(mobile_evx)]
+pub(crate) use mobile::MobileOptions;
+#[cfg(not(mobile_evx))]
 mod network;
+#[cfg(not(mobile_evx))]
 mod ping;
+#[cfg(not(mobile_evx))]
 mod storage;
 
 pub(crate) struct TerminalRequest {
@@ -39,6 +56,12 @@ pub(crate) struct TerminalOptions {
 
 impl TerminalOptions {
     fn validate(&self, approved: &Limits) -> Result<Limits, String> {
+        #[cfg(mobile_evx)]
+        if self.unlimited_runtime || self.persistent_storage
+            || self.resource_limits.is_some() || self.guest_ram_bytes.is_some()
+        {
+            return Err("Mobile terminals require a timed, temporary session with default limits.".into());
+        }
         let selected = self.resource_limits.as_ref().unwrap_or(approved);
         selected.validate().map_err(|error| error.to_string())?;
         if selected.restricted_to(approved) != *selected {
@@ -62,6 +85,7 @@ impl TerminalOptions {
 
 const DETACHED: Duration = Duration::from_secs(30);
 const TRANSCRIPT_LIMIT: usize = 64 * 1024;
+const MAX_SESSIONS: usize = if cfg!(mobile_evx) { 1 } else { 4 };
 
 #[derive(Default)]
 pub(crate) struct Terminals(Mutex<HashMap<String, Arc<Session>>>);
@@ -81,14 +105,19 @@ pub(crate) struct Session {
     started: Instant,
     wall: f64,
     xite: String,
+    #[cfg(mobile_evx)]
+    program: String,
     binary: bool,
     unlimited_runtime: bool,
     pub(crate) resource_limits: Option<Limits>,
     guest_ram_bytes: Option<u32>,
+    #[cfg(not(mobile_evx))]
     storage: Option<storage::Storage>,
     shutdown_requested: AtomicBool,
+    #[cfg(not(mobile_evx))]
     network: network::Network,
     digest: String,
+    #[cfg(not(mobile_evx))]
     app: Weak<AppState>,
     broker: OnceLock<Weak<Broker>>,
     stopped: Arc<AtomicBool>,
@@ -96,6 +125,7 @@ pub(crate) struct Session {
     readable: Notify,
     writable: Notify,
     finished: Notify,
+    #[cfg(not(mobile_evx))]
     rate: Mutex<Option<Instant>>,
 }
 
@@ -107,7 +137,17 @@ impl EvxService {
         request: TerminalRequest,
     ) -> Result<Value, String> {
         self.execution_ready()?;
+        #[cfg(mobile_evx)]
+        let epoch = self.mobile.epoch();
+        #[cfg(mobile_evx)]
+        if !self.mobile.foreground() {
+            return Err("Mobile terminals require the foreground.".into());
+        }
         let TerminalRequest { xite, program, token, digest, source_digest, options } = request;
+        #[cfg(mobile_evx)]
+        if token.as_deref().is_none_or(str::is_empty) {
+            return Err("Mobile terminals require Allow once for every session.".into());
+        }
         let inspection = self.inspect(app, &xite).await?;
         inspection.check_review(source_digest.as_deref())?;
         inspection.source_proof(app, &program).await?;
@@ -138,6 +178,7 @@ impl EvxService {
         };
         let selected = options.validate(&approved)?;
         let wall = selected.wall_seconds;
+        #[cfg(not(mobile_evx))]
         let storage = if options.persistent_storage {
             if !declared.capabilities.contains(&Capability::TerminalStorage) {
                 return Err("this program does not support persistent storage".into());
@@ -154,14 +195,19 @@ impl EvxService {
             started: Instant::now(),
             wall,
             xite: xite.clone(),
+            #[cfg(mobile_evx)]
+            program: program.clone(),
             binary: declared.capabilities.contains(&Capability::SessionBinary),
             unlimited_runtime: options.unlimited_runtime,
             resource_limits: options.resource_limits,
             guest_ram_bytes: options.guest_ram_bytes,
+            #[cfg(not(mobile_evx))]
             storage,
             shutdown_requested: AtomicBool::new(false),
+            #[cfg(not(mobile_evx))]
             network: network::Network::new(declared.destinations.clone()),
             digest,
+            #[cfg(not(mobile_evx))]
             app: Arc::downgrade(app),
             broker: OnceLock::new(),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -177,6 +223,7 @@ impl EvxService {
             readable: Notify::new(),
             writable: Notify::new(),
             finished: Notify::new(),
+            #[cfg(not(mobile_evx))]
             rate: Mutex::default(),
         });
         session.check(&inspection.digest)?;
@@ -196,7 +243,7 @@ impl EvxService {
                 .values()
                 .filter(|s| s.data.lock().unwrap().finished.is_none())
                 .count()
-                >= 4
+                >= MAX_SESSIONS
             {
                 return Err("no free terminal sessions".into());
             }
@@ -213,6 +260,8 @@ impl EvxService {
                 source_digest,
                 token,
                 terminal: Some(session.clone()),
+                #[cfg(mobile_evx)]
+                epoch,
             };
             let result = service.execute(&app, &xite, &program, run);
             tokio::pin!(result);
@@ -221,7 +270,7 @@ impl EvxService {
                     result = &mut result => break result,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {
                         let idle = session.data.lock().unwrap().last_poll.elapsed();
-                        if session.storage.is_some() {
+                        if session.persistent() {
                             let near_deadline = !session.unlimited_runtime && wall >= 30.0
                                 && session.started.elapsed().as_secs_f64() >= wall - 6.0;
                             if near_deadline || idle >= DETACHED {
@@ -248,6 +297,7 @@ impl EvxService {
                         .unwrap_or_else(|| format!("Guest exited with status {}.", v["value"])),
                 }
             };
+            #[cfg(not(mobile_evx))]
             session.network.close();
             session.data.lock().unwrap().finished = Some(message);
             session.readable.notify_waiters();
@@ -266,6 +316,7 @@ impl EvxService {
 }
 
 impl Terminals {
+    #[cfg(not(mobile_evx))]
     pub(crate) fn can_answer(&self, xite: &str) -> bool {
         let session = self.0.lock().unwrap().get(xite).cloned();
         session.is_some_and(|s| s.authorized(Capability::NetworkPing))
@@ -333,7 +384,7 @@ impl Terminals {
             }
             _ => return Err("wrong session input encoding".into()),
         };
-        let graceful = stop && session.storage.is_some();
+        let graceful = stop && session.persistent();
         let ready = if stop {
             session.finished.notified()
         } else {
@@ -393,6 +444,13 @@ impl Terminals {
 }
 
 impl Session {
+    fn persistent(&self) -> bool {
+        #[cfg(not(mobile_evx))]
+        { self.storage.is_some() }
+        #[cfg(mobile_evx)]
+        { false }
+    }
+
     fn info(&self) -> Value {
         json!({
             "terminal": self.id,
@@ -400,7 +458,7 @@ impl Session {
                 .then(|| (self.wall - self.started.elapsed().as_secs_f64()).max(0.0)),
             "binary": self.binary,
             "unlimited_runtime": self.unlimited_runtime,
-            "persistent_storage": self.storage.is_some(),
+            "persistent_storage": self.persistent(),
             "resource_limits": self.resource_limits,
             "guest_ram_bytes": self.guest_ram_bytes,
         })
@@ -426,6 +484,7 @@ impl Session {
         }
     }
 
+    #[cfg(not(mobile_evx))]
     fn authorized(&self, cap: Capability) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
@@ -445,6 +504,7 @@ impl Session {
             })
     }
 
+    #[cfg(not(mobile_evx))]
     fn storage_operation(
         &self,
         operation: evx_api::broker::StorageOperation,
@@ -502,6 +562,7 @@ impl Session {
         data.input.is_empty()
     }
 
+    #[cfg(not(mobile_evx))]
     fn channel(
         self: &Arc<Self>,
         bytes: Vec<u8>,
@@ -522,6 +583,7 @@ impl Session {
         }
     }
 
+    #[cfg(not(mobile_evx))]
     pub(crate) fn options(
         self: Arc<Self>,
         broker: &Arc<Broker>,
