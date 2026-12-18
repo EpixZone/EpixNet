@@ -18,6 +18,16 @@ fs.mkdirSync(output, {recursive: true});
 const render = require("./helpers/sidebar-renderer.cjs")(sourceRoot, output);
 const address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
 const includes = ["data/users/content.json", "data/groups/content.json"];
+const developer = "epix10n4u87k4fs8dwnd36ll5kwycr5lhwte8srtkj3";
+const walletSigner = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
+const publicKey = "02" + "ab".repeat(32);
+const payload = "EpixNet-content-v1\0" + address + "\0" + JSON.stringify({address, modified: 17});
+const proof = JSON.stringify({signer: developer, signature: "signed-fixture"});
+let revision, signers, wrongDomain, ownerRequired, publishFailure;
+function signerState() {
+  return {owner: address, identity: developer, signers, signs_required: 1, revision: String(revision),
+    can_manage: info.privatekey, can_sign: signers.includes(developer), owner_required: ownerRequired};
+}
 const hint = scale => `width=device-width, initial-scale=${scale}, minimum-scale=0.25, maximum-scale=4, user-scalable=yes`;
 const commands = [], requests = [], clients = new Set(), errors = [];
 const production = new Map();
@@ -39,6 +49,11 @@ const heldReplies = [];
 function releaseReplies() {heldCommand = null; for (const reply of heldReplies.splice(0)) reply();}
 const counts = {total: 318, connected: 3, connectable: 318, onion: 49, local: 3};
 function reset() {
+  revision = 1;
+  signers = [];
+  wrongDomain = false;
+  ownerRequired = false;
+  publishFailure = false;
   info = {
     address, peers: 3, peers_serving: 3, size_limit: 100, next_size_limit: 100,
     auth_address: "epix1fixtureauthor", cert_user_id: null, privatekey: false,
@@ -166,6 +181,28 @@ wss.on("connection", ws => {
     else if (cmd === "fileWrite") {info.content = {...info.content, ...JSON.parse(Buffer.from(params[1], "base64").toString())}; changed = true;}
     else if (cmd === "fileWriteSign") result = {error: "fileWriteSign does not sign root manifests"};
     else if (cmd === "siteSign") result = signFailure ? {error: "Fixture signing failure"} : "ok";
+    else if (cmd === "sitePublish" && publishFailure) result = {error: "No peers available"};
+    else if (cmd === "siteSignerList") result = signerState();
+    else if (cmd === "siteSignerAddress") result = walletSigner;
+    else if (cmd === "siteSignerPrepare") {
+      result = {identity: walletSigner, revision: String(revision), modified: 17, payload: wrongDomain ? "invalid domain" : payload};
+    } else if (cmd === "siteSignerReview") {
+      result = params.proposal === proof ?
+        {identity: developer, digest: "a".repeat(64), modified: 17, changes: ["index.html", "<img onerror=invalid>", "test\u202erts"]} :
+        {error: "Files differ from proposal"};
+    } else if (ownerRequired && (cmd === "siteSignerSign" || cmd === "siteSignerComplete")) {
+      result = {...signerState(), proposal: proof};
+    } else if (["siteSignerChange", "siteSignerSign", "siteSignerComplete", "siteSignerApprove"].includes(cmd)) {
+      if (params.revision !== String(revision)) result = {error: "Signer list changed. Refresh and try again."};
+      else {
+        if (cmd === "siteSignerChange") {
+          if (params.action === "add") signers.push(params.signer);
+          else signers = signers.filter(signer => signer !== params.signer);
+        }
+        revision++;
+        result = signerState();
+      }
+    }
     const reply = () => {if (message.id !== undefined) ws.send(JSON.stringify({cmd: "response", to: message.id, result}));};
     if (cmd === heldCommand) heldReplies.push(reply); else reply();
     if (changed) setImmediate(publish);
@@ -302,6 +339,142 @@ async function globeInteraction(page) {
   await page.waitForTimeout(500);
 }
 
+// Exercise trusted confirmations with real browser clicks. Use a controlled
+// Bitcoin provider to check the precise message passed to the extension.
+async function testXiteSigners(newPage) {
+  reset();
+  info.privatekey = true;
+  let page = await newPage();
+  await tab(page, "manage");
+  const ready = () => waitFor(page, () => document.querySelector("#xite-signers").getAttribute("aria-busy") === "false");
+  async function choose(selector, confirm = true, checkDialog) {
+    await page.locator(selector).click();
+    const button = page.locator(confirm ? ".button-choice-confirm" : ".button-choice-cancel");
+    await button.waitFor();
+    if (checkDialog) await checkDialog();
+    await page.waitForTimeout(550);
+    await button.click();
+    await ready();
+    await button.waitFor({state: "detached"});
+  }
+  async function accept(selector, commandName) {
+    const offset = commands.length;
+    await choose(selector);
+    const requests = commands.slice(offset).filter(item => item.cmd.startsWith("siteSigner") || item.cmd === "sitePublish");
+    assert.deepEqual(requests.map(item => item.cmd), commandName === "siteSignerComplete"
+      ? ["siteSignerPrepare", commandName, "sitePublish"] : [commandName, "sitePublish"]);
+    assert.deepEqual(requests.at(-1).params, {inner_path: "content.json", sign: false});
+    return requests.at(-2).params;
+  }
+  const input = page.locator("#signer-address");
+  await input.waitFor();
+  assert.equal(await page.locator("#signers-list code").textContent(), address);
+  await input.fill(developer);
+  await refresh(page, "Signer draft retained");
+  assert.equal(await input.inputValue(), developer);
+  const add = "#form-addsigner button";
+  await choose(add, false);
+  assert.deepEqual(signers, []);
+  assert.deepEqual(await accept(add, "siteSignerChange"), {action: "add", signer: developer, revision: "1"});
+  assert.equal(await input.inputValue(), "");
+  assert.deepEqual(await accept(".signer-remove", "siteSignerChange"), {action: "remove", signer: developer, revision: "2"});
+  assert.equal(await page.locator("#signer-local-sign").isVisible(), false);
+  await input.fill(walletSigner);
+  revision++;
+  await choose(add);
+  assert.match(await page.locator("#signers-status").innerText(), /Refresh/);
+  assert.deepEqual(signers, []);
+  await page.locator("#signers-refresh").click();
+  await ready();
+  publishFailure = true;
+  await accept(add, "siteSignerChange");
+  assert.match(await page.locator("#signers-status").innerText(), /No peers/);
+  publishFailure = false;
+  const retry = await command(page, "sitePublish", () => page.locator("#signers-publish").click());
+  await ready();
+  assert.deepEqual(retry.params, {inner_path: "content.json", sign: false});
+  assert.equal(await page.locator("#signers-publish").innerText(), "Publish again");
+  await page.locator("#xite-signers").screenshot({path: path.join(output, "manage-signers.png")});
+  await page.close();
+
+  info.privatekey = false;
+  signers.push(developer);
+  page = await newPage();
+  await tab(page, "manage");
+  await page.locator("#signer-local-sign").waitFor();
+  assert.equal(await page.locator("#form-addsigner").isVisible(), false);
+  assert.equal(await page.locator(".signer-remove").count(), 0);
+  assert.equal(await page.locator("#checkbox-owned").isChecked(), false);
+  assert.deepEqual(await accept("#signer-local-sign", "siteSignerSign"), {identity: developer, revision: "5"});
+  const connect = "#signer-wallet-connect", sign = "#signer-wallet-sign";
+  await page.locator(connect).click();
+  await ready();
+  assert.match(await page.locator("#signers-status").innerText(), /Epix Wallet/);
+  await page.evaluate(key => {
+    window.signatures = [];
+    window.keplr = {bitcoin: {
+      async requestAccounts() {return ["fixture"];},
+      async getPublicKey() {return key;},
+      async signMessage(message, mode) {window.signatures.push({message, mode}); return "fixtureSignature";}
+    }};
+  }, publicKey);
+  const lookup = await command(page, "siteSignerAddress", () => page.locator(connect).click());
+  assert.deepEqual(lookup.params, {pubkey: publicKey});
+  await ready();
+  assert.equal(await page.locator("#signer-wallet-address").innerText(), walletSigner);
+  await choose(sign, false);
+  wrongDomain = true;
+  await choose(sign);
+  assert.match(await page.locator("#signers-status").innerText(), /prepared message/);
+  assert.deepEqual(await page.evaluate(() => signatures), []);
+  wrongDomain = false;
+  assert.deepEqual(await accept(sign, "siteSignerComplete"), {
+    pubkey: publicKey, modified: 17, revision: "6", signature: "fixtureSignature"
+  });
+  assert.deepEqual(await page.evaluate(() => signatures), [{message: payload, mode: "ecdsa"}]);
+  await page.evaluate(() => {window.keplr.bitcoin.getPublicKey = async () => "03" + "bc".repeat(32);});
+  await choose(sign);
+  assert.match(await page.locator("#signers-status").innerText(), /account changed/);
+  assert.equal(await page.evaluate(() => signatures.length), 1);
+  ownerRequired = true;
+  await page.locator("#signers-refresh").click();
+  await ready();
+  const start = commands.length;
+  await page.evaluate(key => {window.keplr.bitcoin.getPublicKey = async () => key;}, publicKey);
+  assert.equal(await page.locator(sign).innerText(), "Sign proposal");
+  await choose(sign);
+  assert.equal(await page.locator("#signer-proof").inputValue(), proof);
+  assert.equal(await page.evaluate(() => signatures.length), 2);
+  assert.equal(await page.locator("#signer-local-sign").innerText(), "Sign proposal");
+  await choose("#signer-local-sign");
+  assert.equal(await page.locator("#signer-proof").inputValue(), proof);
+  assert.equal(await page.locator("#signer-import").isVisible(), false);
+  assert.equal(commands.slice(start).some(item => item.cmd === "sitePublish"), false);
+  await page.close();
+
+  info.privatekey = true;
+  page = await newPage();
+  await tab(page, "manage");
+  await page.locator("#signer-proposal").fill("incomplete");
+  await page.locator("#signer-review").click();
+  await ready();
+  assert.match(await page.locator("#signers-status").innerText(), /Files differ/);
+  await page.locator("#signer-proposal").fill(proof);
+  await choose("#signer-review", false, async () => {
+    const review = page.locator(".notification .signer-review");
+    assert.equal(await review.locator("img").count(), 0);
+    assert.match(await review.innerText(), /<img onerror=invalid>/);
+    assert.match(await review.innerText(), /test\\u202erts/);
+  });
+  assert.equal(commands.slice(start).some(item => item.cmd === "siteSignerApprove"), false);
+  const approval = await command(page, "siteSignerApprove", () => choose("#signer-review"));
+  assert.deepEqual(approval.params, {proposal: proof, revision: "7", digest: "a".repeat(64)});
+  assert.equal(commands.slice(start).filter(item => item.cmd === "sitePublish").length, 1);
+  assert.equal(await page.locator("#signer-proposal").inputValue(), "");
+  await page.close();
+  reset();
+}
+
 (async () => {
   let browser;
   const results = {provenance, cases: [], errors};
@@ -315,6 +488,8 @@ async function globeInteraction(page) {
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(url); await open(page); return page;
     }
+    await testXiteSigners(newPage);
+    results.cases.push("xite signers, stale revisions, developer and wallet confirmations, EVX owner review");
     const page = await newPage();
     assert.equal(await page.locator(".sidebar-donation, .sidebar-donation-note").count(), 0);
     assert.equal(await page.locator('.sidebar a[href="https://fixture.example/support"], .sidebar a[href^="bitcoin:"], .sidebar a[href^="monero:"], .sidebar a[href^="web+cardano:"]').count(), 0,

@@ -1,0 +1,188 @@
+//! Root signer delegation. Older readers authenticate the ordinary
+//! `signers_sign`. Its payload has no counter, so a removed key could otherwise
+//! replay an old list inside a new manifest with a higher `modified` time.
+use serde_json::{json, Value};
+
+pub const POLICY: &str = "epix_signer_policy";
+pub const DOMAIN: &str = "EpixNet-signers-v1";
+
+fn address(value: &str) -> bool {
+    !value.bytes().any(|c| c.is_ascii_uppercase()) && epix_crypt::is_valid_address(value)
+}
+
+/// Only simple root delegations can be edited here. Leave unfamiliar signer
+/// names and threshold declarations intact instead of silently rewriting them.
+pub fn delegates(owner: &str, root: &Value) -> Result<Vec<String>, String> {
+    for key in ["signs_required", "signers_required"] {
+        if root.get(key).is_some_and(|v| v.as_u64() != Some(1)) {
+            return Err("This signer manager requires a single root signature".into());
+        }
+    }
+    let mut list = Vec::new();
+    if let Some(value) = root.get("signers") {
+        let mut seen = std::collections::HashSet::new();
+        for signer in value.as_array().ok_or("Unsupported signer list")? {
+            let signer = signer.as_str().ok_or("Invalid signer address")?;
+            if !address(signer) || !seen.insert(signer) {
+                return Err("Expected distinct, lowercase epix1 signer addresses".into());
+            }
+            if signer != owner {
+                list.push(signer.to_owned());
+            } else if root.get(POLICY).is_some() {
+                return Err("The owner is implicit in a versioned signer list".into());
+            }
+        }
+    }
+    Ok(list)
+}
+
+fn authorization(owner: &str, list: &[String]) -> String {
+    let mut addresses = list.to_owned();
+    addresses.push(owner.to_string());
+    format!("1:{}", addresses.join(","))
+}
+
+fn statement(owner: &str, revision: u64, list: &[String]) -> String {
+    format!(
+        "{DOMAIN}\0{owner}\0{revision}\0{}",
+        authorization(owner, list)
+    )
+}
+
+/// The list proofs and the regular root signature are checked independently.
+/// A node that has never seen a newer policy cannot know a key was revoked.
+pub fn revision(owner: &str, root: &Value) -> Result<u64, String> {
+    if root.get(POLICY).is_some() && root.get("evx").is_some() && !crate::verify_signer(root, owner)
+    {
+        return Err("An EVX root requires the owner's signature".into());
+    }
+    policy_revision(owner, root)
+}
+
+fn policy_revision(owner: &str, root: &Value) -> Result<u64, String> {
+    let Some(policy) = root.get(POLICY) else {
+        return Ok(0);
+    };
+    let serial = policy["revision"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .ok_or("Invalid signer revision")?;
+    let signature = policy["signature"]
+        .as_str()
+        .ok_or("Missing signer policy signature")?;
+    let list = delegates(owner, root)?;
+    if !epix_crypt::verify(&statement(owner, serial, &list), owner, signature) {
+        return Err("Invalid signer policy signature".into());
+    }
+    Ok(serial)
+}
+
+/// Compare to the last accepted policy at staging and again at commit time.
+/// The owner signature on the revision lets peers skip intermediate roots.
+pub fn check_transition(owner: &str, old: &Value, new: &Value) -> Result<(), String> {
+    if old.get(POLICY).is_none() {
+        return Ok(());
+    }
+    if old.get("evx").is_some() && new.get("evx").is_none() && !crate::verify_signer(new, owner) {
+        return Err("Only the owner may remove the EVX declaration".into());
+    }
+    // A local owner can be re-signing edits to content.json. The previous
+    // policy proof remains valid independently of other edited fields.
+    let previous = policy_revision(owner, old)?;
+    let next = revision(owner, new)?;
+    if next < previous || (next == previous && old.get("signers") != new.get("signers")) {
+        return Err("Refusing a stale or conflicting signer policy".into());
+    }
+    Ok(())
+}
+
+/// Update only the authorization fields of an already verified root. The
+/// caller signs the entire resulting manifest as the owner before promotion.
+pub fn change(root: &mut Value, key: &str, add: bool, signer: &str) -> Result<(), String> {
+    let owner = epix_crypt::privatekey_to_address(key).map_err(|_| "Invalid owner key")?;
+    if root.get("address").and_then(Value::as_str) != Some(owner.as_str()) {
+        return Err("Only the xite owner may change signers".into());
+    }
+    if !address(signer) || signer == owner {
+        return Err("Enter a lowercase epix1 address other than the owner".into());
+    }
+    let mut list = delegates(&owner, root)?;
+    match (add, list.iter().position(|entry| entry == signer)) {
+        (true, Some(_)) => return Err("That address is already a signer".into()),
+        (false, None) => return Err("That address is not a signer".into()),
+        (true, None) => list.push(signer.to_owned()),
+        (false, Some(index)) => {
+            list.remove(index);
+        }
+    }
+    let serial = revision(&owner, root)?
+        .checked_add(1)
+        .ok_or("Signer revision exhausted")?;
+    let signature = epix_crypt::sign(&statement(&owner, serial, &list), key)?;
+    root["signers_sign"] = json!(epix_crypt::sign(&authorization(&owner, &list), key)?);
+    root["signers"] = json!(list);
+    root[POLICY] = json!({"revision": serial, "signature": signature});
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{verify_content_file, VerifyContext};
+
+    struct Peer {
+        owner: String,
+        loaded: Option<Value>,
+    }
+    impl VerifyContext for Peer {
+        fn xite_address(&self) -> &str {
+            &self.owner
+        }
+        fn loaded_content(&self, _: &str) -> Option<Value> {
+            self.loaded.clone()
+        }
+        fn size_limit_bytes(&self) -> i64 {
+            i64::MAX
+        }
+    }
+
+    #[test]
+    fn peer_can_skip_policy_versions_and_reject_removed_key_with_stale_list() {
+        let key = epix_crypt::new_private_key();
+        let owner = epix_crypt::privatekey_to_address(&key).unwrap();
+        let developer = epix_crypt::new_private_key();
+        let dev = epix_crypt::privatekey_to_address(&developer).unwrap();
+        let mut peer = Peer {
+            owner: owner.clone(),
+            loaded: None,
+        };
+        let mut root = json!({"address":owner,"modified":1,"files":{}});
+        crate::sign(&mut root, &key).unwrap();
+        peer.loaded = Some(root.clone());
+        change(&mut root, &key, true, &dev).unwrap();
+        root["modified"] = json!(2);
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(verify_content_file("content.json", &root, 100, &peer).is_ok());
+        assert!(epix_crypt::verify(
+            &format!("1:{dev},{owner}"),
+            &owner,
+            root["signers_sign"].as_str().unwrap()
+        ));
+        let mut forged = root.clone();
+        peer.loaded = Some(root.clone());
+        change(&mut root, &key, false, &dev).unwrap();
+        root["modified"] = json!(3);
+        crate::sign(&mut root, &key).unwrap();
+        assert!(verify_content_file("content.json", &root, 100, &peer).is_ok());
+        peer.loaded = Some(root.clone());
+        forged["modified"] = json!(4);
+        crate::sign_domain(&mut forged, &developer, &owner).unwrap();
+        assert!(verify_content_file("content.json", &forged, 100, &peer).is_err());
+        forged.as_object_mut().unwrap().remove(POLICY);
+        crate::sign_domain(&mut forged, &developer, &owner).unwrap();
+        assert!(verify_content_file("content.json", &forged, 100, &peer).is_err());
+        assert!(change(&mut root, &developer, true, &dev).is_err());
+        root["signs_required"] = json!(2);
+        assert!(change(&mut root, &key, true, &dev).is_err());
+    }
+}

@@ -298,6 +298,8 @@ pub struct WsSession {
     /// only the wrapper page receives. Only on such a socket do elevated ids
     /// (>= [`WRAPPER_ID_BASE`]) carry the chrome's authority.
     pub wrapper: bool,
+    /// The latest detached signer prompt belongs to this wrapper socket.
+    signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::Prompt>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
@@ -340,6 +342,7 @@ impl WsSession {
             allsite_channels: std::sync::Mutex::new(std::collections::HashSet::new()),
             trusted,
             wrapper,
+            signer_prompt: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
             admin: false,
@@ -535,6 +538,11 @@ impl CommandRegistry {
         // gateway restrictions entirely (that is the sanctioned way to change a
         // locked-down node).
         let restrict = session.state.ui_restrict().await && !session.trusted;
+        if crate::state::xite_signers::COMMANDS.contains(&cmd)
+            && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
+        {
+            return Err("Xite signers require local wrapper authority".into());
+        }
         // Thumbnail bytes are produced by our sandboxed image processor.
         // A page (including an ADMIN xite) must never plant pixels for a
         // different xite or enumerate which public avatars the user saw.
@@ -754,6 +762,9 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
+            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) {
+                return Err("Xite signers cannot be accessed through as".into());
+            }
             if AvatarCommand::is_cache_command(&inner_cmd) {
                 return Err("Avatar cache cannot be accessed through as".into());
             }
@@ -902,6 +913,14 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EcdsaVerify),
         Arc::new(EcdsaSign),
         Arc::new(SiteSignMessage),
+        Arc::new(XiteSigner("siteSignerList")),
+        Arc::new(XiteSigner("siteSignerChange")),
+        Arc::new(XiteSigner("siteSignerSign")),
+        Arc::new(XiteSigner("siteSignerAddress")),
+        Arc::new(XiteSigner("siteSignerPrepare")),
+        Arc::new(XiteSigner("siteSignerComplete")),
+        Arc::new(XiteSigner("siteSignerReview")),
+        Arc::new(XiteSigner("siteSignerApprove")),
         Arc::new(RecordSign),
         // Chain: Vrf randomness + XidResolver.
         Arc::new(VrfGetBeacon),
@@ -3029,7 +3048,10 @@ impl WsCommand for EcdsaSign {
                 }
                 // Nor the domain-separated content.json payload, which is a
                 // manifest signature in the same way.
-                if data.starts_with(epix_content::CONTENT_SIGN_DOMAIN) {
+                if data.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
+                    || data.starts_with(epix_content::signers::DOMAIN)
+                    || data.starts_with("1:epix1")
+                {
                     return Err("ecdsaSign: the identity key does not sign content.json \
                                 payloads"
                         .into());
@@ -3039,6 +3061,22 @@ impl WsCommand for EcdsaSign {
             }
         };
         Ok(Value::from(epix_crypt::sign(data, &privatekey)?))
+    }
+}
+
+/// Root signing is a native wrapper action. No private key travels over
+/// the websocket and no caller-supplied path or xite is accepted.
+struct XiteSigner(&'static str);
+#[async_trait]
+impl WsCommand for XiteSigner {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        s.state
+            .signer_command(s.address()?, self.0, p, &s.signer_prompt)
+            .await
     }
 }
 
@@ -3060,6 +3098,19 @@ impl WsCommand for SiteSignMessage {
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let message = arg_str(p, "message", 0).ok_or("siteSignMessage: message required")?;
+        if message.starts_with(epix_content::signers::DOMAIN)
+            || message.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
+            || message.starts_with("1:epix1")
+            // A bare JSON manifest is also a valid root signature. Continue
+            // accepting ordinary JSON challenges for ownership verification.
+            || (message.starts_with('{')
+                && serde_json::from_str::<Value>(message).is_ok_and(|value| {
+                    value.get(epix_content::signers::POLICY).is_some()
+                        || (value.get("files").is_some() && value.get("address").is_some())
+                }))
+        {
+            return Err("Use the wrapper to authorize xite signers".into());
+        }
         let address = s.address()?.to_string();
         let key = s
             .state

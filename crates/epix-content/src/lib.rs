@@ -9,6 +9,7 @@ pub mod diff;
 pub mod merge;
 pub mod pool;
 pub mod record;
+pub mod signers;
 pub mod verify;
 
 pub use canonical::{dumps_content, dumps_sorted};

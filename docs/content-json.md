@@ -31,3 +31,34 @@ Generated fields such as `address`, `inner_path`, `modified`, `files`, and `sign
 are maintained by the signer. Feature-specific fields, such as `merged_type`
 or clone bookkeeping, are added only when those features need them. Downloaded
 manifests and child manifests are not backfilled with root authoring defaults.
+
+## Authorize a developer
+
+Drag the floating icon left and open **Manage → Xite signers** on the xite.
+This panel works with a single required root signature. Only a profile with
+the owner's key can add or remove developers. The owner always retains access.
+
+1. On the developer's node, copy **Your local identity** or use **Connect wallet**
+   and copy the displayed `epix1` address. Check the address with the owner.
+2. On the owner node, paste the address and choose **Add signer**. Confirm
+   the address and wait for the signed root to reach the developer's node.
+3. On the developer's node, edit the files and choose **Sign and publish**.
+   Review all local changes first. The signature covers the complete root,
+   including the file inventory.
+
+An EVX root also requires the owner's signature. Choose **Sign proposal** and
+send the proposal and edited files to the owner separately. The owner reviews
+and applies the edits locally, pastes the proposal under **Review a developer
+proposal**, then selects **Verify and review**. Compare the signer and files
+before confirming **Sign and publish**. Changes to the files or base root
+require a new proposal.
+
+Epix Wallet must expose a compressed Bitcoin public key and support ECDSA
+Bitcoin message signing for the full xite payload. Hardware-backed accounts
+need that same capability. Connecting a wallet does not transfer ownership
+or import a private key. The developer address is public in the signed root.
+
+To revoke access, select **Remove** beside the address and publish the change.
+Updated nodes reject older signer policies after accepting the new revision.
+Older clients and peers that have yet to receive the revocation may still
+accept a previously authorized signature.

@@ -59,6 +59,19 @@ function fixture() {
   return { wrapper, ws, wire, logs, loadStates, post, context };
 }
 
+test("a xite cannot access the wrapper’s developer or wallet signing commands", () => {
+  const f = fixture(), replies = [];
+  f.wrapper.sendInner = message => replies.push(message);
+  for (const cmd of ["siteSignerList", "siteSignerChange", "siteSignerSign",
+    "siteSignerAddress", "siteSignerPrepare", "siteSignerComplete", "siteSignerReview", "siteSignerApprove"]) {
+    const id = replies.length + 1;
+    f.post({cmd, id, params: {action: "add", signer: ADDR}});
+    assert.equal(replies.at(-1).to, id);
+    assert.match(replies.at(-1).result.error, /not available to a page/);
+  }
+  assert.deepEqual(f.wire, []);
+});
+
 test("a page message with id null never leaves with one of the chrome's elevated ids", () => {
   const f = fixture();
   // The case this guards against: `null < 1000000` is true, and the socket stamps a

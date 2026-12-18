@@ -5,6 +5,7 @@ mod child_promotion;
 mod evx_ping;
 mod evx_connect;
 mod xite_export;
+pub(crate) mod xite_signers;
 mod tracker_contribution;
 mod tracker_lists;
 mod user_content_sync;
@@ -11244,6 +11245,7 @@ impl AppState {
                 "signers",
                 "signers_required",
                 "signers_sign",
+                epix_content::signers::POLICY,
                 "address_index",
                 "inner_path",
             ] {
@@ -12901,6 +12903,13 @@ impl AppState {
         let size_limit = self.size_limit_bytes(limit_key).await;
         let (db_filter_epoch, muted) = self.muted_authors_receipt().await;
         let mut commit_xite = Xite::new(address, storage.clone());
+        // Check against the served policy as well as the stored root. A
+        // locally edited content.json must not undo a committed revocation.
+        commit_xite.content = self.xites.read().await.values()
+            .filter(|xite| xite.storage.root() == storage.root())
+            .filter_map(|xite| xite.content.as_ref())
+            .find(|root| root.get(epix_content::signers::POLICY).is_some())
+            .cloned();
         let store = self.edx_store().await;
         if store.is_none()
             && (self.dormant_edx_store_may_exist()
@@ -30492,13 +30501,23 @@ impl AppState {
         payload: UpdatePayload,
         options: PublishOptions,
     ) -> Result<PublishResult, String> {
-        let body = self
-            .xites
-            .read()
-            .await
-            .get(address)
-            .and_then(|x| x.storage.read(inner_path).ok())
-            .ok_or("nothing to publish")?;
+        let body = {
+            let xites = self.xites.read().await;
+            let xite = xites.get(address).ok_or("nothing to publish")?;
+            let body = xite.storage.read(inner_path).map_err(|_| "nothing to publish")?;
+            if inner_path == "content.json" {
+                // sitePublish(sign: false) must never forward an edited policy
+                // or a removed developer's stale root from a working tree.
+                let stored = serde_json::from_slice::<Value>(&body).ok();
+                let active = xite.content.as_ref();
+                let versioned = [active, stored.as_ref()].into_iter().flatten()
+                    .any(|root| root.get(epix_content::signers::POLICY).is_some());
+                if versioned && stored.as_ref() != active {
+                    return Err("Sign or revert content.json edits before publishing".into());
+                }
+            }
+            body
+        };
         let run = self
             .publish_body_to(address, inner_path, body, payload, options)
             .await?;

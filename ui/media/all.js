@@ -2016,10 +2016,12 @@ if (window.getComputedStyle(document.body).transform) {
         // wrapper-only command through the same consent prompt instead of
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionEvxRequest(message);
-      } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy") {
-        // Wrapper-only management with no consent prompt to route through:
-        // nothing a page says can narrow, widen or end a grant. Dropped and
-        // the page told, never forwarded.
+      } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
+                 cmd === "siteSignerList" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
+                 cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete" ||
+                 cmd === "siteSignerReview" || cmd === "siteSignerApprove") {
+        // Only the trusted wrapper can manage grants, change root signers
+        // or request signing with an identity or external wallet.
         this.log("Dropping wrapper-only command from the page:", cmd);
         return this.sendInner({
           "cmd": "response",

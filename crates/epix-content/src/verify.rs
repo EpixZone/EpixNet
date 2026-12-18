@@ -956,7 +956,19 @@ pub fn verify_content_file(
     // xID-named signers are narrowed to the identities that may sign at the
     // child's own `modified`.
     let signers = if inner_path == "content.json" {
-        valid_signers(inner_path, content, ctx)
+        let owner = ctx.xite_address();
+        if let Some(previous) = ctx.loaded_content(inner_path) {
+            crate::signers::check_transition(owner, &previous, content).map_err(VerifyError)?;
+        }
+        if crate::signers::revision(owner, content).map_err(VerifyError)? > 0 {
+            // A verified owner policy may introduce or revoke a key between
+            // versions. Count only members of the authenticated new list.
+            let mut list = crate::signers::delegates(owner, content).map_err(VerifyError)?;
+            list.push(owner.to_owned());
+            list
+        } else {
+            valid_signers(inner_path, content, ctx)
+        }
     } else {
         signers_at_modified(inner_path, content, ctx)
     };
