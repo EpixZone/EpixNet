@@ -34,7 +34,7 @@ a wallet or uninstalling the app. Blockchain transactions and public records
 can remain visible after local data is removed.
 
 Privacy: [PUBLIC PRIVACY URL]
-Support and content reports: [PUBLIC SUPPORT URL]
+App support: support@epix.zone
 
 **Platform-specific addition, Android only:** This version includes BitTorrent
 transport support. Only access or share content you are authorized to use.

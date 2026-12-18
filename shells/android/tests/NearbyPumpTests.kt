@@ -224,12 +224,6 @@ private fun permissions() {
     }
     expect(nearbyPermissionRequest(emptyList(), 31).isEmpty(), "No prompt after all permissions granted")
     expect(nearbyPermissionRequest(bluetooth, 31).toSet() == bluetooth, "Modern Bluetooth does not ask for location")
-    for (sdk in listOf(26, 28, 29, 30, 31, 32, 33, 34, 36, 37)) for (kind in NearbyKind.entries) {
-        val expected = when (kind) { NearbyKind.BLE -> sdk in 29..30; NearbyKind.WIFI_AWARE -> sdk in 29..32 }
-        expect(nearbyNeedsLocationService(setOf(kind), sdk, true) == expected, "Location FGS used only on legacy discovery APIs")
-        expect(!nearbyNeedsLocationService(setOf(kind), sdk, false), "Location FGS never activated without fine grant")
-        expect(!nearbyNeedsLocationService(emptySet(), sdk, true), "Disabled discovery never activates location FGS")
-    }
 }
 
 fun main() = runBlocking {

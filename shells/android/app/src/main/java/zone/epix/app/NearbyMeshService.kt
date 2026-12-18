@@ -75,7 +75,6 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
     @Volatile private var generation = 0L
     private var poll: Job? = null
     private var lastPublished: NearbyUiState? = null
-    private var hotspotLocation = false
     private lateinit var hotspot: NearbyHotspot
 
     private class Link(val connection: NearbyConnection) {
@@ -107,26 +106,18 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
         NearbyMeshSettings.missing(this, NearbyKind.BLE).isEmpty() &&
         statuses[NearbyKind.BLE]?.state == NearbyState.DISCOVERING
 
-    private fun foreground(hosting: Boolean) {
+    // Only the connected-device type. On Android 12L and older, discovery
+    // that needs location runs while EpixNet is open; the app does not use a
+    // location foreground service.
+    private fun foreground() {
         if (Build.VERSION.SDK_INT < 29) {
             startForeground(NOTIFICATION_ID, notification())
             return
         }
-        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        val wanted = NearbyKind.entries.filter { NearbyMeshSettings.wanted(this, it) }.toSet()
-        val fine = checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") == PackageManager.PERMISSION_GRANTED
-        val discoveryLocation = nearbyNeedsLocationService(wanted, Build.VERSION.SDK_INT, fine)
-        val sharingLocation = hosting && Build.VERSION.SDK_INT <= 32 && fine
-        if (discoveryLocation || sharingLocation) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        startForeground(NOTIFICATION_ID, notification(), types)
-        hotspotLocation = sharingLocation && !discoveryLocation
+        startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
 
     private fun hotspotChanged() {
-        if (hotspotLocation && !hotspot.status.requested && !destroyed) {
-            // Drop the extra legacy type when the reservation ends.
-            runCatching { foreground(hosting = false) }
-        }
         publish()
     }
 
@@ -140,7 +131,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
         if (intent?.action == ACTION_HOTSPOT) {
             // This action never starts discovery or changes the node's mesh policy.
             if (poll == null) stopSelf()
-            else if (intent.getBooleanExtra(HOST, false)) hotspot.start { foreground(hosting = true) }
+            else if (intent.getBooleanExtra(HOST, false)) hotspot.start { foreground() }
             else hotspot.stop()
             return START_NOT_STICKY
         }
@@ -150,7 +141,7 @@ internal class NearbyMeshService : Service(), NearbyTransport.Listener {
             return START_NOT_STICKY
         }
         try {
-            foreground(hosting = hotspot.status.requested)
+            foreground()
         } catch (_: RuntimeException) {
             policy = "Open EpixNet to start nearby connections"
             publish()

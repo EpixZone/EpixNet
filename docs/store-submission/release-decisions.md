@@ -14,14 +14,15 @@ guideline quotes are in [Changes since 0.5.11](changes-since-0.5.11.md).
   app does. Explain background jobs in the review notes. Build a switch that drops
   scheduled jobs on iOS only if review objects. Android keeps
   EVX under Google's interpreter exception.
-- **Wallet swaps.** The pinned wallet swaps on Osmosis with an IBC bridge back
-  to EPIX. Decide how Apple 3.1.5(iii) ("approved exchange", licensing per
-  country) applies to a non-custodial swap the user signs, and which release
-  countries get it. List swaps in Play's financial features declaration.
-  TechSonix takes no fee on swaps; users pay network gas and pool fees.
-- **Android location for mesh.** Keep the `location` foreground service type
-  (manual use case and video in the Play declaration) or limit background mesh
-  to Android 13 and later and drop it.
+- **Wallet swaps and countries. Decided 2026-12-18:** do what Keplr and
+  MetaMask do. Release in every storefront except China mainland, keep swaps
+  on everywhere with no per-country block, and bar sanctioned regions in the
+  terms (Keplr's terms do the same). List swaps in Play's financial features
+  declaration. TechSonix takes no fee on swaps; users pay network gas and pool
+  fees.
+- **Android location for mesh. Decided 2026-12-18:** dropped the `location`
+  foreground service type. On Android 12L and older, discovery pauses while
+  the app is closed. No location declaration or video is needed.
 - **Background work on iOS.** If the fallback switch is used, decide whether
   periodic sync alone keeps the `processing` background mode.
 - **Security review of the mobile interpreter.** `docs/evx-release-review.md`
@@ -76,6 +77,13 @@ References: [Apple review rules](https://developer.apple.com/app-store/review/gu
 
 ## Accounts and deletion
 
+**Decided 2026-12-18:** like Keplr and MetaMask, the app has no TechSonix
+account. Keys and identities are created and kept on the device. xID is a
+community xite, not a TechSonix service, and store builds (xites lite) show no
+xite tiles. So there is no operator account to delete. The privacy policy
+covers deletion requests for data TechSonix holds, which is none by default.
+The notes below are kept for reference.
+
 Browsing the dashboard does not create an operator account. The app can create
 local wallet/identity material and interact with public xID/profile services.
 Inventory each account/profile-creation path, data controller and delete API.
@@ -93,6 +101,17 @@ References: [Apple account deletion](https://developer.apple.com/support/offerin
 [Google deletion requirements](https://support.google.com/googleplay/android-developer/answer/13327111?hl=en).
 
 ## Encryption, audience and store classification
+
+**Decided 2026-12-18:** set `ITSAppUsesNonExemptEncryption` to false, as
+Keplr and MetaMask do. EpixNet uses standard, published algorithms and its
+source is public. Keplr and MetaMask only sign transactions and use HTTPS,
+while EpixNet also encrypts messages and traffic, so also send the yearly
+BIS self-classification email (free, no license) as a safeguard. Confirm this
+with counsel if unsure.
+
+**Age rating. Decided 2026-12-18:** answer the questionnaires as Keplr and
+MetaMask do (unrestricted web access, users interact). Both are 16+ on the App
+Store and Everyone on Play.
 
 Inventory includes wallet/transaction cryptography, Rust TLS, Tor/I2P,
 encrypted network protocols, the ECX per-xite handshake with a post-quantum
