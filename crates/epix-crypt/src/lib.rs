@@ -455,11 +455,11 @@ mod tests {
     fn wallet_ecdsa_message_matches_content_domain() {
         // Epix Wallet's encodeLegacyMessage and encodeLegacySignature, with
         // the secp256k1 generator as the compressed public key.
-        let key = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let key = hex::encode(compressed_pubkey(&Scalar::ONE));
         let address = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
         let payload = "EpixNet-content-v1\0epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g\0{\"title\": \"Demo\"}";
         let wallet = "Hw0AMbBfV1Pcd3XCvAuQQD5p9rDOYLICTGtGSfg9qGRmb6uuEfOzTDa1cUnGDigdgjCOTuU1+g5co3XRRmuKDNA=";
-        assert_eq!(signer_address(key).unwrap(), address);
+        assert_eq!(signer_address(&key).unwrap(), address);
         assert_eq!(signer_address(&format!("0x{key}")).unwrap(), address);
         let signature = normalize_wallet_signature(wallet).unwrap();
         assert!(is_canonical_recoverable_signature(&signature));
