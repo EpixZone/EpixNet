@@ -29,6 +29,7 @@ async function start(binary, next) {
     return next(params, polls.length - 1);
   }, "decoder", chunk => output.push(chunk));
   assert.equal(session.binary, binary);
+  assert.equal(session.persistentStorage, false);
   assert.equal(session.wallSeconds, 42);
   return {session, polls, output, release};
 }
@@ -98,4 +99,50 @@ test("denial and approval errors never start an exchange", async () => {
   assert.equal(await open(async name => { commands.push(name); return {granted:false}; }, "decoder"), null);
   await assert.rejects(open(async name => { commands.push(name); return {error:"offline"}; }, "decoder"), /offline/);
   assert.deepEqual(commands, ["evxRequest","evxRequest"]);
+});
+
+test("a notebook can ask for its saved snapshot and handle a denied launch", async () => {
+  for (const granted of [true, false]) {
+    const output = [];
+    const session = await open(async (name, params) => {
+      if (name === "evxRequest") {
+        assert.equal(params.program, "notebook");
+        assert.equal(params.terminal_options.persistent_storage, true);
+        return granted ? {granted, terminal:"notes", persistent_storage:true} : {granted};
+      }
+      assert.equal(name, "evxTerminal");
+      assert.equal(granted, true);
+      return {done:true, output:"Saved note"};
+    }, "notebook", text => output.push(text), {persistentStorage:true});
+    if (granted) {
+      assert.equal(session.persistentStorage, true);
+      await session.finished;
+      assert.deepEqual(output, ["Saved note"]);
+    } else {
+      assert.equal(session, null);
+      assert.deepEqual(output, []);
+    }
+  }
+});
+
+test("snapshot access requires an explicit boolean and matching confirmation before any I/O", async () => {
+  for (const [options, mode] of [
+    [{persistentStorage:true}, undefined],
+    [{persistentStorage:true}, false],
+    [undefined, true],
+    [{persistentStorage:"true"}, true],
+    [Object.create({persistentStorage:true}), true],
+  ]) {
+    const commands = [];
+    await assert.rejects(open(async (name, params) => {
+      commands.push({name, ...params});
+      if (name === "evxRequest") {
+        return {granted:true, terminal:"notes", persistent_storage:mode};
+      }
+      return {done:true, output:"Do not display"};
+    }, "notebook", () => assert.fail("Unexpected output"), options), /storage mode/);
+    assert.equal(commands.length, 2);
+    if (mode === true) assert.deepEqual(commands[0], {name:"evxRequest", program:"notebook"});
+    assert.deepEqual(commands[1], {name:"evxTerminal", terminal:"notes", stop:true});
+  }
 });

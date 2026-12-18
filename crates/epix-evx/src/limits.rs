@@ -36,10 +36,13 @@ pub(crate) fn ceiling(caps: &BTreeSet<Capability>) -> Limits {
     #[cfg(mobile_evx)]
     if caps.contains(&Capability::TerminalIo)
         && !caps.contains(&Capability::SessionBinary)
-        && !caps.contains(&Capability::TerminalStorage)
         && caps.iter().all(|cap| cap.is_interactive())
     {
-        return evx_mobile::TERMINAL_CEILING;
+        let mut limit = evx_mobile::TERMINAL_CEILING;
+        if !caps.contains(&Capability::TerminalStorage) {
+            limit.storage_bytes = 0;
+        }
+        return limit;
     }
     #[cfg(not(mobile_evx))]
     if caps.iter().any(|cap| cap.is_channel()) && caps.iter().all(|cap| cap.is_interactive()) {

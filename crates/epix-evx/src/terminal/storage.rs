@@ -1,13 +1,12 @@
 //! One bounded snapshot for each program with approved persistent storage.
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Instant;
 
+use super::Session;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use evx_api::{broker::StorageOperation, Capability, Denied, Response};
-use evx_supervisor::Broker;
 use evx_workspace::sys::{file_privacy, Kind};
 use evx_workspace::Dir;
 
@@ -28,7 +27,13 @@ struct State {
 impl Storage {
     pub(super) fn open(root: &Path, xite: &str, program: &str, quota: u64) -> Result<Self, String> {
         fn private_child(parent: &Dir, name: &str) -> Result<Dir, Denied> {
-            parent.create_private_dir(name)?;
+            // EVX identifiers are case sensitive even on a volume where
+            // opening "Calc" would otherwise reuse the snapshot of "calc".
+            if !parent.create_private_dir(name)?
+                && !parent.entries()?.iter().any(|entry| entry.name == name)
+            {
+                return Err(Denied::new("terminal storage name collision"));
+            }
             let child = parent.open_dir(name)?;
             if !child.privacy()?.is_private() {
                 return Err(Denied::new("unsafe terminal storage directory"));
@@ -78,11 +83,11 @@ impl Storage {
         &self,
         operation: StorageOperation,
         deadline: Instant,
-        broker: impl FnOnce() -> Result<Arc<Broker>, String>,
-        stopped: &AtomicBool,
+        session: &Session,
     ) -> Result<Response, String> {
-        let broker = broker()?;
-        let quota = self.quota.min(broker.limits().storage_bytes) as usize;
+        let quota = session.with_authority(Capability::TerminalStorage, |limits| {
+            Ok(self.quota.min(limits.storage_bytes) as usize)
+        })?;
         let mut state = self
             .state
             .lock()
@@ -110,8 +115,7 @@ impl Storage {
                     .pending
                     .as_mut()
                     .ok_or("terminal snapshot was not started")?;
-                if offset as usize != pending.len() || pending.len() + data_b64.len() > quota
-                {
+                if offset as usize != pending.len() || pending.len() + data_b64.len() > quota {
                     return Err("terminal snapshot offset or quota exceeded".into());
                 }
                 pending.extend_from_slice(&data_b64);
@@ -128,7 +132,7 @@ impl Storage {
                 if bytes as usize != pending.len() {
                     return Err("incomplete terminal snapshot".into());
                 }
-                self.replace(&pending, deadline, broker, stopped)?;
+                self.replace(&pending, deadline, session)?;
                 state.saved = pending;
                 Ok(Response::Write {
                     ok: true,
@@ -138,13 +142,7 @@ impl Storage {
         }
     }
 
-    fn replace(
-        &self,
-        data: &[u8],
-        deadline: Instant,
-        broker: Arc<Broker>,
-        stopped: &AtomicBool,
-    ) -> Result<(), String> {
+    fn replace(&self, data: &[u8], deadline: Instant, session: &Session) -> Result<(), String> {
         let _lease = self.directory.lease().map_err(|error| error.to_string())?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "terminal storage unavailable")?;
@@ -158,34 +156,42 @@ impl Storage {
                 .and_then(|_| file.sync_all())
                 .map_err(|_| "could not stage terminal snapshot".to_string())?;
             drop(file);
-            let inner = broker.lock();
-            if stopped.load(Ordering::Acquire)
-                || Instant::now() >= deadline
-                || data.len() as u64 > inner.limits.storage_bytes
-                || !inner.running
-                || !inner.grant.enabled
-                || !inner
-                    .grant
-                    .capabilities
-                    .contains(&Capability::TerminalStorage)
-                || !inner
-                    .active_capabilities
-                    .as_ref()
-                    .is_some_and(|caps| caps.contains(&Capability::TerminalStorage))
-            {
-                return Err("terminal storage permission expired".into());
-            }
-            // The lease keeps a new session from reading or replacing this
-            // snapshot until the authorized rename and sync have completed.
-            drop(inner);
-            self.directory
-                .rename(&name, SNAPSHOT)
-                .map_err(|error| error.to_string())
+            // Stage outside the grant lock. Recheck the live quota and
+            // authority before atomically publishing this exact snapshot.
+            session.with_authority(Capability::TerminalStorage, |limits| {
+                if Instant::now() >= deadline || data.len() as u64 > limits.storage_bytes {
+                    return Err("terminal storage permission expired".into());
+                }
+                self.directory
+                    .rename(&name, SNAPSHOT)
+                    .map_err(|error| error.to_string())
+            })
         })();
         if renamed.is_err() {
             let _ = self.directory.unlink(&name);
         }
         renamed?;
         self.directory.sync().map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_name_case_never_aliases_a_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        Storage::open(root.path(), "site", "calc", 128).unwrap();
+        let alias = root.path().join("terminal-storage/site/Calc");
+        let case_insensitive = alias.is_dir();
+        let other = Storage::open(root.path(), "site", "Calc", 128);
+        if case_insensitive {
+            assert!(other.err().unwrap().contains("name collision"));
+        } else {
+            other.unwrap();
+            assert!(alias.is_dir());
+        }
+        Storage::open(root.path(), "site", "calc", 128).unwrap();
     }
 }

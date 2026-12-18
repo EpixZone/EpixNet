@@ -159,12 +159,13 @@
     return node;
   }
 
-  // Called only for trusted EVX consent. A saved-session prompt covers one
-  // program. A new grant discloses every usable program in the declaration.
+  // A mobile terminal approval or a saved-session prompt covers one program.
+  // A new durable grant discloses the usable programs in the declaration.
   window.EvxSourcePrompt = function (wrapper, context, message, buttons, guard) {
     const {payload, xite, program, saved, session} = context;
     const programs = wrapper.evxDeclaration(payload).programs || {};
-    const entries = Object.entries(programs).filter(([id, p]) => p && p.usable && (!saved || id === program));
+    const selectedOnly = saved || (session && payload.host && payload.host.mobile_interpreter === true);
+    const entries = Object.entries(programs).filter(([id, p]) => p && p.usable && (!selectedOnly || id === program));
     const required = payload.require_verified_source === true;
     if (!required && !entries.some(([, p]) => p.source)) return;
     const section = el("div", null, "source-prompt");
@@ -605,7 +606,7 @@
       programs.node.hidden = !available; jobs.node.hidden = !available && !rows(status.jobs).length;
       quota.node.hidden = !available; history.node.hidden = !available && !rows(status.runs).length;
       if (available) {
-        paint(programs.contents, [xite, decl.programs, grant, status.host, mobile, inspect.integrity, tracker && tracker.ready, needsReview, required, binding], () => {
+        paint(programs.contents, [xite, decl.programs, grant, status.host, inspect.host, inspect.integrity, tracker && tracker.ready, needsReview, required, binding], () => {
           const entries = Object.entries(decl.programs || {});
           for (const id of reviews.keys()) if (!Object.hasOwn(decl.programs || {}, id)) reviews.delete(id);
           if (!entries.length) return [el("p", "No programs declared.", "empty")];
@@ -646,7 +647,7 @@
                   p.allow_run_once ? metric(p.effective_limits, key, divisor, suffix) : "Not requested",
                   on && !onceOnly ? metric(grant.limits, key, divisor, suffix) : noGrant
                 ])));
-              const note = onceOnly ? "Each temporary terminal requires Allow once. The xite grant does not apply." :
+              const note = onceOnly ? "Each terminal session requires Allow once. The xite grant does not apply." :
                 "An allow-once token uses the program request within the host ceiling. Runs and jobs under an enabled xite use its current grant.";
               limits.append(el("p", note, "detail"));
               article.append(limits);
@@ -654,7 +655,7 @@
             const trackerProgram = rows(p.capabilities).includes("trackers.refresh");
             if (session) {
               const template = document.createElement("template");
-              template.innerHTML = wrapper.evxSessionHtml(session, mobile);
+              template.innerHTML = wrapper.evxSessionHtml(session, inspect.host);
               article.append(template.content);
               article.append(el("p", session.error || "Start an interactive session from the xite.", "detail"));
             } else if (verified && p.allow_run_once && (!trackerProgram || (tracker && tracker.ready)) && (!status.host || status.host.execution !== false)) {

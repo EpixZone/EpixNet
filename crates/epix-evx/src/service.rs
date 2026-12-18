@@ -481,7 +481,7 @@ impl Inspection {
                 }),
             );
             if let Some(program) = self.declaration.programs.get(id) {
-                let effective = clamp_for(&program.limits, &program.capabilities).ok();
+                let effective = approved_limits(&program.limits, &program.capabilities).ok();
                 entry.insert("effective_limits".into(), limits_json(effective.as_ref()));
                 entry.insert("host_ceiling".into(), limits_json(Some(&ceiling(&program.capabilities))));
             }
@@ -597,6 +597,15 @@ pub struct GrantRequest {
     /// Without an override the declaration supplies the request.
     #[serde(default)]
     pub limits: Option<Limits>,
+    /// Confirm that the operator reviewed the signed network destinations.
+    /// A missing flag preserves an older mobile wrapper's offline promise.
+    #[cfg(mobile_evx)]
+    #[serde(default)]
+    pub allow_network: bool,
+    /// Permit this launch to read and replace its per-program snapshot.
+    #[cfg(mobile_evx)]
+    #[serde(default)]
+    pub persistent_storage: bool,
     /// Free-text label stored with an `enable` grant.
     #[serde(default)]
     pub label: Option<String>,
@@ -1174,10 +1183,8 @@ impl EvxService {
             if !caps.iter().any(|cap| cap.is_interactive()) {
                 continue;
             }
-            let reason = if cfg!(mobile_evx)
-                && (caps.contains(&Capability::SessionBinary) || caps.contains(&Capability::TerminalStorage))
-            {
-                Some("mobile EVX supports temporary text terminals only")
+            let reason = if cfg!(mobile_evx) && caps.contains(&Capability::SessionBinary) {
+                Some("mobile EVX requires a text terminal")
             } else if caps.iter().filter(|cap| cap.is_channel()).count() != 1 || !program.allow_run_once
                 || declaration.jobs.values().any(|job| &job.program == id)
                 || caps.iter().any(|cap| !cap.is_interactive()) {
@@ -1521,6 +1528,10 @@ impl EvxService {
         let now = now_unix()?;
         match request.mode {
             GrantMode::Enable => {
+                #[cfg(mobile_evx)]
+                if request.allow_network || request.persistent_storage {
+                    return Err("mobile terminal permissions require Allow once".into());
+                }
                 if request.program.is_some() {
                     return Err("program applies to mode once only".into());
                 }
@@ -1634,6 +1645,11 @@ impl EvxService {
                 }
                 let key = crate::source::fingerprint(&inspection, program);
                 let binding = token_binding(key.as_deref().unwrap_or(&inspection.digest), signer.as_deref().zip(scope.as_ref()), request.limits.as_ref());
+                #[cfg(mobile_evx)]
+                let binding = mobile_once_binding(
+                    binding, &inspection.source_digest, &declared.capabilities,
+                    request.allow_network, request.persistent_storage,
+                )?;
                 let token = self
                     .state
                     .allow_once(xite, &binding, program)
@@ -2115,6 +2131,14 @@ impl EvxService {
             (Trigger::Once, Some(token)) => {
                 let key = crate::source::fingerprint(&inspection, program);
                 let binding = token_binding(key.as_deref().unwrap_or(&inspection.digest), tracker_signer.as_deref().zip(requested_urls.as_ref()), selected);
+                #[cfg(mobile_evx)]
+                let binding = mobile_once_binding(
+                    binding,
+                    &inspection.source_digest,
+                    &declared.capabilities,
+                    declared.capabilities.iter().any(|cap| cap.is_network()),
+                    terminal.as_ref().is_some_and(|session| session.persistent()),
+                )?;
                 let spent = self.state.consume_allow_once(xite, token, &binding, program)
                     .map_err(|error| format!("EVX state: {error}"))?;
                 if !spent {
@@ -2853,6 +2877,35 @@ fn tracker_signer_for(capabilities: &BTreeSet<Capability>, inspection: &Inspecti
     }
 }
 
+/// Bind the approved effects to the one-use token. A page cannot turn on a
+/// snapshot after approval, and an old offline token cannot authorize egress.
+/// The declaration covers destinations. The review digest also covers file
+/// replacements at the same signed path, even without a source recipe.
+#[cfg(mobile_evx)]
+fn mobile_once_binding(
+    binding: String,
+    review_digest: &str,
+    capabilities: &BTreeSet<Capability>,
+    network: bool,
+    persistent: bool,
+) -> Result<String, String> {
+    if network != capabilities.iter().any(|cap| cap.is_network()) {
+        return Err("Review the network destinations and allow this session once".into());
+    }
+    if persistent && !capabilities.contains(&Capability::TerminalStorage) {
+        return Err("This program does not declare terminal storage".into());
+    }
+    if !network && !persistent {
+        return Ok(binding);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"evx-mobile-interactive-v1");
+    hash.update(review_digest.as_bytes());
+    hash.update([u8::from(network), u8::from(persistent)]);
+    hash.update(binding.as_bytes());
+    Ok(hex::encode(hash.finalize()))
+}
+
 fn token_binding(digest: &str, tracker: Option<(&str, &BTreeSet<String>)>, selected: Option<&Limits>) -> String {
     // Interactive programs cannot request tracker capabilities. Bind the
     // exact one-time budget so its token cannot authorize a larger run.
@@ -2907,7 +2960,8 @@ fn host_json(execution: Result<(), String>, caps: &BTreeSet<Capability>) -> Valu
     json!({
         "execution": execution.is_ok(),
         "mobile_interpreter": cfg!(mobile_evx),
-        "terminal_options": !cfg!(mobile_evx),
+        "terminal_options": true,
+        "mobile_interactive": cfg!(mobile_evx),
         "terminal_resources": !cfg!(mobile_evx),
         "reason": execution.err(),
         "ceiling": limits_json(Some(&ceiling(caps))),

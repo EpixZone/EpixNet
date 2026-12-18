@@ -186,7 +186,6 @@ impl Plugin for EvxPlugin {
         };
         let reader = Arc::clone(&service);
         state.set_evx_grant_summary_source(Box::new(move |address| reader.grant_summary(address)));
-        #[cfg(not(mobile_evx))]
         {
             let reader = Arc::downgrade(&service);
             let delivery = reader.clone();

@@ -249,7 +249,13 @@ fn terminal_profile_admits_large_entry_and_ram_only_within_its_own_ceiling() {
         .run(|| false, unused);
     assert_eq!(result.value, Some(1), "{result:?}");
     assert_eq!(result.memory_bytes, 513 * 65_536);
-    assert_eq!(result.effective_limits, Some(TERMINAL_CEILING));
+    assert_eq!(
+        result.effective_limits,
+        Some(Limits {
+            storage_bytes: large.storage_bytes,
+            ..TERMINAL_CEILING
+        })
+    );
     assert!(result.fuel_used > SLICE);
     let over = prepare_terminal(&compile("i32.const 1024 memory.grow"), &large)
         .unwrap()

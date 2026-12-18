@@ -10,10 +10,13 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod interactive;
+
 enum Guest<'a> {
     Tracker,
     Workspace(&'a str),
     Terminal,
+    Interactive(&'a str, &'a [serde_json::Value]),
     Calculation,
     CalculationWithTerminal,
 }
@@ -39,7 +42,7 @@ async fn add_guest(
     let storage = XiteStorage::new(dir.path().join("data").join(&xite));
     let source = match guest {
         Guest::Tracker => TRACKER_REQUEST,
-        Guest::Workspace(source) => source,
+        Guest::Workspace(source) | Guest::Interactive(source, _) => source,
         // Check the compact broker replies a text guest receives. Only say
         // "ready" after reading ABC across two image parts, seeing a refused
         // ping and receiving the user's A (hex 41) on the opening socket.
@@ -108,10 +111,21 @@ async fn add_guest(
             let program = &mut evx["programs"]["calc"];
             program["dependencies"] = json!(["evx/z.bin", "evx/a.bin"]);
             program["capabilities"] = json!([
-                {"api":"terminal.io"}, {"api":"program.read"}, {"api":"network.ping"}
+                {"api":"terminal.io"}, {"api":"program.read"},
+                {"api":"network.ping","destinations":["example.org"]}
             ]);
             program["limits"] =
                 json!({"wall_seconds":300, "host_calls":16000, "fuel":300000000000u64});
+        }
+        Guest::Interactive(_, capabilities) => {
+            let evx = &mut content["evx"];
+            evx["jobs"] = json!({});
+            let program = &mut evx["programs"]["calc"];
+            program["capabilities"] = json!(capabilities);
+            program["limits"] = json!({
+                "wall_seconds": 30, "host_call_seconds": 5, "host_calls": 128,
+                "fuel": 1_000_000, "storage_bytes": 3
+            });
         }
         Guest::Calculation | Guest::CalculationWithTerminal => {
             content["evx"]["programs"]["calc"]["capabilities"] = json!([]);
@@ -151,7 +165,7 @@ async fn add_guest(
         },
     )
     .await;
-    if matches!(guest, Guest::Terminal) {
+    if matches!(guest, Guest::Terminal | Guest::Interactive(..)) {
         // Even a signed mobile console needs a fresh single-use approval.
         return xite;
     }
@@ -161,6 +175,8 @@ async fn add_guest(
             app,
             GrantRequest {
                 source_digest: None,
+                persistent_storage: false,
+                allow_network: false,
                 xite: xite.clone(),
                 declaration_digest: view.digest.clone(),
                 mode: GrantMode::Enable,
@@ -187,11 +203,29 @@ async fn add_guest(
     xite
 }
 
+fn once(xite: &str, digest: &str, allow_network: bool, persistent_storage: bool) -> GrantRequest {
+    GrantRequest {
+        source_digest: None,
+        allow_network,
+        persistent_storage,
+        xite: xite.to_owned(),
+        declaration_digest: digest.to_owned(),
+        mode: GrantMode::Once,
+        program: Some("calc".into()),
+        limits: None,
+        label: None,
+        shown: None,
+    }
+}
+
 #[tokio::test]
 async fn mobile_terminal_only_cannot_be_enabled() {
     let (_dir, app, service, xite) = fixture(Guest::Terminal).await;
     let view = service.inspect(&app, &xite).await.unwrap();
     let payload = service.inspect_json(&app, &xite).await.unwrap();
+    assert_eq!(payload["host"]["mobile_interactive"], true);
+    assert_eq!(payload["host"]["terminal_options"], true);
+    assert_eq!(payload["host"]["terminal_resources"], false);
     assert_eq!(payload["requested"]["programs"], json!([]));
     assert_eq!(payload["requested"]["capabilities"], json!([]));
     assert!(payload["effective"]["limits"].is_null());
@@ -204,6 +238,8 @@ async fn mobile_terminal_only_cannot_be_enabled() {
         xite: xite.clone(),
         declaration_digest: view.digest.clone(),
         source_digest: None,
+        persistent_storage: false,
+        allow_network: false,
         mode: GrantMode::Enable,
         program: None,
         limits: None,
@@ -257,25 +293,13 @@ async fn mobile_saved_grant_covers_the_job_without_terminal_or_network_authority
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mobile_terminal_reads_signed_parts_offline_and_stops_on_revocation_or_background() {
+async fn mobile_terminal_checks_signed_reads_and_stops_on_revocation_or_background() {
     use crate::terminal::{TerminalOptions, TerminalRequest};
     for revoke in [true, false] {
         let (_dir, app, service, xite) = fixture(Guest::Terminal).await;
         let view = service.inspect(&app, &xite).await.unwrap();
         let grant = service
-            .grant(
-                &app,
-                GrantRequest {
-                    source_digest: None,
-                    xite: xite.clone(),
-                    declaration_digest: view.digest.clone(),
-                    mode: GrantMode::Once,
-                    program: Some("calc".into()),
-                    limits: None,
-                    label: None,
-                    shown: None,
-                },
-            )
+            .grant(&app, once(&xite, &view.digest, true, false))
             .await
             .unwrap();
         let request = || TerminalRequest {

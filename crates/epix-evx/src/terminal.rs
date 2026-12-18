@@ -27,11 +27,8 @@ use tokio::sync::Notify;
 mod mobile;
 #[cfg(mobile_evx)]
 pub(crate) use mobile::MobileOptions;
-#[cfg(not(mobile_evx))]
 mod network;
-#[cfg(not(mobile_evx))]
 mod ping;
-#[cfg(not(mobile_evx))]
 mod storage;
 
 pub(crate) struct TerminalRequest {
@@ -57,10 +54,11 @@ pub(crate) struct TerminalOptions {
 impl TerminalOptions {
     fn validate(&self, approved: &Limits) -> Result<Limits, String> {
         #[cfg(mobile_evx)]
-        if self.unlimited_runtime || self.persistent_storage
-            || self.resource_limits.is_some() || self.guest_ram_bytes.is_some()
+        if self.unlimited_runtime
+            || self.resource_limits.is_some()
+            || self.guest_ram_bytes.is_some()
         {
-            return Err("Mobile terminals require a timed, temporary session with default limits.".into());
+            return Err("Mobile terminals require a timed session with default limits.".into());
         }
         let selected = self.resource_limits.as_ref().unwrap_or(approved);
         selected.validate().map_err(|error| error.to_string())?;
@@ -111,13 +109,13 @@ pub(crate) struct Session {
     unlimited_runtime: bool,
     pub(crate) resource_limits: Option<Limits>,
     guest_ram_bytes: Option<u32>,
-    #[cfg(not(mobile_evx))]
-    storage: Option<storage::Storage>,
+    storage_quota: Option<u64>,
+    storage: OnceLock<storage::Storage>,
+    #[cfg(mobile_evx)]
+    authority: mobile::Authority,
     shutdown_requested: AtomicBool,
-    #[cfg(not(mobile_evx))]
     network: network::Network,
     digest: String,
-    #[cfg(not(mobile_evx))]
     app: Weak<AppState>,
     broker: OnceLock<Weak<Broker>>,
     stopped: Arc<AtomicBool>,
@@ -125,7 +123,6 @@ pub(crate) struct Session {
     readable: Notify,
     writable: Notify,
     finished: Notify,
-    #[cfg(not(mobile_evx))]
     rate: Mutex<Option<Instant>>,
 }
 
@@ -178,15 +175,17 @@ impl EvxService {
         };
         let selected = options.validate(&approved)?;
         let wall = selected.wall_seconds;
-        #[cfg(not(mobile_evx))]
-        let storage = if options.persistent_storage {
-            if !declared.capabilities.contains(&Capability::TerminalStorage) {
+        let storage_quota = options.persistent_storage.then_some(selected.storage_bytes);
+        let storage = OnceLock::new();
+        if let Some(quota) = storage_quota {
+            if quota == 0 || !declared.capabilities.contains(&Capability::TerminalStorage) {
                 return Err("this program does not support persistent storage".into());
             }
-            Some(storage::Storage::open(&self.root, &xite, &program, selected.storage_bytes)?)
-        } else {
-            None
-        };
+            // Mobile opens the snapshot on its interpreter thread only after
+            // consuming a fresh token that explicitly approves persistence.
+            #[cfg(not(mobile_evx))]
+            let _ = storage.set(storage::Storage::open(&self.root, &xite, &program, quota)?);
+        }
         let mut bytes = [0; 48];
         getrandom::fill(&mut bytes).map_err(|_| "terminal id unavailable")?;
         let resume_key = hex::encode(&bytes[24..]);
@@ -201,13 +200,13 @@ impl EvxService {
             unlimited_runtime: options.unlimited_runtime,
             resource_limits: options.resource_limits,
             guest_ram_bytes: options.guest_ram_bytes,
-            #[cfg(not(mobile_evx))]
+            storage_quota,
             storage,
+            #[cfg(mobile_evx)]
+            authority: mobile::Authority::new(self, epoch),
             shutdown_requested: AtomicBool::new(false),
-            #[cfg(not(mobile_evx))]
             network: network::Network::new(declared.destinations.clone()),
             digest,
-            #[cfg(not(mobile_evx))]
             app: Arc::downgrade(app),
             broker: OnceLock::new(),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -223,7 +222,6 @@ impl EvxService {
             readable: Notify::new(),
             writable: Notify::new(),
             finished: Notify::new(),
-            #[cfg(not(mobile_evx))]
             rate: Mutex::default(),
         });
         session.check(&inspection.digest)?;
@@ -297,7 +295,6 @@ impl EvxService {
                         .unwrap_or_else(|| format!("Guest exited with status {}.", v["value"])),
                 }
             };
-            #[cfg(not(mobile_evx))]
             session.network.close();
             session.data.lock().unwrap().finished = Some(message);
             session.readable.notify_waiters();
@@ -316,7 +313,6 @@ impl EvxService {
 }
 
 impl Terminals {
-    #[cfg(not(mobile_evx))]
     pub(crate) fn can_answer(&self, xite: &str) -> bool {
         let session = self.0.lock().unwrap().get(xite).cloned();
         session.is_some_and(|s| s.authorized(Capability::NetworkPing))
@@ -444,11 +440,8 @@ impl Terminals {
 }
 
 impl Session {
-    fn persistent(&self) -> bool {
-        #[cfg(not(mobile_evx))]
-        { self.storage.is_some() }
-        #[cfg(mobile_evx)]
-        { false }
+    pub(crate) fn persistent(&self) -> bool {
+        self.storage_quota.is_some()
     }
 
     fn info(&self) -> Value {
@@ -484,27 +477,47 @@ impl Session {
         }
     }
 
-    #[cfg(not(mobile_evx))]
-    fn authorized(&self, cap: Capability) -> bool {
-        if self.stopped.load(Ordering::Acquire) {
-            return false;
-        }
-        self.broker
+    /// Both the current grant and the active program must cover the call.
+    /// Keep snapshot publication and its check under the same grant lock.
+    /// Never hold that lock while waiting for the network.
+    fn with_authority<T>(
+        &self,
+        cap: Capability,
+        action: impl FnOnce(&Limits) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let broker = self
+            .broker
             .get()
             .and_then(Weak::upgrade)
-            .is_some_and(|broker| {
-                let inner = broker.lock();
-                inner.running
-                    && inner.grant.enabled
-                    && inner.grant.capabilities.contains(&cap)
-                    && inner
-                        .active_capabilities
-                        .as_ref()
-                        .is_some_and(|caps| caps.contains(&cap))
-            })
+            .ok_or("terminal permission expired")?;
+        let state = broker.lock();
+        #[cfg(mobile_evx)]
+        let (grant, limits, active) = (&state.0, &state.1, self.authority.accepts(cap));
+        #[cfg(not(mobile_evx))]
+        let (grant, limits, active) = (
+            &state.grant,
+            &state.limits,
+            state.running
+                && state
+                    .active_capabilities
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&cap)),
+        );
+        if !active
+            || !grant.enabled
+            || !grant.capabilities.contains(&cap)
+            || self.stopped.load(Ordering::Acquire)
+            || (!self.unlimited_runtime && self.started.elapsed().as_secs_f64() >= self.wall)
+        {
+            return Err("terminal permission expired".into());
+        }
+        action(limits)
     }
 
-    #[cfg(not(mobile_evx))]
+    fn authorized(&self, cap: Capability) -> bool {
+        self.with_authority(cap, |_| Ok(())).is_ok()
+    }
+
     fn storage_operation(
         &self,
         operation: evx_api::broker::StorageOperation,
@@ -513,18 +526,12 @@ impl Session {
         if matches!(operation, evx_api::broker::StorageOperation::Status {}) {
             return Ok(Response::StorageStatus {
                 ok: true,
-                enabled: self.storage.is_some(),
+                enabled: self.persistent(),
                 shutdown: self.shutdown_requested.load(Ordering::Acquire),
             });
         }
-        let storage = self.storage.as_ref().ok_or("persistent storage is disabled")?;
-        if !self.authorized(Capability::TerminalStorage) {
-            return Err("storage permission expired".into());
-        }
-        storage.exchange(operation, deadline, || {
-            let broker = self.broker.get().and_then(Weak::upgrade).ok_or("storage permission expired")?;
-            Ok(broker)
-        }, &self.stopped)
+        let storage = self.storage.get().ok_or("persistent storage is disabled")?;
+        storage.exchange(operation, deadline, self)
     }
 
     fn take_input(&self) -> Response {
@@ -601,7 +608,7 @@ impl Session {
         let runtime = tokio::runtime::Handle::current();
         let cancelled = self.stopped.clone();
         let unlimited_runtime = self.unlimited_runtime;
-        let persistent_terminal_storage = self.storage.is_some();
+        let persistent_terminal_storage = self.persistent();
         let (cancel, _) = tokio::sync::watch::channel(());
         let interactive = move |request: Request, deadline: Instant| {
             let (tx, rx) = mpsc::channel();

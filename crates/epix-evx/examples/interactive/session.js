@@ -3,13 +3,25 @@
 // Copy this file into a Xite. Pass its promise-based wrapper command
 // function, the signed program name, and an output callback. terminal.io
 // exchanges strings. session.binary exchanges Uint8Array chunks.
-async function openEvxSession(command, program, onOutput) {
-  const reply = await command("evxRequest", { program });
+// A program that declares terminal.storage can opt into its saved snapshot
+// for this launch with { persistentStorage: true }.
+async function openEvxSession(command, program, onOutput, options = {}) {
+  const persistentStorage = options?.persistentStorage === true && Object.hasOwn(options, "persistentStorage");
+  const request = { program };
+  if (persistentStorage) request.terminal_options = { persistent_storage: true };
+  const reply = await command("evxRequest", request);
   if (reply?.error) throw new Error(reply.error);
   if (!reply?.granted) return null;
   if (!reply.terminal) throw new Error("The node did not open an interactive session.");
 
   const terminal = reply.terminal;
+  // Older wrappers omit the field for temporary sessions. Never start
+  // exchanging data with an unexpected or unconfirmed storage mode.
+  const enabled = reply.persistent_storage === undefined ? false : reply.persistent_storage;
+  if (enabled !== persistentStorage) {
+    await command("evxTerminal", { terminal, stop: true }).catch(() => {});
+    throw new Error("EVX did not open the requested storage mode.");
+  }
   const binary = reply.binary === true;
   const bytes = binary ? new Uint8Array(8192) : null;
   let length = 0;
@@ -80,6 +92,7 @@ async function openEvxSession(command, program, onOutput) {
     write,
     finished,
     binary,
+    persistentStorage,
     wallSeconds: reply.wall_seconds,
     stop() {
       closing = true;

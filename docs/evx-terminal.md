@@ -1,34 +1,74 @@
 # Interactive EVX sessions
 
-A desktop Xite can exchange text or bytes with a running core Wasm program. The
-page owns the interface. It can send button presses, form values or
-newline-delimited JSON and render results in its own controls. The guest
-keeps its state between calls. No shell or terminal emulator is required.
+A Xite can exchange text with a running core Wasm program on Android, iOS
+and desktop. The page owns the interface. It can send button presses, form
+values or newline-delimited JSON and render results in its own controls.
+The guest keeps its state between calls. Desktop also supports binary sessions.
 
-The local wrapper handles consent. The parent node brokers the stream
-and separately approved data reads and network operations. The worker keeps
-its filesystem, process and network confinement.
+The local wrapper handles consent. The node brokers the stream, verified
+dependency reads, snapshot storage and approved network operations.
 
-## Running a temporary terminal on a phone
+## Running a terminal on a phone
 
-In EpixNet on Android or iOS, open `linux.epix`, leave **5 minutes** and
-**Temporary** selected, tap **Boot Linux** and choose **Allow once**.
-Keep EpixNet in the foreground. At the BusyBox prompt, try `uname -sr`.
-Use **Stop** to end the session. Files in guest RAM disappear when it ends.
+Open `linux.epix`, choose **5 minutes** and select **Temporary** or
+**Persistent**. Tap **Boot Linux**, review the destinations and storage
+choice and choose **Allow once**. To test a persistent boot, run
+`echo hello > /root/note` and `poweroff`. Wait for shutdown, start another
+persistent session and run `cat /root/note`. A temporary session has no
+access to the saved snapshot. With direct access enabled, try
+`net get https://example.org/` in either mode.
 
-The in-app interpreter accepts one text terminal at a time. Each launch
-requires fresh consent. Only `terminal.io` and reads from the verified
-`program.read` dependencies are served. A cross-platform program can
-declare network APIs, but mobile returns an error for those requests.
-Binary sessions, persistent snapshots, custom resources and unlimited
-runtime are unavailable. Moving the app to the background stops the guest.
+Only one interactive program can run at a time on a phone. Each launch
+requires fresh consent. Leaving the foreground stops execution and closes
+the sockets. A program can restore its last committed snapshot on its next
+approved launch. Unsaved RAM, live connections and input are lost at exit.
+Binary sessions, custom resources and unlimited runtime remain desktop only.
 
 The mobile terminal ceiling is 64 MiB of Wasm memory, 300 billion fuel,
 16,384 calls, 5 seconds per call, 60 seconds of active execution and
 300 seconds elapsed. Active execution excludes waits for the broker.
+Execution ends at the first limit reached. For example, the Linux guest
+can use its fuel before five minutes have elapsed, even at the shell prompt.
 The guest shares the app process. These limits do not measure or cap
 the memory of the whole app. Ordinary mobile programs retain their
-smaller budgets. The remaining session options below describe desktop.
+smaller budgets.
+
+## Adding mobile networking and storage to a Xite
+
+Use `evxInspect` to check `host.mobile_interpreter` and
+`host.mobile_interactive`. Older mobile hosts lack the latter flag and
+only support temporary offline terminals. In a signed `wasm-core-v1`
+program with `allow_run_once: true`, declare the capabilities it uses.
+For example, a notebook that fetches a public reference and saves drafts
+could include the following fields.
+
+```json
+{
+  "capabilities": [
+    {"api": "terminal.io"},
+    {"api": "terminal.storage"},
+    {"api": "network.http", "destinations": ["example.org:443"]}
+  ],
+  "limits": {"storage_bytes": 1048576}
+}
+```
+
+On a user action, call the [session helper](../crates/epix-evx/examples/interactive/session.js)
+with `openEvxSession(command, "notebook", render, { persistentStorage: true })`.
+The lower-level request is `evxRequest` with
+`{ program: "notebook", terminal_options: { persistent_storage: true } }`.
+Omit the option for a temporary session. The wrapper shows the exact network
+scopes and storage choice. Mobile tokens bind both choices to the approved
+program and signed declaration. Scheduled jobs cannot use these permissions.
+
+In the guest, use [network calls](#direct-connections) through `evx.call`.
+For storage, send `{"op":"terminal.storage","operation":{"action":"status"}}`.
+If enabled, read the previous snapshot in chunks with `read` and a byte
+`offset`. To checkpoint, use `begin`, sequential `append` operations with
+`offset` and `data_b64`, then `commit` with the total `bytes`. Check each
+reply. Commit changes while the app is active so an interruption leaves the
+last complete snapshot available. The maximum snapshot is 4 MiB per Xite
+and program. A signed zero-byte legacy storage request gets 2 MiB.
 
 ## Opening a session
 
@@ -42,7 +82,8 @@ and native file helpers cannot use interactive programs.
    program, publisher, limits, capabilities and network implications.
 2. Denial starts nothing. After approval the wrapper passes the inspected
    declaration digest to `evxRunOnce`. A one-use token stays in the wrapper.
-   Enable stores a grant. Later boots can reuse it with `boot_intent: true`
+   On desktop, Enable stores a grant. Later desktop boots can reuse it with
+   `boot_intent: true`
    when the wrapper sees a browser user gesture and the grant covers the
    declaration and session settings. The service rechecks the declaration
    and grant before execution.
@@ -145,7 +186,7 @@ in the application if individual message boundaries matter.
 
 ## Bounds and host calls
 
-The node allows one live terminal per Xite and four per service. The
+Desktop allows one live terminal per Xite and four per service. The
 input queue holds 8 KiB, with at most 1,024 bytes per exchange. Pending
 output is bounded at 256 KiB. Overflow stops the run. A single attached
 worker has an 8 MiB aggregate output quota and at most 16,385 frames.
@@ -180,7 +221,7 @@ after a policy refresh. `evxStatus.active_limits` reports the live broker
 budget separately from `grant.limits`. Session and reconnect responses
 include the chosen resource settings and the remaining wall time.
 
-A local wrapper can explicitly request an unlimited wall clock for the chosen
+A desktop wrapper can explicitly request an unlimited wall clock for the chosen
 foreground session. The approval dialog describes the request. Fuel, CPU,
 memory, broker quotas, detachment and revocation continue to apply.
 
@@ -230,8 +271,8 @@ HTTP scope applies to both schemes on that port and all paths.
 Only the original ping declaration can omit the list, which means wildcard.
 
 The trusted approval dialog lists the signed destinations for each program.
-A one-time token covers a single program and digest. Enabling a Xite
-stores the approved declaration digest for network access. Changing the
+A one-time token covers a single program and digest. Only desktop can
+store a network grant for later boots. Changing the
 EVX declaration, including any destination, requires new network consent.
 A legacy grant missing this digest cannot authorize networking. The
 session keeps the approved scopes of its own program.

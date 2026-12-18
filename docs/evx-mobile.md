@@ -36,10 +36,17 @@ execution for a typed request. The guest has no direct network, filesystem
 or native API access. The app loads no publisher-supplied engine artifacts
 and uses neither WASI nor a JIT.
 
-For a [temporary text terminal](evx-terminal.md#running-a-temporary-terminal-on-a-phone)
-such as `linux.epix`, start the session from the xite and choose **Allow once**.
-A separate budget applies to this foreground interpreter session. Guest
-network requests are blocked and the app stops the session on backgrounding.
+For a [foreground text session](evx-terminal.md#running-a-terminal-on-a-phone),
+start the program from the xite. Review its signed destinations and optional
+snapshot quota before choosing **Allow once**. The broker supports scoped
+HTTP(S), TCP, UDP, ping where available and EpixNet peer messages. Direct
+traffic can expose your IP address. Offline and proxy policy still apply.
+Each terminal launch asks again, even on a xite enabled for scheduled jobs.
+
+The app stops the guest on backgrounding. A persistent program can restore
+its last committed snapshot on the next approved launch. Temporary sessions
+cannot read or change that snapshot. See the [developer example](evx-terminal.md#adding-mobile-networking-and-storage-to-a-xite)
+for the declaration, page API and guest calls.
 
 | Resource | Ordinary mobile program ceiling |
 | --- | --- |
