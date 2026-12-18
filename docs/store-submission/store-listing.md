@@ -63,8 +63,13 @@ a local xite list and links to community destinations in Discovery.
    funding must be arranged and tested before submission.
 5. Test connection approval, rejection and cancellation. Requests retain their
    website origin; a connection is not permission to silently sign transactions.
-6. Visit [VERIFIED REPORT/BLOCK WALKTHROUGH] and [VERIFIED DELETION WALKTHROUGH].
-   Those workflows must be tested on the signed build before these notes are final.
+6. Xites are independent sites run by their own owners and communities, not
+   by TechSonix, the same way websites are independent of a browser.
+   [DESCRIBE THE HOMEPAGE PER THE CONTENT RESPONSIBILITY DECISION]. Community
+   xites have their own safety tools; for example Epix Sites has community
+   rules, reports, vote-based status, per-device blocking and a removal
+   registry. [VERIFIED DELETION WALKTHROUGH] for the app's own data must be
+   tested on the signed build before these notes are final.
 
 7. **EVX programs are part of xites, like JavaScript in a web page.** A xite
    can include signed WebAssembly programs that run inside that xite's

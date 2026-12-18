@@ -60,6 +60,11 @@ EpixNet's revision/SHA pins. Do not stamp the local QA directory as a released b
 
 ## EpixSites-Xite
 
+> **2026-12-17:** Epix Sites is run by its community, not TechSonix. The work
+> below was merged in EpixSites-Xite #16, with TechSonix references removed in
+> #17. It is not a TechSonix release dependency. See
+> [Content responsibility](content-responsibility.md).
+
 Rules acceptance and local contributor/owner blocking were added. Flagged audit
 rows withhold original text, destinations and report notes. Tests use benign
 fixtures. The signed content manifest was deliberately not regenerated; the

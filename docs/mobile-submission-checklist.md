@@ -39,8 +39,10 @@ The September candidate (0.5.11) is superseded. See
 - [ ] Explain the iOS `processing` background mode in the reviewer notes.
 - [ ] Add the ECX post-quantum handshake and encrypted Xite messages to the
   export compliance inventory.
-- [ ] Rebase and publish the Epix Sites moderation work, which is still
-  uncommitted in the local checkout.
+- [x] Epix Sites moderation work merged (EpixSites-Xite #16). Epix Sites is
+  community-run; TechSonix has no role in it (decided 2026-12-17). See
+  [Content responsibility](store-submission/content-responsibility.md).
+- [ ] Decide whether store builds keep community xites on the default homepage.
 - [ ] Build a v0.7.6 or later candidate and run the
   [new checks](store-submission/release-validation.md#added-for-v07x) along with
   the existing ones.
@@ -73,22 +75,11 @@ for actual evidence and remaining limitations.
   entries exist: [PR #37](https://github.com/EpixZone/EpixDash-Xite/pull/37)
   merged, signed and published by the owner; updated files verified in the
   iPad node's network cache against the content manifest.
-- [ ] Test terms acceptance before contributing, report content/user,
-  block/mute user, content filtering, and moderator response in the promoted
-  social xites and directory. Existing moderation code is a starting point;
-  demonstrate the full workflow on both mobile platforms.
-- [ ] Review Epix Sites specifically: `js/Site.js` requires a certificate for
-  reports and describes them as public signed records; `js/utils/Trust.js`
-  gives paid `.epix` identities vote weight and has a narrow report taxonomy.
-  Provide an accessible reporting/support path for people without a paid xID
-  and for private abuse or rights complaints. This is a recommended product
-  safeguard, not a claim that the policies mandate anonymous voting.
-- [ ] Establish who monitors reports, how urgent complaints are handled, and
-  how action is enforced in the shipped app. Community vote thresholds must
-  not be the only means of handling substantiated serious complaints.
-- [ ] Verify default content filters and age controls. Inspect the Flagged
-  audit view so retaining moderation evidence does not re-expose prohibited
-  material. Determine the intended audience before completing ratings.
+- [x] Superseded 2026-12-17: TechSonix does not moderate xites. Community xites
+  such as Epix Sites and EpixTalk run their own rules, reports and blocking.
+  What remains for the app is the homepage decision in
+  [Content responsibility](store-submission/content-responsibility.md).
+- [ ] Determine the intended audience before completing ratings.
 - [ ] Document DeFlix catalog provenance and license conditions for the
   distribution territories. Existing public-domain/CC labels are claims to
   verify. Decide whether to feature it after this assessment; a community
@@ -101,9 +92,9 @@ cover integrated UGC and unauthorized media. These checks concern EpixNet's
 integrated experiences; they do not assume that every website reachable in a
 general browser is operated by EpixNet.
 
-Local Epix Sites source now includes rule acceptance, contributor/owner blocks
-and safe audit rows, with regression tests. Publication and operational checks
-remain pending; see [the moderation runbook](store-submission/moderation-runbook.md).
+Epix Sites' own rules, blocking and removal registry are merged in its
+repository and belong to its community. See
+[Content responsibility](store-submission/content-responsibility.md).
 
 ## 3. Settle wallet, identity and data behavior
 
@@ -177,11 +168,10 @@ remain pending; see [the moderation runbook](store-submission/moderation-runbook
 
 Google's [review preparation guide](https://support.google.com/googleplay/android-developer/answer/9859455?hl=en)
 lists the app-content declarations. Store-console setup and submission remain
-pending. Dashboard publication is complete; Epix Sites moderation and the
-updated wallet artifact still require publication.
+pending. Dashboard publication is complete.
 
 Recommended order: package defects and iOS wallet functionality first;
-moderation/data/payment assessments next; then signed-device QA, store assets,
+homepage/data/payment assessments next; then signed-device QA, store assets,
 declarations, and submission. The owner supplies business choices, signing
-access, support contacts and operational moderation commitments; engineering
-can implement and verify the corresponding product behavior.
+access and support contacts; engineering can implement and verify the
+corresponding product behavior.

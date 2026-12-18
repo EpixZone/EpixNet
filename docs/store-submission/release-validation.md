@@ -158,7 +158,7 @@ Sites: `node --test tests/store-safety.test.cjs` in the EpixSites-Xite repositor
   signing with a disposable funded test identity, timeout, navigation and upgrade.
 - Expand iPad testing beyond the verified dashboard/rotation; test Android back/tabs, QR camera denial, nearby-network denial,
   first install, offline/retry, network changes and sustained foreground/background use.
-- Complete signed-content moderation/deletion checks, operational contacts,
+- Complete deletion checks, operational contacts,
   rights/payment assessments, TestFlight and Play internal/pre-launch reports.
 - Capture screenshots from the exact final builds, not the development simulator.
 
