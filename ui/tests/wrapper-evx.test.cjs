@@ -1125,7 +1125,7 @@ function terminalPayload() {
   });
 }
 
-test("mobile terminals grant only one temporary offline session for the selected program", () => {
+test("legacy mobile hosts grant only one temporary offline session for the selected program", () => {
   const payload = terminalPayload();
   payload.host = {mobile_interpreter:true, terminal_options:false, terminal_resources:false};
   payload.programs.lookup.effective_limits = {...payload.effective.limits, wall_seconds:240};
@@ -1163,7 +1163,7 @@ test("mobile terminals grant only one temporary offline session for the selected
   }
 });
 
-test("mobile terminal requests reject persistent, unlimited or unnamed sessions before consent", () => {
+test("legacy mobile hosts reject persistent, unlimited or unnamed sessions before consent", () => {
   const payload = terminalPayload();
   payload.host = {mobile_interpreter:true, terminal_options:false};
   payload.requested.programs = [];
@@ -1178,9 +1178,118 @@ test("mobile terminal requests reject persistent, unlimited or unnamed sessions 
   }
 });
 
+function mobileNotebook() {
+  const payload = savedTerminalPayload();
+  payload.host = {mobile_interpreter:true, mobile_interactive:true, terminal_options:true, terminal_resources:false};
+  payload.requested = {programs:[], capabilities:[], jobs:[]};
+  payload.source_digest = "reviewed-source";
+  payload.programs.notebook = {
+    usable:true, allow_run_once:true, runtime_profile:"wasm-core-v1",
+    entry:{path:"evx/notebook.wasm",sha512:ENTRY_HASH},
+    capabilities:["terminal.io","terminal.storage","network.http","epix.connect"],
+    destinations:{"network.http":["notes.example.org:443"],"epix.connect":["*"]},
+    limits:{...payload.effective.limits,storage_bytes:0},
+    effective_limits:{...payload.effective.limits,storage_bytes:2 * 1048576},
+  };
+  payload.effective.limits = null; // Mobile terminals do not share a saved grant's budget.
+  return payload;
+}
+
+test("mobile approval binds the selected program's network and snapshot on each launch", () => {
+  const payload = mobileNotebook();
+  const {instance, dialogs, commands, replies} = wrapper({navigator:{userActivation:{isActive:true}}}, {
+    evxInspect: () => payload,
+    evxRunOnce: params => ({terminal:"page", persistent_storage:params.terminal_options.persistent_storage}),
+  });
+  for (const persistent of [true,false,true]) {
+    const before = commands.length;
+    const options = {persistent_storage:persistent};
+    const params = {program:"notebook",boot_intent:true,terminal_options:options,
+      allow_network:false, destinations:{"network.http":["forged.example.org:443"]}};
+    instance.handleMessage({cmd:"evxRequest",params,id:50});
+    assert.equal(commands.length,before + 1);
+    const dialog = dialogs.at(-1);
+    assert.deepEqual(captions(dialog),["Allow once","Deny"]);
+    assert.match(dialog.body,/notes\.example\.org:443/);
+    assert.match(dialog.body,/Wildcard network access \(\*\) for EpixNet peer messages/);
+    assert.match(dialog.body,/reveal your IP address/);
+    assert.match(dialog.body,/Local addresses are blocked/);
+    assert.match(dialog.body,/4 open sockets, 32 connections and 1 MiB/);
+    assert.match(dialog.body,/node or wallet/);
+    assert.doesNotMatch(dialog.body,/forged|lookup|network\.ping|Guest network access is blocked|read its signed files/);
+    if (persistent) {
+      assert.match(dialog.body,/read and replace its saved snapshot/);
+      assert.match(dialog.body,/2 MiB/);
+      assert.match(dialog.body,/send saved data to approved destinations/);
+    } else {
+      assert.match(dialog.body,/cannot access saved snapshots/);
+    }
+    options.persistent_storage = !persistent;
+    dialog.cb("once");
+    assert.deepEqual(commands.slice(before).map(c=>c.command),["evxInspect","evxGrant","evxRunOnce"]);
+    assert.deepEqual(plain(commands[before+1].params), {
+      xite:"game.epix",program:"notebook",declaration_digest:DIGEST,source_digest:payload.source_digest,
+      mode:"once",allow_network:true,persistent_storage:persistent,
+    });
+    const start = commands.at(-1).params;
+    assert.equal(start.terminal_digest,DIGEST);
+    assert.equal(start.token,"one-shot-token");
+    assert.deepEqual(plain(start.terminal_options),{unlimited_runtime:false,persistent_storage:persistent});
+    assert.equal(replies.at(-1).result.persistent_storage === true,persistent);
+    assert.doesNotMatch(JSON.stringify(replies),/one-shot-token/);
+  }
+});
+
+test("mobile consent distinguishes storage-only and network-only signed programs", () => {
+  const payload = mobileNotebook();
+  payload.programs.notebook.capabilities = ["terminal.io","terminal.storage"];
+  payload.programs.notebook.effective_limits.storage_bytes = 4 * 1048576;
+  const {instance, dialogs, commands} = wrapper({}, {evxInspect: () => payload});
+  instance.handleMessage({cmd:"evxRequest",params:{program:"notebook",allow_network:true,
+    terminal_options:{persistent_storage:true}},id:51});
+  assert.match(dialogs[0].body,/4 MiB/);
+  assert.doesNotMatch(dialogs[0].body,/network access|notes\.example|approved destinations/);
+  dialogs[0].cb("once");
+  assert.equal(commands[1].params.allow_network,false);
+  assert.equal(commands[1].params.persistent_storage,true);
+  payload.programs.lookup.capabilities.push("network.tcp","network.udp");
+  payload.programs.lookup.destinations = {"network.tcp":["example.org:123"],"network.udp":["*"]};
+  payload.programs.lookup.effective_limits = payload.programs.notebook.effective_limits;
+  instance.handleMessage({cmd:"evxRequest",params:{program:"lookup",persistent_storage:true},id:52});
+  assert.match(dialogs[1].body,/Wildcard network access \(\*\) for ping/);
+  assert.match(dialogs[1].body,/Wildcard network access \(\*\) for UDP/);
+  assert.match(dialogs[1].body,/Destinations for TCP/);
+  assert.match(dialogs[1].body,/example\.org:123/);
+  assert.match(dialogs[1].body,/cannot access saved snapshots/);
+  dialogs[1].cb("once");
+  assert.equal(commands[4].params.allow_network,true);
+  assert.equal(commands[4].params.persistent_storage,false);
+});
+
+test("the phone refuses unsupported budgets or unverified scopes before prompting", () => {
+  for (const [options, alter] of [
+    [{unlimited_runtime:true}],
+    [{resource_limits:{storage_bytes:1}}],
+    [{guest_ram_bytes:33554432}],
+    [{persistent_storage:true}, p => p.programs.notebook.capabilities.splice(1,1)],
+    [{persistent_storage:true}, p => p.programs.notebook.effective_limits.storage_bytes = 0],
+    [{persistent_storage:true}, p => p.host.mobile_interactive = false],
+    [{}, p => delete p.programs.notebook.destinations["network.http"]],
+    [{}, p => p.programs.notebook.destinations["epix.connect"] = ["*","other"]],
+  ]) {
+    const payload = mobileNotebook();
+    if (alter) alter(payload);
+    const {instance, dialogs, commands, replies} = wrapper({}, {evxInspect: () => payload});
+    instance.handleMessage({cmd:"evxRequest",params:{program:"notebook",terminal_options:options},id:53});
+    assert.equal(dialogs.length,0);
+    assert.equal(commands.length,1);
+    assert.ok(replies[0].result.error);
+  }
+});
+
 test("a mobile terminal stays outside a sibling program's durable grant", () => {
   const payload = inspectPayload();
-  payload.host = {mobile_interpreter:true};
+  payload.host = {mobile_interpreter:true, mobile_interactive:true};
   payload.requested = {programs:["presence"], jobs:["refresh"]};
   payload.programs.lookup = terminalPayload().programs.lookup;
   const {instance, dialogs, commands} = wrapper({}, {evxInspect: () => payload});

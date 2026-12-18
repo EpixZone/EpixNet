@@ -35,7 +35,7 @@ pub const TERMINAL_CEILING: Limits = Limits {
     memory_bytes: 64 * 1024 * 1024,
     fuel: 300_000_000_000,
     host_calls: 16_384,
-    storage_bytes: 0,
+    storage_bytes: 4 * 1024 * 1024,
     wall_seconds: 300.0,
     host_call_seconds: 5.0,
     process_cpu_seconds: 60.0,

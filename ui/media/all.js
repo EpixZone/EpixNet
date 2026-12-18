@@ -2516,12 +2516,22 @@ if (window.getComputedStyle(document.body).transform) {
               onceTracker = Array.isArray(caps) && caps.indexOf("trackers.refresh") !== -1;
               once = !onceTracker || (tracker && tracker.ready);
             }
+            var mobileSession = mobile && session && payload.host.mobile_interactive === true;
+            if (mobile && sessionOptions && sessionOptions.unlimited_runtime) {
+              return answer({error: "Choose a timed session on this phone."});
+            }
             if (sessionOptions && (sessionOptions.unlimited_runtime || sessionOptions.persistent_storage)) {
-              if (!session || !payload.host || payload.host.terminal_options !== true) {
+              if (!session || !payload.host || payload.host.terminal_options !== true || (mobile && !mobileSession)) {
                 return answer({error: "This EpixNet node does not support the selected session options."});
               }
               if (sessionOptions.persistent_storage && !programs[program].capabilities.includes("terminal.storage")) {
                 return answer({error: "The signed program does not support persistent storage."});
+              }
+              if (mobileSession && sessionOptions.persistent_storage) {
+                var budget = programs[program].effective_limits;
+                if (!budget || !Number.isSafeInteger(budget.storage_bytes) || budget.storage_bytes <= 0) {
+                  return answer({error: "Could not verify this program’s storage limit."});
+                }
               }
             }
             // Capture what this prompt shows before the decision. A subsequent
@@ -2541,7 +2551,7 @@ if (window.getComputedStyle(document.body).transform) {
             if (mobile) {
               enable = enable && !session && shown.programs.length > 0;
               if (!enable && !once && !tracker) {
-                return answer({error: "Choose a temporary, time-limited program to run once on this phone."});
+                return answer({error: "Choose a program to run once on this phone."});
               }
             }
             var saved = !mobile && session && !tracker &&
@@ -2551,7 +2561,7 @@ if (window.getComputedStyle(document.body).transform) {
               (grant.limits.storage_bytes === 0 || (payload.host && payload.host.terminal_resources === true &&
                 payload.requested.capabilities.includes("terminal.storage")));
             if (!saved) preferences = {};
-            var resources = session && !tracker && _this.evxTerminalResources(payload, program,
+            var resources = !mobile && session && !tracker && _this.evxTerminalResources(payload, program,
               requestedOptions, saved && grant.limits, preferences);
             if (!resources && sessionOptions && (requestedOptions.resource_limits !== undefined || requestedOptions.guest_ram_bytes !== undefined)) {
               return answer({error: "This program does not support custom terminal resources."});
@@ -2641,6 +2651,12 @@ if (window.getComputedStyle(document.body).transform) {
               } else if (choice === "once" && once) {
                 var params = {"xite": xite, "declaration_digest": digest, "mode": "once", "program": program};
                 if (onceTracker) params.shown = shown;
+                // Bind only the selected program's inspected scopes and the
+                // snapshot choice shown on this launch to the one-shot token.
+                if (mobileSession) {
+                  params.allow_network = session.scopes.length > 0;
+                  params.persistent_storage = !!(sessionOptions && sessionOptions.persistent_storage);
+                }
                 // A new option can require consent even when the user kept
                 // the operator's limits. Bind that exact budget to the token.
                 if (resources && (resources.custom || resources.previous)) {
@@ -2797,7 +2813,7 @@ if (window.getComputedStyle(document.body).transform) {
 
     // Render each program's complete destinations as inert, selectable text.
     // Unlike descriptive fields, destinations must never be shortened.
-    Wrapper.prototype.evxSessionHtml = function (session, mobile) {
+    Wrapper.prototype.evxSessionHtml = function (session, host) {
       if (!session) return "";
       if (session.error) return "<b>Session permissions unavailable</b>";
       var html = "<span class='evx-session-consent'>";
@@ -2805,7 +2821,11 @@ if (window.getComputedStyle(document.body).transform) {
         ? "The xite can send and receive binary data through its own controls."
         : "The xite can read and send terminal text through its own controls.";
       html += " Keep passwords and private keys out of this session.";
-      if (mobile) return html + " Guest network access is blocked on this phone. Each session requires Allow once.</span>";
+      var mobile = host && host.mobile_interpreter === true;
+      if (mobile) {
+        html += " Each session requires Allow once.";
+        if (host.mobile_interactive !== true) return html + " Guest network access is blocked on this phone.</span>";
+      }
       var labels = {"network.ping":"ping", "network.tcp":"TCP", "network.udp":"UDP",
         "network.http":"HTTP and HTTPS", "epix.connect":"EpixNet peer messages"};
       var internet = false;
@@ -2820,6 +2840,7 @@ if (window.getComputedStyle(document.body).transform) {
         }
         if (scope.api === "network.ping") {
           html += wildcard ? "<br>The program can ping public Internet hosts and EpixNet addresses. " : "<br>";
+          if (mobile) html += "Ping availability depends on this phone. ";
           html += "Direct DNS and ICMP can reveal your IP address. While running, an owned xite can sign EpixNet ping replies with its key.";
         } else if (scope.api === "epix.connect") {
           html += "<br>Both sides can send requests and replies. Peers learn this xite’s address. Discovery may use trackers and the DHT.";
@@ -3012,24 +3033,35 @@ if (window.getComputedStyle(document.body).transform) {
       return html + "</section>";
     };
 
-    Wrapper.prototype.evxMobileTerminalPrompt = function (payload, program, entry, esc, file) {
+    Wrapper.prototype.evxMobileTerminalPrompt = function (payload, program, entry, options, esc, file) {
       var budget = entry.effective_limits || payload.effective.limits;
       var files = entry.files || entry;
-      var body = "<b>Start a temporary terminal?</b><br>" +
-        "Run <b>" + esc(program) + "</b> once for up to " + esc(budget.wall_seconds) +
-        " seconds. Leaving EpixNet stops the session. Files are temporary." +
-        "<p>The xite can read and send terminal text. Keep passwords and private keys out of this session.</p>" +
-        "The guest can read its signed files. Guest network access is blocked on this phone." +
+      var persistent = options && options.persistent_storage;
+      var session = this.evxSessionConsent(entry);
+      var body = "<section class='evx-review'><header><span class='evx-label'>EpixNet &nbsp; / &nbsp; EVX permissions</span>" +
+        "<h2 id='evx-review-title'>" + (persistent ? "Start a terminal with saved data?" : "Start a temporary terminal?") +
+        "</h2><bdi>" + esc(program) + "</bdi> &middot; <bdi>" + esc(payload.xite) + "</bdi></header>" +
+        "<p>Run once for up to " + esc(budget.wall_seconds) + " seconds. Leaving EpixNet stops the session.</p>";
+      if (persistent) {
+        var bytes = budget.storage_bytes;
+        var amount = bytes % 1048576 === 0 ? (bytes / 1048576) + " MiB" : bytes.toLocaleString("en-US") + " bytes";
+        body += "<p><b>Persistent storage</b><br>This program can read and replace its saved snapshot on this phone. Up to " +
+          esc(amount) + " can remain after the session ends." +
+          (session.scopes.length ? " The program can send saved data to approved destinations." : "") + "</p>";
+      } else {
+        body += "<p>Files are temporary. This session cannot access saved snapshots.</p>";
+      }
+      body += "<div class='evx-permissions'>" + this.evxSessionHtml(session, payload.host) +
+        (entry.capabilities.includes("program.read") ? "<p>The program can read its signed files.</p>" : "") + "</div>" +
         "<p>Only allow publishers you trust. The Wasm interpreter runs inside EpixNet. A flaw could expose your node or wallet.</p>" +
-        "<small>Publisher " + esc(payload.publisher) + " &middot; " + esc(payload.integrity) +
+        "<small>Publisher <bdi>" + esc(payload.publisher) + "</bdi> &middot; " + esc(payload.integrity) +
         "<br>" + esc(budget.memory_bytes / 1048576) + " MiB Wasm memory &middot; " +
         esc(budget.process_cpu_seconds) + " seconds of active execution</small>" +
-        "<details><summary>Signed files and limits</summary><small>Xite " + esc(payload.xite) +
-        "<br>Declaration " + esc(payload.declaration_digest) + "<br>" + file(files.entry);
+        "<details><summary>Signed files and limits</summary><small>Declaration " + esc(payload.declaration_digest) + "<br>" + file(files.entry);
       for (var dep of files.dependencies || []) body += "<br>" + file(dep);
       return body + "<br>Requested APIs " + entry.capabilities.map(esc).join(", ") +
         "<br>" + esc(budget.host_calls) + " host calls of up to " + esc(budget.host_call_seconds) +
-        " seconds each. Fuel limit " + esc(budget.fuel) + ".</small></details>";
+        " seconds each. Fuel limit " + esc(budget.fuel) + ".</small></details></section>";
     };
 
     // The consent text, built only from the inspect payload and escaped
@@ -3116,7 +3148,7 @@ if (window.getComputedStyle(document.body).transform) {
       if (resources) return this.evxTerminalPrompt(payload, program, resources, sessionOptions || {}, savedLimits, esc, file);
       if (once && payload.host && payload.host.mobile_interpreter === true &&
           this.evxSessionConsent(decl.programs[program])) {
-        return this.evxMobileTerminalPrompt(payload, program, decl.programs[program], esc, file);
+        return this.evxMobileTerminalPrompt(payload, program, decl.programs[program], sessionOptions, esc, file);
       }
       // Starting with saved permissions runs only the selected program.
       // New grants for multiple programs still disclose the full declaration.
@@ -3223,7 +3255,7 @@ if (window.getComputedStyle(document.body).transform) {
         }
         var interactive = this.evxSessionConsent(entry);
         if (interactive && payload.host && payload.host.mobile_interpreter === true) {
-          body += " &mdash; excluded from Enable." + this.evxSessionHtml(interactive, true);
+          body += " &mdash; excluded from Enable. Each terminal session requires Allow once.";
           continue;
         }
         body += " &mdash; entry " + file(entry.files && entry.files.entry ? entry.files.entry : entry.entry);

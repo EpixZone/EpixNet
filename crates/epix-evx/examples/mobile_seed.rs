@@ -82,6 +82,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 xite: xite.clone(),
                 declaration_digest: view.digest.clone(),
                 mode: GrantMode::Enable,
+                #[cfg(mobile_evx)]
+                allow_network: false,
+                #[cfg(mobile_evx)]
+                persistent_storage: false,
                 program: None,
                 limits: None,
                 label: None,

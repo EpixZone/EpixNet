@@ -77,11 +77,13 @@ a local xite list and links to community destinations in Discovery.
    works, just as a page's JavaScript does not change the browser. Nothing
    runs until the user reviews the publisher, permissions and limits and
    chooses **Allow once** or **Enable EVX for this xite**. Programs run in an
-   interpreter bundled in the app, with no JIT and no access to native APIs,
-   files or the network; on phones they cannot make network requests.
-   `linux.epix` is a temporary text terminal, similar to existing Linux shell
-   emulator apps. It runs only in the foreground and keeps nothing after it
-   stops. [WALKTHROUGH WITH A TEST XITE].
+   interpreter bundled in the app with no JIT or direct native API access.
+   Foreground text sessions such as `linux.epix` can ask the node for
+   network access to signed destinations. The approval dialog lists those
+   destinations, including any wildcard access, and the optional local
+   snapshot quota. Every launch requires approval. Leaving the app stops
+   the session. With persistent storage, the program can restore its saved
+   data on a later approved launch. [WALKTHROUGH WITH A TEST XITE].
 8. **Background.** If the user enables EVX for a xite with a schedule, its
    program can run after the user leaves the xite, through
    [BGProcessingTask on iOS / JobScheduler on Android], for at most [90 s on

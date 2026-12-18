@@ -11,7 +11,7 @@ const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,w
 
 // Use the shipped wrapper link and consent renderers in both routing modes.
 const wrapperSource = fs.readFileSync(path.resolve(__dirname,"../media/all.js"),"utf8");
-const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice","evxShown","evxGrantOutcome","evxTerminalTickets","actionEvxRequest"].map(name => {
+const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxMobileTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice","evxShown","evxGrantOutcome","evxTerminalTickets","actionEvxRequest"].map(name => {
   const start = wrapperSource.indexOf("Wrapper.prototype."+name+" = function");
   const end = wrapperSource.indexOf("\n    };",start);
   assert.ok(start>0 && end>start);
@@ -196,6 +196,36 @@ async function mobileTerminalChecks(page) {
   assert.match(await consent.innerText(), /Guest network access is blocked/);
   assert.match(await consent.innerText(), /Allow once/);
   assert.doesNotMatch(await consent.innerText(), /Wildcard network access/);
+
+  // A capable phone shows the same inspected scopes in the Console and
+  // the trusted per-launch dialog. Test wrapping on a narrow screen.
+  await page.setViewportSize({width:320,height:540});
+  const target = ("a".repeat(58)+".").repeat(4)+"example.org:443";
+  await page.evaluate(target=>{
+    const {data,wrapper,view} = fixture;
+    Object.assign(data.host,{mobile_interactive:true,terminal_options:true,terminal_resources:false});
+    const shell = data.declaration.programs.shell;
+    shell.capabilities.push("terminal.storage","network.udp");
+    shell.destinations["network.udp"] = [target];
+    view.show();
+    Wrapper.prototype.actionEvxRequest.call({
+      ...wrapper, event_xite_info:$.Deferred().resolve(), sendInner(msg){fixture.reply=msg;}
+    }, {cmd:"evxRequest",params:{program:"shell",terminal_options:{persistent_storage:true}},id:32});
+  },target);
+  const dialog = page.getByRole("dialog",{name:"Start a terminal with saved data?"});
+  await dialog.waitFor();
+  assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Deny");
+  for (const panel of [dialog,consent]) {
+    assert.match(await panel.innerText(),/Wildcard network access \(\*\) for HTTP and HTTPS/);
+    assert.doesNotMatch(await panel.innerText(),/Guest network access is blocked/);
+    assert.deepEqual(await panel.locator(".evx-session-target").allTextContents(),[target]);
+  }
+  assert.match(await dialog.innerText(),/read and replace its saved snapshot/);
+  assert.ok(await dialog.locator(".message").evaluate(n=>n.scrollTop===0 && n.scrollWidth<=n.clientWidth+1));
+  assert.deepEqual(await dialog.locator(".buttons a").allTextContents(),["Allow once","Deny"]);
+  await dialog.locator(".button-choice-deny").click();
+  await page.locator("dialog.evx-approval").waitFor({state:"detached"});
+  assert.equal(await page.evaluate(()=>fixture.reply.result.granted),false);
 
   // Only the ordinary sibling can be enabled and use the saved limits.
   await page.evaluate(limits=>{

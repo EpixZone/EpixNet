@@ -1,6 +1,6 @@
 //! Mobile guest paths are keys in a private per-xite snapshot. The interpreter
-//! has no native I/O. Writes commit together after a clean return and a final
-//! authority check, never from a callback.
+//! has no native I/O. Ordinary workspace writes commit together after a clean
+//! return. Foreground sessions use the separately authorized terminal broker.
 
 use crate::terminal::MobileOptions;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -30,18 +30,23 @@ pub(crate) struct Config {
 }
 
 impl Broker {
+    /// Keep revocation and committing an authorized snapshot mutually exclusive.
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, (Grant, Limits)> {
+        self.0.lock().unwrap()
+    }
+
     pub(crate) fn limits(&self) -> Limits {
-        self.0.lock().unwrap().1.clone()
+        self.lock().1.clone()
     }
     pub(crate) fn grant(&self) -> Grant {
-        self.0.lock().unwrap().0.clone()
+        self.lock().0.clone()
     }
     pub(crate) fn revoke(&self) {
-        self.0.lock().unwrap().0.enabled = false;
+        self.lock().0.enabled = false;
     }
     pub(crate) fn set_limits(&self, limits: Limits) -> Result<(), Denied> {
         limits.validate()?;
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.lock();
         // A fresh store must enforce a changed budget from the first instruction.
         if state.1 != limits {
             state.0.enabled = false;
@@ -273,7 +278,7 @@ impl Workspace {
     ) -> Result<(), Denied> {
         stage(dir, &self.files)?;
         // Keep revocation and the final rename ordered by the same lock.
-        let state = broker.0.lock().unwrap();
+        let state = broker.lock();
         if !authorized(&state.0) {
             let _ = dir.unlink(STAGING);
             return Err(authority_expired());
@@ -314,10 +319,10 @@ pub(crate) fn activate(
             .map_err(denied)?;
         let context = pending.grant_context(loader.grant());
         let expired = || interrupted() || terminal.as_ref().is_some_and(MobileOptions::cancelled);
-        let cancelled = || expired() || !broker.0.lock().unwrap().0.enabled;
+        let cancelled = || expired() || !broker.lock().0.enabled;
         let policy = |grant: &Grant| grant.enabled && context.matches(grant) && !expired();
         let limits = {
-            let state = broker.0.lock().unwrap();
+            let state = broker.lock();
             if !policy(&state.0) {
                 return Err(authority_expired());
             }
@@ -326,7 +331,7 @@ pub(crate) fn activate(
         let (prepared, mut workspace) =
             prepare_guest(&pending, terminal.as_ref(), &limits, &config.dir)?;
         let admitted = {
-            let state = broker.0.lock().unwrap();
+            let state = broker.lock();
             if !policy(&state.0) {
                 return Err(authority_expired());
             }
@@ -348,7 +353,7 @@ pub(crate) fn activate(
             engine: "mobile-wasmi-v1",
         });
         let mut result = prepared.run(cancelled, |request| {
-            if !policy(&broker.0.lock().unwrap().0) {
+            if !policy(&broker.lock().0) {
                 return Err(authority_expired());
             }
             if !context.capabilities.contains(&request.capability()) {
@@ -358,7 +363,7 @@ pub(crate) fn activate(
                 // A stop or lifecycle transition can occur during a UART wait.
                 // Never hold the grant lock while polling a session.
                 let reply = session.exchange(request, bound, &admitted, &limits)?;
-                if !policy(&broker.0.lock().unwrap().0) {
+                if !policy(&broker.lock().0) {
                     return Err(authority_expired());
                 }
                 return Ok(reply);
