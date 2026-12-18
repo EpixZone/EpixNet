@@ -19,6 +19,32 @@ for the dashboard inspection and completed BitTorrent boundary work.
   its community directory listing remains available. No policy violation has
   been established by this change.
 
+## 0. Added for v0.7.6 (2026-12-17)
+
+The September candidate (0.5.11) is superseded. See
+[Changes since 0.5.11](store-submission/changes-since-0.5.11.md) for details.
+
+- [x] Decide how EVX ships on iOS: ship it on both platforms, presented as xite
+  content like JavaScript in a page (decided 2026-12-17).
+- [ ] Write the EVX and background-job reviewer notes, and add an iOS build
+  switch that drops scheduled jobs, as a fallback if review objects.
+- [ ] Reassess the wallet now that it swaps on Osmosis with an IBC bridge
+  (Apple 3.1.5(iii), Play financial features). TechSonix takes no swap fee
+  (checked 2026-12-17 in the pinned wallet build).
+- [ ] Update the live privacy and terms pages (dated 2026-09-16) for EVX,
+  background sync and alerts, swaps, Android location and xite extensions.
+- [ ] Enable Wi-Fi Aware on the iOS App ID and App Store profile.
+- [ ] Prepare Play foreground service declarations and videos for
+  `connectedDevice` and `location`, or drop `location`.
+- [ ] Explain the iOS `processing` background mode in the reviewer notes.
+- [ ] Add the ECX post-quantum handshake and encrypted Xite messages to the
+  export compliance inventory.
+- [ ] Rebase and publish the Epix Sites moderation work, which is still
+  uncommitted in the local checkout.
+- [ ] Build a v0.7.6 or later candidate and run the
+  [new checks](store-submission/release-validation.md#added-for-v07x) along with
+  the existing ones.
+
 ## 1. Correct and validate the mobile packages
 
 - [x] Camera purpose text in the actual iOS target plist, bundled required-reason

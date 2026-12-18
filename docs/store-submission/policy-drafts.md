@@ -1,6 +1,14 @@
 # Public policy drafts
 
-The expanded website policy drafts are now in [TechSonix website PR #1](https://github.com/TechSonix/techsonix.com/pull/1). The legal publisher is **TechSonix, Inc.**, supplied by the owner. The proposed public URLs are `/epixnet/privacy/`, `/epixnet/terms/`, `/epixnet/support/`, `/epixnet/community/`, and `/epixnet/delete-data/` on `https://techsonix.com`. These pages are not yet deployed; contact routing and operational facts remain to be confirmed. The earlier drafting notes below are retained for traceability.
+The expanded website policy drafts are now in [TechSonix website PR #1](https://github.com/TechSonix/techsonix.com/pull/1). The legal publisher is **TechSonix, Inc.**, supplied by the owner. The proposed public URLs are `/epixnet/privacy/`, `/epixnet/terms/`, `/epixnet/support/`, `/epixnet/community/`, and `/epixnet/delete-data/` on `https://techsonix.com`. These pages were deployed in September and still return 200 on 2026-12-17. Contact routing and operational facts remain to be confirmed. The earlier drafting notes below are retained for traceability.
+
+**Update needed for v0.7.6.** The live privacy and terms pages say "Last updated
+September 16, 2026". The privacy page mentions Bluetooth and mesh but not:
+EVX programs and their grants, background sync and local alerts, wallet swaps
+and the Osmosis/IBC services they use, Android location on 12L and older for
+discovery, and xite extensions on Android. Add these (see the
+[privacy inventory](privacy-data-inventory.md)) and change the date before the
+store forms are filled in, so the forms and the page agree.
 
 **Not published or approved.** The operator must replace every bracketed field,
 confirm actual practices and publish separate accessible HTTPS pages. These
