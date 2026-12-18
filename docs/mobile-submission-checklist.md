@@ -31,18 +31,22 @@ The September candidate (0.5.11) is superseded. See
 - [ ] Reassess the wallet now that it swaps on Osmosis with an IBC bridge
   (Apple 3.1.5(iii), Play financial features). TechSonix takes no swap fee
   (checked 2026-12-17 in the pinned wallet build).
-- [ ] Update the live privacy and terms pages (dated 2026-09-16) for EVX,
-  background sync and alerts, swaps, Android location and xite extensions.
+- [x] Update the live privacy and terms pages for EVX, background sync and
+  alerts, swaps, Android location and xite extensions (deployed 2026-12-17).
 - [ ] Enable Wi-Fi Aware on the iOS App ID and App Store profile.
-- [ ] Prepare Play foreground service declarations and videos for
-  `connectedDevice` and `location`, or drop `location`.
+- [ ] Prepare the Play foreground service declaration and video for
+  `connectedDevice`. The `location` type was dropped (2026-12-18).
 - [ ] Explain the iOS `processing` background mode in the reviewer notes.
 - [ ] Add the ECX post-quantum handshake and encrypted Xite messages to the
   export compliance inventory.
 - [x] Epix Sites moderation work merged (EpixSites-Xite #16). Epix Sites is
   community-run; TechSonix has no role in it (decided 2026-12-17). See
   [Content responsibility](store-submission/content-responsibility.md).
-- [ ] Decide whether store builds keep community xites on the default homepage.
+- [x] Store builds set xites lite and show no xite tiles on the homepage
+  (decided 2026-12-17, extended to all tiles 2026-12-18).
+- [x] Set `ITSAppUsesNonExemptEncryption` to false (2026-12-18).
+- [ ] Support email: support@techsonix.com (owner creates it in Google
+  Workspace).
 - [ ] Build a v0.7.6 or later candidate and run the
   [new checks](store-submission/release-validation.md#added-for-v07x) along with
   the existing ones.

@@ -24,12 +24,3 @@ internal fun nearbyPermissionRequest(missing: Collection<String>, sdk: Int): Lis
     }
     return permissions.toList()
 }
-
-/** Keep legacy discovery's while-in-use grant active through the visible foreground service. */
-internal fun nearbyNeedsLocationService(wanted: Set<NearbyKind>, sdk: Int, hasFineLocation: Boolean): Boolean =
-    hasFineLocation && sdk >= 29 && wanted.any { kind ->
-        when (kind) {
-            NearbyKind.BLE -> sdk <= 30
-            NearbyKind.WIFI_AWARE -> sdk <= 32
-        }
-    }

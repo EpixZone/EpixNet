@@ -149,28 +149,21 @@ New permissions: `BLUETOOTH_SCAN` (`neverForLocation`), `BLUETOOTH_CONNECT`,
 `CHANGE_WIFI_STATE`, `CHANGE_NETWORK_STATE`, legacy `BLUETOOTH` and
 `BLUETOOTH_ADMIN` (max SDK 30), `ACCESS_FINE_LOCATION` and
 `ACCESS_COARSE_LOCATION` (max SDK 32), `FOREGROUND_SERVICE`,
-`FOREGROUND_SERVICE_CONNECTED_DEVICE`, `FOREGROUND_SERVICE_LOCATION`.
+`FOREGROUND_SERVICE_CONNECTED_DEVICE`.
 
-`NearbyMeshService` declares `foregroundServiceType="connectedDevice|location"`.
-In code it always starts with `connectedDevice` and adds `location` only when
-fine location is granted and needed (Bluetooth discovery or the hotspot on
-Android 12L and older). It does not start a location service without the
-permission.
+`NearbyMeshService` declares `foregroundServiceType="connectedDevice"` only.
+The `location` type and `FOREGROUND_SERVICE_LOCATION` were dropped
+(decided 2026-12-18). On Android 12L and older, discovery that needs location
+works while EpixNet is open and pauses while it is closed; the nearby panel
+says so. Android 13 and later are unchanged.
 
 Play requires a foreground service declaration on the App content page for
-each declared type: a description, the user impact if deferred, the use case
+the declared type: a description, the user impact if deferred, the use case
 and a video link.
 
 - `connectedDevice`: use case "Continuous Data Transfer to an External
   Device". The video must show pairing and connecting to another device inside
   the app, not system settings. Record two phones meshing.
-- `location`: none of the preset use cases (location sharing, navigation,
-  geofencing) fits mesh discovery. It would need a manually entered use case,
-  and location is reviewed closely. Consider whether the `location` type can be
-  dropped, for example by limiting background mesh to Android 13 and later,
-  where the `neverForLocation` permissions apply. If it stays, prepare the
-  manual explanation and a video showing discovery on an Android 12 device.
-
 Data safety: location permission is requested only on Android 12L and older,
 used for Bluetooth and Wi-Fi discovery, and not collected or sent. Check the
 form's definitions before answering "not collected".

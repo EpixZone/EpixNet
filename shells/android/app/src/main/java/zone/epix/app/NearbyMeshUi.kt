@@ -51,7 +51,7 @@ internal class NearbyMeshUi(
         content.addView(label("Connect directly to nearby EpixNet devices without internet. Your device can relay mesh traffic while connected."))
         if (Build.VERSION.SDK_INT in 29..32) {
             val discovery = if (Build.VERSION.SDK_INT <= 30) "nearby discovery and hotspots" else "Wi-Fi Aware and hotspots"
-            content.addView(label("Android requires location permission for $discovery on this version. Nearby mesh does not read your position."))
+            content.addView(label("Android requires location permission for $discovery on this version. Nearby mesh does not read your position. On this version, finding new devices pauses while EpixNet is closed."))
         }
         summary = label("").apply {
             setPadding(0, dp(16), 0, dp(12))
