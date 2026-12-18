@@ -2343,8 +2343,13 @@ async fn directory_present(state: &Arc<AppState>, directory: &str) -> bool {
 /// NoNewSites lock or an offline node just keeps waiting. This gates bundle
 /// publishing and key lookups only: the pool, the outbox and the indexer do
 /// not wait for it.
+///
+/// A node with no linked identity has no bundle to publish and nothing to
+/// send, so it does not add the directory until an identity is linked. A
+/// fresh install does not download the xID xite on its own.
 async fn ensure_directory(state: Arc<AppState>, ms: Arc<ChannelState>) {
     let directory = ms.directory.clone();
+    wait_for_identity(&state, &directory).await;
     let mut attempt = 0u32;
     while !directory_present(&state, &directory).await {
         if state.has_on_demand().await {
@@ -2368,6 +2373,29 @@ async fn ensure_directory(state: Arc<AppState>, ms: Arc<ChannelState>) {
     ms.directory_ready.store(true, std::sync::atomic::Ordering::Release);
     // A stored permit: the setup worker picks it up even if it was mid-pass.
     ms.directory_ready_notify.notify_one();
+}
+
+/// Return once the directory is already on the node or an identity is
+/// linked. Wakes on identity events, with a periodic check in case one is
+/// missed.
+async fn wait_for_identity(state: &Arc<AppState>, directory: &str) {
+    let mut events = state.subscribe_identity_events();
+    while !directory_needed(state, directory).await {
+        tokio::select! {
+            event = events.recv() => {
+                if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+        }
+    }
+}
+
+/// Whether the node should add the directory now: it is already there, or
+/// the node holds an identity that needs it.
+async fn directory_needed(state: &Arc<AppState>, directory: &str) -> bool {
+    state.has_xite(directory).await || !state.identities().await.is_empty()
 }
 
 /// Wait until the channel xite is on the node and its root declares the
@@ -5005,6 +5033,33 @@ mod multi_device_tests {
         );
         restarted_channel.db.ack_outbound(legacy_id).unwrap();
         assert!(!restarted_channel.db.outbound_pending(legacy_id).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod directory_wait_tests {
+    use epix_ui::state::AppState;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_fresh_node_adds_the_directory_only_after_an_identity_is_linked() {
+        let state = AppState::new("test");
+        let directory = super::DIRECTORY_XITE;
+        assert!(!super::directory_needed(&state, directory).await);
+
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { super::wait_for_identity(&state, directory).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "no identity: the directory is not added");
+
+        state.test_support_link_identity("alice").await;
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("linking an identity wakes the wait")
+            .unwrap();
+        assert!(super::directory_needed(&state, directory).await);
     }
 }
 
