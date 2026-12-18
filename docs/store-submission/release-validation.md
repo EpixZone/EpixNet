@@ -173,9 +173,7 @@ None of these have been run on a signed build.
 - EVX: grant, **Run once**, enable, pause, resume and revoke on both
   platforms; a scheduled job running after the app is closed; the
   `linux.epix` terminal starting, stopping on background and leaving nothing
-  behind; network requests from a guest refused on mobile. Build the iOS
-  fallback with scheduled jobs switched off and check that it works and
-  that a package check proves they are absent, like the BitTorrent one.
+  behind; network requests from a guest refused on mobile.
 - Background sync and alerts: sync off by default, a chosen interval running,
   Epix Mail alert with notifications allowed and denied.
 - Nearby mesh: two phones over Bluetooth, Wi-Fi Aware on iOS where supported,

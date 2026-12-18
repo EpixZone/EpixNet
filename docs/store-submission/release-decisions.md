@@ -11,8 +11,8 @@ guideline quotes are in [Changes since 0.5.11](changes-since-0.5.11.md).
 
 - **EVX on iOS. Decided 2026-12-17:** ship it on iOS and Android, presented as
   xite content that runs like JavaScript in a page, without changing what the
-  app does. Explain background jobs carefully in the review notes. Keep a build
-  switch ready that drops scheduled jobs on iOS if review objects. Android keeps
+  app does. Explain background jobs in the review notes. Build a switch that drops
+  scheduled jobs on iOS only if review objects. Android keeps
   EVX under Google's interpreter exception.
 - **Wallet swaps.** The pinned wallet swaps on Osmosis with an IBC bridge back
   to EPIX. Decide how Apple 3.1.5(iii) ("approved exchange", licensing per

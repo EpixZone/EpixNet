@@ -45,7 +45,8 @@ the store rules and lists the new work.
 1. **EVX ships on iOS and Android**, presented as xite content that runs like
    JavaScript in a page (decided 2026-12-17). Write the reviewer notes from
    [the plan](changes-since-0.5.11.md#plan-ship-it-as-xite-content-like-javascript-in-a-page)
-   and prepare the fallback switch for scheduled jobs on iOS before submitting.
+   Background work is normal app behavior and needs a clear explanation, not
+   a workaround. Build the fallback switch only if review objects.
 2. **Redo the wallet assessment for swaps.** The pinned wallet now swaps on
    Osmosis through the IBC bridge. Check Apple 3.1.5(iii) for the release
    countries and list swaps in Play's financial features declaration.
