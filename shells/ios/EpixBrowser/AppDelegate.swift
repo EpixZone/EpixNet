@@ -642,6 +642,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             (try? Data(contentsOf: url))
             .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
         obj["tor_clearnet"] = torClearnet
+        // iOS ships only through the App Store (and TestFlight), so Release
+        // builds turn on xites lite: the dashboard leaves community xites out
+        // of its featured tiles.
+        #if DEBUG
+        obj["xites_lite"] = false
+        #else
+        obj["xites_lite"] = true
+        #endif
         if let data = try? JSONSerialization.data(withJSONObject: obj) {
             try? data.write(to: url, options: .atomic)
         }

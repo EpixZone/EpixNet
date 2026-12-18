@@ -20707,6 +20707,7 @@ impl AppState {
             // when `bittorrent` is true.
             "bt_swarm": bt_swarm,
             "epix_browser": epix_browser,
+            "xites_lite": self.xites_lite().await,
             "browser_tor_clearnet": browser_tor_clearnet,
             // Read-only gateway mode: the dashboard hides node-lifecycle
             // controls (shut down, restart) since the backend refuses them here.
@@ -20837,6 +20838,21 @@ impl AppState {
                 (true, tor_clearnet)
             }
             Err(_) => (false, true),
+        }
+    }
+
+    /// Whether the native host asks for "xites lite": a homepage that leaves
+    /// community xites out of its featured tiles. The app-store builds of the
+    /// mobile shells set it, and write `xites_lite` into `browser-settings.json`
+    /// on every start. Missing file or key means off.
+    pub async fn xites_lite(&self) -> bool {
+        let Some(root) = &self.data_root else { return false };
+        match tokio::fs::read(root.join("browser-settings.json")).await {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("xites_lite").and_then(|b| b.as_bool()))
+                .unwrap_or(false),
+            Err(_) => false,
         }
     }
 
@@ -38379,6 +38395,28 @@ mod tests {
         // File present without the key: default on (opt-out).
         std::fs::write(&path, br#"{"clearnet_allow": {}}"#).unwrap();
         assert_eq!(state.browser_settings().await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn xites_lite_reads_browser_settings() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let path = dir.path().join("browser-settings.json");
+
+        // No file, or a desktop host that never writes the key: off.
+        assert!(!state.xites_lite().await);
+        std::fs::write(&path, br#"{"tor_clearnet": true}"#).unwrap();
+        assert!(!state.xites_lite().await);
+
+        std::fs::write(&path, br#"{"tor_clearnet": true, "xites_lite": true}"#).unwrap();
+        assert!(state.xites_lite().await);
+        assert_eq!(state.server_info().await["xites_lite"], json!(true));
+
+        // A non-boolean or corrupt value is treated as off.
+        std::fs::write(&path, br#"{"xites_lite": "yes"}"#).unwrap();
+        assert!(!state.xites_lite().await);
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(!state.xites_lite().await);
     }
 
     #[tokio::test]

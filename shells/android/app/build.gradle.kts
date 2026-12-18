@@ -38,6 +38,11 @@ val epixVersionCode = System.getenv("EPIX_VERSION_CODE")?.let { value ->
     (n.getOrElse(0) { 0 }) * 1_000_000 + (n.getOrElse(1) { 0 }) * 1_000 + (n.getOrElse(2) { 0 })
 }
 
+// EPIX_XITES_LITE=1 turns on "xites lite": the app reports serverInfo.xites_lite
+// and the dashboard leaves community xites out of its featured tiles. Play
+// Store bundles require it. Direct-download APKs leave it unset and keep them.
+val epixXitesLite = System.getenv("EPIX_XITES_LITE") == "1"
+
 // Play uploads must never silently use an unsigned bundle or a debug key.
 val validatePlaySigning by tasks.registering {
     doLast {
@@ -48,6 +53,9 @@ val validatePlaySigning by tasks.registering {
         }
         if (epixVersionCode !in 1..2_100_000_000) {
             throw GradleException("Set a valid, increasing EPIX_VERSION_CODE for the Play upload")
+        }
+        if (!epixXitesLite) {
+            throw GradleException("Set EPIX_XITES_LITE=1 for the Play bundle; see RELEASE-SIGNING.md")
         }
     }
 }
@@ -70,6 +78,7 @@ android {
         targetSdk = 36
         versionCode = epixVersionCode
         versionName = epixVersion
+        buildConfigField("boolean", "EPIX_XITES_LITE", epixXitesLite.toString())
         // The Rust core is prebuilt per-ABI into src/main/jniLibs by cargo-ndk.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
