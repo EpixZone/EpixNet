@@ -300,14 +300,13 @@ impl Prepared {
                         let start = Instant::now();
                         let mut empty_poll = false;
                         let mut timed_broker = |request| {
-                            let waiting = matches!(&request, Request::TerminalIo { output, wait_ms }
-                                if output.is_empty() && *wait_ms > 0);
-                            let before = Instant::now();
-                            let result = broker(request);
-                            host_time += before.elapsed();
-                            empty_poll = waiting
-                                && matches!(&result, Ok(Response::Terminal { ok: true, input }) if input.is_empty());
-                            result
+                            pacer.exchange(
+                                request,
+                                &mut broker,
+                                self.started,
+                                &mut host_time,
+                                &mut empty_poll,
+                            )
                         };
                         let len = dispatch(
                             &mut self.store,
@@ -330,7 +329,11 @@ impl Prepared {
                                 elapsed,
                                 elapsed.saturating_sub(host_time),
                                 used,
-                                &mut idle,
+                                &mut |delay| {
+                                    let left =
+                                        self.deadline.saturating_duration_since(Instant::now());
+                                    idle(delay.min(left));
+                                },
                             );
                             self.check(host_time, &cancelled)?;
                         }

@@ -1,7 +1,7 @@
 //! Pace *resumption* after an empty input poll. A program can spend a
 //! surprising amount of fuel and interpreter time between two idle reads.
 //! Neither the signed limits nor the guest's requested I/O timeout changes.
-use evx_api::Limits;
+use evx_api::{Denied, Limits, Request, Response};
 use std::time::{Duration, Instant};
 
 // Bound the impact of one expensive poll. Real input interrupts this delay.
@@ -11,6 +11,7 @@ const MAX_PAUSE: Duration = Duration::from_secs(2);
 pub(super) struct Pacer {
     last: Option<Sample>,
     interval: f64,
+    quiet_after: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -21,6 +22,34 @@ struct Sample {
 }
 
 impl Pacer {
+    pub(super) fn exchange(
+        &mut self,
+        request: Request,
+        broker: &mut impl FnMut(Request) -> Result<Response, Denied>,
+        started: Instant,
+        host_time: &mut Duration,
+        empty_poll: &mut bool,
+    ) -> Result<Response, Denied> {
+        let waiting = matches!(&request, Request::TerminalIo { output, wait_ms }
+            if output.is_empty() && *wait_ms > 0);
+        let wrote = matches!(&request, Request::TerminalIo { output, .. } if !output.is_empty());
+        let before = Instant::now();
+        let response = broker(request);
+        *host_time += before.elapsed();
+        if let Ok(Response::Terminal { ok: true, input }) = &response {
+            if wrote || !input.is_empty() {
+                // Don't charge the work of a user command to the next idle
+                // poll. Timed follow-up work should also run promptly.
+                self.last = None;
+                self.interval = 0.0;
+                self.quiet_after = started.elapsed() + Duration::from_secs(2);
+            } else {
+                *empty_poll = waiting && started.elapsed() >= self.quiet_after;
+            }
+        }
+        response
+    }
+
     pub(super) fn pause(
         &mut self,
         limits: &Limits,
@@ -77,8 +106,50 @@ impl Pacer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Pacer, Sample, MAX_PAUSE};
+    use super::{Duration, Instant, Pacer, Request, Response, Sample, MAX_PAUSE};
     use crate::TERMINAL_CEILING;
+
+    #[test]
+    fn terminal_activity_resets_the_rate_and_gives_follow_up_work_time() {
+        for (output, input) in [("41", ""), ("", "42")] {
+            let mut pacer = Pacer {
+                last: Some(Sample {
+                    elapsed: Duration::ZERO,
+                    active: Duration::ZERO,
+                    fuel: 0,
+                }),
+                interval: 1.0,
+                ..Pacer::default()
+            };
+            let mut host_time = Duration::ZERO;
+            let mut exchange = |output: &str, input: &str, started| {
+                let mut empty = false;
+                pacer
+                    .exchange(
+                        Request::TerminalIo {
+                            output: output.into(),
+                            wait_ms: 100,
+                        },
+                        &mut |_| {
+                            Ok(Response::Terminal {
+                                ok: true,
+                                input: input.into(),
+                            })
+                        },
+                        started,
+                        &mut host_time,
+                        &mut empty,
+                    )
+                    .unwrap();
+                empty
+            };
+            assert!(!exchange(output, input, Instant::now()));
+            assert!(!exchange("", "", Instant::now()));
+            assert!(exchange("", "", Instant::now() - Duration::from_secs(3)));
+            assert!(pacer.last.is_none());
+            assert!(pacer.interval.abs() < f64::EPSILON);
+        }
+    }
 
     #[test]
     fn periodic_work_fits_a_full_wall_budget_on_fast_and_slow_interpreters() {

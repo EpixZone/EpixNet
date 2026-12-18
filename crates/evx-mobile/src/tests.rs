@@ -449,7 +449,19 @@ fn scheduling_honors_cancellation_and_preserves_fuel_and_call_accounting() {
         Some(HostCancellation::AuthorityChanged)
     );
     assert_eq!(result.broker_calls, 2);
-    let paced = guest().run_with_idle(|| false, poll, |_| std::thread::yield_now());
+    let remaining = Duration::from_millis(500);
+    let mut pauses = 0;
+    let paced = guest()
+        .with_deadline(Instant::now() + remaining)
+        .run_with_idle(
+            || false,
+            poll,
+            |delay| {
+                assert!(delay <= remaining);
+                pauses += 1;
+            },
+        );
+    assert_eq!(pauses, 1);
     assert_eq!(paced.status, Status::Ok);
     assert_eq!(paced.fuel_used, baseline.fuel_used);
     assert_eq!(paced.broker_calls, baseline.broker_calls);
