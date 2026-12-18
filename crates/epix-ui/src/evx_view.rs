@@ -3,7 +3,7 @@
 //!
 //! The panel shows what a xite's signed `evx` declaration asks for next to
 //! what this node has decided about it: whether the root `content.json` is
-//! signed by the xite owner, whether the core files are complete, the
+//! signed by an authorized publisher, whether the core files are complete, the
 //! declaration digest a grant is bound to, every program with its entry and
 //! dependencies pinned to the manifest's sizes and hashes, the requested
 //! capabilities, limits, jobs and schedules, every requirement this host
@@ -57,6 +57,8 @@ pub(crate) struct XiteFacts<'a> {
     /// The bech32 address the xite is served under; the root's signature is
     /// verified against it.
     pub address: &'a str,
+    /// A delegated release must match the currently accepted root.
+    pub active: Option<&'a Value>,
     /// `AppState::xite_core_complete(address)`: every declared file is on disk.
     pub complete: bool,
     /// `AppState::evx_grant_summary(address)`: the stored grant, if any. The
@@ -108,13 +110,13 @@ pub(crate) fn render(raw: &[u8], facts: &XiteFacts<'_>) -> Option<String> {
     };
     let signed = strict
         .as_ref()
-        .is_some_and(|content| epix_content::verify_signer(content, facts.address));
+        .is_some_and(|content| epix_content::signers::verifies_publisher(facts.address, content, facts.active));
 
     let integrity = match (&strict, &parsed, signed, facts.complete) {
         (None, Err(error), _, _) => Status::bad(format!("unverifiable: {error}")),
         (None, Ok(_), _, _) => Status::bad("unverifiable: content.json could not be re-decoded"),
         (Some(_), _, false, _) => {
-            Status::bad("unsigned: content.json does not carry a valid signature from the xite owner")
+            Status::bad("unsigned: content.json does not carry a valid signature from the owner or a delegated address")
         }
         (Some(_), _, true, false) => Status::bad("incomplete: a declared file is missing on this node"),
         (Some(_), _, true, true) => Status::ok("verified"),

@@ -43,8 +43,8 @@ const WASM_MAGIC: &[u8] = b"\0asm\x01\0\0\0";
 ///
 /// The envelope path trusts a raw Ed25519 key and verifies every envelope
 /// against it inside [`ActivationLoader::verify`]. The content path trusts
-/// the xite's root address: the owner's secp256k1 signature on `content.json`
-/// is checked by the node (`epix_content::verify_signer`) before
+/// the xite's root address: the node verifies the owner's signature or
+/// the current owner-authorized delegation on `content.json` before
 /// [`ActivationLoader::verify_content`] is called, so the loader holds no key
 /// for it and only records which address the caller vouched for. The enum is
 /// closed on purpose: each activation path refuses a grant of the other kind
@@ -115,8 +115,8 @@ impl XiteGrant {
         })
     }
 
-    /// Build an enabled generation-1 grant for content signed by the owner
-    /// of `publisher`, an `epix1…` root address. `xite` is the xite's own
+    /// Build an enabled generation-1 grant for content authorized by
+    /// `publisher`, an `epix1…` root address. `xite` is the xite's own
     /// address in the real deployment, but only its identifier grammar is
     /// checked so fixtures can name it freely; `publisher` must be a
     /// well-formed address because it is what the node's signature check

@@ -1,8 +1,8 @@
 //! Content-based activation: the real authority chain.
 //!
-//! A xite's root `content.json` is signed by its owner's secp256k1 key and
+//! A xite's root `content.json` is signed by its owner or delegate and
 //! carries, in `files`, the size and truncated SHA-512 of every required
-//! file, and in `evx`, the programs the owner asks to run. The node verifies
+//! file, and in `evx`, the programs the xite asks to run. The node verifies
 //! that signature, parses and binds the declaration (`evx-declaration`), and
 //! hands this module the decoded document, one [`BoundProgram`] and a reader
 //! for the xite's stored files. [`ActivationLoader::verify_content`] then
@@ -15,11 +15,11 @@
 //!
 //! The loader never verifies the content signature. It cannot: the trusted
 //! input for a root-address grant is the address the node already checked
-//! `content.json` against (`epix_content::verify_signer`), and repeating that
+//! `content.json` against (`epix_content::signers::verifies_publisher`), and repeating that
 //! check here would only pretend the loader can decide who signed. So
 //! `verify_content` requires the caller to have established that `content`
-//! is the root `content.json` signed by the owner of the grant's root
-//! address, and it re-checks what *it* can check: the document names the
+//! is the authorized root `content.json` for the grant's root address.
+//! It re-checks what *it* can check: the document names the
 //! granted xite and that root address, the bound closure is exactly what the
 //! signed manifest pins, every captured byte matches, and the program's
 //! request lies within the grant. Tests pass unsigned documents on purpose
@@ -31,7 +31,7 @@
 //! profile the activation runs with are read from
 //! `content["evx"]["programs"][program]` here, not taken from a caller
 //! argument, so the authority an activation holds is always the one the
-//! owner signed and a host cannot be handed a wider set by mistake. The
+//! publisher signed and a host cannot be handed a wider set by mistake. The
 //! declaration parser has already accepted the section once; the decoding
 //! here is strict in the same way and refuses anything it does not expect.
 
@@ -95,10 +95,10 @@ impl ActivationLoader {
     /// Phase one of a content activation.
     ///
     /// `content` must already be verified by the caller as the root
-    /// `content.json` signed by the owner of the grant's root address
-    /// (`epix_content::verify_signer(content, address)` is true, where
-    /// `address` is the [`PublisherAuthority::RootAddress`] in the grant);
-    /// this function does not check the signature, only that the document
+    /// `content.json` signed by the owner or a delegate authorized by the
+    /// grant's [`PublisherAuthority::RootAddress`]. The caller must check
+    /// the current delegation against the active root before admission.
+    /// This function does not check the signature, only that the document
     /// names that address. It captures the entry and dependencies through
     /// `read`, checks each against the size and truncated SHA-512 the
     /// manifest signed, and yields the same [`PendingActivation`] the
@@ -106,7 +106,7 @@ impl ActivationLoader {
     ///
     /// The activation's version is `content["modified"]` in whole
     /// milliseconds; its manifest digest is the SHA-256 of
-    /// `epix_content::signed_data(content)`, the exact bytes the owner
+    /// `epix_content::signed_data(content)`, the exact bytes the publisher
     /// signed; its declaration digest is the SHA-256 of the canonical `evx`
     /// object, as `evx_declaration::declaration_digest` computes it.
     ///

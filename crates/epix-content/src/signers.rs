@@ -42,9 +42,10 @@ fn authorization(owner: &str, list: &[String]) -> String {
     format!("1:{}", addresses.join(","))
 }
 
-fn statement(owner: &str, revision: u64, list: &[String]) -> String {
+fn statement(owner: &str, revision: u64, list: &[String], publish: bool) -> String {
+    let scope = if publish { "\0publish" } else { "" };
     format!(
-        "{DOMAIN}\0{owner}\0{revision}\0{}",
+        "{DOMAIN}\0{owner}\0{revision}\0{}{scope}",
         authorization(owner, list)
     )
 }
@@ -52,9 +53,12 @@ fn statement(owner: &str, revision: u64, list: &[String]) -> String {
 /// The list proofs and the regular root signature are checked independently.
 /// A node that has never seen a newer policy cannot know a key was revoked.
 pub fn revision(owner: &str, root: &Value) -> Result<u64, String> {
-    if root.get(POLICY).is_some() && root.get("evx").is_some() && !crate::verify_signer(root, owner)
+    if root.get(POLICY).is_some()
+        && root[POLICY]["publish"] != true
+        && root.get("evx").is_some()
+        && !crate::verify_signer(root, owner)
     {
-        return Err("An EVX root requires the owner's signature".into());
+        return Err("This delegation does not authorize EVX publishing".into());
     }
     policy_revision(owner, root)
 }
@@ -71,10 +75,34 @@ fn policy_revision(owner: &str, root: &Value) -> Result<u64, String> {
         .as_str()
         .ok_or("Missing signer policy signature")?;
     let list = delegates(owner, root)?;
-    if !epix_crypt::verify(&statement(owner, serial, &list), owner, signature) {
+    let publish = policy["publish"] == true;
+    if !epix_crypt::verify(&statement(owner, serial, &list, publish), owner, signature) {
         return Err("Invalid signer policy signature".into());
     }
     Ok(serial)
+}
+
+/// Check the authorization of an EVX publisher. A delegated release must be
+/// the exact root admitted by this node. A detached or previously revoked
+/// manifest on disk cannot stand in for the current publication.
+pub fn verifies_publisher(owner: &str, root: &Value, active: Option<&Value>) -> bool {
+    if root["address"] != owner {
+        return false;
+    }
+    if crate::verify_signer(root, owner) {
+        return true;
+    }
+    if active != Some(root) || root[POLICY]["publish"] != true || revision(owner, root).is_err() {
+        return false;
+    }
+    let Ok(list) = delegates(owner, root) else {
+        return false;
+    };
+    let Some(proof) = root["signers_sign"].as_str() else {
+        return false;
+    };
+    epix_crypt::verify(&authorization(owner, &list), owner, proof)
+        && list.iter().any(|signer| crate::verify_signer(root, signer))
 }
 
 /// Compare to the last accepted policy at staging and again at commit time.
@@ -83,14 +111,22 @@ pub fn check_transition(owner: &str, old: &Value, new: &Value) -> Result<(), Str
     if old.get(POLICY).is_none() {
         return Ok(());
     }
-    if old.get("evx").is_some() && new.get("evx").is_none() && !crate::verify_signer(new, owner) {
+    if old[POLICY]["publish"] != true
+        && old.get("evx").is_some()
+        && new.get("evx").is_none()
+        && !crate::verify_signer(new, owner)
+    {
         return Err("Only the owner may remove the EVX declaration".into());
     }
     // A local owner can be re-signing edits to content.json. The previous
     // policy proof remains valid independently of other edited fields.
     let previous = policy_revision(owner, old)?;
     let next = revision(owner, new)?;
-    if next < previous || (next == previous && old.get("signers") != new.get("signers")) {
+    if next < previous
+        || (next == previous
+            && (old.get("signers") != new.get("signers")
+                || old[POLICY]["publish"] != new[POLICY]["publish"]))
+    {
         return Err("Refusing a stale or conflicting signer policy".into());
     }
     Ok(())
@@ -107,6 +143,11 @@ pub fn change(root: &mut Value, key: &str, add: bool, signer: &str) -> Result<()
         return Err("Enter a lowercase epix1 address other than the owner".into());
     }
     let mut list = delegates(&owner, root)?;
+    // Never silently expand older signing rights to include executable updates.
+    let publish = root[POLICY]["publish"] == true || list.is_empty();
+    if add && !publish {
+        return Err("Remove existing legacy signers before delegating publishing access".into());
+    }
     match (add, list.iter().position(|entry| entry == signer)) {
         (true, Some(_)) => return Err("That address is already a signer".into()),
         (false, None) => return Err("That address is not a signer".into()),
@@ -118,10 +159,13 @@ pub fn change(root: &mut Value, key: &str, add: bool, signer: &str) -> Result<()
     let serial = revision(&owner, root)?
         .checked_add(1)
         .ok_or("Signer revision exhausted")?;
-    let signature = epix_crypt::sign(&statement(&owner, serial, &list), key)?;
+    let signature = epix_crypt::sign(&statement(&owner, serial, &list, publish), key)?;
     root["signers_sign"] = json!(epix_crypt::sign(&authorization(&owner, &list), key)?);
     root["signers"] = json!(list);
     root[POLICY] = json!({"revision": serial, "signature": signature});
+    if publish {
+        root[POLICY]["publish"] = json!(true);
+    }
     Ok(())
 }
 
@@ -144,6 +188,31 @@ mod tests {
         fn size_limit_bytes(&self) -> i64 {
             i64::MAX
         }
+    }
+
+    #[test]
+    fn evx_publishing_requires_an_explicit_current_delegation() {
+        let key = epix_crypt::new_private_key();
+        let owner = epix_crypt::privatekey_to_address(&key).unwrap();
+        let developer = epix_crypt::new_private_key();
+        let dev = epix_crypt::privatekey_to_address(&developer).unwrap();
+        let mut root = json!({"address":owner,"modified":1,"files":{},"evx":{}});
+        change(&mut root, &key, true, &dev).unwrap();
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(verifies_publisher(&owner, &root, Some(&root)));
+        assert!(!verifies_publisher(&owner, &root, None));
+        assert!(!verifies_publisher(&dev, &root, Some(&root)));
+
+        // An old permission to submit edits never suffices to run code.
+        let list = std::slice::from_ref(&dev);
+        let proof = epix_crypt::sign(&statement(&owner, 1, list, false), &key).unwrap();
+        root[POLICY] = json!({"revision":1,"signature":proof});
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(!verifies_publisher(&owner, &root, Some(&root)));
+        root[POLICY]["publish"] = json!(true);
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(!verifies_publisher(&owner, &root, Some(&root)));
+        assert!(revision(&owner, &root).is_err());
     }
 
     #[test]

@@ -1691,6 +1691,46 @@ mod execution {
     }
 
     #[tokio::test]
+    async fn delegated_release_uses_the_existing_grant_and_revocation_blocks_replay() {
+        let f = Fixture::new(Options::default()).await;
+        f.chrome("evxGrant", f.enable_params().await).await.unwrap();
+        let key = epix_crypt::new_seed();
+        let delegate = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut root = f.xite.content.clone();
+        epix_content::signers::change(&mut root, &f.xite.key, true, &delegate).unwrap();
+        let wasm = evx_runtime::text_to_binary(&CALC.replace("i32.const 23", "i32.const 24")).unwrap();
+        let storage = XiteStorage::new(f.served_root());
+        storage.write(ENTRY_PATH, &wasm).unwrap();
+        root["files"][ENTRY_PATH] = json!({"size": wasm.len(), "sha512": XiteStorage::hash_bytes(&wasm)});
+        root["modified"] = json!(MODIFIED + 1.0);
+        epix_content::sign_domain(&mut root, &key, &f.address).unwrap();
+        assert!(!epix_content::verify_signer(&root, &f.address));
+        let signed = epix_content::dumps_content(&root);
+        storage.write("content.json", signed.as_bytes()).unwrap();
+        f.state.update_content(&f.address, Some(root.clone())).await;
+        let status = f.chrome("evxInspect", json!({})).await.unwrap();
+        assert_eq!(status["integrity"], "verified");
+        assert_eq!(status["content_sha256"], evx_activation::digest(signed.as_bytes()));
+
+        let outcome = f.chrome("evxRunOnce", json!({"program": PROGRAM})).await.unwrap();
+        assert_eq!(outcome["value"], 43, "{outcome}");
+        assert_eq!(outcome["activation"]["publisher"], f.address);
+        assert_eq!(outcome["activation"]["grant_generation"], 1);
+
+        epix_content::signers::change(&mut root, &f.xite.key, false, &delegate).unwrap();
+        root["modified"] = json!(MODIFIED + 2.0);
+        epix_content::sign_domain(&mut root, &f.xite.key, &f.address).unwrap();
+        storage.write("content.json", epix_content::dumps_content(&root).as_bytes()).unwrap();
+        f.state.update_content(&f.address, Some(root)).await;
+        storage.write("content.json", signed.as_bytes()).unwrap();
+        let status = f.chrome("evxInspect", json!({})).await.unwrap();
+        assert_eq!(status["integrity"], "unsigned");
+        assert!(status.get("content_sha256").is_none());
+        f.refused("evxRunOnce", json!({"program": PROGRAM}), "unsigned").await;
+        assert_eq!(f.service.durable().runs(&f.address).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn run_once_executes_the_baseline_program_through_the_real_worker() {
         let f = Fixture::new(Options::default()).await;
         assert!(f.service.execution().is_ok());

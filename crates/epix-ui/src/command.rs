@@ -298,8 +298,8 @@ pub struct WsSession {
     /// only the wrapper page receives. Only on such a socket do elevated ids
     /// (>= [`WRAPPER_ID_BASE`]) carry the chrome's authority.
     pub wrapper: bool,
-    /// The latest detached signer prompt belongs to this wrapper socket.
-    signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::Prompt>>,
+    /// The latest wallet signing prompt belongs to this wrapper socket.
+    signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
@@ -919,8 +919,6 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(XiteSigner("siteSignerAddress")),
         Arc::new(XiteSigner("siteSignerPrepare")),
         Arc::new(XiteSigner("siteSignerComplete")),
-        Arc::new(XiteSigner("siteSignerReview")),
-        Arc::new(XiteSigner("siteSignerApprove")),
         Arc::new(RecordSign),
         // Chain: Vrf randomness + XidResolver.
         Arc::new(VrfGetBeacon),

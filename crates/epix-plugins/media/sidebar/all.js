@@ -731,16 +731,6 @@ window.initScrollable = function (chrome) {
       this.get("signer-local-sign").onclick = () => this.sign("local", true);
       this.get("signer-wallet-sign").onclick = () => this.sign("wallet", true);
       this.get("signer-wallet-connect").onclick = () => this.connectWallet();
-      this.get("signer-review").onclick = () => this.review();
-      this.get("signer-copy").onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(this.get("signer-proof").value);
-          this.status("Signed proposal copied.");
-        } catch {
-          this.get("signer-proof").select();
-          this.status("Copy the selected proposal manually.", true);
-        }
-      };
       this.get("signers-publish").onclick = () => this.run(() => {
         this.checkContext();
         if (this.state?.revision !== this.lastSigned) throw new Error(this.t("Refresh before publishing."));
@@ -817,7 +807,7 @@ window.initScrollable = function (chrome) {
         this.get("signers-content").hidden = true;
         this.get("signers-publish").hidden = true;
         this.state = null;
-        this.status("Checking xite signers…");
+        this.status("Checking delegated addresses…");
         this.render(await this.request("siteSignerList", {}));
         this.status("");
       });
@@ -836,69 +826,51 @@ window.initScrollable = function (chrome) {
       const manage = supported && state.can_manage;
       const list = this.get("signers-list");
       list.replaceChildren();
-      for (const address of [state.owner, ...state.signers]) {
-        const owner = address === state.owner;
-        const row = document.createElement("div"), heading = document.createElement("div");
-        const role = document.createElement("span"), key = document.createElement("code");
+      for (const address of state.signers) {
+        const row = document.createElement("div"), key = document.createElement("code");
         row.className = "signer-row";
-        heading.className = "sidebar-section-heading";
-        role.className = "signer-role";
-        role.textContent = this.t(owner ? "Owner" : "Developer");
-        heading.append(role);
-        if (!owner && manage) {
+        key.dir = "ltr";
+        key.textContent = address;
+        row.append(key);
+        if (manage) {
           const remove = document.createElement("button");
           remove.type = "button";
           remove.className = "link-right signer-remove";
           remove.textContent = this.t("Remove");
-          remove.setAttribute("aria-label", this.t("Remove signer") + " " + address);
+          remove.setAttribute("aria-label", this.t("Remove address") + " " + address);
           remove.onclick = () => this.change("remove", address);
-          heading.append(remove);
+          row.append(remove);
+        } else if (address === state.identity) {
+          const label = document.createElement("span");
+          label.textContent = this.t("You");
+          row.append(label);
         }
-        key.dir = "ltr";
-        key.textContent = address;
-        row.append(heading, key);
         list.append(row);
       }
       this.get("form-addsigner").hidden = !manage;
       this.get("signers-policy").textContent = this.t(!supported ?
-        "This xite requires multiple signatures. Signer management is read-only." : state.owner_required ?
-        "This xite runs EVX. Developers can sign proposals. The owner must verify and sign each update before publishing." : manage ?
-        "Each developer can publish independently. Only the owner can change this list." :
-        "Share your signing address with the owner to request access.");
-      this.get("signer-import").hidden = !manage || !state.owner_required;
-      this.get("signer-export").hidden = !state.owner_required || this.proposalRevision !== state.revision;
-      this.get("signer-anonymous").hidden = !supported || !!state.identity;
-      this.get("signer-local").hidden = !state.identity;
+        "This xite requires multiple signatures. Delegated addresses are read-only." : manage ?
+        "Delegates can publish updates, including EVX code. Only the owner can change this list." :
+        state.can_sign ? "" : state.identity ? "Share your signing address with the owner to request access." :
+        "Select an identity in Overview or connect a wallet to get your signing address.");
+      this.get("signer-local").hidden = !supported || manage || !!state.can_sign || !state.identity;
       this.get("signer-local-address").textContent = state.identity || "";
       this.get("signer-local-sign").hidden = !supported || !state.can_sign;
-      this.get("signer-local-sign").textContent = this.t(state.owner_required ? "Sign proposal" : "Sign and publish");
       this.get("signer-wallet").hidden = !supported;
       this.get("signer-wallet-account").hidden = !this.wallet;
       this.get("signer-wallet-address").textContent = this.wallet ? this.wallet.address : "";
       this.get("signer-wallet-sign").hidden = !this.walletAllowed();
-      this.get("signer-wallet-sign").textContent = this.t(state.owner_required && this.wallet?.address !== state.owner ?
-        "Sign proposal" : "Sign and publish");
       this.get("signer-wallet-connect").textContent = this.t(this.wallet ? "Change account" : "Connect wallet");
       this.get("signers-content").hidden = false;
       this.get("signers-publish").hidden = this.lastSigned !== state.revision;
     }
 
-    async confirm(address, message, caption, review) {
+    async confirm(address, message, caption) {
       this.checkContext();
       const escape = value => this.sidebar.escapeText(value);
       let body = escape(this.t(message)) + "<br><br>" + escape(this.t("Xite")) +
         "<code>" + escape(this.address) + "</code>" + escape(this.t("Signer")) + "<code>" + escape(address) + "</code>";
-      if (review) {
-        body += "SHA-256<code>" + escape(review.digest) + "</code><br>" +
-          escape(this.t("Changed files")) + " (" + review.changes.length + ")";
-        for (const path of review.changes) {
-          // Keep control characters and direction overrides visible in a filename.
-          const shown = JSON.stringify(path).replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
-            char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
-          body += "<code>" + escape(shown) + "</code>";
-        }
-      }
-      body = "<span class='signer-review' tabindex='0'>" + body + "</span>";
+      body = "<span class='signer-confirm'>" + body + "</span>";
       const choice = await new Promise(resolve => this.wrapper.displayChoice("xite-signer", body, [
         {value: "cancel", caption: this.t("Cancel"), safe: true},
         {value: "confirm", caption: this.t(caption)}
@@ -914,10 +886,9 @@ window.initScrollable = function (chrome) {
         if (!/^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(signer)) throw new Error(this.t("Enter a complete epix1 signing address."));
         if (signer === state.owner) throw new Error(this.t("The owner is always a signer."));
         if (add === state.signers.includes(signer)) throw new Error(this.t(add ? "This address is already a signer." : "Refresh the signer list."));
-        const message = add && state.owner_required ?
-          "Allow this developer to sign proposals for owner review? This publishes the signer list without pending file edits." : add ?
-          "Allow this developer to sign and publish xite updates independently? This publishes the new signer list without pending file edits." :
-          "Remove this developer’s signing access? This publishes the new signer list without pending file edits.";
+        const message = add ?
+          "This address can independently sign and publish all updates, including EVX code. Only the owner can add or remove addresses. Publish this list without pending file edits?" :
+          "Remove signing access for this address and publish the list without pending file edits?";
         if (!await this.confirm(signer, message, add ? "Add and publish" : "Remove and publish")) return;
         const next = await this.request("siteSignerChange", {action, signer, revision: state.revision});
         this.render(next);
@@ -985,44 +956,13 @@ window.initScrollable = function (chrome) {
           throw new Error(this.t("This signer is unavailable. Refresh to check signing access."));
         }
         const identity = wallet ? this.wallet.address : state.identity;
-        const propose = state.owner_required && identity !== state.owner;
-        const message = propose ? "Sign a proposal for all local changes? The owner must approve before publishing." :
-          publish ? "Sign and publish all local changes to this xite?" : "Sign all local changes to this xite?";
-        if (!await this.confirm(identity, message, propose ? "Sign proposal" : publish ? "Sign and publish" : "Sign")) return;
+        const message = publish ? "Sign and publish all local changes to this xite?" : "Sign all local changes to this xite?";
+        if (!await this.confirm(identity, message, publish ? "Sign and publish" : "Sign")) return;
         const next = wallet ? await this.walletSign(state.revision, identity) :
           await this.request("siteSignerSign", {identity, revision: state.revision});
         this.render(next);
-        if (propose || next.proposal) {
-          if (typeof next.proposal !== "string" || !next.proposal || next.revision !== state.revision) {
-            throw new Error(this.t("Proposal unavailable. Refresh and review your changes again."));
-          }
-          this.proposalRevision = state.revision;
-          this.get("signer-proof").value = next.proposal;
-          this.get("signer-export").hidden = false;
-          this.get("signer-export").scrollIntoView({block: "nearest"});
-          return this.status("Proposal signed locally. Send it to the owner.");
-        }
         if (publish) await this.publish(next.revision);
         else this.status("Xite updates signed locally.");
-      });
-    }
-
-    review() {
-      return this.run(async () => {
-        const {revision, can_manage, owner_required, signers} = this.state;
-        if (!can_manage || !owner_required) throw new Error(this.t("The owner key is required to review proposals."));
-        const proposal = this.get("signer-proposal").value.trim();
-        if (!proposal) throw new Error(this.t("Paste a signed proposal to review."));
-        const review = await this.request("siteSignerReview", {revision, proposal});
-        if (!signers.includes(review.identity) || !Array.isArray(review.changes) || !/^[0-9a-f]{64}$/.test(review.digest)) {
-          throw new Error(this.t("The proposal does not match the active signer list."));
-        }
-        if (!await this.confirm(review.identity, "The local files match this signed proposal. Approve only changes you have reviewed.",
-          "Sign and publish", review)) return;
-        const next = await this.request("siteSignerApprove", {revision, proposal, digest: review.digest});
-        this.render(next);
-        this.get("signer-proposal").value = "";
-        await this.publish(next.revision);
       });
     }
 

@@ -2018,8 +2018,7 @@ if (window.getComputedStyle(document.body).transform) {
         return this.actionEvxRequest(message);
       } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
                  cmd === "siteSignerList" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
-                 cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete" ||
-                 cmd === "siteSignerReview" || cmd === "siteSignerApprove") {
+                 cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete") {
         // Only the trusted wrapper can manage grants, change root signers
         // or request signing with an identity or external wallet.
         this.log("Dropping wrapper-only command from the page:", cmd);

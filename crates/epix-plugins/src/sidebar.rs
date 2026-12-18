@@ -250,32 +250,23 @@ fn signer_panel(language: &str) -> String {
         "<li class='sidebar-section xite-signers noupdate' id='xite-signers'>\
           <div class='sidebar-section-heading'><h2>{title}</h2>\
            <button type='button' class='link-right' id='signers-refresh'>{refresh}</button></div>\
-          <p class='sidebar-help'>{description}</p>\
           <div id='signers-content' hidden>\
            <div id='signers-list'></div>\
            <form id='form-addsigner' hidden>\
-            <label for='signer-address'>{address}</label>\
             <div class='sidebar-form-row'>\
-             <input class='text' id='signer-address' type='text' placeholder='epix1…' autocomplete='off' autocapitalize='off' spellcheck='false' required/>\
+             <input class='text' id='signer-address' aria-label='{address}' type='text' placeholder='epix1…' autocomplete='off' autocapitalize='off' spellcheck='false' required/>\
              <button class='button' type='submit'>{add}</button></div>\
            </form>\
            <p class='sidebar-help' id='signers-policy'></p>\
-           <div class='signer-method' id='signer-import' hidden>\
-            <label for='signer-proposal'>{review}</label>\
-            <p class='sidebar-help'>{review_help}</p>\
-            <textarea class='text' id='signer-proposal' dir='ltr' spellcheck='false' autocomplete='off' maxlength='4096' placeholder='{paste}'></textarea>\
-            <button class='button' type='button' id='signer-review'>{verify}</button>\
-           </div>\
-           <p class='sidebar-help' id='signer-anonymous' hidden>{anonymous}</p>\
-           <div class='signer-method' id='signer-local' hidden>\
-            <div class='sidebar-section-heading'><h3>{local}</h3>\
+           <div id='signer-local' hidden>\
+            <div class='sidebar-section-heading'><span>{local}</span>\
              <button class='link-right' type='button' id='signer-local-copy'>{copy}</button></div>\
             <code dir='ltr' id='signer-local-address'></code>\
-            <button class='button' type='button' id='signer-local-sign' hidden>{sign}</button>\
            </div>\
-           <div class='signer-method' id='signer-wallet'>\
-            <h3>{wallet}</h3>\
-            <p class='sidebar-help' id='signer-wallet-help'>{wallet_help}</p>\
+           <button class='button' type='button' id='signer-local-sign' hidden>{sign}</button>\
+           <details class='sidebar-details' id='signer-wallet'>\
+            <summary>{wallet}</summary>\
+            <p class='sidebar-help'>{wallet_help}</p>\
             <div id='signer-wallet-account' hidden>\
              <code dir='ltr' id='signer-wallet-address'></code>\
              <button class='link-right' type='button' id='signer-wallet-copy'>{copy}</button>\
@@ -284,35 +275,20 @@ fn signer_panel(language: &str) -> String {
              <button class='button' type='button' id='signer-wallet-connect'>{connect}</button>\
              <button class='button' type='button' id='signer-wallet-sign' hidden>{sign}</button>\
             </div>\
-           </div>\
-           <div class='signer-method' id='signer-export' hidden>\
-            <label for='signer-proof'>{proof}</label>\
-            <p class='sidebar-help'>{proof_help}</p>\
-            <textarea class='text' id='signer-proof' dir='ltr' readonly spellcheck='false'></textarea>\
-            <button class='button' type='button' id='signer-copy'>{copy_proposal}</button>\
-           </div>\
+           </details>\
           </div>\
           <p class='sidebar-help' id='signers-status' role='status'></p>\
           <button class='button' type='button' id='signers-publish' hidden>{retry}</button>\
          </li>",
-        title = t("Xite signers"),
+        title = t("Delegated addresses"),
         refresh = t("Refresh"),
-        description = t("The owner can authorize developers to sign updates to this xite."),
         address = t("Developer signing address"),
-        add = t("Add signer"),
-        anonymous = t("Select an identity in Overview to use its signing address, or connect a wallet below."),
-        local = t("Your local identity"),
+        add = t("Add"),
+        local = t("Your signing address"),
         copy = t("Copy address"),
         sign = t("Sign and publish"),
-        review = t("Review a developer proposal"),
-        review_help = t("Apply the developer’s edits locally, then paste their signed proposal to verify the files."),
-        paste = t("Paste signed proposal"),
-        verify = t("Verify and review"),
-        proof = t("Signed proposal"),
-        proof_help = t("Send the proposal and your edited files to the owner. The owner checks their copy and signs before publishing."),
-        copy_proposal = t("Copy proposal"),
         wallet = t("Epix Wallet"),
-        wallet_help = t("Use your wallet’s Bitcoin message signing key. A hardware wallet must support this signing method."),
+        wallet_help = t("Requires Bitcoin message signing, including on hardware wallets."),
         connect = t("Connect wallet"),
         retry = t("Retry publishing"),
     )
@@ -753,6 +729,8 @@ mod tests {
         assert!(manage.contains("aria-labelledby='sidebar-tab-manage' hidden>"));
         let signers = signer_panel("en");
         assert!(manage.contains(&signers));
+        assert!(signers.contains("Delegated addresses"));
+        assert!(signers.contains("<summary>Epix Wallet</summary>"));
         assert!(!overview.contains("xite-signers") && !files.contains("xite-signers"));
         assert!(signers.contains("id='signers-content' hidden"));
         assert!(signers.contains("id='form-addsigner' hidden"));

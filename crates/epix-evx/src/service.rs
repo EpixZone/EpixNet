@@ -25,7 +25,7 @@
 //! value: a value has already collapsed a duplicated key, and a document
 //! with two `evx` sections must be refused as malformed, not read as
 //! whichever one survived. The signature is checked on the value decoded
-//! from those same bytes with `epix_content::verify_signer`, and
+//! from those same bytes with `epix_content::signers::verifies_publisher`, and
 //! `AppState::xite_core_complete` must hold, because a xite whose declared
 //! files are still downloading cannot be bound to what the manifest pins.
 //!
@@ -118,7 +118,7 @@ pub const ABANDONED_REVOKED: &str = "grant revoked while the occurrence ran";
 /// closed vocabulary the inspect payload and the `/list` panel show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
-    /// Signed by the xite's address and every declared file present.
+    /// Signed by the owner or an authorized delegate with every declared file present.
     Verified,
     /// The stored root does not carry a valid signature for the address.
     Unsigned,
@@ -332,6 +332,8 @@ pub struct Inspection {
     /// The decoded root `content.json`, from the bytes the strict parser
     /// accepted; what `bind` and the activation loader take.
     pub content: Value,
+    /// Hash of the exact signed root bytes inspected by the node.
+    pub content_sha256: String,
     /// The parsed declaration.
     pub declaration: Declaration,
     /// SHA-256 of the canonical `evx` object: the expected-version token.
@@ -1164,7 +1166,8 @@ impl EvxService {
         let raw = app.read_xite_file_bounded(xite, "content.json", limit).await?;
         let content: Value =
             serde_json::from_slice(&raw).map_err(|_| "content.json is not valid JSON".to_string())?;
-        let integrity = if !epix_content::verify_signer(&content, xite) {
+        let active = app.content(xite).await;
+        let integrity = if !epix_content::signers::verifies_publisher(xite, &content, active.as_ref()) {
             Integrity::Unsigned
         } else if app.xite_core_complete(xite).await {
             Integrity::Verified
@@ -1245,6 +1248,7 @@ impl EvxService {
         let inspection = Inspection {
             tracker_signer,
             tracker_feeds,
+            content_sha256: hex::encode(Sha256::digest(&raw)),
             source_digest: review::digest(&raw, source_policy.required),
             source_policy,
             xite: xite.to_string(),
@@ -1368,6 +1372,10 @@ impl EvxService {
     pub async fn inspect_json(&self, app: &AppState, xite: &str) -> Result<Value, String> {
         let inspection = self.inspect(app, xite).await?;
         let mut result = inspection.to_json(now_unix()?, self.execution_ready());
+        // Allow readers to bind verification to their own copy of content.json.
+        if inspection.integrity == Integrity::Verified {
+            result["content_sha256"] = json!(inspection.content_sha256);
+        }
         result["source_digest"] = json!(inspection.source_digest);
         result["require_verified_source"] = json!(inspection.source_policy.required);
         for id in inspection.bound.keys() {

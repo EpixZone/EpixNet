@@ -32,33 +32,22 @@ are maintained by the signer. Feature-specific fields, such as `merged_type`
 or clone bookkeeping, are added only when those features need them. Downloaded
 manifests and child manifests are not backfilled with root authoring defaults.
 
-## Authorize a developer
+## Delegated addresses
 
-Drag the floating icon left and open **Manage → Xite signers** on the xite.
-This panel works with a single required root signature. Only a profile with
-the owner's key can add or remove developers. The owner always retains access.
+Drag the floating icon left and open **Manage → Delegated addresses**.
 
-1. On the developer's node, copy **Your local identity** or use **Connect wallet**
-   and copy the displayed `epix1` address. Check the address with the owner.
-2. On the owner node, paste the address and choose **Add signer**. Confirm
-   the address and wait for the signed root to reach the developer's node.
-3. On the developer's node, edit the files and choose **Sign and publish**.
-   Review all local changes first. The signature covers the complete root,
-   including the file inventory.
+1. The developer copies **Your signing address**, or connects **Epix Wallet** and copies its `epix1` address.
+2. The owner pastes that address and selects **Add**. Confirm the address and publish the list.
+3. Once the update reaches the developer, they can edit files and use **Sign and publish** on their own.
 
-An EVX root also requires the owner's signature. Choose **Sign proposal** and
-send the proposal and edited files to the owner separately. The owner reviews
-and applies the edits locally, pastes the proposal under **Review a developer
-proposal**, then selects **Verify and review**. Compare the signer and files
-before confirming **Sign and publish**. Changes to the files or base root
-require a new proposal.
+Each delegate can publish independently, including changes to EVX programs.
+Device permissions and execution limits still apply. Only the owner can add
+or remove addresses. This panel supports one required root signature.
 
-Epix Wallet must expose a compressed Bitcoin public key and support ECDSA
-Bitcoin message signing for the full xite payload. Hardware-backed accounts
-need that same capability. Connecting a wallet does not transfer ownership
-or import a private key. The developer address is public in the signed root.
+Select **Remove** to revoke access. Updated peers reject older signer lists
+once they receive the revocation. Older clients and offline peers may still
+accept an earlier list.
 
-To revoke access, select **Remove** beside the address and publish the change.
-Updated nodes reject older signer policies after accepting the new revision.
-Older clients and peers that have yet to receive the revocation may still
-accept a previously authorized signature.
+Delegated addresses are public. Wallet accounts, including hardware-backed
+ones, must support Bitcoin ECDSA message signing and expose a compressed
+public key. Connecting a wallet leaves ownership and private keys in place.

@@ -53,8 +53,25 @@ impl Fixture {
             registry: CommandRegistry::with_defaults(),
         }
     }
+    async fn with_evx() -> Self {
+        let f = Self::new().await;
+        let mut root = f.root();
+        root["evx"] = json!({"version":1,"programs":{},"jobs":{}});
+        f.storage
+            .write("content.json", &serde_json::to_vec(&root).unwrap())
+            .unwrap();
+        f.state.sign_xite(&f.owner, &f.key).await.unwrap();
+        // The owner signed the fixture, but the developer starts unowned.
+        f.state.set_owned_checked(&f.owner, false).await.unwrap();
+        f
+    }
     fn root(&self) -> Value {
         serde_json::from_slice(&self.storage.read("content.json").unwrap()).unwrap()
+    }
+    async fn is_publisher(&self, signed: &Value) -> bool {
+        let xites = self.state.xites.read().await;
+        let active = xites.get(&self.owner).unwrap().content.as_ref();
+        signers::verifies_publisher(&self.owner, signed, active)
     }
     async fn invoke(&self, name: &str, p: Value) -> Result<Value, String> {
         self.registry
@@ -131,7 +148,15 @@ async fn signer_commands_only_accept_bound_wrapper_requests() {
 
 #[tokio::test]
 async fn owner_changes_and_developer_signs_without_obtaining_ownership() {
-    let f = Fixture::new().await;
+    exercise_local_signer(Fixture::new().await).await;
+}
+
+#[tokio::test]
+async fn evx_developer_signs_directly_and_owner_can_revoke_over_pending_changes() {
+    exercise_local_signer(Fixture::with_evx().await).await;
+}
+
+async fn exercise_local_signer(f: Fixture) {
     let initial = f.invoke("siteSignerList", json!({})).await.unwrap();
     assert_eq!(initial["owner"], f.owner);
     assert_eq!(initial["identity"], f.delegate);
@@ -183,7 +208,11 @@ async fn owner_changes_and_developer_signs_without_obtaining_ownership() {
         .await
         .unwrap();
     assert_eq!(signed["can_manage"], false);
+    assert_ne!(signed["revision"], added["revision"]);
     let delegated = f.root();
+    assert_eq!(delegated.get("evx"), root.get("evx"));
+    assert_eq!(delegated["signers"], json!([f.delegate]));
+    assert!(f.is_publisher(&delegated).await);
     assert_ne!(delegated["files"], root["files"]);
     assert!(epix_content::verify_signer(&delegated, &f.delegate));
     assert!(!epix_content::verify_signer(&delegated, &f.owner));
@@ -220,6 +249,7 @@ async fn owner_changes_and_developer_signs_without_obtaining_ownership() {
         .contains_key(&f.owner));
     assert_eq!(removed["signers"], json!([]));
     assert_eq!(removed["can_sign"], false);
+    assert!(!f.is_publisher(&delegated).await);
     assert!(f
         .invoke(
             "siteSignerSign",
@@ -262,14 +292,29 @@ async fn owner_changes_and_developer_signs_without_obtaining_ownership() {
         );
         f.storage.write("content.json", &revoked).unwrap();
     }
-    // A subsequent owner signature preserves the revocation.
+    // Ordinary owner edits are still signable and preserve the revocation.
+    let mut edit = f.root();
+    edit["title"] = json!("Edited by owner");
+    f.storage
+        .write("content.json", &serde_json::to_vec(&edit).unwrap())
+        .unwrap();
     f.state.sign_xite(&f.owner, &f.key).await.unwrap();
+    assert_eq!(f.root()["title"], "Edited by owner");
+    assert!(epix_content::verify_signer(&f.root(), &f.owner));
     assert_eq!(f.root()[signers::POLICY]["revision"], 2);
 }
 
 #[tokio::test]
 async fn detached_wallet_is_bound_to_socket_files_revision_and_key() {
-    let f = Fixture::new().await;
+    exercise_wallet_signer(Fixture::new().await).await;
+}
+
+#[tokio::test]
+async fn evx_wallet_signs_directly_and_revocation_cancels_an_open_prompt() {
+    exercise_wallet_signer(Fixture::with_evx().await).await;
+}
+
+async fn exercise_wallet_signer(f: Fixture) {
     let pubkey = hex::encode(epix_crypt::private_to_compressed_pubkey(&f.developer_key).unwrap());
     let identity = f
         .invoke("siteSignerAddress", json!({"pubkey":pubkey}))
@@ -285,6 +330,12 @@ async fn detached_wallet_is_bound_to_socket_files_revision_and_key() {
         .await
         .is_err());
     let added = f.add().await;
+    f.state
+        .user
+        .write()
+        .await
+        .set_xite_privatekey(&f.owner, "")
+        .unwrap();
     let params = json!({"revision":added["revision"],"pubkey":pubkey});
     let mut unexpected = params.clone();
     unexpected["payload"] = json!("not a root");
@@ -320,7 +371,14 @@ async fn detached_wallet_is_bound_to_socket_files_revision_and_key() {
     let valid = wallet(&again, &f.developer_key);
     let updated = f.invoke("siteSignerComplete", valid.clone()).await.unwrap();
     assert_ne!(updated["revision"], added["revision"]);
-    assert!(epix_content::verify_signer(&f.root(), &f.delegate));
+    let current = f.root();
+    assert_eq!(current.get("evx"), old.get("evx"));
+    assert_eq!(current[signers::POLICY], old[signers::POLICY]);
+    assert!(f.is_publisher(&current).await);
+    assert_ne!(current["files"], old["files"]);
+    assert!(epix_content::verify_signer(&current, &f.delegate));
+    assert!(!epix_content::verify_signer(&current, &f.owner));
+    assert!(!f.state.xite_owned(&f.owner).await);
     assert!(f.invoke("siteSignerComplete", valid).await.is_err());
     let stale = f
         .invoke(
@@ -329,7 +387,21 @@ async fn detached_wallet_is_bound_to_socket_files_revision_and_key() {
         )
         .await
         .unwrap();
-    f.change("remove", &updated["revision"]).await.unwrap();
+    f.state
+        .user
+        .write()
+        .await
+        .set_xite_privatekey(&f.owner, &f.key)
+        .unwrap();
+    let revoked = f.change("remove", &updated["revision"]).await.unwrap();
+    assert!(!f.is_publisher(&current).await);
+    assert!(f
+        .invoke(
+            "siteSignerPrepare",
+            json!({"pubkey":pubkey,"revision":revoked["revision"]})
+        )
+        .await
+        .is_err());
     assert!(f
         .invoke("siteSignerComplete", wallet(&stale, &f.developer_key))
         .await
@@ -338,124 +410,36 @@ async fn detached_wallet_is_bound_to_socket_files_revision_and_key() {
 }
 
 #[tokio::test]
-async fn evx_developer_proposal_requires_matching_edits_and_owner_countersignature() {
-    let f = Fixture::new().await;
+async fn legacy_evx_delegation_requires_explicit_reauthorization_before_signing() {
+    let f = Fixture::with_evx().await;
     let mut root = f.root();
-    root["evx"] = json!({"version":1,"programs":{},"jobs":{}});
+    root["signers"] = json!([f.delegate]);
+    root["signers_sign"] =
+        json!(epix_crypt::sign(&format!("1:{},{}", f.delegate, f.owner), &f.key).unwrap());
     f.storage
         .write("content.json", &serde_json::to_vec(&root).unwrap())
         .unwrap();
     f.state.sign_xite(&f.owner, &f.key).await.unwrap();
-    let state = f.add().await;
-    assert_eq!(state["owner_required"], true);
-    let base = f.root();
-    let revision = &state["revision"];
-    f.state
-        .user
-        .write()
-        .await
-        .set_xite_privatekey(&f.owner, "")
-        .unwrap();
-    f.storage.write("index.html", b"reviewed").unwrap();
-    let result = f
-        .invoke(
-            "siteSignerSign",
-            json!({"identity":f.delegate,"revision":revision}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(f.root(), base);
-    let proposal = result["proposal"].as_str().unwrap();
-    assert!(proposal.len() < 4096);
-    let import = json!({"revision":revision,"proposal":proposal});
-    assert!(f.invoke("siteSignerReview", import.clone()).await.is_err());
-    // The independent wallet path yields a detached proposal as well.
+    let listed = f.invoke("siteSignerList", json!({})).await.unwrap();
+    assert_eq!(listed["signers"], json!([f.delegate]));
+    assert_eq!(listed["can_sign"], false);
     let pubkey = hex::encode(epix_crypt::private_to_compressed_pubkey(&f.developer_key).unwrap());
-    let prepared = f
-        .invoke(
+    for (command, params) in [
+        (
+            "siteSignerSign",
+            json!({"identity":f.delegate,"revision":listed["revision"]}),
+        ),
+        (
             "siteSignerPrepare",
-            json!({"revision":revision,"pubkey":pubkey}),
-        )
-        .await
-        .unwrap();
-    let signature =
-        epix_crypt::sign(prepared["payload"].as_str().unwrap(), &f.developer_key).unwrap();
-    let via_wallet = f
-        .invoke(
-            "siteSignerComplete",
-            json!({"revision":revision,"pubkey":pubkey,
-        "modified":prepared["modified"],"signature":signature}),
-        )
-        .await
-        .unwrap();
-    assert!(via_wallet["proposal"].is_string());
-    assert_eq!(f.root(), base);
-    // Even a correctly signed developer root is not sufficient for EVX.
-    for drop_evx in [false, true] {
-        let mut edited = base.clone();
-        if drop_evx {
-            edited.as_object_mut().unwrap().remove("evx");
-        }
-        epix_content::sign_domain(&mut edited, &f.developer_key, &f.owner).unwrap();
-        let mut peer = Xite::new(Address::parse(f.owner.clone()).unwrap(), f.storage.clone());
-        assert!(peer
-            .stage_content(&serde_json::to_vec(&edited).unwrap())
-            .is_err());
+            json!({"pubkey":pubkey,"revision":listed["revision"]}),
+        ),
+    ] {
+        assert!(f
+            .invoke(command, params)
+            .await
+            .unwrap_err()
+            .contains("remove and re-add"));
     }
-    f.state
-        .user
-        .write()
-        .await
-        .set_xite_privatekey(&f.owner, &f.key)
-        .unwrap();
-    f.storage.write("index.html", b"first").unwrap();
-    assert!(f.invoke("siteSignerReview", import.clone()).await.is_err());
-    f.storage.write("index.html", b"reviewed").unwrap();
-    let review = f.invoke("siteSignerReview", import.clone()).await.unwrap();
-    assert_eq!(review["identity"], f.delegate);
-    assert_eq!(review["changes"], json!(["index.html"]));
-    let approval = json!({"revision":revision,"proposal":proposal,"digest":review["digest"]});
-    let independent = WsSession::new_wrapper(f.state.clone(), Some(f.owner.clone()));
-    assert!(f
-        .registry
-        .dispatch(
-            &independent,
-            "siteSignerApprove",
-            &approval,
-            WRAPPER_ID_BASE
-        )
-        .await
-        .is_err());
-    f.storage.write("index.html", b"late edits").unwrap();
-    assert!(f
-        .invoke("siteSignerApprove", approval.clone())
-        .await
-        .is_err());
-    assert_eq!(f.root(), base);
-    f.storage.write("index.html", b"reviewed").unwrap();
-    f.invoke("siteSignerReview", import.clone()).await.unwrap();
-    let applied = f.invoke("siteSignerApprove", approval).await.unwrap();
-    assert_ne!(applied["revision"], *revision);
-    let current = f.root();
-    assert_eq!(current["evx"], base["evx"]);
-    assert_eq!(current["signers"], base["signers"]);
-    assert!(epix_content::verify_signer(&current, &f.owner));
-    assert!(epix_content::verify_signer(&current, &f.delegate));
-    assert!(f
-        .invoke(
-            "siteSignerReview",
-            json!({"revision":applied["revision"],"proposal":proposal})
-        )
-        .await
-        .is_err());
-    // Ordinary owner edits can still be signed after delegating.
-    let mut edit = current;
-    edit["title"] = json!("Edited by owner");
-    f.storage
-        .write("content.json", &serde_json::to_vec(&edit).unwrap())
-        .unwrap();
-    f.state.sign_xite(&f.owner, &f.key).await.unwrap();
-    assert_eq!(f.root()["title"], "Edited by owner");
-    assert!(epix_content::verify_signer(&f.root(), &f.owner));
-    assert_eq!(f.root()[signers::POLICY], base[signers::POLICY]);
+    f.change("remove", &listed["revision"]).await.unwrap();
+    assert_eq!(f.add().await["can_sign"], true);
 }

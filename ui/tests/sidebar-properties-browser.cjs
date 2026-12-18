@@ -22,11 +22,10 @@ const developer = "epix10n4u87k4fs8dwnd36ll5kwycr5lhwte8srtkj3";
 const walletSigner = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
 const publicKey = "02" + "ab".repeat(32);
 const payload = "EpixNet-content-v1\0" + address + "\0" + JSON.stringify({address, modified: 17});
-const proof = JSON.stringify({signer: developer, signature: "signed-fixture"});
-let revision, signers, wrongDomain, ownerRequired, publishFailure;
+let revision, signers, wrongDomain, publishFailure;
 function signerState() {
   return {owner: address, identity: developer, signers, signs_required: 1, revision: String(revision),
-    can_manage: info.privatekey, can_sign: signers.includes(developer), owner_required: ownerRequired};
+    can_manage: info.privatekey, can_sign: signers.includes(developer)};
 }
 const hint = scale => `width=device-width, initial-scale=${scale}, minimum-scale=0.25, maximum-scale=4, user-scalable=yes`;
 const commands = [], requests = [], clients = new Set(), errors = [];
@@ -52,7 +51,6 @@ function reset() {
   revision = 1;
   signers = [];
   wrongDomain = false;
-  ownerRequired = false;
   publishFailure = false;
   info = {
     address, peers: 3, peers_serving: 3, size_limit: 100, next_size_limit: 100,
@@ -186,13 +184,7 @@ wss.on("connection", ws => {
     else if (cmd === "siteSignerAddress") result = walletSigner;
     else if (cmd === "siteSignerPrepare") {
       result = {identity: walletSigner, revision: String(revision), modified: 17, payload: wrongDomain ? "invalid domain" : payload};
-    } else if (cmd === "siteSignerReview") {
-      result = params.proposal === proof ?
-        {identity: developer, digest: "a".repeat(64), modified: 17, changes: ["index.html", "<img onerror=invalid>", "test\u202erts"]} :
-        {error: "Files differ from proposal"};
-    } else if (ownerRequired && (cmd === "siteSignerSign" || cmd === "siteSignerComplete")) {
-      result = {...signerState(), proposal: proof};
-    } else if (["siteSignerChange", "siteSignerSign", "siteSignerComplete", "siteSignerApprove"].includes(cmd)) {
+    } else if (["siteSignerChange", "siteSignerSign", "siteSignerComplete"].includes(cmd)) {
       if (params.revision !== String(revision)) result = {error: "Signer list changed. Refresh and try again."};
       else {
         if (cmd === "siteSignerChange") {
@@ -368,15 +360,23 @@ async function testXiteSigners(newPage) {
   }
   const input = page.locator("#signer-address");
   await input.waitFor();
-  assert.equal(await page.locator("#signers-list code").textContent(), address);
+  assert.equal(await page.locator("#xite-signers h2").innerText(), "Delegated addresses");
+  assert.equal(await page.locator("#signers-list code").count(), 0);
+  assert.equal(await page.locator("#signer-wallet-connect").isVisible(), false);
   await input.fill(developer);
   await refresh(page, "Signer draft retained");
   assert.equal(await input.inputValue(), developer);
   const add = "#form-addsigner button";
-  await choose(add, false);
+  await choose(add, false, async () => {
+    const warning = await page.locator(".notification .signer-confirm").innerText();
+    assert.match(warning, /independently.*including EVX code/);
+    assert.match(warning, /Only the owner can add or remove addresses/);
+    assert(warning.includes(address) && warning.includes(developer));
+  });
   assert.deepEqual(signers, []);
   assert.deepEqual(await accept(add, "siteSignerChange"), {action: "add", signer: developer, revision: "1"});
   assert.equal(await input.inputValue(), "");
+  assert.equal(await page.locator("#signers-list code").textContent(), developer);
   assert.deepEqual(await accept(".signer-remove", "siteSignerChange"), {action: "remove", signer: developer, revision: "2"});
   assert.equal(await page.locator("#signer-local-sign").isVisible(), false);
   await input.fill(walletSigner);
@@ -398,6 +398,7 @@ async function testXiteSigners(newPage) {
   await page.close();
 
   info.privatekey = false;
+  info.content.evx = {version: 1, programs: {}, jobs: {}};
   signers.push(developer);
   page = await newPage();
   await tab(page, "manage");
@@ -406,6 +407,8 @@ async function testXiteSigners(newPage) {
   assert.equal(await page.locator(".signer-remove").count(), 0);
   assert.equal(await page.locator("#checkbox-owned").isChecked(), false);
   assert.deepEqual(await accept("#signer-local-sign", "siteSignerSign"), {identity: developer, revision: "5"});
+  assert.equal(await page.locator("#signer-local-sign").innerText(), "Sign and publish");
+  await page.locator("#signer-wallet summary").click();
   const connect = "#signer-wallet-connect", sign = "#signer-wallet-sign";
   await page.locator(connect).click();
   await ready();
@@ -436,41 +439,12 @@ async function testXiteSigners(newPage) {
   await choose(sign);
   assert.match(await page.locator("#signers-status").innerText(), /account changed/);
   assert.equal(await page.evaluate(() => signatures.length), 1);
-  ownerRequired = true;
+  signers = [];
   await page.locator("#signers-refresh").click();
   await ready();
-  const start = commands.length;
-  await page.evaluate(key => {window.keplr.bitcoin.getPublicKey = async () => key;}, publicKey);
-  assert.equal(await page.locator(sign).innerText(), "Sign proposal");
-  await choose(sign);
-  assert.equal(await page.locator("#signer-proof").inputValue(), proof);
-  assert.equal(await page.evaluate(() => signatures.length), 2);
-  assert.equal(await page.locator("#signer-local-sign").innerText(), "Sign proposal");
-  await choose("#signer-local-sign");
-  assert.equal(await page.locator("#signer-proof").inputValue(), proof);
-  assert.equal(await page.locator("#signer-import").isVisible(), false);
-  assert.equal(commands.slice(start).some(item => item.cmd === "sitePublish"), false);
-  await page.close();
-
-  info.privatekey = true;
-  page = await newPage();
-  await tab(page, "manage");
-  await page.locator("#signer-proposal").fill("incomplete");
-  await page.locator("#signer-review").click();
-  await ready();
-  assert.match(await page.locator("#signers-status").innerText(), /Files differ/);
-  await page.locator("#signer-proposal").fill(proof);
-  await choose("#signer-review", false, async () => {
-    const review = page.locator(".notification .signer-review");
-    assert.equal(await review.locator("img").count(), 0);
-    assert.match(await review.innerText(), /<img onerror=invalid>/);
-    assert.match(await review.innerText(), /test\\u202erts/);
-  });
-  assert.equal(commands.slice(start).some(item => item.cmd === "siteSignerApprove"), false);
-  const approval = await command(page, "siteSignerApprove", () => choose("#signer-review"));
-  assert.deepEqual(approval.params, {proposal: proof, revision: "7", digest: "a".repeat(64)});
-  assert.equal(commands.slice(start).filter(item => item.cmd === "sitePublish").length, 1);
-  assert.equal(await page.locator("#signer-proposal").inputValue(), "");
+  assert.equal(await page.locator("#signer-local-sign").isVisible(), false);
+  assert.equal(await page.locator(sign).isVisible(), false);
+  assert.equal(await page.locator("#signer-local-address").innerText(), developer);
   await page.close();
   reset();
 }
@@ -489,7 +463,7 @@ async function testXiteSigners(newPage) {
       await page.goto(url); await open(page); return page;
     }
     await testXiteSigners(newPage);
-    results.cases.push("xite signers, stale revisions, developer and wallet confirmations, EVX owner review");
+    results.cases.push("delegated addresses, stale revisions, direct EVX publishing, wallet confirmation and revocation");
     const page = await newPage();
     assert.equal(await page.locator(".sidebar-donation, .sidebar-donation-note").count(), 0);
     assert.equal(await page.locator('.sidebar a[href="https://fixture.example/support"], .sidebar a[href^="bitcoin:"], .sidebar a[href^="monero:"], .sidebar a[href^="web+cardano:"]').count(), 0,
@@ -571,10 +545,10 @@ async function testXiteSigners(newPage) {
     results.cases.push("peer submission and failure retention, identity, update, serving and favorite actions");
 
     await tab(page, "files");
-    await page.locator(".sidebar-details summary").click();
+    await page.locator("#sidebar-panel-files .sidebar-details summary").click();
     assert.ok(await page.locator(".sidebar-storage-types").isVisible());
     await refresh(page, "Storage details refresh");
-    assert.equal(await page.locator(".sidebar-details").evaluate(details => details.open), true,
+    assert.equal(await page.locator("#sidebar-panel-files .sidebar-details").evaluate(details => details.open), true,
       "Live refresh keeps an opened storage breakdown open");
     assert.ok((await page.locator("#sidebar-panel-files").textContent()).includes("Available disk space"));
     await noOverflow(page);

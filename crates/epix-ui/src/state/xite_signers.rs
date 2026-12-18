@@ -11,23 +11,12 @@ pub(crate) const COMMANDS: &[&str] = &[
     "siteSignerAddress",
     "siteSignerPrepare",
     "siteSignerComplete",
-    "siteSignerReview",
-    "siteSignerApprove",
 ];
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 enum Request {
     SiteSignerList {},
-    SiteSignerReview {
-        revision: String,
-        proposal: String,
-    },
-    SiteSignerApprove {
-        revision: String,
-        proposal: String,
-        digest: String,
-    },
     SiteSignerAddress {
         pubkey: String,
     },
@@ -52,15 +41,6 @@ enum Request {
     },
 }
 
-pub(crate) enum Prompt {
-    Wallet(WalletPrompt),
-    Review {
-        proof: String,
-        digest: String,
-        issued: std::time::Instant,
-    },
-}
-
 pub(crate) struct WalletPrompt {
     signer: String,
     revision: String,
@@ -78,34 +58,6 @@ fn domain(owner: &str, content: &Value) -> String {
     epix_content::domain_signed_data(owner, &epix_content::signed_data(content))
 }
 
-// Share only a detached signature. Both nodes build the entire root locally.
-// No owner signs a manifest supplied by the developer.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Proposal {
-    identity: String,
-    base: String,
-    modified: f64,
-    signature: String,
-}
-
-fn changed_paths(before: &Value, after: &Value) -> Vec<String> {
-    let mut changed = std::collections::BTreeSet::new();
-    for section in ["files", "files_optional", "files_shard"] {
-        for map in [before, after]
-            .iter()
-            .filter_map(|v| v[section].as_object())
-        {
-            for path in map.keys() {
-                if before[section].get(path) != after[section].get(path) {
-                    changed.insert(path.clone());
-                }
-            }
-        }
-    }
-    changed.into_iter().collect()
-}
-
 enum Operation {
     Change {
         add: bool,
@@ -119,11 +71,6 @@ enum Operation {
     Prepare {
         signer: String,
     },
-    CheckProposal {
-        text: String,
-        // Only the explicit confirmation carries an owner key.
-        approval: Option<(String, String)>,
-    },
     Complete {
         prompt: WalletPrompt,
         signature: String,
@@ -132,8 +79,6 @@ enum Operation {
 
 enum Outcome {
     Prepared(WalletPrompt, String),
-    Review(Prompt, Value),
-    Proposed(String),
     Signed(Value, Vec<u8>),
 }
 
@@ -158,7 +103,6 @@ fn prepare(
         return Err("The active root changed. Refresh signers and try again.".into());
     }
     let owner = view.address.as_str().to_owned();
-    let owner_required = root.get("evx").is_some();
     let previous = root["modified"].as_f64().unwrap_or(0.0);
     let modified = (now_secs() as f64).max(previous + 1.0);
     let mut content = match op {
@@ -176,55 +120,9 @@ fn prepare(
             epix_content::sign(&mut next, &key).map_err(|e| e.to_string())?;
             next
         }
-        Operation::CheckProposal { text, approval } => {
-            if !owner_required || text.len() > 4096 {
-                return Err("A signed proposal requires a bound EVX root".into());
-            }
-            let proposal: Proposal =
-                serde_json::from_str(&text).map_err(|_| "Invalid signed proposal")?;
-            let sender = proposal.identity;
-            if proposal.base != revision
-                || !signers::delegates(&owner, &root)?.contains(&sender)
-                || proposal.modified <= previous
-                || proposal.modified > modified + 60.0
-                || !epix_crypt::is_canonical_recoverable_signature(&proposal.signature)
-            {
-                return Err("Stale proposal or unauthorized developer".into());
-            }
-            let mut candidate = view
-                .prepare_external_root(proposal.modified)
-                .map_err(|e| e.to_string())?;
-            candidate["epix_proposal_base"] = json!(revision);
-            let payload = domain(&owner, &candidate);
-            if !epix_crypt::verify(&payload, &sender, &proposal.signature) {
-                return Err("The developer signature does not match the local files. Apply the matching edits before review.".into());
-            }
-            let hash = digest(payload.as_bytes());
-            let Some((expected, key)) = approval else {
-                let info = json!({"identity":sender,"modified":proposal.modified,
-                    "changes": changed_paths(&root, &candidate),"digest":hash});
-                return Ok(Outcome::Review(
-                    Prompt::Review {
-                        proof: digest(text.as_bytes()),
-                        digest: hash,
-                        issued: std::time::Instant::now(),
-                    },
-                    info,
-                ));
-            };
-            if hash != expected {
-                return Err("The reviewed files changed. Review again.".into());
-            }
-            epix_content::sign_domain(&mut candidate, &key, &owner).map_err(|e| e.to_string())?;
-            candidate["signs"][&sender] = json!(proposal.signature);
-            candidate
-        }
         op => {
             let mut root = root;
-            // The developer and owner may run different node versions.
-            if !owner_required {
-                root["epixnet_version"] = json!(version);
-            }
+            root["epixnet_version"] = json!(version);
             let modified = if let Operation::Complete { prompt, .. } = &op {
                 // Sharded roots without an initial salt acquire one while
                 // preparing. Reuse only the salt retained by this connection.
@@ -239,9 +137,6 @@ fn prepare(
             let mut candidate = view
                 .prepare_external_root(modified)
                 .map_err(|e| e.to_string())?;
-            if owner_required {
-                candidate["epix_proposal_base"] = json!(revision);
-            }
             match op {
                 Operation::Local { key } => {
                     epix_content::sign_domain(&mut candidate, &key, &owner)
@@ -276,25 +171,7 @@ fn prepare(
                     }
                     candidate["signs"] = json!({ (prompt.signer): signature });
                 }
-                Operation::Change { .. } | Operation::CheckProposal { .. } => unreachable!(),
-            }
-            if owner_required && !epix_content::verify_signer(&candidate, &owner) {
-                let (identity, sig) = candidate["signs"]
-                    .as_object()
-                    .and_then(|signs| signs.iter().next())
-                    .ok_or("Missing developer signature")?;
-                let proposal = Proposal {
-                    identity: identity.clone(),
-                    base: revision,
-                    modified,
-                    signature: sig
-                        .as_str()
-                        .ok_or("Missing developer signature")?
-                        .to_owned(),
-                };
-                return Ok(Outcome::Proposed(
-                    serde_json::to_string(&proposal).map_err(|e| e.to_string())?,
-                ));
+                Operation::Change { .. } => unreachable!(),
             }
             candidate
         }
@@ -314,7 +191,7 @@ impl AppState {
         address: &str,
         name: &str,
         params: &Value,
-        pending: &Mutex<Option<Prompt>>,
+        pending: &Mutex<Option<WalletPrompt>>,
     ) -> Result<Value, String> {
         let params = if name == "siteSignerList" && (params.is_null() || params == &json!([])) {
             json!({})
@@ -365,7 +242,6 @@ impl AppState {
         }
         let revision = digest(&bytes);
         let list = signers::delegates(&canonical, &root)?;
-        let owner_required = root.get("evx").is_some();
         let (identity, owner_key) = {
             let user = self.user.read().await;
             let key = user.xite_privatekey(&canonical).filter(|key| {
@@ -373,14 +249,21 @@ impl AppState {
             });
             (user.auth_address(address).ok(), key)
         };
+        // Older delegations do not grant permission to publish EVX updates.
+        let legacy = !list.is_empty()
+            && root.get("evx").is_some()
+            && root[signers::POLICY]["publish"] != true;
         let describe = |list: Vec<String>, revision: String| {
-            let can_sign = identity.as_ref().is_some_and(|id| list.contains(id));
+            let can_sign = !legacy && identity.as_ref().is_some_and(|id| list.contains(id));
             json!({"owner":canonical,"revision":revision,"signers":list,"identity":identity,
-                   "can_sign":can_sign,"can_manage":owner_key.is_some(),"signs_required":1,"owner_required":owner_required})
+                   "can_sign":can_sign,"can_manage":owner_key.is_some(),"signs_required":1})
         };
         let authorize = |id: &str| {
             if id != canonical && !list.iter().any(|v| v == id) {
                 return Err("This address is not authorized to sign this xite");
+            }
+            if id != canonical && legacy {
+                return Err("The owner must remove and re-add legacy signers to grant EVX publishing access");
             }
             Ok(())
         };
@@ -429,53 +312,12 @@ impl AppState {
                 if identity.as_ref() != Some(&signer) || !list.contains(&signer) {
                     return Err("Select an authorized developer identity for this xite".into());
                 }
+                authorize(&signer)?;
                 let key = self.user_cert_auth_privatekey(address).await?;
                 if epix_crypt::privatekey_to_address(&key)? != signer {
                     return Err("Developer identity changed".into());
                 }
                 (revision, Operation::Local { key })
-            }
-            Request::SiteSignerReview { revision, proposal } => {
-                if owner_key.is_none() {
-                    return Err("The owner key is required to review proposals".into());
-                }
-                (
-                    revision,
-                    Operation::CheckProposal {
-                        text: proposal,
-                        approval: None,
-                    },
-                )
-            }
-            Request::SiteSignerApprove {
-                revision,
-                proposal,
-                digest: expected,
-            } => {
-                let key = owner_key
-                    .clone()
-                    .ok_or("The owner key is required to approve proposals")?;
-                let Some(Prompt::Review {
-                    proof,
-                    digest: reviewed,
-                    issued,
-                }) = pending.lock().unwrap().take()
-                else {
-                    return Err("Review the proposal in this panel first".into());
-                };
-                if proof != digest(proposal.as_bytes())
-                    || reviewed != expected
-                    || issued.elapsed().as_secs() > 600
-                {
-                    return Err("Proposal changed or review expired. Review again.".into());
-                }
-                (
-                    revision,
-                    Operation::CheckProposal {
-                        text: proposal,
-                        approval: Some((reviewed, key)),
-                    },
-                )
             }
             Request::SiteSignerPrepare { revision, pubkey } => {
                 let signer = epix_crypt::signer_address(&pubkey)?;
@@ -490,7 +332,7 @@ impl AppState {
             } => {
                 let signer = epix_crypt::signer_address(&pubkey)?;
                 authorize(&signer)?;
-                let Some(Prompt::Wallet(prompt)) = pending.lock().unwrap().take() else {
+                let Some(prompt) = pending.lock().unwrap().take() else {
                     return Err("Prepare this xite in the wallet first".into());
                 };
                 if prompt.signer != signer
@@ -521,16 +363,7 @@ impl AppState {
             Outcome::Prepared(prompt, payload) => {
                 let answer = json!({"identity":prompt.signer, "modified":prompt.modified,
                     "revision":prompt.revision, "payload":payload});
-                *pending.lock().unwrap() = Some(Prompt::Wallet(prompt));
-                return Ok(answer);
-            }
-            Outcome::Review(prompt, info) => {
                 *pending.lock().unwrap() = Some(prompt);
-                return Ok(info);
-            }
-            Outcome::Proposed(proposal) => {
-                let mut answer = describe(list, digest(&bytes));
-                answer["proposal"] = json!(proposal);
                 return Ok(answer);
             }
             Outcome::Signed(content, signed) => (content, signed),

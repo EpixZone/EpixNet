@@ -3130,6 +3130,7 @@ async fn serve_file_manager(
         match raw {
             Some(raw) => {
                 let facts = evx_view::XiteFacts {
+                    active: content.as_ref(),
                     address: &address,
                     complete: ctx.state.xite_core_complete(&address).await,
                     grant: grant.as_ref(),
