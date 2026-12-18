@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 // Bound the impact of one expensive poll. Real input interrupts this delay.
 const MAX_PAUSE: Duration = Duration::from_secs(2);
+const FOLLOW_UP: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub(super) struct Pacer {
@@ -38,16 +39,20 @@ impl Pacer {
         *host_time += before.elapsed();
         if let Ok(Response::Terminal { ok: true, input }) = &response {
             if wrote || !input.is_empty() {
-                // Don't charge the work of a user command to the next idle
-                // poll. Timed follow-up work should also run promptly.
-                self.last = None;
-                self.interval = 0.0;
-                self.quiet_after = started.elapsed() + Duration::from_secs(2);
+                self.activity(started.elapsed());
             } else {
                 *empty_poll = waiting && started.elapsed() >= self.quiet_after;
             }
         }
         response
+    }
+
+    fn activity(&mut self, elapsed: Duration) {
+        // Exclude the command from the next poll sample but retain the
+        // learned interval. Relearning it on every keystroke lets repeated
+        // interactive bursts spend the budget reserved for later work.
+        self.last = None;
+        self.quiet_after = elapsed + FOLLOW_UP;
     }
 
     pub(super) fn pause(
@@ -91,11 +96,11 @@ impl Pacer {
         }
         let fuel_share = current.fuel.saturating_sub(last.fuel) as f64 / fuel_left as f64;
         let active_share = current.active.saturating_sub(last.active).as_secs_f64() / active_left;
-        // Aim to spend at most half the remaining budget on idle work.
+        // Aim to spend a quarter of the remaining budget on idle work.
         // Smooth periodic timer and checkpoint work over ~16 idle polls.
-        // Keep headroom for user input and shutdown in the last fifth.
-        let horizon = left.as_secs_f64().max(limits.wall_seconds / 5.0);
-        let interval = 2.0 * horizon * fuel_share.max(active_share);
+        // Keep headroom for input and shutdown throughout the last half.
+        let horizon = left.as_secs_f64().max(limits.wall_seconds / 2.0);
+        let interval = 4.0 * horizon * fuel_share.max(active_share);
         self.interval += (interval - self.interval) / 16.0;
         let period = Duration::from_secs_f64(self.interval.min(MAX_PAUSE.as_secs_f64()));
         period
@@ -110,7 +115,7 @@ mod tests {
     use crate::TERMINAL_CEILING;
 
     #[test]
-    fn terminal_activity_resets_the_rate_and_gives_follow_up_work_time() {
+    fn terminal_activity_keeps_the_idle_rate_and_gives_follow_up_work_time() {
         for (output, input) in [("41", ""), ("", "42")] {
             let mut pacer = Pacer {
                 last: Some(Sample {
@@ -147,7 +152,7 @@ mod tests {
             assert!(!exchange("", "", Instant::now()));
             assert!(exchange("", "", Instant::now() - Duration::from_secs(3)));
             assert!(pacer.last.is_none());
-            assert!(pacer.interval.abs() < f64::EPSILON);
+            assert!((pacer.interval - 1.0).abs() < f64::EPSILON);
         }
     }
 
@@ -188,6 +193,34 @@ mod tests {
             assert!(clock.fuel < limits.fuel);
             assert!(clock.active.as_secs_f64() < limits.process_cpu_seconds);
         }
+    }
+
+    #[test]
+    fn repeated_commands_leave_capacity_for_a_final_checkpoint() {
+        let limits = TERMINAL_CEILING;
+        let mut pacer = Pacer::default();
+        let mut clock = Sample {
+            elapsed: Duration::from_secs(10),
+            active: Duration::from_secs(10),
+            fuel: 100_000_000_000,
+        };
+        // Each burst includes typing, the command and its follow-up work.
+        // Model the long quiet stretches as 100 ms reads with timer work.
+        for second in [20, 32, 89, 165, 241, 279, 290] {
+            while clock.elapsed < Duration::from_secs(second) {
+                clock.elapsed += Duration::from_millis(127);
+                clock.active += Duration::from_millis(27);
+                clock.fuel += 270_000_000;
+                clock.elapsed += pacer.delay(&limits, clock);
+                pacer.last = Some(clock);
+            }
+            pacer.activity(clock.elapsed);
+            clock.elapsed += Duration::from_secs(4);
+            clock.active += Duration::from_millis(1600);
+            clock.fuel += 16_000_000_000;
+        }
+        assert!(clock.fuel + 10_000_000_000 < limits.fuel);
+        assert!(clock.active.as_secs_f64() + 1.0 < limits.process_cpu_seconds);
     }
 
     #[test]

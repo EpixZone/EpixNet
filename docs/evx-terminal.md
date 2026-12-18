@@ -39,9 +39,10 @@ and a positive `wait_ms`. After repeated empty reads, EVX measures how much
 fuel and active time the guest uses between polls. If that pace would
 leave little time for user commands, the host waits before resuming the
 interpreter. Input, peer messages, shutdown and revocation interrupt that
-pause. Input or output resets the estimate and gives the guest two
-seconds to handle follow-up work before pacing can resume. The broker
-still honors the requested I/O timeout.
+pause. After input or output, EVX gives the guest 1.5 seconds for
+follow-up work. It retains the previous idle rate and excludes the
+command from the next sample. The broker still honors the requested
+I/O timeout.
 
 This applies to any mobile text session. A guest that treats a poll as a
 clock tick can advance more slowly while idle. Use a zero wait for work
