@@ -2,8 +2,12 @@
 //! list, file digests and signature all pass the normal root promotion checks.
 mod approvals;
 
-use super::*;
+use super::{canonical_address, now_secs, AppState, ManifestGuard};
 use epix_content::signers;
+use epix_core::Address;
+use epix_xite::Xite;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 pub(crate) const COMMANDS: &[&str] = &[
@@ -17,34 +21,36 @@ pub(crate) const COMMANDS: &[&str] = &[
 ];
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 enum Request {
-    SiteSignerList {},
-    SiteSignerReview {
-        revision: String,
-        bundle: String,
-    },
-    SiteSignerAddress {
-        account: String,
-    },
-    SiteSignerChange {
+    #[serde(rename = "siteSignerList")]
+    List {},
+    #[serde(rename = "siteSignerReview")]
+    Review { revision: String, bundle: String },
+    #[serde(rename = "siteSignerAddress")]
+    Address { account: String },
+    #[serde(rename = "siteSignerChange")]
+    Change {
         action: String,
         #[serde(default)]
         signer: String,
         required: Option<u64>,
         revision: String,
     },
-    SiteSignerSign {
+    #[serde(rename = "siteSignerSign")]
+    Sign {
         bundle: Option<String>,
         identity: String,
         revision: String,
     },
-    SiteSignerPrepare {
+    #[serde(rename = "siteSignerPrepare")]
+    Prepare {
         bundle: Option<String>,
         account: String,
         revision: String,
     },
-    SiteSignerComplete {
+    #[serde(rename = "siteSignerComplete")]
+    Complete {
         account: String,
         revision: String,
         modified: f64,
@@ -60,6 +66,41 @@ pub(crate) struct WalletPrompt {
     digest: String,
     salt: Option<Value>,
     bundle: Option<String>,
+}
+
+impl WalletPrompt {
+    // Consume a prompt even if the response is stale or mismatched.
+    fn take(
+        pending: &Mutex<Option<Self>>,
+        signer: &str,
+        revision: &str,
+        modified: f64,
+    ) -> Result<Self, String> {
+        let prompt = pending
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("Prepare this xite in the wallet first")?;
+        if prompt.signer != signer
+            || prompt.modified != modified
+            || prompt.revision != revision
+            || prompt.issued.elapsed().as_secs() > 600
+        {
+            return Err("Wallet prompt expired or changed. Prepare again.".into());
+        }
+        Ok(prompt)
+    }
+
+    fn verify_signature(&self, payload: &str, signature: &str) -> Result<String, String> {
+        if digest(payload.as_bytes()) != self.digest {
+            return Err("Files changed during wallet confirmation. Review again.".into());
+        }
+        let signature = epix_crypt::normalize_wallet_signature(signature)?;
+        if !epix_content::verify_wallet_root(payload, &self.signer, &signature) {
+            return Err("The wallet signature does not match this root and signer".into());
+        }
+        Ok(signature)
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -96,6 +137,32 @@ enum Outcome {
     Partial(Value),
     Prepared(WalletPrompt, String),
     Signed(Value, Vec<u8>),
+}
+
+fn unsigned_root(
+    view: &mut Xite,
+    root: &Value,
+    op: &Operation,
+    modified: f64,
+    version: &str,
+) -> Result<Value, String> {
+    let mut source = root.clone();
+    source["epixnet_version"] = json!(version);
+    // Rebuild the exact root shown to the wallet, including its original salt.
+    let time = if let Operation::Complete { prompt, .. } = op {
+        if let Some(salt) = &prompt.salt {
+            source["edx_salt"] = salt.clone();
+        }
+        prompt.modified
+    } else {
+        modified
+    };
+    view.content = Some(source);
+    let mut fresh = view
+        .prepare_external_root(time)
+        .map_err(|e| e.to_string())?;
+    fresh["signs"] = json!({});
+    Ok(fresh)
 }
 
 // Retain the manifest and tree locks through the entire blocking preparation,
@@ -154,22 +221,7 @@ fn prepare(
             let mut candidate = if let Some(text) = &bundle {
                 approvals::rebuild(&mut view, &root, &revision, text, version)?
             } else {
-                let mut source = root.clone();
-                source["epixnet_version"] = json!(version);
-                let time = if let Operation::Complete { prompt, .. } = &op {
-                    if let Some(salt) = &prompt.salt {
-                        source["edx_salt"] = salt.clone();
-                    }
-                    prompt.modified
-                } else {
-                    modified
-                };
-                view.content = Some(source);
-                let mut fresh = view
-                    .prepare_external_root(time)
-                    .map_err(|e| e.to_string())?;
-                fresh["signs"] = json!({});
-                fresh
+                unsigned_root(&mut view, &root, &op, modified, version)?
             };
             let signer = match &op {
                 Operation::Review => {
@@ -216,18 +268,7 @@ fn prepare(
                     ));
                 }
                 Operation::Complete { prompt, signature } => {
-                    if digest(payload.as_bytes()) != prompt.digest {
-                        return Err(
-                            "Files changed during wallet confirmation. Review again.".into()
-                        );
-                    }
-                    let signature = epix_crypt::normalize_wallet_signature(&signature)?;
-                    if !epix_content::verify_wallet_root(&payload, &prompt.signer, &signature) {
-                        return Err(
-                            "The wallet signature does not match this root and signer".into()
-                        );
-                    }
-                    signature
+                    prompt.verify_signature(&payload, &signature)?
                 }
                 _ => unreachable!(),
             };
@@ -253,6 +294,29 @@ fn prepare(
     Ok(Outcome::Signed(content, signed))
 }
 
+fn check_local_delegate(
+    active: &Value,
+    signer: &str,
+    identity: Option<&str>,
+    has_bundle: bool,
+) -> Result<(), String> {
+    // A bundle can grant a new signer. prepare checks the rebuilt policy before signing.
+    if !has_bundle
+        && active["legacy_evx"] == true
+        && active["signers"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|id| id == signer))
+    {
+        return Err(
+            "The owner must remove and re-add legacy signers to grant EVX publishing access".into(),
+        );
+    }
+    if identity != Some(signer) || (!has_bundle && active["can_sign"] != true) {
+        return Err("Select an authorized developer identity for this xite".into());
+    }
+    Ok(())
+}
+
 impl AppState {
     pub(crate) async fn signer_command(
         &self,
@@ -268,7 +332,7 @@ impl AppState {
         };
         let request: Request = serde_json::from_value(json!({ (name): params }))
             .map_err(|_| "Invalid xite signer parameters")?;
-        if let Request::SiteSignerAddress { account } = request {
+        if let Request::Address { account } = request {
             return epix_crypt::signer_address(&account).map(Value::String);
         }
         let activation = self.activation_read_fresh().await;
@@ -329,11 +393,9 @@ impl AppState {
         };
         let mut active = describe(&root, &revision)?;
         let (expected, operation, bundle) = match request {
-            Request::SiteSignerList {} => return Ok(active),
-            Request::SiteSignerReview { revision, bundle } => {
-                (revision, Operation::Review, Some(bundle))
-            }
-            Request::SiteSignerChange {
+            Request::List {} => return Ok(active),
+            Request::Review { revision, bundle } => (revision, Operation::Review, Some(bundle)),
+            Request::Change {
                 revision,
                 signer,
                 action,
@@ -367,7 +429,7 @@ impl AppState {
                     None,
                 )
             }
-            Request::SiteSignerSign {
+            Request::Sign {
                 revision,
                 identity: signer,
                 bundle,
@@ -377,19 +439,7 @@ impl AppState {
                         .clone()
                         .ok_or("This node lacks the xite owner key")?
                 } else {
-                    if bundle.is_none()
-                        && active["legacy_evx"] == true
-                        && active["signers"]
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|id| id == &signer))
-                    {
-                        return Err("The owner must remove and re-add legacy signers to grant EVX publishing access".into());
-                    }
-                    if identity.as_ref() != Some(&signer)
-                        || (bundle.is_none() && !active["can_sign"].as_bool().unwrap_or(false))
-                    {
-                        return Err("Select an authorized developer identity for this xite".into());
-                    }
+                    check_local_delegate(&active, &signer, identity.as_deref(), bundle.is_some())?;
                     self.user_cert_auth_privatekey(address).await?
                 };
                 if epix_crypt::privatekey_to_address(&key)? != signer {
@@ -397,7 +447,7 @@ impl AppState {
                 }
                 (revision, Operation::Local { signer, key }, bundle)
             }
-            Request::SiteSignerPrepare {
+            Request::Prepare {
                 revision,
                 account,
                 bundle,
@@ -405,29 +455,18 @@ impl AppState {
                 let signer = epix_crypt::signer_address(&account)?;
                 (revision, Operation::Prepare { signer }, bundle)
             }
-            Request::SiteSignerComplete {
+            Request::Complete {
                 revision,
                 account,
                 modified,
                 signature,
             } => {
                 let signer = epix_crypt::signer_address(&account)?;
-                let Some(mut prompt) = pending.lock().unwrap().take() else {
-                    return Err("Prepare this xite in the wallet first".into());
-                };
-                if prompt.signer != signer
-                    || prompt.modified != modified
-                    || prompt.revision != revision
-                    || prompt.issued.elapsed().as_secs() > 600
-                {
-                    return Err("Wallet prompt expired or changed. Prepare again.".into());
-                }
-                {
-                    let bundle = prompt.bundle.take();
-                    (revision, Operation::Complete { prompt, signature }, bundle)
-                }
+                let mut prompt = WalletPrompt::take(pending, &signer, &revision, modified)?;
+                let bundle = prompt.bundle.take();
+                (revision, Operation::Complete { prompt, signature }, bundle)
             }
-            Request::SiteSignerAddress { .. } => unreachable!(),
+            Request::Address { .. } => unreachable!(),
         };
         if expected != revision {
             return Err("This signer list is out of date. Refresh and try again.".into());

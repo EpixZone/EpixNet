@@ -1,5 +1,11 @@
-use super::*;
+use super::{domain, Request, COMMANDS};
 use crate::command::{CommandRegistry, WsSession, WRAPPER_ID_BASE};
+use crate::state::{now_secs, AppState, PendingUpdate, XiteEntry};
+use epix_content::signers;
+use epix_core::Address;
+use epix_xite::{Xite, XiteStorage};
+use serde_json::{json, Value};
+use std::sync::Arc;
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -89,6 +95,21 @@ impl Fixture {
         let current = self.invoke("siteSignerList", json!({})).await.unwrap();
         self.change("add", &current["revision"]).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn signer_list_preserves_wire_format_and_rejects_unexpected_fields() {
+    let f = Fixture::new().await;
+    let list = f.invoke("siteSignerList", json!({})).await.unwrap();
+    for params in [Value::Null, json!([])] {
+        assert_eq!(f.invoke("siteSignerList", params).await.unwrap(), list);
+    }
+    let error = f
+        .invoke("siteSignerList", json!({"extra": true}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("Invalid xite signer parameters"), "{error}");
+    assert!(serde_json::from_value::<Request>(json!({"List": {}})).is_err());
 }
 
 #[tokio::test]

@@ -1,7 +1,10 @@
 //! Portable, incomplete approvals never enter the Xite's files or peer queues.
 //! Rebuild content from local files. A policy change alone can only replace
 //! the listed fields on the last committed root, with the owner's signature.
-use super::*;
+use super::{digest, domain, now_secs};
+use epix_content::signers;
+use epix_xite::Xite;
+use serde_json::{json, Value};
 
 const FIELDS: [&str; 5] = [
     "signers",
