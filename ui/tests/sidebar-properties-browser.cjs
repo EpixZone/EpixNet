@@ -184,6 +184,10 @@ wss.on("connection", ws => {
     else if (cmd === "siteSign") result = signFailure ? {error: "Fixture signing failure"} : "ok";
     else if (cmd === "sitePublish" && publishFailure) result = {error: "No peers available"};
     else if (cmd === "siteSignerList") result = signerState();
+    else if (cmd === "siteSignerReview" || (cmd === "siteSignerChange" && params.action === "threshold")) {
+      result = {...signerState(), pending: {policy: true, bundle: "signed change", signers, approved: [address],
+        signs_required: 2, digest: "a".repeat(64)}};
+    }
     else if (cmd === "siteSignerAddress") result = walletSigner;
     else if (cmd === "siteSignerPrepare") {
       result = {identity: walletSigner, revision: String(revision), modified: 17, payload: wrongDomain ? "invalid domain" : payload};
@@ -370,6 +374,14 @@ async function testXiteSigners(newPage) {
   await refresh(page, "Signer draft retained");
   assert.equal(await input.inputValue(), developer);
   const add = "#form-addsigner button";
+  const threshold = page.locator("#signers-required");
+  await threshold.selectOption("2");
+  assert.equal(await page.locator("#signers-apply").isVisible(), false);
+  await choose(add, false, async () => {
+    assert.match(await page.locator(".signer-confirm").innerText(), /2 of 2 signatures/);
+  });
+  assert.deepEqual(signers, []);
+  await threshold.selectOption("1");
   await choose(add, false, async () => {
     const warning = await page.locator(".notification .signer-confirm").innerText();
     assert.match(warning, /independently.*including EVX code/);
@@ -380,6 +392,29 @@ async function testXiteSigners(newPage) {
   assert.deepEqual(await accept(add, "siteSignerChange"), {action: "add", signer: developer, revision: "1"});
   assert.equal(await input.inputValue(), "");
   assert.equal(await page.locator("#signers-list code").textContent(), developer);
+  assert.equal(await threshold.inputValue(), "1");
+  assert.equal(await threshold.locator("option").count(), 2);
+  await threshold.selectOption("2");
+  const start = commands.length;
+  await choose("#signers-apply", true, async () => {
+    assert.match(await page.locator(".signer-confirm").innerText(), /2 of 2 signatures/);
+  });
+  assert.deepEqual(commands.slice(start).filter(c => c.cmd === "siteSignerChange").map(c => c.params),
+    [{action: "threshold", required: 2, revision: "2"}]);
+  assert.equal(await page.locator("#signers-progress").innerText(), "1 of 2 signed");
+  assert.equal(await page.locator("#signer-owner-sign").isVisible(), false);
+  assert.equal(await page.locator("#signers-publish").isVisible(), false);
+  const bundle = await page.locator("#signers-bundle").inputValue();
+  await page.locator("#signers-clear").click();
+  await ready();
+  await page.locator("#signers-transfer summary").click();
+  await page.locator("#signers-import").fill(bundle);
+  await page.locator("#signers-load").click();
+  await ready();
+  assert.equal(await page.locator("#signers-progress").innerText(), "1 of 2 signed");
+  assert.equal(commands.slice(start).some(c => c.cmd === "sitePublish"), false);
+  await page.locator("#signers-clear").click();
+  await ready();
   assert.deepEqual(await accept(".signer-remove", "siteSignerChange"), {action: "remove", signer: developer, revision: "2"});
   assert.equal(await page.locator("#signer-local-sign").isVisible(), false);
   await input.fill(walletSigner);

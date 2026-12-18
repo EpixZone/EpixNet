@@ -11216,6 +11216,12 @@ impl AppState {
             if !content.is_object() {
                 return Err("Invalid target content.json: expected an object".into());
             }
+            // Upgrades copy files over the target before signing. A single
+            // owner key cannot finish an upgrade on a multisig target.
+            Xite::require_single_signer(&content)?;
+            if let Some(active) = self.content(&address).await {
+                Xite::require_single_signer(&active)?;
+            }
             content
         } else {
             // The template content.json: `<root>/content.json-default` wins (template
@@ -11243,6 +11249,7 @@ impl AppState {
                 "xid_name",
                 "signs",
                 "signers",
+                "signs_required",
                 "signers_required",
                 "signers_sign",
                 epix_content::signers::POLICY,
@@ -18123,6 +18130,9 @@ impl AppState {
                 xite.content.clone(),
             )
         };
+        if let Some(root) = content.as_ref() {
+            Xite::require_single_signer(root)?;
+        }
         if !owned {
             let auth = self.user.read().await.auth_address(address).unwrap_or_default();
             let is_signer = content
@@ -18285,6 +18295,7 @@ impl AppState {
             }
             Err(error) => return Err(format!("Could not read content.json: {error}")),
         };
+        Xite::require_single_signer(&content)?;
         let root = content
             .as_object_mut()
             .ok_or("content.json must contain a JSON object")?;
@@ -24014,7 +24025,7 @@ impl AppState {
             }
         }
         let content = self.content(address).await;
-        let signers = if inner_path.starts_with("data/users/") {
+        let mut signers = if inner_path.starts_with("data/users/") {
             // Anonymous browsing signs nothing: an empty signer list.
             match self.user.read().await.auth_address(identity_xite) {
                 Ok(auth) => vec![Value::from(auth)],
@@ -24028,11 +24039,19 @@ impl AppState {
                 .cloned()
                 .unwrap_or_else(|| vec![Value::from(address)])
         };
-        let signers_required = content
-            .as_ref()
-            .and_then(|c| c.get("signers_required"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
+        let signers_required = match content.as_ref() {
+            Some(root) if inner_path == "content.json" => {
+                let owner = Value::from(canonical_address(Some(root), address));
+                if !signers.contains(&owner) {
+                    signers.push(owner);
+                }
+                match epix_content::signers::required(root) {
+                    Ok(required) => required,
+                    Err(error) => return json!({"error":error}),
+                }
+            }
+            _ => 1,
+        };
         json!({
             "signers": signers,
             "signers_required": signers_required,
@@ -27261,9 +27280,11 @@ impl AppState {
         // index are keyed by. A draft naming another xite would make this one
         // inherit that xite's later grants, so it must keep its own address.
         if inner_path == "content.json" {
-            let claimed = serde_json::from_slice::<Value>(bytes).ok().and_then(|draft| {
-                draft.get("address").and_then(Value::as_str).map(str::to_string)
-            });
+            let draft = serde_json::from_slice::<Value>(bytes).ok();
+            if let Some(root) = draft.as_ref() {
+                Xite::require_single_signer(root)?;
+            }
+            let claimed = draft.as_ref().and_then(|root| root.get("address")).and_then(Value::as_str);
             if claimed.is_some_and(|claimed| claimed != canonical) {
                 return Err(format!("content.json must keep the address {canonical}"));
             }
@@ -27275,6 +27296,11 @@ impl AppState {
             return Err(format!(
                 "the manifest governing {inner_path} changed while waiting to write"
             ));
+        }
+        if inner_path == "content.json" {
+            if let Some(root) = self.content(address).await {
+                Xite::require_single_signer(&root)?;
+            }
         }
         let merge_file = self.is_declared_merge_file(address, inner_path).await;
         let incoming = merge_file
@@ -27492,6 +27518,11 @@ impl AppState {
             }
         };
         let is_optional = verified_optional || local_optional;
+        if governing == "content.json" && (inner_path == "content.json" || is_optional) {
+            if let Some(root) = self.content(address).await {
+                Xite::require_single_signer(&root)?;
+            }
+        }
         let mutation = self.prepare_local_store_mutation(
             self.edx_store().await,
             &canonical,
@@ -27613,6 +27644,9 @@ impl AppState {
                 || canonical_address(current.content.as_ref(), address) != canonical
             {
                 return Err("xite changed before root signing".into());
+            }
+            if let Some(root) = current.content.as_ref() {
+                Xite::require_single_signer(root)?;
             }
             current.content.clone()
         };
@@ -30510,10 +30544,21 @@ impl AppState {
                 // or a removed developer's stale root from a working tree.
                 let stored = serde_json::from_slice::<Value>(&body).ok();
                 let active = xite.content.as_ref();
-                let versioned = [active, stored.as_ref()].into_iter().flatten()
-                    .any(|root| root.get(epix_content::signers::POLICY).is_some());
-                if versioned && stored.as_ref() != active {
-                    return Err("Sign or revert content.json edits before publishing".into());
+                let protected = [active, stored.as_ref()].into_iter().flatten().any(|root| {
+                    root.get(epix_content::signers::POLICY).is_some()
+                        || epix_content::signers::required(root) != Ok(1)
+                });
+                if protected {
+                    if stored.as_ref() != active {
+                        return Err("Sign or revert content.json edits before publishing".into());
+                    }
+                    // A local draft may have been adopted without validating
+                    // its signatures. Peer publication always needs the proof.
+                    let canonical = canonical_address(active, address);
+                    let addr = Address::parse(canonical).map_err(|e| e.to_string())?;
+                    Xite::new(addr, xite.storage.clone())
+                        .stage_content(&body)
+                        .map_err(|e| format!("Collect all required signatures before publishing. {e}"))?;
                 }
             }
             body

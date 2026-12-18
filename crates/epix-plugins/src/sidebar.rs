@@ -263,7 +263,32 @@ fn signer_panel(language: &str) -> String {
              <input class='text' id='signer-address' aria-label='{address}' type='text' placeholder='epix1…' autocomplete='off' autocapitalize='off' spellcheck='false' required/>\
              <button class='button' type='submit'>{add}</button></div>\
            </form>\
+           <div id='signers-threshold' hidden>\
+            <label for='signers-required'>{required}</label>\
+            <div class='sidebar-form-row'>\
+             <select class='text' id='signers-required'></select>\
+             <button type='button' class='button' id='signers-apply' hidden>{apply}</button>\
+            </div>\
+           </div>\
+           <p class='sidebar-help' id='signers-count' hidden></p>\
            <p class='sidebar-help' id='signers-policy'></p>\
+           <div id='signers-pending' hidden>\
+            <strong id='signers-progress' role='status'></strong>\
+            <p id='signers-update' class='sidebar-help'></p>\
+            <code id='signers-digest' dir='ltr'></code>\
+            <p class='sidebar-help'>{share}</p>\
+            <textarea class='text' id='signers-bundle' rows='2' readonly aria-label='{approval}' dir='ltr' spellcheck='false'></textarea>\
+            <div class='sidebar-section-heading'>\
+             <button type='button' class='link-right' id='signers-copy'>{copy_approval}</button>\
+             <button type='button' class='link-right' id='signers-clear'>{clear}</button>\
+            </div>\
+           </div>\
+           <details id='signers-transfer' hidden>\
+            <summary>{received}</summary>\
+            <textarea class='text' id='signers-import' rows='3' placeholder='{paste}' aria-label='{paste}' dir='ltr' autocomplete='off' spellcheck='false'></textarea>\
+            <button type='button' class='button' id='signers-load'>{review}</button>\
+           </details>\
+           <button class='button' type='button' id='signer-owner-sign' hidden>{owner_sign}</button>\
            <div id='signer-local' hidden>\
             <div class='sidebar-section-heading'><span>{local}</span>\
              <button class='link-right' type='button' id='signer-local-copy'>{copy}</button></div>\
@@ -285,6 +310,16 @@ fn signer_panel(language: &str) -> String {
           <button class='button' type='button' id='signers-publish' hidden>{retry}</button>\
          </li>",
         title = t("Delegated addresses"),
+        required = t("Signatures required"),
+        apply = t("Apply"),
+        share = t("Sign with another address here or send this approval to the next signer. For file updates, each signer needs the same local files."),
+        approval = t("Signed approval"),
+        copy_approval = t("Copy approval"),
+        clear = t("Clear"),
+        received = t("Add an approval"),
+        paste = t("Paste an approval from another signer"),
+        review = t("Review approval"),
+        owner_sign = t("Sign as owner"),
         refresh = t("Refresh"),
         address = t("Developer signing address"),
         add = t("Add"),
@@ -738,6 +773,9 @@ mod tests {
         assert!(signers.contains("id='signers-content' hidden"));
         assert!(signers.contains("id='form-addsigner' hidden"));
         assert!(signers.contains("id='signer-local-sign' hidden"));
+        assert!(signers.contains("id='signers-required'"));
+        assert!(signers.contains("id='signers-pending' hidden"));
+        assert!(signers.contains("id='signer-owner-sign' hidden"));
         assert!(signers.contains("id='signer-wallet-sign' hidden"));
         assert!(!signers.contains("privatekey"));
         assert!(html.contains("id='peer-endpoint' class='text'"), "peer input uses the shared input treatment");

@@ -914,6 +914,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EcdsaSign),
         Arc::new(SiteSignMessage),
         Arc::new(XiteSigner("siteSignerList")),
+        Arc::new(XiteSigner("siteSignerReview")),
         Arc::new(XiteSigner("siteSignerChange")),
         Arc::new(XiteSigner("siteSignerSign")),
         Arc::new(XiteSigner("siteSignerAddress")),
@@ -3048,7 +3049,7 @@ impl WsCommand for EcdsaSign {
                 // manifest signature in the same way.
                 if data.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
                     || data.starts_with(epix_content::signers::DOMAIN)
-                    || data.starts_with("1:epix1")
+                    || is_xite_signer_list(data)
                 {
                     return Err("ecdsaSign: the identity key does not sign content.json \
                                 payloads"
@@ -3078,6 +3079,12 @@ impl WsCommand for XiteSigner {
     }
 }
 
+fn is_xite_signer_list(message: &str) -> bool {
+    message.split_once(":epix1").is_some_and(|(n, _)| {
+        !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 /// `siteSignMessage(message)` - sign an arbitrary message with the BOUND
 /// XITE's own private key, proving control of the xite address itself.
 ///
@@ -3098,7 +3105,7 @@ impl WsCommand for SiteSignMessage {
         let message = arg_str(p, "message", 0).ok_or("siteSignMessage: message required")?;
         if message.starts_with(epix_content::signers::DOMAIN)
             || message.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
-            || message.starts_with("1:epix1")
+            || is_xite_signer_list(message)
             // A bare JSON manifest is also a valid root signature. Continue
             // accepting ordinary JSON challenges for ownership verification.
             || (message.starts_with('{')

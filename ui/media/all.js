@@ -2017,7 +2017,7 @@ if (window.getComputedStyle(document.body).transform) {
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionEvxRequest(message);
       } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
-                 cmd === "siteSignerList" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
+                 cmd === "siteSignerList" || cmd === "siteSignerReview" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
                  cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete") {
         // Only the trusted wrapper can manage grants, change root signers
         // or request signing with an identity or external wallet.

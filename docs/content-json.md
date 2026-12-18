@@ -37,12 +37,41 @@ manifests and child manifests are not backfilled with root authoring defaults.
 Drag the floating icon left and open **Manage → Delegated addresses**.
 
 1. The developer copies **Your signing address**, or selects **Connect wallet** and copies the displayed `epix1` address.
-2. The owner pastes that address and selects **Add**. Confirm the address and publish the list.
-3. Once the update reaches the developer, they can edit files and use **Sign and publish** on their own.
+2. The owner pastes the address, chooses **Signatures required after adding**, and selects **Add**. Choose **2 of 2** for the first delegate to require both signatures from the start.
+3. Once the update reaches the developer, they can sign with their local identity or wallet. By default, each delegate can publish independently.
 
-Each delegate can publish independently, including changes to EVX programs.
-Device permissions and execution limits still apply. Only the owner can add
-or remove addresses. This panel supports one required root signature.
+### Require multiple signatures
+
+The owner selects **Signatures required** and **Apply**. The owner counts
+as one eligible address. For example, two delegates plus the owner give
+three addresses. With **2 of 3**, any two can sign, including both delegates.
+
+The owner controls the list and threshold. Changing either signs the existing
+file list without picking up local edits. The new root needs the new number
+of approvals before it goes live. Finish or set aside local edits to published
+files before changing signing rules. The owner can lower the threshold to one
+alone. Lower it before removing an address if too few signers would remain.
+
+1. For a file update, start with the same published Xite, local edits and
+   EpixNet version on each signing device. Use **Sign as owner** or **Sign
+   update**. A change to signing rules starts with the owner's signature.
+2. Switch to another authorized wallet on the same device, or select **Copy
+   approval**. Send the approval to the next signer. It contains signatures
+   and the information needed to rebuild the update, without keys or files.
+3. On another device, open **Add an approval**, paste it and select **Review
+   approval**. Check the rule changes or local files, signing addresses and
+   digest. Sign and pass the updated approval to the next signer if needed.
+4. The last signature publishes the Xite. Until then the signed root stays
+   unchanged. Save the approval before closing the page. **Clear** removes
+   the local copy. Copies already shared can still be used for that revision.
+
+The owner signs the threshold and ordered addresses in both `signers_sign`
+and the versioned publishing policy. Peers count distinct authorized signatures
+in `signs` over the same canonical root. The threshold covers root updates
+including EVX code. Child manifests keep their own signing rules. Device
+permissions and execution limits still apply.
+
+### Access and wallet compatibility
 
 Select **Remove** to revoke access. Updated peers reject older signer lists
 once they receive the revocation. Older clients and offline peers may still

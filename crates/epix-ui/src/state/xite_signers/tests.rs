@@ -114,6 +114,8 @@ async fn signer_commands_only_accept_bound_wrapper_requests() {
     }
     for statement in [
         "1:epix1developer,epix1owner",
+        "2:epix1developer,epix1owner",
+        "10:epix1developer,epix1owner",
         "EpixNet-signers-v1\0x",
         "EpixNet-content-v1\0x",
         r#"{"address":"owner","files":{}}"#,
@@ -600,4 +602,190 @@ async fn epix_wallet_owner_signs_without_installing_a_key_and_verifies_only_boun
             .unwrap(),
         true
     );
+}
+
+impl Fixture {
+    async fn threshold(&self, active: &Value, required: u64) -> Result<Value, String> {
+        self.invoke(
+            "siteSignerChange",
+            json!({"action":"threshold","required":required,"revision":active["revision"]}),
+        )
+        .await
+    }
+
+    async fn sign_update(&self, active: &Value, signer: &str) -> Result<Value, String> {
+        self.invoke("siteSignerSign",json!({"identity":signer,"revision":active["revision"],"bundle":active["pending"]["bundle"]})).await
+    }
+
+    async fn review(&self, active: &Value, bundle: &Value) -> Result<Value, String> {
+        self.invoke(
+            "siteSignerReview",
+            json!({"revision":active["revision"],"bundle":bundle}),
+        )
+        .await
+    }
+
+    async fn sign_wallet(&self, active: &Value, address: &str, key: &str) -> Result<Value, String> {
+        let account = wallet_account(address);
+        let prompt = self.invoke("siteSignerPrepare",json!({
+            "account":account,"revision":active["revision"],"bundle":active["pending"]["bundle"]
+        })).await?;
+        let signature = personal_signature(prompt["payload"].as_str().unwrap(), key);
+        self.invoke("siteSignerComplete",json!({
+            "account":account,"revision":active["revision"],"modified":prompt["modified"],"signature":signature
+        })).await
+    }
+}
+
+#[tokio::test]
+async fn threshold_changes_require_real_approvals_and_never_absorb_edits() {
+    let f = Fixture::with_evx().await;
+    let initial = f.add().await;
+    let original = f.root();
+    for invalid in [0, 3, u64::MAX] {
+        assert!(f.threshold(&initial, invalid).await.is_err());
+    }
+    f.storage.write("index.html", b"pending").unwrap();
+    assert!(f
+        .threshold(&initial, 2)
+        .await
+        .unwrap_err()
+        .contains("missing or changed"));
+    assert_eq!(f.root(), original);
+    f.storage.write("index.html", b"first").unwrap();
+    f.storage.write("unpublished.txt", b"pending").unwrap();
+    let change = f.threshold(&initial, 2).await.unwrap();
+    assert_eq!(change["revision"], initial["revision"]);
+    assert_eq!(change["pending"]["approved"], json!([f.owner]));
+    assert_eq!(change["pending"]["signs_required"], 2);
+    assert_eq!(f.root(), original);
+    let bundle = &change["pending"]["bundle"];
+    let mut tampered: Value = serde_json::from_str(bundle.as_str().unwrap()).unwrap();
+    tampered["policy"]["signs_required"] = json!(1);
+    assert!(f
+        .review(&initial, &json!(tampered.to_string()))
+        .await
+        .is_err());
+    tampered["policy"]["signs_required"] = json!(2);
+    tampered["policy"]["title"] = json!("unreviewed");
+    assert!(f
+        .review(&initial, &json!(tampered.to_string()))
+        .await
+        .is_err());
+    let reviewed = f.review(&initial, bundle).await.unwrap();
+    assert_eq!(reviewed["pending"], change["pending"]);
+    assert!(f.sign_wallet(&reviewed, &f.owner, &f.key).await.is_err());
+    f.storage.write("index.html", b"other edit").unwrap();
+    assert!(f
+        .sign_wallet(&reviewed, &f.delegate, &f.developer_key)
+        .await
+        .is_err());
+    assert_eq!(f.root(), original);
+    f.storage.write("index.html", b"first").unwrap();
+    let updated = f
+        .sign_wallet(&reviewed, &f.delegate, &f.developer_key)
+        .await
+        .unwrap();
+    assert_eq!(updated["signs_required"], 2);
+    assert_eq!(f.root()["files"], original["files"]);
+    assert!(f.is_publisher(&f.root()).await);
+    assert!(f.review(&updated, bundle).await.is_err());
+    assert!(f.change("remove", &updated["revision"]).await.is_err());
+
+    // The owner manages policy independently. Lowering it explicitly still
+    // signs only the last committed files and invalidates outstanding approvals.
+    let draft = f.sign_update(&updated, &f.delegate).await.unwrap();
+    let lowered = f.threshold(&updated, 1).await.unwrap();
+    assert_eq!(lowered["signs_required"], 1);
+    assert_eq!(f.root()["files"], original["files"]);
+    assert!(f.sign_update(&draft, &f.owner).await.is_err());
+}
+
+#[tokio::test]
+async fn separate_signers_must_approve_the_same_files_and_revision() {
+    let f = Fixture::new().await;
+    let initial = f.add().await;
+    let requested = f.threshold(&initial, 2).await.unwrap();
+    let active = f.sign_update(&requested, &f.delegate).await.unwrap();
+    let original = f.root();
+    f.storage.write("index.html", b"second").unwrap();
+    let first = f.sign_update(&active, &f.owner).await.unwrap();
+    assert_eq!(first["pending"]["approved"], json!([f.owner]));
+    assert_eq!(f.root(), original);
+    assert!(f.sign_update(&first, &f.owner).await.is_err());
+    let bundle = &first["pending"]["bundle"];
+    let mut forged: Value = serde_json::from_str(bundle.as_str().unwrap()).unwrap();
+    forged["signatures"][&f.delegate] = forged["signatures"][&f.owner].take();
+    assert!(f.review(&active, &json!(forged.to_string())).await.is_err());
+    let verified = f.review(&active, bundle).await.unwrap();
+    f.storage.write("index.html", b"unexpected edit").unwrap();
+    assert!(f.sign_update(&verified, &f.delegate).await.is_err());
+    assert!(f.review(&active, bundle).await.is_err());
+    assert_eq!(f.root(), original);
+    f.storage.write("index.html", b"second").unwrap();
+    let complete = f.sign_update(&first, &f.delegate).await.unwrap();
+    assert_ne!(complete["revision"], active["revision"]);
+    assert!(complete.get("pending").is_none());
+    let signed = f.root();
+    assert_ne!(signed["files"], original["files"]);
+    assert!(epix_content::verify_signer(&signed, &f.owner));
+    assert!(epix_content::verify_signer(&signed, &f.delegate));
+    assert!(f.sign_update(&first, &f.delegate).await.is_err());
+}
+
+#[tokio::test]
+async fn three_signers_can_pass_two_approvals_and_publish_once() {
+    let f = Fixture::new().await;
+    let initial = f.add().await;
+    let third_key = epix_crypt::new_private_key();
+    let third = epix_crypt::privatekey_to_address(&third_key).unwrap();
+    let setup = f
+        .invoke(
+            "siteSignerChange",
+            json!({"revision":initial["revision"],"action":"add","signer":third}),
+        )
+        .await
+        .unwrap();
+    let original = f.root();
+    let owner = f.threshold(&setup, 3).await.unwrap();
+    let pair = f.sign_wallet(&owner, &third, &third_key).await.unwrap();
+    assert_eq!(pair["pending"]["approved"].as_array().unwrap().len(), 2);
+    assert_eq!(f.root(), original);
+    let active = f.sign_update(&pair, &f.delegate).await.unwrap();
+    assert_eq!(active["signs_required"], 3);
+    assert_eq!(f.root()["signs"].as_object().unwrap().len(), 3);
+    let lower = f.threshold(&active, 2).await.unwrap();
+    let two = f.sign_update(&lower, &f.delegate).await.unwrap();
+    let first = f.sign_wallet(&two, &third, &third_key).await.unwrap();
+    let published = f.sign_update(&first, &f.delegate).await.unwrap();
+    assert_eq!(published["signs_required"], 2);
+    assert!(f.root()["signs"].get(&f.owner).is_none());
+    assert!(f.is_publisher(&f.root()).await);
+}
+
+#[tokio::test]
+async fn first_delegate_can_join_without_ever_getting_sole_signing_power() {
+    let f = Fixture::new().await;
+    let prior = f.root();
+    let current = f.invoke("siteSignerList", json!({})).await.unwrap();
+    let pending = f
+        .invoke(
+            "siteSignerChange",
+            json!({
+                "revision":current["revision"], "action":"add", "signer":f.delegate, "required":2
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.root(), prior);
+    assert!(!pending["can_sign"].as_bool().unwrap());
+    assert!(f.sign_update(&current, &f.delegate).await.is_err());
+    let review = f
+        .review(&current, &pending["pending"]["bundle"])
+        .await
+        .unwrap();
+    let committed = f.sign_update(&review, &f.delegate).await.unwrap();
+    assert_eq!(committed["signs_required"], 2);
+    assert_eq!(f.root()[signers::POLICY]["revision"], 1);
+    assert_eq!(f.root()["signs"].as_object().unwrap().len(), 2);
 }
