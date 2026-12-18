@@ -7,6 +7,7 @@ const {chromium} = require(process.env.EPIX_BROWSER_TEST_TOOLS
 const [, , port, root] = process.argv;
 const url = "http://127.0.0.1:" + Number(port) + "/Config";
 const output = process.env.EPIX_BROWSER_TEST_OUTPUT;
+const coverageDir = process.env.EPIX_CONFIG_COVERAGE;
 const config = () => JSON.parse(fs.readFileSync(path.join(root, "private", "config.json"), "utf8"));
 
 async function snapshot(page, name) {
@@ -14,6 +15,31 @@ async function snapshot(page, name) {
     fs.mkdirSync(output, {recursive: true});
     await page.screenshot({path: path.join(output, name + ".png")});
   }
+}
+
+// Config embeds the same script verbatim on each navigation. Merge only
+// Chromium's measurements of that exact source, excluding other inline scripts.
+async function reportCoverage(scripts) {
+  const v8toIstanbul = require("./coverage-tools/node_modules/v8-to-istanbul");
+  const {createCoverageMap} = require("./coverage-tools/node_modules/istanbul-lib-coverage");
+  const {createContext} = require("./coverage-tools/node_modules/istanbul-lib-report");
+  const reports = require("./coverage-tools/node_modules/istanbul-reports");
+  const repo = path.resolve(__dirname, "../..");
+  const file = path.join(repo, "crates/epix-ui/src/config_page.js");
+  const source = fs.readFileSync(file, "utf8");
+  const coverageMap = createCoverageMap({});
+  for (const entry of scripts) {
+    if (entry.source !== source) continue;
+    const converter = v8toIstanbul(file, 0, {source});
+    await converter.load();
+    converter.applyCoverage(entry.functions);
+    coverageMap.merge(converter.toIstanbul());
+  }
+  const summary = coverageMap.getCoverageSummary().toJSON();
+  assert.ok(summary.lines.covered && summary.branches.total, "Chromium measured the Config script");
+  reports.create("lcovonly", {file: "config-lcov.info", projectRoot: repo})
+    .execute(createContext({dir: coverageDir, coverageMap}));
+  console.log("Config coverage", summary);
 }
 
 async function run() {
@@ -31,6 +57,15 @@ async function run() {
     const category = name => page.getByRole("link", {name, exact: true}).click();
     const search = page.getByRole("searchbox");
     const visibleKeys = () => page.locator(".setting:visible").evaluateAll(rows => rows.map(r => r.dataset.key));
+    // Navigation discards the previous document's V8 counters. Take a
+    // snapshot before each redirect and restart recording for the next page.
+    const scripts = [];
+    if (coverageDir) await page.coverage.startJSCoverage();
+    async function beforeNavigation() {
+      if (!coverageDir) return;
+      scripts.push(...await page.coverage.stopJSCoverage());
+      await page.coverage.startJSCoverage();
+    }
     await page.goto(url);
     assert.deepEqual(errors, []);
     assert.deepEqual(await visibleKeys(), ["language", "startup_browser", "ui_port", "log_level"]);
@@ -67,6 +102,10 @@ async function run() {
     assert.equal(await page.locator("#results").innerText(), "No matching settings");
     await page.locator("#clear").click();
     assert.ok(await field("tor").isVisible());
+    await search.fill("ui_port");
+    assert.equal(await page.locator("#results").innerText(), "1 result");
+    await search.press("Escape");
+    assert.ok(await field("tor").isVisible());
     await search.fill("open_browser");
     assert.deepEqual(await visibleKeys(), ["startup_browser"]);
     await field("startup_browser").selectOption("system");
@@ -85,6 +124,7 @@ async function run() {
     await snapshot(page, "review");
     assert.equal(posts.length, 0);
     async function save() {
+      await beforeNavigation();
       await Promise.all([
         page.waitForEvent("load"),
         page.getByRole("button", {name: "Save settings"}).click()
@@ -147,9 +187,16 @@ async function run() {
     assert.ok(await page.locator("#bottom-save").evaluate(el => el.scrollWidth === el.clientWidth));
     await page.locator(".undo:visible").click();
     await page.locator("#category").selectOption("epix-chain");
+    await beforeNavigation();
     await page.locator("button[value=xidClearCache]").click();
     await page.locator(".notification-done").waitFor();
     assert.deepEqual([...posts.at(-1).keys()].sort(), ["action", "csrf"]);
+
+    await page.locator("#category").selectOption("general");
+    await field("ui_port").fill("4.3e4");
+    await save();
+    assert.equal(config().ui_port, "43000", "submit the integer accepted by native validation");
+    if (coverageDir) await reportCoverage([...scripts, ...await page.coverage.stopJSCoverage()]);
 
     const basic = await browser.newPage({javaScriptEnabled: false});
     basic.setDefaultTimeout(5000);

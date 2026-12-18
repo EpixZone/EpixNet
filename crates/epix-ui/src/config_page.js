@@ -35,6 +35,13 @@
     return true;
   }
 
+  function resultsLabel(total) {
+    if (mode === "review") return "Unsaved changes";
+    if (mode === "pending") return "Waiting for restart";
+    if (total === 0) return "No matching settings";
+    return total === 1 ? "1 result" : total + " results";
+  }
+
   function show() {
     const terms = words(search.value);
     const browsing = mode === "category";
@@ -55,10 +62,7 @@
     picker.value = browsing ? active : "";
     byId("results").parentElement.hidden = browsing;
     byId("clear").textContent = mode === "search" ? "Clear search" : "Back to settings";
-    let message = total ? total + (total === 1 ? " result" : " results") : "No matching settings";
-    if (mode === "review") message = "Unsaved changes";
-    if (mode === "pending") message = "Waiting for restart";
-    byId("results").textContent = message;
+    byId("results").textContent = resultsLabel(total);
     review.setAttribute("aria-pressed", String(mode === "review"));
   }
 
@@ -67,7 +71,7 @@
     mode = next;
     if (mode !== "search") search.value = "";
     show();
-    window.scrollTo(0, 0);
+    globalThis.scrollTo(0, 0);
   }
 
   function openCategory(id) {
@@ -83,7 +87,7 @@
     });
   }
   picker.addEventListener("change", () => openCategory(picker.value));
-  window.addEventListener("hashchange", () => navigate("category", location.hash.slice(1)));
+  globalThis.addEventListener("hashchange", () => navigate("category", location.hash.slice(1)));
   search.addEventListener("input", () => navigate(search.value.trim() ? "search" : "category"));
   search.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.isComposing || mode !== "search") return;
@@ -112,6 +116,11 @@
   function value(control) {
     return control.type === "checkbox" ? String(control.checked) : control.value;
   }
+  function savedValue(control) {
+    if (control.type === "checkbox") return String(control.defaultChecked);
+    if (control.tagName === "SELECT") return control.querySelector("option[selected]").value;
+    return control.defaultValue;
+  }
   function update(event) {
     changed.clear();
     for (const {row, control, initial} of fields) {
@@ -136,9 +145,7 @@
   for (const row of form.querySelectorAll(".setting[data-default]")) {
     const control = row.querySelector(".field > *");
     if (control.disabled || control.readOnly) continue;
-    const initial = control.type === "checkbox" ? String(control.defaultChecked)
-      : control.tagName === "SELECT" ? control.querySelector("option[selected]").value
-      : control.defaultValue;
+    const initial = savedValue(control);
     fields.push({row, control, initial});
     function set(next) {
       if (control.type === "checkbox") control.checked = next === "true";
@@ -203,10 +210,12 @@
     for (const {row, control} of fields) {
       if (formData.has("action") || !changed.has(row)) formData.delete(control.name);
       else if (control.type === "checkbox") formData.set(control.name, value(control));
+      // Native number inputs also accept whole numbers written as 1e3 or 1000.0.
+      else if (control.type === "number") formData.set(control.name, String(control.valueAsNumber));
     }
   });
 
-  window.addEventListener("pageshow", () => update());
+  globalThis.addEventListener("pageshow", () => update());
   search.parentElement.hidden = false;
   picker.hidden = false;
   navigate("category", location.hash.slice(1));
