@@ -200,10 +200,15 @@ alloyed stablecoins, and network fees payable in allUSDC.
 
 To check in the pinned build:
 
-1. No TechSonix fee is taken on swaps. The Epix swap code (`epix-swap/`) shows
-   network fees only. The upstream Keplr code still contains a `SwapFeeBps`
-   setting for its own swap page. Confirm that page and its fee are not
-   reachable in the Epix build.
+1. **Checked 2026-12-17: TechSonix takes no fee on swaps.** In the released
+   `wallet-021052e328b9` bundle (SHA-256 matches `shells/wallet-ext.sha256`),
+   the Epix swap code has no fee receiver. Users pay network gas and the
+   Osmosis pool fee, which goes to liquidity providers. The upstream Keplr
+   swap page (0.75%) and bridge send (0.1%) are still in the code and pay
+   Keplr's addresses, but both need `KEPLR_API_ENDPOINT`. The wallet's
+   `build-dist.yml` does not set it, the swap tab always opens the Epix page,
+   and the bundle has no Keplr or Skip swap API host. If that variable is ever
+   set, Keplr's fee path returns; a build check should prevent that.
 2. Which services the swap flow calls (Osmosis RPC/LCD, IBC relayer status,
    price sources). Add them to the privacy inventory.
 3. Whether swaps should be offered in every release country.

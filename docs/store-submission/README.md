@@ -48,8 +48,8 @@ the store rules and lists the new work.
    and prepare the fallback switch for scheduled jobs on iOS before submitting.
 2. **Redo the wallet assessment for swaps.** The pinned wallet now swaps on
    Osmosis through the IBC bridge. Check Apple 3.1.5(iii) for the release
-   countries, list swaps in Play's financial features declaration, and confirm
-   no swap fee path to Keplr or TechSonix is reachable.
+   countries and list swaps in Play's financial features declaration.
+   TechSonix takes no swap fee (checked 2026-12-17 in the pinned build).
 3. **Update the public privacy policy.** The live page is dated 2026-09-16. Add
    EVX, background sync and alerts, swap services, Android location for
    discovery on 12L and older, and xite extensions. Confirm the support and

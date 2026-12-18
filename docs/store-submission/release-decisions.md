@@ -18,6 +18,7 @@ guideline quotes are in [Changes since 0.5.11](changes-since-0.5.11.md).
   to EPIX. Decide how Apple 3.1.5(iii) ("approved exchange", licensing per
   country) applies to a non-custodial swap the user signs, and which release
   countries get it. List swaps in Play's financial features declaration.
+  TechSonix takes no fee on swaps; users pay network gas and pool fees.
 - **Android location for mesh.** Keep the `location` foreground service type
   (manual use case and video in the Play declaration) or limit background mesh
   to Android 13 and later and drop it.

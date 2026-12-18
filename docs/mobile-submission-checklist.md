@@ -29,7 +29,8 @@ The September candidate (0.5.11) is superseded. See
 - [ ] Write the EVX and background-job reviewer notes, and add an iOS build
   switch that drops scheduled jobs, as a fallback if review objects.
 - [ ] Reassess the wallet now that it swaps on Osmosis with an IBC bridge
-  (Apple 3.1.5(iii), Play financial features). Confirm no swap fee is taken.
+  (Apple 3.1.5(iii), Play financial features). TechSonix takes no swap fee
+  (checked 2026-12-17 in the pinned wallet build).
 - [ ] Update the live privacy and terms pages (dated 2026-09-16) for EVX,
   background sync and alerts, swaps, Android location and xite extensions.
 - [ ] Enable Wi-Fi Aware on the iOS App ID and App Store profile.

@@ -90,7 +90,8 @@ a local xite list and links to community destinations in Discovery.
    without internet. [ANDROID: the foreground service notification shows while
    mesh is active.]
 10. **Wallet swaps.** Swaps run on Osmosis and are signed by the user in the
-    wallet. TechSonix does not hold funds [CONFIRM NO FEE IS TAKEN].
+    wallet. TechSonix does not hold funds and takes no fee; users pay network fees and
+    the Osmosis pool fee.
 11. **Android only:** a xite can offer a verified browser extension, installed
     only after the user approves it in a native dialog.
 
