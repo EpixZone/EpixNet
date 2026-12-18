@@ -40,7 +40,7 @@ At boot the node reads `xid_pin.json` from its data root:
   trusted, so forging it requires controlling the quorum of those operators
   and a majority of the ones that answer, nothing more. At the default quorum
   of 2 that means two colluding operators while a third is unreachable. The
-  Config page ("RPC endpoints that must agree on first start") offers 1 to 4:
+  **Config > Epix Chain > Required RPC agreement** menu offers 1 to 4.
   3 or 4 removes that case but needs that many endpoints online for a cold
   start; 1 trusts whichever single endpoint answers. The value is capped at
   the number of configured endpoints.

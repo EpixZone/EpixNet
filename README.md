@@ -58,11 +58,11 @@ executable beside it, which runs the node and managed browser together. If it
 is missing, use the desktop setup above, select `--browser system`, or run
 headless. EpixNet does not silently switch to a different browser.
 
-Save a choice under **Browser for standalone node startup** on the Config
-page. `--browser epix|system` overrides `EPIX_BROWSER=epix|system`, which
-overrides the saved choice. Disabling browser opening on startup or setting
-`EPIX_HEADLESS=1` prevents automatic browser opening. These choices do not
-change your operating system's default browser.
+In **Config > General > Browser on startup**, choose **EpixNet Browser**,
+**System browser**, or **No browser**. Choosing **No browser** (`open_browser=false`)
+or setting `EPIX_HEADLESS=1` prevents automatic opening even with `--browser`.
+Otherwise, `--browser epix|system` overrides `EPIX_BROWSER=epix|system`, which
+overrides the saved choice. Your operating system's default browser stays the same.
 
 Startup reads these choices from the current data directory before applying a
 queued restore or profile move. Browser preferences introduced by that operation
@@ -216,19 +216,29 @@ before. `epix-server --help` lists the actions.
 
 ## Settings you can change
 
+Open **Config** and choose a category, or press `/` to search across all
+settings by name or config key. Edits stay with you as you move between
+categories. Use **Review changes** to see them together before saving.
+
+Under **Storage**, **Optional files for new xites** controls what to download
+by default. If a publisher blocks preloading, **Preload or use on demand**
+fetches files as you open them and **Preload or skip** leaves them off.
+**Keep full copies** also applies to existing active xites and overrides
+publisher defaults.
+
 Set these before you start EpixNet to change how it runs:
 
 | Setting | What it does | Default |
 | --- | --- | --- |
 | `EPIX_HEADLESS=1` | Serve the network but never open a browser (for servers). | off |
-| `EPIX_BROWSER=epix` or `system` | Choose the browser for standalone node startup. The `--browser` flag takes precedence. | saved choice, otherwise `epix` |
+| `EPIX_BROWSER=epix` or `system` | Choose the standalone node's browser when automatic opening is enabled. The `--browser` flag takes precedence. | saved choice, otherwise `epix` |
 | `EPIX_UI_ADDR` | The address the dashboard listens on. | `127.0.0.1:42222` |
 | `EPIX_TOR` | Node Tor mode: `enable`, `disable`, or `always`. `always` requires Tor for node peer traffic; browser and wallet routing have separate controls. | `enable` |
 | `EPIX_DATA_DIR` | Where EpixNet keeps its data (xites, keys, settings). The `--data-dir` option does the same and wins. | see below |
 
 If dashboard port `42222` is already taken, EpixNet tries each next port in order until one is available. The selected dashboard port is saved in `ui_port` inside your data folder. For simultaneous standalone nodes, use `EPIX_HEADLESS=1` or `--browser system` and a separate `EPIX_DATA_DIR` per instance. The managed EpixNet Browser retains its single active profile policy.
 
-To choose a desktop dashboard port, set `"ui_port": 44990` in `<data folder>/private/config.json`, or change **Desktop dashboard port** on the Config page, then restart. Numeric strings such as `"44990"` also work; `uiport` is not a setting. `EPIX_UI_ADDR` overrides this setting, which overrides the legacy `epixnet.conf` port. A non-default dashboard port must be available or startup fails.
+To choose a desktop dashboard port, set `"ui_port": 44990` in `<data folder>/private/config.json`, or change **Config > General > Dashboard port**, then restart. Numeric strings such as `"44990"` also work; `uiport` is not a setting. `EPIX_UI_ADDR` overrides this setting, which overrides the legacy `epixnet.conf` port. A non-default dashboard port must be available or startup fails.
 
 The local Tor SOCKS proxy starts at `42322`. The desktop EpixNet Browser's xite HTTP proxy starts at `42422`, and its I2P HTTP proxy starts at `42522`. Each holds the first available loopback port from its starting point, so another node or application can keep its existing listener. Automatic dashboard and proxy selection skips `43110` through `43113`. Clients use the actual selected endpoints; do not configure them to use fixed proxy ports. The SOCKS endpoint remains reserved while Tor is starting, disabled, or recovering, and rejects traffic until Tor is ready.
 
@@ -263,7 +273,7 @@ On Windows:
 - A folder chosen this way cannot be moved from the Config page.
 - Only one EpixNet Browser runs at a time. A second one with a different folder refuses to start.
 
-To move your data for good without any option, use **Data directory** on the Config page. That choice is saved in `epixnet.conf` in the default folder, and every launch follows it, including Open at Login.
+To move your data for good without any option, use **Config > Storage > Data directory**. That choice is saved in `epixnet.conf` in the default folder, and every launch follows it, including Open at Login.
 
 ### Keeping everything in one folder on Linux
 

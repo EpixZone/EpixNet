@@ -13,6 +13,8 @@ pub mod backup;
 pub mod benchmark;
 pub mod chart;
 pub mod command;
+mod config_form;
+mod config_page;
 pub mod config_schema;
 pub mod conn_pool;
 pub mod data_relocation;
@@ -2416,14 +2418,12 @@ async fn save_config_values(
     ctx: &Ctx,
     params: &std::collections::HashMap<String, String>,
 ) -> Response {
-    if let Some(minutes) = params.get("mobile_sync_interval_minutes") {
-        if crate::config_schema::mobile_sync_minutes(&Value::from(minutes.as_str())).is_none() {
-            let error = url_encode(crate::config_schema::SYNC_INTERVAL_ERROR);
-            return Redirect::to(&format!("/Config?error={error}")).into_response();
-        }
+    if let Err(message) = config_form::validate(params) {
+        let error = url_encode(message);
+        return Redirect::to(&format!("/Config?error={error}")).into_response();
     }
     let flash = apply_data_dir(ctx, params).await;
-    apply_schema_keys(ctx, params).await;
+    config_form::apply(&ctx.state, params).await;
     let to = match flash {
         Some((true, msg)) => format!("/Config?done={}", url_encode(&msg)),
         Some((false, msg)) => format!("/Config?error={}", url_encode(&msg)),
@@ -2449,28 +2449,6 @@ async fn apply_data_dir(
     })
 }
 
-/// Write every stored key the schema declares. Driven by the schema rather
-/// than by the form, so a key the browser omitted still gets its value - an
-/// unchecked checkbox is not submitted at all, and absence has to mean false.
-async fn apply_schema_keys(ctx: &Ctx, params: &std::collections::HashMap<String, String>) {
-    for (_section, key, _label, _default, kind) in crate::state::CONFIG_SCHEMA {
-        // data_dir is handled above; disabled ("coming soon") controls and
-        // action buttons are not stored values.
-        if *key == "data_dir" || kind.starts_with("soon:") || crate::state::is_config_action(kind) {
-            continue;
-        }
-        let value = if *kind == "bool" {
-            let on = params.get(*key).is_some_and(|v| v == "on" || v == "true");
-            Some(Value::from(if on { "true" } else { "false" }))
-        } else {
-            params.get(*key).map(|v| Value::from(v.as_str()))
-        };
-        if let Some(value) = value {
-            ctx.state.config_set(key, value).await;
-        }
-    }
-}
-
 /// `GET /Config` - render the node settings page. Read-only: every mutation
 /// goes through [`serve_config_post`]. The query string is only ever a flash
 /// message (`?done=` / `?error=` / `?cleared=`) from that redirect.
@@ -2485,23 +2463,6 @@ async fn serve_config_page(
         return (StatusCode::FORBIDDEN, "The configuration page is disabled on this node")
             .into_response();
     }
-    let mut values = Vec::new();
-    for (section, key, label, default, kind) in crate::state::CONFIG_SCHEMA {
-        // data_dir isn't in config.json: show the pending destination if any, and
-        // its default the per-OS conventional location.
-        let (val, default) = if *key == "data_dir" {
-            (ctx.state.data_dir_config_value(), ctx.state.data_dir_default())
-        } else {
-            let val = ctx
-                .state
-                .config_get(key)
-                .await
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| default.to_string());
-            (val, default.to_string())
-        };
-        values.push((*section, *key, *label, val, default, *kind));
-    }
     let flash = if params.contains_key("cleared") {
         Some((true, "xID cache cleared.".to_string()))
     } else if let Some(msg) = params.get("done") {
@@ -2509,27 +2470,7 @@ async fn serve_config_page(
     } else {
         params.get("error").map(|msg| (false, msg.clone()))
     };
-    let pending = ctx.state.restart_pending_keys().await;
-    let can_restart = ctx.state.can_restart();
-    let homepage = ctx.state.homepage().await.unwrap_or_default();
-    let theme = ctx.state.theme_class().await;
-    let identities = ctx.state.identity_config_rows().await;
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_config_page(
-            &values,
-            ConfigPageView {
-                identities: &identities,
-                pending: &pending,
-                can_restart,
-                flash,
-                homepage: &homepage,
-                theme: &theme,
-                csrf: ctx.state.ui_csrf_token(),
-            },
-        ),
-    )
-        .into_response()
+    axum::response::Html(config_page::render(&ctx.state, flash).await).into_response()
 }
 
 /// A managed browser needs a fresh profile after a data move. Other restarts
@@ -2626,254 +2567,6 @@ async fn serve_stats_page(State(ctx): State<Ctx>) -> Response {
     );
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], page_shell("Stats", "Stats", "", &styled, &homepage, &theme))
         .into_response()
-}
-
-/// Render the settings page, styled like EpixNet's Config page: settings are
-/// grouped into sections (Web Interface / Network / Performance / Epix Chain
-/// Everything the settings page shows besides the config rows themselves.
-struct ConfigPageView<'a> {
-    identities: &'a [Value],
-    pending: &'a [String],
-    can_restart: bool,
-    flash: Option<(bool, String)>,
-    homepage: &'a str,
-    theme: &'a str,
-    csrf: &'a str,
-}
-
-/// Config) with a widget per config kind. Keys whose backend isn't built yet
-/// (Tor, tracker proxy) render disabled with a "coming soon" note.
-///
-/// Each row carries a gutter marker that shows when the value differs from
-/// its default (click resets it), turns green while an edit is unsaved, and
-/// orange when the saved change waits for a restart. Saving happens from a
-/// floating bottom bar that appears once something changed; a second bar
-/// offers the restart when a restart-only key is pending.
-fn render_config_page(
-    values: &[(&str, &str, &str, String, String, &str)],
-    view: ConfigPageView<'_>,
-) -> String {
-    let ConfigPageView { identities, pending, can_restart, flash, homepage, theme, csrf } = view;
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&#39;")
-    };
-    // Render a `select` from a `Label=value|...` option spec; `disabled` greys it out.
-    let render_select = |key: &str, spec: &str, val: &str, disabled: bool| -> String {
-        let options: String = spec
-            .split('|')
-            .map(|o| {
-                let (label, value) = o.split_once('=').unwrap_or((o, o));
-                let sel = if value == val { "selected" } else { "" };
-                format!("<option value='{v}' {sel}>{l}</option>", v = esc(value), l = esc(label))
-            })
-            .collect();
-        let dis = if disabled { "disabled" } else { "" };
-        format!("<select class='input-text' name='{key}' {dis}>{options}</select>", key = esc(key))
-    };
-
-    let mut sections = String::new();
-    let mut current_section = "";
-    for (section, key, label, val, default, kind) in values {
-        if *section != current_section {
-            if !current_section.is_empty() {
-                sections.push_str("</div>");
-            }
-            sections.push_str(&format!(
-                "<h2 class='section-title'{}>{}</h2><div class='config'>",
-                if *section == "Background sync" { " id='background-sync'" } else { "" },
-                esc(section)
-            ));
-            current_section = section;
-        }
-
-        // The identity table is rendered from users.json, not from a value.
-        if *kind == "identities" {
-            sections.push_str(&render_identities_item(label, identities));
-            continue;
-        }
-
-        // A "soon:" prefix means the control is shown but disabled.
-        let (kind, coming_soon) = match kind.strip_prefix("soon:") {
-            Some(inner) => (inner, true),
-            None => (*kind, false),
-        };
-
-        let widget = if kind == "bool" {
-            let checked = if matches!(val.as_str(), "true" | "on" | "1") { "checked" } else { "" };
-            let dis = if coming_soon { "disabled" } else { "" };
-            format!(
-                "<label class='checkbox'><input type='checkbox' name='{key}' {checked} {dis}/>\
-                 <div class='checkbox-skin'></div></label>",
-                key = esc(key),
-            )
-        } else if let Some(opts) = kind.strip_prefix("select:") {
-            render_select(key, opts, val, coming_soon)
-        } else if let Some(action) = kind.strip_prefix("button:") {
-            // An action, not a stored value. A submit button carrying
-            // `action=<name>` rather than a link: the action mutates state, so
-            // it must ride the settings form's POST (and its CSRF token). It
-            // cannot be its own <form> - this is rendered inside that form, and
-            // nested forms are invalid HTML. The handler branches on `action`
-            // before saving, so pressing it runs the action without also
-            // committing unsaved edits, exactly as the old link did.
-            format!(
-                "<button class='button' type='submit' name='action' value='{action}'>{label}</button>",
-                action = esc(action),
-                label = esc(label),
-            )
-        } else if kind == "minutes" {
-            format!(
-                "<input class='input-text' type='number' min='0' max='10080' step='1' required inputmode='numeric' name='{key}' value='{val}' aria-label='Background sync interval in minutes'>",
-                key = esc(key), val = esc(val),
-            )
-        } else if kind == "textarea" {
-            format!(
-                "<textarea class='input-text' name='{key}' rows='2' spellcheck='false'>{val}</textarea>",
-                key = esc(key),
-                val = esc(val),
-            )
-        } else {
-            format!(
-                "<input class='input-text' name='{key}' value='{val}' spellcheck='false'>",
-                key = esc(key),
-                val = esc(val),
-            )
-        };
-
-        // Buttons carry their label inside the widget; other rows show it up top
-        // with the default value, plus a "coming soon" note when disabled.
-        if kind.starts_with("button:") {
-            sections.push_str(&format!(
-                "<div class='config-item'>\
-                   <div class='title'><h3>{label}</h3></div>\
-                   <div class='value value-right'>{widget}</div>\
-                 </div>",
-                label = esc(label),
-            ));
-        } else {
-            let note = if coming_soon {
-                "<span class='default'> - coming soon (not yet supported)</span>"
-            } else if *key == "mobile_sync_interval_minutes" {
-                "<br>Use 0 to turn sync off, or enter 1 to 10080 minutes. Your phone decides when to run each check. Frequent checks can use more battery and data. Paused xites stay paused."
-            } else if *key == "data_dir" {
-                "<br>Copies node identities, settings and downloaded xites to a new folder. \
-                 Browser profiles and wallet extension storage remain in their original folder."
-            } else {
-                ""
-            };
-            // Normalized current value for change tracking: booleans in
-            // canonical "true"/"false" form, everything else trimmed - the
-            // same form the page script compares against.
-            let initial = if kind == "bool" {
-                if matches!(val.as_str(), "true" | "on" | "1") { "true" } else { "false" }.to_string()
-            } else {
-                val.trim().to_string()
-            };
-            let is_pending = pending.iter().any(|p| p == key);
-            // The gutter marker: shown when the saved value differs from the
-            // default or the change waits for a restart; the page script adds
-            // "changed" (green) while an unsaved edit differs from `initial`.
-            let marker = if coming_soon {
-                String::new()
-            } else {
-                let mut classes = String::from("marker");
-                if is_pending {
-                    classes.push_str(" pending visible");
-                } else if initial != *default {
-                    classes.push_str(" visible");
-                }
-                let title = if is_pending {
-                    "This change applies after a restart. Click to reset to the default."
-                } else {
-                    "Changed from the default. Click to reset."
-                };
-                format!("<a class='{classes}' href='#reset' title='{title}'>\u{2022}</a>")
-            };
-            let attrs = if coming_soon {
-                String::new()
-            } else {
-                format!(
-                    " data-key='{key}' data-label='{label}' data-initial='{initial}' data-default='{default}'",
-                    key = esc(key),
-                    label = esc(label),
-                    initial = esc(&initial),
-                    default = esc(default),
-                )
-            };
-            sections.push_str(&format!(
-                "<div class='config-item'{attrs}>{marker}\
-                   <div class='title'><h3>{label}</h3>\
-                     <div class='description'><span class='default'>(default: {default})</span>{note}</div></div>\
-                   <div class='value value-right'>{widget}</div>\
-                 </div>",
-                label = esc(label),
-                default = esc(default),
-            ));
-        }
-    }
-    if !current_section.is_empty() {
-        sections.push_str("</div>");
-    }
-
-    let flash = match &flash {
-        Some((ok, msg)) => format!(
-            "<div class='notification notification-{kind}'>{msg}</div>",
-            kind = if *ok { "done" } else { "error" },
-            msg = esc(msg),
-        ),
-        None => String::new(),
-    };
-    // The restart bar renders server-side when a saved change waits for a
-    // restart; the page script hides it while unsaved edits exist (the save
-    // bar takes its place) and brings it back once they are saved or undone.
-    // Without a registered relauncher (the mobile apps, where the node is a
-    // library in the app process) there is no button - the bar just says the
-    // change applies on the next start.
-    // Restarting is a state change, so it is a POST carrying the token, not a
-    // link - a link is reachable from any page that can navigate the browser.
-    // This bar sits outside the settings form, so it needs its own.
-    let restart_form = format!(
-        "<form method='post' action='/Config' class='inline-form'>\
-           <input type='hidden' name='csrf' value='{csrf}'>\
-           <input type='hidden' name='action' value='restart'>\
-           <button class='button button-submit' id='restart-btn' type='submit'>Restart EpixNet</button>\
-         </form>",
-        csrf = esc(csrf),
-    );
-    let (restart_title, restart_button) = if can_restart {
-        ("Some changed settings need a restart to apply", restart_form.as_str())
-    } else {
-        ("Some changed settings apply after EpixNet restarts - close and reopen the app", "")
-    };
-    let restart_bar = format!(
-        "<div class='bottom bottom-restart{visible}' id='bottom-restart'{data}>\
-           <div class='bottom-content'>\
-             <div class='title'>{restart_title}</div>\
-             {restart_button}\
-           </div>\
-         </div>",
-        visible = if pending.is_empty() { "" } else { " visible" },
-        data = if pending.is_empty() { "" } else { " data-pending='1'" },
-    );
-    let body = format!(
-        "{flash}<form method='post' action='/Config'>\
-           {sections}\
-           <input type='hidden' name='csrf' value='{csrf}'>\
-           <noscript><button class='button button-submit' type='submit'>Save</button></noscript>\
-           <div class='bottom bottom-save' id='bottom-save'>\
-             <div class='bottom-content'>\
-               <div class='title'><span><span id='save-count'>0</span> <span id='save-what'>settings</span> changed</span></div>\
-               <button class='button button-submit' type='submit'>Save settings</button>\
-             </div>\
-           </div>\
-         </form>{restart_bar}{CONFIG_PAGE_JS}",
-        csrf = esc(csrf),
-    );
-    page_shell("Configuration", "Configuration", "", &body, homepage, theme)
 }
 
 /// The Identities section: one `config-item` holding the linked-identity table
@@ -3006,62 +2699,6 @@ fn render_identity_row_actions(xid: &str, addr: &str, is_default: bool) -> Strin
     ));
     actions
 }
-
-/// Client script for the settings page: track edits against each row's saved
-/// value, drive the gutter markers (green while unsaved, reset-to-default on
-/// click), the floating save/restart bars, and the confirm prompts on
-/// destructive row actions.
-const CONFIG_PAGE_JS: &str = "<script>(function(){\
-Array.prototype.slice.call(document.querySelectorAll('button[data-confirm]')).forEach(function(b){\
-b.addEventListener('click',function(e){if(!confirm(b.getAttribute('data-confirm')))e.preventDefault();});\
-});\
-var items=Array.prototype.slice.call(document.querySelectorAll('.config-item[data-key]'));\
-function ctl(item){return item.querySelector(\"input[type=checkbox],select,textarea,input.input-text\");}\
-function current(item){\
-var c=ctl(item);if(!c)return null;\
-if(c.type==='checkbox')return c.checked?'true':'false';\
-return (c.value||'').trim();\
-}\
-function apply(){\
-var changed=0;\
-items.forEach(function(item){\
-var c=ctl(item);if(!c||c.disabled)return;\
-var cur=current(item);\
-var isChanged=cur!==item.getAttribute('data-initial');\
-var isDefault=cur===item.getAttribute('data-default');\
-if(isChanged)changed++;\
-var m=item.querySelector('.marker');\
-if(m){\
-m.classList.toggle('changed',isChanged);\
-m.classList.toggle('visible',isChanged||!isDefault||m.classList.contains('pending'));\
-}\
-});\
-var save=document.getElementById('bottom-save');\
-if(save){\
-document.getElementById('save-count').textContent=changed;\
-document.getElementById('save-what').textContent=changed===1?'setting':'settings';\
-save.classList.toggle('visible',changed>0);\
-}\
-var restart=document.getElementById('bottom-restart');\
-if(restart){restart.classList.toggle('visible',restart.hasAttribute('data-pending')&&changed===0);}\
-}\
-items.forEach(function(item){\
-var c=ctl(item);if(!c)return;\
-c.addEventListener('input',apply);\
-c.addEventListener('change',apply);\
-var m=item.querySelector('.marker');\
-if(m)m.addEventListener('click',function(e){\
-e.preventDefault();\
-if(c.disabled)return;\
-var label=item.getAttribute('data-label')||item.getAttribute('data-key');\
-var def=item.getAttribute('data-default');\
-if(!confirm('Reset \"'+label+'\" to its default value'+(def?' ('+def+')':'')+'?'))return;\
-if(c.type==='checkbox'){c.checked=def==='true';}else{c.value=def;}\
-apply();\
-});\
-});\
-apply();\
-})();</script>";
 
 /// Query of the file manager. `evx=1` adds the EVX inspection panel
 /// (`docs/evx-milestone-2.md` section 6); that exact value and nothing else,
@@ -3339,11 +2976,6 @@ textarea.input-text{resize:vertical;line-height:1.5}\
 .config-item.identities-item:has(.value .button){padding-right:0}\
 .config-item.identities-item:has(.value .button) .value{position:static;transform:none;margin-top:10px}\
 @media (max-width:640px){.identities thead{display:none}.identities tr{display:block;padding:8px 0;border-bottom:1px solid var(--epix-border)}.identities td{display:block;border:0;padding:2px 0}.identities .actions{text-align:left;white-space:normal}.identities .button-small{margin:6px 6px 0 0}}\
-.config-item .marker{position:absolute;left:-26px;top:14px;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;line-height:1;text-decoration:none;color:var(--epix-accent);opacity:0;pointer-events:none;transform:scale(1.8);transition:opacity .4s,transform .4s}\
-.config-item .marker.visible{opacity:1;pointer-events:auto;transform:scale(1)}\
-.config-item .marker.changed{color:var(--epix-success)}\
-.config-item .marker.pending{color:var(--epix-warning)}\
-.config-item .marker:focus-visible{outline:2px solid var(--epix-focus);outline-offset:2px;border-radius:4px}\
 .bottom{position:fixed;left:0;right:0;bottom:0;z-index:900;padding:14px 16px calc(14px + env(safe-area-inset-bottom,0px));transform:translateY(110%);transition:transform .45s cubic-bezier(.86,0,.07,1);background:var(--epix-surface);background:color-mix(in srgb,var(--epix-surface) 88%,transparent);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);border-top:1px solid var(--epix-border);box-shadow:0 -6px 24px rgba(2,2,2,.12)}\
 .bottom.visible{transform:translateY(0)}\
 .bottom-content{max-width:800px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:16px}\
@@ -3368,7 +3000,6 @@ h1{padding:18px 84px 18px 16px;font-size:20px}\
 .config-item:has(.value .button) .value{position:static;transform:none;margin-top:10px}\
 .button,.config-item .value .button{height:44px;min-height:44px}\
 .checkbox{padding:10px 0 10px 10px}\
-.config-item .marker{left:-17px;width:16px;font-size:19px}\
 .bottom-content{gap:10px}\
 .bottom .title{font-size:11px;letter-spacing:.05em}\
 }";
@@ -3389,6 +3020,12 @@ fn page_shell(
     } else {
         format!("<p class='sub'>{subtitle}</p>")
     };
+    let markup = format!("<h1>{heading}</h1><div class='content'>{sub}{body}</div>");
+    page_frame(title, &markup, homepage, theme, "")
+}
+
+/// Shared head, theme and dashboard shortcut for standalone node pages.
+fn page_frame(title: &str, markup: &str, homepage: &str, theme: &str, css: &str) -> String {
     // The corner fixbutton (like the wrapper's): click to return to the
     // dashboard. Hidden when there is no homepage xite to go back to.
     let fixbutton = if homepage.is_empty() {
@@ -3404,8 +3041,8 @@ fn page_shell(
          <meta name='viewport' content='width=device-width, initial-scale=1'>\
          <link rel='icon' type='image/x-icon' href='/uimedia/img/favicon.ico'>\
          <link rel='apple-touch-icon' href='/uimedia/img/apple-touch-icon.png'>\
-         <style>{PAGE_CSS}</style></head><body class='{theme}'>\
-         {fixbutton}<h1>{heading}</h1><div class='content'>{sub}{body}</div>{script}</body></html>"
+         <style>{PAGE_CSS}{css}</style></head><body class='{theme}'>\
+         {fixbutton}{markup}{script}</body></html>"
     )
 }
 
