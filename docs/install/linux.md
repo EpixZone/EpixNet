@@ -163,11 +163,11 @@ an override delegates to `epix-browser` beside it before starting the node.
 The standalone build above does not include that launcher; use the
 [desktop setup](#the-full-desktop-app-managed-firefox) to prepare it.
 
-You can save **Browser for standalone node startup** as **EpixNet Browser** or
-**System browser** on the Config page. `--browser epix|system` takes precedence
-over `EPIX_BROWSER=epix|system`, then the saved choice. The startup checkbox and
-`EPIX_HEADLESS=1` can disable browser opening. These settings do not change the
-operating system's default browser.
+In **Config > General > Browser on startup**, choose **EpixNet Browser**,
+**System browser**, or **No browser**. Choosing **No browser** (`open_browser=false`)
+or setting `EPIX_HEADLESS=1` prevents automatic opening even with `--browser`.
+Otherwise, `--browser epix|system` overrides `EPIX_BROWSER=epix|system`, which
+overrides the saved choice. Your operating system's default browser stays the same.
 
 EpixNet Browser requires a loopback UI address. If you configure a LAN-facing
 bind such as `EPIX_UI_ADDR=0.0.0.0:42222`, use `--browser system` or

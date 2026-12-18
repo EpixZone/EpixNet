@@ -43,6 +43,20 @@ jobs:
         run: node --test shells/android/tests/fixbutton-fade.test.cjs
       - name: Exercise the shipped globe and measure its editable source
         run: node ui/tests/globe-browser.cjs --coverage coverage
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: stable
+      - name: Install protobuf compiler for the Config test node
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT \
+            python3 scripts/ci_install_apt_deps.py protobuf-compiler pkg-config
+      - name: Exercise Config on a temporary node and measure its inline script
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          EPIX_BROWSER_TEST_TOOLS: ${{ github.workspace }}/ui/tests/coverage-tools/node_modules
+          EPIX_CONFIG_COVERAGE: ${{ github.workspace }}/coverage
+        run: cargo test --locked -p epix-ui --test config_page -- --ignored --nocapture
       - name: Run the wallet's packed URL-bar script and measure it
         run: >-
           node --test --experimental-test-coverage --test-reporter=lcov
@@ -53,6 +67,7 @@ jobs:
           name: sidebar-globe-coverage
           path: |
             coverage/globe-*
+            coverage/config-lcov.info
             coverage/urlbar-lcov.info
           if-no-files-found: error
 

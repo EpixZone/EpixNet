@@ -94,11 +94,11 @@ To open a specific site, add its name:
 The default choice is EpixNet Browser, launched through `epix-browser.exe`
 beside `epix-server.exe`. The standalone build above does not include it.
 Use the desktop setup below or explicitly select the system browser.
-Save your choice under **Browser for standalone node startup** on the Config
-page. `--browser epix|system` overrides `$env:EPIX_BROWSER`, then the saved
-choice. Turning off browser opening on startup or setting `$env:EPIX_HEADLESS`
-to `"1"` disables automatic browser opening. This does not change Windows's
-default browser.
+In **Config > General > Browser on startup**, choose **EpixNet Browser**,
+**System browser**, or **No browser**. Choosing **No browser** (`open_browser=false`)
+or setting `$env:EPIX_HEADLESS = "1"` prevents automatic opening even with `--browser`.
+Otherwise, `--browser epix|system` overrides `$env:EPIX_BROWSER`, which
+overrides the saved choice. Your operating system's default browser stays the same.
 
 EpixNet Browser requires a loopback UI address. For a LAN-facing bind such as
 `$env:EPIX_UI_ADDR = "0.0.0.0:42222"`, use `--browser system` or set

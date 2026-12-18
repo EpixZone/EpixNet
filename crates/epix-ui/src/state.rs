@@ -60,9 +60,9 @@ pub const DEFAULT_VOLUNTEER_QUOTA: &str = "0";
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const DEFAULT_VOLUNTEER_QUOTA: &str = "2147483648"; // 2 GiB
 
-/// The default EVM JSON-RPC endpoint served to xites. The Config page's
-/// default MUST match (a config_schema test pins it).
+/// Shared by serverInfo and the Config page.
 pub const DEFAULT_CHAIN_EVM_RPC_URL: &str = "https://evmrpc.epix.zone";
+pub(crate) const DEFAULT_CHAIN_EXPLORER_URL: &str = "https://scan.epix.zone";
 
 /// What a boot-time registration pass actually did
 /// ([`AppState::edx_register_all_loaded`]).
@@ -7358,6 +7358,11 @@ impl AppState {
     /// user-relocatable (not pinned by `EPIX_DATA_DIR` or an embedding shell).
     pub fn set_data_dir_conf(&self, conf: impl Into<PathBuf>) {
         *self.data_dir_conf.lock().unwrap() = Some(conf.into());
+    }
+
+    /// Desktop launchers register a config path only for relocatable profiles.
+    pub(crate) fn can_move_data_dir(&self) -> bool {
+        self.data_dir_conf.lock().unwrap().is_some()
     }
 
     /// The current data root as shown on the Config page.
@@ -20701,7 +20706,7 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://scan.epix.zone".to_string());
+            .unwrap_or_else(|| DEFAULT_CHAIN_EXPLORER_URL.to_string());
         json!({
             "version": self.version,
             "rev": rev,

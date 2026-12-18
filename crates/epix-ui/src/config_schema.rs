@@ -11,12 +11,12 @@
 //!
 //! Re-exported from `state`, so `state::CONFIG_SCHEMA` keeps working.
 
-use crate::state::DEFAULT_VOLUNTEER_QUOTA;
+use crate::state::{DEFAULT_CHAIN_EVM_RPC_URL, DEFAULT_CHAIN_EXPLORER_URL, DEFAULT_VOLUNTEER_QUOTA};
 
 /// Editable node config keys shown on the Config page:
-/// `(section, key, label, default, kind)`, grouped into the same sections
-/// EpixNet's Config page uses (Web Interface / Network / Performance / Epix
-/// Chain Config). `kind` drives the input widget:
+/// `(section, key, label, default, kind)`. Keep each section contiguous.
+/// The form combines related keys without changing the command API.
+/// `kind` drives the input widget:
 ///   - `"text"` / `"textarea"` - free text
 ///   - `"bool"` - checkbox
 ///   - `"minutes"` - mobile background interval, zero disables
@@ -25,22 +25,16 @@ use crate::state::DEFAULT_VOLUNTEER_QUOTA;
 ///   - `"button:actionName"` - an action button (not a stored config key)
 ///   - `"identities"` - the linked-identity table (rendered from users.json,
 ///     not a stored config key)
-///   - `"soon:<inner>"` - render `<inner>` disabled with a "coming soon" note,
-///     for keys whose backend (Tor transport, SOCKS proxy) isn't built yet.
+///   - `"soon:<inner>"` - unavailable in this build
 pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
-    // --- Web Interface
-    ("Web Interface", "ui_port", "Desktop dashboard port (restart to apply; default increments when occupied)", "42222", "text"),
-    ("Web Interface", "open_browser", "Open browser on standalone node startup (applies on next launch)", "true", "bool"),
-    (
-        "Web Interface",
-        "browser",
-        "Browser for standalone node startup (applies on next launch)",
-        "epix",
-        "select:EpixNet Browser=epix|System browser=system",
-    ),
-    ("Web Interface", "language", "Interface language", "en", "text"),
+    // --- General
+    ("General", "language", "Interface language", "en", "text"),
+    ("General", "open_browser", "Open browser on startup", "true", "bool"),
+    ("General", "browser", "Browser on startup", "epix", "select:EpixNet Browser=epix|System browser=system"),
+    ("General", "ui_port", "Dashboard port", "42222", "text"),
+    ("General", "log_level", "Log level", "INFO", "select:Everything=DEBUG|Important messages=INFO|Errors only=ERROR"),
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    ("Background sync", "mobile_sync_interval_minutes", "Sync all active xites every (minutes)", "0", "minutes"),
+    ("Background sync", "mobile_sync_interval_minutes", "Sync interval (minutes)", "0", "minutes"),
     // --- Network
     ("Network", "offline", "Offline mode", "false", "bool"),
     (
@@ -50,173 +44,79 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "ipv4",
         "select:IPv4=ipv4|IPv6=ipv6|Dual (IPv4 & IPv6)=dual",
     ),
-    ("Network", "fileserver_port", "File server port (0 to disable seeding)", "26552", "text"),
+    ("Network", "fileserver_port", "File server port", "26552", "text"),
+    ("Network", "ip_external", "Public IP address", "", "text"),
+    // --- Tor & I2P
     (
-        "Network",
-        "ip_external",
-        "Public clearnet IP for the file server (blank = automatic port checks and UPnP; a manual value assumes an open port without testing it; Tor/I2P addresses are managed automatically)",
-        "",
-        "text",
-    ),
-    (
-        "Network",
+        "Tor & I2P",
         "tor",
         // "Enable" is easy to read as "I am anonymous now" - it is not. It
         // routes .onion peers over Tor and dials every clearnet peer directly,
         // from the real IP, which the trackers also see. Say so in the option
         // itself: by the time someone reads a tooltip they have already chosen.
-        "Tor (Enable still reveals your IP to clearnet peers and trackers; \
-         Always private routes everything over Tor/I2P. Restart EpixNet to apply)",
+        "Tor routing",
         "enable",
-        "select:Disable=disable|Enable (clearnet peers see your IP)=enable|\
-         Always private (Tor/I2P only)=always",
+        "select:Disable=disable|Enable (IP visible on clearnet)=enable|\
+         Always private (Tor/I2P)=always",
     ),
-    // Active only in a bridges-enabled build (Snowflake linked); otherwise shown
-    // disabled with a coming-soon note, as before.
     #[cfg(feature = "bridges")]
-    ("Network", "tor_use_bridges", "Use Tor bridges (Snowflake; for censored networks; also auto-enables if Tor is blocked)", "false", "bool"),
+    ("Tor & I2P", "tor_use_bridges", "Use Tor bridges", "false", "bool"),
     #[cfg(not(feature = "bridges"))]
-    ("Network", "tor_use_bridges", "Use Tor bridges", "false", "soon:bool"),
+    ("Tor & I2P", "tor_use_bridges", "Use Tor bridges", "false", "soon:bool"),
     (
-        "Network",
+        "Tor & I2P",
         "i2p",
-        "I2P (reach and host peers over I2P; the embedded router boots in the background)",
+        "I2P router",
         "disable",
         "select:Disable=disable|Embedded router=embedded|External router=external",
     ),
+    ("Tor & I2P", "i2p_sam_port", "External SAM port", "7656", "text"),
+    // --- Trackers. An empty bootstrap override uses the node's built-in list.
+    ("Trackers", "trackers", "Bootstrap trackers", "", "textarea"),
+    ("Trackers", "trackers_file", "Tracker files", "", "textarea"),
+    ("Trackers", "trackers_xite", "Announcer list xite", "", "text"),
     (
-        "Network",
-        "i2p_sam_port",
-        "I2P external router SAM port (only used with External)",
-        "7656",
-        "text",
-    ),
-    ("Network", "trackers", "Trackers", "145.223.69.23:26959", "textarea"),
-    ("Network", "trackers_file", "Tracker files (one user list path per line)", "", "textarea"),
-    (
-        "Network",
-        "trackers_xite",
-        "Announcer list xite (address/path, newest user list, or trusted xID list)",
-        "",
-        "text",
-    ),
-    (
-        "Network",
+        "Trackers",
         "trackers_proxy",
-        "Proxy for tracker connections",
+        "Tracker proxy",
         "disable",
         "soon:select:Custom=custom|Tor=tor|Disable=disable",
     ),
-    (
-        "Network",
-        "tracker",
-        "Act as a tracker (answer other nodes' announces, incl. onion/i2p peers)",
-        "enable",
-        "select:Enable=enable|Disable=disable",
-    ),
-    // --- Offline & Mesh: the two transports that need no internet at all, kept
-    // in their own section because they are the answer to one question ("can
-    // this work with no connection?") and were previously lost among the Tor /
-    // I2P / tracker keys. Both are compiled into every build and default to
-    // off; the entries must stay CONTIGUOUS, since the Config page opens a new
-    // block each time the section name changes (a split would render the
-    // heading twice).
-    (
-        "Offline & Mesh",
-        "local_discovery",
-        "Find peers on the local network (UDP broadcast; needs no internet, tracker or DNS). Off by default: while on, this node answers anyone on the network with the list of xites it serves",
-        "false",
-        "bool",
-    ),
-    (
-        "Offline & Mesh",
-        "mesh",
-        "Reticulum mesh (reach and host peers over mesh links)",
-        "disable",
-        "select:Disable=disable|Enable=enable",
-    ),
-    (
-        "Offline & Mesh",
-        "mesh_peers",
-        "Mesh TCP interfaces to join (host:port, one per line) - only used when the mesh is enabled",
-        "",
-        "textarea",
-    ),
-    (
-        "Offline & Mesh",
-        "mesh_listen",
-        "Mesh TCP listen address (blank = do not accept mesh links over IP)",
-        "",
-        "text",
-    ),
-    // --- Optional Files: node-wide DEFAULTS for newly downloaded xites. Each
-    // xite's own sidebar toggles override these per xite afterwards; changing
-    // a default never touches xites you already have.
-    (
-        "Optional Files",
-        "download_optional_default",
-        "Allow new xites to fetch optional files you open (images, video you play)",
-        "true",
-        "bool",
-    ),
-    (
-        "Optional Files",
-        "autodownloadoptional_default",
-        "Pre-download every optional file for newly added xites, even files you never open (existing xites unchanged; publishers can opt out)",
-        "false",
-        "bool",
-    ),
-    (
-        "Optional Files",
-        "full_retention",
-        "Keep a full copy of all active xites, including required and optional files (also covers existing xites; overrides publisher defaults; asks before exceeding a size limit unless already approved)",
-        "false",
-        "bool",
-    ),
+    ("Trackers", "tracker", "Act as a tracker", "enable", "select:Enable=enable|Disable=disable"),
+    // --- Offline & Mesh
+    ("Offline & Mesh", "local_discovery", "Local peer discovery", "false", "bool"),
+    ("Offline & Mesh", "mesh", "Reticulum mesh", "disable", "select:Disable=disable|Enable=enable"),
+    ("Offline & Mesh", "mesh_peers", "Mesh peers", "", "textarea"),
+    ("Offline & Mesh", "mesh_listen", "Mesh listen address", "", "text"),
+    // The first two only seed preferences on new xites. Full retention
+    // applies to existing xites as well, regardless of publisher defaults.
+    ("Storage", "download_optional_default", "Download optional files on demand", "true", "bool"),
+    ("Storage", "autodownloadoptional_default", "Preload optional files", "false", "bool"),
+    ("Storage", "full_retention", "Keep full copies", "false", "bool"),
     // --- Storage. `data_dir` is special: the value is the live data root and
     // the move is queued for restart (see `AppState::set_data_dir`),
     // not config.json - config.json lives inside the directory it would name.
-    (
-        "Storage",
-        "data_dir",
-        "Data directory (node data is copied on restart; the old copy is kept)",
-        "",
-        "text",
-    ),
-    (
-        "Storage",
-        "volunteer_quota_bytes",
-        "Donate disk to hold encrypted shards you cannot read (0 = off)",
-        DEFAULT_VOLUNTEER_QUOTA,
-        "text",
-    ),
-    // --- Performance
-    (
-        "Performance",
-        "log_level",
-        "Level of logging to file",
-        "INFO",
-        "select:Everything=DEBUG|Only important messages=INFO|Only errors=ERROR",
-    ),
+    ("Storage", "data_dir", "Data directory", "", "text"),
+    ("Storage", "volunteer_quota_bytes", "Donated storage (bytes)", DEFAULT_VOLUNTEER_QUOTA, "text"),
     // --- Epix Chain Config
     // The chain endpoint lists are one-URL-per-line textareas; the node
     // fails over to the next entry when one stops answering, and serves the
     // live choice (plus the full lists) to xites via serverInfo.
     (
-        "Epix Chain Config",
+        "Epix Chain",
         "chain_rpc_url",
-        "Chain RPC URLs",
-        "https://api.epix.zone",
+        "Chain REST endpoints",
+        epix_chain::DEFAULT_RPC_URL,
         "textarea",
     ),
     (
-        "Epix Chain Config",
+        "Epix Chain",
         "chain_evm_rpc_url",
-        "Chain EVM RPC URLs",
-        "https://evmrpc.epix.zone",
+        "EVM RPC endpoints",
+        DEFAULT_CHAIN_EVM_RPC_URL,
         "textarea",
     ),
-    ("Epix Chain Config", "chain_block_explorer_url", "Block Explorer URL", "https://scan.epix.zone", "text"),
+    ("Epix Chain", "chain_block_explorer_url", "Block explorer URL", DEFAULT_CHAIN_EXPLORER_URL, "text"),
     // Bootstrap sources for the xID finality light client: independent
     // CometBFT RPC endpoints that must agree before a cold-booting node adopts
     // a trust anchor. Add as many as you like (one per line); blank restores
@@ -225,23 +125,23 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     // below pins that, so the Config page never advertises different defaults
     // than the node actually uses.
     (
-        "Epix Chain Config",
+        "Epix Chain",
         "xid_bootstrap_rpcs",
-        "RPC Endpoints",
+        "xID bootstrap RPCs",
         "https://rpc.epix.zone\nhttps://rpc-epix.onenov.xyz\nhttps://rpc-m.epix.vinjan-inc.com\nhttps://rpc-epix.dnsarz.net:443",
         "textarea",
     ),
     (
-        "Epix Chain Config",
+        "Epix Chain",
         "xid_bootstrap_quorum",
-        "RPC endpoints that must agree on first start",
+        "Required RPC agreement",
         "2",
         // How many of the RPC endpoints above must report the same chain
         // before a node with no saved validator set trusts it.
         // More is harder to fool and needs more endpoints online.
         "select:1 (any one endpoint, least safe)=1|2 (default)=2|3 (safer, needs 3 online)=3|4 (safest, needs 4 online)=4",
     ),
-    ("Epix Chain Config", "xid_clear_cache", "Clear xID Cache", "", "button:xidClearCache"),
+    ("Epix Chain", "xid_clear_cache", "Clear xID cache", "", "button:xidClearCache"),
     // --- Identities: the linked xIDs this node holds. The list is rendered
     // from users.json (not a stored config key); the buttons start the xID
     // xite's link flow, or record names the chain already links to one of
@@ -262,21 +162,21 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     // xites those are is not a setting. The default MUST match the
     // ChannelPlugin's code default (`config_bool("channel_enabled", true)`) -
     // a test in epix-plugins pins it.
-    ("Channels", "channel_enabled", "Enable metadata-private channels", "true", "bool"),
-    ("Channels", "channel_backfill_weeks", "Weeks of channel history to backfill at start (0 = all); a node away longer refetches everything since its last sync", "4", "text"),
-    ("Channels", "channel_send_jitter_max_secs", "Max random send delay (metadata privacy)", "0", "text"),
-    ("Channels", "channel_burst_jitter_max_secs", "Max per-record gap for >8-recipient sends (metadata privacy)", "60", "text"),
-    ("Channels", "channel_feed_snippets", "Show message snippets in the dashboard feed", "false", "bool"),
+    ("Channels", "channel_enabled", "Private channels", "true", "bool"),
+    ("Channels", "channel_backfill_weeks", "History (weeks)", "4", "text"),
+    ("Channels", "channel_send_jitter_max_secs", "Send delay (seconds)", "0", "text"),
+    ("Channels", "channel_burst_jitter_max_secs", "Group send gap (seconds)", "60", "text"),
+    ("Channels", "channel_feed_snippets", "Message snippets", "false", "bool"),
     // Badge each identity's unread mail separately on the dashboard. Off
     // collapses them into one badge, so a shared screen does not reveal which
     // personas this node holds.
-    ("Channels", "channel_feed_per_identity", "Badge unread mail per identity on the dashboard", "true", "bool"),
+    ("Channels", "channel_feed_per_identity", "Unread badges by identity", "true", "bool"),
     // Seal message content + ratchet state at rest under a seed-derived key.
     // Trade-off: full-text search falls back to a slower decrypt-then-scan. The
     // default here MUST match the code default in the channel plugin
     // (`config_bool("channel_encrypt_at_rest", false)`) so the UI never advertises
     // a state the node does not actually use.
-    ("Channels", "channel_encrypt_at_rest", "Encrypt the private channel index at rest", "false", "bool"),
+    ("Channels", "channel_encrypt_at_rest", "Encrypt channel index", "false", "bool"),
 ];
 
 /// True for schema entries that aren't stored config keys (action buttons, the
@@ -291,7 +191,6 @@ pub fn is_config_action(kind: &str) -> bool {
 pub const CONFIG_RESTART_KEYS: &[&str] = &[
     "ui_port",
     "offline",
-    "fileserver_ip_type",
     "fileserver_port",
     "tor",
     "i2p",
