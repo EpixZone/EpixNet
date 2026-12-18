@@ -276,6 +276,17 @@ async fn mobile_saved_grant_covers_the_job_without_terminal_or_network_authority
     assert_eq!(terminal["usable"], true);
     assert_eq!(terminal["effective_limits"]["host_calls"], 16000);
     assert_eq!(terminal["destinations"]["network.tcp"], json!(["*"]));
+    // A saved grant for the job must reject either interactive permission.
+    for (allow_network, persistent_storage) in [(true, false), (false, true)] {
+        let request = GrantRequest {
+            mode: GrantMode::Enable,
+            program: None,
+            shown: Some(shown.clone()),
+            ..once(&xite, &view.digest, allow_network, persistent_storage)
+        };
+        let error = service.grant(&app, request).await.unwrap_err();
+        assert!(error.contains("Allow once"), "{error}");
+    }
     let (grant, _) = view.grant.unwrap();
     assert_eq!(
         grant.capabilities,

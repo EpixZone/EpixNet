@@ -1,7 +1,13 @@
 //! Exercise the real mobile guest ABI and the same one-use grants the wrapper obtains.
-use super::*;
+use super::{fixture, once, Guest};
 use crate::terminal::TerminalRequest;
-use serde_json::Value;
+use crate::{EvxPlugin, EvxService, GrantRequest, CAPABILITY_KEY};
+use epix_plugin::Plugin;
+use epix_ui::{AppState, XiteEntry};
+use epix_xite::XiteStorage;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
 
 // The guest displays each compact broker reply as a JSON line. Tests observe
 // only the terminal output, without relying on field order or run history.

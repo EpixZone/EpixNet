@@ -624,6 +624,26 @@ pub struct GrantRequest {
     pub shown: Option<Shown>,
 }
 
+impl GrantRequest {
+    fn check_enable(&self, inspection: &Inspection) -> Result<(), String> {
+        #[cfg(mobile_evx)]
+        if self.allow_network || self.persistent_storage {
+            return Err("mobile terminal permissions require Allow once".into());
+        }
+        if self.program.is_some() {
+            return Err("program applies to mode once only".into());
+        }
+        let shown = self
+            .shown
+            .clone()
+            .ok_or_else(|| "shown is required for mode enable: what the consent dialog showed".to_string())?;
+        if shown.sorted() != Shown::of(inspection) {
+            return Err(SHOWN_CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
 /// The bound closure the consent dialog rendered (see
 /// [`GrantRequest::shown`]). Decoded strictly like the request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1528,20 +1548,7 @@ impl EvxService {
         let now = now_unix()?;
         match request.mode {
             GrantMode::Enable => {
-                #[cfg(mobile_evx)]
-                if request.allow_network || request.persistent_storage {
-                    return Err("mobile terminal permissions require Allow once".into());
-                }
-                if request.program.is_some() {
-                    return Err("program applies to mode once only".into());
-                }
-                let shown = request
-                    .shown
-                    .clone()
-                    .ok_or_else(|| "shown is required for mode enable: what the consent dialog showed".to_string())?;
-                if shown.sorted() != Shown::of(&inspection) {
-                    return Err(SHOWN_CHANGED.into());
-                }
+                request.check_enable(&inspection)?;
                 let requested = inspection.requested_limits().ok_or_else(|| {
                     if cfg!(mobile_evx) && !inspection.bound.is_empty() {
                         "Mobile terminals require Allow once for every session.".to_string()
