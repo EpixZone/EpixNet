@@ -199,7 +199,10 @@ fn prepare_guest(
     if let Some(session) = terminal {
         session.check(pending)?;
         let guest = evx_mobile::prepare_terminal(pending.entry_bytes(), limits)?;
-        return Ok((guest, Workspace::default()));
+        return Ok((
+            guest.with_deadline(session.deadline()),
+            Workspace::default(),
+        ));
     }
     if pending
         .capabilities()
@@ -352,7 +355,7 @@ pub(crate) fn activate(
             artifact_format: admitted.artifact_format().name(),
             engine: "mobile-wasmi-v1",
         });
-        let mut result = prepared.run(cancelled, |request| {
+        let exchange = |request: Request| {
             if !policy(&broker.lock().0) {
                 return Err(authority_expired());
             }
@@ -369,6 +372,11 @@ pub(crate) fn activate(
                 return Ok(reply);
             }
             Ok(workspace.respond(request, limits.storage_bytes))
+        };
+        let mut result = prepared.run_with_idle(cancelled, exchange, |delay| {
+            if let Some(session) = &terminal {
+                session.idle(delay);
+            }
         });
         if workspace.dirty && result.status == Status::Ok {
             workspace.commit(&config.dir, broker, &mut result, |grant| {

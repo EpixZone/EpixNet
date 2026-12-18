@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 pub(super) struct Authority {
     service: Weak<EvxService>,
@@ -63,7 +64,48 @@ impl Drop for MobileOptions {
     }
 }
 
+// Register before checking the queues so a concurrent notification cannot
+// slip between the check and the sleep. Lifecycle and grant changes need
+// no terminal traffic, so also recheck authority as for a network call.
+async fn wait_while_idle(writable: &Notify, deadline: Instant, ready: impl Fn() -> bool) {
+    loop {
+        let signal = writable.notified();
+        let now = Instant::now();
+        if now >= deadline || ready() {
+            return;
+        }
+        let next = deadline.min(now + Duration::from_millis(25));
+        let _ = tokio::time::timeout_at(next.into(), signal).await;
+    }
+}
+
 impl MobileOptions {
+    /// Pause the blocking interpreter between resumes without taking input.
+    pub(crate) fn idle(&self, delay: Duration) {
+        let session = &self.session;
+        let now = Instant::now();
+        let end = self.deadline();
+        let delay = delay.min(end.saturating_duration_since(now));
+        if delay.is_zero() {
+            return;
+        }
+        tokio::runtime::Handle::current().block_on(wait_while_idle(
+            &session.writable,
+            now + delay,
+            || {
+                let input = !session.data.lock().unwrap().input.is_empty();
+                input
+                    || session.shutdown_requested.load(Ordering::Acquire)
+                    || !session.authorized(Capability::TerminalIo)
+                    || session.has_pending_peer()
+            },
+        ));
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.session.started + Duration::from_secs_f64(self.session.wall)
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.session.stopped.load(Ordering::Acquire)
             || self.session.started.elapsed().as_secs_f64() >= self.session.wall
@@ -153,8 +195,7 @@ impl MobileOptions {
     ) -> Result<Response, Denied> {
         let host_time = Duration::from_secs_f64(limits.host_call_seconds)
             .saturating_sub(Duration::from_millis(30));
-        let session_end = self.session.started + Duration::from_secs_f64(self.session.wall);
-        let deadline = (Instant::now() + host_time).min(session_end);
+        let deadline = (Instant::now() + host_time).min(self.deadline());
         self.start(activation, limits)?;
         match request {
             Request::ProgramRead { offset } => image_chunk(bound, activation, offset as usize),
@@ -220,4 +261,58 @@ fn image_chunk(
         bytes: data.len(),
         data_b64: STANDARD.encode(data),
     })
+}
+
+#[cfg(test)]
+mod mobile_tests {
+    use super::{wait_while_idle, Cell, Duration, Instant, Notify};
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    #[tokio::test]
+    async fn idle_rechecks_queued_work_on_a_racing_notification() {
+        let wake = Notify::new();
+        let queued = Cell::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wait = wait_while_idle(&wake, deadline, || {
+            let seen = queued.replace(true);
+            if !seen {
+                // A peer arrives after the queue check, before the first await.
+                wake.notify_waiters();
+            }
+            seen
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(std::pin::pin!(wait).poll(&mut cx).is_ready());
+    }
+
+    #[tokio::test]
+    async fn idle_wait_ignores_stale_input_and_rechecks_unsignalled_revocation() {
+        let wake = Notify::new();
+        wake.notify_one();
+        let revoked = Cell::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut wait = std::pin::pin!(wait_while_idle(&wake, deadline, || revoked.get()));
+        assert!(wait
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        revoked.set(true);
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_wakes_at_the_deadline_without_input() {
+        let wake = Notify::new();
+        let deadline = Instant::now() + Duration::from_millis(5);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_while_idle(&wake, deadline, || false),
+        )
+        .await
+        .unwrap();
+        assert!(Instant::now() >= deadline);
+    }
 }

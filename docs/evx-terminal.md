@@ -26,12 +26,29 @@ Binary sessions, custom resources and unlimited runtime remain desktop only.
 
 The mobile terminal ceiling is 64 MiB of Wasm memory, 300 billion fuel,
 16,384 calls, 5 seconds per call, 60 seconds of active execution and
-300 seconds elapsed. Active execution excludes waits for the broker.
-Execution ends at the first limit reached. For example, the Linux guest
-can use its fuel before five minutes have elapsed, even at the shell prompt.
-The guest shares the app process. These limits do not measure or cap
+300 seconds elapsed, including startup. Execution ends at the first limit
+reached. Active execution excludes broker waits and time spent suspended
+by the host. The guest shares the app process. These limits do not measure or cap
 the memory of the whole app. Ordinary mobile programs retain their
 smaller budgets.
+
+## Keeping a terminal responsive on a phone
+
+When the guest has nothing to send, call `terminal.io` with empty output
+and a positive `wait_ms`. After repeated empty reads, EVX measures how much
+fuel and active time the guest uses between polls. If that pace would
+leave little time for user commands, the host waits before resuming the
+interpreter. Input, peer messages, shutdown and revocation interrupt that
+pause. After input or output, EVX gives the guest 1.5 seconds for
+follow-up work. It retains the previous idle rate and excludes the
+command from the next sample. The broker still honors the requested
+I/O timeout.
+
+This applies to any mobile text session. A guest that treats a poll as a
+clock tick can advance more slowly while idle. Use a zero wait for work
+that is ready to run. Busy loops still consume fuel and active time, and
+reaching either limit ends the session. Persistent sessions receive the
+existing shutdown signal in the final seconds so they can save data.
 
 ## Adding mobile networking and storage to a Xite
 
