@@ -1,5 +1,5 @@
 {
-  "wallet_revision": "021052e328b97ccb59b21afc34886777c9b24b83",
+  "wallet_revision": "4f93ab47086023bf4776e61609a8a9be0ce2f056",
   "gecko": {
     "strict_min_version": "142.0",
     "data_collection_permissions": {
@@ -12,7 +12,7 @@
     }
   },
   "build_tools": {
-    "release_run": 49465022496,
+    "release_run": 50204812764,
     "node": "22.23.5",
     "yarn": "3.4.1",
     "protoc": "23.4"
