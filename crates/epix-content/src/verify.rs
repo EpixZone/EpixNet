@@ -979,7 +979,14 @@ pub fn verify_content_file(
         let joined = signers.join(",");
         let signers_data = format!("{required}:{joined}");
         let signers_sign = content.get("signers_sign").and_then(|v| v.as_str()).unwrap_or("");
-        if !epix_crypt::verify(&signers_data, ctx.xite_address(), signers_sign) {
+        // A Keccak list proof always comes with the versioned policy checked
+        // above. Reject a stripped policy even on first contact with this root.
+        let authorized = if content.get(crate::signers::POLICY).is_some() {
+            crate::signers::verify_owner_proof(&signers_data, ctx.xite_address(), signers_sign)
+        } else {
+            epix_crypt::verify(&signers_data, ctx.xite_address(), signers_sign)
+        };
+        if !authorized {
             return err("Invalid signers_sign!");
         }
     }
@@ -1001,10 +1008,8 @@ pub fn verify_content_file(
     let mut valid = 0u64;
     for address in &signers {
         if let Some(sig) = signs.get(address).and_then(|v| v.as_str()) {
-            // Epix accepts two signature schemes: the classic
-            // double-SHA256 and keccak256 (chain / ethsecp256k1). User_contents
-            // content is signed with keccak, so try both.
-            // Either the bare payload or the domain-separated one.
+            // EIP-191 requires an explicit root path. The content rules
+            // below also check that the path matches this file.
             if crate::verify_content_signature(&data, ctx.xite_address(), address, sig) {
                 valid += 1;
             }

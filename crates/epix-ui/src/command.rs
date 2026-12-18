@@ -3360,7 +3360,10 @@ impl WsCommand for EcdsaVerify {
         let data = a.first().and_then(|v| v.as_str()).ok_or("ecdsaVerify: data")?;
         let address = a.get(1).and_then(|v| v.as_str()).ok_or("ecdsaVerify: address")?;
         let sig = a.get(2).and_then(|v| v.as_str()).ok_or("ecdsaVerify: signature")?;
-        Ok(Value::from(epix_crypt::verify(data, address, sig)))
+        Ok(Value::from(
+            epix_crypt::verify(data, address, sig)
+                || epix_content::verify_root_message(data, address, sig),
+        ))
     }
 }
 

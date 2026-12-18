@@ -1,5 +1,5 @@
-//! Root signer delegation. Older readers authenticate the ordinary
-//! `signers_sign`. Its payload has no counter, so a removed key could otherwise
+//! Root signer delegation. The `signers_sign` list proof
+//! has no counter, so a removed key could otherwise
 //! replay an old list inside a new manifest with a higher `modified` time.
 use serde_json::{json, Value};
 
@@ -50,6 +50,15 @@ fn statement(owner: &str, revision: u64, list: &[String], publish: bool) -> Stri
     )
 }
 
+/// Only the owner key authorizes a list or policy. Existing classic proofs
+/// remain valid. Wallet approvals for content are never delegation proofs.
+pub(crate) fn verify_owner_proof(data: &str, owner: &str, proof: &str) -> bool {
+    (proof.len() == 88
+        && epix_crypt::is_canonical_recoverable_signature(proof)
+        && epix_crypt::verify_keccak(data, owner, proof))
+        || epix_crypt::verify(data, owner, proof)
+}
+
 /// The list proofs and the regular root signature are checked independently.
 /// A node that has never seen a newer policy cannot know a key was revoked.
 pub fn revision(owner: &str, root: &Value) -> Result<u64, String> {
@@ -76,7 +85,7 @@ fn policy_revision(owner: &str, root: &Value) -> Result<u64, String> {
         .ok_or("Missing signer policy signature")?;
     let list = delegates(owner, root)?;
     let publish = policy["publish"] == true;
-    if !epix_crypt::verify(&statement(owner, serial, &list, publish), owner, signature) {
+    if !verify_owner_proof(&statement(owner, serial, &list, publish), owner, signature) {
         return Err("Invalid signer policy signature".into());
     }
     Ok(serial)
@@ -101,7 +110,7 @@ pub fn verifies_publisher(owner: &str, root: &Value, active: Option<&Value>) -> 
     let Some(proof) = root["signers_sign"].as_str() else {
         return false;
     };
-    epix_crypt::verify(&authorization(owner, &list), owner, proof)
+    verify_owner_proof(&authorization(owner, &list), owner, proof)
         && list.iter().any(|signer| crate::verify_signer(root, signer))
 }
 
@@ -159,8 +168,8 @@ pub fn change(root: &mut Value, key: &str, add: bool, signer: &str) -> Result<()
     let serial = revision(&owner, root)?
         .checked_add(1)
         .ok_or("Signer revision exhausted")?;
-    let signature = epix_crypt::sign(&statement(&owner, serial, &list, publish), key)?;
-    root["signers_sign"] = json!(epix_crypt::sign(&authorization(&owner, &list), key)?);
+    let signature = epix_crypt::sign_keccak(&statement(&owner, serial, &list, publish), key)?;
+    root["signers_sign"] = json!(epix_crypt::sign_keccak(&authorization(&owner, &list), key)?);
     root["signers"] = json!(list);
     root[POLICY] = json!({"revision": serial, "signature": signature});
     if publish {
@@ -188,6 +197,65 @@ mod tests {
         fn size_limit_bytes(&self) -> i64 {
             i64::MAX
         }
+    }
+
+    #[test]
+    fn new_grants_use_keccak_and_legacy_proofs_remain_verifiable() {
+        let key = epix_crypt::new_private_key();
+        let owner = epix_crypt::privatekey_to_address(&key).unwrap();
+        let developer = epix_crypt::new_private_key();
+        let dev = epix_crypt::privatekey_to_address(&developer).unwrap();
+        let mut root = json!({"address":owner,"modified":1,"files":{}});
+        change(&mut root, &key, true, &dev).unwrap();
+        let list = std::slice::from_ref(&dev);
+        let grant = authorization(&owner, list);
+        let policy = statement(&owner, 1, list, true);
+        for (data, proof) in [
+            (&grant, root["signers_sign"].as_str().unwrap()),
+            (&policy, root[POLICY]["signature"].as_str().unwrap()),
+        ] {
+            assert!(epix_crypt::verify_keccak(data, &owner, proof));
+            assert!(!epix_crypt::verify(data, &owner, proof));
+            let envelope = format!("\x19Ethereum Signed Message:\n{}{data}", data.len());
+            let wallet = epix_crypt::sign_keccak(&envelope, &key).unwrap();
+            assert!(!verify_owner_proof(data, &owner, &wallet));
+        }
+        root["signers_sign"] = json!(epix_crypt::sign(&grant, &key).unwrap());
+        root[POLICY]["signature"] = json!(epix_crypt::sign(&policy, &key).unwrap());
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(verifies_publisher(&owner, &root, Some(&root)));
+        let peer = Peer {
+            owner,
+            loaded: None,
+        };
+        assert!(verify_content_file("content.json", &root, 100, &peer).is_ok());
+    }
+
+    #[test]
+    fn first_contact_requires_the_policy_for_keccak_lists_only() {
+        let key = epix_crypt::new_private_key();
+        let owner = epix_crypt::privatekey_to_address(&key).unwrap();
+        let developer = epix_crypt::new_private_key();
+        let dev = epix_crypt::privatekey_to_address(&developer).unwrap();
+        let peer = Peer {
+            owner: owner.clone(),
+            loaded: None,
+        };
+        let mut root = json!({"address":owner,"modified":1,"files":{}});
+        change(&mut root, &key, true, &dev).unwrap();
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(verify_content_file("content.json", &root, 100, &peer).is_ok());
+
+        root.as_object_mut().unwrap().remove(POLICY);
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        let error = verify_content_file("content.json", &root, 100, &peer).unwrap_err();
+        assert!(error.0.contains("Invalid signers_sign"));
+
+        let legacy = authorization(&owner, std::slice::from_ref(&dev));
+        root["signers_sign"] = json!(epix_crypt::sign(&legacy, &key).unwrap());
+        crate::sign_domain(&mut root, &developer, &owner).unwrap();
+        assert!(verify_content_file("content.json", &root, 100, &peer).is_ok());
+        assert!(!verifies_publisher(&owner, &root, Some(&root)));
     }
 
     #[test]
@@ -232,7 +300,7 @@ mod tests {
         root["modified"] = json!(2);
         crate::sign_domain(&mut root, &developer, &owner).unwrap();
         assert!(verify_content_file("content.json", &root, 100, &peer).is_ok());
-        assert!(epix_crypt::verify(
+        assert!(epix_crypt::verify_keccak(
             &format!("1:{dev},{owner}"),
             &owner,
             root["signers_sign"].as_str().unwrap()

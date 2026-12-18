@@ -714,6 +714,9 @@ window.initScrollable = function (chrome) {
 
   // This controller lives in the wrapper. Only native code builds a manifest
   // or uses a local key. The xite cannot initiate any of these commands.
+  const epixWalletChain = "epix_1916-1";
+  const walletHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+
   class XiteSigners {
     constructor(sidebar, root) {
       this.sidebar = sidebar;
@@ -814,7 +817,8 @@ window.initScrollable = function (chrome) {
     }
 
     walletAllowed() {
-      return this.wallet && (this.wallet.address === this.state.owner || this.state.signers.includes(this.wallet.address));
+      return this.wallet && (this.wallet.address === this.state.owner ||
+        (!this.state.legacy_evx && this.state.signers.includes(this.wallet.address)));
     }
 
     render(state) {
@@ -849,7 +853,8 @@ window.initScrollable = function (chrome) {
       }
       this.get("form-addsigner").hidden = !manage;
       this.get("signers-policy").textContent = this.t(!supported ?
-        "This xite requires multiple signatures. Delegated addresses are read-only." : manage ?
+        "This xite requires multiple signatures. Delegated addresses are read-only." :
+        state.legacy_evx ? "The owner must remove and re-add earlier delegates to allow EVX updates." : manage ?
         "Delegates can publish updates, including EVX code. Only the owner can change this list." :
         state.can_sign ? "" : state.identity ? "Share your signing address with the owner to request access." :
         "Select an identity in Overview or connect a wallet to get your signing address.");
@@ -860,7 +865,8 @@ window.initScrollable = function (chrome) {
       this.get("signer-wallet-account").hidden = !this.wallet;
       this.get("signer-wallet-address").textContent = this.wallet ? this.wallet.address : "";
       this.get("signer-wallet-sign").hidden = !this.walletAllowed();
-      this.get("signer-wallet-connect").textContent = this.t(this.wallet ? "Change account" : "Connect wallet");
+      this.get("signer-wallet-name").textContent = this.wallet?.name || "";
+      this.get("signer-wallet-connect").textContent = this.t(this.wallet ? "Change wallet" : "Connect wallet");
       this.get("signers-content").hidden = false;
       this.get("signers-publish").hidden = this.lastSigned !== state.revision;
     }
@@ -898,55 +904,101 @@ window.initScrollable = function (chrome) {
     }
 
     // Only the trusted top frame may choose a provider or approve signing.
-    provider() {
-      const provider = window.keplr && window.keplr.bitcoin;
-      if (!provider || ["requestAccounts", "getPublicKey", "signMessage"].some(key => typeof provider[key] !== "function")) {
-        throw new Error(this.t("Open this xite with Epix Wallet and enable Bitcoin message signing to connect."));
+    async selectWallet() {
+      const epix = window.keplr;
+      const wallets = [];
+      if (epix && ["enable", "getKey", "signEthereum"].every(key => typeof epix[key] === "function")) {
+        wallets.push({name: "Epix Wallet", provider: epix, native: true});
+        if (!this.wallet && !this.chooseNext) return wallets[0];
       }
-      return provider;
+
+      // Discovery only. The wrapper handles selection and never switches
+      // networks or automatically requests access to a remembered account.
+      const kit = sidebarEpixKit();
+      for (const {provider, rdns, name} of await kit.getWallets()) {
+        if (typeof provider?.request !== "function") continue;
+        const isEpix = rdns === kit.EPIX_WALLET_RDNS || provider.isEpixWallet === true;
+        if (wallets[0]?.native && (isEpix || provider === epix.ethereum)) continue;
+        wallets.push({provider, name: isEpix ? "Epix Wallet" : name || this.t("Web3 wallet"), isEpix});
+      }
+      this.checkContext();
+      if (!wallets.length) throw new Error(this.t("Open this xite with Epix Wallet or a Web3 wallet that supports message signing."));
+      const preferred = wallets.find(wallet => wallet.isEpix);
+      if (preferred && !this.wallet && !this.chooseNext) return preferred;
+      if (wallets.length === 1) return wallets[0];
+      const choices = wallets.map((wallet, i) => ({value: "wallet-" + i, caption: wallet.name}));
+      const choice = await new Promise(resolve => this.wrapper.displayChoice("xite-wallet",
+        this.sidebar.escapeText(this.t("Choose a wallet")), [
+          {value: "cancel", caption: this.t("Cancel"), safe: true}, ...choices
+        ], resolve));
+      return wallets[choices.findIndex(item => item.value === choice)];
     }
 
-    async publicKey(provider) {
-      const key = (await provider.getPublicKey()).replace(/^0x/i, "").toLowerCase();
-      if (!/^(02|03)[0-9a-f]{64}$/.test(key)) throw new Error(this.t("The wallet must provide a compressed Bitcoin public key."));
-      return key;
+    async walletAccount({native, provider}, connect = false) {
+      let account, address;
+      if (native) {
+        if (connect) await provider.enable(epixWalletChain);
+        const key = await provider.getKey(epixWalletChain);
+        account = walletHex(key.address);
+        address = key.bech32Address;
+      } else {
+        const accounts = await provider.request({method: connect ? "eth_requestAccounts" : "eth_accounts"});
+        account = accounts?.[0];
+      }
+      if (!/^0x[0-9a-f]{40}$/i.test(account)) throw new Error(this.t("Select a wallet account and reconnect."));
+      return {account: account.toLowerCase(), address};
     }
 
     connectWallet() {
       return this.run(async () => {
         this.checkContext();
+        const selected = await this.selectWallet();
+        if (!selected) return;
+        this.checkContext();
         this.wallet = null;
         this.render(this.state);
-        const provider = this.provider();
-        await provider.requestAccounts();
-        const pubkey = await this.publicKey(provider);
+        // A denial ends the request. Offer alternatives on the next click.
+        this.chooseNext = true;
+        const key = await this.walletAccount(selected, true);
         this.checkContext();
-        const address = await this.request("siteSignerAddress", {pubkey});
+        const address = await this.request("siteSignerAddress", {account: key.account});
         this.checkContext();
-        this.wallet = {pubkey, address};
+        if (selected.native && key.address !== address) {
+          throw new Error(this.t("The signing address does not match your Epix Wallet account."));
+        }
+        this.wallet = {...selected, account: key.account, address};
         this.render(this.state);
-        this.status(this.walletAllowed() ? "Wallet authorized to sign." : "Share this wallet signing address with the xite owner.");
+        this.status(this.walletAllowed() ? "Wallet authorized to sign." :
+          this.state.legacy_evx && this.state.signers.includes(address) ? "Ask the owner to renew your signing access." :
+          "Share this wallet signing address with the xite owner.");
       });
     }
 
     async walletSign(revision, identity) {
-      const provider = this.provider(), pubkey = this.wallet.pubkey;
+      const wallet = this.wallet;
+      const {native, provider, account} = wallet;
       const check = async () => {
-        if (await this.publicKey(provider) !== pubkey) {
+        const key = await this.walletAccount(wallet);
+        if (wallet !== this.wallet || key.account !== account || (native && key.address !== identity)) {
           throw new Error(this.t("Wallet account changed. Reconnect the wallet and try again."));
         }
         this.checkContext();
       };
       await check();
-      const prepared = await this.request("siteSignerPrepare", {pubkey, revision});
+      const prepared = await this.request("siteSignerPrepare", {account, revision});
+      const prefix = "EpixNet Xite update v1\nXite: " + this.address + "\nSigner: " + identity + "\nSHA-256: ";
       if (prepared.revision !== revision || prepared.identity !== identity || !Number.isFinite(prepared.modified) ||
-          typeof prepared.payload !== "string" || !prepared.payload.startsWith("EpixNet-content-v1\0" + this.address + "\0")) {
+          typeof prepared.payload !== "string" || !prepared.payload.startsWith(prefix) ||
+          !/^[0-9a-f]{64}$/.test(prepared.payload.slice(prefix.length))) {
         throw new Error(this.t("The prepared message does not match this xite and signer."));
       }
       await check();
-      const signature = await provider.signMessage(prepared.payload, "ecdsa");
+      const message = new TextEncoder().encode(prepared.payload);
+      const signature = native
+        ? walletHex(await provider.signEthereum(epixWalletChain, identity, message, "message"))
+        : await provider.request({method: "personal_sign", params: [walletHex(message), account]});
       await check();
-      return this.request("siteSignerComplete", {pubkey, revision, modified: prepared.modified, signature});
+      return this.request("siteSignerComplete", {account, revision, modified: prepared.modified, signature});
     }
 
     sign(method, publish) {

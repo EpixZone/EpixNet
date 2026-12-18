@@ -36,7 +36,7 @@ manifests and child manifests are not backfilled with root authoring defaults.
 
 Drag the floating icon left and open **Manage → Delegated addresses**.
 
-1. The developer copies **Your signing address**, or connects **Epix Wallet** and copies its `epix1` address.
+1. The developer copies **Your signing address**, or selects **Connect wallet** and copies the displayed `epix1` address.
 2. The owner pastes that address and selects **Add**. Confirm the address and publish the list.
 3. Once the update reaches the developer, they can edit files and use **Sign and publish** on their own.
 
@@ -48,6 +48,24 @@ Select **Remove** to revoke access. Updated peers reject older signer lists
 once they receive the revocation. Older clients and offline peers may still
 accept an earlier list.
 
-Delegated addresses are public. Wallet accounts, including hardware-backed
-ones, must support Bitcoin ECDSA message signing and expose a compressed
-public key. Connecting a wallet leaves ownership and private keys in place.
+**Connect wallet** opens Epix Wallet first. EpixNet uses its bundled copy of
+[EpixKit](https://github.com/EpixZone/epixkit) for wallet discovery. If Epix
+Wallet is unavailable, EpixNet connects to
+the available Web3 wallet or lets you choose when several are available.
+Use **Change wallet** to switch. Declining a request stops the connection.
+
+Delegated addresses are public. The `epix1` address encodes the same 20 bytes
+as the selected wallet account. Connecting leaves ownership and private keys
+in place. Hardware wallets must support message signing for the selected
+account.
+
+Wallet approval uses an EIP-191 personal message that identifies the Xite,
+signer and SHA-256 digest of the domain-separated canonical manifest. Peers
+rebuild the message and verify the signature before accepting an update.
+This does not require a transaction or a network switch.
+
+Upgrade publishing and receiving nodes before using wallet signatures or
+changing the delegated list. Older nodes may reject new signatures. Existing
+signed content remains verifiable. If you used an earlier build that derived
+a different signing address, remove that delegate and add the address shown
+by the selected wallet.

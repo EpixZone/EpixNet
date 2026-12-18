@@ -2,7 +2,7 @@
 //!
 //! The signed payload is `content` minus its `sign`/`signs` fields, serialized
 //! via [`canonical::dumps_sorted`] (Python-compatible), then signed/recovered
-//! with `epix-crypt`'s `dbl`-format recoverable ECDSA.
+//! with `epix-crypt`'s recoverable ECDSA over Keccak256 or legacy double-SHA256.
 
 pub mod canonical;
 pub mod diff;
@@ -59,17 +59,80 @@ pub fn domain_signed_data(xite_address: &str, data: &str) -> String {
     format!("{CONTENT_SIGN_DOMAIN}\0{xite_address}\0{data}")
 }
 
-/// Whether `sig` by `address` signs the canonical payload `data` of a
-/// content.json of xite `xite_address`, in either accepted form: the legacy
-/// bare payload or the domain-separated one ([`domain_signed_data`]), each
-/// with either hash scheme. Verifiers accept both during the transition; a
-/// later release makes signers emit only the domain form.
+/// Build the wallet's readable approval from a canonical, domain-bound
+/// root. Only validated addresses and a digest enter the prompt.
+pub fn wallet_root_message(payload: &str, signer: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let rest = payload.strip_prefix(CONTENT_SIGN_DOMAIN)?.strip_prefix('\0')?;
+    let (owner, data) = rest.split_once('\0')?;
+    for address in [owner, signer] {
+        if !epix_crypt::is_valid_address(address) || address.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+    }
+    let root: Value = serde_json::from_str(data).ok()?;
+    if root["address"] != owner
+        || root["inner_path"] != "content.json"
+        || !root["files"].is_object()
+        || !root["modified"].is_number()
+        || signed_data(&root) != data
+    {
+        return None;
+    }
+    let mut message = format!("EpixNet Xite update v1\nXite: {owner}\nSigner: {signer}\nSHA-256: ");
+    for byte in Sha256::digest(payload.as_bytes()) {
+        write!(message, "{byte:02x}").ok()?;
+    }
+    Some(message)
+}
+
+fn verify_personal_signature(payload: &str, signer: &str, sig: &str) -> bool {
+    use base64::Engine as _;
+    if sig.len() != 88 || !epix_crypt::is_canonical_recoverable_signature(sig) {
+        return false;
+    }
+    // Only the two parity headers in personal_sign are valid. The length is
+    // the number of UTF-8 bytes, not the number of Unicode characters.
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sig) else {
+        return false;
+    };
+    matches!(raw[0], 27 | 28)
+        && epix_crypt::verify_keccak(
+            &format!("\x19Ethereum Signed Message:\n{}{payload}", payload.len()),
+            signer,
+            sig,
+        )
+}
+
+/// Only personal_sign on this exact approval can complete a wallet prompt.
+pub fn verify_wallet_root(payload: &str, signer: &str, sig: &str) -> bool {
+    wallet_root_message(payload, signer)
+        .is_some_and(|message| verify_personal_signature(&message, signer, sig))
+}
+
+/// Verify a canonical Xite root signed by a wallet or a local identity.
+/// This intentionally does not enable either scheme for arbitrary messages.
+pub fn verify_root_message(payload: &str, signer: &str, sig: &str) -> bool {
+    wallet_root_message(payload, signer).is_some_and(|message| {
+        (sig.len() == 88
+            && epix_crypt::is_canonical_recoverable_signature(sig)
+            && epix_crypt::verify_keccak(payload, signer, sig))
+            || verify_personal_signature(&message, signer, sig)
+    })
+}
+
+/// Verify legacy bare and domain-separated signatures with either historic
+/// hash scheme. EIP-191 requires the complete domain and canonical root.
 pub fn verify_content_signature(data: &str, xite_address: &str, address: &str, sig: &str) -> bool {
     if epix_crypt::verify(data, address, sig) || epix_crypt::verify_keccak(data, address, sig) {
         return true;
     }
     let domain = domain_signed_data(xite_address, data);
-    epix_crypt::verify(&domain, address, sig) || epix_crypt::verify_keccak(&domain, address, sig)
+    epix_crypt::verify(&domain, address, sig)
+        || epix_crypt::verify_keccak(&domain, address, sig)
+        || verify_wallet_root(&domain, address, sig)
 }
 
 /// Verify the signature `signs[address]` against the canonical payload.
@@ -79,8 +142,7 @@ pub fn verify_signer(content: &Value, address: &str) -> bool {
     match content.get("signs").and_then(|s| s.get(address)).and_then(|v| v.as_str()) {
         Some(sig) => {
             let data = signed_data(content);
-            epix_crypt::verify(&data, address, sig)
-                || epix_crypt::verify(&domain_signed_data(xite, &data), address, sig)
+            verify_content_signature(&data, xite, address, sig)
         }
         None => false,
     }
@@ -99,11 +161,7 @@ pub fn verify_all(content: &Value) -> Vec<(String, bool)> {
                     let xite = content.get("address").and_then(Value::as_str).unwrap_or("");
                     let ok = sig
                         .as_str()
-                        .map(|s| {
-                            epix_crypt::verify(&data, addr, s)
-                                || epix_crypt::verify(&domain_signed_data(xite, &data), addr, s)
-                        })
-                        .unwrap_or(false);
+                        .is_some_and(|s| verify_content_signature(&data, xite, addr, s));
                     (addr.clone(), ok)
                 })
                 .collect()
@@ -175,6 +233,73 @@ mod tests {
         assert!(!epix_crypt::verify(&data, &address, sig));
         sign(&mut content, &key).unwrap();
         assert!(verify_signer(&content, &address), "the legacy form still verifies");
+    }
+
+    #[test]
+    fn ethers_personal_sign_preserves_nuls_and_uses_utf8_byte_lengths() {
+        // ethers.hashMessage over the exact UTF-8 bytes, secp256k1 scalar 1.
+        let address = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
+        let payload = "EpixNet-content-v1\0epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g\0{\"title\": \"Café 🌱\"}";
+        let sig = "HBHy9jIaYMXi0751s8KP0V1v5zxu20lupaMTvuceUKL7LnHHcYp2A9vFp0JmlQ2oEu8hitg3NODNgRr8K7o3w6g=";
+        assert!(verify_personal_signature(payload, address, sig));
+        assert!(!verify_personal_signature(&payload.replace('\0', ""), address, sig));
+        assert!(!verify_wallet_root(payload, address, sig)); // not a full root
+
+        let mut root = json!({"address": address, "files": {}, "inner_path": "content.json", "modified": 12});
+        let data = signed_data(&root);
+        let domain = domain_signed_data(address, &data);
+        let approval = wallet_root_message(&domain, address).unwrap();
+        assert_eq!(approval, format!("EpixNet Xite update v1\nXite: {address}\nSigner: {address}\nSHA-256: eccad244c0cd0bd4af54df8f8b874b38db9f2b4ce631fc761c9678c1624e3dc6"));
+        let sig = "HKi2vsJ+x0YkRc73ZbruflM/W75VXEhyyQydicKL15qxfO7S6Co1Xlui9J4r0nf00UpND0TZlL+Nbdsjy26I0JM=";
+        root["signs"] = json!({ (address): sig });
+        assert!(verify_wallet_root(&domain, address, sig));
+        assert!(verify_content_signature(&data, address, address, sig));
+        assert!(verify_signer(&root, address));
+        assert_eq!(verify_all(&root), vec![(address.to_string(), true)]);
+        assert!(!verify_wallet_root(&domain.replace("v1", "v2"), address, sig));
+        root["modified"] = json!(13);
+        assert!(!verify_signer(&root, address));
+    }
+
+    #[test]
+    fn personal_sign_cannot_authorize_children_or_mismatched_roots() {
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let other = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        for (owner, path) in [(&address, "child/content.json"), (&other, "content.json")] {
+            let root = json!({"address": address, "inner_path": path, "modified": 1, "files": {}});
+            let data = signed_data(&root);
+            let domain = domain_signed_data(owner, &data);
+            let envelope = format!("\x19Ethereum Signed Message:\n{}{domain}", domain.len());
+            let sig = epix_crypt::sign_keccak(&envelope, &key).unwrap();
+            assert!(wallet_root_message(&domain, &address).is_none());
+            assert!(verify_personal_signature(&domain, &address, &sig));
+            assert!(!verify_content_signature(&data, owner, &address, &sig));
+            assert!(!verify_root_message(&domain, &address, &sig));
+        }
+    }
+
+    #[test]
+    fn native_and_legacy_signatures_verify_consistently() {
+        let owner_key = epix_crypt::new_seed();
+        let owner = epix_crypt::privatekey_to_address(&owner_key).unwrap();
+        let key = epix_crypt::new_seed();
+        let signer = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut root = json!({"address": owner, "modified": 1, "files": {}});
+        sign(&mut root, &owner_key).unwrap();
+        let data = signed_data(&root);
+        let domain = domain_signed_data(&owner, &data);
+        for payload in [&data, &domain] {
+            let signature = epix_crypt::sign_keccak(payload, &key).unwrap();
+            root["signs"][&signer] = json!(signature);
+            assert!(verify_content_signature(&data, &owner, &signer, &signature));
+            assert!(verify_signer(&root, &signer));
+            assert!(verify_signer(&root, &owner));
+            assert_eq!(verify_all(&root).len(), 2);
+            assert!(verify_all(&root).iter().all(|(_, ok)| *ok));
+        }
+        root["modified"] = json!(2);
+        assert!(verify_all(&root).iter().all(|(_, ok)| !*ok));
     }
 
     #[test]

@@ -20,18 +20,20 @@ const address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
 const includes = ["data/users/content.json", "data/groups/content.json"];
 const developer = "epix10n4u87k4fs8dwnd36ll5kwycr5lhwte8srtkj3";
 const walletSigner = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
-const publicKey = "02" + "ab".repeat(32);
-const payload = "EpixNet-content-v1\0" + address + "\0" + JSON.stringify({address, modified: 17});
+const account = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+const payload = "EpixNet Xite update v1\nXite: " + address + "\nSigner: " + walletSigner + "\nSHA-256: " + "ab".repeat(32);
+const signature = "0x" + "12".repeat(64) + "1b";
 let revision, signers, wrongDomain, publishFailure;
 function signerState() {
   return {owner: address, identity: developer, signers, signs_required: 1, revision: String(revision),
-    can_manage: info.privatekey, can_sign: signers.includes(developer)};
+    can_manage: info.privatekey, legacy_evx: info.legacy, can_sign: !info.legacy && signers.includes(developer)};
 }
 const hint = scale => `width=device-width, initial-scale=${scale}, minimum-scale=0.25, maximum-scale=4, user-scalable=yes`;
 const commands = [], requests = [], clients = new Set(), errors = [];
 const production = new Map();
 for (const name of ["ui/wrapper.html", "ui/media/all.js", "ui/media/all.css",
   "crates/epix-plugins/src/sidebar.rs", "crates/epix-plugins/media/sidebar/all.js",
+  "crates/epix-plugins/media/sidebar/epixkit.js",
   "crates/epix-plugins/src/sidebar_details.rs", "crates/epix-plugins/src/sidebar_i18n.rs",
   "crates/epix-plugins/media/sidebar/all.css", "crates/epix-plugins/media/sidebar/globe/all.js"]) {
   production.set(name, fs.readFileSync(path.join(sourceRoot, name)));
@@ -95,6 +97,7 @@ function source(name) {
   if (name === "wrapper.html") return production.get("ui/wrapper.html");
   if (name === "all.js" || name === "all.css") return Buffer.concat([
     production.get("ui/media/" + name), Buffer.from("\n"),
+    ...(name === "all.js" ? [Buffer.from(";\n"), production.get("crates/epix-plugins/media/sidebar/epixkit.js")] : []),
     production.get("crates/epix-plugins/media/sidebar/" + name)]);
   if (name.startsWith("globe/")) return production.get("crates/epix-plugins/media/sidebar/" + name) ||
     fs.readFileSync(path.join(sourceRoot, "crates/epix-plugins/media/sidebar", name));
@@ -331,8 +334,8 @@ async function globeInteraction(page) {
   await page.waitForTimeout(500);
 }
 
-// Exercise trusted confirmations with real browser clicks. Use a controlled
-// Bitcoin provider to check the precise message passed to the extension.
+// Exercise trusted confirmations with real browser clicks. Check the exact
+// message and selected account with controlled providers for both wallets.
 async function testXiteSigners(newPage) {
   reset();
   info.privatekey = true;
@@ -362,7 +365,7 @@ async function testXiteSigners(newPage) {
   await input.waitFor();
   assert.equal(await page.locator("#xite-signers h2").innerText(), "Delegated addresses");
   assert.equal(await page.locator("#signers-list code").count(), 0);
-  assert.equal(await page.locator("#signer-wallet-connect").isVisible(), false);
+  assert.equal(await page.locator("#signer-wallet-connect").innerText(), "Connect wallet");
   await input.fill(developer);
   await refresh(page, "Signer draft retained");
   assert.equal(await input.inputValue(), developer);
@@ -408,21 +411,33 @@ async function testXiteSigners(newPage) {
   assert.equal(await page.locator("#checkbox-owned").isChecked(), false);
   assert.deepEqual(await accept("#signer-local-sign", "siteSignerSign"), {identity: developer, revision: "5"});
   assert.equal(await page.locator("#signer-local-sign").innerText(), "Sign and publish");
-  await page.locator("#signer-wallet summary").click();
+  assert.equal(await page.locator("#signer-wallet button:visible").count(), 1);
   const connect = "#signer-wallet-connect", sign = "#signer-wallet-sign";
   await page.locator(connect).click();
   await ready();
   assert.match(await page.locator("#signers-status").innerText(), /Epix Wallet/);
-  await page.evaluate(key => {
+  await page.evaluate(({account, walletSigner, signature}) => {
+    const bytes = hex => Uint8Array.from(hex.slice(2).match(/../g), h => parseInt(h, 16));
     window.signatures = [];
-    window.keplr = {bitcoin: {
-      async requestAccounts() {return ["fixture"];},
-      async getPublicKey() {return key;},
-      async signMessage(message, mode) {window.signatures.push({message, mode}); return "fixtureSignature";}
-    }};
-  }, publicKey);
+    window.selected = account;
+    window.bech32 = walletSigner;
+    window.keplr = {
+      async enable(chain) {window.chain = chain;},
+      async getKey(chain) {
+        if (chain !== window.chain) throw new Error("Unexpected chain");
+        return {address: bytes(window.selected), bech32Address: window.bech32};
+      },
+      async signEthereum(chain, signer, data, mode) {
+        window.signatures.push({chain, signer, message: new TextDecoder().decode(data), mode});
+        return bytes(signature);
+      },
+      get bitcoin() {throw new Error("Unexpected wallet API");},
+      ethereum: {isMetaMask: true, isKeplr: true, request() {throw new Error("Wrong provider");}}
+    };
+    window.ethereum = {async request() {throw new Error("Epix Wallet should open first");}};
+  }, {account, walletSigner, signature});
   const lookup = await command(page, "siteSignerAddress", () => page.locator(connect).click());
-  assert.deepEqual(lookup.params, {pubkey: publicKey});
+  assert.deepEqual(lookup.params, {account});
   await ready();
   assert.equal(await page.locator("#signer-wallet-address").innerText(), walletSigner);
   await choose(sign, false);
@@ -431,14 +446,81 @@ async function testXiteSigners(newPage) {
   assert.match(await page.locator("#signers-status").innerText(), /prepared message/);
   assert.deepEqual(await page.evaluate(() => signatures), []);
   wrongDomain = false;
-  assert.deepEqual(await accept(sign, "siteSignerComplete"), {
-    pubkey: publicKey, modified: 17, revision: "6", signature: "fixtureSignature"
-  });
-  assert.deepEqual(await page.evaluate(() => signatures), [{message: payload, mode: "ecdsa"}]);
-  await page.evaluate(() => {window.keplr.bitcoin.getPublicKey = async () => "03" + "bc".repeat(32);});
+  assert.deepEqual(await accept(sign, "siteSignerComplete"), {account, modified: 17, revision: "6", signature});
+  assert.deepEqual(await page.evaluate(() => signatures), [{
+    chain: "epix_1916-1", signer: walletSigner, message: payload, mode: "message"
+  }]);
+  await page.evaluate(() => {window.selected = "0x" + "bc".repeat(20);});
   await choose(sign);
   assert.match(await page.locator("#signers-status").innerText(), /account changed/);
   assert.equal(await page.evaluate(() => signatures.length), 1);
+  await page.evaluate(() => {window.bech32 = "invalid"; window.ethereum = window.keplr.ethereum;});
+  await page.locator(connect).click();
+  await ready();
+  assert.match(await page.locator("#signers-status").innerText(), /does not match/);
+  assert.equal(await page.locator(sign).isVisible(), false);
+
+  await page.evaluate(({account, signature}) => {
+    delete window.keplr;
+    delete window.ethereum;
+    window.selected = account;
+    window.signatures = [];
+    const provider = {async request({method, params}) {
+      if (["eth_requestAccounts", "eth_accounts"].includes(method)) return [window.selected];
+      if (method !== "personal_sign") throw new Error("Unexpected method");
+      if (window.rejectSign) throw new Error("User rejected the request");
+      window.signatures.push(params);
+      if (window.switchAccount) window.selected = "0x" + "ff".repeat(20);
+      return signature;
+    }};
+    window.addEventListener("eip6963:requestProvider", () => {
+      const detail = {info: {uuid: "fixture", name: "MetaMask", rdns: "io.metamask"}, provider};
+      window.dispatchEvent(new CustomEvent("eip6963:announceProvider", {detail}));
+    });
+  }, {account, signature});
+  await page.locator(connect).click();
+  await ready();
+  assert.equal(await page.locator("#signer-wallet-name").innerText(), "MetaMask");
+  assert.equal(await page.locator("#signer-wallet-address").innerText(), walletSigner);
+  await page.evaluate(() => {window.rejectSign = true;});
+  await choose(sign);
+  assert.match(await page.locator("#signers-status").innerText(), /rejected/);
+  assert.equal(revision, 7);
+  await page.evaluate(() => {window.rejectSign = false;});
+  assert.deepEqual(await accept(sign, "siteSignerComplete"), {account, modified: 17, revision: "7", signature});
+  assert.deepEqual(await page.evaluate(() => signatures), [["0x" + Buffer.from(payload).toString("hex"), account]]);
+  await page.evaluate(() => {window.switchAccount = true;});
+  await choose(sign);
+  assert.match(await page.locator("#signers-status").innerText(), /account changed/);
+  assert.equal(revision, 8);
+
+  // A second, legacy provider should appear alongside the announced wallet.
+  await page.evaluate(account => {
+    window.ethereum = {isRabby: true, request: async ({method}) => {
+      if (method !== "eth_requestAccounts") throw new Error("Unexpected request");
+      window.rabbyRequests++;
+      return [account];
+    }};
+    window.rabbyRequests = 0;
+  }, account);
+  assert.equal(await page.locator(connect).innerText(), "Change wallet");
+  await choose(connect, false);
+  assert.equal(await page.evaluate(() => window.rabbyRequests), 0);
+  assert.equal(await page.locator("#signer-wallet-name").innerText(), "MetaMask");
+  await page.locator(connect).click();
+  const rabby = page.locator(".notification .button-confirm", {hasText: "Rabby"});
+  await rabby.waitFor();
+  await page.waitForTimeout(550);
+  await rabby.click();
+  await ready();
+  assert.equal(await page.evaluate(() => window.rabbyRequests), 1);
+  assert.equal(await page.locator("#signer-wallet-name").innerText(), "Rabby");
+  info.legacy = true;
+  await page.locator("#signers-refresh").click();
+  await ready();
+  assert.match(await page.locator("#signers-policy").innerText(), /re-add/);
+  assert.equal(await page.locator(sign).isVisible(), false);
+  info.legacy = false;
   signers = [];
   await page.locator("#signers-refresh").click();
   await ready();

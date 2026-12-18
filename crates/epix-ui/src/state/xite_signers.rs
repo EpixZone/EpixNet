@@ -18,7 +18,7 @@ pub(crate) const COMMANDS: &[&str] = &[
 enum Request {
     SiteSignerList {},
     SiteSignerAddress {
-        pubkey: String,
+        account: String,
     },
     SiteSignerChange {
         action: String,
@@ -30,11 +30,11 @@ enum Request {
         revision: String,
     },
     SiteSignerPrepare {
-        pubkey: String,
+        account: String,
         revision: String,
     },
     SiteSignerComplete {
-        pubkey: String,
+        account: String,
         revision: String,
         modified: f64,
         signature: String,
@@ -66,6 +66,7 @@ enum Operation {
         pending_modified: f64,
     },
     Local {
+        signer: String,
         key: String,
     },
     Prepare {
@@ -117,7 +118,8 @@ fn prepare(
             let mut next = root;
             signers::change(&mut next, &key, add, &signer)?;
             next["modified"] = json!(modified.max(pending_modified + 1.0) as i64);
-            epix_content::sign(&mut next, &key).map_err(|e| e.to_string())?;
+            let signature = epix_crypt::sign_keccak(&domain(&owner, &next), &key)?;
+            next["signs"] = json!({ (owner): signature });
             next
         }
         op => {
@@ -138,12 +140,14 @@ fn prepare(
                 .prepare_external_root(modified)
                 .map_err(|e| e.to_string())?;
             match op {
-                Operation::Local { key } => {
-                    epix_content::sign_domain(&mut candidate, &key, &owner)
-                        .map_err(|e| e.to_string())?;
+                Operation::Local { signer, key } => {
+                    let signature = epix_crypt::sign_keccak(&domain(&owner, &candidate), &key)?;
+                    candidate["signs"] = json!({ (signer): signature });
                 }
                 Operation::Prepare { signer } => {
                     let payload = domain(&owner, &candidate);
+                    let message = epix_content::wallet_root_message(&payload, &signer)
+                        .ok_or("Invalid Xite root for wallet signing")?;
                     return Ok(Outcome::Prepared(
                         WalletPrompt {
                             signer,
@@ -153,7 +157,7 @@ fn prepare(
                             salt: candidate.get("edx_salt").cloned(),
                             digest: digest(payload.as_bytes()),
                         },
-                        payload,
+                        message,
                     ));
                 }
                 Operation::Complete { prompt, signature } => {
@@ -164,7 +168,7 @@ fn prepare(
                         );
                     }
                     let signature = epix_crypt::normalize_wallet_signature(&signature)?;
-                    if !epix_crypt::verify(&payload, &prompt.signer, &signature) {
+                    if !epix_content::verify_wallet_root(&payload, &prompt.signer, &signature) {
                         return Err(
                             "The wallet signature does not match this root and signer".into()
                         );
@@ -200,8 +204,8 @@ impl AppState {
         };
         let request: Request = serde_json::from_value(json!({ (name): params }))
             .map_err(|_| "Invalid xite signer parameters")?;
-        if let Request::SiteSignerAddress { pubkey } = request {
-            return epix_crypt::signer_address(&pubkey).map(Value::String);
+        if let Request::SiteSignerAddress { account } = request {
+            return epix_crypt::signer_address(&account).map(Value::String);
         }
         let activation = self.activation_read_fresh().await;
         let (canonical, storage) = {
@@ -254,9 +258,10 @@ impl AppState {
             && root.get("evx").is_some()
             && root[signers::POLICY]["publish"] != true;
         let describe = |list: Vec<String>, revision: String| {
-            let can_sign = !legacy && identity.as_ref().is_some_and(|id| list.contains(id));
+            let legacy_evx = legacy && !list.is_empty();
+            let can_sign = !legacy_evx && identity.as_ref().is_some_and(|id| list.contains(id));
             json!({"owner":canonical,"revision":revision,"signers":list,"identity":identity,
-                   "can_sign":can_sign,"can_manage":owner_key.is_some(),"signs_required":1})
+                   "legacy_evx":legacy_evx,"can_sign":can_sign,"can_manage":owner_key.is_some(),"signs_required":1})
         };
         let authorize = |id: &str| {
             if id != canonical && !list.iter().any(|v| v == id) {
@@ -317,20 +322,20 @@ impl AppState {
                 if epix_crypt::privatekey_to_address(&key)? != signer {
                     return Err("Developer identity changed".into());
                 }
-                (revision, Operation::Local { key })
+                (revision, Operation::Local { signer, key })
             }
-            Request::SiteSignerPrepare { revision, pubkey } => {
-                let signer = epix_crypt::signer_address(&pubkey)?;
+            Request::SiteSignerPrepare { revision, account } => {
+                let signer = epix_crypt::signer_address(&account)?;
                 authorize(&signer)?;
                 (revision, Operation::Prepare { signer })
             }
             Request::SiteSignerComplete {
                 revision,
-                pubkey,
+                account,
                 modified,
                 signature,
             } => {
-                let signer = epix_crypt::signer_address(&pubkey)?;
+                let signer = epix_crypt::signer_address(&account)?;
                 authorize(&signer)?;
                 let Some(prompt) = pending.lock().unwrap().take() else {
                     return Err("Prepare this xite in the wallet first".into());

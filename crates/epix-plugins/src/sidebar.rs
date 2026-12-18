@@ -19,7 +19,13 @@ mod details;
 #[path = "sidebar_i18n.rs"]
 mod i18n;
 
-static ALL_JS: &[u8] = include_bytes!("../media/sidebar/all.js");
+static ALL_JS: &[u8] = concat!(
+    ";\n",
+    include_str!("../media/sidebar/epixkit.js"),
+    "\n",
+    include_str!("../media/sidebar/all.js")
+)
+.as_bytes();
 static ALL_CSS: &[u8] = include_bytes!("../media/sidebar/all.css");
 
 /// The Sidebar plugin.
@@ -264,18 +270,16 @@ fn signer_panel(language: &str) -> String {
             <code dir='ltr' id='signer-local-address'></code>\
            </div>\
            <button class='button' type='button' id='signer-local-sign' hidden>{sign}</button>\
-           <details class='sidebar-details' id='signer-wallet'>\
-            <summary>{wallet}</summary>\
+           <div id='signer-wallet'>\
+            <button class='button' type='button' id='signer-wallet-connect'>{connect}</button>\
             <p class='sidebar-help'>{wallet_help}</p>\
             <div id='signer-wallet-account' hidden>\
+             <div class='sidebar-section-heading'><span id='signer-wallet-name'></span>\
+              <button class='link-right' type='button' id='signer-wallet-copy'>{copy}</button></div>\
              <code dir='ltr' id='signer-wallet-address'></code>\
-             <button class='link-right' type='button' id='signer-wallet-copy'>{copy}</button>\
-            </div>\
-            <div class='sidebar-file-actions'>\
-             <button class='button' type='button' id='signer-wallet-connect'>{connect}</button>\
              <button class='button' type='button' id='signer-wallet-sign' hidden>{sign}</button>\
             </div>\
-           </details>\
+           </div>\
           </div>\
           <p class='sidebar-help' id='signers-status' role='status'></p>\
           <button class='button' type='button' id='signers-publish' hidden>{retry}</button>\
@@ -287,9 +291,8 @@ fn signer_panel(language: &str) -> String {
         local = t("Your signing address"),
         copy = t("Copy address"),
         sign = t("Sign and publish"),
-        wallet = t("Epix Wallet"),
-        wallet_help = t("Requires Bitcoin message signing, including on hardware wallets."),
         connect = t("Connect wallet"),
+        wallet_help = t("Requires wallet message signing, including on hardware wallets."),
         retry = t("Retry publishing"),
     )
 }
@@ -730,7 +733,7 @@ mod tests {
         let signers = signer_panel("en");
         assert!(manage.contains(&signers));
         assert!(signers.contains("Delegated addresses"));
-        assert!(signers.contains("<summary>Epix Wallet</summary>"));
+        assert!(signers.contains("id='signer-wallet-connect'>Connect wallet</button>"));
         assert!(!overview.contains("xite-signers") && !files.contains("xite-signers"));
         assert!(signers.contains("id='signers-content' hidden"));
         assert!(signers.contains("id='form-addsigner' hidden"));

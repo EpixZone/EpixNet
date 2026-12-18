@@ -215,6 +215,17 @@ async fn exercise_local_signer(f: Fixture) {
     assert!(f.is_publisher(&delegated).await);
     assert_ne!(delegated["files"], root["files"]);
     assert!(epix_content::verify_signer(&delegated, &f.delegate));
+    let sig = delegated["signs"][&f.delegate].as_str().unwrap();
+    assert!(epix_crypt::verify_keccak(
+        &domain(&f.owner, &delegated),
+        &f.delegate,
+        sig
+    ));
+    assert!(!epix_crypt::verify(
+        &domain(&f.owner, &delegated),
+        &f.delegate,
+        sig
+    ));
     assert!(!epix_content::verify_signer(&delegated, &f.owner));
     assert!(!f.state.xite_owned(&f.owner).await);
     assert!(f.state.xite_privatekey(&f.owner).await.is_none());
@@ -314,10 +325,31 @@ async fn evx_wallet_signs_directly_and_revocation_cancels_an_open_prompt() {
     exercise_wallet_signer(Fixture::with_evx().await).await;
 }
 
+fn wallet_account(address: &str) -> String {
+    format!(
+        "0x{}",
+        hex::encode(epix_crypt::address_to_hash160(address).unwrap())
+    )
+}
+
+fn wallet_hex(signature: &str) -> String {
+    use base64::Engine as _;
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(signature)
+        .unwrap();
+    bytes.rotate_left(1);
+    format!("0x{}", hex::encode(bytes))
+}
+
+fn personal_signature(payload: &str, key: &str) -> String {
+    let envelope = format!("\x19Ethereum Signed Message:\n{}{payload}", payload.len());
+    wallet_hex(&epix_crypt::sign_keccak(&envelope, key).unwrap())
+}
+
 async fn exercise_wallet_signer(f: Fixture) {
-    let pubkey = hex::encode(epix_crypt::private_to_compressed_pubkey(&f.developer_key).unwrap());
+    let account = wallet_account(&f.delegate);
     let identity = f
-        .invoke("siteSignerAddress", json!({"pubkey":pubkey}))
+        .invoke("siteSignerAddress", json!({"account":account}))
         .await
         .unwrap();
     assert_eq!(identity, f.delegate);
@@ -325,7 +357,7 @@ async fn exercise_wallet_signer(f: Fixture) {
     assert!(f
         .invoke(
             "siteSignerPrepare",
-            json!({"pubkey":pubkey,"revision":initial["revision"]})
+            json!({"account":account,"revision":initial["revision"]})
         )
         .await
         .is_err());
@@ -336,15 +368,19 @@ async fn exercise_wallet_signer(f: Fixture) {
         .await
         .set_xite_privatekey(&f.owner, "")
         .unwrap();
-    let params = json!({"revision":added["revision"],"pubkey":pubkey});
+    let params = json!({"revision":added["revision"],"account":account});
     let mut unexpected = params.clone();
     unexpected["payload"] = json!("not a root");
     assert!(f.invoke("siteSignerPrepare", unexpected).await.is_err());
     let prompt = f.invoke("siteSignerPrepare", params.clone()).await.unwrap();
     let payload = prompt["payload"].as_str().unwrap();
-    assert!(payload.starts_with(&format!("EpixNet-content-v1\0{}\0", f.owner)));
-    let signature = epix_crypt::sign(payload, &f.developer_key).unwrap();
-    let submit = json!({"pubkey":pubkey,"signature":signature,"revision":prompt["revision"],"modified":prompt["modified"]});
+    assert!(payload.starts_with(&format!(
+        "EpixNet Xite update v1\nXite: {}\nSigner: {}\nSHA-256: ",
+        f.owner, f.delegate
+    )));
+    assert!(!payload.contains('\0'));
+    let signature = personal_signature(payload, &f.developer_key);
+    let submit = json!({"account":account,"signature":signature,"revision":prompt["revision"],"modified":prompt["modified"]});
     let other = WsSession::new_wrapper(f.state.clone(), Some(f.owner.clone()));
     assert!(f
         .registry
@@ -359,14 +395,43 @@ async fn exercise_wallet_signer(f: Fixture) {
     assert!(error.contains("Files changed"), "{error}");
     assert_eq!(f.root(), old);
     let wallet = |p: &Value, key: &str| {
-        let sig = epix_crypt::sign(p["payload"].as_str().unwrap(), key).unwrap();
-        json!({"pubkey":pubkey,"signature":sig,"revision":p["revision"],"modified":p["modified"]})
+        let sig = personal_signature(p["payload"].as_str().unwrap(), key);
+        json!({"account":account,"signature":sig,"revision":p["revision"],"modified":p["modified"]})
     };
     let wrong = f.invoke("siteSignerPrepare", params.clone()).await.unwrap();
     assert!(f
         .invoke("siteSignerComplete", wallet(&wrong, &f.key))
         .await
         .is_err());
+    // A fresh prompt only accepts personal_sign over the exact approval.
+    for kind in [
+        "classic",
+        "raw_keccak",
+        "changed_domain",
+        "wrong_digest",
+        "bad_header",
+        "malformed",
+    ] {
+        let prompt = f.invoke("siteSignerPrepare", params.clone()).await.unwrap();
+        let payload = prompt["payload"].as_str().unwrap();
+        let mut submission = wallet(&prompt, &f.developer_key);
+        let invalid = match kind {
+            "classic" => wallet_hex(&epix_crypt::sign(payload, &f.developer_key).unwrap()),
+            "raw_keccak" => {
+                wallet_hex(&epix_crypt::sign_keccak(payload, &f.developer_key).unwrap())
+            }
+            "changed_domain" => personal_signature(&payload.replace("v1", "v2"), &f.developer_key),
+            "wrong_digest" => personal_signature(&format!("{payload}0"), &f.developer_key),
+            "bad_header" => format!("{}1f", &submission["signature"].as_str().unwrap()[..130]),
+            _ => "!".repeat(132),
+        };
+        submission["signature"] = json!(invalid);
+        assert!(
+            f.invoke("siteSignerComplete", submission).await.is_err(),
+            "{kind}"
+        );
+        assert_eq!(f.root(), old);
+    }
     let again = f.invoke("siteSignerPrepare", params).await.unwrap();
     let valid = wallet(&again, &f.developer_key);
     let updated = f.invoke("siteSignerComplete", valid.clone()).await.unwrap();
@@ -377,13 +442,21 @@ async fn exercise_wallet_signer(f: Fixture) {
     assert!(f.is_publisher(&current).await);
     assert_ne!(current["files"], old["files"]);
     assert!(epix_content::verify_signer(&current, &f.delegate));
+    let sig = epix_crypt::normalize_wallet_signature(valid["signature"].as_str().unwrap()).unwrap();
+    assert_eq!(current["signs"][&f.delegate], sig);
+    let signed = domain(&f.owner, &current);
+    assert_eq!(
+        epix_content::wallet_root_message(&signed, &f.delegate).unwrap(),
+        again["payload"].as_str().unwrap()
+    );
+    assert!(epix_content::verify_wallet_root(&signed, &f.delegate, &sig));
     assert!(!epix_content::verify_signer(&current, &f.owner));
     assert!(!f.state.xite_owned(&f.owner).await);
     assert!(f.invoke("siteSignerComplete", valid).await.is_err());
     let stale = f
         .invoke(
             "siteSignerPrepare",
-            json!({"pubkey":pubkey,"revision":updated["revision"]}),
+            json!({"account":account,"revision":updated["revision"]}),
         )
         .await
         .unwrap();
@@ -398,7 +471,7 @@ async fn exercise_wallet_signer(f: Fixture) {
     assert!(f
         .invoke(
             "siteSignerPrepare",
-            json!({"pubkey":pubkey,"revision":revoked["revision"]})
+            json!({"account":account,"revision":revoked["revision"]})
         )
         .await
         .is_err());
@@ -423,7 +496,8 @@ async fn legacy_evx_delegation_requires_explicit_reauthorization_before_signing(
     let listed = f.invoke("siteSignerList", json!({})).await.unwrap();
     assert_eq!(listed["signers"], json!([f.delegate]));
     assert_eq!(listed["can_sign"], false);
-    let pubkey = hex::encode(epix_crypt::private_to_compressed_pubkey(&f.developer_key).unwrap());
+    assert_eq!(listed["legacy_evx"], true);
+    let account = wallet_account(&f.delegate);
     for (command, params) in [
         (
             "siteSignerSign",
@@ -431,7 +505,7 @@ async fn legacy_evx_delegation_requires_explicit_reauthorization_before_signing(
         ),
         (
             "siteSignerPrepare",
-            json!({"pubkey":pubkey,"revision":listed["revision"]}),
+            json!({"account":account,"revision":listed["revision"]}),
         ),
     ] {
         assert!(f
@@ -440,6 +514,90 @@ async fn legacy_evx_delegation_requires_explicit_reauthorization_before_signing(
             .unwrap_err()
             .contains("remove and re-add"));
     }
-    f.change("remove", &listed["revision"]).await.unwrap();
-    assert_eq!(f.add().await["can_sign"], true);
+    let cleared = f.change("remove", &listed["revision"]).await.unwrap();
+    assert_eq!(cleared["legacy_evx"], false);
+    let updated = f.add().await;
+    assert_eq!(updated["legacy_evx"], false);
+    assert_eq!(updated["can_sign"], true);
+}
+
+#[tokio::test]
+async fn epix_wallet_owner_signs_without_installing_a_key_and_verifies_only_bound_roots() {
+    let f = Fixture::new().await;
+    f.state
+        .user
+        .write()
+        .await
+        .set_xite_privatekey(&f.owner, "")
+        .unwrap();
+    let account = wallet_account(&f.owner);
+    let initial = f.invoke("siteSignerList", json!({})).await.unwrap();
+    let prompt = f
+        .invoke(
+            "siteSignerPrepare",
+            json!({"account":account,"revision":initial["revision"]}),
+        )
+        .await
+        .unwrap();
+    let payload = prompt["payload"].as_str().unwrap();
+    let signature = personal_signature(payload, &f.key);
+    let updated = f
+        .invoke(
+            "siteSignerComplete",
+            json!({"account":account,"revision":prompt["revision"],
+         "modified":prompt["modified"],"signature":signature}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["can_manage"], false);
+    assert!(f.state.xite_privatekey(&f.owner).await.is_none());
+    let root = f.root();
+    let signed = domain(&f.owner, &root);
+    let canonical = epix_crypt::normalize_wallet_signature(&signature).unwrap();
+    assert_eq!(root["signs"][&f.owner], canonical);
+    assert_eq!(
+        epix_content::wallet_root_message(&signed, &f.owner).unwrap(),
+        payload
+    );
+    assert!(epix_content::verify_signer(&root, &f.owner));
+    assert!(f.is_publisher(&root).await);
+    assert_eq!(
+        f.invoke("ecdsaVerify", json!([signed, f.owner, canonical]))
+            .await
+            .unwrap(),
+        true
+    );
+
+    let data = epix_content::signed_data(&root);
+    for invalid in [
+        payload.to_owned(),
+        signed.replace("v1", "v2"),
+        "arbitrary message".to_owned(),
+        data.clone(),
+        epix_content::domain_signed_data(&f.delegate, &data),
+        epix_content::domain_signed_data(&f.owner, "not a root"),
+        epix_content::domain_signed_data(&f.owner, &format!(" {data}")),
+        epix_content::domain_signed_data(&f.owner, &epix_content::dumps_sorted(&root)),
+    ] {
+        let sig = personal_signature(&invalid, &f.key);
+        for alternate in [
+            canonical.clone(),
+            epix_crypt::sign_keccak(&invalid, &f.key).unwrap(),
+            epix_crypt::normalize_wallet_signature(&sig).unwrap(),
+        ] {
+            assert_eq!(
+                f.invoke("ecdsaVerify", json!([invalid, f.owner, alternate]))
+                    .await
+                    .unwrap(),
+                false
+            );
+        }
+    }
+    let old = epix_crypt::sign("ordinary challenge", &f.key).unwrap();
+    assert_eq!(
+        f.invoke("ecdsaVerify", json!(["ordinary challenge", f.owner, old]))
+            .await
+            .unwrap(),
+        true
+    );
 }

@@ -1703,7 +1703,11 @@ mod execution {
         storage.write(ENTRY_PATH, &wasm).unwrap();
         root["files"][ENTRY_PATH] = json!({"size": wasm.len(), "sha512": XiteStorage::hash_bytes(&wasm)});
         root["modified"] = json!(MODIFIED + 1.0);
-        epix_content::sign_domain(&mut root, &key, &f.address).unwrap();
+        root["inner_path"] = json!("content.json");
+        let payload = epix_content::domain_signed_data(&f.address, &epix_content::signed_data(&root));
+        let approval = epix_content::wallet_root_message(&payload, &delegate).unwrap();
+        let envelope = format!("\x19Ethereum Signed Message:\n{}{approval}", approval.len());
+        root["signs"] = json!({ (delegate.clone()): epix_crypt::sign_keccak(&envelope, &key).unwrap() });
         assert!(!epix_content::verify_signer(&root, &f.address));
         let signed = epix_content::dumps_content(&root);
         storage.write("content.json", signed.as_bytes()).unwrap();

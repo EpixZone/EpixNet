@@ -3162,7 +3162,9 @@ mod tests {
         assert_eq!(xite.content.as_ref().unwrap()["modified"], 1000);
 
         let payload = epix_content::domain_signed_data(&address, &data);
-        let signature = epix_crypt::sign(&payload, &developer).unwrap();
+        let approval = epix_content::wallet_root_message(&payload, &signer).unwrap();
+        let envelope = format!("\x19Ethereum Signed Message:\n{}{approval}", approval.len());
+        let signature = epix_crypt::sign_keccak(&envelope, &developer).unwrap();
         let mut signed = candidate.clone();
         signed["signs"] = json!({&signer: signature});
         let bytes = epix_content::dumps_content(&signed);
