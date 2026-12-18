@@ -356,3 +356,101 @@ fn terminal_revocation_interrupts_compute_and_pending_input() {
     );
     assert_eq!(input.broker_calls, 1);
 }
+
+// Execute a metered loop between reads. Wasmi can precharge consecutive
+// calls in a straight-line block, leaving no fuel delta between them.
+fn metered_terminal(output: &str, wait: u32) -> Vec<u8> {
+    let request = format!(r#"{{"op":"terminal.io","output":"{output}","wait_ms":{wait}}}"#);
+    let call = format!(
+        "i32.const 0 i32.const {} i32.const 128 i32.const 4096 call $call drop",
+        request.len()
+    );
+    wat::parse_str(format!(
+        r#"(module
+                (import "evx" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) {request:?})
+                (func (export "run") (result i32) (local $n i32)
+                    {call}
+                    (loop $work
+                        local.get $n i32.const 1 i32.add local.tee $n
+                        i32.const 5000 i32.lt_u br_if $work)
+                    {call} i32.const 42))"#,
+    ))
+    .unwrap()
+}
+
+#[test]
+fn only_empty_blocking_reads_defer_a_terminal_resume() {
+    let limits = Limits {
+        fuel: 100_000,
+        ..TERMINAL_CEILING
+    };
+    for (output, wait, input, expected) in [
+        ("", 100, "", 1),
+        ("41", 100, "", 0),
+        ("", 0, "", 0),
+        ("", 100, "41", 0),
+    ] {
+        let mut pauses = 0;
+        let result = prepare_terminal(&metered_terminal(output, wait), &limits)
+            .unwrap()
+            .run_with_idle(
+                || false,
+                |_| {
+                    Ok(Response::Terminal {
+                        ok: true,
+                        input: input.into(),
+                    })
+                },
+                |delay| {
+                    assert!(!delay.is_zero());
+                    pauses += 1;
+                },
+            );
+        assert_eq!(pauses, expected);
+        assert_eq!(result.value, Some(42));
+        assert_eq!(result.broker_calls, 2);
+        assert!(result.fuel_used > 5000 && result.fuel_used <= limits.fuel);
+    }
+}
+
+#[test]
+fn mobile_deadline_includes_time_before_the_interpreter_started() {
+    let deadline = Instant::now();
+    let result = prepare_terminal(&terminal_module(1), &TERMINAL_CEILING)
+        .unwrap()
+        .with_deadline(deadline)
+        .run(|| false, unused);
+    assert_eq!(result.status, Status::Timeout);
+    assert_eq!(result.error.as_deref(), Some("Session time limit reached."));
+    assert!(!result.worker_started);
+}
+
+#[test]
+fn scheduling_honors_cancellation_and_preserves_fuel_and_call_accounting() {
+    let limits = Limits {
+        fuel: 100_000,
+        ..TERMINAL_CEILING
+    };
+    let module = metered_terminal("", 100);
+    let poll = |_| {
+        Ok(Response::Terminal {
+            ok: true,
+            input: String::new(),
+        })
+    };
+    let guest = || prepare_terminal(&module, &limits).unwrap();
+    let baseline = guest().run(|| false, poll);
+    let interrupted = Cell::new(false);
+    let result = guest().run_with_idle(|| interrupted.get(), poll, |_| interrupted.set(true));
+    assert_eq!(
+        result.host_cancellation,
+        Some(HostCancellation::AuthorityChanged)
+    );
+    assert_eq!(result.broker_calls, 2);
+    let paced = guest().run_with_idle(|| false, poll, |_| std::thread::yield_now());
+    assert_eq!(paced.status, Status::Ok);
+    assert_eq!(paced.fuel_used, baseline.fuel_used);
+    assert_eq!(paced.broker_calls, baseline.broker_calls);
+}

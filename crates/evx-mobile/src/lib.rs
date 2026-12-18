@@ -21,6 +21,8 @@ use wasmi::{
     StoreLimits, StoreLimitsBuilder, TypedFunc, TypedResumableCall, Val,
 };
 
+mod idle;
+
 /// Largest accepted core Wasm binary.
 pub const MAX_BINARY: usize = 65_536;
 /// Per-invocation guest memory cap in bytes.
@@ -191,7 +193,7 @@ fn prepare_for(module: &[u8], limits: &Limits, profile: Profile) -> Result<Prepa
 }
 
 enum Stop {
-    Timeout,
+    Timeout(&'static str),
     Denied(Denied),
     Fault(&'static str),
 }
@@ -207,42 +209,67 @@ impl From<wasmi::Error> for Stop {
 }
 
 impl Prepared {
+    /// Bound execution by a host deadline that may have started before
+    /// verification or preparation. Never extend the signed wall limit.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = self.deadline.min(deadline);
+        self
+    }
+
+    fn check(&self, host_time: Duration, cancelled: &impl Fn() -> bool) -> Result<(), Stop> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            let message = match self.profile {
+                Profile::Terminal => "Session time limit reached.",
+                Profile::Ordinary => "mobile execution deadline",
+            };
+            return Err(Stop::Timeout(message));
+        }
+        if cancelled() {
+            return Err(Stop::Denied(Denied::Cancelled(
+                "mobile execution cancelled".into(),
+            )));
+        }
+        // Guest work remains bounded even while waiting for user input
+        // or scheduling a later resume consumes only wall time.
+        let active = now.duration_since(self.started).saturating_sub(host_time);
+        if self.profile == Profile::Terminal
+            && active.as_secs_f64() >= self.limits.process_cpu_seconds
+        {
+            return Err(Stop::Timeout("mobile active execution limit reached"));
+        }
+        Ok(())
+    }
+
     /// Execute once. Check cancellation around every broker request, before
     /// every fuel refill and on completion. The host must still recheck
     /// authority before any network I/O or other external effect.
     pub fn run(
+        self,
+        cancelled: impl Fn() -> bool,
+        broker: impl FnMut(Request) -> Result<Response, Denied>,
+    ) -> RunResult {
+        self.run_with_idle(cancelled, broker, |_| {})
+    }
+
+    /// Allow a foreground host to defer resuming an idle terminal. The
+    /// callback must return on input, revocation, shutdown or after the
+    /// supplied duration, whichever comes first. It runs outside evx.call.
+    /// Idle time counts against the wall clock. All guest work stays metered.
+    pub fn run_with_idle(
         mut self,
         cancelled: impl Fn() -> bool,
         mut broker: impl FnMut(Request) -> Result<Response, Denied>,
+        mut idle: impl FnMut(Duration),
     ) -> RunResult {
+        let mut pacer = idle::Pacer::default();
         let mut report = RunResult::denied("execution cancelled");
         let mut unissued = self.limits.fuel;
         let terminal = self.profile == Profile::Terminal;
         let mut host_time = Duration::ZERO;
-        let check = |host_time: Duration| {
-            if cancelled() {
-                return Err(Stop::Denied(Denied::Cancelled(
-                    "mobile execution cancelled".into(),
-                )));
-            }
-            // Active elapsed time bounds the single-threaded interpreter.
-            // Waiting for user input still consumes the overall wall budget.
-            let now = Instant::now();
-            if now >= self.deadline
-                || (terminal
-                    && now
-                        .duration_since(self.started)
-                        .saturating_sub(host_time)
-                        .as_secs_f64()
-                        >= self.limits.process_cpu_seconds)
-            {
-                return Err(Stop::Timeout);
-            }
-            Ok(())
-        };
         let mut queued = false;
         let outcome = (|| {
-            check(host_time)?;
+            self.check(host_time, &cancelled)?;
             // A terminal may have a 16 KiB entry function. Charge its lazy
             // translation before resuming at the usual cancellation cadence.
             let initial = unissued.min(if terminal { 2 * SLICE } else { SLICE });
@@ -251,7 +278,7 @@ impl Prepared {
             report.worker_started = true;
             let mut step = self.entry.call_resumable(&mut self.store, ())?;
             loop {
-                check(host_time)?;
+                self.check(host_time, &cancelled)?;
                 step = match step {
                     TypedResumableCall::Finished(value) => return Ok(value),
                     TypedResumableCall::OutOfFuel(paused) => {
@@ -271,10 +298,15 @@ impl Prepared {
                         }
                         report.broker_calls += 1;
                         let start = Instant::now();
+                        let mut empty_poll = false;
                         let mut timed_broker = |request| {
+                            let waiting = matches!(&request, Request::TerminalIo { output, wait_ms }
+                                if output.is_empty() && *wait_ms > 0);
                             let before = Instant::now();
                             let result = broker(request);
                             host_time += before.elapsed();
+                            empty_poll = waiting
+                                && matches!(&result, Ok(Response::Terminal { ok: true, input }) if input.is_empty());
                             result
                         };
                         let len = dispatch(
@@ -284,10 +316,23 @@ impl Prepared {
                             &mut report,
                             &mut queued,
                             self.profile,
-                        )?;
-                        check(host_time)?;
+                        );
+                        self.check(host_time, &cancelled)?;
+                        let len = len?;
                         if start.elapsed().as_secs_f64() >= self.limits.host_call_seconds {
-                            return Err(Stop::Timeout);
+                            return Err(Stop::Timeout("mobile host call deadline"));
+                        }
+                        if terminal && empty_poll {
+                            let elapsed = self.started.elapsed();
+                            let used = self.limits.fuel - unissued - self.store.get_fuel()?;
+                            host_time += pacer.pause(
+                                &self.limits,
+                                elapsed,
+                                elapsed.saturating_sub(host_time),
+                                used,
+                                &mut idle,
+                            );
+                            self.check(host_time, &cancelled)?;
                         }
                         paused.resume(&mut self.store, &[Val::I32(len)])?
                     }
@@ -301,9 +346,9 @@ impl Prepared {
                 report.value = Some(value);
                 report.tracker_refresh_requested = queued;
             }
-            Err(Stop::Timeout) => {
+            Err(Stop::Timeout(message)) => {
                 report.status = Status::Timeout;
-                report.error = Some("mobile execution deadline".into());
+                report.error = Some(message.into());
             }
             Err(Stop::Fault(message)) => {
                 report.status = Status::Error;

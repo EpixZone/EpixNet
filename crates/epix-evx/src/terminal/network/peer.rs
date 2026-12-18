@@ -85,11 +85,26 @@ impl Terminals {
             );
         }
         net.arrived.notify_one();
+        // Keep the network notification for receive_peer. A mobile guest
+        // may be sleeping between terminal polls instead of reading its inbox.
+        #[cfg(mobile_evx)]
+        session.writable.notify_waiters();
         rx.await.ok()
     }
 }
 
 impl Session {
+    #[cfg(mobile_evx)]
+    pub(in crate::terminal) fn has_pending_peer(&self) -> bool {
+        self.network
+            .inbox
+            .lock()
+            .unwrap()
+            .messages
+            .values()
+            .any(|message| message.request.is_some() && !message.reply.is_closed())
+    }
+
     async fn receive_peer(&self, wait_ms: u32) -> Reply {
         let net = &self.network;
         let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms.into());
