@@ -26,8 +26,8 @@ The September candidate (0.5.11) is superseded. See
 
 - [x] Decide how EVX ships on iOS: ship it on both platforms, presented as xite
   content like JavaScript in a page (decided 2026-12-17).
-- [ ] Write the EVX and background-job reviewer notes, and add an iOS build
-  switch that drops scheduled jobs, as a fallback if review objects.
+- [ ] Write the EVX and background-job reviewer notes. Build an iOS switch that
+  drops scheduled jobs only if review objects.
 - [ ] Reassess the wallet now that it swaps on Osmosis with an IBC bridge
   (Apple 3.1.5(iii), Play financial features). TechSonix takes no swap fee
   (checked 2026-12-17 in the pinned wallet build).

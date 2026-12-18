@@ -82,8 +82,12 @@ That is how the store rules treat interpreted code:
 
 One part goes past what a web page can do on iOS: **scheduled jobs run after
 the user leaves the xite**, through `BGProcessingTask`. Safari pages cannot do
-that. Apple 2.5.4 says background services may only be used "for their
-intended purposes". Explain it plainly:
+that, but many apps do background work. Mail, news and podcast apps fetch
+content with the same scheduled-task API, and VPN apps run through Network
+Extension. Apple 2.5.4 says background services may only be used "for their
+intended purposes" and lists "task completion" and "local notifications",
+which is what EpixNet does. Expect a question, not a rejection, and answer it
+in the notes:
 
 - Off until the user enables EVX for a specific xite, after reviewing the
   publisher, permissions, limits and schedule.
@@ -95,14 +99,16 @@ intended purposes". Explain it plainly:
 Also state that reviewers see the same behavior as everyone else. Do not hide
 EVX or switch it off for review.
 
+Do not use Network Extension to keep the node running. Apple allows it only
+for VPN and network-filter apps.
+
 ### Fallback if Apple rejects
 
-Prepare an iOS build switch that leaves out **scheduled** EVX jobs (and the
-`processing` background mode if periodic sync is also dropped) while keeping
-**Run once** and the terminal. Add a CI package check like the BitTorrent one.
-If review objects to background execution, resubmit with that switch on
-instead of redesigning. If review objects to EVX as a whole, the same approach
-can leave EVX out of iOS entirely.
+Build this only if review objects; it is not a submission task. An iOS build
+switch can leave out **scheduled** EVX jobs (and the `processing` background
+mode if periodic sync is also dropped) while keeping **Run once** and the
+terminal, with a CI package check like the BitTorrent one. If review objects
+to EVX as a whole, the same approach can leave EVX out of iOS entirely.
 
 If a reviewer insists on treating EVX under 4.7 instead of as web content,
 4.7.1 to 4.7.5 would apply: filtering, report and block (4.7.1), no native
