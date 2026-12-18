@@ -45,8 +45,8 @@ The September candidate (0.5.11) is superseded. See
 - [x] Store builds set xites lite and show no xite tiles on the homepage
   (decided 2026-12-17, extended to all tiles 2026-12-18).
 - [x] Set `ITSAppUsesNonExemptEncryption` to false (2026-12-18).
-- [ ] Support email: support@techsonix.com (owner creates it in Google
-  Workspace).
+- [ ] Support email: support@epix.zone (epix.zone mail is on Hostinger;
+  confirm the mailbox exists). Shown on techsonix.com/epixnet/support.
 - [ ] Build a v0.7.6 or later candidate and run the
   [new checks](store-submission/release-validation.md#added-for-v07x) along with
   the existing ones.
