@@ -8,7 +8,8 @@ From the repository root, with adb and aapt2 on PATH:
 The emulator must not have EpixNet installed. This test creates a disposable
 profile, exercises a peer outage and a cold JobService wake, then removes only
 its own installation. Pass --wait-for-os to wait for natural JobScheduler
-dispatch. The default accelerates OS dispatch while still running the real job.
+dispatch or --wait-for-retry to accelerate only the first wake. The default
+accelerates both dispatches while still running the real job.
 """
 import argparse
 import io
@@ -150,7 +151,8 @@ def test(args, directory):
                 stdout=log, stderr=subprocess.STDOUT,
             )
         wait_for("the test peer", lambda: "Listening on" in output.read_text(), 10)
-        dispatch()
+        if not args.wait_for_retry:
+            dispatch()
         wait_for("an EDX handshake and peer exchange",
                  lambda: f'PEX "{xite}"' in output.read_text(), DISPATCH_TIMEOUT)
         wait_for("the next scheduled wake", lambda: "waiting" in state())
@@ -179,6 +181,7 @@ if __name__ == "__main__":
     parser.add_argument("--serial", required=True)
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--wait-for-os", action="store_true", help="Do not force OS dispatch")
+    parser.add_argument("--wait-for-retry", action="store_true", help="Leave retry dispatch to Android")
     parser.add_argument("--deny-notifications", action="store_true", help="API 33+ only")
     parser.add_argument("--examples", type=Path, default=ROOT / "target/debug/examples")
     with tempfile.TemporaryDirectory(prefix="evx-android-") as temporary:

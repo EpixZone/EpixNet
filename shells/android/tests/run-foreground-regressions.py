@@ -349,7 +349,8 @@ def wake_method(decl, indent):
     return wake[start:end].removeprefix("private ")
 
 kotlin = kotlin.replace("// INSERT_WAKE_METHODS", wake_method("private suspend fun deliverNotifications(", 4) +
-                        "\n    " + wake_method("private fun nextDelay(", 8))
+                        "\n    " + wake_method("private sealed interface NextWake", 8) +
+                        "\n    " + wake_method("private fun nextWake(", 8))
 kotlin += declaration("localUiReady") + "\n"
 kotlin += method("offerBackgroundNotifications").replace("this@MainActivity", "this@Shell") + "\n"
 kotlin += "\n    fun deliverLocation(tab: Tab, url: String?) {\n        val callback = object : LocationCallbacks {\n"
@@ -379,10 +380,17 @@ fun main() {
     }
     scenario { mobile ->
         val job = EvxJobService
-        verify(job.nextDelay(0uL, false, 120_000uL) == 120_000uL, "sync bounds an independent EVX retry")
-        verify(job.nextDelay(0uL, false, 0uL) == 60_000uL, "overdue sync cannot busy loop")
-        verify(job.nextDelay(20uL, true, 120_000uL) == 20uL, "a nearer EVX deadline wins")
-        verify(job.nextDelay(null, true, null) == null, "disabled schedules let the node sleep")
+        fun scheduled(delay: ULong?) = EvxJobService.NextWake.Schedule(delay)
+        verify(job.nextWake(0uL, false, 120_000uL, false) == scheduled(120_000uL), "sync bounds an independent EVX retry")
+        verify(job.nextWake(0uL, false, 0uL, false) == scheduled(60_000uL), "overdue sync cannot busy loop")
+        verify(job.nextWake(20uL, true, 120_000uL, false) == scheduled(20uL), "a nearer EVX deadline wins")
+        verify(job.nextWake(null, true, null, false) == scheduled(null), "disabled schedules let the node sleep")
+        verify(job.nextWake(null, false, null, true) == scheduled(null), "a removed job cannot retry")
+        verify(job.nextWake(300_000uL, false, null, false) == scheduled(300_000uL), "respect future eligibility after failure")
+        verify(job.nextWake(0uL, false, null, false) == EvxJobService.NextWake.RetrySoon, "retry still-due work once")
+        verify(job.nextWake(0uL, false, null, true) == EvxJobService.NextWake.Backoff, "repeated failure uses OS backoff")
+        verify(job.nextWake(0uL, true, null, true) == scheduled(0uL), "success clears the retry state")
+        verify(job.nextWake(0uL, false, 30_000uL, true) == scheduled(30_000uL), "a retry cannot delay independent sync")
         fun deliver(hasMail: Boolean, activity: Boolean = false) {
             mobile.scope.launch { job.deliverNotifications(mobile.node!!, MobileWakeResult(hasMail, 12uL, activity)) }
             Scheduler.drain()
