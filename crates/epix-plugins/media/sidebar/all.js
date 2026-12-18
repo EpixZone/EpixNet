@@ -712,6 +712,467 @@ window.initScrollable = function (chrome) {
     hasProp = {}.hasOwnProperty,
     indexOf = [].indexOf || function(item) { for (var i = 0, l = this.length; i < l; i++) { if (i in this && this[i] === item) return i; } return -1; };
 
+  // This controller lives in the wrapper. Only native code builds a manifest
+  // or uses a local key. The xite cannot initiate any of these commands.
+  const epixWalletChain = "epix_1916-1";
+  const walletHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+
+  class XiteSigners {
+    constructor(sidebar, root) {
+      this.sidebar = sidebar;
+      this.wrapper = sidebar.wrapper;
+      this.root = root;
+      // A .epix serving alias and its signed root have the same owner.
+      this.address = this.currentAddress();
+      this.t = text => sidebar.t(text);
+      this.get = id => root.querySelector("#" + id);
+      this.get("signers-refresh").onclick = () => this.refresh();
+      this.get("form-addsigner").onsubmit = event => {
+        event.preventDefault();
+        this.change("add", this.get("signer-address").value.trim());
+      };
+      this.get("signer-address").oninput = () => {
+        if (this.state && this.adding !== !!this.get("signer-address").value.trim()) this.renderApprovals(this.state);
+      };
+      this.get("signers-required").onchange = event => {
+        this.get("signers-apply").hidden = this.adding || Number(event.target.value) === this.state.signs_required;
+      };
+      this.get("signers-apply").onclick = () => this.changeThreshold();
+      this.get("signers-load").onclick = () => this.loadApproval();
+      this.get("signers-copy").onclick = async () => {
+        const output = this.get("signers-bundle");
+        try {
+          await navigator.clipboard.writeText(output.value);
+          this.status("Approval copied. Send it to the next signer.");
+        } catch {
+          output.select();
+          this.status("Copy the selected approval and send it to the next signer.");
+        }
+      };
+      this.get("signers-clear").onclick = () => {
+        this.sidebar.signerApproval = null;
+        this.refresh();
+      };
+      this.get("signer-owner-sign").onclick = () => this.sign("owner", true);
+      this.get("signer-local-sign").onclick = () => this.sign("local", true);
+      this.get("signer-wallet-sign").onclick = () => this.sign("wallet", true);
+      this.get("signer-wallet-connect").onclick = () => this.connectWallet();
+      this.get("signers-publish").onclick = () => this.run(() => {
+        this.checkContext();
+        if (this.state?.revision !== this.lastSigned) throw new Error(this.t("Refresh before publishing."));
+        return this.publish(this.lastSigned);
+      });
+      for (const method of ["local", "wallet"]) {
+        this.get("signer-" + method + "-copy").onclick = async () => {
+          const address = this.get("signer-" + method + "-address").textContent;
+          try {
+            await navigator.clipboard.writeText(address);
+            this.status("Signing address copied.");
+          } catch {
+            this.status("Select the signing address and copy it manually.", true);
+          }
+        };
+      }
+    }
+
+    status(message, error = false) {
+      const status = this.get("signers-status");
+      status.textContent = this.t(message);
+      status.classList.toggle("error", error);
+      if (this.sidebar.scrollable) this.sidebar.scrollable();
+      if (error && this.state && this.sidebar.opened && this.sidebar.properties_tab === "manage") {
+        status.scrollIntoView({block: "nearest"});
+      }
+    }
+
+    currentAddress() {
+      const info = this.wrapper.xite_info;
+      return (info.content && info.content.address) || info.address;
+    }
+
+    checkContext() {
+      if (!this.root.isConnected || !this.sidebar.opened || this.sidebar.properties_tab !== "manage" ||
+          this.address !== this.currentAddress()) {
+        throw new Error(this.t("The active xite changed. Open Manage and try again."));
+      }
+    }
+
+    request(command, params) {
+      const socket = this.wrapper.ws.ws;
+      return new Promise((resolve, reject) => {
+        const disconnected = () => reject(new Error(this.t("Connection interrupted. Refresh to check the latest xite state.")));
+        if (!socket || socket.readyState !== WebSocket.OPEN) return disconnected();
+        socket.addEventListener("close", disconnected, {once: true});
+        this.wrapper.ws.cmd(command, params, result => {
+          socket.removeEventListener("close", disconnected);
+          if (result && !result.error) resolve(result);
+          else reject(new Error(result && result.error || this.t("The request failed. Try again.")));
+        });
+      });
+    }
+
+    async run(operation) {
+      if (this.busy) return;
+      this.busy = true;
+      this.root.setAttribute("aria-busy", "true");
+      for (const el of this.root.querySelectorAll("button,input,textarea,select")) el.disabled = true;
+      this.status("");
+      try {
+        await operation();
+      } catch (error) {
+        this.status(error.message || "Operation cancelled. Refresh to check the current signers.", true);
+      } finally {
+        this.busy = false;
+        this.root.setAttribute("aria-busy", "false");
+        for (const el of this.root.querySelectorAll("button,input,textarea,select")) el.disabled = false;
+      }
+    }
+
+    refresh() {
+      return this.run(async () => {
+        this.get("signers-content").hidden = true;
+        this.get("signers-publish").hidden = true;
+        this.state = null;
+        this.status("Checking delegated addresses…");
+        const state = await this.request("siteSignerList", {});
+        const saved = this.sidebar.signerApproval;
+        if (saved?.owner === state.owner && saved.revision === state.revision) state.pending = saved.pending;
+        this.render(state);
+        this.status("");
+      });
+    }
+
+    eligible(address) {
+      const {owner, signers, legacy_evx, pending} = this.state;
+      return !!address && !pending?.approved.includes(address) &&
+        (address === owner || (!legacy_evx && (pending?.signers || signers).includes(address)));
+    }
+
+    walletAllowed() {
+      return this.eligible(this.wallet?.address);
+    }
+
+    policySummary(state) {
+      const pending = state.pending;
+      if (!pending.policy) return this.t("Local file update");
+      const changes = [this.t("New signing rules") + " · " + pending.signs_required + " " +
+        this.t("of") + " " + (pending.signers.length + 1)];
+      for (const signer of pending.signers) {
+        if (!state.signers.includes(signer)) changes.push(this.t("Add") + " " + signer);
+      }
+      for (const signer of state.signers) {
+        if (!pending.signers.includes(signer)) changes.push(this.t("Remove") + " " + signer);
+      }
+      return changes.join("\n");
+    }
+
+    renderApprovals(state) {
+      const {pending, signers, signs_required: required} = state;
+      const total = signers.length + 1;
+      this.adding = !!this.get("signer-address").value.trim();
+      const choices = total + Number(this.adding);
+      const edit = state.can_manage && !pending && choices > 1 && !state.legacy && !state.legacy_evx;
+      this.get("signers-threshold").querySelector("label").textContent =
+        this.t(this.adding ? "Signatures required after adding" : "Signatures required");
+      this.get("signers-threshold").hidden = !edit;
+      const select = this.get("signers-required");
+      select.replaceChildren();
+      if (edit) {
+        for (let i = this.adding ? required : 1; i <= choices; i++) {
+          const label = i + " " + this.t("of") + " " + choices + " " + this.t("including owner");
+          select.add(new Option(label, String(i), false, i === required));
+        }
+      }
+      this.get("signers-apply").hidden = true;
+      this.get("signers-count").hidden = edit || total === 1;
+      this.get("signers-count").textContent = this.t(pending?.policy ? "Current threshold" : "Signatures required") + " · " + required +
+        " " + this.t("of") + " " + total + " " + this.t("including owner");
+      this.get("signers-transfer").hidden = !!pending || (total === 1 && state.can_manage) || !!state.legacy;
+      this.get("signers-pending").hidden = !pending;
+      this.get("signers-bundle").value = pending?.bundle || "";
+      this.sidebar.signerApproval = pending ? {owner: state.owner, revision: state.revision, pending} : null;
+      if (pending) {
+        this.get("signers-progress").textContent = pending.approved.length + " " +
+          this.t("of") + " " + pending.signs_required + " " + this.t("signed");
+        this.get("signers-update").textContent = this.policySummary(state) + "\n" +
+          this.t("Signed by") + " " + pending.approved.join("\n");
+        this.get("signers-digest").textContent = "SHA-256 " + pending.digest;
+      }
+    }
+
+    render(state) {
+      if (state.owner !== this.address || !Array.isArray(state.signers) || !state.revision) {
+        throw new Error(this.t("Could not verify the xite owner. Refresh and try again."));
+      }
+      this.state = state;
+      this.renderApprovals(state);
+      const manage = state.can_manage && !state.pending;
+      const list = this.get("signers-list");
+      list.replaceChildren();
+      for (const address of state.signers) {
+        const row = document.createElement("div"), key = document.createElement("code");
+        row.className = "signer-row";
+        key.dir = "ltr";
+        key.textContent = address;
+        row.append(key);
+        if (manage) {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "link-right signer-remove";
+          remove.textContent = this.t("Remove");
+          remove.setAttribute("aria-label", this.t("Remove address") + " " + address);
+          remove.onclick = () => this.change("remove", address);
+          row.append(remove);
+        } else if (address === state.identity) {
+          const label = document.createElement("span");
+          label.textContent = this.t("You");
+          row.append(label);
+        }
+        list.append(row);
+      }
+      this.get("form-addsigner").hidden = !manage;
+      const local = state.pending ? this.eligible(state.identity) : state.can_sign;
+      this.get("signers-policy").textContent = this.t(state.pending ? "" :
+        state.legacy_evx ? "The owner must remove and re-add earlier delegates to allow EVX updates." :
+        state.signs_required > 1 ? "Any combination of eligible addresses can sign the same update. Only the owner can change the list or threshold." :
+        manage ? "Delegates can publish updates, including EVX code. Only the owner can change this list." :
+        state.can_sign ? "" : state.identity ? "Share your signing address with the owner to request access." :
+        "Select an identity in Overview or connect a wallet to get your signing address.");
+      this.get("signer-local").hidden = state.can_manage || !!local || !state.identity;
+      this.get("signer-local-address").textContent = state.identity || "";
+      this.get("signer-local-sign").hidden = !local;
+      this.get("signer-owner-sign").hidden = !state.can_manage || state.signs_required === 1 || !this.eligible(state.owner);
+      const final = (state.pending?.approved.length || 0) + 1 >= (state.pending?.signs_required || state.signs_required);
+      for (const id of ["signer-local-sign", "signer-wallet-sign"]) {
+        this.get(id).textContent = this.t(final ? "Sign and publish" : "Sign update");
+      }
+      this.get("signer-wallet").hidden = false;
+      this.get("signer-wallet-account").hidden = !this.wallet;
+      this.get("signer-wallet-address").textContent = this.wallet ? this.wallet.address : "";
+      this.get("signer-wallet-sign").hidden = !this.walletAllowed();
+      this.get("signer-wallet-name").textContent = this.wallet?.name || "";
+      this.get("signer-wallet-connect").textContent = this.t(this.wallet ? "Change wallet" : "Connect wallet");
+      this.get("signers-content").hidden = false;
+      this.get("signers-publish").hidden = !!state.pending || this.lastSigned !== state.revision;
+    }
+
+    async confirm(address, message, caption) {
+      this.checkContext();
+      const escape = value => this.sidebar.escapeText(value);
+      let body = escape(this.t(message)) + "<br><br>" + escape(this.t("Xite")) +
+        "<code>" + escape(this.address) + "</code>" + escape(this.t("Signer")) + "<code>" + escape(address) + "</code>";
+      body = "<span class='signer-confirm'>" + body + "</span>";
+      const choice = await new Promise(resolve => this.wrapper.displayChoice("xite-signer", body, [
+        {value: "cancel", caption: this.t("Cancel"), safe: true},
+        {value: "confirm", caption: this.t(caption)}
+      ], resolve));
+      this.checkContext();
+      return choice === "confirm";
+    }
+
+    loadApproval() {
+      return this.run(async () => {
+        this.checkContext();
+        const input = this.get("signers-import");
+        const bundle = input.value.trim();
+        if (!bundle) throw new Error(this.t("Paste an approval from another signer."));
+        const next = await this.request("siteSignerReview", {revision: this.state.revision, bundle});
+        this.checkContext();
+        this.render(next);
+        input.value = "";
+        this.get("signers-transfer").open = false;
+        this.status("Approval verified. Review the update before signing.");
+      });
+    }
+
+    async finish(next, publish = true) {
+      this.render(next);
+      if (next.pending) {
+        this.status("Waiting for another signature. The published Xite is unchanged.");
+        this.get("signers-progress").scrollIntoView({block: "nearest"});
+      } else if (publish) await this.publish(next.revision);
+      else this.status("Xite updates signed locally.");
+    }
+
+    changeThreshold() {
+      return this.run(async () => {
+        const state = this.state, required = Number(this.get("signers-required").value);
+        if (!state.can_manage || state.pending || required === state.signs_required) return;
+        const count = required + " " + this.t("of") + " " + (state.signers.length + 1);
+        const message = this.t("Require") + " " + count + " " + this.t("signatures for Xite updates, including EVX code?") +
+          " " + this.t("The owner counts as one signer and can change the threshold.") +
+          " " + this.t(required > 1 ? "The new rule takes effect once enough signers approve it." :
+            "Each signer will be able to publish independently.");
+        if (!await this.confirm(state.owner, message, "Set threshold")) return;
+        await this.finish(await this.request("siteSignerChange", {action: "threshold", required, revision: state.revision}));
+      });
+    }
+
+    change(action, signer) {
+      return this.run(async () => {
+        const state = this.state, add = action === "add";
+        if (!state.can_manage || state.pending) throw new Error(this.t("The saved owner key is required."));
+        if (!/^epix1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(signer)) throw new Error(this.t("Enter a complete epix1 signing address."));
+        if (signer === state.owner) throw new Error(this.t("The owner is always a signer."));
+        if (add === state.signers.includes(signer)) throw new Error(this.t(add ? "This address is already a signer." : "Refresh the signer list."));
+        if (!add && state.signs_required > state.signers.length) {
+          throw new Error(this.t("Lower the signature threshold before removing this signer."));
+        }
+        const required = add ? Number(this.get("signers-required").value) || state.signs_required : state.signs_required;
+        const raising = required > state.signs_required;
+        const multiple = required > 1;
+        const message = raising ? this.t("Add this address and require") + " " + required + " " +
+          this.t("of") + " " + (state.signers.length + 2) + " " +
+          this.t("signatures for Xite updates, including EVX code? Both changes take effect together.") : multiple ? (add ?
+          "Add this address as a signer for Xite updates, including EVX code? The threshold stays the same." :
+          "Remove this address? The remaining signers must approve the change.") : add ?
+          "This address can independently sign and publish all updates, including EVX code. Only the owner can add or remove addresses. Publish this list without pending file edits?" :
+          "Remove signing access for this address and publish the list without pending file edits?";
+        if (!await this.confirm(signer, message, multiple ? "Sign change" : add ? "Add and publish" : "Remove and publish")) return;
+        const next = await this.request("siteSignerChange", {action, signer, revision: state.revision,
+          ...(raising ? {required} : {})});
+        if (add) this.get("signer-address").value = "";
+        await this.finish(next);
+      });
+    }
+
+    // Only the trusted top frame may choose a provider or approve signing.
+    async selectWallet() {
+      const epix = window.keplr;
+      const wallets = [];
+      if (epix && ["enable", "getKey", "signEthereum"].every(key => typeof epix[key] === "function")) {
+        wallets.push({name: "Epix Wallet", provider: epix, native: true});
+        if (!this.wallet && !this.chooseNext) return wallets[0];
+      }
+
+      // Discovery only. The wrapper handles selection and never switches
+      // networks or automatically requests access to a remembered account.
+      const kit = sidebarEpixKit();
+      for (const {provider, rdns, name} of await kit.getWallets()) {
+        if (typeof provider?.request !== "function") continue;
+        const isEpix = rdns === kit.EPIX_WALLET_RDNS || provider.isEpixWallet === true;
+        if (wallets[0]?.native && (isEpix || provider === epix.ethereum)) continue;
+        wallets.push({provider, name: isEpix ? "Epix Wallet" : name || this.t("Web3 wallet"), isEpix});
+      }
+      this.checkContext();
+      if (!wallets.length) throw new Error(this.t("Open this xite with Epix Wallet or a Web3 wallet that supports message signing."));
+      const preferred = wallets.find(wallet => wallet.isEpix);
+      if (preferred && !this.wallet && !this.chooseNext) return preferred;
+      if (wallets.length === 1) return wallets[0];
+      const choices = wallets.map((wallet, i) => ({value: "wallet-" + i, caption: wallet.name}));
+      const choice = await new Promise(resolve => this.wrapper.displayChoice("xite-wallet",
+        this.sidebar.escapeText(this.t("Choose a wallet")), [
+          {value: "cancel", caption: this.t("Cancel"), safe: true}, ...choices
+        ], resolve));
+      return wallets[choices.findIndex(item => item.value === choice)];
+    }
+
+    async walletAccount({native, provider}, connect = false) {
+      let account, address;
+      if (native) {
+        if (connect) await provider.enable(epixWalletChain);
+        const key = await provider.getKey(epixWalletChain);
+        account = walletHex(key.address);
+        address = key.bech32Address;
+      } else {
+        const accounts = await provider.request({method: connect ? "eth_requestAccounts" : "eth_accounts"});
+        account = accounts?.[0];
+      }
+      if (!/^0x[0-9a-f]{40}$/i.test(account)) throw new Error(this.t("Select a wallet account and reconnect."));
+      return {account: account.toLowerCase(), address};
+    }
+
+    connectWallet() {
+      return this.run(async () => {
+        this.checkContext();
+        const selected = await this.selectWallet();
+        if (!selected) return;
+        this.checkContext();
+        this.wallet = null;
+        this.render(this.state);
+        // A denial ends the request. Offer alternatives on the next click.
+        this.chooseNext = true;
+        const key = await this.walletAccount(selected, true);
+        this.checkContext();
+        const address = await this.request("siteSignerAddress", {account: key.account});
+        this.checkContext();
+        if (selected.native && key.address !== address) {
+          throw new Error(this.t("The signing address does not match your Epix Wallet account."));
+        }
+        this.wallet = {...selected, account: key.account, address};
+        this.render(this.state);
+        this.status(this.walletAllowed() ? "Wallet authorized to sign." :
+          this.state.legacy_evx && this.state.signers.includes(address) ? "Ask the owner to renew your signing access." :
+          "Share this wallet signing address with the xite owner.");
+      });
+    }
+
+    async walletSign(revision, identity) {
+      const wallet = this.wallet;
+      const {native, provider, account} = wallet;
+      const check = async () => {
+        const key = await this.walletAccount(wallet);
+        if (wallet !== this.wallet || key.account !== account || (native && key.address !== identity)) {
+          throw new Error(this.t("Wallet account changed. Reconnect the wallet and try again."));
+        }
+        this.checkContext();
+      };
+      await check();
+      const prepared = await this.request("siteSignerPrepare", {account, revision, ...this.approval()});
+      const prefix = "EpixNet Xite update v1\nXite: " + this.address + "\nSigner: " + identity + "\nSHA-256: ";
+      if (prepared.revision !== revision || prepared.identity !== identity || !Number.isFinite(prepared.modified) ||
+          typeof prepared.payload !== "string" || !prepared.payload.startsWith(prefix) ||
+          !/^[0-9a-f]{64}$/.test(prepared.payload.slice(prefix.length))) {
+        throw new Error(this.t("The prepared message does not match this xite and signer."));
+      }
+      await check();
+      const message = new TextEncoder().encode(prepared.payload);
+      const signature = native
+        ? walletHex(await provider.signEthereum(epixWalletChain, identity, message, "message"))
+        : await provider.request({method: "personal_sign", params: [walletHex(message), account]});
+      await check();
+      return this.request("siteSignerComplete", {account, revision, modified: prepared.modified, signature});
+    }
+
+    approval() {
+      return this.state.pending ? {bundle: this.state.pending.bundle} : {};
+    }
+
+    sign(method, publish) {
+      return this.run(async () => {
+        const state = this.state, wallet = method === "wallet";
+        const identity = wallet ? this.wallet?.address : method === "owner" ? state.owner : state.identity;
+        if (!state || !this.eligible(identity)) {
+          throw new Error(this.t("This signer is unavailable. Refresh to check signing access."));
+        }
+        const final = publish && (state.pending?.approved.length || 0) + 1 ===
+          (state.pending?.signs_required || state.signs_required);
+        const message = state.pending ? this.policySummary(state) + " · SHA-256 " + state.pending.digest +
+          " " + this.t(final ? "Sign and publish this update?" : "Sign this update?") :
+          final ? "Sign and publish all local changes to this xite?" : "Sign all local changes to this xite?";
+        if (!await this.confirm(identity, message, final ? "Sign and publish" : "Sign update")) return;
+        const next = wallet ? await this.walletSign(state.revision, identity) :
+          await this.request("siteSignerSign", {identity, revision: state.revision, ...this.approval()});
+        await this.finish(next, publish);
+      });
+    }
+
+    async publish(revision) {
+      this.lastSigned = revision;
+      this.get("signers-publish").hidden = false;
+      this.get("signers-publish").textContent = this.t("Retry publishing");
+      this.status("Signed locally. Publishing to peers…");
+      // Reuse the signed root. Asking sitePublish to sign again would use a
+      // different credential and could include other edits.
+      const result = await this.request("sitePublish", {inner_path: "content.json", sign: false});
+      if (result !== "ok") throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
+      // "ok" acknowledges the queue. Keep a retry available in case the
+      // asynchronous notification reports that no peer accepted the root.
+      this.get("signers-publish").textContent = this.t("Publish again");
+      this.status("Signed locally. Check the publish notification for peer delivery.");
+    }
+  }
+
   Sidebar = (function(superClass) {
     extend(Sidebar, superClass);
 
@@ -1020,6 +1481,19 @@ window.initScrollable = function (chrome) {
       this.tag.find(".sidebar-panel").each(function() {
         this.hidden = this.getAttribute("data-panel") !== tab;
       });
+      if (tab === "manage") {
+        const panel = this.tag[0].querySelector("#xite-signers");
+        if (panel && this.wrapper.xite_info) {
+          const created = !this.signers || this.signers.root !== panel || this.signers.address !== this.signers.currentAddress();
+          if (created) this.signers = new XiteSigners(this, panel);
+          const info = this.wrapper.xite_info;
+          const source = [this.signers.address, info.auth_address, info.privatekey, info.content && info.content.modified].join("/");
+          if (created || rememberScroll || source !== this.signers.source) {
+            this.signers.source = source;
+            this.signers.refresh();
+          }
+        }
+      }
       if (rememberScroll) scroll.scrollTop(this.properties_scroll[tab] || 0);
       if (this.scrollable) this.scrollable();
       if (rememberScroll && window.visible_menu) window.visible_menu.hide();
@@ -1305,6 +1779,7 @@ window.initScrollable = function (chrome) {
 
     Sidebar.prototype.sign = function(inner_path, privatekey) {
       if (this.pending_actions && this.pending_actions["#button-sign-publish"]) return;
+      if (inner_path === "content.json" && privatekey === null && this.signers) return this.signers.sign("local", false);
       var sidebar = this;
       this.setActionBusy("#button-sign-publish", true);
       this.wrapper.displayProgress("sign", this.escapeText(this.t("Signing") + ": " + inner_path), 0);
@@ -1321,6 +1796,7 @@ window.initScrollable = function (chrome) {
     };
 
     Sidebar.prototype.publish = function(inner_path, privatekey, sign) {
+      if (inner_path === "content.json" && privatekey === null && sign !== false && this.signers) return this.signers.sign("local", true);
       // The backend reports actual peer acceptance. Do not add a second
       // success message for its acknowledgement of a queued publish.
       return this.runAction("#button-sign-publish", "sitePublish", {
@@ -1337,6 +1813,11 @@ window.initScrollable = function (chrome) {
         if (!rules || !Array.isArray(rules.signers)) {
           sidebar.signing_key_pending = false;
           sidebar.notifyError("sign-rules", "Could not read signing rules", rules);
+          return;
+        }
+        if (inner_path === "content.json" && Number(rules.signers_required) > 1) {
+          sidebar.signing_key_pending = false;
+          sidebar.notifyError("sign-rules", "Use Delegated addresses in Manage to collect the required signatures.");
           return;
         }
         if (rules.signers.indexOf(sidebar.wrapper.xite_info.auth_address) >= 0) proceed(null);

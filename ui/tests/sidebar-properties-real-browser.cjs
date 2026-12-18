@@ -125,7 +125,7 @@ async function noOverflow(page) {
 
     await tab(page, "files");
     assert.equal(await page.locator("#sidebar-panel-files #link-directory").isVisible(), true);
-    await page.locator(".sidebar-details summary").click();
+    await page.locator("#sidebar-panel-files .sidebar-details summary").click();
     const breakdown = await page.locator(".sidebar-storage-types").innerText();
     for (const category of ["HTML", "CSS", "JavaScript", "Images", "JSON", "User data", "Other"]) assert.ok(breakdown.includes(category));
     assert.ok((await page.locator("#sidebar-panel-files").innerText()).includes("Available disk space"));

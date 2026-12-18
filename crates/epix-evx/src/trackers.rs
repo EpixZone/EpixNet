@@ -97,7 +97,7 @@ async fn verified_sources(
     xite: &str,
     content: &Value,
 ) -> Result<Vec<Vec<Url>>, String> {
-    if content["address"] != xite || !epix_content::verify_signer(content, xite) {
+    if !epix_content::signers::verifies_publisher(xite, content, app.content(xite).await.as_ref()) {
         return Err("Tracker sources require a verified root for this xite".into());
     }
     let raw = app

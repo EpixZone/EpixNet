@@ -411,6 +411,114 @@ async fn xite_clone_with_redirect_false_does_not_navigate() {
     }
 }
 
+#[tokio::test]
+async fn multisig_root_survives_legacy_authoring_and_clones_under_a_new_key() {
+    let (state, dir, address, owner) = state_with_xite().await;
+    let storage = XiteStorage::new(dir.path().join("data").join(&address));
+    let key = epix_crypt::new_private_key();
+    let signer = epix_crypt::privatekey_to_address(&key).unwrap();
+    let mut root = state.content(&address).await.unwrap();
+    epix_content::signers::change(&mut root, &owner, true, &signer).unwrap();
+    epix_content::signers::set_required(&mut root, &owner, 2).unwrap();
+    let first = epix_content::sign_domain(&mut root, &owner, &address).unwrap();
+    let partial = epix_content::dumps_content(&root).into_bytes();
+    assert!(state
+        .write_file(&address, "content.json", &partial)
+        .await
+        .is_err());
+    epix_content::sign_domain(&mut root, &key, &address).unwrap();
+    root["signs"][&address] = json!(first);
+    let signed = epix_content::dumps_content(&root).into_bytes();
+    storage.write("content.json", &signed).unwrap();
+    state
+        .add_xite(
+            &address,
+            XiteEntry {
+                storage: storage.clone(),
+                content: Some(root.clone()),
+            },
+        )
+        .await;
+    let rules = state.file_rules(&address, "content.json").await;
+    assert_eq!(rules["signers_required"], 2);
+    assert_eq!(rules["signers"], json!([signer, address]));
+
+    // This offline fixture stops at the EDX transport, after checking the root.
+    let transport = state
+        .publish(&address, "content.json", None, false)
+        .await
+        .unwrap_err();
+    assert!(transport.contains("publishing requires EDX"), "{transport}");
+    let session = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    let commands = CommandRegistry::with_defaults();
+    for cmd in ["siteSign", "sitePublish"] {
+        let err = commands
+            .dispatch(
+                &session,
+                cmd,
+                &json!({"privatekey":"stored", "inner_path":"content.json", "sign":true}),
+                WRAPPER_ID,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("multiple signatures"), "{cmd}: {err}");
+    }
+    assert!(state
+        .write_file(&address, "content.json", b"{}")
+        .await
+        .is_err());
+    assert!(state
+        .delete_file(&address, "content.json", None)
+        .await
+        .is_err());
+    assert!(state
+        .bigfile_upload_init(&address, "big.bin", 1024)
+        .await
+        .is_err());
+    assert_eq!(storage.read("content.json").unwrap(), signed);
+    assert_eq!(state.content(&address).await.unwrap(), root);
+
+    let cloned = state.clone_xite(&address, "", None).await.unwrap();
+    let copy = state.content(&cloned).await.unwrap();
+    assert_eq!(copy["signs_required"], 1);
+    assert!(copy.get("signers").is_none());
+    assert!(copy.get(epix_content::signers::POLICY).is_none());
+    assert!(epix_content::verify_signer(&copy, &cloned));
+    state
+        .write_file(&cloned, "index.html", b"new code")
+        .await
+        .unwrap();
+    let page = storage.read("index.html").unwrap();
+    assert!(state
+        .clone_xite(&cloned, "", Some(address.clone()))
+        .await
+        .is_err());
+    assert_eq!(storage.read("index.html").unwrap(), page);
+
+    // Even matching served and stored bytes are insufficient for a partial.
+    let mut edited: Value = serde_json::from_slice(&partial).unwrap();
+    for threshold in [2, 1] {
+        edited["signs_required"] = json!(threshold);
+        storage
+            .write("content.json", &serde_json::to_vec(&edited).unwrap())
+            .unwrap();
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: storage.clone(),
+                    content: Some(edited.clone()),
+                },
+            )
+            .await;
+        let err = state
+            .publish(&address, "content.json", None, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Collect all required signatures"), "{err}");
+    }
+}
+
 /// A xite whose root content.json delegates signing to other keys (legacy
 /// root `signers` authorized by `signers_sign`, as every repository the old
 /// Git Epix created has) clones into a xite signed by its new owner alone.

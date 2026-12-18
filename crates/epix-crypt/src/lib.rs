@@ -38,6 +38,18 @@ pub fn pubkey_to_address(pubkey: &[u8]) -> Result<String, String> {
     public_key_to_address(pk.to_sec1_point(false).as_bytes())
 }
 
+/// An EVM account and its Epix address encode the same 20 bytes.
+pub fn signer_address(account: &str) -> Result<String, String> {
+    const INVALID: &str = "Expected a nonzero 20-byte 0x wallet account";
+    let hex = account.strip_prefix("0x").ok_or(INVALID)?;
+    let mut address = [0u8; 20];
+    hex::decode_to_slice(hex, &mut address).map_err(|_| INVALID)?;
+    if address == [0; 20] {
+        return Err(INVALID.into());
+    }
+    bech32::encode::<bech32::Bech32>(EPIX_HRP, &address).map_err(|e| format!("bech32: {e}"))
+}
+
 /// Reduce 32 big-endian bytes into a secp256k1 scalar (mod curve order n),
 /// matching Python's `BN(bytes) % order`.
 fn scalar_from_be_reduced(bytes: &[u8]) -> Scalar {
@@ -233,6 +245,26 @@ pub fn is_canonical_recoverable_signature(sig_b64: &str) -> bool {
         })
 }
 
+/// Convert personal_sign's 0x-prefixed r || s || v into Epix's compact
+/// base64 signature. The caller must still verify the message and account.
+pub fn normalize_wallet_signature(signature: &str) -> Result<String, String> {
+    const INVALID: &str = "Invalid wallet message signature";
+    let hex = signature.strip_prefix("0x").ok_or(INVALID)?;
+    let mut raw = [0u8; 65];
+    hex::decode_to_slice(hex, &mut raw).map_err(|_| INVALID)?;
+    raw.rotate_right(1);
+    raw[0] = match raw[0] {
+        0 | 1 => raw[0] + 27,
+        27 | 28 => raw[0],
+        _ => return Err(INVALID.into()),
+    };
+    let signature = base64::engine::general_purpose::STANDARD.encode(raw);
+    if !is_canonical_recoverable_signature(&signature) {
+        return Err(INVALID.into());
+    }
+    Ok(signature)
+}
+
 fn recover_address(digest: &[u8; 32], sig_b64: &str) -> Result<String, String> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(sig_b64)
@@ -408,11 +440,42 @@ mod tests {
         let sig = sign("canonical-header", &pk).unwrap();
         assert!(is_canonical_recoverable_signature(&sig));
         let mut raw = base64::engine::general_purpose::STANDARD
-            .decode(sig)
+            .decode(&sig)
             .unwrap();
         raw[0] += 4;
         let alternate = base64::engine::general_purpose::STANDARD.encode(raw);
         assert!(!is_canonical_recoverable_signature(&alternate));
+    }
+
+    #[test]
+    fn wallet_account_and_signature_match_ethers() {
+        let account = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
+        let address = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
+        assert_eq!(signer_address(account).unwrap(), address);
+        assert_eq!(signer_address(&account.to_lowercase()).unwrap(), address);
+        let sig = "0x11f2f6321a60c5e2d3be75b3c28fd15d6fe73c6edb496ea5a313bee71e50a2fb2e71c7718a7603dbc5a74266950da812ef218ad83734e0cd811afc2bba37c3a81c";
+        let canonical = "HBHy9jIaYMXi0751s8KP0V1v5zxu20lupaMTvuceUKL7LnHHcYp2A9vFp0JmlQ2oEu8hitg3NODNgRr8K7o3w6g=";
+        assert_eq!(normalize_wallet_signature(sig).unwrap(), canonical);
+        let rs = &sig[..130];
+        assert_eq!(normalize_wallet_signature(&format!("{rs}01")).unwrap(), canonical);
+        assert_eq!(
+            normalize_wallet_signature(&format!("{rs}00")).unwrap(),
+            normalize_wallet_signature(&format!("{rs}1b")).unwrap(),
+        );
+        for v in ["02", "1a", "1d", "1f", "23", "ff", "gg", ""] {
+            assert!(normalize_wallet_signature(&format!("{rs}{v}")).is_err());
+        }
+        assert!(normalize_wallet_signature(&sig[2..]).is_err());
+        assert!(normalize_wallet_signature(canonical).is_err());
+        assert!(normalize_wallet_signature(&format!("0x{}", "00".repeat(65))).is_err());
+    }
+
+    #[test]
+    fn wallet_account_requires_nonzero_prefixed_hex() {
+        assert!(signer_address(&"01".repeat(20)).is_err());
+        for invalid in ["00".repeat(20), "zz".repeat(20), "01".repeat(19), "01".repeat(21)] {
+            assert!(signer_address(&format!("0x{invalid}")).is_err());
+        }
     }
 
     /// Record verification now requires the canonical
@@ -458,7 +521,9 @@ mod tests {
         assert_eq!(borrow, 0);
         raw[33..65].copy_from_slice(&high_s);
         raw[0] = 27 + ((raw[0] - 27) ^ 1);
-        let alternate = base64::engine::general_purpose::STANDARD.encode(raw);
+        let alternate = base64::engine::general_purpose::STANDARD.encode(&raw);
+        raw.rotate_left(1);
+        assert!(normalize_wallet_signature(&format!("0x{}", hex::encode(raw))).is_err());
 
         assert!(verify(data, &address, &alternate));
         assert!(!is_canonical_recoverable_signature(&alternate));

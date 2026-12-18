@@ -19,7 +19,13 @@ mod details;
 #[path = "sidebar_i18n.rs"]
 mod i18n;
 
-static ALL_JS: &[u8] = include_bytes!("../media/sidebar/all.js");
+static ALL_JS: &[u8] = concat!(
+    ";\n",
+    include_str!("../media/sidebar/epixkit.js"),
+    "\n",
+    include_str!("../media/sidebar/all.js")
+)
+.as_bytes();
 static ALL_CSS: &[u8] = include_bytes!("../media/sidebar/all.css");
 
 /// The Sidebar plugin.
@@ -239,6 +245,90 @@ fn render_optional_progress(progress: &Value, language: &str) -> String {
         bar_w = format!("{:.0}%", percent.clamp(0.0, 100.0)),
         downloading = esc(i18n::translate(language, "Downloading optional files…")),
         show_files = esc(i18n::translate(language, "Show files")),
+    )
+}
+
+/// The wrapper fills this panel from the verified root, independently of
+/// the local "This is my xite" display preference.
+fn signer_panel(language: &str) -> String {
+    let t = |label: &str| esc(i18n::translate(language, label));
+    format!(
+        "<li class='sidebar-section xite-signers noupdate' id='xite-signers'>\
+          <div class='sidebar-section-heading'><h2>{title}</h2>\
+           <button type='button' class='link-right' id='signers-refresh'>{refresh}</button></div>\
+          <div id='signers-content' hidden>\
+           <div id='signers-list'></div>\
+           <form id='form-addsigner' hidden>\
+            <div class='sidebar-form-row'>\
+             <input class='text' id='signer-address' aria-label='{address}' type='text' placeholder='epix1…' autocomplete='off' autocapitalize='off' spellcheck='false' required/>\
+             <button class='button' type='submit'>{add}</button></div>\
+           </form>\
+           <div id='signers-threshold' hidden>\
+            <label for='signers-required'>{required}</label>\
+            <div class='sidebar-form-row'>\
+             <select class='text' id='signers-required'></select>\
+             <button type='button' class='button' id='signers-apply' hidden>{apply}</button>\
+            </div>\
+           </div>\
+           <p class='sidebar-help' id='signers-count' hidden></p>\
+           <p class='sidebar-help' id='signers-policy'></p>\
+           <div id='signers-pending' hidden>\
+            <strong id='signers-progress' role='status'></strong>\
+            <p id='signers-update' class='sidebar-help'></p>\
+            <code id='signers-digest' dir='ltr'></code>\
+            <p class='sidebar-help'>{share}</p>\
+            <textarea class='text' id='signers-bundle' rows='2' readonly aria-label='{approval}' dir='ltr' spellcheck='false'></textarea>\
+            <div class='sidebar-section-heading'>\
+             <button type='button' class='link-right' id='signers-copy'>{copy_approval}</button>\
+             <button type='button' class='link-right' id='signers-clear'>{clear}</button>\
+            </div>\
+           </div>\
+           <details id='signers-transfer' hidden>\
+            <summary>{received}</summary>\
+            <textarea class='text' id='signers-import' rows='3' placeholder='{paste}' aria-label='{paste}' dir='ltr' autocomplete='off' spellcheck='false'></textarea>\
+            <button type='button' class='button' id='signers-load'>{review}</button>\
+           </details>\
+           <button class='button' type='button' id='signer-owner-sign' hidden>{owner_sign}</button>\
+           <div id='signer-local' hidden>\
+            <div class='sidebar-section-heading'><span>{local}</span>\
+             <button class='link-right' type='button' id='signer-local-copy'>{copy}</button></div>\
+            <code dir='ltr' id='signer-local-address'></code>\
+           </div>\
+           <button class='button' type='button' id='signer-local-sign' hidden>{sign}</button>\
+           <div id='signer-wallet'>\
+            <button class='button' type='button' id='signer-wallet-connect'>{connect}</button>\
+            <p class='sidebar-help'>{wallet_help}</p>\
+            <div id='signer-wallet-account' hidden>\
+             <div class='sidebar-section-heading'><span id='signer-wallet-name'></span>\
+              <button class='link-right' type='button' id='signer-wallet-copy'>{copy}</button></div>\
+             <code dir='ltr' id='signer-wallet-address'></code>\
+             <button class='button' type='button' id='signer-wallet-sign' hidden>{sign}</button>\
+            </div>\
+           </div>\
+          </div>\
+          <p class='sidebar-help' id='signers-status' role='status'></p>\
+          <button class='button' type='button' id='signers-publish' hidden>{retry}</button>\
+         </li>",
+        title = t("Delegated addresses"),
+        required = t("Signatures required"),
+        apply = t("Apply"),
+        share = t("Sign with another address here or send this approval to the next signer. For file updates, each signer needs the same local files."),
+        approval = t("Signed approval"),
+        copy_approval = t("Copy approval"),
+        clear = t("Clear"),
+        received = t("Add an approval"),
+        paste = t("Paste an approval from another signer"),
+        review = t("Review approval"),
+        owner_sign = t("Sign as owner"),
+        refresh = t("Refresh"),
+        address = t("Developer signing address"),
+        add = t("Add"),
+        local = t("Your signing address"),
+        copy = t("Copy address"),
+        sign = t("Sign and publish"),
+        connect = t("Connect wallet"),
+        wallet_help = t("Requires wallet message signing, including on hardware wallets."),
+        retry = t("Retry publishing"),
     )
 }
 
@@ -549,6 +639,8 @@ fn render_sidebar(
         saved_key = details::saved_key(info, language),
     ));
 
+    b.push_str(&signer_panel(language));
+
     b.push_str(&format!(
         "<li class='sidebar-section'><h2>{label_database}</h2>\
          {database}\
@@ -673,6 +765,19 @@ mod tests {
         }
         assert!(files.contains("aria-labelledby='sidebar-tab-files' hidden>"));
         assert!(manage.contains("aria-labelledby='sidebar-tab-manage' hidden>"));
+        let signers = signer_panel("en");
+        assert!(manage.contains(&signers));
+        assert!(signers.contains("Delegated addresses"));
+        assert!(signers.contains("id='signer-wallet-connect'>Connect wallet</button>"));
+        assert!(!overview.contains("xite-signers") && !files.contains("xite-signers"));
+        assert!(signers.contains("id='signers-content' hidden"));
+        assert!(signers.contains("id='form-addsigner' hidden"));
+        assert!(signers.contains("id='signer-local-sign' hidden"));
+        assert!(signers.contains("id='signers-required'"));
+        assert!(signers.contains("id='signers-pending' hidden"));
+        assert!(signers.contains("id='signer-owner-sign' hidden"));
+        assert!(signers.contains("id='signer-wallet-sign' hidden"));
+        assert!(!signers.contains("privatekey"));
         assert!(html.contains("id='peer-endpoint' class='text'"), "peer input uses the shared input treatment");
     }
 

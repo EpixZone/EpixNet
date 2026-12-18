@@ -1053,6 +1053,42 @@ body.theme-dark .sidebar {
 .sidebar .sidebar-properties .sidebar-ownership > #checkbox-owned { float: right; }
 .sidebar .sidebar-properties .sidebar-ownership > .sidebar-help { clear: both; margin-top: 8px; }
 .sidebar .sidebar-properties .sidebar-ownership > .settings-owned { padding-top: 16px; }
+.sidebar .xite-signers code {
+    display: block; color: var(--properties-text); font: 12px/1.55 ui-monospace, monospace;
+    overflow-wrap: anywhere; user-select: all; text-align: left;
+}
+.sidebar .xite-signers .sidebar-section-heading { margin-bottom: 4px; }
+.sidebar .xite-signers #form-addsigner, .sidebar .xite-signers #signer-local { margin-top: 12px; }
+.sidebar .xite-signers #signers-threshold,
+.sidebar .xite-signers #signers-pending,
+.sidebar .xite-signers #signers-transfer,
+.sidebar .xite-signers #signer-owner-sign { margin-top: 12px; }
+.sidebar .xite-signers #signers-threshold label { display: block; margin: 0 0 6px; }
+.sidebar .xite-signers #signers-required { flex: 1; min-width: 0; color: inherit; appearance: auto; cursor: pointer; }
+.sidebar .xite-signers #signers-transfer summary { cursor: pointer; }
+.sidebar .xite-signers #signers-pending { padding: 12px; border: 1px solid var(--properties-border); border-radius: 8px; }
+.sidebar .xite-signers #signers-progress { display: block; }
+.sidebar .xite-signers #signers-update { white-space: pre-line; overflow-wrap: anywhere; }
+.sidebar .xite-signers textarea.text { height: auto; min-height: 64px; box-sizing: border-box; width: 100%; resize: vertical; margin: 8px 0; font: 12px/1.4 monospace; }
+.sidebar .xite-signers .signer-row {
+    display: flex; gap: 10px; justify-content: space-between; align-items: center;
+    padding: 10px 0; font-size: 12px; color: var(--properties-muted);
+}
+.sidebar .xite-signers .signer-row + .signer-row { border-top: 1px solid var(--properties-border); }
+.sidebar .xite-signers .signer-row > code { min-width: 0; }
+.sidebar .xite-signers .signer-row > :last-child { flex-shrink: 0; }
+.sidebar .xite-signers .signer-row > code:only-child { flex-shrink: 1; }
+.sidebar .xite-signers .link-right { padding: 0; background: transparent; }
+.sidebar .xite-signers .signer-remove,
+.sidebar .xite-signers #signers-status.error { color: var(--properties-danger); }
+.sidebar .xite-signers #signer-wallet-account,
+.sidebar .xite-signers #signer-local-sign,
+.sidebar .xite-signers #signers-publish { margin-top: 10px; }
+.sidebar .xite-signers .link-right:disabled { opacity: .6; cursor: default; }
+.sidebar .xite-signers .sidebar-help:empty { margin: 0; }
+.sidebar .xite-signers #signer-wallet { margin: 8px 0 0; }
+.notification .signer-confirm { overflow-wrap: anywhere; white-space: pre-line; }
+.notification .signer-confirm code { display: block; overflow-wrap: anywhere; user-select: text; direction: ltr; unicode-bidi: isolate; }
 .sidebar .sidebar-danger > .button { margin-top: 14px; }
 .sidebar .sidebar-properties #checkbox-owned ~ .settings-owned { display: none; opacity: 1; max-height: none; overflow: visible; transition: none; }
 .sidebar .sidebar-properties #checkbox-owned:checked ~ .settings-owned { display: block; }
@@ -1094,6 +1130,8 @@ body.theme-dark .sidebar {
 .controls-narrow .sidebar .sidebar-properties .fields select { min-height: 46px; height: 46px; font-size: 16px; }
 .controls-narrow .sidebar .sidebar-properties #form-addpeer .sidebar-form-row { flex-direction: column; }
 .controls-narrow .sidebar .sidebar-properties #form-addpeer .button { width: 100%; }
+.controls-narrow .sidebar .xite-signers .link-right { min-height: 44px; }
+.controls-narrow .sidebar .xite-signers #form-addsigner .sidebar-form-row { flex-direction: column; }
 .controls-narrow .sidebar .sidebar-properties .sidebar-peer-formats summary { min-height: 44px; }
 .controls-narrow .sidebar .sidebar-properties .sidebar-details summary { min-height: 44px; }
 .controls-narrow .sidebar .sidebar-properties .globe { width: min(250px, 100%); }

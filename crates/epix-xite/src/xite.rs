@@ -569,10 +569,14 @@ impl Xite {
     /// (see [`Self::set_content`]); content already on disk - a xite the
     /// operator authored, edited, or has not signed yet - is served as-is, so
     /// its files can be opened and then signed. Never call this on bytes
-    /// received from a peer.
+    /// received from a peer. A threshold root always needs all approvals,
+    /// even when opening a local working tree after a restart.
     pub fn load_content_local(&mut self) -> bool {
         let Ok(bytes) = self.storage.read("content.json") else { return false };
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { return false };
+        if epix_content::signers::required(&json) != Ok(1) {
+            return self.stage_content(&bytes).is_ok();
+        }
         self.content = Some(json);
         true
     }
@@ -608,6 +612,13 @@ impl Xite {
         let ctx = RootCtx { address: self.address.as_str().to_string(), size_limit };
         epix_content::verify_content_file("content.json", &json, bytes.len() as i64, &ctx)
             .map_err(|e| Error::Crypt(e.to_string()))?;
+        // The signed policy counter survives a delegate changing the root's
+        // timestamp. A promotion worker may have only the stored root.
+        let stored = self.stored_json("content.json");
+        for accepted in [self.content.as_ref(), stored.as_ref()].into_iter().flatten() {
+            epix_content::signers::check_transition(self.address.as_str(), accepted, &json)
+                .map_err(Error::Crypt)?;
+        }
         Ok(json)
     }
 
@@ -639,6 +650,7 @@ impl Xite {
     /// files the staged content declares are present, so the on-disk
     /// content.json (the completeness marker) never gets ahead of its files.
     pub fn commit_content(&self, bytes: &[u8]) -> Result<()> {
+        self.verify_root_content(bytes, i64::MAX)?;
         self.storage.write_atomic("content.json", bytes)
     }
 
@@ -1798,6 +1810,15 @@ impl Xite {
         Ok(())
     }
 
+    /// Legacy drafts and single-key signing overwrite the root in place.
+    /// A multisig root must stay intact until the signed candidate is ready.
+    pub fn require_single_signer(root: &Value) -> std::result::Result<(), String> {
+        if epix_content::signers::required(root)? > 1 {
+            return Err("This Xite requires multiple signatures. Use Manage → Delegated addresses to sign updates.".into());
+        }
+        Ok(())
+    }
+
     /// Build and sign a root candidate without replacing the authoritative
     /// manifest. The caller can bind the returned bytes to a journaled commit.
     pub fn prepare_sign_opts(
@@ -1818,6 +1839,29 @@ impl Xite {
             )));
         }
 
+        let stored = self.stored_json("content.json");
+        for root in [self.content.as_ref(), stored.as_ref()].into_iter().flatten() {
+            Self::require_single_signer(root).map_err(Error::Crypt)?;
+        }
+        let (mut content, fresh_cache) = self.root_candidate(modified, opts)?;
+        epix_content::sign(&mut content, privatekey)?;
+        // The cache is installed only after the governing manifest commits.
+        let sign_cache = serde_json::to_vec(&fresh_cache).ok();
+        let bytes = self.checked_root_bytes(&content)?;
+        Ok(PreparedRootSign { content, bytes, sign_cache })
+    }
+
+    /// Rebuild the unsigned root for a separate signer. Rehash local bytes
+    /// even if the stat cache matches, retaining remote-only optional files.
+    /// The caller verifies the signers and commits the signed root separately.
+    pub fn prepare_external_root(&self, modified: f64) -> Result<Value> {
+        let opts = SignOpts { full: true, keep_missing_optional: true };
+        let (content, _) = self.root_candidate(modified, opts)?;
+        self.checked_root_bytes(&content)?;
+        Ok(content)
+    }
+
+    fn root_candidate(&self, modified: f64, opts: SignOpts) -> Result<(Value, SignCache)> {
         let mut content = self.content.clone().unwrap_or_else(|| json!({}));
 
         // Files already declared optional stay optional; new files matching the
@@ -1862,14 +1906,11 @@ impl Xite {
                 Some(&sign_cache),
                 None,
             )?;
-        // The cache is returned with the candidate and installed only after
-        // the governing manifest commits. A failed cache write merely makes
-        // the next sign re-read the files.
-        let sign_cache = serde_json::to_vec(&fresh_cache).ok();
-
         let map = content.as_object_mut().ok_or_else(|| {
             Error::Protocol("content.json is not a JSON object".into())
         })?;
+        map.remove("sign");
+        map.remove("signs");
         // Keep editable root fields discoverable without overwriting an
         // author's values. Add them only while signing, never while loading
         // a received manifest whose signature covers the original contents.
@@ -1892,17 +1933,19 @@ impl Xite {
         }
         map.insert("address".into(), json!(self.address.as_str()));
         map.insert("inner_path".into(), json!("content.json"));
-        if !map.contains_key("signs_required") {
+        if !map.contains_key("signs_required") && !map.contains_key("signers_required") {
             map.insert("signs_required".into(), json!(1));
         }
 
         self.encrypt_shard_files(&mut content, &shard)?;
         self.stamp_edx_manifest(&mut content, hashed_bytes)?;
+        Ok((content, fresh_cache))
+    }
 
-        epix_content::sign(&mut content, privatekey)?;
+    fn checked_root_bytes(&self, content: &Value) -> Result<Vec<u8>> {
         // Python-EpixNet's on-disk format (helper.jsonDumps): human-readable
         // and diff-friendly; the signature covers the canonical form, not this.
-        let bytes = epix_content::dumps_content(&content).into_bytes();
+        let bytes = epix_content::dumps_content(content).into_bytes();
         // A manifest this node's own loader would reject (an invalid relative
         // path, a case-insensitive destination collision) must fail NOW, at
         // sign time - committing it would brick the xite on the next restart
@@ -1912,11 +1955,11 @@ impl Xite {
             address: self.address.as_str().to_string(),
             size_limit: i64::MAX,
         };
-        epix_content::verify_content_structure("content.json", &content, bytes.len() as i64, &ctx)
+        epix_content::verify_content_structure("content.json", content, bytes.len() as i64, &ctx)
             .map_err(|e| {
                 Error::Crypt(format!("refusing to sign an unloadable manifest: {e}"))
             })?;
-        Ok(PreparedRootSign { content, bytes, sign_cache })
+        Ok(bytes)
     }
 
     /// EDX shards: files matching the `shard` pattern are self-encrypted
@@ -3103,6 +3146,90 @@ mod tests {
         assert!(pruned["files_optional"].get("video/keep.bin").is_some(), "kept");
     }
 
+    #[test]
+    fn multisig_roots_reject_single_key_writes_and_unsigned_local_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let key = epix_crypt::new_private_key();
+        let owner = epix_crypt::privatekey_to_address(&key).unwrap();
+        let developer = epix_crypt::new_private_key();
+        let delegate = epix_crypt::privatekey_to_address(&developer).unwrap();
+        let open = || Xite::new(Address::parse(owner.clone()).unwrap(), storage.clone());
+        let mut root = json!({"address":owner,"modified":1,"files":{}});
+        epix_content::signers::change(&mut root, &key, true, &delegate).unwrap();
+        epix_content::signers::set_required(&mut root, &key, 2).unwrap();
+        root.as_object_mut().unwrap().remove("signs_required");
+        root["signers_required"] = json!(2);
+        let first = epix_content::sign_domain(&mut root, &key, &owner).unwrap();
+        let partial = serde_json::to_vec(&root).unwrap();
+        assert!(open().commit_content(&partial).is_err());
+        assert!(!storage.exists("content.json"));
+        storage.write("content.json", &partial).unwrap();
+        assert!(!open().load_content_local());
+
+        epix_content::sign_domain(&mut root, &developer, &owner).unwrap();
+        root["signs"][&owner] = json!(first);
+        let complete = serde_json::to_vec(&root).unwrap();
+        storage.write("content.json", &complete).unwrap();
+        let mut xite = open();
+        assert!(xite.load_content().unwrap());
+        let candidate = xite.prepare_external_root(2.0).unwrap();
+        assert_eq!(epix_content::signers::required(&candidate), Ok(2));
+        assert!(xite.sign(&key, 2.0).is_err());
+        assert!(open().sign(&key, 2.0).is_err());
+        assert!(xite.commit_content(&partial).is_err());
+        assert_eq!(storage.read("content.json").unwrap(), complete);
+    }
+
+    #[test]
+    fn external_root_matches_full_sign_and_is_not_installed() {
+        let owner = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&owner).unwrap();
+        let developer = epix_crypt::new_seed();
+        let signer = epix_crypt::privatekey_to_address(&developer).unwrap();
+        let grant = epix_crypt::sign(&format!("1:{signer},{address}"), &owner).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let mut xite = Xite::new(Address::parse(address.clone()).unwrap(), storage.clone());
+        storage.write("index.html", b"before").unwrap();
+        storage.write("optional.bin", b"remote only").unwrap();
+        xite.content = Some(json!({
+            "optional": "optional.bin", "signers": [signer], "signers_sign": grant
+        }));
+        xite.sign(&owner, 1000.0).unwrap();
+        let previous = storage.read("content.json").unwrap();
+        let previous_cache = storage.read(SIGN_CACHE).unwrap();
+        std::fs::remove_file(storage.path("optional.bin").unwrap()).unwrap();
+        storage.write("index.html", b"edited").unwrap();
+
+        let candidate = xite.prepare_external_root(1001.0).unwrap();
+        let opts = SignOpts { full: true, keep_missing_optional: true };
+        let local = xite.prepare_sign_opts(&owner, 1001.0, opts).unwrap();
+        let data = epix_content::signed_data(&candidate);
+        assert_eq!(data, epix_content::signed_data(local.content()));
+        assert!(candidate.get("sign").is_none() && candidate.get("signs").is_none());
+        assert!(candidate["files_optional"]["optional.bin"].is_object());
+        assert_eq!(candidate["signers_sign"], grant);
+        assert_eq!(storage.read("content.json").unwrap(), previous);
+        assert_eq!(storage.read(SIGN_CACHE).unwrap(), previous_cache);
+        assert_eq!(xite.content.as_ref().unwrap()["modified"], 1000);
+
+        let payload = epix_content::domain_signed_data(&address, &data);
+        let approval = epix_content::wallet_root_message(&payload, &signer).unwrap();
+        let envelope = format!("\x19Ethereum Signed Message:\n{}{approval}", approval.len());
+        let signature = epix_crypt::sign_keccak(&envelope, &developer).unwrap();
+        let mut signed = candidate.clone();
+        signed["signs"] = json!({&signer: signature});
+        let bytes = epix_content::dumps_content(&signed);
+        xite.verify_root_content(bytes.as_bytes(), i64::MAX).unwrap();
+        storage.write("index.html", b"newer!").unwrap();
+        let changed = xite.prepare_external_root(1001.0).unwrap();
+        assert_ne!(candidate, changed);
+        assert!(!epix_content::verify_content_signature(
+            &epix_content::signed_data(&changed), &address, &signer, &signature
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn signing_rejects_symlinked_files_outside_the_xite() {
@@ -3120,6 +3247,7 @@ mod tests {
         assert!(xite
             .prepare_sign_opts(&privatekey, 1000.0, SignOpts::default())
             .is_err());
+        assert!(xite.prepare_external_root(1000.0).is_err());
         assert_eq!(std::fs::read(outside.path().join("secret.txt")).unwrap(), b"outside secret");
     }
 

@@ -3,8 +3,8 @@
 //!
 //! - **Valid signers + `signers_sign`**: a root content.json may delegate signing
 //!   to extra `signers`; that signer list must itself be authorized by the xite
-//!   owner (`signers_sign`), and the content must carry a valid signature from
-//!   one of the valid signers (`signs_required`, default 1).
+//!   owner (`signers_sign`), and the content must carry the required number of
+//!   distinct valid signatures (`signs_required`, default 1).
 //! - **Certs** (`user_contents`): a user file under a `user_contents` node must
 //!   carry a `cert_user_id`/`cert_sign` issued by an accepted `cert_signers`
 //!   provider, verified against the user's address.
@@ -208,10 +208,34 @@ fn signers_resolved_by(
     signers
 }
 
-/// The number of valid signatures required (EpixNet hardcodes 1; a delegated
-/// signer list is authorized separately via `signers_sign`).
-fn signs_required(_inner_path: &str, _content: &Value) -> u64 {
-    1
+/// Count approvals over a single canonical payload. A repeated signer maps to
+/// the same signature in the JSON object and cannot count twice.
+pub(crate) fn count_signatures(
+    content: &Value,
+    owner: &str,
+    signers: &[String],
+    required: u64,
+) -> u64 {
+    let Some(signs) = content.get("signs").and_then(Value::as_object) else {
+        return 0;
+    };
+    let data = signed_data(content);
+    let mut accepted = std::collections::HashSet::new();
+    for address in signers {
+        let Some(sig) = signs.get(address).and_then(Value::as_str) else {
+            continue;
+        };
+        if !accepted.contains(sig) && crate::verify_content_signature(&data, owner, address, sig) {
+            if required == 1 {
+                return 1;
+            }
+            accepted.insert(sig);
+            if accepted.len() as u64 >= required {
+                break;
+            }
+        }
+    }
+    accepted.len() as u64
 }
 
 /// Verify a `cert_sign`: the provider (`issuer_address`) signed
@@ -948,22 +972,39 @@ pub fn verify_content_file(
     raw_len: i64,
     ctx: &dyn VerifyContext,
 ) -> Result<(), VerifyError> {
-    let signs = content.get("signs").and_then(|v| v.as_object());
-    let Some(signs) = signs else {
+    if !content["signs"].is_object() {
         return err("Invalid old-style sign");
-    };
+    }
     // The root's list feeds `signers_sign` and stays as declared. A child's
     // xID-named signers are narrowed to the identities that may sign at the
     // child's own `modified`.
     let signers = if inner_path == "content.json" {
-        valid_signers(inner_path, content, ctx)
+        let owner = ctx.xite_address();
+        if let Some(previous) = ctx.loaded_content(inner_path) {
+            crate::signers::check_transition(owner, &previous, content).map_err(VerifyError)?;
+        }
+        if crate::signers::revision(owner, content).map_err(VerifyError)? > 0 {
+            // A verified owner policy may introduce or revoke a key between
+            // versions. Count only members of the authenticated new list.
+            let mut list = crate::signers::delegates(owner, content).map_err(VerifyError)?;
+            list.push(owner.to_owned());
+            list
+        } else {
+            valid_signers(inner_path, content, ctx)
+        }
     } else {
         signers_at_modified(inner_path, content, ctx)
     };
-    let required = signs_required(inner_path, content);
+    let required = if inner_path == "content.json" {
+        crate::signers::required(content).map_err(VerifyError)?
+    } else {
+        1
+    };
 
-    // A delegated signer list on the root must be authorized by the owner.
-    if inner_path == "content.json" && signers.len() > 1 {
+    // Versioned policies already verified both owner proofs in revision().
+    // A bare list must still have its original classic signature, preventing
+    // a stripped Keccak policy from being replayed on first contact.
+    if inner_path == "content.json" && content.get(crate::signers::POLICY).is_none() && signers.len() > 1 {
         let joined = signers.join(",");
         let signers_data = format!("{required}:{joined}");
         let signers_sign = content.get("signers_sign").and_then(|v| v.as_str()).unwrap_or("");
@@ -984,23 +1025,7 @@ pub fn verify_content_file(
         return err("This file is archived!");
     }
 
-    // Count valid signatures from the valid signers.
-    let data = signed_data(content);
-    let mut valid = 0u64;
-    for address in &signers {
-        if let Some(sig) = signs.get(address).and_then(|v| v.as_str()) {
-            // Epix accepts two signature schemes: the classic
-            // double-SHA256 and keccak256 (chain / ethsecp256k1). User_contents
-            // content is signed with keccak, so try both.
-            // Either the bare payload or the domain-separated one.
-            if crate::verify_content_signature(&data, ctx.xite_address(), address, sig) {
-                valid += 1;
-            }
-        }
-        if valid >= required {
-            break;
-        }
-    }
+    let valid = count_signatures(content, ctx.xite_address(), &signers, required);
     if valid < required {
         return err(format!("Valid signs: {valid}/{required}"));
     }
@@ -1439,7 +1464,10 @@ fn regex_prefix_match(pattern: &str, text: &str) -> bool {
 /// `Xite::set_content` as a fast path; falls back to full verification when a
 /// `signers` list is present.
 pub fn is_single_owner_signed(content: &Value, xite_address: &str) -> bool {
-    content.get("signers").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
+    crate::signers::required(content) == Ok(1)
+        && content.get("signers").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
+        && (content.get(crate::signers::POLICY).is_none()
+            || crate::signers::validate_policy(xite_address, content).is_ok())
         && verify_signer(content, xite_address)
 }
 
