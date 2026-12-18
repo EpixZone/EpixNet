@@ -65,7 +65,9 @@ a local xite list and links to community destinations in Discovery.
    website origin; a connection is not permission to silently sign transactions.
 6. Xites are independent sites run by their own owners and communities, not
    by TechSonix, the same way websites are independent of a browser.
-   [DESCRIBE THE HOMEPAGE PER THE CONTENT RESPONSIBILITY DECISION]. Community
+   The default homepage features documentation and utility xites (xID,
+   Explorer) and does not feature community content; users reach community
+   xites by name or search. Community
    xites have their own safety tools; for example Epix Sites has community
    rules, reports, vote-based status, per-device blocking and a removal
    registry. [VERIFIED DELETION WALKTHROUGH] for the app's own data must be

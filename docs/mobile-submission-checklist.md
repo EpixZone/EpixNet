@@ -42,7 +42,8 @@ The September candidate (0.5.11) is superseded. See
 - [x] Epix Sites moderation work merged (EpixSites-Xite #16). Epix Sites is
   community-run; TechSonix has no role in it (decided 2026-12-17). See
   [Content responsibility](store-submission/content-responsibility.md).
-- [ ] Decide whether store builds keep community xites on the default homepage.
+- [x] Store builds keep community xites off the default homepage ("xites lite",
+  EpixNet #868, EpixDash-Xite #49). Sign and publish the dashboard change.
 - [ ] Build a v0.7.6 or later candidate and run the
   [new checks](store-submission/release-validation.md#added-for-v07x) along with
   the existing ones.

@@ -34,7 +34,18 @@ default homepage: the dashboard's **Discover** tiles link to specific community
 xites. A reviewer can see those as content the app features, and then ask who
 handles reports about them.
 
-### Decision needed
+### Decision: option B (owner, 2026-12-17)
+
+Store builds keep community xites off the default homepage. The generic
+"xites lite" flag does this (EpixNet #868, EpixDash-Xite #49): iOS Release
+builds and Android Play bundles (`EPIX_XITES_LITE=1`, required by
+`bundleRelease`) report `serverInfo.xites_lite`, and the dashboard then shows
+only Epix Documentation, xID, Explorer and VRF Debugger in Discover. Epix
+Talk, Blog, Post, Mail, Sites and Wiki stay reachable by name and search.
+Desktop and the direct-download APK are unchanged. The dashboard change must
+be signed and published before the store builds are tested.
+
+The options that were considered:
 
 | Option | What it means |
 | --- | --- |
@@ -62,4 +73,5 @@ safety tools.
 - Confirm the TechSonix support page handles app issues and data requests, and
   that its inbox is monitored.
 - Check that no xite content names TechSonix as its operator or contact.
-- Make the homepage decision above and write the reviewer notes to match.
+- Verify on the signed store builds that Discover shows no community tiles,
+  and that the direct-download APK still shows them.

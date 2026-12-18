@@ -58,9 +58,10 @@ the store rules and lists the new work.
    App Store profile, with Wi-Fi Aware enabled on the App ID. Set
    `MARKETING_VERSION` for the archive. Android signing is in place.
 5. **Content responsibility.** TechSonix publishes the app and has no role in
-   Epix Sites or other xites (decided 2026-12-17). Decide whether store builds
-   keep community xites on the default homepage, and write the reviewer notes
-   to match. See [Content responsibility](content-responsibility.md).
+   Epix Sites or other xites. Store builds keep community xites off the default
+   homepage through "xites lite" (decided 2026-12-17, EpixNet #868 and
+   EpixDash-Xite #49). Sign and publish the dashboard change. See
+   [Content responsibility](content-responsibility.md).
 6. **Open decisions from September:** content-rights evidence for DeFlix, paid
    xID classification, whether xID/profile flows count as accounts (and the
    delete path if so), age rating, release countries and export compliance
