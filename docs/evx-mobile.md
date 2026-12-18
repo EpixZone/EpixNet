@@ -97,6 +97,11 @@ older job has no reachable peer, it stays due for a later wake while EVX
 checks the other xites. A saved peer or a network connection alone cannot
 satisfy the test.
 
+If an EVX run fails with periodic sync off, the Android app rechecks the
+schedule. If work is still due, the app requests one retry after a minute.
+Another failure leaves retries to Android’s exponential backoff. A future
+schedule keeps its own start time, and an empty schedule cancels the wake.
+
 If a due xite’s declaration or a required file is unavailable, EVX pauses
 the job and requests another check in five minutes, subject to the daily
 budget and the OS schedule. This request survives a restart. A verified
@@ -211,8 +216,9 @@ binaries inside the emulator.
 The [Android app test](../shells/android/tests/run-evx-emulator.py) uses
 a disposable emulator and a debug APK. The [iOS instructions](../ios/README.md#test-evx-on-ios)
 cover the simulator and physical device. The app tests inject the OS wake
-and use a signed calculation with a known result. Check natural delivery
-on devices separately.
+and use a signed calculation with a known result. Pass `--wait-for-retry`
+on Android to let the OS dispatch the recovery wake after a peer outage.
+Check natural delivery on devices separately.
 
 ### Cold recipient lab
 
