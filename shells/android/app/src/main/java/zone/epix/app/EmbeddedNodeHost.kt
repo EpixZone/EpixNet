@@ -78,6 +78,9 @@ internal object EmbeddedNodeHost {
                 JSONObject()
             }
             current.put("tor_clearnet", torClearnet)
+            // Written on every start so switching between the Play build and
+            // a direct APK never leaves a stale value.
+            current.put("xites_lite", BuildConfig.EPIX_XITES_LITE)
             file.writeText(current.toString())
         } catch (canceled: CancellationException) {
             throw canceled

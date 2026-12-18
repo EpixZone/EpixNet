@@ -126,3 +126,21 @@ is one permanent decision when you enroll the app in **Play App Signing**:
 This choice is effectively locked in after your first Play upload, so decide
 before you publish. For a wallet distributed first-class through both channels,
 uploading your own key is usually the right call.
+
+## Building the Play bundle
+
+Build the Play bundle with `EPIX_XITES_LITE=1` and an increasing
+`EPIX_VERSION_CODE`:
+
+```sh
+EPIX_VERSION=0.7.6 EPIX_VERSION_CODE=7006 EPIX_XITES_LITE=1 \
+  JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+  ./gradlew bundleRelease
+```
+
+`EPIX_XITES_LITE=1` turns on "xites lite": the dashboard leaves community xites
+(Epix Talk, Blog, Post, Mail, Sites, Wiki) out of its Discover tiles. They stay
+reachable by name and search. `bundleRelease` refuses to run without it. The
+direct-download APK leaves it unset and keeps the full homepage. The app writes
+the value on every start, so a user who moves between the Play build and the
+APK always gets the right one.
