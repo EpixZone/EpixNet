@@ -1,6 +1,7 @@
 # Privacy and data inventory
 
-Source inspection and local QA: 2026-09-16. This is input to the declarations,
+Source inspection and local QA: 2026-09-16. Rows for v0.7.x features added
+2026-12-17 from source; not yet checked on a signed build. This is input to the declarations,
 not a submitted App Privacy/Data safety form. **Do not select “no data collected”
 without evaluating the actual release and service relationships.**
 
@@ -15,6 +16,11 @@ without evaluating the actual release and service relationships.**
 | Analytics | Source includes an install-event path and analytics SDKs; credentials/endpoints are configurable | Configuration-specific | Default analytics credentials are empty. `epix-mobile-build.json` records a boolean, never secrets. Verify the pinned artifact and network traffic before declaring collection/tracking |
 | Diagnostics | `epix.log` and `native-stderr.log` under app data; may contain network/error details | Local files; retention/rotation must be checked | No automatic support-log upload was added. Do not request vault/seed data in support |
 | Camera | Hardware-wallet QR frames processed by the wallet scanning flow | Permission can be denied/revoked | Active iOS plist has a purpose string; native wallet frame restriction; physical-device grant/deny QA pending |
+| EVX programs | Signed Wasm programs from a xite the user approved run on the device. On mobile they have no network access of their own; a tracker-refresh job can make the node fetch approved feed URLs and publish a signed contribution | Grants, job history and per-xite workspaces in `private/evx/`; revoke per xite with **Turn off EVX** | `docs/evx-mobile.md`. Published contributions are public like other signed content |
+| Background sync and alerts | Periodic xite checks reach peers like foreground sync. Alerts are local notifications with generic text; no push service | Interval in node config (0 = off), approvals in `private/mobile-notifications.json`, counts in `private/mobile-activity.json` | Off by default. Notification permission can be denied |
+| Wallet swaps | Swap and bridge transactions, public addresses and amounts go to Osmosis and IBC chain services and are public on-chain | Chain records persist | Pinned wallet `021052e328b9`, `epix-swap/`. List the exact endpoints and any price or route services |
+| Android location | `ACCESS_FINE_LOCATION`/`COARSE` requested only on Android 12L and older, because Bluetooth and Wi-Fi discovery need it there | Not stored or sent by the app | Confirm against the Data safety definition of collection before answering |
+| Xite extensions (Android) | Extension code from a xite, verified and installed after native approval; runs in GeckoView | Removable by the user | #652. Extensions can see pages they are granted, like any browser extension |
 | Nearby networking | Optional LAN discovery, Bluetooth and Wi-Fi Aware. Android can host a temporary local-only hotspot. Bluetooth peers can exchange local Wi-Fi endpoints and an ephemeral key for a speed test | OS permissions and feature settings | Test discovery, denied permissions and Wi-Fi fallback. Hotspot details are shown on request and stay out of the Bluetooth exchange |
 
 ## Apple privacy manifest

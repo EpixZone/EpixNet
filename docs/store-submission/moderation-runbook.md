@@ -15,7 +15,10 @@ signed xite updates before checking this off.
   description or free-text report note. They retain aggregate status/reasons.
 - Regression tests exercise cancellation, acceptance and blocking/filtering.
 
-These changes are in the local `EpixSites-Xite` checkout. `content.json` has not
+These changes are in the local `EpixSites-Xite` checkout. As of 2026-12-17 they
+are still uncommitted there (`tests/store-safety.test.cjs` is untracked) and
+that checkout is 14 commits behind `origin/main`, which has since merged
+PRs #11 to #15. Rebase or reapply the work on current main before signing. `content.json` has not
 been re-signed and the network version has not been changed. EpixTalk has existing
 report queues and moderator actions; those were inspected, not fully exercised.
 
@@ -46,6 +49,15 @@ report queues and moderator actions; those were inspected, not fully exercised.
    required. Preserve only necessary restricted case metadata.
 5. Notify the reporter when appropriate, provide an appeal route, and record
    action/reason. Follow the operator's defined retention and access policy.
+
+## EVX programs
+
+EVX programs are part of xites, so reports about a program are handled like
+reports about the xite. Users can already revoke a xite's grant with **Turn off
+EVX**. If a reviewer asks for EVX to be treated under Apple 4.7 instead, 4.7.1
+would also require a way to report a program and block its publisher, and
+4.7.4 a program index. See
+[Changes since 0.5.11](changes-since-0.5.11.md#fallback-if-apple-rejects).
 
 ## Acceptance checks before publishing
 

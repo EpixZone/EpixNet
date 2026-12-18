@@ -1,5 +1,13 @@
 # Release validation record
 
+> **2026-12-17:** Everything below records the 0.5.11 candidate from
+> September. Those packages are superseded by v0.7.6 and must not be uploaded.
+> The next candidate needs a fresh build and the full set of checks, plus the
+> new checks listed under [Added for v0.7.x](#added-for-v07x). The wallet pin is
+> now `021052e328b9` (`shells/wallet-ext.rev`). Android v0.7.6 gives version
+> code 7006. iOS needs `MARKETING_VERSION=0.7.6` set for the archive; the project
+> default is still 0.1.0.
+
 Local work on 2026-09-16. EpixNet source is committed in
 [PR #490](https://github.com/EpixZone/EpixNet/pull/490), and wallet
 [PR #18](https://github.com/EpixZone/epix-wallet/pull/18) is merged and published.
@@ -157,6 +165,27 @@ Sites: `node --test tests/store-safety.test.cjs` in the EpixSites-Xite repositor
 The earlier Android QA AAB predates the shared proxy changes and uses the older
 wallet. It is superseded by the exact packages above. The release gate now passes
 with the published wallet pin; this does not waive the remaining submission work.
+
+## Added for v0.7.x
+
+None of these have been run on a signed build.
+
+- EVX: grant, **Run once**, enable, pause, resume and revoke on both
+  platforms; a scheduled job running after the app is closed; the
+  `linux.epix` terminal starting, stopping on background and leaving nothing
+  behind; network requests from a guest refused on mobile. Build the iOS
+  fallback with scheduled jobs switched off and check that it works and
+  that a package check proves they are absent, like the BitTorrent one.
+- Background sync and alerts: sync off by default, a chosen interval running,
+  Epix Mail alert with notifications allowed and denied.
+- Nearby mesh: two phones over Bluetooth, Wi-Fi Aware on iOS where supported,
+  Wi-Fi Aware on Android, the Android hotspot on 12L and older, and each
+  permission denied. Record the Play foreground service videos from this.
+- Wallet swaps: a small swap and the IBC return bridge with a disposable funded
+  identity, a cancelled swap, and recovery after closing the wallet.
+- Android xite extension install: approve, decline and remove.
+- iOS signed archive with the Wi-Fi Aware entitlement in the profile, then the
+  archive privacy report.
 
 ## Historical Debug build outcomes
 

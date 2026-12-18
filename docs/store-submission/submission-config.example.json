@@ -15,14 +15,14 @@
   "appleTeamID": "7YB62TPTZK",
   "appleAppStoreConnectRecord": null,
   "playAppRecord": null,
-  "releaseVersion": "0.5.11",
+  "releaseVersion": "0.7.6",
   "iosBuildNumber": "1",
-  "androidVersionCode": 5011,
+  "androidVersionCode": 7006,
   "releaseMode": "manual_proposed",
   "moderationOwner": null,
   "rightsReviewOwner": null,
   "reviewContact": null,
-  "notes": "Legal company name supplied by the owner. Proposed policy URLs are now deployed and verified over HTTPS; support inbox receipt, operating practices, store records and distribution choices remain unconfirmed. No signing secrets or wallet recovery information. Candidate version is 0.5.11 (iOS build 1, Android code 5011); confirm unused build numbers against store records before upload. Apple team ID matches the installed TechSonix signing certificate.",
+  "notes": "Legal company name supplied by the owner. Policy URLs are live over HTTPS but the privacy and terms pages are dated 2026-09-16 and need v0.7.6 updates. Support inbox receipt, operating practices, store records and distribution choices remain unconfirmed. No signing secrets or wallet recovery information. Candidate version is 0.7.6 (Android code 7006 from the tag; iOS needs MARKETING_VERSION=0.7.6 at archive time, project default is 0.1.0). Nothing has been uploaded, so the 0.5.11 numbers were never used. Apple team ID matches the installed TechSonix signing certificate.",
   "websiteURL": "https://techsonix.com/",
   "walletCustodyModel": "non-custodial",
   "walletCustodyModelSource": "Confirmed by the owner",
@@ -32,5 +32,15 @@
     "supportURL": "https://techsonix.com/epixnet/support/",
     "deletionRequestURL": "https://techsonix.com/epixnet/delete-data/",
     "communityURL": "https://techsonix.com/epixnet/community/"
-  }
+  },
+  "walletRevision": "021052e328b9",
+  "evxOnIOS": "ship_as_xite_content",
+  "iosCapabilitiesRequired": [
+    "Wi-Fi Aware"
+  ],
+  "playForegroundServiceTypes": [
+    "connectedDevice",
+    "location"
+  ],
+  "evxOnIOSFallback": "build switch that drops scheduled jobs"
 }

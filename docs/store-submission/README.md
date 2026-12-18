@@ -1,9 +1,14 @@
 # Mobile submission package
 
-Updated 2026-09-16. **The wallet is published and pinned; signed Android packages and an unsigned iOS Release archive are built. Release gates remain open. Do not submit the current artifacts.**
-Apple and Google organization enrollment is confirmed by the owner. No store
-forms have been submitted. The owner has signed and published the dashboard
-changes; the iPad simulator node has downloaded the updated files.
+Updated 2026-12-17 for v0.7.6. **The 0.5.11 packages built on 2026-09-16 are
+superseded. Do not submit them.** No store forms have been submitted and nothing
+has been uploaded to App Store Connect or Play. Apple and Google organization
+enrollment is confirmed by the owner. The TechSonix policy pages are live.
+
+Main has moved 334 commits since the September candidate. EVX programs, a
+Linux terminal, background jobs, nearby mesh and wallet swaps now ship on
+mobile. [Changes since 0.5.11](changes-since-0.5.11.md) reviews each one against
+the store rules and lists the new work.
 
 ## Decisions preserved
 
@@ -24,6 +29,7 @@ changes; the iPad simulator node has downloaded the updated files.
 
 | File | Use |
 | --- | --- |
+| [Changes since 0.5.11](changes-since-0.5.11.md) | EVX, background work, mesh, wallet swaps and other v0.7.x changes against store rules |
 | [Engineering review](engineering-review.md) | Cross-repository changes and security boundaries |
 | [Listing and reviewer notes](store-listing.md) | Copy-ready product text and a review walkthrough, with unresolved fields marked |
 | [Privacy/data inventory](privacy-data-inventory.md) | Evidence for privacy policy, App Privacy and Data safety answers |
@@ -36,31 +42,37 @@ changes; the iPad simulator node has downloaded the updated files.
 
 ## Release blockers
 
-1. Legal operator confirmed: **TechSonix, Inc.** Confirm public support/abuse
-   contact and release countries. The redesigned TechSonix website and policy
-   pages from [TechSonix PR #1](https://github.com/TechSonix/techsonix.com/pull/1)
-   are deployed. Live HTML matches the validated export, app pages retain
-   noindex and are omitted from company navigation, and HTTP redirects to HTTPS.
-   Wallet CI now has the published terms/privacy URLs and store-build mode.
-   Confirm the contact inbox and actual operational practices before submission.
-2. Wallet [PR #18](https://github.com/EpixZone/epix-wallet/pull/18) is merged and
-   its immutable `wallet-c31832e1aabd` release is published and pinned, with live
-   policy URLs and analytics disabled. Signed Android APK/AAB packages and an
-   unsigned iOS Release archive were built from `829c6536e29f4fb18f52bdef46acc415afbcc956`.
-   Review [EpixNet PR #490](https://github.com/EpixZone/EpixNet/pull/490) and
-   finish iOS distribution signing. See the validation record for artifact hashes.
-3. Publish signed Epix Sites changes through its normal signing workflow.
-   Validate reporting, blocking, filtering and private complaints across all
-   promoted social xites; designate the people operating those controls.
-4. Resolve content-rights evidence, paid xID classification, age/audience,
-   countries and encryption/export declarations. Determine whether the integrated
-   xID/profile flows constitute app accounts under store rules; no separate
-   TechSonix account or blockchain-erasure capability has been established.
-5. Complete signed physical-device testing, wallet approve/reject/sign/recovery,
-   iPad layout and permission-denial checks. Produce exact release screenshots.
-6. Supply iOS App Store signing/access and inspect the store records. Run
-   TestFlight and Play internal testing, complete declarations from evidence,
-   then submit the actual validated builds.
+1. **EVX ships on iOS and Android**, presented as xite content that runs like
+   JavaScript in a page (decided 2026-12-17). Write the reviewer notes from
+   [the plan](changes-since-0.5.11.md#plan-ship-it-as-xite-content-like-javascript-in-a-page)
+   and prepare the fallback switch for scheduled jobs on iOS before submitting.
+2. **Redo the wallet assessment for swaps.** The pinned wallet now swaps on
+   Osmosis through the IBC bridge. Check Apple 3.1.5(iii) for the release
+   countries, list swaps in Play's financial features declaration, and confirm
+   no swap fee path to Keplr or TechSonix is reachable.
+3. **Update the public privacy policy.** The live page is dated 2026-09-16. Add
+   EVX, background sync and alerts, swap services, Android location for
+   discovery on 12L and older, and xite extensions. Confirm the support and
+   abuse inboxes receive mail.
+4. **Signing and capabilities.** Create the Apple Distribution certificate and
+   App Store profile, with Wi-Fi Aware enabled on the App ID. Set
+   `MARKETING_VERSION` for the archive. Android signing is in place.
+5. **Moderation.** Publish the signed Epix Sites changes. Validate reporting,
+   blocking, filtering and private complaints across promoted social xites,
+   and name the people who handle reports.
+6. **Open decisions from September:** content-rights evidence for DeFlix, paid
+   xID classification, whether xID/profile flows count as accounts (and the
+   delete path if so), age rating, release countries and export compliance
+   (now including the ECX post-quantum handshake).
+7. **Build and test the v0.7.6 (or later) candidate.** Signed physical-device
+   testing on both platforms, including wallet approve/reject/sign/recovery,
+   swaps with a disposable funded identity, EVX grant and revoke, the terminal,
+   background jobs, mesh between two phones, notifications, iPad layout and
+   permission denial. Produce release screenshots from these builds.
+8. **Store records.** Run TestFlight and Play internal testing. Fill in the
+   Play foreground service declaration (with videos), Data safety, App Privacy,
+   ratings and financial features from evidence. Write reviewer notes from
+   [the listing draft](store-listing.md), then submit.
 
 The engineering guards intentionally fail for missing policy configuration or
 an uncommitted wallet. Do not bypass them to label a QA artifact submission-ready.

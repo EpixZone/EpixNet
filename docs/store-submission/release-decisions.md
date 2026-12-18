@@ -1,7 +1,31 @@
 # Decisions needed before submission
 
-Research date: 2026-09-16. These are unresolved product/legal/store decisions,
-not findings that the app violates a rule. Organization enrollment is confirmed.
+Research date: 2026-09-16, updated 2026-12-17 for v0.7.6. These are unresolved
+product/legal/store decisions, not findings that the app violates a rule.
+Organization enrollment is confirmed.
+
+## Added for v0.7.6
+
+These come from features added after the September candidate. Details and
+guideline quotes are in [Changes since 0.5.11](changes-since-0.5.11.md).
+
+- **EVX on iOS. Decided 2026-12-17:** ship it on iOS and Android, presented as
+  xite content that runs like JavaScript in a page, without changing what the
+  app does. Explain background jobs carefully in the review notes. Keep a build
+  switch ready that drops scheduled jobs on iOS if review objects. Android keeps
+  EVX under Google's interpreter exception.
+- **Wallet swaps.** The pinned wallet swaps on Osmosis with an IBC bridge back
+  to EPIX. Decide how Apple 3.1.5(iii) ("approved exchange", licensing per
+  country) applies to a non-custodial swap the user signs, and which release
+  countries get it. List swaps in Play's financial features declaration.
+- **Android location for mesh.** Keep the `location` foreground service type
+  (manual use case and video in the Play declaration) or limit background mesh
+  to Android 13 and later and drop it.
+- **Background work on iOS.** If the fallback switch is used, decide whether
+  periodic sync alone keeps the `processing` background mode.
+- **Security review of the mobile interpreter.** `docs/evx-release-review.md`
+  still lists the in-process trust model and an independent review as open.
+  The stores do not require this; it is a product risk call.
 
 ## Wallet and payments
 
@@ -69,8 +93,9 @@ References: [Apple account deletion](https://developer.apple.com/support/offerin
 
 ## Encryption, audience and store classification
 
-Inventory includes wallet/transaction cryptography, Rust TLS, Tor/I2P and
-encrypted network protocols. Determine the applicable export classification,
+Inventory includes wallet/transaction cryptography, Rust TLS, Tor/I2P,
+encrypted network protocols, the ECX per-xite handshake with a post-quantum
+key exchange (#843) and encrypted Xite messages (#850). Determine the applicable export classification,
 territories and documentation from the exact artifact. Do not automatically set
 `ITSAppUsesNonExemptEncryption=false` merely because transport includes HTTPS.
 [Apple export process](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance).

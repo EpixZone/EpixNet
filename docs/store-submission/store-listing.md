@@ -1,6 +1,6 @@
 # Store text and review walkthrough
 
-Draft. Replace bracketed fields, resolve release blockers and verify against
+Draft, updated 2026-12-17 for v0.7.6 features. Replace bracketed fields, resolve release blockers and verify against
 the exact signed build before copying into either console.
 
 ## Listing text
@@ -23,6 +23,11 @@ built around them. Browsing the dashboard does not require a wallet.
 EpixNet runs a network node on your device. Downloaded xite data can be stored
 locally and shared with peers. Network availability and routing settings affect
 how quickly content loads. Community content is published by its contributors.
+
+Optional features: let a xite run approved programs on your phone, check for
+updates in the background, get alerts from xites you allow, and connect to
+nearby phones over Bluetooth and Wi-Fi without internet. Each is off until
+you turn it on.
 
 Wallet recovery information is important: keep a secure backup before removing
 a wallet or uninstalling the app. Blockchain transactions and public records
@@ -61,6 +66,34 @@ a local xite list and links to community destinations in Discovery.
 6. Visit [VERIFIED REPORT/BLOCK WALKTHROUGH] and [VERIFIED DELETION WALKTHROUGH].
    Those workflows must be tested on the signed build before these notes are final.
 
+7. **EVX programs are part of xites, like JavaScript in a web page.** A xite
+   can include signed WebAssembly programs that run inside that xite's
+   context. They do not add features to EpixNet or change how the app
+   works, just as a page's JavaScript does not change the browser. Nothing
+   runs until the user reviews the publisher, permissions and limits and
+   chooses **Allow once** or **Enable EVX for this xite**. Programs run in an
+   interpreter bundled in the app, with no JIT and no access to native APIs,
+   files or the network; on phones they cannot make network requests.
+   `linux.epix` is a temporary text terminal, similar to existing Linux shell
+   emulator apps. It runs only in the foreground and keeps nothing after it
+   stops. [WALKTHROUGH WITH A TEST XITE].
+8. **Background.** If the user enables EVX for a xite with a schedule, its
+   program can run after the user leaves the xite, through
+   [BGProcessingTask on iOS / JobScheduler on Android], for at most [90 s on
+   iOS / 120 s on Android] per wake. The OS decides when it runs. The program
+   has no network access; the only network use is the node syncing xites.
+   Turning off EVX for the xite stops it. Optional periodic sync uses the same
+   task and is off by default. Alerts are local notifications for xites the
+   user approved.
+9. **Nearby mesh.** Off by default. Turning it on asks for Bluetooth [and
+   local network / nearby devices]. Two devices can then sync xites and chat
+   without internet. [ANDROID: the foreground service notification shows while
+   mesh is active.]
+10. **Wallet swaps.** Swaps run on Osmosis and are signed by the user in the
+    wallet. TechSonix does not hold funds [CONFIRM NO FEE IS TAKEN].
+11. **Android only:** a xite can offer a verified browser extension, installed
+    only after the user approves it in a native dialog.
+
 iOS excludes the BitTorrent media engine and tracker discovery from the binary.
 The same iOS build is delivered to reviewers and users. Android retains those
 features. Content permissions still apply regardless of transport.
@@ -72,7 +105,9 @@ installed as a device root. The namespace has a scoped ATS exception; public
 HTTPS sites retain ordinary system certificate validation.
 
 Camera access is requested for supported hardware-wallet QR scanning. Local
-network discovery is optional and starts disabled. [CONFIRM EACH SHIPPED
+network discovery, Bluetooth, Wi-Fi Aware (iOS), nearby Wi-Fi devices
+(Android), notifications and, on Android 12L and older, location are requested
+only when the related feature is turned on. [CONFIRM EACH SHIPPED
 PERMISSION AND THE RELEASE BUILD'S ROUTING DEFAULTS].
 
 Review contact: [NAME, BUSINESS EMAIL, PHONE]. Support stays staffed and

@@ -1,5 +1,9 @@
 # Engineering review notes
 
+> This file describes the 0.5.11 work from September. For EVX, background
+> work, nearby mesh, wallet swaps and the other v0.7.x changes, see
+> [Changes since 0.5.11](changes-since-0.5.11.md).
+
 This work spans four repositories. EpixDash changes were committed, pushed and
 merged in [PR #37](https://github.com/EpixZone/EpixDash-Xite/pull/37), then signed
 and published by the owner. EpixNet mobile changes are committed on `codex/mobile-store-release`, with
