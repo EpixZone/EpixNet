@@ -46,6 +46,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: stable
+      - name: Install protobuf compiler for the Config test node
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT \
+            python3 scripts/ci_install_apt_deps.py protobuf-compiler pkg-config
       - name: Exercise Config on a temporary node and measure its inline script
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"

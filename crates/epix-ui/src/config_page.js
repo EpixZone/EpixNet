@@ -142,24 +142,24 @@
     if (!count) navigate("category");
     else show();
   }
+  function setValue(control, next) {
+    if (control.type === "checkbox") control.checked = next === "true";
+    else control.value = next;
+    update();
+    control.focus();
+  }
   for (const row of form.querySelectorAll(".setting[data-default]")) {
     const control = row.querySelector(".field > *");
     if (control.disabled || control.readOnly) continue;
     const initial = savedValue(control);
     fields.push({row, control, initial});
-    function set(next) {
-      if (control.type === "checkbox") control.checked = next === "true";
-      else control.value = next;
-      update();
-      control.focus();
-    }
     const label = row.querySelector("label").textContent;
     const reset = row.querySelector(".reset");
     reset.setAttribute("aria-label", "Reset " + label + " to default");
-    reset.addEventListener("click", () => set(row.dataset.default));
+    reset.addEventListener("click", () => setValue(control, row.dataset.default));
     const undo = row.querySelector(".undo");
     undo.setAttribute("aria-label", "Undo change to " + label);
-    undo.addEventListener("click", () => set(initial));
+    undo.addEventListener("click", () => setValue(control, initial));
   }
   form.addEventListener("input", update);
   form.addEventListener("change", update);
