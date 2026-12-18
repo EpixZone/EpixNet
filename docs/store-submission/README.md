@@ -34,7 +34,7 @@ the store rules and lists the new work.
 | [Listing and reviewer notes](store-listing.md) | Copy-ready product text and a review walkthrough, with unresolved fields marked |
 | [Privacy/data inventory](privacy-data-inventory.md) | Evidence for privacy policy, App Privacy and Data safety answers |
 | [Policy drafts](policy-drafts.md) | Privacy, support, deletion and terms text for the operator to finalize and publish |
-| [Moderation runbook](moderation-runbook.md) | Report handling, ownership and publication requirements |
+| [Content responsibility](content-responsibility.md) | TechSonix publishes the app, not the xites; homepage decision for store review |
 | [Rights ledger](deflix-rights-ledger.json) | All 1,142 catalog entries, each requiring evidence and territory review |
 | [Release validation](release-validation.md) | Local test evidence, reproduction and gaps |
 | [Release decisions](release-decisions.md) | Wallet, payment, deletion, encryption and audience decisions |
@@ -57,9 +57,10 @@ the store rules and lists the new work.
 4. **Signing and capabilities.** Create the Apple Distribution certificate and
    App Store profile, with Wi-Fi Aware enabled on the App ID. Set
    `MARKETING_VERSION` for the archive. Android signing is in place.
-5. **Moderation.** Publish the signed Epix Sites changes. Validate reporting,
-   blocking, filtering and private complaints across promoted social xites,
-   and name the people who handle reports.
+5. **Content responsibility.** TechSonix publishes the app and has no role in
+   Epix Sites or other xites (decided 2026-12-17). Decide whether store builds
+   keep community xites on the default homepage, and write the reviewer notes
+   to match. See [Content responsibility](content-responsibility.md).
 6. **Open decisions from September:** content-rights evidence for DeFlix, paid
    xID classification, whether xID/profile flows count as accounts (and the
    delete path if so), age rating, release countries and export compliance
