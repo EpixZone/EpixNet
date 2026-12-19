@@ -1,4 +1,4 @@
-// EpixZone/epixkit at abcae466f0345a12893c8ed2667a41c5a0a4a580.
+// EpixZone/epixkit at dbba4072f0182c0636b493d232f53d40c73794e3.
 // Load the bundled library only after the user requests wallet discovery.
 /*
 MIT License
@@ -452,6 +452,12 @@ function sidebarEpixKit() {
 
    try {
     var raw = selected.provider
+
+    // The Epix Wallet opens its connection prompt on the chain named by the
+    // first request. Switching first makes that prompt show this page's chain
+    // instead of the wallet's Ethereum default. Other wallets keep the usual
+    // order, since some reject a chain switch from a page not yet connected.
+    if (selected.info.rdns === EPIX_WALLET_RDNS) await switchChain(raw, attempt)
 
     // Request accounts
     await request(raw, { method: "eth_requestAccounts" }, attempt)
