@@ -954,7 +954,7 @@ impl AppState {
         Ok(())
     }
 
-    fn pool_floors(&self) -> Option<pool::PoolFloors> {
+    pub(crate) fn pool_floors(&self) -> Option<pool::PoolFloors> {
         self.pool_floors
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -970,6 +970,7 @@ impl AppState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = floors;
         self.pool_rules.write().await.clear();
+        self.private_channel_changes.send_replace(());
     }
 
     /// Why this node does not carry a pool that the root of `address`
@@ -982,7 +983,7 @@ impl AppState {
             .find_map(|rule| floors.refusal(rule))
     }
 
-    fn pool_is_retired(&self, address: &str) -> bool {
+    pub(crate) fn pool_is_retired(&self, address: &str) -> bool {
         self.pool_retired
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1080,7 +1081,8 @@ impl AppState {
                 .write()
                 .await
                 .insert(address.to_string(), rules);
-    }
+        }
+        self.private_channel_changes.send_replace(());
     }
 
     /// Rebuild a specific admission hook under its per-address transaction
@@ -1745,22 +1747,27 @@ impl AppState {
         address: &str,
         record: &Value,
     ) -> Result<String, String> {
-        let rule = self
-            .pool_rules_for(address)
-            .await
-            .into_iter()
-            .next()
-            .ok_or("no pool configured on this xite")?;
-        let tag = record
-            .get("tag")
-            .and_then(Value::as_str)
-            .and_then(b64_decode)
-            .ok_or("pool record missing tag")?;
-        let epoch = record
-            .get("epoch")
-            .and_then(Value::as_i64)
-            .ok_or("pool record missing epoch")?;
-        Ok(pool::shard_path(&rule, epoch, &tag))
+        let rule = self.outbound_pool_rule(address, record).await?;
+        Ok(outbound_pool_route(&rule, record, None)?.shard)
+    }
+
+    /// A root may declare an unrelated pool before its channel. Both record
+    /// classes share the same wire version. In a mixed root, use the signed
+    /// record to choose the matching rule on send, retry and confirmation.
+    async fn outbound_pool_rule(&self, address: &str, record: &Value) -> Result<PoolRule, String> {
+        let mut rules = self.pool_rules_for(address).await;
+        if rules.is_empty() {
+            return Err("no pool configured on this xite".into());
+        }
+        if rules.len() == 1 {
+            return Ok(rules.remove(0));
+        }
+        let epoch = record.get("epoch").and_then(Value::as_i64).ok_or("pool record missing epoch")?;
+        let week = pool::week_of(epoch);
+        let now = now_ms();
+        rules.into_iter()
+            .find(|rule| pool::verify_pool_record(record, rule, week, now).is_ok())
+            .ok_or_else(|| "no declared pool accepts this record".into())
     }
 
     async fn append_pool_record_inner(
@@ -1896,12 +1903,7 @@ impl AppState {
         expected_shard: Option<&str>,
         cleanup_shards: &[String],
     ) -> Result<(String, Value, Option<PoolRecordId>), String> {
-        let rule = self
-            .pool_rules_for(address)
-            .await
-            .into_iter()
-            .next()
-            .ok_or("no pool configured on this xite")?;
+        let rule = self.outbound_pool_rule(address, &record).await?;
         let route = outbound_pool_route(&rule, &record, expected_shard)?;
         let mut filtered = self
             .prepare_pool_admission(

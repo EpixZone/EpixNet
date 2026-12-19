@@ -56,7 +56,7 @@ impl Work {
         let mut paths = HashSet::new();
         for rule in rules
             .iter()
-            .filter(|rule| rule.is_class_2() && rule.is_bound())
+            .filter(|rule| rule.is_class_2() && rule.is_bound() && rule.channel == ms.xite)
         {
             for route in self.targets.values() {
                 paths.insert(pool::shard_path(rule, route.epoch, &[route.first]));

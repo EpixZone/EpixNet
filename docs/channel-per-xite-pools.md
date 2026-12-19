@@ -1,5 +1,12 @@
 # Per-xite channels: every xite owns its pool, xID keeps only identities
 
+> **Client update.** The [current client API](channels.md#who-may-use-channels)
+> supersedes the original automatic Mail install and single-client rollout
+> described below. Mail is optional. A serving Xite with an eligible pool
+> can obtain its own channel through a fresh `PRIVATE_CHANNELS` grant.
+> Older grants remain inactive. The node retains private history after
+> removal and waits for the user to add the Xite again.
+
 > **Protocol update.** Sections 1–15 preserve the version 4 design and the
 > original cutover decisions. The current [cryptographic protocol](channel-crypto-spec.md)
 > supersedes their key schedule, reserved fields and bundle version. Version 5
@@ -46,8 +53,8 @@ used for the pool, for the key bundles, for rate limiting and as the boot gate.
 
 Made by the owner on 2026-12-02:
 
-- Every channels-enabled node adds Epix Mail automatically, so mail keeps
-  reaching every identity.
+- The original automatic Mail install was superseded. Private Channels
+  stays on by default and the user chooses which clients to install.
 - Smaller per-xite anonymity sets are accepted. A popular xite is more
   anonymous than a small one.
 - Pool retention defaults to forever. The node's user may choose 10 years,
@@ -229,31 +236,23 @@ prekey generation the node still holds (nothing older can open, 14.7).
 RLN install and usage reconciliation move ahead of the directory wait, because
 `append_outbound` refuses until `rln_usage_ready`.
 
-### 6.2 Auto-adding Epix Mail
+### 6.2 Optional Epix Mail
 
-A spawned task loops on `ensure_xite(EPIX_MAIL_XITE)` until Mail is ready.
-
-- If Mail is on the node but its root has no channel (every existing node's
-  copy), `ensure_xite` does nothing. The loop must call `request_xite_update`
-  and retry.
-- Nothing remembers a completed removal, so a user who deletes Mail gets it
-  back at the next boot. This is intended. The off switch is
-  `channel_enabled = false`.
-- `NoNewSites` and offline policy are respected and reported as the readiness
-  reason, not retried noisily.
-
-`EPIX_MAIL_XITE` sits beside `XID_XITE_ADDRESS` and `DASHBOARD_XITE_ADDRESS`.
+The node prepares linked identities in the xID directory independently of
+client installation. Startup never requests Epix Mail. If the user removes
+Mail, its channel stays inactive until the user adds it again. The original
+Mail address retains its existing account switcher and private file.
 
 ### 6.3 Who may use a channel
 
 - A page may use `channel*` only for its own xite's channel, and only when
   that xite is a ready channel xite.
 - Epix Mail is allowed by address, with no prompt.
-- Any other xite, including a clone of Mail, needs the user's `CHANNELS` grant
-  through the normal wrapper prompt. Prompt text: "read and send private
-  messages in this xite's own channel as your identity".
-- Trusted and ADMIN sessions (dashboard, admin.sock) see every channel. To
-  start a conversation they must pass `{channel: <address>}`.
+- Other ordinary Xites, including clones, request `PRIVATE_CHANNELS` through
+  the wrapper. They can read and send as the selected identity. A previous
+  `CHANNELS` grant gives no access.
+- Trusted and ADMIN sessions can select an authorized channel with
+  `{channel: address}`. Omitting the address preserves the existing Mail API.
 - `Channels:<app>`, `valid_channel_app_name`, `channelSubscribe`'s app
   parameter, the in-memory `clients` map and `client_xite_for_app` are removed.
 
@@ -363,8 +362,8 @@ When the xite is added again, the pool is fetched from peers from
 `since_week`, bounded by the local retention. Records already processed are
 skipped; records that arrived in the meantime are indexed, as far as some peer
 still holds them and, for thread openers, as far as the prekey generation they
-were sealed to is still held (14.6). Parked rows return to `queued`. For Epix Mail this happens at
-the next boot (6.2); for any other xite, when the user adds it.
+were sealed to is still held (14.6). Delivery resumes once the user adds
+the Xite again and it has permission.
 
 ## 7. Retention
 
@@ -1710,14 +1709,11 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
 
 ### 15.1 Built differently
 
-- **One channel xite (6.2, 6.3, 6.7, 9).** This release has one channel xite,
-  Epix Mail, named by its address. A page of Epix Mail, a session with
-  `ADMIN`, and the operator's socket may call `channel*`. No other xite may.
-  There is no registry of channel xites, no `CHANNELS` grant (one that an
-  earlier release stored gives nothing, and none can be granted), and no
-  channel for a clone of Mail. `channelEvent` goes to Mail's pages only. A
-  page's `app` or `channel` parameter is ignored. No wire or file format
-  depends on this, so the registry can be added later.
+- **Channels after the initial Mail rollout (6.2, 6.3, 6.7, 9).** The
+  registry follows held Xites, pool rules and grants at runtime. Each active
+  channel has an indexer and outbox. Public pool replication continues
+  independently of the messaging grant. Private events target the channel's
+  own pages. See [the client API](channels.md#who-may-use-channels).
 - **Floors (4).** `pow_bits` of 16 or more, record sizes from 20480, 40960
   and 131072 only, and `fanout * max_shard_bytes` of at most 256 MiB a week.
   The floors also apply to the old record class, so the old mail pool in the
@@ -1737,8 +1733,10 @@ Written on 2026-12-14 from the code. Each item names the section it changes.
   name it did not reach. A message that waits for a name's keys has a row in
   a `waiting` table and no outbox row. `outbox.failed` and
   `outbox.waiting_bundle` in `channelSessionInfo` count messages with such a
-  mark; `outbox.queued` counts records. `parked` is not built and is always 0:
-  Mail is the only channel and it cannot be removed while the node runs it.
+  mark. `outbox.queued` counts records. Removing a channel pauses delivery
+  and keeps the queued rows in the private file. The registry keeps this
+  file available for identity deletion and shared ledger recovery. The
+  dashboard hides its entries until it is active again.
 - **Waiting messages (6.6).** A directory bundle arriving wakes the checks
   for incoming and outgoing messages. The node groups notifications over
   one second, waits at least 15 seconds between these checks during a busy

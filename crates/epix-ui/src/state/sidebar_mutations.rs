@@ -141,6 +141,7 @@ impl AppState {
     pub async fn set_serving_checked(&self, address: &str, serving: bool) -> Result<(), String> {
         self.change_sidebar_settings(address, |settings| settings.serving = serving)
             .await?;
+        self.private_channel_changes.send_replace(());
         if !serving {
             self.optional_one_shots.lock().unwrap().remove(address);
         }

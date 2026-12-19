@@ -1,11 +1,11 @@
-//! Advance a trusted, idle leg without creating a visible Mail message.
+//! Advance a trusted, idle leg without creating a visible message.
 //!
 //! The database schedules jittered, budgeted replies and leases the oldest
 //! eligible leg. A tick attempts one record at most. A failed check consumes
 //! only the lease, allowing other legs to progress on the next tick.
 
 use super::{
-    channel_staging_guard, directory_xite, mail_xite, norm_xid, now_ms, own_committed_bundle,
+    channel_staging_guard, directory_xite, norm_xid, now_ms, own_committed_bundle,
     published_identity_snapshot, rand_u64_below, send_jitter_max_secs,
     validate_prepared_record_sizes, week_of_ms, ChannelState,
 };
@@ -21,7 +21,7 @@ use std::sync::{atomic::Ordering, Arc};
 // Automatic traffic must fit Mail's ordinary smallest bucket and proof
 // budget. Never reserve a user's limited RLN allowance for a control.
 fn approved_bucket(rule: &PoolRule) -> Option<usize> {
-    if rule.channel != mail_xite() || rule.since_week > week_of_ms(now_ms()) {
+    if rule.since_week > week_of_ms(now_ms()) {
         return None;
     }
     epix_envelope::multislot::control_bucket(rule)
@@ -44,13 +44,12 @@ async fn current_rule(
     state: &Arc<AppState>,
     ms: &ChannelState,
 ) -> Result<Option<PoolRule>, String> {
-    if ms.xite != mail_xite()
+    if !super::channel_active(state, ms).await
         || ms.directory != directory_xite()
         || !ms.channel_ready.load(Ordering::Acquire)
         || !ms.directory_ready.load(Ordering::Acquire)
         || !ms.rln_usage_ready.load(Ordering::Acquire)
         || state.offline_by_policy()
-        || !state.config_bool("channel_enabled", true).await
         || state.ui_restrict().await
     {
         return Ok(None);
@@ -65,13 +64,13 @@ async fn current_rule(
     if queued >= 4 || error.is_some() {
         return Ok(None);
     }
-    // Normal mail and durable outbox retries both use the first rule. A
-    // secondary declaration must never bypass that rule's proof policy.
+    // Match the first bound class 2 rule like user sends and outbox retries.
+    // A later declaration must never bypass that rule's proof policy.
     Ok(state
         .pool_rules_for(&ms.xite)
         .await
         .into_iter()
-        .next()
+        .find(|rule| rule.is_class_2() && rule.is_bound() && rule.channel == ms.xite)
         .filter(|rule| approved_bucket(rule).is_some()))
 }
 
@@ -344,7 +343,7 @@ pub(super) async fn send_due(state: &Arc<AppState>, ms: &Arc<ChannelState>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::test_support::signed_bundle_with_key;
+    use crate::channel::{mail_xite, test_support::signed_bundle_with_key};
     use epix_chain::{XidFinalityBinding, XidIdentityAuth};
     use epix_channel::{ChannelDb, IdentitySetup};
     use epix_envelope::Engine;
@@ -537,6 +536,8 @@ mod tests {
         rule.pad_buckets = vec![20_480, 131_072];
         assert_eq!(approved_bucket(&rule), Some(20_480));
         rule.channel = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        assert_eq!(approved_bucket(&rule), Some(20_480));
+        rule.channel.clear();
         assert!(approved_bucket(&rule).is_none());
         rule.channel = mail_xite().to_owned();
         rule.class = "epix-pool-1".into();
@@ -576,15 +577,20 @@ mod tests {
             Arc::new(epix_channel::IdentityDb::memory().unwrap()),
             Arc::new(PairwiseEngine),
             directory_xite().into(),
-            mail_xite().into(),
+            epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap(),
         );
+        let mut other = mail_rule();
+        other["dir"] = json!("archive");
+        other["class"] = json!("epix-pool-1");
         for site in [&ms.directory, &ms.xite] {
             state
                 .add_xite(
                     site,
                     epix_ui::state::XiteEntry {
                         storage: epix_xite::XiteStorage::new(dir.path().join(site)),
-                        content: Some(json!({"address":site, "pool":{"channels":mail_rule()}})),
+                        content: Some(json!({
+                            "address":site, "pool":{"archive":other, "channels":mail_rule()}
+                        })),
                     },
                 )
                 .await;

@@ -2010,6 +2010,9 @@ window.initScrollable = function (chrome) {
         });
       });
       bind("#button-identity", "certXid", {}, {error: "Could not change identity", accept: function(res) { return res === "ok" || res === "Not changed"; }});
+      bind("#button-revoke-channel", "permissionRemove", ["PRIVATE_CHANNELS"], {
+        success: "Private message permission revoked", error: "Could not revoke private message permission"
+      });
       bind("#button-cert-disconnect", "certSet", [""], {success: "Certificate disconnected", error: "Could not disconnect identity"});
       this.tag.find("#privatekey-add").off("click touchend").on("click", function() {
         sidebar.wrapper.displayPrompt(sidebar.t("Enter your private key:"), "password", sidebar.t("Save"), "", function(key) {

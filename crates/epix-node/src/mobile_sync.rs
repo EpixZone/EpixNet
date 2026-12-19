@@ -11,6 +11,7 @@ use std::{
 };
 use tokio::{
     sync::watch,
+    task::JoinSet,
     time::{sleep, timeout_at, Instant},
 };
 
@@ -30,12 +31,23 @@ async fn interval(state: &AppState) -> Option<u64> {
         .map(|m| m * 60_000)
 }
 
+async fn channels_enabled(state: &AppState) -> bool {
+    state.private_channels_enabled().await
+}
+
 async fn mail_allowed(state: &AppState) -> bool {
     state
         .mobile_notifications_enabled(channel::mail_xite())
         .await
-        && state.config_bool("channel_enabled", true).await
-        && state.plugin_enabled("Channel").await
+        && channels_enabled(state).await
+}
+
+async fn mail_active(state: &AppState) -> bool {
+    mail_allowed(state).await
+        && state
+            .private_channel_address(channel::mail_xite())
+            .await
+            .is_some()
 }
 
 pub async fn notifications_enabled(state: &AppState) -> bool {
@@ -71,13 +83,18 @@ impl Activity {
         Self(serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    async fn snapshot(state: &AppState) -> Self {
+    async fn active_sites(state: &AppState) -> HashSet<String> {
         let mut active = HashSet::new();
         for site in state.mobile_notification_xites().await {
             if site != channel::mail_xite() && state.is_serving(&site).await {
                 active.insert(site);
             }
         }
+        active
+    }
+
+    async fn snapshot(state: &AppState) -> Self {
+        let active = Self::active_sites(state).await;
         if active.is_empty() {
             return Self::default();
         }
@@ -108,6 +125,21 @@ impl Activity {
         Self(totals)
     }
 
+    // A timed-out index may expose partial counts. Keep the last acknowledged
+    // baseline for those sites and let the next wake finish the same round.
+    fn preserve_pending(&mut self, pending: &HashSet<String>, prior: &Self) {
+        self.0.retain(|site, count| {
+            if !pending.contains(site) {
+                return true;
+            }
+            let Some(old) = prior.0.get(site) else {
+                return false;
+            };
+            *count = *old;
+            true
+        });
+    }
+
     fn increased(&self, prior: &Self) -> bool {
         self.0
             .iter()
@@ -130,7 +162,7 @@ pub async fn leave_foreground(state: &AppState) {
     if !notifications_enabled(state).await {
         return;
     }
-    if mail_allowed(state).await {
+    if mail_active(state).await {
         if let Some((through, _)) = channel::mobile_mail_batch(state).await {
             acknowledge_mobile_mail(state, through).await;
         }
@@ -314,7 +346,87 @@ async fn sweep(
     })
 }
 
-async fn run_inner(state: &AppState, budget: Duration) -> Option<Outcome> {
+// All opted-in indexes share one deadline. A slow channel cannot consume
+// the time available to drain another. Dropping the set cancels its waiters.
+async fn pending_channels(
+    state: &Arc<AppState>,
+    include_mail: bool,
+    until: Instant,
+) -> HashSet<String> {
+    if !channels_enabled(state).await {
+        return HashSet::new();
+    }
+    let mut pending = Activity::active_sites(state).await;
+    if include_mail {
+        pending.insert(channel::mail_xite().to_owned());
+    }
+    let mut drains = JoinSet::new();
+    for site in &pending {
+        let state = state.clone();
+        let site = site.clone();
+        drains.spawn(async move {
+            let ready = if site == channel::mail_xite() {
+                channel::flush_mobile_mail(&state).await
+            } else {
+                channel::flush_mobile_channel(&state, &site).await
+            };
+            (site, ready)
+        });
+    }
+    while let Ok(Some(result)) = timeout_at(until, drains.join_next()).await {
+        if let Ok((site, true)) = result {
+            pending.remove(&site);
+        }
+    }
+    pending
+}
+
+async fn prepare_notifications(
+    state: &Arc<AppState>,
+    result: &mut Outcome,
+    until: Instant,
+) -> bool {
+    if !notifications_enabled(state).await {
+        return true;
+    }
+    let include_mail = mail_active(state).await;
+    let pending = pending_channels(state, include_mail, until).await;
+    // Recheck consent after waiting. A muted or removed Xite is excluded
+    // even if its index has just finished.
+    if !notifications_enabled(state).await {
+        return true;
+    }
+    let mut snapshot = Activity::snapshot(state).await;
+    let prior = Activity::load(state).await;
+    snapshot.preserve_pending(&pending, &prior);
+    if snapshot.increased(&prior) {
+        result.activity = Some(snapshot);
+    } else if prior != snapshot {
+        if let Err(e) = snapshot.save(state).await {
+            state
+                .log(
+                    "WARN",
+                    format!("Could not refresh notification baseline: {e}"),
+                )
+                .await;
+        }
+    }
+    // Mail has its own durable acknowledgement cursor. A failed read of that
+    // cursor leaves the wake due without discarding other Xites' alerts.
+    if include_mail && mail_active(state).await {
+        let Some((through, fresh)) = channel::mobile_mail_batch(state).await else {
+            return false;
+        };
+        if fresh {
+            result.mail_through = through;
+        } else {
+            acknowledge_mobile_mail(state, through).await;
+        }
+    }
+    pending.is_empty()
+}
+
+async fn run_inner(state: &Arc<AppState>, budget: Duration) -> Option<Outcome> {
     let Some(period) = interval(state).await else {
         return Some(Outcome::default());
     };
@@ -326,18 +438,9 @@ async fn run_inner(state: &AppState, budget: Duration) -> Option<Outcome> {
     // Reserve time to drain the local channel index and submit a notification.
     let until = deadline - (budget / 8).min(Duration::from_secs(4));
     let mut result = sweep(state, &mut progress, until, period).await?;
-    let enabled = notifications_enabled(state).await;
-    let can_notify =
-        enabled && mail_allowed(state).await && state.is_serving(channel::mail_xite()).await;
-    let mut complete = result.attempted == result.total;
-    if can_notify {
-        complete &= timeout_at(
-            deadline - (budget / 16).min(Duration::from_secs(1)),
-            channel::flush_mobile_mail(state),
-        )
-        .await
-        .unwrap_or(false);
-    }
+    let index_deadline = deadline - (budget / 16).min(Duration::from_secs(1));
+    let indexed = prepare_notifications(state, &mut result, index_deadline).await;
+    let complete = result.attempted == result.total && indexed;
     // Only a fully attempted pass advances the clock. On an interrupted
     // batch the offset still rotates, leaving the next request due.
     if complete {
@@ -349,30 +452,6 @@ async fn run_inner(state: &AppState, budget: Duration) -> Option<Outcome> {
             .await;
         return None;
     }
-    if can_notify && mail_allowed(state).await {
-        let (through, fresh) = channel::mobile_mail_batch(state).await?;
-        if fresh {
-            result.mail_through = through;
-        } else {
-            acknowledge_mobile_mail(state, through).await;
-        }
-    }
-    if enabled && notifications_enabled(state).await {
-        let snapshot = Activity::snapshot(state).await;
-        let prior = Activity::load(state).await;
-        if snapshot.increased(&prior) {
-            result.activity = Some(snapshot);
-        } else if prior != snapshot {
-            if let Err(e) = snapshot.save(state).await {
-                state
-                    .log(
-                        "WARN",
-                        format!("Could not refresh notification baseline: {e}"),
-                    )
-                    .await;
-            }
-        }
-    }
     state
         .log(
             "INFO",
@@ -382,8 +461,8 @@ async fn run_inner(state: &AppState, budget: Duration) -> Option<Outcome> {
             ),
         )
         .await;
-    // If a batch was partially successful, still present any verified
-    // mail. The clock stays due so the shell schedules another pass.
+    // A partial batch can still report changes from completed indexes.
+    // The clock stays due so the shell schedules another pass.
     if !complete && result.mail_through == 0 && !result.new_activity() {
         return None;
     }
@@ -461,6 +540,89 @@ mod tests {
         node.notification_mute(false, Some("blog")).await;
         node.set_mobile_notifications("blog", false).await.unwrap();
         assert!(!notifications_enabled(&node).await);
+    }
+
+    #[tokio::test]
+    async fn private_badges_use_only_opted_in_serving_xites_without_mail() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        struct Badges(AtomicI64);
+        #[async_trait::async_trait]
+        impl epix_ui::local_feed::LocalFeedSource for Badges {
+            async fn feed_rows(&self, _: i64) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+
+            async fn notification_entry(&self) -> Option<serde_json::Value> {
+                None
+            }
+
+            async fn notification_entries(&self) -> Vec<serde_json::Value> {
+                vec![
+                    json!({"site":"chat", "count":self.0.load(Ordering::Relaxed), "name":"channel:alice.epix"}),
+                    json!({"site":"chat", "count":2, "name":"channel:bob.epix"}),
+                    json!({"site":"club", "count":4}),
+                    json!({"site":"absent", "count":5}),
+                    json!({"site":channel::mail_xite(), "count":6}),
+                ]
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let node = AppState::with_data_dir("test", root.path());
+        node.config_set("mobile_sync_interval_minutes", json!("1"))
+            .await;
+        for site in ["chat", "club"] {
+            node.add_xite(
+                site,
+                epix_ui::XiteEntry {
+                    storage: epix_xite::XiteStorage::new(root.path().join(site)),
+                    content: Some(json!({"address":site,"files":{}})),
+                },
+            )
+            .await;
+            node.set_owned(site, true).await;
+        }
+        let badges = Arc::new(Badges(AtomicI64::new(3)));
+        node.register_local_source(badges.clone()).await;
+        node.set_mobile_notifications("chat", true).await.unwrap();
+        node.set_mobile_notifications("absent", true).await.unwrap();
+        leave_foreground(&node).await;
+        let prior = Activity::load(&node).await;
+        assert_eq!(prior.0, HashMap::from([("chat".into(), 5)]));
+        badges.0.store(4, Ordering::Relaxed);
+        let mut result = Outcome::default();
+        let until = Instant::now() + Duration::from_secs(2);
+        assert!(prepare_notifications(&node, &mut result, until).await);
+        assert_eq!(result.mail_through, 0);
+        assert_eq!(
+            result.activity.unwrap().0,
+            HashMap::from([("chat".into(), 6)])
+        );
+        assert_eq!(Activity::load(&node).await, prior);
+        node.notification_mute(true, Some("chat")).await;
+        node.set_mobile_notifications("club", true).await.unwrap();
+        let snapshot = Activity::snapshot(&node).await;
+        assert_eq!(snapshot.0, HashMap::from([("club".into(), 4)]));
+        assert!(!snapshot.increased(&prior));
+        assert!(!node.has_xite(channel::mail_xite()).await);
+    }
+
+    #[test]
+    fn incomplete_indexes_preserve_baselines_without_hiding_other_alerts() {
+        let prior = Activity(HashMap::from([("slow".into(), 4), ("ready".into(), 2)]));
+        let mut sample = Activity(HashMap::from([
+            ("slow".into(), 0),
+            ("new".into(), 7),
+            ("ready".into(), 3),
+        ]));
+        let pending = HashSet::from(["slow".into(), "new".into()]);
+        sample.preserve_pending(&pending, &prior);
+        assert_eq!(
+            sample.0,
+            HashMap::from([("slow".into(), 4), ("ready".into(), 3)])
+        );
+        assert!(sample.increased(&prior));
+        assert!(!prior.increased(&sample));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 //! This is the seam the plugin system extends - each command is a [`WsCommand`],
 //! and plugins register additional commands into the [`CommandRegistry`].
 
-use crate::state::AppState;
+use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
 use crate::state::local_profile::LocalProfileCommand;
 use crate::state::mobile_notifications::MobileNotificationCommand;
@@ -45,7 +45,7 @@ pub fn validate_grantable_permission(permission: &str) -> Result<(), String> {
             && suffix.as_bytes()[0].is_ascii_alphanumeric()
     }
     match permission {
-        "ADMIN" | "NOSANDBOX" | "LOCAL_PROFILE" => Ok(()),
+        "ADMIN" | "NOSANDBOX" | "LOCAL_PROFILE" | PRIVATE_CHANNELS => Ok(()),
         p if p.starts_with("Merger:") && suffix_ok(&p["Merger:".len()..]) => Ok(()),
         _ => Err(format!("Unknown or malformed permission: {}", permission.chars().take(64).filter(|c| !c.is_control()).collect::<String>())),
     }
@@ -634,6 +634,16 @@ impl CommandRegistry {
             }
             if !is_wrapper_authority(session, req_id) {
                 return Err(format!("{cmd} requires the wrapper's EVX consent prompt"));
+            }
+        }
+        // certSet (including a reset to the default) is already ADMIN-only.
+        // Direct page selectors need the same user decision as the picker.
+        if matches!(cmd, "identitySelect" | "identityLinkComplete" | "certXid" | "certSelect") {
+            if restrict {
+                return Err(format!("{cmd} is disabled on this gateway"));
+            }
+            if !session.elevated(req_id) && !session.admin {
+                confirm_identity_choice(session, cmd, params).await?;
             }
         }
         if is_admin_command(cmd) {
@@ -4013,6 +4023,13 @@ impl WsCommand for OptionalLimitSet {
 
 // ---- MergerSite ------------------------------------------------------------
 
+async fn require_channels_enabled(s: &WsSession) -> Result<(), String> {
+    if !s.state.private_channels_enabled().await {
+        return Err("Private channels are disabled in Settings".into());
+    }
+    Ok(())
+}
+
 /// `permissionAdd(permission)` - grant a permission to the current xite (e.g.
 /// `Merger:EpixPost`, which makes it a merger xite).
 struct PermissionAdd;
@@ -4028,14 +4045,17 @@ impl WsCommand for PermissionAdd {
             .or_else(|| p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()))
             .ok_or("permissionAdd: permission required")?;
         validate_grantable_permission(permission)?;
-        s.state.add_permission(&address, permission).await;
+        if permission == PRIVATE_CHANNELS {
+            require_channels_enabled(s).await?;
+        }
+        s.state.grant_permission(&address, permission).await?;
         // A Merger grant rebuilds the merger dbs inline (not spawned) so the
         // page's grant callback already queries populated data - EpixNet's
         // MergerSite actionPermissionAdd rebuilds before responding too.
         if permission.starts_with("Merger:") {
             s.state.rebuild_merger_dbs().await;
         }
-        s.state.push_xite_info(&address).await;
+        s.state.push_permission_info(&address, permission).await;
         Ok(Value::from("ok"))
     }
 }
@@ -4054,7 +4074,7 @@ impl WsCommand for PermissionRemove {
             .or_else(|| p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()))
             .ok_or("permissionRemove: permission required")?;
         s.state.remove_permission(&address, permission).await;
-        s.state.push_xite_info(&address).await;
+        s.state.push_permission_info(&address, permission).await;
         Ok(Value::from("ok"))
     }
 }
@@ -4067,7 +4087,7 @@ impl WsCommand for PermissionDetails {
     fn name(&self) -> &'static str {
         "permissionDetails"
     }
-    async fn handle(&self, _s: &WsSession, p: &Value) -> Result<Value, String> {
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let permission = p
             .as_str()
             .or_else(|| p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()))
@@ -4079,6 +4099,13 @@ impl WsCommand for PermissionDetails {
             "NOSANDBOX" => "Allow this xite to run any code on your machine \
                 <span style='color: red'>(Make sure you trust the xite developer before accepting!)</span>"
                 .to_string(),
+            PRIVATE_CHANNELS => {
+                require_channels_enabled(s).await?;
+                if s.state.private_channel_address(s.address()?).await.is_none() {
+                    return Err("This xite has no active private channel".into());
+                }
+                "Allow this xite to read and send private messages in its own channel using your selected identity.".to_string()
+            }
             "LOCAL_PROFILE" => "Allow this xite to create a local profile, publish public messages, and read and send private group messages for this xite. Your signing and encryption keys stay in EpixNet.".to_string(),
             p if p.starts_with("Merger:") => {
                 "Allow this xite to read and list other xites of a given type".to_string()
@@ -4899,9 +4926,76 @@ impl WsCommand for IdentityList {
     }
 }
 
-/// `identitySelect {auth_address}` - which held identity this xite acts as: an
-/// address, `""` for none (browse anonymously), or `null` to inherit the
-/// node-wide default. Per-xite, so no ADMIN.
+/// Read the choice once for both the consent gate and the mutation. A bare
+/// string is the address, and only a null or missing choice means default.
+fn identity_choice(p: &Value) -> Result<Option<&str>, String> {
+    let raw = p.get("auth_address")
+        .or_else(|| p.as_array().and_then(|a| a.first()))
+        .or_else(|| p.is_string().then_some(p));
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some)
+            .ok_or_else(|| "identitySelect: auth_address must be a string or null".to_string()),
+    }
+}
+
+fn direct_xid_name(p: &Value) -> Option<&str> {
+    arg_str(p, "xid_name", 0).filter(|name| !name.is_empty())
+}
+
+/// Describe a direct request without looking up the user's identities. A
+/// page cannot probe which names or addresses are held before the decision.
+fn identity_choice_question(cmd: &str, p: &Value) -> Result<Option<String>, String> {
+    let question = match cmd {
+        "identitySelect" => match identity_choice(p)? {
+            Some("") => return Ok(None), // Disconnecting confers no authority.
+            Some(addr) if epix_crypt::is_valid_address(addr) => {
+                format!("Let this xite act as <b>{addr}</b>?")
+            }
+            Some(_) => return Err("identitySelect: unknown identity".into()),
+            None => "Let this xite use your default identity?".to_string(),
+        },
+        "identityLinkComplete" => {
+            let addr = arg_str(p, "auth_address", 0)
+                .filter(|addr| epix_crypt::is_valid_address(addr))
+                .ok_or("identityLinkComplete: valid auth_address required")?;
+            format!("Link <b>{addr}</b> and let this xite act as that identity?")
+        }
+        "certXid" => {
+            let Some(name) = direct_xid_name(p) else { return Ok(None) };
+            let name = name.trim().to_ascii_lowercase();
+            let label = name.strip_suffix(".epix").unwrap_or(&name);
+            if label.is_empty() || label.len() > 253
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err("Invalid xID name".into());
+            }
+            format!("Let this xite use <b>{label}.epix</b> and link it if necessary?")
+        }
+        _ => return Ok(None), // The normal picker asks for a choice itself.
+    };
+    Ok(Some(question))
+}
+
+async fn confirm_identity_choice(s: &WsSession, cmd: &str, p: &Value) -> Result<(), String> {
+    let xite = s.address()?;
+    // The identity manager, Mail and ADMIN pages already act across identities.
+    if s.state.xite_sees_all_identities(xite).await {
+        return Ok(());
+    }
+    let Some(question) = identity_choice_question(cmd, p)? else { return Ok(()) };
+    let asker = s.state.dialog_conn(s.id)
+        .filter(|_| s.wrapper)
+        .ok_or("Changing identity requires the xite's wrapper")?;
+    if s.state.confirm_to(Some(asker), xite, &question, "Use identity").await {
+        Ok(())
+    } else {
+        Err("Identity change cancelled".into())
+    }
+}
+
+/// `identitySelect {auth_address}` - choose an identity for this xite, browse
+/// anonymously with `""`, or use `null` to inherit the node-wide default.
 struct IdentitySelect;
 #[async_trait]
 impl WsCommand for IdentitySelect {
@@ -4909,21 +5003,7 @@ impl WsCommand for IdentitySelect {
         "identitySelect"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let address = s.address()?.to_string();
-        // A bare string is the auth_address, not "no choice": treating it as
-        // absent would silently reset the xite to the default identity.
-        let raw = p
-            .get("auth_address")
-            .or_else(|| p.as_array().and_then(|a| a.first()))
-            .or_else(|| p.is_string().then_some(p));
-        let choice = match raw {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(
-                v.as_str()
-                    .ok_or("identitySelect: auth_address must be a string or null")?,
-            ),
-        };
-        let changed = s.state.identity_select(&address, choice).await?;
+        let changed = s.state.identity_select(s.address()?, identity_choice(p)?).await?;
         Ok(Value::from(if changed { "ok" } else { "Not changed" }))
     }
 }
@@ -5143,7 +5223,7 @@ impl WsCommand for CertXid {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let address = s.address()?.to_string();
         // Optional direct name: positional `[name]` or `{xid_name}`.
-        let xid_name = arg_str(p, "xid_name", 0).filter(|n| !n.is_empty());
+        let xid_name = direct_xid_name(p);
         let asker = s.state.dialog_conn(s.id);
         s.state.cert_xid(&address, xid_name, asker).await
     }
@@ -6261,7 +6341,7 @@ mod tests {
         let session = WsSession::new(state.clone(), Some(addr.into()));
 
         // The forwarded inner-page shape: small id, no prompt happened.
-        for permission in ["ADMIN", "Merger:EpixPost", "LOCAL_PROFILE", "NOSANDBOX"] {
+        for permission in ["ADMIN", "Merger:EpixPost", "LOCAL_PROFILE", "NOSANDBOX", PRIVATE_CHANNELS] {
             let denied = registry.dispatch(&session, "permissionAdd", &json!(permission), 7).await;
             assert!(denied.is_err(), "{permission}: a page granted itself a permission");
             assert!(denied.unwrap_err().contains("prompt"));
@@ -6507,15 +6587,15 @@ mod tests {
 
     #[tokio::test]
     async fn only_known_well_formed_permissions_can_be_granted() {
-        for ok in ["ADMIN", "NOSANDBOX", "LOCAL_PROFILE", "Merger:EpixPost", "Merger:a.b-c_1"] {
+        for ok in ["ADMIN", "NOSANDBOX", "LOCAL_PROFILE", PRIVATE_CHANNELS, "Merger:EpixPost", "Merger:a.b-c_1"] {
             assert!(validate_grantable_permission(ok).is_ok(), "{ok}");
         }
         let long = format!("Merger:{}", "x".repeat(129));
         for bad in [
             "", "admin", "ADMIN ", "ADMIN\n", "Merger:", "Channels:", "Channels:<img src=x>",
             "Merger:../x", "Cors:1Target", "EVX", "Merger:a b", long.as_str(),
-            // Only Epix Mail has a channel: no xite can be granted one.
-            "CHANNELS", "Channels:talk", "Channels:mail",
+            // Neither old grants nor target-bearing spellings are valid.
+            "CHANNELS", "Channels:talk", "Channels:mail", "PRIVATE_CHANNELS:other", "private_channels",
         ] {
             assert!(validate_grantable_permission(bad).is_err(), "accepted {bad:?}");
         }
@@ -7191,12 +7271,11 @@ mod tests {
         assert_eq!(xid_param(&json!({}), "address"), None);
     }
 
-    /// Only Epix Mail has a channel, so there is no channel grant to prompt
-    /// for: the prompt text for the grants of older nodes is gone.
     #[tokio::test]
-    async fn permission_details_offer_no_channel_grant() {
+    async fn permission_details_refuse_legacy_and_unavailable_channels() {
         let state = AppState::new("test");
         let session = WsSession::new(state, Some("talk.epix".into()));
+        assert!(PermissionDetails.handle(&session, &json!([PRIVATE_CHANNELS])).await.is_err());
         for removed in ["CHANNELS", "Channels:talk", "Channels:mail", "Channels:<img src=x>"] {
             assert_eq!(
                 PermissionDetails.handle(&session, &json!(removed)).await.unwrap(),

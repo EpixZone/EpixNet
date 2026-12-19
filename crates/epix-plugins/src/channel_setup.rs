@@ -31,8 +31,9 @@
 use crate::channel::prekeys::{self, OwnSlot, HOLD_OTHER_COMPUTER, HOLD_RETIRED};
 use crate::channel::siblings;
 use crate::channel::{
-    deliver_channel_event, device_bundle_file, ensure_identity_bundle, ensure_identity_row,
-    identity_ctx_for, norm_xid, now_ms, own_committed_bundle, ChannelState,
+    channels_enabled, deliver_identity_event, device_bundle_file, ensure_identity_bundle,
+    ensure_identity_row, identity_ctx_for, norm_xid, now_ms, own_committed_bundle,
+    wait_for_channel_change, ChannelState,
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
@@ -59,6 +60,8 @@ const MAX_BACKOFF_SECS: u64 = 600;
 
 /// How a publish attempt failed.
 enum SetupError {
+    /// The operator paused channels. Resume without charging a failed attempt.
+    Disabled,
     /// Retry later: the directory is not synced, no peer took the update, the chain
     /// could not be reached.
     Transient(String),
@@ -113,7 +116,7 @@ pub(crate) fn setup_json_for(ms: &ChannelState, row: &IdentityRow) -> Value {
 /// What the user is told while a publish hold is set.
 fn hold_text(hold: &str) -> &'static str {
     if hold == HOLD_RETIRED {
-        "this computer is retired for this identity: it reads the mail it can still open and publishes no keys"
+        "This computer is retired for this identity. It reads messages it can still open and publishes no keys."
     } else {
         "another computer is using this identity: channel keys this computer never made are published for it. \
          This computer keeps reading with the keys it has and publishes none until you choose"
@@ -221,6 +224,20 @@ pub struct ChannelIdentityStatusProvider {
     pub state: std::sync::Weak<AppState>,
 }
 
+/// A pool refused by the local policy never gets a channel worker. The
+/// operator still needs to see why a previously granted Xite stopped working.
+async fn refused_channel_notes(state: &AppState) -> Option<String> {
+    let mut notes = Vec::new();
+    for (address, reason) in state.refused_private_channels().await {
+        if crate::channel::channel_granted(state, &address).await {
+            notes.push(format!(
+                "This node cannot carry the pool of {address} because {reason}"
+            ));
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join(". "))
+}
+
 #[async_trait]
 impl IdentityStatusProvider for ChannelIdentityStatusProvider {
     fn name(&self) -> &'static str {
@@ -230,10 +247,7 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
         let row = self.ms.identity_db.identity_by_auth(auth_address).ok()??;
         let mut status = status_value(&row, hold_of(&self.ms, row.identity_id).as_deref());
         if let Some(state) = self.state.upgrade() {
-            let refusal = match crate::channel::channel_readiness(&state, &self.ms).await {
-                ("below_floor", why) => why,
-                _ => None,
-            };
+            let refusal = refused_channel_notes(&state).await;
             let set_aside = crate::channel::unclaimed::set_aside(&state).await;
             crate::channel::unclaimed::add_node_notes(&mut status, refusal.as_deref(), &set_aside);
         }
@@ -245,12 +259,14 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
 pub(crate) async fn run_setup_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
     let mut events = state.subscribe_identity_events();
     loop {
+        let enabled = channels_enabled(&state).await;
         reconcile_identities(&state, &ms).await;
         let wait = siblings::next_repair(&ms, now_ms()).unwrap_or(TICK).min(TICK);
         tokio::select! {
-            _ = ms.setup_wake.notified() => {}
-            _ = ms.directory_ready_notify.notified() => {}
-            _ = tokio::time::sleep(wait) => {}
+            _ = wait_for_channel_change(&state, enabled) => {}
+            _ = ms.setup_wake.notified(), if enabled => {}
+            _ = ms.directory_ready_notify.notified(), if enabled => {}
+            _ = tokio::time::sleep(wait), if enabled => {}
             event = events.recv() => {
                 if let Ok(IdentityEvent::Removed(auth)) = event {
                     forget_identity(&state, &ms, &auth);
@@ -273,8 +289,13 @@ pub(crate) async fn reconcile_identities(
     ms: &Arc<ChannelState>,
 ) {
     let linked = state.identities().await;
+    // Removing an identity must still forget its private messages while
+    // channels are off. Enrollment and publishing stay paused.
     drop_unlinked_rows(state, ms, &linked);
     for identity in &linked {
+        if !channels_enabled(state).await {
+            break;
+        }
         reconcile_identity(state, ms, identity).await;
     }
 }
@@ -375,7 +396,7 @@ async fn hold_for_other_computer(
             ),
         )
         .await;
-    deliver_channel_event(
+    deliver_identity_event(
         state,
         json!({
             "type": "setup",
@@ -464,6 +485,7 @@ async fn record_publish_outcome(
     outcome: Result<IdentitySetup, SetupError>,
 ) {
     match outcome {
+        Err(SetupError::Disabled) => {}
         Ok(setup) => {
             let _ = ms.identity_db.set_identity_setup(identity_id, &setup);
             state
@@ -476,7 +498,7 @@ async fn record_publish_outcome(
                     ),
                 )
                 .await;
-            deliver_channel_event(
+            deliver_identity_event(
                 state,
                 json!({
                     "type": "setup",
@@ -540,6 +562,9 @@ async fn publish_identity_bundle(
         }
         _ => 0,
     };
+    if !channels_enabled(state).await {
+        return Err(SetupError::Disabled);
+    }
     let bundle = ensure_identity_bundle(ms, &ctx, &identity.auth_privatekey, at_least, now_ms())
         .map_err(SetupError::Definite)?;
     drop(ctx.secret);
@@ -557,6 +582,9 @@ async fn publish_identity_bundle(
         .is_some_and(|existing| existing.get("auth").and_then(Value::as_str) != Some(auth));
     let path = if held_by_other { format!("{dir}/{}", device_bundle_file(auth)) } else { primary };
 
+    if !channels_enabled(state).await {
+        return Err(SetupError::Disabled);
+    }
     let bytes = serde_json::to_vec(&bundle).map_err(|e| SetupError::Definite(e.to_string()))?;
     state
         .write_file_unchecked(&ms.directory, &path, &bytes)
@@ -572,7 +600,14 @@ async fn publish_identity_bundle(
         .map_err(|e| SetupError::Transient(e.to_string()))?;
     // Signing is the commitment; a publish that reaches no peer yet is retried
     // by the periodic sweep, not a setup failure.
-    let peers = state.publish(&ms.directory, &content_path, None, false).await.unwrap_or(0);
+    let peers = if channels_enabled(state).await {
+        state
+            .publish(&ms.directory, &content_path, None, false)
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
     Ok(IdentitySetup {
         state: STATE_PUBLISHED.to_string(),
         error: None,
@@ -593,7 +628,7 @@ impl WsCommand for ChannelIdentitySetup {
         "channelIdentitySetup"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = crate::channel::channel_state(s).await?;
+        let ms = crate::channel::identity_channel_state(s).await?;
         let ctx = crate::channel::require_identity(s, &ms, p).await?;
         request_setup(&ms, ctx.identity_id)?;
         let row = ms
@@ -633,7 +668,7 @@ impl WsCommand for ChannelIdentityUseThisComputer {
         "channelIdentityUseThisComputer"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = crate::channel::channel_state(s).await?;
+        let ms = crate::channel::identity_channel_state(s).await?;
         let (identity, identity_id) = held_identity(s, &ms, p).await?;
         if hold_of(&ms, identity_id).is_none() {
             return Err("this computer is not on hold for that identity".into());
@@ -671,7 +706,7 @@ impl WsCommand for ChannelIdentityRetire {
         "channelIdentityRetire"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = crate::channel::channel_state(s).await?;
+        let ms = crate::channel::identity_channel_state(s).await?;
         let (_, identity_id) = held_identity(s, &ms, p).await?;
         if hold_of(&ms, identity_id).is_none() {
             return Err("this computer is not on hold for that identity".into());
@@ -698,7 +733,7 @@ impl WsCommand for ChannelIdentitySetEnabled {
         "channelIdentitySetEnabled"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = crate::channel::channel_state(s).await?;
+        let ms = crate::channel::identity_channel_state(s).await?;
         let (auth, enabled) = match p {
             Value::Array(a) => (
                 a.first().and_then(Value::as_str).map(str::to_string),
@@ -752,7 +787,7 @@ impl WsCommand for ChannelIdentityStatus {
         "channelIdentityStatus"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = crate::channel::channel_state(s).await?;
+        let ms = crate::channel::identity_channel_state(s).await?;
         let Some(ctx) = crate::channel::resolve_identity(s, &ms, p).await? else {
             return Ok(Value::Null);
         };
@@ -837,6 +872,81 @@ mod tests {
         drop_unlinked_rows(&state, &ms, &[]);
         assert!(ms.identity_db.identities().unwrap().is_empty());
         assert_eq!(messages(), 0);
+    }
+
+    #[tokio::test]
+    async fn setup_waits_for_both_toggles_and_still_forgets_removed_identities() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("setup-toggle", home.path());
+        let ms = Arc::new(ChannelState::for_test(
+            Arc::new(epix_channel::ChannelDb::memory().unwrap()),
+            Arc::new(epix_pairwise_engine::PairwiseEngine),
+            "epix1xite".into(),
+        ));
+        let auth = state.test_support_link_identity("setuptoggle").await;
+        state.config_set("channel_enabled", json!(false)).await;
+        reconcile_identities(&state, &ms).await;
+        assert!(ms.identity_db.identity_by_auth(&auth).unwrap().is_none());
+        state.set_plugin_enabled("Channel", false).await;
+        state.config_set("channel_enabled", json!(true)).await;
+        reconcile_identities(&state, &ms).await;
+        assert!(ms.identity_db.identity_by_auth(&auth).unwrap().is_none());
+
+        let task = tokio::spawn(run_setup_worker(state.clone(), ms.clone()));
+        tokio::task::yield_now().await;
+        state.set_plugin_enabled("Channel", true).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ms.identity_db.identity_by_auth(&auth).unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("setup should wake before its next scheduled check");
+        state.config_set("channel_enabled", json!(false)).await;
+        assert!(state.identity_remove(&auth).await);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while ms.identity_db.identity_by_auth(&auth).unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("removal must not wait for channels to be re-enabled");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn status_explains_a_pool_refusal_only_while_the_xite_has_a_grant() {
+        use epix_content::pool::PoolFloors;
+        use epix_ui::state::{XiteEntry, PRIVATE_CHANNELS};
+        use epix_xite::XiteStorage;
+
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("status", home.path());
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let root = json!({
+            "address": address, "pool": { "channels": {
+                "dir": "pool", "class": "epix-pool-2", "since_week": 0, "fanout": 16,
+                "pow_bits": 4, "pad_buckets": [20480, 40960, 131072],
+                "max_record_bytes": 200000, "max_shard_bytes": 6000000
+            }}
+        });
+        state.set_pool_floors(None).await;
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: XiteStorage::new(home.path().join(&address)),
+                    content: Some(root),
+                },
+            )
+            .await;
+        state.add_permission(&address, PRIVATE_CHANNELS).await;
+        assert!(refused_channel_notes(&state).await.is_none());
+        state.set_pool_floors(Some(PoolFloors::NODE)).await;
+        let note = refused_channel_notes(&state).await.unwrap();
+        assert!(note.contains(&address) && note.contains("pow_bits"));
+        state.remove_permission(&address, PRIVATE_CHANNELS).await;
+        assert!(refused_channel_notes(&state).await.is_none());
     }
 
     #[test]

@@ -394,6 +394,14 @@ impl AppState {
                 xites.remove(key);
             }
         }
+        {
+            let mut rules = self.pool_rules.write().await;
+            for key in &target.keys {
+                rules.remove(key);
+            }
+            rules.remove(&target.canonical);
+        }
+        self.private_channel_changes.send_replace(());
         self.replace_verified_object_paths(&target.canonical, Vec::new());
         self.replace_verified_manifest_chains(&target.canonical, HashMap::new());
         self.replace_verified_manifest_contents(&target.canonical, &[]);

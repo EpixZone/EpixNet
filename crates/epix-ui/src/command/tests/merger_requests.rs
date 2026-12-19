@@ -1113,6 +1113,10 @@ async fn the_xid_link_offer_is_asked_on_the_asking_tab_only() {
     let (asking, n) = (tab.clone(), node.clone());
     let params = json!({ "auth_address": unlinked, "name": "routing-offer" });
     let link = tokio::spawn(async move { n.run(&asking, "identityLinkComplete", params).await });
+    let (consent, payload) = next_pushed(&mut events, "confirm").await;
+    assert_eq!(consent.only, Some(tab.id));
+    assert!(payload["params"][0].as_str().unwrap().contains(&unlinked));
+    assert!(node.state.resolve_callback(payload["id"].as_i64().unwrap(), json!(true)));
     let (confirm, payload) = next_pushed(&mut events, "confirm").await;
     assert!(payload["params"][0]
         .as_str()
@@ -1254,10 +1258,12 @@ async fn the_xid_linked_toast_reaches_the_tab_that_linked_it() {
     crate::state::xid_test::link("routing-linked", &address);
     let mut events = node.state.subscribe_events();
     let params = json!({ "auth_address": address, "name": "routing-linked" });
+    let approval = approve_next_confirm(&node.state);
     let linked = node
         .run(&tab, "identityLinkComplete", params)
         .await
         .unwrap();
+    approval.await.unwrap();
     assert_eq!(linked["xid"], "routing-linked.epix");
     let seen = collect(&mut events, |payload| {
         payload["cmd"] == "notification"

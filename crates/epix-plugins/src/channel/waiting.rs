@@ -37,7 +37,8 @@ pub(crate) async fn fail_expired_openers(state: &Arc<AppState>, ms: &ChannelStat
     let first_week = state
         .pool_rules_for(&ms.xite)
         .await
-        .first()
+        .into_iter()
+        .find(|rule| rule.is_class_2() && rule.is_bound() && rule.channel == ms.xite)
         .map(|rule| rule.since_week);
     let week = week_of_ms(now_ms());
     // Nearly every pass finds nothing. It must not wait for the locks then:
@@ -139,11 +140,14 @@ pub(crate) async fn send_stored_message(
 
     let _staging = channel_staging_guard(ms).await?;
     let _rule_transaction = state.pool_rule_transaction(&ms.xite).await;
+    if !super::channel_active(state, ms).await {
+        return Err("this channel is no longer active".into());
+    }
     let rule = state
         .pool_rules_for(&ms.xite)
         .await
         .into_iter()
-        .next()
+        .find(|rule| rule.is_class_2() && rule.is_bound() && rule.channel == ms.xite)
         .ok_or("this xite has no pool configured")?;
     let rln = channel_rln_send_context(state, ms, &rule, &sender.auth).await?;
     // A message its writer addressed to their own name is delivered to that
@@ -251,6 +255,9 @@ pub(crate) async fn retry_waiting(state: &Arc<AppState>, ms: &ChannelState) -> b
 /// One pass of the outbox worker over the messages that did not reach every
 /// name: fail what expired, then retry after bundle updates or a minute.
 pub(crate) async fn settle(state: &Arc<AppState>, ms: &ChannelState) {
+    if !super::channel_active(state, ms).await {
+        return;
+    }
     let mut changed = fail_expired_openers(state, ms).await;
     let now = now_ms();
     let last = ms
@@ -264,6 +271,7 @@ pub(crate) async fn settle(state: &Arc<AppState>, ms: &ChannelState) {
     if changed {
         deliver_channel_event(
             state,
+            &ms.xite,
             json!({ "type": "outbox", "app": super::DEFAULT_APP }),
         )
         .await;
@@ -271,9 +279,9 @@ pub(crate) async fn settle(state: &Arc<AppState>, ms: &ChannelState) {
 }
 
 fn msg_id_param(p: &Value, command: &str) -> Result<i64, String> {
-    p.as_array()
-        .and_then(|a| a.first())
-        .and_then(|v| v.get("msg_id").or(Some(v)))
+    super::first_param_object(p)
+        .and_then(|object| object.get("msg_id"))
+        .or_else(|| p.get(0))
         .and_then(Value::as_i64)
         .ok_or_else(|| format!("{command}: msg_id required"))
 }
@@ -289,7 +297,7 @@ impl WsCommand for ChannelSendAgain {
         "channelSendAgain"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = super::channel_state(s).await?;
+        let ms = super::channel_state(s, p).await?;
         let msg_id = msg_id_param(p, "channelSendAgain")?;
         let ctx = super::require_identity(s, &ms, p).await?;
         let identity_id = ctx.identity_id;
@@ -327,6 +335,7 @@ impl WsCommand for ChannelSendAgain {
         let waiting = ms.db.waiting_for(msg_id).map_err(|e| e.to_string())?;
         deliver_channel_event(
             &s.state,
+            &ms.xite,
             json!({ "type": "outbox", "app": super::DEFAULT_APP }),
         )
         .await;
@@ -344,7 +353,7 @@ impl WsCommand for ChannelWaitingCancel {
         "channelWaitingCancel"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = super::channel_state(s).await?;
+        let ms = super::channel_state(s, p).await?;
         let msg_id = msg_id_param(p, "channelWaitingCancel")?;
         let ctx = super::require_identity(s, &ms, p).await?;
         // Not while a pass seals the message for one of these names: that
@@ -358,6 +367,7 @@ impl WsCommand for ChannelWaitingCancel {
         };
         deliver_channel_event(
             &s.state,
+            &ms.xite,
             json!({ "type": "outbox", "app": super::DEFAULT_APP }),
         )
         .await;
@@ -378,6 +388,21 @@ mod tests {
     use epix_ui::state::AppState;
     use serde_json::Value;
     use std::sync::Arc;
+
+    #[test]
+    fn waiting_commands_accept_legacy_ids_and_scoped_object_params() {
+        use serde_json::json;
+        let object = json!({"channel":"example", "msg_id":21});
+        for params in [json!([21]), json!([object]), object] {
+            assert_eq!(
+                super::msg_id_param(&params, "channelSendAgain").unwrap(),
+                21
+            );
+        }
+        assert!(
+            super::msg_id_param(&json!({"channel":"example"}), "channelWaitingCancel").is_err()
+        );
+    }
 
     fn seed() -> [u8; 32] {
         let mut seed = [0u8; 32];

@@ -1872,12 +1872,13 @@ if (window.getComputedStyle(document.body).transform) {
         this.log("Ignoring message from a different content origin");
         return false;
       }
-      // The xID xite announces a finished on-chain link this way. Only the
-      // inner frame itself may say so, and the node re-verifies the link on
-      // chain (and needs the address's key) before recording anything, so a
-      // forged message can at most re-link an identity the user already has.
-      if (message && typeof message === "object" && message.type === "xid-identity-linked" && typeof message.address === "string") {
-        this.ws.cmd("identityLinkComplete", { "auth_address": message.address });
+      // Only the identity manager announces completed links. This shortcut
+      // uses an elevated wrapper id and would otherwise let any page silently
+      // switch to another identity already linked on this node.
+      if (message && typeof message === "object" && message.type === "xid-identity-linked") {
+        if (window.is_xid_xite === true && !window.ui_restrict && typeof message.address === "string") {
+          this.ws.cmd("identityLinkComplete", { "auth_address": message.address });
+        }
         return false;
       }
       // The command name must be a plain string: handleMessage tells the
@@ -2280,6 +2281,12 @@ if (window.getComputedStyle(document.body).transform) {
             return _this.displayConfirm("The dashboard needs permission to manage this EpixNet node.", "Allow", grant, void 0, dismissed);
           }
           return _this.ws.cmd("permissionDetails", permission, function (permission_details) {
+            // No Grant button if the node rejected the request, e.g. when
+            // private channels are disabled or this xite has no active pool.
+            if (typeof permission_details !== "string" || !permission_details) {
+              return answer(permission_details && permission_details.error ? permission_details :
+                {"error": "Permission unavailable"});
+            }
             return _this.displayConfirm("This xite requests permission:" + (" <b>" + (_this.toHtmlSafe(permission)) + "</b>") + ("<br><small style='color: #4F4F4F'>" + permission_details + "</small>"), "Grant", grant, void 0, dismissed);
           });
         };
