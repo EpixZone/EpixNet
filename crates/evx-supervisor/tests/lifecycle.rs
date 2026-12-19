@@ -161,7 +161,12 @@ fn terminal_worker_memory_follows_platform_attribution() {
     // supply this result, as when cancellation wins the first sample race.
     assert_eq!(peer.last_rss, None);
     peer.close(Duration::from_millis(50), Duration::from_secs(1)).unwrap();
+    // Windows charges process CPU time in scheduler ticks (about 15 ms), so
+    // a short compile can read zero there. Memory is what this test checks.
+    #[cfg(not(windows))]
     assert!(peer.max_cpu > 0.0);
+    #[cfg(windows)]
+    assert!(peer.max_cpu >= 0.0);
     #[cfg(any(target_os = "macos", windows))]
     assert!(peer.last_rss.is_some_and(|rss| rss > 0), "terminal RSS was lost");
     // Linux wait4 can include inherited parent memory. Without a live
