@@ -81,12 +81,12 @@ download and match the fingerprint before installing.
 
 ## Automated builds (GitHub Actions)
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the signed
-APK (alongside the macOS/Linux/Windows artifacts) and attaches it to the GitHub
-Release as `epix-android-<version>.apk`. The Android job cross-compiles the Rust
-core with `cargo ndk`, generates the Kotlin bindings, then runs
-`assembleRelease` with the signing key supplied through the `EPIX_KEYSTORE_*`
-env vars (the same ones `build.gradle.kts` reads locally).
+Pushing a `v*` tag runs `.github/workflows/release.yml`. The Android job
+cross-compiles the Rust core, generates the Kotlin bindings and runs
+`assembleRelease` with `EPIX_XITES_LITE` unset for the full direct-download APK.
+With signing configured, it runs `EPIX_XITES_LITE=1 ./gradlew bundleRelease`
+separately for Google Play. The workflow attaches the signed packages to the
+GitHub Release as `epix-android-<version>.apk` and `epix-android-<version>.aab`.
 
 You only need the **two required** secrets below (Settings -> Secrets and
 variables -> Actions). Because your keystore is PKCS12 with the standard

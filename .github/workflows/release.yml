@@ -343,7 +343,7 @@ jobs:
             echo "sign=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build release APK
+      - name: Build direct APK and optional Play bundle
         working-directory: shells/android
         env:
           # Stamps versionName/versionCode and the node's reported version.
@@ -360,14 +360,19 @@ jobs:
           EPIX_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          # Gradle reads the Lite flag at configuration time. Keep the two builds separate.
+          unset EPIX_XITES_LITE
           ./gradlew assembleRelease
           if [ -n "$EPIX_KEYSTORE_FILE" ]; then
-            ./gradlew bundleRelease
+            apk=app-release.apk
+            EPIX_XITES_LITE=1 ./gradlew bundleRelease
             cp app/build/outputs/bundle/release/app-release.aab \
-              "$GITHUB_WORKSPACE/epix-android-${{ steps.v.outputs.version }}.aab"
+              "$GITHUB_WORKSPACE/epix-android-$EPIX_VERSION.aab"
+          else
+            apk=app-release-unsigned.apk
           fi
-          mv app/build/outputs/apk/release/app-release.apk \
-            "$GITHUB_WORKSPACE/epix-android-${{ steps.v.outputs.version }}.apk"
+          mv "app/build/outputs/apk/release/$apk" \
+            "$GITHUB_WORKSPACE/epix-android-$EPIX_VERSION.apk"
 
       - name: Print signing fingerprint
         if: steps.signcfg.outputs.sign == 'true'
