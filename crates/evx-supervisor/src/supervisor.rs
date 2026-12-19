@@ -119,12 +119,7 @@ impl RunOptions {
 
 const POLL: Duration = Duration::from_millis(20);
 const GRACE: Duration = Duration::from_millis(50);
-// How long to wait for a stopped child to be reaped before quarantining
-// child admission for the rest of the process. A killed child normally exits
-// at once, but a loaded device or CI runner can take over a second to reap a
-// confined one, and quarantine cannot be undone without a restart. This only
-// adds time when a child is slow to exit.
-const CLEANUP: Duration = Duration::from_secs(10);
+const CLEANUP: Duration = Duration::from_secs(1);
 
 /// Terminal outcome of the event loop: a status with optional value and error.
 type LoopOutcome = Result<Option<(Status, Option<i32>, Option<String>)>, Denied>;
