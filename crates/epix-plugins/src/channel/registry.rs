@@ -1,11 +1,25 @@
 //! Per-Xite client selection, private files and background workers.
 //! The identity directory and admission ledger belong to the node. A client
 //! owns only the records, sessions and outbox in its own channel.
-use super::*;
-use epix_ui::{local_feed::LocalFeedSource, state::PRIVATE_CHANNELS};
+use super::{
+    channel_client_ok, channels_enabled, cutover, ensure_identity_row, ensure_initial_scan,
+    index_records, mail_xite, now_ms, open_channel_file, ratchet_control, retry_index_records,
+    run_channel_backfill, run_channel_indexer, run_channel_outbox_worker, run_channel_sweep,
+    sent_history, wait_for_index, ChannelFeedSource, ChannelState, MailBarrier, Scan, CHANNEL_CAP,
+    SWEEP_INTERVAL,
+};
+use async_trait::async_trait;
+use epix_channel::{ChannelDb, RevokedDevice};
+use epix_ui::{
+    local_feed::LocalFeedSource,
+    state::{AppState, PRIVATE_CHANNELS},
+    WsSession,
+};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{atomic::Ordering, RwLock, Weak},
+    path::Path,
+    sync::{atomic::Ordering, Arc, RwLock, Weak},
 };
 use tokio::{sync::Mutex, task::JoinSet};
 
@@ -199,6 +213,20 @@ pub(super) fn share_revocations(state: &AppState, devices: &[RevokedDevice]) -> 
     Ok(())
 }
 
+fn saved_channels(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut addresses = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let filename = entry?.file_name();
+        let Some(name) = filename.to_str().and_then(|n| n.strip_suffix(".db")) else {
+            continue;
+        };
+        if epix_crypt::is_valid_address(name) {
+            addresses.push(name.to_owned());
+        }
+    }
+    Ok(addresses)
+}
+
 impl Registry {
     fn contexts(&self) -> Vec<Arc<ChannelState>> {
         self.files
@@ -252,19 +280,11 @@ impl Registry {
         }
         if let Some(path) = state.data_root_path() {
             let dir = path.join("private/channels");
-            for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                let Some(name) = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_suffix(".db"))
-                else {
-                    continue;
-                };
-                if epix_crypt::is_valid_address(name) {
-                    addresses.insert(name.to_owned());
-                }
-            }
+            let saved = tokio::task::spawn_blocking(move || saved_channels(&dir))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            addresses.extend(saved);
         }
         for address in addresses {
             registry.open(state, &address).await?;
