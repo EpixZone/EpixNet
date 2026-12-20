@@ -288,7 +288,7 @@ fn chain_route_snapshot() -> Result<ChainRoute> {
 }
 
 fn build_http_client(socks: Option<&str>, timeout: std::time::Duration) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let mut builder = epix_tls::http_client().timeout(timeout);
     if let Some(socks) = socks {
         let proxy = reqwest::Proxy::all(socks)
             .map_err(|error| ChainError::Rpc(format!("invalid chain SOCKS proxy: {error}")))?;

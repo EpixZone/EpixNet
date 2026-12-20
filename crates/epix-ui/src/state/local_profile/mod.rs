@@ -1,6 +1,7 @@
 //! Opt-in, per-xite local profiles, without an xID dependency. Public documents
 //! use the normal verified child-manifest pipeline; private groups contain only
-//! authenticated profiles and use the existing native ECIES implementation.
+//! authenticated profiles. New groups require version 2 hybrid keys.
+mod boxes;
 mod protocol;
 mod storage;
 #[cfg(test)]
@@ -321,10 +322,10 @@ impl LocalProfileCommand {
             return keys.profile(string(params, "display_name")?, own.profile.as_ref());
         }
         let profile = own.profile.as_ref().ok_or("Create a local profile first")?;
-        protocol::verify_profile(profile, &keys.xite)?;
-        if profile["author"] != keys.author || profile["encryption_key"] != keys.public {
-            return Err("Stored local profile does not match this identity".into());
+        if matches!(self, Self::LinkXid) {
+            return keys.link(profile, identity.ok_or("Select a linked xID first")?);
         }
+        let profile = &keys.upgrade(profile)?;
         match self {
             Self::PublicPost => {
                 keys.public_post(profile, string(params, "room")?, string(params, "text")?)
@@ -333,6 +334,12 @@ impl LocalProfileCommand {
                 let profiles = params["profiles"]
                     .as_array()
                     .ok_or("Missing group profiles")?;
+                if profiles.len() > protocol::MAX_MEMBERS {
+                    return Err("Invalid group size".into());
+                }
+                for peer in profiles {
+                    view.check_recipient(peer)?;
+                }
                 let group = keys.group(string(params, "title")?, profiles, profile)?;
                 keys.seal(&group, "invitation", "")
             }
@@ -343,7 +350,6 @@ impl LocalProfileCommand {
                     .ok_or("Unknown private group")?;
                 keys.seal(group, "message", string(params, "text")?)
             }
-            Self::LinkXid => keys.link(profile, identity.ok_or("Select a linked xID first")?),
             _ => Err("Not a local profile mutation".into()),
         }
     }
@@ -475,6 +481,20 @@ impl View {
         false
     }
 
+    fn check_recipient(&self, profile: &Value) -> Result<(), String> {
+        let author = string(profile, "author")?;
+        if let Some(known) = self.own_profile(author) {
+            let current = &known["signed_profile"];
+            if protocol::is_v2(current)
+                && (current["dsa_key"] != profile["dsa_key"]
+                    || current["encryption_key"] != profile["encryption_key"])
+            {
+                return Err("Group member keys differ from the verified profile".into());
+            }
+        }
+        Ok(())
+    }
+
     fn own_profile(&self, author: &str) -> Option<Value> {
         self.profiles
             .iter()
@@ -487,12 +507,12 @@ impl View {
 }
 fn profile_view(keys: &Keys, profile: &Value) -> Value {
     let link = &profile["xid"];
-    json!({"author":profile["author"],"display_name":profile["display_name"],"encryption_key":profile["encryption_key"],
+    json!({"protocol":profile["protocol"],"author":profile["author"],"display_name":profile["display_name"],"encryption_key":profile["encryption_key"],
         "own":profile["author"]==keys.author,"signed_profile":profile,
         "xid":if link.is_null(){Value::Null}else{json!({"name":link["name"],"status":"unknown"})}})
 }
 fn public_view(keys: &Keys, record: &Value) -> Value {
-    json!({"kind":"public","id":record["id"],"author":record["author"],"display_name":record["profile"]["display_name"],
+    json!({"protocol":record["protocol"],"kind":"public","id":record["id"],"author":record["author"],"display_name":record["profile"]["display_name"],
         "room":record["room"],"text":record["text"],"sent_at":record["sent_at"],"own":record["author"]==keys.author})
 }
 fn group_view(keys: &Keys, group: &Value) -> Value {
@@ -502,7 +522,7 @@ fn group_view(keys: &Keys, group: &Value) -> Value {
         .flatten()
         .map(|p| profile_view(keys, p))
         .collect();
-    json!({"group_id":protocol::group_id(group),"title":group["title"],"members":members,"own_member":true})
+    json!({"protocol":group["protocol"],"group_id":protocol::group_id(group),"title":group["title"],"members":members,"own_member":true})
 }
 fn private_view(keys: &Keys, message: &Value) -> Value {
     let group = &message["group"];

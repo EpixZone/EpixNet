@@ -57,6 +57,8 @@ mod imp {
 
     impl EmbeddedRouter {
         pub async fn start(data_dir: &std::path::Path, status: SharedStatus) -> Result<Self> {
+            // The embedded router constructs its own reqwest client for HTTPS reseeds.
+            epix_tls::install_provider();
             let _ = std::fs::create_dir_all(data_dir);
             let base = data_dir.to_path_buf();
 

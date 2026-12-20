@@ -99,10 +99,11 @@ pub use xite::{
 /// Version 11 records the exact canonical feed URLs the operator approved.
 /// Version 12 pins interactive network grants to the approved declaration.
 /// Version 13 stores source verification results and the per-xite requirement.
+/// Version 14 pins the hybrid Xite publisher independently of grant lifetime.
 /// [`DurableState::open`]
 /// applies every step up to this version with `IF NOT EXISTS` statements
 /// and guarded `ADD COLUMN`s only, so an older file keeps all of its rows.
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 /// Most invocations or outbox rows retained per xite, and most receipts or
 /// published entries retained by the mock destination.
@@ -1017,6 +1018,7 @@ impl DurableState {
             conn.execute_batch("ALTER TABLE xite_grants ADD COLUMN network_digest TEXT;")?;
         }
         conn.execute_batch(source::SCHEMA_V13)?;
+        conn.execute_batch(xite::SCHEMA_V14)?;
         conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};COMMIT;"))?;
         Ok(state)
     }

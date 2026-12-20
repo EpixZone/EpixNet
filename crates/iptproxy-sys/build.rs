@@ -189,7 +189,7 @@ fn download(url: &str, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // verifies the downloaded bytes against the sha256 recorded in
     // iptproxy.sha256 (verify_pinned_sha256) before they are linked; a
     // missing or mismatched digest fails the build.
-    let bytes = reqwest::blocking::Client::builder() // NOSONAR: digest-verified download, see above
+    let bytes = epix_tls::blocking_client() // NOSONAR: digest-verified download, see above
         .user_agent("iptproxy-sys-build")
         .build()?
         .get(url)

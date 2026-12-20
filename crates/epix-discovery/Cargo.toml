@@ -5,6 +5,7 @@ edition = "2021"
 description = "Peer discovery for EpixNet: Epix tracker (epix://) announce over EDX. BitTorrent trackers / DHT / PEX land here too."
 
 [dependencies]
+epix-tls = { path = "../epix-tls", features = ["http"], optional = true }
 epix-core = { path = "../epix-core" }
 async-trait = "0.1"
 url = "2"
@@ -19,7 +20,7 @@ tokio = { version = "1", features = ["net", "time"], optional = true }
 
 [features]
 # Opted into by the desktop/Android node profile; absent from iOS.
-bittorrent = ["dep:sha1", "dep:reqwest", "dep:tokio"]
+bittorrent = ["dep:sha1", "dep:reqwest", "dep:epix-tls", "dep:tokio"]
 
 [[example]]
 name = "bt_probe"

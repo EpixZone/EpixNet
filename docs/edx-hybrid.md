@@ -1,0 +1,70 @@
+# EDX2 hybrid peer links
+
+EDX2 is a coordinated upgrade. Both endpoints must run the new protocol,
+including overlay and mesh peers. The first four bytes are `EDX2`. A peer
+sending `EDX1` or an earlier Noise handshake is refused. The dialer never
+retries a classical suite. This changes the connection protocol only. Existing
+`epix1…` Xite addresses, signed files, peer network addresses and local
+`edx-node.key` files stay in place.
+
+## Wire format
+
+- **Peer links** use `Noise_XXhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s`.
+  The three empty-payload handshake messages are exactly 1,600, 1,680 and
+  64 bytes. Each has a two-byte little-endian length prefix, checked before
+  the body is read. The encrypted stream carries the existing multiplexed
+  frames. This also runs inside Tor, I2P and Reticulum streams.
+- **EVX Connect** uses a separate end-to-end
+  `Noise_NNhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s` session. The target address
+  is the prologue. The 1,600-byte preflight and 1,632-byte response are
+  carried by EDX. The response includes a target proof after the handshake
+  bytes. Only after verification does the initiator send its address, proof
+  and at most 2,800 bytes of application data inside the encrypted request.
+  A response carries at most 2,800 encrypted application bytes plus its tag.
+- [The adapter](../crates/epix-edx/src/noise_kem.rs) uses snow's HFS state
+  machine and RustCrypto ML-KEM-1024. The only KEM dispatch slot provided
+  by this version of snow is named Kyber1024. The custom resolver uses
+  standardized ML-KEM-1024 and specifies its actual name for the transcript.
+  Draft Kyber peers are incompatible. This EDX profile requires independent
+  review before a general rollout.
+
+## Authentication
+
+Each [possession proof](../crates/epix-edx/src/proof.rs) concatenates a
+compact secp256k1 signature, ML-DSA-65 public key and ML-DSA-65 signature,
+all in padded Base64. Their lengths are 88, 2,604 and 4,412 ASCII bytes.
+Both signatures cover the proof context, classical address, ML-DSA key and
+challenge. Hello binds the session transcript, caller or responder role,
+network, capability bits and release version. EVX Connect binds the
+end-to-end transcript and role. EVX Ping binds the target and fresh nonce.
+
+The node derives an independent ML-DSA signing seed from its master secret
+for each routing identity. Overlay and direct handshakes use different
+identities. Peer credit and lane matching use the compressed node public key
+together with a BLAKE2s digest of the verified ML-DSA key. Replacing either
+key produces a different peer for accounting. This is a self-authenticated
+peer identifier. It does not certify who owns the endpoint.
+
+EVX Ping and Connect check the ML-DSA key against enrolled Xite roots,
+including registrations under a `.epix` alias. Conflicting pins fail closed.
+A publisher serving an enrolled Xite needs both the owner key and the
+original publisher seed. Without a local enrolled root, including discovery
+by address alone, the classical address still anchors first use. Discovery
+by itself does not enroll a Xite or write a lasting pin.
+Overlay routing, underlying radio protocols and EpixChain ownership have
+separate trust requirements.
+
+## EVX activation
+
+For program execution, verified inspection of a complete Xite also records
+the SHA-256 fingerprint of the raw ML-DSA-65 public key in the private EVX
+database. This pin survives grant revocation and replacement of local Xite
+files. The service checks it again before admitting a program, including
+one-shot and background runs. A missing or different key blocks admission.
+There is no automatic key rotation. Retain the original user master seed
+from which the publisher seed was derived.
+
+Opening the EVX database upgrades its schema from 13 to 14 and preserves
+existing grants. Older versions refuse the upgraded database. Legacy Xites
+remain usable until enrollment. The standalone Ed25519 envelope API is
+separate from the Xite root activation path and remains classical.

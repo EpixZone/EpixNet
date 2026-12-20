@@ -3,6 +3,8 @@
 //! This is the seam the plugin system extends - each command is a [`WsCommand`],
 //! and plugins register additional commands into the [`CommandRegistry`].
 
+mod hybrid;
+
 use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
 use crate::state::local_profile::LocalProfileCommand;
@@ -117,6 +119,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "sitePause",
     "siteRecoverPrivatekey",
     "siteSignMessage",
+    "siteSignHybridMessage",
     "siteReload",
     "siteResume",
     "siteSetAutodownloadBigfileLimit",
@@ -777,6 +780,9 @@ impl CommandRegistry {
             if inner_cmd == "evxCheckBuild" {
                 return Err("EVX compiler output cannot be submitted through as".into());
             }
+            if inner_cmd.starts_with("hybrid") || inner_cmd == "siteSignHybridMessage" {
+                return Err("Hybrid credentials cannot be accessed through as".into());
+            }
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
@@ -928,6 +934,12 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EciesDecrypt),
         Arc::new(AesEncrypt),
         Arc::new(AesDecrypt),
+        Arc::new(hybrid::Hybrid("hybridSign")),
+        Arc::new(hybrid::Hybrid("siteSignHybridMessage")),
+        Arc::new(hybrid::Hybrid("hybridVerify")),
+        Arc::new(hybrid::Hybrid("hybridRecipient")),
+        Arc::new(hybrid::Hybrid("hybridEncrypt")),
+        Arc::new(hybrid::Hybrid("hybridDecrypt")),
         Arc::new(EcdsaVerify),
         Arc::new(EcdsaSign),
         Arc::new(SiteSignMessage),
@@ -939,6 +951,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(XiteSigner("siteSignerPrepare")),
         Arc::new(XiteSigner("siteSignerComplete")),
         Arc::new(RecordSign),
+        Arc::new(RecordSigningKey),
         // Chain: Vrf randomness + XidResolver.
         Arc::new(VrfGetBeacon),
         Arc::new(VrfLatestBeacon),
@@ -2651,6 +2664,10 @@ impl WsCommand for XiteSign {
             .unwrap_or("content.json");
         // Merger xites sign into their merged xite (`merged-…/` paths).
         let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
+        let enroll = p.get("hybrid").and_then(Value::as_bool).unwrap_or(false);
+        if enroll && (!s.trusted || inner_path != "content.json" || s.address()? != address) {
+            return Err("Only a local operator can enroll the bound Xite root".into());
+        }
         sign_for(
             s,
             &address,
@@ -2658,13 +2675,14 @@ impl WsCommand for XiteSign {
             sign_privatekey(p),
             sign_opts(p),
             &identity_xite,
+            enroll,
         )
         .await?;
         // Push fresh siteInfo so the page re-renders with the new signed state -
         // EpixNet's `updateWebsocket(file_done=…)` after actionSiteSign. Without
         // it the sidebar keeps showing the pre-sign modified-files/sign panel.
         s.state.push_xite_info(&address).await;
-        Ok(Value::from("ok"))
+        Ok(Value::from(if enroll { "hybrid-v1" } else { "ok" }))
     }
 }
 
@@ -2786,6 +2804,7 @@ async fn sign_for(
     privatekey: Option<String>,
     opts: epix_xite::SignOpts,
     identity_xite: &str,
+    enroll: bool,
 ) -> Result<String, String> {
     let privatekey = resolve_signing_privatekey(s, address, privatekey).await?;
     let content_path = s.state.content_inner_path(address, inner_path).await;
@@ -2798,7 +2817,7 @@ async fn sign_for(
                 .await
                 .ok_or("siteSign: privatekey required")?,
         };
-        s.state.sign_xite_with(address, &key, opts).await?;
+        s.state.sign_xite_with_hybrid(address, &key, opts, enroll).await?;
     } else {
         s.state
             .sign_user_content_for(
@@ -3153,6 +3172,9 @@ const RECORD_REFUSED_FIELDS: &[&str] = &[
     // Set only by the node, from the `inner_path` the page may write to:
     // a page-chosen ctx could name any hub.
     "ctx",
+    epix_content::record::hybrid::PROOF,
+    epix_content::record::hybrid::KEYS,
+    epix_content::publisher::POLICY,
     "files_merged",
     "files_optional",
     "includes",
@@ -3163,6 +3185,29 @@ const RECORD_REFUSED_FIELDS: &[&str] = &[
     "signs_required",
     "user_contents",
 ];
+
+/// Canonicalize the hub only after resolving the page's access to it.
+async fn record_hub(s: &WsSession, target: &str) -> Result<(String, Value), String> {
+    require_xite_permission(s, target).await?;
+    let root = s.state.content(target).await.ok_or_else(|| format!("Unknown Xite {target}"))?;
+    let canonical = root["address"].as_str().unwrap_or(target).to_owned();
+    Ok((canonical, root))
+}
+
+/// Public enrollment material for this page's selected signer on one hub.
+struct RecordSigningKey;
+#[async_trait]
+impl WsCommand for RecordSigningKey {
+    fn name(&self) -> &'static str {
+        "recordSigningKey"
+    }
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let address = s.address()?;
+        let target = arg_str(p, "address", 0).unwrap_or(address);
+        let (canonical, _) = record_hub(s, target).await?;
+        s.state.record_signing_key(address, &canonical).await
+    }
+}
 
 /// `recordSign(record)` - sign one merge-file post record (a `posts.json`
 /// entry) with the current user's CERT-AWARE auth key, over the canonical
@@ -3198,29 +3243,23 @@ impl WsCommand for RecordSign {
         // A page may name only a hub it may write to. Without
         // `inner_path` the record is context-free, as before; a hub that
         // requires `ctx` refuses such records.
-        if let Some(inner_path) = arg_str(p, "inner_path", 1) {
-            let target = match arg_str(p, "address", 2) {
-                Some(target) => target.to_string(),
-                None => address.clone(),
-            };
-            require_xite_permission(s, &target).await?;
-            let canonical = match s.state.content(&target).await {
-                Some(content) => content
-                    .get("address")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| target.clone()),
-                None => return Err(format!("recordSign: unknown xite {target}")),
-            };
-            let Value::Object(fields) = &mut record else {
-                return Err("recordSign: record must be an object".into());
-            };
-            fields.insert(
-                epix_content::RECORD_CONTEXT_FIELD.to_string(),
-                Value::from(epix_content::record_context_value(&canonical, inner_path)),
-            );
+        let Some(inner_path) = arg_str(p, "inner_path", 1) else {
+            return s.state.sign_record(&address, record).await;
+        };
+        let target = arg_str(p, "address", 2).unwrap_or(&address);
+        let (canonical, root) = record_hub(s, target).await?;
+        let context = epix_content::RecordContext::of(&canonical, inner_path, Some(&root));
+        if context.hybrid_required() && !epix_content::verify::is_valid_relative_path(inner_path) {
+            return Err("recordSign requires a canonical merge file path".into());
         }
-        s.state.sign_record(&address, record).await
+        let Value::Object(fields) = &mut record else {
+            return Err("recordSign: record must be an object".into());
+        };
+        fields.insert(
+            epix_content::RECORD_CONTEXT_FIELD.to_string(),
+            Value::from(context.expected.clone()),
+        );
+        s.state.sign_record_in(&address, record, &canonical, &context).await
     }
 }
 

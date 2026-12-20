@@ -1003,6 +1003,14 @@ struct VerifiedMergeAuthority {
     max_size: Option<u64>,
 }
 
+impl VerifiedMergeAuthority {
+    fn record_context(&self, path: &str) -> epix_content::RecordContext {
+        epix_content::RecordContext::of(
+            &self.canonical, path, self.accepted_contents.get("content.json"),
+        )
+    }
+}
+
 #[derive(Clone)]
 struct VerifiedChildAuthority {
     canonical: String,
@@ -11322,6 +11330,7 @@ impl AppState {
                 "signers_required",
                 "signers_sign",
                 epix_content::signers::POLICY,
+                epix_content::publisher::POLICY,
                 "address_index",
                 "inner_path",
             ] {
@@ -12985,7 +12994,8 @@ impl AppState {
         commit_xite.content = self.xites.read().await.values()
             .filter(|xite| xite.storage.root() == storage.root())
             .filter_map(|xite| xite.content.as_ref())
-            .find(|root| root.get(epix_content::signers::POLICY).is_some())
+            .find(|root| root.get(epix_content::signers::POLICY).is_some()
+                || root.get(epix_content::publisher::POLICY).is_some())
             .cloned();
         let store = self.edx_store().await;
         if store.is_none()
@@ -19853,6 +19863,16 @@ impl AppState {
     pub async fn derive_consumer_seed(&self, domain: &str, key: &str) -> [u8; 32] {
         let seed = self.master_seed().await;
         Self::consumer_seed(&seed, domain, key)
+    }
+
+    pub(crate) async fn application_scope(&self, canonical: &str) -> String {
+        format!("{}:{canonical}", self.user.read().await.master_address)
+    }
+
+    pub(crate) async fn publisher_seed(&self, address: &str) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.derive_consumer_seed(
+            "epix/publisher/ml-dsa-65/v1", address,
+        ).await)
     }
 
     fn consumer_seed(seed: &str, domain: &str, key: &str) -> [u8; 32] {
@@ -27443,8 +27463,17 @@ impl AppState {
             ));
         }
         if inner_path == "content.json" {
-            if let Some(root) = self.content(address).await {
-                Xite::require_single_signer(&root)?;
+            let root = self.content(address).await;
+            if let Some(current) = root.as_ref() {
+                Xite::require_single_signer(current)?;
+            }
+            // A local draft becomes active immediately. It is never a source
+            // of publisher enrollment, rotation or record-key authorization.
+            let draft = serde_json::from_slice::<Value>(bytes).ok();
+            for field in [epix_content::publisher::POLICY, "epix_record_keys"] {
+                if root.as_ref().and_then(|r| r.get(field)) != draft.as_ref().and_then(|r| r.get(field)) {
+                    return Err("Change hybrid credentials through signed operator updates".into());
+                }
             }
         }
         let merge_file = self.is_declared_merge_file(address, inner_path).await;
@@ -27454,6 +27483,10 @@ impl AppState {
                     .map_err(|error| format!("merge file not JSON: {error}"))
             })
             .transpose()?;
+        if let Some(draft) = &incoming {
+            let context = self.record_context(&canonical, inner_path).await;
+            epix_content::record::hybrid::check_local_draft(draft, &context, epix_core::now_ms())?;
+        }
         let mutation = self.prepare_local_store_mutation(
             self.edx_store().await,
             &canonical,
@@ -27464,8 +27497,8 @@ impl AppState {
         // A declared merge file (posts.json) is a signed CRDT: UNION the write
         // with what is already on disk instead of replacing it, so a blank or
         // partial write from a stale page view can never wipe the on-disk set.
-        // Local writes are trusted (the client just signed the records); inbound
-        // peer updates verify each record on their own path. Keep the first
+        // Hybrid hubs also preflight every incoming local proof above.
+        // Peer updates verify each record on their own path. Keep the first
         // pre-edit snapshot until a peer accepts the publish. The publisher
         // derives a compact record delta from it, so the new post can ride in
         // the update push without sending the whole ever-growing merge file.
@@ -27751,12 +27784,24 @@ impl AppState {
         privatekey: &str,
         opts: epix_xite::SignOpts,
     ) -> Result<Vec<u8>, String> {
+        self.sign_xite_with_hybrid(address, privatekey, opts, false).await
+    }
+
+    /// Enroll only on explicit operator request. Later signatures inherit
+    /// the credential pinned by the accepted root, even through an alias.
+    pub async fn sign_xite_with_hybrid(
+        &self,
+        address: &str,
+        privatekey: &str,
+        opts: epix_xite::SignOpts,
+        enroll: bool,
+    ) -> Result<Vec<u8>, String> {
         let state = self.owned_state();
         let address = address.to_string();
         let privatekey = privatekey.to_string();
         tokio::spawn(async move {
             state
-                .sign_xite_with_owned(&address, &privatekey, opts)
+                .sign_xite_with_owned(&address, &privatekey, opts, enroll)
                 .await
         })
         .await
@@ -27768,6 +27813,7 @@ impl AppState {
         address: &str,
         privatekey: &str,
         opts: epix_xite::SignOpts,
+        enroll: bool,
     ) -> Result<Vec<u8>, String> {
         let activation = self.activation_read_fresh().await;
         let (storage, canonical) = {
@@ -27795,6 +27841,14 @@ impl AppState {
             }
             current.content.clone()
         };
+        let pinned = epix_content::publisher::public_key(
+            managed_content.as_ref().unwrap_or(&Value::Null),
+        )?.is_some();
+        // An edited hybrid draft fails signature verification at startup
+        // and therefore has no managed root. Only resume a draft with the
+        // exact credential derived independently from the local master seed.
+        let resume_draft = managed_content.is_none();
+        let publisher_seed = self.publisher_seed(&canonical).await;
         let worker_storage = storage.clone();
         let worker_canonical = canonical.clone();
         let version = self.version.clone();
@@ -27847,8 +27901,17 @@ impl AppState {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
                 let modified = (now_secs() as f64).max(previous_modified + 1.0);
-                view.prepare_sign_opts(&privatekey, modified, opts)
-                    .map_err(|error| error.to_string())
+                let draft_key = epix_content::publisher::public_key(
+                    view.content.as_ref().unwrap_or(&Value::Null),
+                )?;
+                // prepare_hybrid_sign_opts also verifies that an existing
+                // credential belongs to this node before signing anything.
+                if pinned || enroll || (resume_draft && draft_key.is_some()) {
+                    view.prepare_hybrid_sign_opts(&privatekey, &publisher_seed, modified, opts)
+                } else {
+                    view.prepare_sign_opts(&privatekey, modified, opts)
+                }
+                .map_err(|error| error.to_string())
             })();
             (result, manifest_guard, tree)
         })
@@ -28418,8 +28481,9 @@ impl AppState {
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
     async fn record_context(&self, canonical: &str, inner_path: &str) -> epix_content::RecordContext {
-        let root = self.content(canonical).await;
-        epix_content::RecordContext::of(canonical, inner_path, root.as_ref())
+        let xites = self.xites.read().await;
+        let root = self.resolve_xite(&xites, canonical).and_then(|x| x.content.as_ref());
+        epix_content::RecordContext::of(canonical, inner_path, root)
     }
 
     fn verify_merge_copy(
@@ -28533,7 +28597,7 @@ impl AppState {
         transaction: &ManifestTransaction,
     ) -> Result<Option<MergeRecordsResult>, String> {
         let authority = self.verified_merge_authority(address, inner_path).await?;
-        let context = self.record_context(&authority.canonical, inner_path).await;
+        let context = authority.record_context(inner_path);
         if Self::verify_merge_copy(bytes, &authority.signers, &context).is_err() {
             return Ok(None);
         }
@@ -28743,13 +28807,13 @@ impl AppState {
             (e.storage.clone(), canonical_address(e.content.as_ref(), address),
             )
         };
-        let context = self.record_context(&canonical, inner_path).await;
         let authority = match self.verified_merge_authority(address, inner_path).await {
             Ok(authority)
                 if authority.canonical == canonical
                     && authority.storage.root() == storage.root() => authority,
             _ => return MergeFetchOutcome::default(),
         };
+        let context = authority.record_context(inner_path);
         // Try the sender first (it just announced this), then its self-declared
         // addresses. Callers that want a broader sweep (the resync anti-entropy
         // net) pass connectable peers in `sender_peers`.
@@ -29180,13 +29244,21 @@ impl AppState {
             .lock_owned()
             .await;
         let rule_limit = authority.max_size.unwrap_or(max_bytes);
-        read_regular_xite_file_bounded(
+        let bytes = read_regular_xite_file_bounded(
             &authority.storage,
             inner_path,
             max_bytes.min(rule_limit),
-        )
-        .ok()
-        .map(|bytes| (bytes, signers))
+        ).ok()?;
+        let context = authority.record_context(inner_path);
+        let bytes = if context.hybrid_required() {
+            // Feed and EDX readers must apply the same roster as inbound
+            // merges, including after a moderator is retired.
+            let (verified, _) = Self::verify_merge_copy(&bytes, &signers, &context).ok()?;
+            Self::encode_merge_with_limit(inner_path, &verified, Some(max_bytes.min(rule_limit))).ok()?
+        } else {
+            bytes
+        };
+        Some((bytes, signers))
     }
 
     /// The merge files one content.json unit declares that belong to `desc`, as
@@ -29877,7 +29949,33 @@ impl AppState {
     /// record payload (`record` minus `sign`). Returns the record with `sign`
     /// embedded. Backs the `recordSign` WS command so record canonicalization
     /// only ever runs in Rust - no JS/Rust byte-parity surface for signing.
-    pub async fn sign_record(&self, address: &str, mut record: Value) -> Result<Value, String> {
+    pub async fn sign_record(&self, address: &str, record: Value) -> Result<Value, String> {
+        let context = self.record_context(address, "").await;
+        if context.hybrid_required() {
+            return Err("This hub requires a merge file path for recordSign".into());
+        }
+        self.sign_record_in(address, record, address, &context).await
+    }
+
+    async fn record_seed(&self, hub: &str, signer: &str) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.derive_consumer_seed(
+            "epix/record/ml-dsa-65/v1", &format!("{hub}/{signer}"),
+        ).await)
+    }
+
+    pub(crate) async fn record_signing_key(&self, address: &str, hub: &str) -> Result<Value, String> {
+        let key = self.user.read().await.auth_privatekey(address)?;
+        let signer = epix_crypt::privatekey_to_address(&key)?;
+        let seed = self.record_seed(hub, &signer).await;
+        let mut credential = epix_content::record::hybrid::enrollment(&signer, &seed)?;
+        credential["hub"] = json!(hub);
+        Ok(credential)
+    }
+
+    pub(crate) async fn sign_record_in(
+        &self, address: &str, mut record: Value, hub: &str,
+        context: &epix_content::RecordContext,
+    ) -> Result<Value, String> {
         if !record.is_object() {
             return Err("record must be a JSON object".into());
         }
@@ -29910,6 +30008,11 @@ impl AppState {
                 };
                 obj.insert("post_id".into(), Value::from(pid));
             }
+        }
+        if context.hybrid_required() {
+            let seed = self.record_seed(hub, &author).await;
+            epix_content::record::hybrid::sign(&mut record, &key, &seed, context)?;
+            return Ok(record);
         }
         let payload = epix_content::record_signed_data(&record);
         let sig = epix_crypt::sign(&payload, &key).map_err(|e| e.to_string())?;
@@ -30292,10 +30395,20 @@ impl AppState {
             storage: Some(&storage),
             staged: None,
         };
+        let publisher_seed = if live_contents.get("content.json").is_some_and(|root| {
+            epix_content::publisher::requires_owner(root, content_inner_path)
+        }) {
+            Some(self.publisher_seed(&canonical).await)
+        } else {
+            None
+        };
         let prepared = xite
             .prepare_child_sign_with_staged_files(
                 content_inner_path,
-                &key,
+                epix_xite::xite::ChildSigner {
+                    private_key: &key,
+                    publisher_seed: publisher_seed.as_deref(),
+                },
                 modified,
                 &extend,
                 &context,
@@ -30722,6 +30835,7 @@ impl AppState {
                 let active = xite.content.as_ref();
                 let protected = [active, stored.as_ref()].into_iter().flatten().any(|root| {
                     root.get(epix_content::signers::POLICY).is_some()
+                        || root.get(epix_content::publisher::POLICY).is_some()
                         || epix_content::signers::required(root) != Ok(1)
                 });
                 if protected {

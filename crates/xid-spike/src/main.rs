@@ -57,7 +57,7 @@ fn main() {
     let rpc = args.next().unwrap_or_else(|| DEFAULT_RPC.to_string());
     let rpc = rpc.trim_end_matches('/');
 
-    let client = reqwest::blocking::Client::builder()
+    let client = epix_tls::blocking_client()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap();

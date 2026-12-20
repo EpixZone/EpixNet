@@ -137,6 +137,16 @@ pub(crate) fn setup_json(row: &IdentityRow, hold: Option<&str>) -> Value {
     })
 }
 
+fn published_fingerprint(row: &IdentityRow) -> Option<String> {
+    let bundle: Value = serde_json::from_str(row.bundle_json.as_deref()?).ok()?;
+    if bundle["auth"] != row.auth_address || bundle["xid"] != row.xid
+        || !epix_pairwise_engine::bundle::verify_bundle(&bundle)
+    {
+        return None;
+    }
+    epix_crypt::hybrid::fingerprint(bundle["dsa_pk"].as_str()?)
+}
+
 /// The Config page column for one identity: summary, detail, and the actions
 /// (WS commands run as the node) that make sense in its state.
 pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
@@ -157,6 +167,11 @@ pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
         STATE_FAILED => row.setup.error.clone().unwrap_or_else(|| "setup failed".to_string()),
         STATE_OFF => "channels are off for this identity".to_string(),
         _ => "keys derived; publish pending".to_string(),
+    };
+    let fingerprint = (state == STATE_PUBLISHED).then(|| published_fingerprint(row)).flatten();
+    let detail = match &fingerprint {
+        Some(hex) => format!("{detail}. ML-DSA-65 fingerprint {hex}"),
+        None => detail,
     };
     let mut actions = Vec::new();
     if matches!(state, STATE_FAILED | STATE_PENDING | STATE_KEYS) {
@@ -190,6 +205,7 @@ pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
         "state": state,
         "summary": format!("channels: {state}"),
         "detail": detail,
+        "signing_fingerprint": fingerprint,
         "actions": actions,
     })
 }
@@ -954,6 +970,21 @@ mod tests {
         assert!(note.contains(&address) && note.contains("pow_bits"));
         state.remove_permission(&address, PRIVATE_CHANNELS).await;
         assert!(refused_channel_notes(&state).await.is_none());
+    }
+
+    #[test]
+    fn only_matching_published_bundles_display_a_fingerprint() {
+        let mut local = row(STATE_PUBLISHED, true);
+        let mut bundle = crate::channel::test_support::signed_bundle([6; 32], &local.xid);
+        local.auth_address = bundle["auth"].as_str().unwrap().to_owned();
+        local.bundle_json = Some(bundle.to_string());
+        let pin = epix_crypt::hybrid::fingerprint(bundle["dsa_pk"].as_str().unwrap()).unwrap();
+        let status = status_value(&local, None);
+        assert_eq!(status["signing_fingerprint"], pin);
+        assert!(status["detail"].as_str().unwrap().contains(&pin));
+        bundle["dsa_sig"] = Value::Null;
+        local.bundle_json = Some(bundle.to_string());
+        assert!(status_value(&local, None)["signing_fingerprint"].is_null());
     }
 
     #[test]

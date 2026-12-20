@@ -206,19 +206,6 @@ fn parse_openssh_ed25519_expanded(blob: &[u8]) -> Option<OnionKey> {
     Some(OnionKey { expanded, public })
 }
 
-/// Install the process-wide rustls crypto provider (`ring`) once. rustls 0.23
-/// refuses to pick a default when more than one provider is compiled in (both
-/// `ring` and `aws-lc-rs` end up in the tree via arti's deps), so arti's TLS
-/// would panic on first use without this. Idempotent and safe to call from
-/// every bootstrap; a lost race just means the other thread installed it.
-fn install_crypto_provider() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 /// Fraction of the judged guard population that must be disabled before the
 /// sample counts as poisoned (see [`clear_poisoned_guard_state`]).
 ///
@@ -392,7 +379,7 @@ impl Tor {
         // `opts` is only read under the `bridges` feature.
         #[cfg(not(feature = "bridges"))]
         let _ = opts;
-        install_crypto_provider();
+        epix_tls::install_provider();
         // Arti's directory cache is a SQLite database with the default journal,
         // which a network share can fail to recreate after a commit.
         if let Err(error) = epix_db::install_share_journal_policy() {
@@ -1087,7 +1074,7 @@ mod tests {
     /// bootstrapping the directory". See vendor/arti/EPIXNET_PATCH.md.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_dropped_before_its_first_directory_frees_the_cache_lock() {
-        install_crypto_provider();
+        epix_tls::install_provider();
         let dir = tempfile::tempdir().unwrap();
         // The only directory cache listens on a closed local port, so every
         // download fails and no traffic leaves the machine. A request in

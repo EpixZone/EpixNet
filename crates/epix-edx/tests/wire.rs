@@ -1,5 +1,5 @@
 //! Stage 2 gate: two nodes over the sim transport run the full EDX
-//! stack — Noise-optional handshake, Hello gate + channel binding,
+//! stack — in-memory streams, Hello gate + channel binding,
 //! verified range streaming, GetMany, bitfields, and Cancel.
 
 use std::sync::Arc;

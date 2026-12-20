@@ -2,7 +2,9 @@ use super::{ctx_for, store_in, Fixture, TEST_KEY};
 use crate::choke::Reach;
 use crate::conn::Conn;
 use crate::msg::{Hello, HelloAck, Req, Resp, NET_ID};
-use crate::server::{client_hello, serve, ServeCtx, SignedProvider, UpdateSource};
+use crate::server::{
+    binding_sig, check_identity, client_hello, serve, ServeCtx, SignedProvider, UpdateSource,
+};
 use epix_blob::ObjId;
 use std::sync::{Arc, Mutex};
 
@@ -175,4 +177,31 @@ async fn session_handles_are_excluded_from_hello_and_pex_wire_messages() {
         .is_empty());
     task.await.unwrap();
     client.shutdown();
+}
+
+#[test]
+fn hybrid_hello_binds_features_and_both_reciprocity_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = store_in(&directory);
+    let identity = |seed: u8| {
+        let ctx = ServeCtx::new(store.clone(), Arc::new(Interests::default()), TEST_KEY.into())
+            .with_binding_seed([seed; 32])
+            .with_version("release".into());
+        let role = crate::noise::Role::Initiator;
+        let key = epix_crypt::private_to_compressed_pubkey(TEST_KEY).unwrap();
+        let hash = Some(&[7; 32]);
+        let proof = binding_sig(&ctx, hash, role).unwrap();
+        let check = |caps, version: &str| {
+            check_identity(NET_ID, &key, &proof, caps, version.into(), hash, role)
+        };
+        assert!(check(ctx.caps ^ 1, "release").is_err());
+        assert!(check(ctx.caps, "other").is_err());
+        check(ctx.caps, "release").unwrap()
+    };
+    let first = identity(2);
+    let restored = identity(2);
+    let replaced = identity(3);
+    assert_eq!(first.node_pk, restored.node_pk);
+    assert_eq!(first.address, replaced.address);
+    assert_ne!(first.node_pk, replaced.node_pk);
 }

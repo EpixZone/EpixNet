@@ -1022,6 +1022,35 @@ async fn set_limits_clamps_to_the_host_ceiling_and_advances_the_limits_generatio
 }
 
 #[tokio::test]
+async fn a_verified_hybrid_publisher_outlives_the_active_root_and_grant() {
+    let f = Fixture::without_scheduler(Options::default()).await;
+    let storage = XiteStorage::new(f.served_root());
+    let mut enrolled = f.xite.content.clone();
+    enrolled["inner_path"] = json!("content.json");
+    epix_content::publisher::sign(&mut enrolled, &f.xite.key, &[7; 32]).unwrap();
+    storage.write("content.json", epix_content::dumps_content(&enrolled).as_bytes()).unwrap();
+    f.state.update_content(&f.address, Some(enrolled)).await;
+    let params = f.enable_params().await;
+    f.chrome("evxGrant", params.clone()).await.unwrap();
+    let digest = epix_crypt::hybrid::fingerprint(&epix_crypt::hybrid::public_key(&[7; 32])).unwrap();
+    f.service.durable().check_xite_publisher(&f.address, Some(&digest)).unwrap();
+    f.service.durable().revoke_xite(&f.address).unwrap();
+
+    // Simulate re-downloading a valid but different root under the same
+    // classical address. Even matching in-memory and disk copies cannot
+    // replace the pin in the private EVX database.
+    let mut replaced = f.xite.content.clone();
+    replaced["inner_path"] = json!("content.json");
+    epix_content::publisher::sign(&mut replaced, &f.xite.key, &[8; 32]).unwrap();
+    for root in [replaced, f.xite.content.clone()] {
+        storage.write("content.json", epix_content::dumps_content(&root).as_bytes()).unwrap();
+        f.state.update_content(&f.address, Some(root)).await;
+        let denied = f.chrome("evxGrant", params.clone()).await.unwrap_err();
+        assert!(denied.contains("pinned ML-DSA-65 key"), "{denied}");
+    }
+}
+
+#[tokio::test]
 async fn an_unsigned_declaration_is_inspectable_but_cannot_be_granted() {
     let f = Fixture::new(Options { signed: false, ..Options::default() }).await;
     let inspect = f.call(&f.page(), "evxInspect", json!({}), 1).await.unwrap();

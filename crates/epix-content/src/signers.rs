@@ -151,6 +151,10 @@ pub fn verifies_publisher(owner: &str, root: &Value, active: Option<&Value>) -> 
         return false;
     };
     if root["address"] != owner
+        || (root.get(crate::publisher::POLICY).is_some() && root["inner_path"] != "content.json")
+        || active.is_some_and(|current| {
+            current != root && [current, root].iter().any(|r| r.get(crate::publisher::POLICY).is_some())
+        })
         || (root.get(POLICY).is_some() && validate_policy(owner, root).is_err())
     {
         return false;
@@ -172,6 +176,7 @@ pub fn verifies_publisher(owner: &str, root: &Value, active: Option<&Value>) -> 
 /// Compare to the last accepted policy at staging and again at commit time.
 /// The owner signature on the revision lets peers skip intermediate roots.
 pub fn check_transition(owner: &str, old: &Value, new: &Value) -> Result<(), String> {
+    crate::publisher::check_transition(old, new)?;
     if old.get(POLICY).is_none() {
         return Ok(());
     }

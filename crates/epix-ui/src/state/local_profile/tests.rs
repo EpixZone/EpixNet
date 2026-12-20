@@ -30,10 +30,10 @@ fn keys_are_stable_domain_separated_and_xite_scoped() {
     assert_eq!(first.public, restored.public);
     assert_ne!(first.author, other.author);
     assert_ne!(first.public, other.public);
-    assert_ne!(
-        first.author,
-        epix_crypt::pubkey_to_address(&hex::decode(&first.public).unwrap()).unwrap()
-    );
+    assert!(epix_crypt::sealed::valid_public_key(&first.public));
+    assert_ne!(first.dsa_key, first.public);
+    assert_eq!(first.dsa_key, restored.dsa_key);
+    assert_ne!(first.dsa_key, other.dsa_key);
     assert_ne!(first.author, key(2, &a).author);
 }
 
@@ -112,7 +112,7 @@ fn private_envelope_tamper_and_bounded_decryption_fail_closed() {
         alice.open(&envelope, &mut 0).unwrap_err(),
         "Private read budget exhausted"
     );
-    for field in ["id", "author", "sent_at", "boxes"] {
+    for field in ["id", "author", "sent_at", "boxes", "body", "dsa_key"] {
         let mut bad = envelope.clone();
         bad[field] = Value::Null;
         assert!(alice.open(&bad, &mut 8).is_err(), "{field}");
@@ -148,15 +148,19 @@ fn hostile_private_box_does_not_break_the_reader() {
         record["sign"] = json!(epix_crypt::sign(&payload, &sign_key).unwrap());
         record
     };
-    let profile = signed(json!({"protocol": protocol::PROTOCOL, "kind": "profile", "xite": a,
+    let profile = signed(
+        json!({"protocol": protocol::LEGACY, "kind": "profile", "xite": a,
         "author": author, "encryption_key": encryption_key, "display_name": "Mallory",
-        "created_at": 1, "xid": null}));
+        "created_at": 1, "xid": null}),
+    );
     protocol::verify_profile(&profile, &a).unwrap();
     let mut hostile = vec![0u8; 128];
     hostile[16..20].copy_from_slice(&[0x02, 0xCA, 0xFF, 0xFF]);
-    let envelope = signed(json!({"protocol": protocol::PROTOCOL, "kind": "private", "xite": a,
+    let envelope = signed(
+        json!({"protocol": protocol::LEGACY, "kind": "private", "xite": a,
         "author": author, "id": "ab".repeat(32), "sent_at": 1,
-        "boxes": [base64::engine::general_purpose::STANDARD.encode(&hostile)]}));
+        "boxes": [base64::engine::general_purpose::STANDARD.encode(&hostile)]}),
+    );
     protocol::verify_envelope(&envelope, &a).unwrap();
     let mut mallory_doc = Document::default();
     mallory_doc.append(profile).unwrap();
@@ -166,7 +170,10 @@ fn hostile_private_box_does_not_break_the_reader() {
         View::build(
             &alice,
             Documents {
-                docs: vec![(author.clone(), mallory_doc), (alice.author.clone(), alice_doc)],
+                docs: vec![
+                    (author.clone(), mallory_doc),
+                    (alice.author.clone(), alice_doc),
+                ],
                 truncated: false,
                 rejected: 0,
             },
@@ -622,20 +629,39 @@ async fn native_identity_and_group_survive_reopen_with_same_users_backup() {
     assert_eq!(list["groups"][0]["title"], "Restored");
 }
 
+fn linked_identity(index: u8) -> epix_user::Identity {
+    let auth_key = hex::encode([index; 32]);
+    epix_user::Identity {
+        auth_address: epix_crypt::privatekey_to_address(&auth_key).unwrap(),
+        auth_privatekey: auth_key,
+        name: "alice".into(),
+        tld: "epix".into(),
+        cert_sign: String::new(),
+        linked_at: None,
+        hd_index: None,
+    }
+}
+
 #[test]
 fn maximum_group_can_read_a_full_length_message() {
     let address = xite();
     let alice = key(1, &address);
-    let own = alice.profile(&"a".repeat(80), None).unwrap();
+    let member = |keys: &Keys, index: u8| {
+        let profile = keys.profile(&"a".repeat(80), None).unwrap();
+        keys.link(&profile, &linked_identity(index)).unwrap()
+    };
+    let own = member(&alice, 90);
     let peers: Vec<_> = (2..=8).map(|n| key(n, &address)).collect();
     let profiles: Vec<_> = peers
         .iter()
-        .map(|keys| keys.profile(&"b".repeat(80), None).unwrap())
+        .enumerate()
+        .map(|(index, keys)| member(keys, 91 + index as u8))
         .collect();
     let group = alice.group(&"g".repeat(120), &profiles, &own).unwrap();
     let envelope = alice
         .seal(&group, "message", &"x".repeat(protocol::MAX_TEXT))
         .unwrap();
+    assert!(serde_json::to_vec(&envelope).unwrap().len() <= protocol::MAX_RECORD);
     for member in peers.iter().chain(std::iter::once(&alice)) {
         assert_eq!(
             member.open(&envelope, &mut 8).unwrap()["text"]
@@ -652,16 +678,7 @@ fn optional_xid_proof_cannot_be_transplanted_to_another_profile() {
     let address = xite();
     let alice = key(1, &address);
     let bob = key(2, &address);
-    let auth_key = hex::encode([90; 32]);
-    let identity = epix_user::Identity {
-        auth_address: epix_crypt::privatekey_to_address(&auth_key).unwrap(),
-        auth_privatekey: auth_key,
-        name: "alice".into(),
-        tld: "epix".into(),
-        cert_sign: String::new(),
-        linked_at: None,
-        hd_index: None,
-    };
+    let identity = linked_identity(90);
     let profile = alice.profile("Alice", None).unwrap();
     let linked = alice.link(&profile, &identity).unwrap();
     protocol::verify_profile(&linked, &address).unwrap();
@@ -678,6 +695,8 @@ fn signed_off_curve_encryption_key_is_rejected() {
     let address = xite();
     let keys = key(1, &address);
     let mut profile = keys.profile("Alice", None).unwrap();
+    profile["protocol"] = json!(protocol::LEGACY);
+    profile.as_object_mut().unwrap().remove("dsa_key");
     profile["encryption_key"] = json!(format!("02{}", "ff".repeat(32)));
     let signing = epix_crypt::private_to_wif(&AppState::consumer_seed(
         &hex::encode([1; 32]),
@@ -965,4 +984,97 @@ async fn verified_registration_alias_uses_the_same_local_profile() {
         .unwrap();
     assert_eq!(canonical["profile"]["author"], created["record"]["author"]);
     assert_eq!(canonical["profile"]["signed_profile"]["xite"], f.address);
+}
+
+#[test]
+fn profile_signatures_are_both_required_and_document_history_is_bound() {
+    let address = xite();
+    let keys = key(1, &address);
+    let profile = keys.profile("Alice", None).unwrap();
+    let newer = keys.profile("Renamed", Some(&profile)).unwrap();
+    assert_eq!(profile["protocol"], protocol::PROTOCOL);
+    for field in ["secp256k1", "ml_dsa_65"] {
+        let mut mixed = profile.clone();
+        mixed["sign"][field] = newer["sign"][field].clone();
+        assert!(protocol::verify_profile(&mixed, &address).is_err());
+        mixed["sign"].as_object_mut().unwrap().remove(field);
+        assert!(protocol::verify_profile(&mixed, &address).is_err());
+    }
+    let mut doc = Document::default();
+    doc.commit_record(&keys, profile.clone()).unwrap();
+    let signed = serde_json::to_value(&doc).unwrap();
+    Document::parse(signed.clone()).unwrap();
+    for field in ["sign", "format", "profile", "revision", "private_messages"] {
+        let mut changed = signed.clone();
+        changed[field] = match field {
+            "sign" => Value::Null,
+            "format" => json!(protocol::LEGACY),
+            "profile" => newer.clone(),
+            "revision" => json!(999),
+            _ => json!([{}]),
+        };
+        assert!(Document::parse(changed).is_err(), "{field}");
+    }
+}
+
+// Reproduce the v1 writer independently. Upgrading the document must keep
+// these bytes readable while disallowing new sends to its old group.
+#[test]
+fn version_one_private_history_survives_a_write_but_never_selects_ecies_for_new_sends() {
+    let address = xite();
+    let keys = key(1, &address);
+    let master = hex::encode([1u8; 32]);
+    let derive =
+        |role| epix_crypt::private_to_wif(&AppState::consumer_seed(&master, role, &address));
+    let signer = derive("epix/local-profile/sign/v1");
+    let public =
+        epix_crypt::private_to_compressed_pubkey(&derive("epix/local-profile/encrypt/v1")).unwrap();
+    let old = |mut value: Value| {
+        value["protocol"] = json!(protocol::LEGACY);
+        value["xite"] = json!(address);
+        value["author"] = json!(keys.author);
+        let payload = format!(
+            "epix/local-profile/record/v1\0{}",
+            epix_content::record_signed_data(&value)
+        );
+        value["sign"] = json!(epix_crypt::sign(&payload, &signer).unwrap());
+        value
+    };
+    let profile = old(
+        json!({"kind":"profile","display_name":"Alice","created_at":123,
+        "encryption_key":hex::encode(&public),"xid":null}),
+    );
+    let group = old(
+        json!({"kind":"group","title":"Old group","nonce":"ff".repeat(32),"members":[profile]}),
+    );
+    let msg = old(
+        json!({"kind":"message","id":"aa".repeat(32),"sent_at":456,"text":"stored",
+        "group":group,"group_id":protocol::group_id(&group)}),
+    );
+    let (blob, _) =
+        epix_crypt::ecies::ecies_encrypt(&serde_json::to_vec(&msg).unwrap(), &public).unwrap();
+    let envelope = old(json!({"kind":"private","id":msg["id"],"sent_at":456,
+        "boxes":[base64::engine::general_purpose::STANDARD.encode(blob)]}));
+    let mut doc = Document::parse(
+        json!({"format":protocol::LEGACY,"revision":4,"profile":profile,
+        "public_messages":[],"private_messages":[envelope]}),
+    )
+    .unwrap();
+    assert_eq!(keys.open(&envelope, &mut 1).unwrap(), msg);
+    assert!(keys.seal(&group, "message", "refuse").is_err());
+    let upgraded = keys.upgrade(&profile).unwrap();
+    assert_eq!(upgraded["author"], profile["author"]);
+    assert_eq!(upgraded["created_at"], profile["created_at"]);
+    assert!(keys.group("Mixed", &[profile], &upgraded).is_err());
+    let post = keys
+        .public_post(&upgraded, "lobby", "after upgrade")
+        .unwrap();
+    doc.commit_record(&keys, post).unwrap();
+    let restored = Document::parse(serde_json::to_value(doc).unwrap()).unwrap();
+    assert_eq!(restored.revision, 5);
+    assert_eq!(restored.profile.unwrap(), upgraded);
+    assert_eq!(
+        keys.open(&restored.private_messages[0], &mut 1).unwrap(),
+        msg
+    );
 }

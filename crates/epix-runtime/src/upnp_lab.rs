@@ -123,7 +123,7 @@ fn verdict_json(verdict: &PortCheck) -> Value {
 async fn isolated_router_reachability() {
     let case = isolated_case();
     let echo = echo_service().await;
-    let client = reqwest::Client::builder()
+    let client = epix_tls::http_client()
         .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()

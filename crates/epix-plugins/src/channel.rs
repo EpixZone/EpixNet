@@ -2946,10 +2946,20 @@ impl WsCommand for ChannelKeyLookup {
                 .active
                 .get(&dir)
                 .map_or(0, Vec::len);
-            out.insert(
-                dir,
-                json!({ "has_bundle": !revoked && devices > 0, "revoked": revoked, "devices": devices }),
-            );
+            let mut info = json!({
+                "has_bundle": !revoked && devices > 0, "revoked": revoked, "devices": devices
+            });
+            if s.trusted {
+                let mut pins = serde_json::Map::new();
+                for bundle in published.active.get(&dir).into_iter().flatten() {
+                    if let (Some(auth), Some(keys)) = (bundle["auth"].as_str(), ms.engine.bundle_info(bundle)) {
+                        pins.insert(auth.to_string(), Value::String(hex::encode(keys.signing_key_hash)));
+                    }
+                }
+                info["signing_fingerprints"] = Value::Object(pins);
+                info["unconfirmed_device"] = Value::Bool(published.untrusted.contains(&dir));
+            }
+            out.insert(dir, info);
         }
         Ok(Value::Object(out))
     }

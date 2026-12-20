@@ -928,10 +928,14 @@ pub(crate) fn build(input: ExportInput, cancelled: Arc<AtomicBool>) -> Result<Fi
                     root.read_metadata(&entry.path, rule.max_size.min(MAX_METADATA), &cancelled)?;
                 let container = parse_metadata(&raw)?;
                 let records = merged_records(&container)?;
+                let manifest = input.manifests.iter().find(|(path, _)| path == "content.json")
+                    .map(|(_, root)| root).ok_or_else(|| unavailable("missing Xite root"))?;
+                let canonical = manifest["address"].as_str().unwrap_or_default();
+                let context = epix_content::RecordContext::of(canonical, &entry.path, Some(manifest));
                 let now = epix_core::now_ms();
                 for record in records {
                     check_cancelled(&cancelled).map_err(unavailable)?;
-                    epix_content::verify_record(record, &rule.signers, now).map_err(|error| {
+                    epix_content::verify_record_in(record, &rule.signers, now, &context).map_err(|error| {
                         unavailable(format!("invalid merged record: {error:?}"))
                     })?;
                 }

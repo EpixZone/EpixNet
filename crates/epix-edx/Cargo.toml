@@ -2,7 +2,7 @@
 name = "epix-edx"
 version = "0.1.0"
 edition = "2021"
-description = "EDX wire protocol: postcard framing over multiplexed PeerStreams, Noise-XX-first clearnet encryption with node-key channel binding, the EDX message set, and the deadline/rarest-first swarm scheduler with reciprocity choking."
+description = "EDX wire protocol: postcard framing over multiplexed PeerStreams, hybrid Noise encryption with node-key channel binding, the EDX message set, and the deadline/rarest-first swarm scheduler with reciprocity choking."
 
 [dependencies]
 epix-core = { path = "../epix-core" }
@@ -18,7 +18,9 @@ serde = { version = "1", features = ["derive"] }
 # when snow's own primitives needed curve25519-dalek 4, which RUSTSEC-2026-0620
 # covers. snow 0.10.1 and later use 5.1; the module is kept on purpose, see
 # its header.
-snow = { version = "=0.10.3", default-features = false, features = ["std"] }
+snow = { version = "=0.10.3", default-features = false, features = ["std", "hfs"] }
+ml-kem = { version = "=0.3.2", features = ["zeroize", "getrandom"] }
+zeroize = "1"
 blake2 = { version = "0.10", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 getrandom = "0.3"

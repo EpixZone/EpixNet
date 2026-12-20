@@ -18,7 +18,7 @@ use epix_core::PeerAddr;
 use serde::{Deserialize, Serialize};
 
 /// Network identifier — connections to another net are refused.
-pub const NET_ID: &str = "epixnet-edx-1";
+pub const NET_ID: &str = "epixnet-edx-2";
 
 /// Capability bitflags in `Hello::caps`.
 pub mod caps {
@@ -68,9 +68,7 @@ pub struct Hello {
     /// Compressed secp256k1 node public key (33 bytes; the node identity
     /// shares the chain/xite keyspace).
     pub node_pk: Vec<u8>,
-    /// On Noise links: signature by `node_pk` over the channel-binding
-    /// transcript (proof of possession — see `noise.rs`). Empty on
-    /// overlay links, whose transport already authenticates the endpoint.
+    /// Hybrid proof over the channel binding on direct and overlay links.
     pub binding_sig: Vec<u8>,
     /// Capability bitflags (`caps::*`).
     pub caps: u32,
@@ -474,7 +472,7 @@ mod tests {
             // Encrypted-shard volunteer role.
             (Req::HasShards { addrs: vec![] }, 14),
             (Req::EvxPing { xite: String::new(), nonce: [0; 32] }, 15),
-            (Req::EvxConnect(crate::evx::Packet::Open { target: String::new(), hello: [0; 32] }), 16),
+            (Req::EvxConnect(crate::evx::Packet::Open { target: String::new(), hello: vec![0; 1600] }), 16),
         ];
         for (req, disc) in reqs {
             let bytes =

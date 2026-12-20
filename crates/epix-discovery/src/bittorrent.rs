@@ -96,7 +96,7 @@ async fn announce_community_with_policy(
             sock.connect(target).await.map_err(|e| e.to_string())?;
             udp_announce(sock, address, port).await?
         } else {
-            let client = reqwest::Client::builder()
+            let client = epix_tls::http_client()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .resolve(host, target)
@@ -128,7 +128,7 @@ pub async fn announce_bittorrent_http(
     my_port: u16,
 ) -> Result<Vec<PeerAddr>, String> {
     direct_route_allowed()?;
-    let client = reqwest::Client::builder()
+    let client = epix_tls::http_client()
         .timeout(HTTP_ANNOUNCE_TIMEOUT)
         .build()
         .map_err(|e| format!("http client: {e}"))?;

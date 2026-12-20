@@ -16,6 +16,8 @@ const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct Document {
     pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign: Option<String>,
     pub revision: u64,
     pub profile: Option<Value>,
     pub public_messages: Vec<Value>,
@@ -25,6 +27,7 @@ impl Default for Document {
     fn default() -> Self {
         Self {
             format: protocol::PROTOCOL.into(),
+            sign: None,
             revision: 0,
             profile: None,
             public_messages: Vec::new(),
@@ -33,17 +36,71 @@ impl Default for Document {
     }
 }
 impl Document {
-    fn parse(value: Value) -> Result<Self, String> {
+    pub(super) fn parse(value: Value) -> Result<Self, String> {
         let doc: Self =
             serde_json::from_value(value).map_err(|_| "Invalid local profile document")?;
-        if doc.format != protocol::PROTOCOL
-            || doc.public_messages.len() > 128
-            || doc.private_messages.len() > 32
-        {
+        if doc.public_messages.len() > 128 || doc.private_messages.len() > 32 {
             return Err("Local profile document exceeds limits".into());
+        }
+        let profile = doc.profile.as_ref().ok_or("Missing local profile")?;
+        if profile["protocol"] != doc.format {
+            return Err("Invalid local profile version".into());
+        }
+        let mut records = doc.public_messages.iter().chain(&doc.private_messages);
+        match doc.format.as_str() {
+            protocol::PROTOCOL => {
+                // The signed document binds the revision and any retained v1
+                // history. A classical manifest alone cannot append new records.
+                let signature = doc.sign.as_deref().ok_or("Missing document signature")?;
+                let key = protocol::string(profile, "dsa_key")?;
+                if !epix_crypt::hybrid::verify_detached(
+                    key,
+                    protocol::DOCUMENT_DOMAIN,
+                    doc.payload()?.as_bytes(),
+                    signature,
+                ) {
+                    return Err("Invalid profile document signature".into());
+                }
+                if records.any(|item| protocol::is_v2(item) && item["dsa_key"] != key) {
+                    return Err("Profile document key mismatch".into());
+                }
+            }
+            protocol::LEGACY
+                if doc.sign.is_none() && records.all(|r| r["protocol"] == protocol::LEGACY) => {}
+            _ => return Err("Invalid local profile version".into()),
         }
         Ok(doc)
     }
+
+    fn payload(&self) -> Result<String, String> {
+        let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        Ok(epix_content::record_signed_data(&value))
+    }
+
+    pub(super) fn commit_record(&mut self, keys: &Keys, record: Value) -> Result<(), String> {
+        if !protocol::is_v2(&record)
+            || record["dsa_key"] != keys.dsa_key
+            || record["author"] != keys.author
+        {
+            return Err("Local profile signing key mismatch".into());
+        }
+        if let Some(current) = &self.profile {
+            keys.check_own(current)?;
+        }
+        if record["kind"] != "profile" && self.format == protocol::LEGACY {
+            self.profile =
+                Some(keys.upgrade(self.profile.as_ref().ok_or("Missing local profile")?)?);
+        }
+        self.format = protocol::PROTOCOL.to_owned();
+        self.sign = None;
+        self.append(record)?;
+        self.sign = Some(keys.document_signature(self.payload()?.as_bytes())?);
+        if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() as u64 > MAX_DOCUMENT {
+            return Err("Signed profile exceeds document limit".into());
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, record: Value) -> Result<(), String> {
         match record["kind"].as_str() {
             Some("profile") => self.profile = Some(record),
@@ -61,7 +118,10 @@ impl Document {
         while self.private_messages.len() > 32 {
             self.private_messages.remove(0);
         }
-        while serde_json::to_vec(self).map_err(|e| e.to_string())?.len() as u64 > MAX_DOCUMENT {
+        // Reserve the base64 ML-DSA-65 signature (4,412 bytes) and JSON
+        // field while selecting history, then sign the final document once.
+        let limit = MAX_DOCUMENT - 4_412 - br#","sign":"""#.len() as u64;
+        while serde_json::to_vec(self).map_err(|e| e.to_string())?.len() as u64 > limit {
             let public_time = self
                 .public_messages
                 .first()
@@ -174,7 +234,7 @@ fn profile_author(path: &str) -> Option<&str> {
 impl AppState {
     /// Validate the current accepted root before deriving any local identity.
     /// The scope was captured at registration, not read from an editable draft.
-    pub(super) async fn local_profile_canonical(&self, address: &str) -> Result<String, String> {
+    pub(crate) async fn local_profile_canonical(&self, address: &str) -> Result<String, String> {
         let _activation = self.activation_read_fresh().await;
         let (storage, canonical, root) = {
             let xites = self.xites.read().await;
@@ -334,7 +394,7 @@ impl AppState {
         if doc.revision != expected {
             return Err("Profile changed; reload before sending".into());
         }
-        doc.append(record)?;
+        doc.commit_record(keys, record)?;
         let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
         let previous = existing
             .and_then(|u| u.content["modified"].as_f64())

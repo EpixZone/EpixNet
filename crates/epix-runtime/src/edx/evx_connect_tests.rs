@@ -95,9 +95,9 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
     let (dial, open) = Dial::start(&to).unwrap();
     let proof = fetcher.evx_exchange(peer.clone(), open).await.unwrap();
     let (reply, packet) = dial
-        .verify(&proof)
+        .verify(&proof, None)
         .unwrap()
-        .request(&from, &caller_key, b"abc")
+        .request(&from, &caller_key, &[77; 32], b"abc")
         .unwrap();
     let (a, b) = tokio::join!(
         fetcher.evx_exchange(peer.clone(), packet.clone()),
@@ -110,9 +110,9 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
     let (dial, open) = Dial::start(&to).unwrap();
     let proof = fetcher.evx_exchange(peer.clone(), open).await.unwrap();
     let (_, packet) = dial
-        .verify(&proof)
+        .verify(&proof, None)
         .unwrap()
-        .request(&from, &caller_key, b"late")
+        .request(&from, &caller_key, &[77; 32], b"late")
         .unwrap();
     live.store(false, Ordering::SeqCst);
     assert!(fetcher.evx_exchange(peer, packet).await.is_none());

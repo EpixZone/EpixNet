@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256, Sha512};
 use sha3::Keccak256;
 
 pub mod ecies;
+pub mod hybrid;
+pub mod sealed;
 
 type HmacSha512 = Hmac<Sha512>;
 

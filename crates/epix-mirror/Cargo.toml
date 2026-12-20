@@ -5,6 +5,7 @@ edition = "2021"
 description = "Verified signed-xite package snapshots for standard package managers"
 
 [dependencies]
+epix-tls = { path = "../epix-tls", features = ["blocking"] }
 anyhow = "1"
 epix-crypt = { path = "../epix-crypt" }
 epix-fs = { path = "../epix-fs" }

@@ -25,6 +25,9 @@ pub fn is_action(name: &str) -> bool {
             | "siteDelete"
             | "siteDownload"
             | "siteSignMessage"
+            | "siteSignHybridMessage"
+            | "cryptHybridSign"
+            | "cryptHybridVerify"
             | "dbRebuild"
             | "dbQuery"
             | "importBundle"
@@ -83,6 +86,120 @@ fn prompt_secret(prompt: &str) -> Result<String, String> {
     read
 }
 
+/// Signing flags may appear before or after the positional arguments.
+/// Reject misspelled flags rather than silently creating a classical root.
+async fn site_sign(
+    args: &[String],
+    data_root: &std::path::Path,
+    version: &str,
+) -> Result<(), String> {
+    let mut hybrid = false;
+    let mut opts = epix_ui::SignOpts::default();
+    let mut fields = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--hybrid" => hybrid = true,
+            "--full" => opts.full = true,
+            "--keep-missing" => opts.keep_missing_optional = true,
+            flag if flag.starts_with("--") => return Err(format!("Unknown siteSign flag {flag}")),
+            field => fields.push(field),
+        }
+    }
+    let [address, rest @ ..] = fields.as_slice() else {
+        return Err("usage: siteSign <address> [privatekey] [inner_path] [--full] [--keep-missing] [--hybrid]".into());
+    };
+    let privatekey = rest.first().filter(|k| !k.is_empty()).map(|s| (*s).to_owned());
+    let inner_path = rest.get(1).copied().unwrap_or("content.json");
+    if hybrid && inner_path != "content.json" {
+        return Err("--hybrid enrolls a Xite root. Use content.json as the inner path.".into());
+    }
+    // A running node owns the EDX store and must register signed objects.
+    let live_params = serde_json::json!({
+        "inner_path": inner_path, "privatekey": privatekey, "hybrid": hybrid,
+        "full": opts.full, "keep_missing": opts.keep_missing_optional,
+    });
+    if let Some(result) = admin_call(data_root, "siteSign", Some(address), live_params).await? {
+        if hybrid && result != "hybrid-v1" {
+            return Err("The running node did not confirm hybrid signing. Upgrade it before publishing.".into());
+        }
+        println!("{inner_path} signed via the running node [live]");
+        return Ok(());
+    }
+    let state = open_authoring_state(version).await?;
+    sign_offline(&state, address, privatekey, inner_path, opts, hybrid).await
+}
+
+async fn sign_offline(
+    state: &AppState,
+    address: &str,
+    privatekey: Option<String>,
+    inner_path: &str,
+    opts: epix_ui::SignOpts,
+    hybrid: bool,
+) -> Result<(), String> {
+    if !state.has_any_alias(address).await {
+        return Err(format!("Xite not found: {address}"));
+    }
+    let content_path = state.content_inner_path(address, inner_path).await;
+    let root = content_path == "content.json";
+    // Match the live node's sentinel so signing a protected include never
+    // requires putting a private key on the command line.
+    let key = if privatekey.as_deref() == Some("stored") || (root && privatekey.is_none()) {
+        Some(state.xite_privatekey(address).await.ok_or("No saved Xite private key")?)
+    } else {
+        privatekey
+    };
+    if root {
+        state.sign_xite_with_hybrid(address, &key.ok_or("Missing Xite owner key")?, opts, hybrid).await?;
+    } else {
+        state.sign_user_content(address, &content_path, key, None).await?;
+    }
+    println!("{content_path} signed");
+    Ok(())
+}
+
+/// Pass challenges through the same origin and role checks as the API.
+/// Secret keys never appear in the argument list or command output.
+async fn hybrid_challenge(
+    command: &str, args: &[String], data_root: &std::path::Path, version: &str,
+) -> Result<(), String> {
+    let [site, purpose, message] = args else {
+        return Err("Expected <xite> <purpose> <message>".into());
+    };
+    let params = serde_json::json!({"purpose":purpose,"message":message});
+    let reply = match admin_call(data_root, command, Some(site), params.clone()).await? {
+        Some(reply) => reply,
+        None => {
+            let state = open_state(version).await?;
+            let session = epix_ui::WsSession::new_trusted(state, Some(site.clone()));
+            epix_ui::CommandRegistry::with_defaults().dispatch(&session, command, &params, 1).await?
+        }
+    };
+    println!("{reply}");
+    Ok(())
+}
+
+fn verify_hybrid_challenge(args: &[String]) -> Result<(), String> {
+    let [site, signer, role, purpose, message, pin, file] = args else {
+        return Err("Expected <xite> <signer> <role> <purpose> <message> <expected-fingerprint> <proof.json>".into());
+    };
+    use std::io::Read;
+    let input = std::fs::File::open(file).map_err(|e|e.to_string())?;
+    let mut data = Vec::new();
+    input.take(16385).read_to_end(&mut data).map_err(|e|e.to_string())?;
+    if data.len() > 16384 {
+        return Err("Oversized hybrid proof".into());
+    }
+    let packet: serde_json::Value = serde_json::from_slice(&data).map_err(|e|e.to_string())?;
+    let proof: epix_crypt::hybrid::Proof = serde_json::from_value(packet["proof"].clone())
+        .map_err(|_|"Invalid hybrid proof")?;
+    if !proof.verify(site, signer, role, purpose, message, pin) {
+        return Err("Hybrid proof verification failed".into());
+    }
+    println!("true");
+    Ok(())
+}
+
 async fn dispatch(
     action: &str,
     args: &[String],
@@ -102,62 +219,7 @@ async fn dispatch(
             println!("Xite created! You can find it in {}", state.data_root_path().unwrap().join("data").join(&address).display());
             Ok(())
         }
-        "siteSign" => {
-            // Flags may appear anywhere among the arguments: `--full`
-            // re-hashes every file instead of trusting the sign cache;
-            // `--keep-missing` keeps declared optional entries whose file is
-            // gone from disk (the default prunes them, so a deletion leaves
-            // the manifest).
-            let full = args.iter().any(|a| a == "--full");
-            let keep = args.iter().any(|a| a == "--keep-missing");
-            let args: Vec<String> =
-                args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
-            let [address, rest @ ..] = args.as_slice() else {
-                return Err(
-                    "usage: siteSign <address> [privatekey] [inner_path] [--full] [--keep-missing]"
-                        .into(),
-                );
-            };
-            let privatekey = rest.first().filter(|k| !k.is_empty()).cloned();
-            let inner_path = rest.get(1).cloned().unwrap_or_else(|| "content.json".to_string());
-            // Live path first, like sitePublish: a running node must do the
-            // signing itself so its EDX store registers the new bundles - an
-            // offline sign next to a running node leaves the store on the old
-            // version and peers get "file(s) not yet available" until restart.
-            let live_params = serde_json::json!({
-                "inner_path": inner_path, "privatekey": privatekey,
-                "full": full, "keep_missing": keep,
-            });
-            if admin_call(data_root, "siteSign", Some(address), live_params).await?.is_some() {
-                println!("{inner_path} signed via the running node [live]");
-                return Ok(());
-            }
-            let state = open_authoring_state(version).await?;
-            if !state.has_any_alias(address).await {
-                return Err(format!("Xite not found: {address}"));
-            }
-            let content_path = state.content_inner_path(address, &inner_path).await;
-            if content_path == "content.json" {
-                let key = match privatekey {
-                    Some(k) => k,
-                    None => state
-                        .xite_privatekey(address)
-                        .await
-                        .ok_or("No saved private key for this xite; pass one")?,
-                };
-                state
-                    .sign_xite_with(
-                        address,
-                        &key,
-                        epix_ui::SignOpts { full, keep_missing_optional: keep },
-                    )
-                    .await?;
-            } else {
-                state.sign_user_content(address, &content_path, privatekey, None).await?;
-            }
-            println!("{content_path} signed");
-            Ok(())
-        }
+        "siteSign" => site_sign(args, data_root, version).await,
         "sitePublish" => {
             let [address, rest @ ..] = args else {
                 return Err("usage: sitePublish <address> [inner_path]".into());
@@ -371,6 +433,9 @@ async fn dispatch(
         }
 
         // --- key operations (no node, no data dir) -------------------------
+        "cryptHybridSign" => hybrid_challenge("hybridSign", args, data_root, version).await,
+        "siteSignHybridMessage" => hybrid_challenge(action, args, data_root, version).await,
+        "cryptHybridVerify" => verify_hybrid_challenge(args),
         "cryptSign" => {
             let [message, privatekey] = args else {
                 return Err("usage: cryptSign <message> <privatekey>".into());
@@ -612,6 +677,33 @@ mod tests {
         drop(state);
         let state2 = open_fixture_state(root.path()).await.unwrap();
         assert!(state2.has_xite(&address).await, "registry persisted");
+    }
+
+    #[tokio::test]
+    async fn hybrid_site_sign_enrolls_once_and_reuses_the_same_key_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let state = open_fixture_state(root.path()).await.unwrap();
+        let (address, _) = state.create_xite().await.unwrap();
+        let path = state.xite_dir(&address).unwrap().join("content.json");
+        let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(read().get("epix_publisher").is_none());
+        sign_offline(&state, &address, None, "content.json", Default::default(), true).await.unwrap();
+        let pinned = read();
+        assert_eq!(pinned["address"], address);
+        assert!(pinned["epix_publisher"]["ml_dsa_65"].is_string());
+        assert!(pinned["signs"][&address].as_str().unwrap().starts_with("hybrid-v1:"));
+        drop(state);
+
+        let mut draft = pinned.clone();
+        draft["title"] = serde_json::json!("An offline edit");
+        std::fs::write(&path, serde_json::to_vec(&draft).unwrap()).unwrap();
+        let state = open_fixture_state(root.path()).await.unwrap();
+        sign_offline(&state, &address, None, "content.json", Default::default(), false).await.unwrap();
+        let updated = read();
+        assert_eq!(updated["title"], "An offline edit");
+        assert_eq!(updated["address"], address);
+        assert_eq!(updated["epix_publisher"], pinned["epix_publisher"]);
+        assert_ne!(updated["signs"], pinned["signs"]);
     }
 
     /// A data dir the node has run on holds a persistent EDX Store. An

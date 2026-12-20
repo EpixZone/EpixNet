@@ -1,24 +1,24 @@
-//! One request and reply between xite owners over EDX. Noise NN supplies
+//! One request and reply between xite owners over EDX. Noise NNhfs supplies
 //! fresh ephemeral keys and directional encryption. The destination signs
 //! the transcript before the caller discloses its address or any guest data.
 //! The caller's proof travels inside the encrypted request. A cache can
 //! forward opaque packets but cannot read them or impersonate either owner.
 
+use crate::{noise_kem, proof};
 use serde::{Deserialize, Serialize};
 use snow::{HandshakeState, TransportState};
 
 pub const MAX_DATA: usize = 2800;
 const ADDRESS_LEN: usize = 43;
-const SIGNATURE_LEN: usize = 88; // Base64 of 65 bytes.
-const HEADER: usize = ADDRESS_LEN + SIGNATURE_LEN;
+const HEADER: usize = ADDRESS_LEN + proof::LEN;
 const TAG: usize = 16;
-const HANDSHAKE: usize = 32 + TAG;
-const PROTOCOL: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
+const HANDSHAKE: usize = noise_kem::NN_REPLY;
+const PROTOCOL: &str = "Noise_NNhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s";
 
 /// Postcard variants are append-only, like the parent EDX request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Packet {
-    Open { target: String, hello: [u8; 32] },
+    Open { target: String, hello: Vec<u8> },
     Request { id: [u8; 32], ciphertext: Vec<u8> },
 }
 
@@ -26,17 +26,14 @@ fn builder(target: &str) -> Option<snow::Builder<'_>> {
     if target.len() != ADDRESS_LEN || !epix_crypt::is_valid_address(target) {
         return None;
     }
-    snow::Builder::with_resolver(
-        PROTOCOL.parse().ok()?,
-        Box::new(crate::noise_crypto::Resolver),
-    )
-    .prologue(target.as_bytes())
-    .ok()
+    noise_kem::builder("NNhfs", PROTOCOL)
+        .prologue(target.as_bytes())
+        .ok()
 }
 
 fn binding(role: &str, hash: &[u8; 32]) -> String {
     use std::fmt::Write;
-    let mut text = format!("EpixNet/EDX/EVX-CONNECT/v1/{role}\n");
+    let mut text = format!("EpixNet/EDX/EVX-CONNECT/v2/{role}\n");
     for b in hash {
         let _ = write!(text, "{b:02x}");
     }
@@ -67,8 +64,10 @@ pub struct Dial {
 impl Dial {
     pub fn start(target: &str) -> Option<(Self, Packet)> {
         let mut handshake = builder(target)?.build_initiator().ok()?;
-        let mut hello = [0; 32];
-        handshake.write_message(&[], &mut hello).ok()?;
+        let mut hello = vec![0; noise_kem::FIRST];
+        if handshake.write_message(&[], &mut hello).ok()? != hello.len() {
+            return None;
+        }
         let target = target.to_owned();
         let packet = Packet::Open {
             target: target.clone(),
@@ -79,21 +78,16 @@ impl Dial {
 
     /// Return a usable channel only if the requested owner signed the
     /// transcript of this particular handshake.
-    pub fn verify(mut self, reply: &[u8]) -> Option<Outbound> {
-        if reply.len() != HANDSHAKE + SIGNATURE_LEN {
+    pub fn verify(mut self, reply: &[u8], expected: Option<&str>) -> Option<Outbound> {
+        if reply.len() != HANDSHAKE + proof::LEN {
             return None;
         }
         let (message, sig) = reply.split_at(HANDSHAKE);
         self.handshake.read_message(message, &mut []).ok()?;
         let id = self.handshake.get_handshake_hash().try_into().ok()?;
-        if !epix_crypt::verify(
-            &binding("target", &id),
-            &self.target,
-            std::str::from_utf8(sig).ok()?,
-        ) {
-            return None;
-        }
+        let public = proof::verify(&binding("target", &id), &self.target, sig, expected)?;
         Some(Outbound {
+            target_key: public.to_owned(),
             id,
             channel: self.handshake.into_transport_mode().ok()?,
         })
@@ -101,17 +95,28 @@ impl Dial {
 }
 
 pub struct Outbound {
+    target_key: String,
     id: [u8; 32],
     channel: TransportState,
 }
 
 impl Outbound {
-    pub fn request(self, source: &str, key: &str, data: &[u8]) -> Option<(PendingReply, Packet)> {
+    pub fn target_key(&self) -> &str {
+        &self.target_key
+    }
+
+    pub fn request(
+        self,
+        source: &str,
+        key: &str,
+        seed: &[u8; 32],
+        data: &[u8],
+    ) -> Option<(PendingReply, Packet)> {
         if data.len() > MAX_DATA || source.len() != ADDRESS_LEN {
             return None;
         }
-        let signature = epix_crypt::sign(&binding("source", &self.id), key).ok()?;
-        let plain = [source.as_bytes(), signature.as_bytes(), data].concat();
+        let signature = proof::sign(&binding("source", &self.id), key, seed).ok()?;
+        let plain = [source.as_bytes(), signature.as_slice(), data].concat();
         let (channel, ciphertext) = seal(self.channel, &plain)?;
         Some((
             PendingReply(channel),
@@ -137,14 +142,19 @@ pub struct Inbound {
 }
 
 impl Inbound {
-    pub fn open(target: &str, key: &str, hello: &[u8; 32]) -> Option<(Self, Vec<u8>)> {
+    pub fn open(target: &str, key: &str, seed: &[u8; 32], hello: &[u8]) -> Option<(Self, Vec<u8>)> {
+        if hello.len() != noise_kem::FIRST {
+            return None;
+        }
         let mut handshake = builder(target)?.build_responder().ok()?;
         handshake.read_message(hello, &mut []).ok()?;
         let mut response = vec![0; HANDSHAKE];
-        handshake.write_message(&[], &mut response).ok()?;
+        if handshake.write_message(&[], &mut response).ok()? != response.len() {
+            return None;
+        }
         let id = handshake.get_handshake_hash().try_into().ok()?;
-        let signature = epix_crypt::sign(&binding("target", &id), key).ok()?;
-        response.extend_from_slice(signature.as_bytes());
+        let signature = proof::sign(&binding("target", &id), key, seed).ok()?;
+        response.extend_from_slice(signature.as_slice());
         Some((
             Self {
                 id,
@@ -163,26 +173,38 @@ impl Inbound {
     pub fn read(mut self, record: &[u8]) -> Option<(Reply, String, Vec<u8>)> {
         let plain = decrypt(&mut self.channel, record, HEADER)?;
         let source = std::str::from_utf8(&plain[..ADDRESS_LEN]).ok()?;
-        let sig = std::str::from_utf8(&plain[ADDRESS_LEN..HEADER]).ok()?;
-        if !epix_crypt::verify(&binding("source", &self.id), source, sig) {
-            return None;
-        }
+        let source_key = proof::verify(
+            &binding("source", &self.id),
+            source,
+            &plain[ADDRESS_LEN..HEADER],
+            None,
+        )?;
         Some((
-            Reply(self.channel),
+            Reply {
+                channel: self.channel,
+                source_key: source_key.to_owned(),
+            },
             source.to_string(),
             plain[HEADER..].to_vec(),
         ))
     }
 }
 
-pub struct Reply(TransportState);
+pub struct Reply {
+    channel: TransportState,
+    source_key: String,
+}
 
 impl Reply {
+    pub fn source_key(&self) -> &str {
+        &self.source_key
+    }
+
     pub fn send(self, data: &[u8]) -> Option<Vec<u8>> {
         if data.len() > MAX_DATA {
             return None;
         }
-        Some(seal(self.0, data)?.1)
+        Some(seal(self.channel, data)?.1)
     }
 }
 
@@ -202,11 +224,17 @@ mod tests {
         let (dial, Packet::Open { hello, .. }) = Dial::start(&to).unwrap() else {
             unreachable!()
         };
-        let (_, bad) = Inbound::open(&to, &other, &hello).unwrap();
-        assert!(dial.verify(&bad).is_none());
-        let (_, proof) = Inbound::open(&to, &key, &hello).unwrap();
-        assert!(Dial::start(&to).unwrap().0.verify(&proof).is_none());
-        assert!(Inbound::open(&to, &key, &[0; 32]).is_none());
+        let (_, bad) = Inbound::open(&to, &other, &[1; 32], &hello).unwrap();
+        assert!(dial.verify(&bad, None).is_none());
+        let (_, proof) = Inbound::open(&to, &key, &[1; 32], &hello).unwrap();
+        assert!(Dial::start(&to).unwrap().0.verify(&proof, None).is_none());
+        assert!(Inbound::open(&to, &key, &[1; 32], &[0; 32]).is_none());
+        let (dial, Packet::Open { hello, .. }) = Dial::start(&to).unwrap() else {
+            unreachable!()
+        };
+        let (_, reply) = Inbound::open(&to, &key, &[1; 32], &hello).unwrap();
+        let pin = epix_crypt::hybrid::public_key(&[2; 32]);
+        assert!(dial.verify(&reply, Some(&pin)).is_none());
     }
 
     #[test]
@@ -217,12 +245,17 @@ mod tests {
             let (dial, Packet::Open { hello, .. }) = Dial::start(&to).unwrap() else {
                 unreachable!()
             };
-            let (server, proof) = Inbound::open(&to, &key, &hello).unwrap();
-            (dial.verify(&proof).unwrap(), server)
+            let (server, proof) = Inbound::open(&to, &key, &[1; 32], &hello).unwrap();
+            (dial.verify(&proof, None).unwrap(), server)
         };
         let (client, server) = round();
-        let (reply, Packet::Request { ciphertext, .. }) =
-            client.request(&from, &source_key, &[42; MAX_DATA]).unwrap()
+        assert_eq!(
+            client.target_key(),
+            epix_crypt::hybrid::public_key(&[1; 32])
+        );
+        let (reply, Packet::Request { ciphertext, .. }) = client
+            .request(&from, &source_key, &[2; 32], &[42; MAX_DATA])
+            .unwrap()
         else {
             unreachable!()
         };
@@ -231,20 +264,24 @@ mod tests {
         assert!(round().1.read(&ciphertext).is_none());
         let (answer, source, data) = server.read(&ciphertext).unwrap();
         assert_eq!(source, from);
+        assert_eq!(
+            answer.source_key(),
+            epix_crypt::hybrid::public_key(&[2; 32])
+        );
         assert_eq!(data, vec![42; MAX_DATA]);
         let mut bytes = answer.send(&[7; MAX_DATA]).unwrap();
         bytes[0] ^= 1;
         assert!(reply.read(&bytes).is_none());
         let (client, server) = round();
         let (_, Packet::Request { ciphertext, .. }) =
-            client.request(&from, &key, b"hello").unwrap()
+            client.request(&from, &key, &[2; 32], b"hello").unwrap()
         else {
             unreachable!()
         };
         assert!(server.read(&ciphertext).is_none());
         assert!(round()
             .0
-            .request(&from, &source_key, &[0; MAX_DATA + 1])
+            .request(&from, &source_key, &[2; 32], &[0; MAX_DATA + 1])
             .is_none());
     }
 }

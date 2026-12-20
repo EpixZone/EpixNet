@@ -166,8 +166,7 @@ impl MeshNode {
     }
 
     /// Serve EDX to peers that link to us (the mesh-side `PeerServer`). Runs
-    /// forever; spawn it. `edx` must be the no-Noise overlay hook - an RNS
-    /// link already encrypts.
+    /// forever. Use the overlay EDX hook to keep mesh identity separate.
     pub async fn serve(&self, edx: epix_protocol::EdxHook) {
         ReticulumServer::new(edx)
             .serve(self.transport.clone())

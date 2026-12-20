@@ -1,6 +1,6 @@
 use super::{Capability, Engine, Reply, Response, Session, STANDARD};
 use evx_api::network::{endpoint, PAYLOAD};
-use reqwest::{Client, Method, Url};
+use reqwest::{Method, Url};
 use std::net::SocketAddr;
 
 fn destination(url: &Url) -> Result<(&str, u16), String> {
@@ -36,7 +36,7 @@ impl Session {
         let addr = SocketAddr::new(self.resolve_public(cap, host).await?, port);
         // One client per request. No ambient proxy, cookies, credentials,
         // redirect, decompression, protocol upgrade or connection reuse.
-        let client = Client::builder()
+        let client = epix_tls::http_client()
             .http1_only()
             .no_proxy()
             .no_gzip()

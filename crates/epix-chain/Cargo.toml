@@ -5,6 +5,7 @@ edition = "2021"
 description = "Epix chain layer: chain-verified .epix name resolution (XidResolver) via Merkle proof + validator finality."
 
 [dependencies]
+epix-tls = { path = "../epix-tls", features = ["http"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 sha2 = "0.11"
 # Client-side finality verification: verify validator ed25519 attestation

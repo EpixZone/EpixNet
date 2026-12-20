@@ -8,6 +8,7 @@ pub mod canonical;
 pub mod diff;
 pub mod merge;
 pub mod pool;
+pub mod publisher;
 pub mod record;
 pub mod signers;
 pub mod verify;
@@ -59,14 +60,17 @@ pub fn domain_signed_data(xite_address: &str, data: &str) -> String {
     format!("{CONTENT_SIGN_DOMAIN}\0{xite_address}\0{data}")
 }
 
+fn root_scope(payload: &str) -> Option<(&str, &str)> {
+    payload.strip_prefix(CONTENT_SIGN_DOMAIN)?.strip_prefix('\0')?.split_once('\0')
+}
+
 /// Build the wallet's readable approval from a canonical, domain-bound
 /// root. Only validated addresses and a digest enter the prompt.
 pub fn wallet_root_message(payload: &str, signer: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
 
-    let rest = payload.strip_prefix(CONTENT_SIGN_DOMAIN)?.strip_prefix('\0')?;
-    let (owner, data) = rest.split_once('\0')?;
+    let (owner, data) = root_scope(payload)?;
     for address in [owner, signer] {
         if !epix_crypt::is_valid_address(address) || address.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
@@ -116,6 +120,12 @@ pub fn verify_wallet_root(payload: &str, signer: &str, sig: &str) -> bool {
 /// This intentionally does not enable either scheme for arbitrary messages.
 pub fn verify_root_message(payload: &str, signer: &str, sig: &str) -> bool {
     wallet_root_message(payload, signer).is_some_and(|message| {
+        let Some((owner, data)) = root_scope(payload) else {
+            return false;
+        };
+        if let Some(valid) = publisher::verify_approval(data, owner, signer, sig) {
+            return valid;
+        }
         (sig.len() == 88
             && epix_crypt::is_canonical_recoverable_signature(sig)
             && epix_crypt::verify_keccak(payload, signer, sig))
@@ -126,6 +136,9 @@ pub fn verify_root_message(payload: &str, signer: &str, sig: &str) -> bool {
 /// Verify legacy bare and domain-separated signatures with either historic
 /// hash scheme. EIP-191 requires the complete domain and canonical root.
 pub fn verify_content_signature(data: &str, xite_address: &str, address: &str, sig: &str) -> bool {
+    if let Some(valid) = publisher::verify_approval(data, xite_address, address, sig) {
+        return valid;
+    }
     if epix_crypt::verify(data, address, sig) || epix_crypt::verify_keccak(data, address, sig) {
         return true;
     }
@@ -139,6 +152,9 @@ pub fn verify_content_signature(data: &str, xite_address: &str, address: &str, s
 /// Returns false if the address has no entry in `signs` or the signature is bad.
 pub fn verify_signer(content: &Value, address: &str) -> bool {
     let xite = content.get("address").and_then(Value::as_str).unwrap_or("");
+    if xite.is_empty() && content.get(publisher::POLICY).is_some() {
+        return false;
+    }
     match content.get("signs").and_then(|s| s.get(address)).and_then(|v| v.as_str()) {
         Some(sig) => {
             let data = signed_data(content);
@@ -173,6 +189,9 @@ pub fn verify_all(content: &Value) -> Vec<(String, bool)> {
 /// signs the canonical payload, and sets `signs = {address: signature}`.
 /// Returns the base64 signature. (Multisig / `signers_sign` live a layer up.)
 pub fn sign(content: &mut Value, privatekey: &str) -> Result<String> {
+    if content.get(publisher::POLICY).is_some() {
+        return Err(Error::Crypt("Use the pinned hybrid publisher key to sign this Xite".into()));
+    }
     let data = signed_data(content);
     // Signing a user content.json comes here with a key the user typed, so the
     // failure is user-facing. The base58check/curve detail underneath says
@@ -195,6 +214,9 @@ pub fn sign(content: &mut Value, privatekey: &str) -> Result<String> {
 /// ([`domain_signed_data`]) of xite `xite_address`. Nodes from this release
 /// on verify it; signers switch to it once peers have upgraded.
 pub fn sign_domain(content: &mut Value, privatekey: &str, xite_address: &str) -> Result<String> {
+    if content.get(publisher::POLICY).is_some() {
+        return Err(Error::Crypt("Use the pinned hybrid publisher key to sign this Xite".into()));
+    }
     let data = domain_signed_data(xite_address, &signed_data(content));
     let address = epix_crypt::privatekey_to_address(privatekey)
         .map_err(|_| Error::Crypt("that is not a valid private key".into()))?;

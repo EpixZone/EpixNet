@@ -546,6 +546,13 @@ pub struct Xite {
     pub content: Option<Value>,
 }
 
+/// A child signer can carry an independent seed for owner-protected
+/// includes. It is used only when the root explicitly requires the owner.
+pub struct ChildSigner<'a> {
+    pub private_key: &'a str,
+    pub publisher_seed: Option<&'a [u8; 32]>,
+}
+
 impl Xite {
     pub fn new(address: Address, storage: XiteStorage) -> Self {
         Self { address, storage, content: None }
@@ -569,12 +576,16 @@ impl Xite {
     /// (see [`Self::set_content`]); content already on disk - a xite the
     /// operator authored, edited, or has not signed yet - is served as-is, so
     /// its files can be opened and then signed. Never call this on bytes
-    /// received from a peer. A threshold root always needs all approvals,
-    /// even when opening a local working tree after a restart.
+    /// received from a peer. A threshold or hybrid root always needs all
+    /// approvals, even when opening a local working tree after a restart.
     pub fn load_content_local(&mut self) -> bool {
         let Ok(bytes) = self.storage.read("content.json") else { return false };
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { return false };
-        if epix_content::signers::required(&json) != Ok(1) {
+        if epix_content::signers::required(&json) != Ok(1)
+            || json.get(epix_content::publisher::POLICY).is_some()
+            || json.get(epix_content::record::hybrid::KEYS).is_some()
+            || self.content.as_ref().is_some_and(|old| old.get(epix_content::publisher::POLICY).is_some())
+        {
             return self.stage_content(&bytes).is_ok();
         }
         self.content = Some(json);
@@ -822,6 +833,9 @@ impl Xite {
             return Err(Error::Other(
                 "prepared update belongs to another storage root".to_string(),
             ));
+        }
+        if prepared.inner_path == "content.json" {
+            self.check_publisher_transition(&prepared.content)?;
         }
         self.storage
             .write_atomic_durable(&prepared.inner_path, &prepared.bytes)
@@ -1801,6 +1815,31 @@ impl Xite {
     /// [`Self::sign`] with explicit options.
     pub fn sign_opts(&mut self, privatekey: &str, modified: f64, opts: SignOpts) -> Result<()> {
         let prepared = self.prepare_sign_opts(privatekey, modified, opts)?;
+        self.commit_signed_root(prepared)
+    }
+
+    /// Enroll or reuse an independent publisher secret for this owner.
+    pub fn sign_hybrid_opts(
+        &mut self,
+        privatekey: &str,
+        seed: &[u8; 32],
+        modified: f64,
+        opts: SignOpts,
+    ) -> Result<()> {
+        let prepared = self.prepare_hybrid_sign_opts(privatekey, seed, modified, opts)?;
+        self.commit_signed_root(prepared)
+    }
+
+    fn check_publisher_transition(&self, candidate: &Value) -> Result<()> {
+        let stored = self.stored_json("content.json");
+        for old in [self.content.as_ref(), stored.as_ref()].into_iter().flatten() {
+            epix_content::publisher::check_transition(old, candidate).map_err(Error::Crypt)?;
+        }
+        Ok(())
+    }
+
+    fn commit_signed_root(&mut self, prepared: PreparedRootSign) -> Result<()> {
+        self.check_publisher_transition(&prepared.content)?;
         self.storage
             .write_atomic_durable("content.json", prepared.bytes())?;
         if let Some(cache) = prepared.sign_cache() {
@@ -1827,6 +1866,28 @@ impl Xite {
         modified: f64,
         opts: SignOpts,
     ) -> Result<PreparedRootSign> {
+        self.prepare_owner_sign(privatekey, None, modified, opts)
+    }
+
+    /// Build a hybrid root using an owner key and a separate ML-DSA seed.
+    /// The first accepted policy is pinned by subsequent root transitions.
+    pub fn prepare_hybrid_sign_opts(
+        &self,
+        privatekey: &str,
+        seed: &[u8; 32],
+        modified: f64,
+        opts: SignOpts,
+    ) -> Result<PreparedRootSign> {
+        self.prepare_owner_sign(privatekey, Some(seed), modified, opts)
+    }
+
+    fn prepare_owner_sign(
+        &self,
+        privatekey: &str,
+        seed: Option<&[u8; 32]>,
+        modified: f64,
+        opts: SignOpts,
+    ) -> Result<PreparedRootSign> {
         // The underlying failure is a base58check/curve detail (checksum byte
         // arrays and the like). This message reaches the user as a notification,
         // and there is nothing actionable in the detail: the key is unusable.
@@ -1844,7 +1905,12 @@ impl Xite {
             Self::require_single_signer(root).map_err(Error::Crypt)?;
         }
         let (mut content, fresh_cache) = self.root_candidate(modified, opts)?;
-        epix_content::sign(&mut content, privatekey)?;
+        if let Some(seed) = seed {
+            epix_content::publisher::sign(&mut content, privatekey, seed).map_err(Error::Crypt)?;
+        } else {
+            epix_content::sign(&mut content, privatekey)?;
+        }
+        self.check_publisher_transition(&content)?;
         // The cache is installed only after the governing manifest commits.
         let sign_cache = serde_json::to_vec(&fresh_cache).ok();
         let bytes = self.checked_root_bytes(&content)?;
@@ -2677,7 +2743,9 @@ impl Xite {
             }
         }
         self.prepare_child_sign_with_staged_files(
-            inner_path, privatekey, modified, extend, context, replacements,
+            inner_path,
+            ChildSigner { private_key: privatekey, publisher_seed: None },
+            modified, extend, context, replacements,
         )
     }
 
@@ -2687,7 +2755,7 @@ impl Xite {
     pub fn prepare_child_sign_with_staged_files(
         &self,
         inner_path: &str,
-        privatekey: &str,
+        signer: ChildSigner<'_>,
         modified: f64,
         extend: &serde_json::Map<String, Value>,
         context: &dyn VerifyContext,
@@ -2831,7 +2899,14 @@ impl Xite {
         map.insert("address".into(), json!(self.address.as_str()));
         map.insert("inner_path".into(), json!(inner_path));
 
-        epix_content::sign(&mut content, privatekey)?;
+        if let Some(seed) = signer.publisher_seed {
+            let root = context.loaded_content("content.json")
+                .ok_or_else(|| Error::Crypt("Missing hybrid publisher root".into()))?;
+            epix_content::publisher::sign_include(&root, &mut content, signer.private_key, seed)
+                .map_err(Error::Crypt)?;
+        } else {
+            epix_content::sign(&mut content, signer.private_key)?;
+        }
         // Python-EpixNet's on-disk format (helper.jsonDumps), like the root.
         let bytes = epix_content::dumps_content(&content).into_bytes();
         let overlay = FileOverlayCtx {

@@ -1,0 +1,203 @@
+//! Independent ML-DSA-65 credentials. Each protocol must authenticate the
+//! public key, require both signatures, and retain any established pin.
+//! The seed must come from a separate secret, never the classical scalar.
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, SigningKey, VerifyingKey};
+
+fn signer(seed: &[u8; 32]) -> SigningKey<MlDsa65> {
+    SigningKey::from_seed(seed.into())
+}
+
+pub fn public_key(seed: &[u8; 32]) -> String {
+    STANDARD.encode(signer(seed).as_ref().encode())
+}
+
+fn decode(input: &str, dest: &mut [u8]) -> bool {
+    base64::encoded_len(dest.len(), true) == Some(input.len())
+        && STANDARD.decode_slice(input, dest).ok() == Some(dest.len())
+}
+
+/// Use an explicit FIPS 204 context so a signature cannot be reused across protocols.
+pub fn sign_detached(seed: &[u8; 32], domain: &str, message: &[u8]) -> Result<String, String> {
+    if domain.is_empty() {
+        return Err("Missing ML-DSA context".into());
+    }
+    signer(seed)
+        .expanded_key()
+        .sign_deterministic(message, domain.as_bytes())
+        .map(|sig| STANDARD.encode(sig.encode()))
+        .map_err(|_| "ML-DSA signing failed".to_owned())
+}
+
+pub fn verify_detached(public_key: &str, domain: &str, message: &[u8], signature: &str) -> bool {
+    let mut key = EncodedVerifyingKey::<MlDsa65>::default();
+    let mut bytes = EncodedSignature::<MlDsa65>::default();
+    if domain.is_empty()
+        || domain.len() > 255
+        || !decode(public_key, &mut key)
+        || !decode(signature, &mut bytes)
+    {
+        return false;
+    }
+    Signature::<MlDsa65>::decode(&bytes).is_some_and(|sig| {
+        VerifyingKey::<MlDsa65>::decode(&key).verify_with_context(message, domain.as_bytes(), &sig)
+    })
+}
+
+/// A portable application or ownership proof. Verifiers must supply the
+/// expected authority, origin and SHA-256 key fingerprint from trusted state.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    v: u8,
+    pub signer: String,
+    pub xite: String,
+    pub role: String,
+    pub purpose: String,
+    pub ml_dsa_65: String,
+    pub secp256k1: String,
+    pub signature: String,
+}
+
+pub fn fingerprint(public: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut bytes = EncodedVerifyingKey::<MlDsa65>::default();
+    decode(public, &mut bytes).then(|| hex::encode(Sha256::digest(bytes)))
+}
+
+const MESSAGE_DOMAIN: &str = "EpixNet-Xite-Message-v1";
+
+impl Proof {
+    fn transcript(&self, message: &str) -> Result<String, String> {
+        if self.v != 1
+            || !matches!(self.role.as_str(), "identity" | "publisher" | "recipient")
+            || !crate::is_valid_address(&self.xite)
+            || !crate::is_valid_address(&self.signer)
+            || (self.role == "publisher" && self.xite != self.signer)
+            || !(1..=64).contains(&self.purpose.len())
+            || !self
+                .purpose
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
+            || message.len() > 64 * 1024
+        {
+            return Err("Invalid hybrid message scope".into());
+        }
+        let data = serde_json::to_string(&(
+            self.v,
+            &self.role,
+            &self.xite,
+            &self.signer,
+            &self.purpose,
+            &self.ml_dsa_65,
+            message,
+        ))
+        .map_err(|e| e.to_string())?;
+        Ok(format!("{MESSAGE_DOMAIN}\n{data}"))
+    }
+
+    pub fn sign(
+        private: &str,
+        seed: &[u8; 32],
+        xite: &str,
+        role: &str,
+        purpose: &str,
+        message: &str,
+    ) -> Result<Self, String> {
+        let mut proof = Self {
+            v: 1,
+            signer: crate::privatekey_to_address(private)?,
+            xite: xite.to_owned(),
+            role: role.to_owned(),
+            purpose: purpose.to_owned(),
+            ml_dsa_65: public_key(seed),
+            secp256k1: String::new(),
+            signature: String::new(),
+        };
+        let transcript = proof.transcript(message)?;
+        proof.secp256k1 = crate::sign_keccak(&transcript, private)?;
+        proof.signature = sign_detached(seed, MESSAGE_DOMAIN, transcript.as_bytes())?;
+        Ok(proof)
+    }
+
+    pub fn verify(
+        &self,
+        xite: &str,
+        signer: &str,
+        role: &str,
+        purpose: &str,
+        message: &str,
+        pin: &str,
+    ) -> bool {
+        if self.xite != xite
+            || self.signer != signer
+            || self.role != role
+            || self.purpose != purpose
+            || fingerprint(&self.ml_dsa_65).as_deref() != Some(pin)
+            || !crate::is_canonical_recoverable_signature(&self.secp256k1)
+        {
+            return false;
+        }
+        self.transcript(message).is_ok_and(|data| {
+            crate::verify_keccak(&data, signer, &self.secp256k1)
+                && verify_detached(
+                    &self.ml_dsa_65,
+                    MESSAGE_DOMAIN,
+                    data.as_bytes(),
+                    &self.signature,
+                )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fingerprint, public_key, sign_detached, verify_detached, Proof};
+
+    #[test]
+    fn signatures_are_bound_to_roles_origins_messages_and_enrolled_keys() {
+        let owner = crate::new_private_key();
+        let address = crate::privatekey_to_address(&owner).unwrap();
+        let other = crate::privatekey_to_address(&crate::new_private_key()).unwrap();
+        let proof = Proof::sign(
+            &owner,
+            &[4; 32],
+            &address,
+            "publisher",
+            "challenge",
+            "nonce",
+        )
+        .unwrap();
+        let pin = fingerprint(&proof.ml_dsa_65).unwrap();
+        let verify =
+            |item: &Proof| item.verify(&address, &address, "publisher", "challenge", "nonce", &pin);
+        assert!(verify(&proof));
+        assert!(!proof.verify(&other, &address, "publisher", "challenge", "nonce", &pin));
+        assert!(!proof.verify(&address, &address, "identity", "challenge", "nonce", &pin));
+        assert!(!proof.verify(&address, &address, "publisher", "challenge", "other", &pin));
+        assert!(!verify(
+            &Proof::sign(
+                &owner,
+                &[5; 32],
+                &address,
+                "publisher",
+                "challenge",
+                "nonce"
+            )
+            .unwrap()
+        ));
+        let mut modified = proof.clone();
+        modified.signature = sign_detached(&[4; 32], "other", b"nonce").unwrap();
+        assert!(!verify(&modified));
+        assert!(!verify_detached(
+            &public_key(&[4; 32]),
+            "challenge",
+            b"nonce",
+            &modified.signature
+        ));
+        modified = proof;
+        modified.secp256k1.clear();
+        assert!(!verify(&modified));
+    }
+}

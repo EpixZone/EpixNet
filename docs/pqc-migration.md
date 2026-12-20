@@ -5,12 +5,29 @@ recognize a previously verified device across key updates. The longer-term
 goal is to verify every publisher, peer and executable through a trust path
 that survives the loss of a classical public-key algorithm.
 
-**Status.** This change implements hybrid signatures and persistent pins for
-private-channel device bundles. All other work below is proposed. EpixNet
-cannot yet claim system-wide post-quantum authentication or FIPS validation.
-An algorithm standard, a reviewed protocol, a validated cryptographic module
-and a deployed system are different claims. Track them separately for each
-build target.
+**Status.** EpixNet now implements hybrid channel credentials, EDX2,
+EVX connections and Xite activation checks, local profiles and reusable
+Xite commands. Publisher enrollment, attributed record policies and release
+signing require operator action. HTTPS negotiates hybrid key exchange when
+supported by the server. Existing `epix1…` addresses and aliases stay valid.
+EpixChain still controls ownership and first enrollment. These changes do
+not establish system-wide post-quantum authentication or FIPS validation.
+
+**Deployment order**
+
+1. Test on a backup. Keep the master seed, owner keys and private databases
+   available together. Channel identity schema 2 and EVX schema 14 are
+   incompatible with older readers. A seed backup alone omits peer pins.
+2. Coordinate an EDX2 cutover across seeders, clients, relays and mesh
+   endpoints. EDX1 and EDX2 nodes cannot communicate on an EDX link.
+   Upgrade channel devices and republish their bundles together.
+3. Upgrade content readers before enrolling Xites. Verify the new root
+   offline, check quotas, then publish. Confirm fingerprints independently.
+   Enroll record signers before requiring hybrid records. Keep a complete
+   pre-upgrade copy of local profiles and refresh old xID links.
+4. Configure both release identities and distribute their public pins
+   independently before relying on release signatures. Complete the
+   protocol reviews and interoperability tests below before general rollout.
 
 ## Standards and release rules
 
@@ -57,9 +74,9 @@ Ratchet and session format remain in place.
    serialized files, metadata and the maximum supported linked devices.
    Test exactly at and beyond the threshold. Keep the previous signed
    directory intact on failure.
-3. Expose the signing fingerprint, first verification date and conflicting
-   key state in trusted node UI. Support independent comparison on another
-   device. Use a newly linked address for lost keys. Design explicit,
+3. Config shows the local fingerprint. Trusted clients can look up peer
+   fingerprints. Add first verification dates and a guided comparison
+   flow for conflicting keys. Use a newly linked address for lost keys. Design explicit,
    authenticated rotation and emergency recovery before allowing pin changes.
    An ordinary Xite must never be able to reset a pin.
 4. Review [backup and restore](../crates/epix-ui/src/backup.rs). Recovering
@@ -82,14 +99,14 @@ pool records. Review ephemeral pool admission and the experimental
 group sender keys experimental until membership changes, sender
 authentication and device revocation are covered.
 
-## 2. Protect data that can be recorded today
+## 2. Confidentiality in transit and at rest
 
-| Workstream | First deliverable | Acceptance check |
+| Surface | Implemented | Remaining work |
 | --- | --- | --- |
-| [EDX peer links](../crates/epix-edx/src/noise.rs) and [Hello](../crates/epix-edx/src/msg.rs) | Version the current Noise XX and signed identity exchange. Choose a reviewed hybrid key exchange and authenticate the complete negotiation, including roles and negotiated features. Apply the new protection inside overlay streams as well as direct links. | Exercise direct, relayed and overlay connections, reconnects, version mismatch and failed negotiation. Keep anonymous and direct peer identities separate. |
-| [Browser proxy](../crates/epix-browser-net/src/proxy.rs) and HTTPS clients | Inventory rustls providers per target, including reqwest and embedded clients. Select a supported hybrid TLS group where both peers support it. Keep local CA issuance and certificate authentication as separate dependencies. | Capture actual negotiated groups in a controlled TLS test. Cover desktop and mobile, browser trust, restart and endpoints offering classical TLS only. Label the actual protection. |
-| [Encrypted profiles](../crates/epix-ui/src/state/local_profile/protocol.rs) and [legacy ECIES](../crates/epix-crypt/src/ecies.rs) | Introduce a versioned recipient envelope using a reviewed hybrid profile and purpose-specific recipient keys. Inventory Xites using legacy CryptMessage commands. | Read existing local data and write new envelopes only for authenticated compatible recipients. Test multiple devices, revocation and interrupted migration. |
-| [EVX direct connections](../crates/epix-edx/src/evx.rs) | Version the separate end-to-end handshake and Xite-owner proofs. Replace fixed signature fields with bounded frames. Bind the endpoint, Xite, grant and transcript. | Test relay forwarding, partial frames, large proofs, timeouts, capability revocation and refusal of an older profile after enrollment. |
+| [EDX2 and EVX](edx-hybrid.md) | X25519 and ML-KEM-1024 via Noise HFS. Both secp256k1 and ML-DSA-65 authenticate peer Hello and EVX proofs. EVX Connect adds end-to-end encryption. | Independently review the protocol. Exercise relay failures, handoff and low-memory devices. Peer identities are self-authenticated. EVX discovery without an enrolled root still relies on the classical address. |
+| [HTTPS clients and proxy](../crates/epix-tls/src/lib.rs) | Shared rustls provider prefers X25519MLKEM768. Tests check the negotiated group and compatibility with classical endpoints. | Certificates, local CA issuance and third-party clients have separate trust requirements. Record negotiated coverage by target. |
+| [Local profiles](local-profiles.md) | Version 2 uses two signatures and separate X-Wing recipient keys with authenticated encryption. New sends require compatible recipients. Version 1 history remains readable. | Test multi-device recovery and interrupted upgrades. Refresh existing xID links explicitly. |
+| [Xite commands](hybrid-app-api.md) | Scoped hybrid signatures, publisher challenges, recipient credentials and encrypted boxes. | Migrate callers of the legacy ECDSA and ECIES commands. Verify pins independently. Review the X-Wing draft profile before rollout. |
 
 **Mesh and overlays.** Run EDX over BLE, Wi-Fi and Bluetooth-assisted Wi-Fi
 on Android and iOS. Test [Reticulum fragmentation](../crates/epix-reticulum/src/lib.rs),
@@ -102,35 +119,28 @@ not establish peer identity.
 
 ## 3. Authenticate content and executable code
 
-1. **Xite publishers.** Keep existing addresses as identifiers. Introduce
-   versioned hybrid publisher credentials and a trusted way to enroll them.
-   Specify rotation, recovery, delegation and threshold rules. Apply them to
-   [manifest creation](../crates/epix-content/src/lib.rs), [verification](../crates/epix-content/src/verify.rs),
-   child manifests, user certificates, [wallet signing](../crates/epix-ui/src/state/xite_signers.rs)
-   and CLI import/export. Count a verified signer once. Test offline clones,
-   alias resolution, stale roots and mixed owner sets.
-2. **Reusable signatures.** Add versioned [Xite commands](../crates/epix-ui/src/command.rs)
-   and [CLI actions](../crates/epix-server/src/actions.rs) for hybrid message
-   signatures and ownership challenges. Bind consent to the requesting Xite,
-   purpose and exact payload. Keep `ecdsaSign`, `ecdsaVerify`, `siteSignMessage`,
-   `cryptSign` and `cryptVerify` explicitly classical. Test a third-party Xite,
-   mismatched origins and cross-application verification.
-3. **Signed data.** Cover attributed records, merge-file deduplication,
-   profile and device-link proofs, and [tracker lists](../crates/epix-ui/src/state/tracker_lists.rs).
-   Define canonical record IDs independently of signature bytes before
-   dual-signing. Measure replication and storage overhead. Preserve the
-   unlinkability of anonymous records.
-4. **EVX and add-ons.** Require the upgraded Xite authority when admitting
-   executable content. Version [activation envelopes](../crates/evx-activation/src/envelope.rs),
-   shared-owner policies, [grants](../crates/evx-api/src/grant.rs), checkpoints
-   and signed ping responses. Reconfirm changed authority in trusted UI.
-   Test old saved grants and rollback floors as well as new installs.
-5. **Distribution.** Independently pin release verification keys. Sign a
-   versioned manifest of final asset hashes, target, version, source revision
-   and minimum supported protocol in the [release workflow](../.github/workflows/release.yml).
-   Verify from a clean install and test key rotation, partial publication and
-   stale releases. Retain Apple, Android, Windows, AMO and store signature
-   checks. Platform acceptance of PQ certificates depends on those vendors.
+- [Xite roots and direct includes](hybrid-publishing.md) can require an
+  owner proof under both keys. Run `siteSign <address> --hybrid` to enroll.
+  A pinned owner remains mandatory when a delegated quorum is used. Wallet
+  votes and xID user certificates remain classical. Plan authenticated key
+  rotation and recovery before relying on a long-lived pin.
+- [Attributed records](hybrid-publishing.md) can require enrolled keys for
+  contributions and moderation. A revocation invalidates historical records
+  on reverification. Check historical data, storage and replication overhead
+  before activating the roster. Anonymous records remain unlinkable by
+  these keys. Tracker lists and other standalone signed feeds need separate
+  versioning and enrollment.
+- [EVX activation](edx-hybrid.md#evx-activation) preserves the verified Xite
+  publisher fingerprint across grant revocation and local file changes.
+  Check it on inspection and admission, including one-shot runs. Standalone
+  Ed25519 activation envelopes, grants and checkpoints require separate
+  migration and compatibility tests.
+- [Release signing](hybrid-releases.md) covers the final asset inventory,
+  sizes, hashes, tag, project and source revision. Operators must provision
+  separate signing keys. Test a clean installation, independent pin
+  distribution, rotation and stale releases. Retain platform signatures,
+  notarization and store checks. Automatic update enforcement still needs
+  a trusted bootstrap and version policy.
 
 ## 4. Coordinate identity and consensus changes in parallel
 

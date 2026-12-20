@@ -198,6 +198,9 @@ pub struct ServeCtx {
     pub control: Option<Arc<dyn ControlProvider>>,
     /// This node's identity key (hex) for Hello/HelloAck binding sigs.
     pub privatekey: String,
+    /// Independent ML-DSA key. Standalone contexts use a fresh seed per
+    /// handshake, the node supplies a stable seed for this routing identity.
+    pub binding_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
     /// The release version this node announces in Hello/HelloAck (the
     /// Stats page's `client` column). Empty = unset.
     pub version: String,
@@ -220,12 +223,24 @@ pub struct ServeCtx {
 /// The peer identity a completed handshake established.
 #[derive(Clone, Debug)]
 pub struct PeerIdentity {
+    /// Reciprocity and lane identity. Hybrid connections append the digest
+    /// of the verified ML-DSA key to the compressed classical key.
     pub node_pk: Vec<u8>,
     pub address: String,
     pub caps: u32,
     /// The peer's self-reported release version (empty if it sent none).
     /// Reporting only - nothing is gated on it.
     pub version: String,
+}
+
+impl PeerIdentity {
+    /// Stable key for reciprocity and lane matching. The caller supplies
+    /// its own keys or a pair authenticated by the same Hello proof.
+    pub fn accounting_key(compressed: &[u8], ml_dsa_65: &str) -> Vec<u8> {
+        use blake2::Digest;
+        let fingerprint = blake2::Blake2s256::digest(ml_dsa_65.as_bytes());
+        [compressed, &fingerprint[..]].concat()
+    }
 }
 
 /// Authenticated origin of a peer request.
@@ -258,6 +273,7 @@ impl ServeCtx {
             provider,
             control: None,
             privatekey,
+            binding_seed: None,
             version: String::new(),
             caps: caps::MESH | caps::RETRY_AFTER,
             now: now_unix,
@@ -265,6 +281,11 @@ impl ServeCtx {
             foreground: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             on_served: None,
         }
+    }
+
+    pub fn with_binding_seed(mut self, seed: [u8; 32]) -> Self {
+        self.binding_seed = Some(zeroize::Zeroizing::new(seed));
+        self
     }
 
     /// Attach the shared upload governor.
@@ -314,21 +335,24 @@ impl ServeCtx {
     }
 }
 
-/// Build our Hello/HelloAck binding signature for this session. `role` is
-/// the side WE are: the dialer signs its `Hello` as the initiator, the
-/// acceptor its `HelloAck` as the responder, so neither signature can be
-/// reflected back as the other. `handshake_hash` is Some on Noise links,
-/// None on overlay links (their transport already authenticates the
-/// endpoint).
 fn binding_sig(
-    privatekey: &str,
+    ctx: &ServeCtx,
     handshake_hash: Option<&[u8; 32]>,
     role: noise::Role,
 ) -> std::io::Result<Vec<u8>> {
-    match handshake_hash {
-        Some(h) => noise::sign_binding(h, privatekey, role),
-        None => Ok(Vec::new()),
-    }
+    let Some(hash) = handshake_hash else {
+        // Unframed in-memory connections used by the local test harness.
+        return Ok(Vec::new());
+    };
+    let mut ephemeral = zeroize::Zeroizing::new([0u8; 32]);
+    let seed = match ctx.binding_seed.as_ref() {
+        Some(seed) => seed,
+        None => {
+            getrandom::fill(&mut *ephemeral).map_err(|_| std::io::Error::other("no OS entropy"))?;
+            &ephemeral
+        }
+    };
+    noise::sign_binding(hash, &ctx.privatekey, seed, role, ctx.caps, &ctx.version)
 }
 
 /// Validate a peer's Hello/HelloAck identity claims. `role` is the side
@@ -347,14 +371,19 @@ fn check_identity(
     if net != NET_ID {
         return Err(format!("wrong net {net:?}"));
     }
+    if node_pk.len() != 33 {
+        return Err("expected a compressed node key".into());
+    }
     let address =
         epix_crypt::pubkey_to_address(node_pk).map_err(|e| format!("bad node_pk: {e}"))?;
-    if let Some(hash) = handshake_hash {
-        if !noise::verify_binding(hash, node_pk, sig, role) {
-            return Err(format!("channel binding failed for {address}"));
-        }
-    }
-    Ok(PeerIdentity { node_pk: node_pk.to_vec(), address, caps: peer_caps, version })
+    let node_pk = if let Some(hash) = handshake_hash {
+        let public = noise::verify_binding(hash, &address, sig, role, peer_caps, &version)
+            .ok_or_else(|| format!("channel binding failed for {address}"))?;
+        PeerIdentity::accounting_key(node_pk, public)
+    } else {
+        node_pk.to_vec()
+    };
+    Ok(PeerIdentity { node_pk, address, caps: peer_caps, version })
 }
 
 /// Client side of the handshake: send Hello, await + verify HelloAck.
@@ -364,11 +393,12 @@ pub async fn client_hello(
     listen: Vec<epix_core::PeerAddr>,
     handshake_hash: Option<[u8; 32]>,
 ) -> std::io::Result<PeerIdentity> {
+    let handshake_hash = conn.binding.or(handshake_hash);
     let hello = Hello {
         net: NET_ID.into(),
         node_pk: epix_crypt::private_to_compressed_pubkey(&ctx.privatekey)
             .map_err(std::io::Error::other)?,
-        binding_sig: binding_sig(&ctx.privatekey, handshake_hash.as_ref(), noise::Role::Initiator)?,
+        binding_sig: binding_sig(ctx, handshake_hash.as_ref(), noise::Role::Initiator)?,
         caps: ctx.caps,
         listen: listen.into_iter().filter(|peer| !peer.is_session()).collect(),
         version: ctx.version.clone(),
@@ -435,7 +465,7 @@ async fn hello_gate(
     let ack = HelloAck {
         net: NET_ID.into(),
         node_pk: epix_crypt::private_to_compressed_pubkey(&ctx.privatekey).ok()?,
-        binding_sig: binding_sig(&ctx.privatekey, handshake_hash, noise::Role::Responder).ok()?,
+        binding_sig: binding_sig(ctx, handshake_hash, noise::Role::Responder).ok()?,
         caps: ctx.caps,
         observed: None,
         version: ctx.version.clone(),
@@ -458,7 +488,8 @@ pub async fn serve(
     ctx: Arc<ServeCtx>,
     handshake_hash: Option<[u8; 32]>,
 ) -> Option<PeerIdentity> {
-    let identity = hello_gate(&conn, &mut incoming, &ctx, handshake_hash.as_ref()).await?;
+    let binding = conn.binding.or(handshake_hash);
+    let identity = hello_gate(&conn, &mut incoming, &ctx, binding.as_ref()).await?;
     let reach = if handshake_hash.is_some() { Reach::Clearnet } else { Reach::Overlay };
     Some(
         serve_requests(

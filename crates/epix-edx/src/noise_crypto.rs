@@ -1,4 +1,4 @@
-//! The four primitives behind the Noise handshake.
+//! The classical primitives behind the Noise handshake.
 //!
 //! snow is built without its own primitives and this module supplies the ones
 //! [`PATTERN`](crate::noise::PATTERN) names: X25519, ChaCha20-Poly1305, BLAKE2s
@@ -33,13 +33,16 @@ const KEY_LEN: usize = 32;
 /// Length of a Poly1305 tag.
 const TAG_LEN: usize = 16;
 
-/// Resolves the primitives of `Noise_XX_25519_ChaChaPoly_BLAKE2s` and nothing
-/// else. Any other choice makes snow refuse to build the handshake.
+/// EDX uses the same resolver for both hybrid handshake patterns.
 pub(crate) struct Resolver;
 
 impl CryptoResolver for Resolver {
     fn resolve_rng(&self) -> Option<Box<dyn Random>> {
         Some(Box::new(OsRandom))
+    }
+
+    fn resolve_kem(&self, _: &snow::params::KemChoice) -> Option<Box<dyn snow::types::Kem>> {
+        crate::noise_kem::fresh()
     }
 
     fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {

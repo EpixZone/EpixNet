@@ -451,6 +451,12 @@ No xID relinking or EpixChain upgrade is required for a normal migration.
   restored installation verifies remote keys afresh. There is no automatic
   key reset or signature downgrade.
 
+Config shows the local ML-DSA-65 signing fingerprint for a published
+device. A trusted administrator can compare the `signing_fingerprints` in
+`channelKeyLookup` with the remote device's Config over an independent
+channel. Each value is the SHA-256 digest of the raw public key, indexed
+by device auth address. This lookup cannot reset a pin.
+
 See the [migration plan](pqc-migration.md) for the rollout prerequisites.
 
 ## Upgrading from a release with one shared file

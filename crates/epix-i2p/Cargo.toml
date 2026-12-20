@@ -5,6 +5,7 @@ edition = "2021"
 description = "I2P transport: dial + host peers over I2P, with an embedded pure-Rust router (emissary) or an external one, via the SAMv3 bridge (yosemite)."
 
 [dependencies]
+epix-tls = { path = "../epix-tls", optional = true }
 epix-core = { path = "../epix-core" }
 epix-transport = { path = "../epix-transport" }
 # SAMv3 client - the same regardless of which router backs it.
@@ -25,7 +26,7 @@ data-encoding = "2"
 [features]
 default = ["embedded"]
 # Compile the embedded emissary router in. Without it, only External mode works.
-embedded = ["dep:emissary-core", "dep:emissary-util"]
+embedded = ["dep:emissary-core", "dep:emissary-util", "dep:epix-tls"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use epix_ui::AppState;
 use epix_xite::XiteStorage;
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -189,7 +189,7 @@ async fn fetch(url: Url, deadline: Instant, #[cfg(test)] app: &AppState) -> Resu
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or("Tracker refresh timed out")?;
-    let mut client = Client::builder()
+    let mut client = epix_tls::http_client()
         .no_proxy()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())

@@ -2548,6 +2548,7 @@ dependencies = [
  "epix-core",
  "epix-i2p",
  "epix-node",
+ "epix-tls",
  "epix-ui",
  "gtk",
  "hyper",
@@ -2560,7 +2561,6 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "object",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2584,6 +2584,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "epix-core",
+ "epix-tls",
  "hyper",
  "hyper-util",
  "rcgen",
@@ -2600,6 +2601,7 @@ name = "epix-bt"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "epix-tls",
  "hex",
  "percent-encoding",
  "rand 0.10.3",
@@ -2621,6 +2623,7 @@ dependencies = [
  "base64 0.23.1",
  "bech32",
  "ed25519-dalek",
+ "epix-tls",
  "fslock-guard",
  "futures-util",
  "hex",
@@ -2693,14 +2696,19 @@ dependencies = [
  "bech32",
  "bs58",
  "cbc 0.2.1",
+ "chacha20poly1305 0.11.0",
  "getrandom 0.4.3",
  "hex",
+ "hkdf 0.13.0",
  "hmac 0.13.0",
  "k256",
+ "ml-dsa",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "sha3 0.12.0",
+ "x-wing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2750,6 +2758,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "epix-core",
+ "epix-tls",
  "postcard",
  "reqwest",
  "serde",
@@ -2771,12 +2780,14 @@ dependencies = [
  "epix-crypt",
  "epix-transport",
  "getrandom 0.3.4",
+ "ml-kem",
  "postcard",
  "serde",
  "snow",
  "tempfile",
  "tokio",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -2809,6 +2820,7 @@ dependencies = [
  "epix-crypt",
  "epix-plugin",
  "epix-runtime",
+ "epix-tls",
  "epix-transport",
  "epix-ui",
  "epix-xite",
@@ -2898,6 +2910,7 @@ dependencies = [
  "emissary-core",
  "emissary-util",
  "epix-core",
+ "epix-tls",
  "epix-transport",
  "sha2 0.11.1",
  "tempfile",
@@ -2913,6 +2926,7 @@ dependencies = [
  "anyhow",
  "epix-crypt",
  "epix-fs",
+ "epix-tls",
  "flate2",
  "hex",
  "liblzma",
@@ -3121,6 +3135,7 @@ dependencies = [
  "epix-protocol",
  "epix-reticulum",
  "epix-selfenc",
+ "epix-tls",
  "epix-tor",
  "epix-transport",
  "epix-ui",
@@ -3177,6 +3192,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "epix-tls"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "reqwest",
+ "rustls",
+]
+
+[[package]]
 name = "epix-tor"
 version = "0.1.0"
 dependencies = [
@@ -3186,6 +3210,7 @@ dependencies = [
  "ed25519-dalek",
  "epix-core",
  "epix-db",
+ "epix-tls",
  "epix-transport",
  "fs-mistrust",
  "fslock-guard",
@@ -3193,7 +3218,6 @@ dependencies = [
  "iptproxy-sys",
  "liblzma-sys",
  "rustix",
- "rustls",
  "safelog",
  "serde_json",
  "sha2 0.11.1",
@@ -3223,6 +3247,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "blake3",
+ "chacha20poly1305 0.11.0",
  "ed25519-dalek",
  "epix-blob",
  "epix-bt",
@@ -3270,6 +3295,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 
@@ -4969,8 +4995,8 @@ dependencies = [
 name = "iptproxy-sys"
 version = "0.1.0"
 dependencies = [
+ "epix-tls",
  "libloading 0.9.0",
- "reqwest",
  "sha2 0.11.1",
 ]
 
@@ -5551,6 +5577,7 @@ dependencies = [
  "pkcs8",
  "rand_core 0.10.1",
  "sha3 0.11.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -11049,6 +11076,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "x-wing"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01576e56599d01d75c5efcd5b30fa5de29e776f5a225e43fbf8c92c7302d4c8b"
+dependencies = [
+ "kem",
+ "ml-kem",
+ "sha3 0.12.0",
+ "shake",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "x11"
 version = "2.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11130,6 +11171,7 @@ dependencies = [
 name = "xid-spike"
 version = "0.1.0"
 dependencies = [
+ "epix-tls",
  "hex",
  "reqwest",
  "serde_json",

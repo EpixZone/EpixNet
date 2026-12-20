@@ -53,9 +53,8 @@ where
     S::Future: Send,
 {
     let resolver = Arc::new(EpixCertResolver::new(ca));
-    // Use the ring provider explicitly so we don't depend on a process-global
-    // default being installed.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Prefer hybrid TLS on capable browsers independently of process defaults.
+    let provider = Arc::new(epix_tls::provider());
     let mut tls_config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| std::io::Error::other(format!("tls versions: {e}")))?
@@ -474,18 +473,23 @@ mod tests {
                 ca.cert_der().to_vec(),
             ))
             .unwrap();
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let connector = |provider| {
+            let config = ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()
                 .unwrap()
-                .with_root_certificates(roots)
+                .with_root_certificates(roots.clone())
                 .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(config));
+            TlsConnector::from(Arc::new(config))
+        };
+        let modern = connector(epix_tls::provider());
+        let classical = connector(rustls::crypto::ring::default_provider());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            for host in [
-                "dashboard.epix",
-                "example.com",
-                "epix1abcdefghijklmnopqrstuv.example",
+            use rustls::NamedGroup::{X25519, X25519MLKEM768};
+            for (host, client, expected) in [
+                ("dashboard.epix", &modern, Some(X25519MLKEM768)),
+                ("dashboard.epix", &classical, Some(X25519)),
+                ("example.com", &modern, None),
+                ("epix1abcdefghijklmnopqrstuv.example", &modern, None),
             ] {
                 let mut socket = TcpStream::connect(address).await.unwrap();
                 socket
@@ -497,15 +501,17 @@ mod tests {
                     .unwrap();
                 let response = consume_headers(&mut socket).await.unwrap();
                 assert!(response.starts_with(b"HTTP/1.1 200"));
-                let result = connector
+                let result = client
                     .connect(ServerName::try_from(host.to_string()).unwrap(), socket)
                     .await;
-                if host != "dashboard.epix" {
+                let Some(group) = expected else {
                     assert!(result.is_err(), "must not issue certificates for {host}");
                     continue;
-                }
+                };
                 let mut tls =
                     result.expect("private origin must validate against the installation CA");
+                let connection = tls.get_ref().1;
+                assert_eq!(connection.negotiated_key_exchange_group().unwrap().name(), group);
                 tls.write_all(
                     b"GET / HTTP/1.1\r\nHost: dashboard.epix\r\nConnection: close\r\n\r\n",
                 )
