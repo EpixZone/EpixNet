@@ -477,12 +477,14 @@ impl Xfer {
         let map: String = (0..cells)
             .map(|i| {
                 let cell = i * groups / cells..(i + 1) * groups / cells;
-                if holds_any(&inflight, &cell) {
+                // Store commits are visible before the fetch observer
+                // retires its in-flight request. A full cell is already held.
+                if present.contains_all(&cell) {
+                    'h'
+                } else if holds_any(&inflight, &cell) {
                     'd'
                 } else if holds_any(&queued, &cell) {
                     'q'
-                } else if present.contains_all(&cell) {
-                    'h'
                 } else if holds_any(present, &cell) {
                     'p'
                 } else {
@@ -754,9 +756,13 @@ mod tests {
         scope.on_groups_requested(&[4, 5]);
         assert_eq!(xfer.chunk_map(id, &present, size, 10)["map"], json!("hh..ddqq.."));
 
-        // That batch lands: downloaded, no longer downloading.
+        // A range serve or competing read-ahead can commit bytes before
+        // the request clears its reservation, even one group at a time.
+        present.add(4..5);
+        assert_eq!(xfer.chunk_map(id, &present, size, 10)["map"], json!("hh..hdqq.."));
+        present.add(5..6);
+        assert_eq!(xfer.chunk_map(id, &present, size, 10)["map"], json!("hh..hhqq.."));
         scope.on_groups_settled(&[4, 5]);
-        present.add(4..6);
         assert_eq!(xfer.chunk_map(id, &present, size, 10)["map"], json!("hh..hhqq.."));
 
         // Five cells over ten groups: a cell takes the most urgent state of
