@@ -67,6 +67,11 @@ Ratchet and session format remain in place.
    Peer pins stay in the private database.
    Provide authenticated, rollback-aware pin transfer or require explicit
    re-verification. Keep ephemeral prekeys and ratchet state device-local.
+5. Update the [ECX verification models](../verification/ecx/README.md) for
+   version 6. Model both signatures on one payload and the transition from
+   an active xID link to a persistent device pin. Check key continuity and
+   revocation across restarts. The existing version 5 results do not cover
+   this transition.
 
 **Next protocol review.** The [first-contact sender check](channel-crypto-spec.md#8-limits)
 still depends on classical DH. Select a reviewed design for authenticating

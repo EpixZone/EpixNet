@@ -159,11 +159,15 @@ pub(super) fn trusted_devices(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        now_ms, trusted_devices, week_of_ms, ChannelState, Device, PublishedBundles,
+        XidIdentitySnapshot, XidIdentityStatus,
+    };
     use crate::channel::test_support::{signed_bundle_until, signed_bundle_with_key};
     use epix_chain::{XidFinalityBinding, XidIdentityAuth};
     use epix_channel::{ChannelDb, IdentityDb};
     use epix_pairwise_engine::PairwiseEngine;
+    use serde_json::Value;
     use std::sync::Arc;
 
     const NAME: &str = "alice.epix";
