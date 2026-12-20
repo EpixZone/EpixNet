@@ -226,6 +226,12 @@ fetches files as you open them and **Preload or skip** leaves them off.
 **Keep full copies** also applies to existing active xites and overrides
 publisher defaults.
 
+If a seeder is offline when you click an optional file, EpixNet remembers
+that file and retries after a restart or when peers return. Open the Xite
+sidebar and choose **Files → Pending downloads** to cancel a selection.
+Pausing the Xite keeps its queue. Turning off optional downloads clears it.
+Once a file arrives, open its link again to save a copy outside EpixNet.
+
 Set these before you start EpixNet to change how it runs:
 
 | Setting | What it does | Default |

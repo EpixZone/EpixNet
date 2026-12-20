@@ -106,6 +106,10 @@ pub struct XiteSettings {
     /// (help distribute = fetch everything) implies this.
     #[serde(default)]
     pub download_optional: bool,
+    /// Explicit whole-file requests that have not completed. Bind each path
+    /// to its signed EDX object so a later replacement needs a fresh click.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub requested_optional: std::collections::BTreeMap<String, String>,
     /// Directories the user opted to help distribute (optionalHelp):
     /// `{dir_prefix: title}`. Files under these auto-download like
     /// autodownloadoptional does for the whole xite.
@@ -151,6 +155,7 @@ impl XiteSettings {
             autodownloadoptional: false,
             autodownload_bigfile_size_limit: None,
             download_optional: false,
+            requested_optional: Default::default(),
             optional_help: Map::new(),
             optional_help_declined: Vec::new(),
             favorite: false,

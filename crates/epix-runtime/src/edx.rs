@@ -7592,6 +7592,16 @@ mod tests {
         content: &serde_json::Value,
         addr: std::net::SocketAddr,
     ) -> (Arc<AppState>, tempfile::TempDir) {
+        let (state, dir) = client_without_peers(address, content_bytes, content).await;
+        state.add_peers(address, [epix_core::PeerAddr::Ip(addr)]).await;
+        (state, dir)
+    }
+
+    async fn client_without_peers(
+        address: &str,
+        content_bytes: &[u8],
+        content: &serde_json::Value,
+    ) -> (Arc<AppState>, tempfile::TempDir) {
         let state = AppState::new("node-a");
         let dir = tempfile::tempdir().unwrap();
         XiteStorage::new(dir.path()).write("content.json", content_bytes).unwrap();
@@ -7618,8 +7628,51 @@ mod tests {
                 None,
             )))
             .await;
-        state.add_peers(address, [epix_core::PeerAddr::Ip(addr)]).await;
         (state, dir)
+    }
+
+    #[tokio::test]
+    async fn optional_link_resumes_when_a_seeder_appears() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (address, manifest, content, movie, seeder, _) = spawn_seeder_declaring(serde_json::json!({
+            "optional": ".*", "autodownloadoptional_default": false,
+        })).await;
+        let (state, dir) = client_without_peers(&address, &manifest, &content).await;
+        assert!(state.set_download_optional(&address, true, false).await);
+        let storage = XiteStorage::new(dir.path());
+        assert!(content["files_optional"]["index.html"].is_object());
+
+        // Click the link through the content host while the reader knows no peers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let server = tokio::spawn(epix_ui::UiServer::new(state.clone()).serve_on(listener));
+        let mut browser = tokio::net::TcpStream::connect(local).await.unwrap();
+        let request = format!(
+            "GET /movie.bin HTTP/1.1\r\nHost: epix-{address}.localhost:{}\r\n\
+             Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Fetch-User: ?1\r\n\
+             Connection: close\r\n\r\n", local.port()
+        );
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), browser.read_to_end(&mut response))
+            .await.unwrap().unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 404"));
+        server.abort();
+        assert!(!storage.exists("movie.bin"));
+        assert_eq!(state.pending_optional_downloads(&address).await, ["movie.bin"]);
+
+        // Peer discovery must wake the loop before its 20-second startup delay.
+        state.spawn_optional_retry_loop();
+        state.add_peers(&address, [PeerAddr::Ip(seeder)]).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !state.pending_optional_downloads(&address).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("new peer did not wake the selected download");
+        assert_eq!(storage.read("movie.bin").unwrap(), movie);
+        assert!(!storage.exists("index.html"), "unselected optional file fetched");
     }
 
     #[tokio::test]

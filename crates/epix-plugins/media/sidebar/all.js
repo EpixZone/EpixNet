@@ -1311,7 +1311,7 @@ window.initScrollable = function (chrome) {
       })(this));
       this.fixbutton.parents().on("mousemove touchmove", this.animDrag);
       this.fixbutton.parents().on("mousemove touchmove", this.waitMove);
-      return this.fixbutton.parents().one("mouseup touchend touchcancel", (function(_this) {
+      return this.fixbutton.parents().one("mouseup.sidebarDrag touchend.sidebarDrag touchcancel.sidebarDrag", (function(_this) {
         return function(e) {
           e.preventDefault();
           return _this.stopDrag();
@@ -1650,7 +1650,9 @@ window.initScrollable = function (chrome) {
 
     Sidebar.prototype.stopDrag = function() {
       var left, top;
-      this.fixbutton.parents().off("mousemove touchmove");
+      // A programmatic open ends the drag without a touchend. Leaving its
+      // one-shot handler armed would swallow the first tap on a control.
+      this.fixbutton.parents().off("mousemove touchmove .sidebarDrag");
       this.fixbutton.off("mousemove touchmove");
       this.fixbutton.css("pointer-events", "");
       $(".drag-bg").remove();
@@ -1973,6 +1975,11 @@ window.initScrollable = function (chrome) {
             if (sidebar.property_drafts["input-autodownload_bigfile_size_limit"] === value) delete sidebar.property_drafts["input-autodownload_bigfile_size_limit"];
           }
         });
+      });
+      this.tag.find(".cancel-download").off("click").on("click", function() {
+        return sidebar.runAction("#" + this.id, "sidebarCancelOptionalDownload", {
+          inner_path: this.getAttribute("data-path")
+        }, {error: "Could not cancel download"});
       });
       bind("#button-autodownload_previous", "siteDownloadOptionalPrevious", {}, {
         error: "Could not download previous files", type: "info", accept: function(res) { return res && (res.status === "started" || res.status === "complete"); },

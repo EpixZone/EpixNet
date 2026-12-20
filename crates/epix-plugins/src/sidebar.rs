@@ -37,7 +37,12 @@ impl Plugin for SidebarPlugin {
     }
 
     fn ws_commands(&self) -> Vec<Arc<dyn WsCommand>> {
-        vec![Arc::new(SidebarGetHtmlTag), Arc::new(SidebarGetPeers), Arc::new(XiteSetSizeLimit)]
+        vec![
+            Arc::new(SidebarGetHtmlTag),
+            Arc::new(SidebarGetPeers),
+            Arc::new(SidebarCancelOptionalDownload),
+            Arc::new(XiteSetSizeLimit),
+        ]
     }
 
     fn append_js(&self) -> Option<&'static [u8]> {
@@ -73,6 +78,12 @@ impl WsCommand for SidebarGetHtmlTag {
         let address = s.address()?.to_string();
         let mut info = s.state.xite_info(&address).await;
         info["sidebar_details"] = s.state.sidebar_details(&address).await;
+        // A gateway serves a read-only sidebar too. Keep the user's selected
+        // files out of gateway responses, page sessions and shared siteInfo.
+        if s.trusted || (s.wrapper && !s.state.ui_restrict().await) {
+            info["sidebar_details"]["pending_downloads"] =
+                json!(s.state.pending_optional_downloads(&address).await);
+        }
         info["sidebar_details"]["peer_share_url"] = json!(s.state.sidebar_peer_share_url(&address).await);
         let granted = info["settings"]["permissions"].as_array().is_some_and(|permissions| {
             permissions.iter().any(|p| p == epix_ui::state::PRIVATE_CHANNELS)
@@ -97,6 +108,23 @@ impl WsCommand for SidebarGetHtmlTag {
             })
             .unwrap_or_default();
         Ok(Value::String(render_sidebar(&address, &info, counts, recv, sent, &includes, map_open)))
+    }
+}
+
+/// Cancel only the named selection on the wrapper's bound xite. A download
+/// may already have finished between displaying the row and clicking Cancel.
+struct SidebarCancelOptionalDownload;
+
+#[async_trait]
+impl WsCommand for SidebarCancelOptionalDownload {
+    fn name(&self) -> &'static str {
+        "sidebarCancelOptionalDownload"
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let path = p["inner_path"].as_str().ok_or("inner_path required")?;
+        s.state.cancel_optional_download(s.address()?, path).await?;
+        Ok(json!("ok"))
     }
 }
 
@@ -565,6 +593,8 @@ fn render_sidebar(
         storage_breakdown = details::storage(detail, language),
     ));
 
+    b.push_str(&details::pending_downloads(detail, language, serving && download_optional));
+
     // Size limit
     let percent_used = pct(size_mb, size_limit as f64);
     b.push_str(&format!(
@@ -905,6 +935,28 @@ mod tests {
             let html = render_sidebar("1abc.epix", &info2, counts, 0, 0, &[], true);
             assert!(html.contains("<h1>1abc.epix</h1>"), "blank title keeps the address fallback");
         }
+    }
+
+    #[test]
+    fn pending_downloads_keep_exact_paths_and_remain_cancellable_while_paused() {
+        let mut info = json!({"settings": {"serving": false, "download_optional": true},
+            "sidebar_details": {"pending_downloads": ["a/file.bin", "b' <tag>&/file.bin"]}});
+        let render = |info: &Value| {
+            render_sidebar("example", info, PeerCounts::default(), 0, 0, &[], true)
+        };
+        let html = render(&info);
+        let files = html.split("id='sidebar-panel-files'").nth(1).unwrap()
+            .split("id='sidebar-panel-manage'").next().unwrap();
+        assert!(files.contains("Pending downloads (2)"));
+        assert!(files.contains("Downloads are paused."));
+        assert_eq!(files.matches("class='button cancel-download'").count(), 2);
+        assert!(files.contains("data-path='a/file.bin'"));
+        assert!(files.contains("data-path='b&#39; &lt;tag&gt;&amp;/file.bin'"));
+        assert!(!files.contains("<tag>"));
+        info["settings"]["serving"] = json!(true);
+        assert!(render(&info).contains("These files will download when peers are available."));
+        info["sidebar_details"]["pending_downloads"] = json!([]);
+        assert!(!render(&info).contains("Pending downloads"));
     }
 
     #[test]

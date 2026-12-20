@@ -93,6 +93,38 @@ pub fn database(details: &Value, language: &str) -> String {
     html
 }
 
+pub fn pending_downloads(details: &Value, language: &str, active: bool) -> String {
+    let Some(files) = details["pending_downloads"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+    else {
+        return String::new();
+    };
+    let status = if active {
+        "These files will download when peers are available."
+    } else {
+        "Downloads are paused."
+    };
+    let mut html = format!(
+        "<li class='sidebar-section sidebar-downloads'><h2>{} ({})</h2>\
+         <p class='sidebar-help'>{}</p><ul class='sidebar-pending-files'>",
+        t(language, "Pending downloads"),
+        files.len(),
+        t(language, status)
+    );
+    let cancel = t(language, "Cancel");
+    for (index, path) in files.iter().filter_map(Value::as_str).enumerate() {
+        let path = esc(path);
+        html.push_str(&format!(
+            "<li><bdi class='sidebar-detail-path' id='download-path-{index}' dir='ltr'>{path}</bdi>\
+             <button type='button' class='button cancel-download' id='cancel-download-{index}' \
+              data-path='{path}' aria-describedby='download-path-{index}'>{cancel}</button></li>"
+        ));
+    }
+    html.push_str("</ul></li>");
+    html
+}
+
 pub fn pending(files: &Value, language: &str) -> String {
     let Some(files) = files.as_object() else {
         return String::new();
