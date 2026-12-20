@@ -30,6 +30,8 @@ epix-protocol = { path = "../epix-protocol" }
 epix-transport = { path = "../epix-transport" }
 epix-propagation = { path = "../epix-propagation" }
 epix-worker = { path = "../epix-worker" }
+zeroize = "1"
+chacha20poly1305 = "0.11"
 epix-crypt = { path = "../epix-crypt" }
 epix-chain = { path = "../epix-chain" }
 # The BitTorrent engine the /bt/stream endpoint drives. Optional: pulled in only

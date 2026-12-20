@@ -28,9 +28,7 @@ fn device(e: &PairwiseEngine, xid: &str, pk_idx: u32, exp: i64) -> Device {
     let secret = e.new_prekey(&id, &rand32(), pk_idx);
     let mut bundle = e.build_bundle(&id, xid, &secret, pk_idx, exp, &inst);
     let key = epix_crypt::new_seed();
-    bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
-    let payload = e.bundle_auth_payload(&bundle).unwrap();
-    bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+    e.sign_bundle(&id, &mut bundle, &key).unwrap();
     assert!(e.verify_bundle(&bundle));
     let info = e.bundle_info(&bundle).unwrap();
     assert_eq!(info.ik, e.identity_key(&id));
@@ -195,19 +193,21 @@ fn a_bad_session_blob_or_an_oversized_payload_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn a_new_session_requires_an_authenticated_v5_bundle() {
+fn a_new_session_requires_an_authenticated_v6_bundle() {
     let e = PairwiseEngine;
     let alice = device(&e, "alice.epix", 1, 3000);
     let bob = device(&e, "bob.epix", 5, 3004);
     let start = |bundle: &Value| e.begin_session(&alice.id, &alice.inst, bundle, CHANNEL, 1);
     let mut changed = bob.bundle.clone();
-    changed["v"] = json!(4);
+    changed["v"] = json!(5);
     assert!(e.bundle_info(&changed).is_none());
     assert!(start(&changed).is_err());
-    changed["v"] = json!(5);
-    changed["auth_sig"] = alice.bundle["auth_sig"].clone();
-    assert!(start(&changed).is_err());
-    changed.as_object_mut().unwrap().remove("auth_sig");
-    assert!(start(&changed).is_err());
+    for field in ["auth_sig", "dsa_sig"] {
+        let mut changed = bob.bundle.clone();
+        changed[field] = alice.bundle[field].clone();
+        assert!(start(&changed).is_err());
+        changed.as_object_mut().unwrap().remove(field);
+        assert!(start(&changed).is_err());
+    }
     assert!(start(&bob.bundle).is_ok());
 }

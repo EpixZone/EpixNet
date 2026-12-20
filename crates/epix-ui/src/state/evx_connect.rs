@@ -61,13 +61,62 @@ async fn preflight(
     fetcher: Arc<dyn EdxFetcher>,
     peer: PeerAddr,
     target: String,
+    expected: Option<&str>,
 ) -> Option<(Arc<dyn EdxFetcher>, PeerAddr, Outbound)> {
     let (dial, hello) = Dial::start(&target)?;
     let proof = fetcher.evx_exchange(peer.clone(), hello).await?;
-    Some((fetcher, peer, dial.verify(&proof)?))
+    Some((fetcher, peer, dial.verify(&proof, expected)?))
 }
 
 impl AppState {
+    /// A locally accepted Xite root is the publisher trust anchor. A peer
+    /// with no local copy can still use the classical address for first use.
+    pub(super) async fn evx_publisher_key(&self, address: &str) -> Result<Option<String>, String> {
+        let xites = self.xites.read().await;
+        let Some(entry) = self.resolve_xite(&xites, address) else {
+            return Ok(None);
+        };
+        let mut expected = None;
+        // A direct placeholder and an enrolled .epix alias may coexist.
+        // Check every matching registration rather than trusting map order.
+        for item in xites.values() {
+            let Some(root) = item.content.as_ref() else { continue };
+            if !std::ptr::eq(item, entry) && root["address"] != address {
+                continue;
+            }
+            let Some(key) = epix_content::publisher::public_key(root)? else { continue };
+            if root["address"] != address || expected.is_some_and(|old| old != key) {
+                return Err("Conflicting EpixNet publisher registrations".into());
+            }
+            expected = Some(key);
+        }
+        Ok(expected.map(str::to_owned))
+    }
+
+    pub(super) async fn require_evx_key(&self, name: &str, verified: &str) -> Result<(), &'static str> {
+        if self
+            .evx_publisher_key(name)
+            .await
+            .map_err(|_| "invalid publisher")?
+            .is_some_and(|pin| pin != verified)
+        {
+            return Err("EpixNet publisher changed");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn evx_owner_seed(
+        &self,
+        address: &str,
+    ) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        let seed = self.publisher_seed(address).await;
+        let expected = self.evx_publisher_key(address).await.ok()?;
+        if expected.is_some_and(|key| key != epix_crypt::hybrid::public_key(&seed)) {
+            return None;
+        }
+        Some(seed)
+    }
+
     /// Install the plugin's live policy and guest mailbox. The policy takes
     /// the local xite followed by its peer, in either direction. An empty
     /// peer asks whether the target is listening, before authentication.
@@ -93,14 +142,12 @@ impl AppState {
     }
 
     async fn evx_owner_active(&self, address: &str) -> bool {
-        !self.offline_by_policy()
-            && self.plugin_enabled("Evx").await
-            && self
-                .xites
-                .read()
-                .await
-                .get(address)
-                .is_some_and(|x| x.settings.own && x.settings.serving)
+        if self.offline_by_policy() || !self.plugin_enabled("Evx").await {
+            return false;
+        }
+        let xites = self.xites.read().await;
+        self.resolve_xite(&xites, address)
+            .is_some_and(|x| x.settings.own && x.settings.serving)
     }
 
     /// Send a broker-authorized message. The source is the broker's bound
@@ -128,19 +175,32 @@ impl AppState {
                 .outgoing
                 .acquire()
                 .ok_or("EpixNet exchange rate limit")?;
+            let expected = self
+                .evx_publisher_key(to)
+                .await
+                .map_err(|_| "invalid target publisher")?;
             let (fetcher, peer, channel) = self
-                .find_evx_host(to, preflight)
+                .find_evx_host(to, |fetcher, peer, target| {
+                    preflight(fetcher, peer, target, expected.as_deref())
+                })
                 .await
                 .ok_or("no authenticated EpixNet listener")?;
             let key = self
                 .xite_privatekey(from)
                 .await
                 .ok_or("no saved source key")?;
+            let seed = self
+                .evx_owner_seed(from)
+                .await
+                .ok_or("EpixNet source unavailable")?;
             if !self.evx_owner_active(from).await || !(responder.allows)(from, to) {
                 return Err("EpixNet source unavailable");
             }
+            // Discovery can race an enrollment. Recheck before disclosure.
+            let target_key = channel.target_key().to_owned();
+            self.require_evx_key(to, &target_key).await?;
             let (reply, packet) = channel
-                .request(from, &key, &data)
+                .request(from, &key, &seed, &data)
                 .ok_or("EpixNet request failed")?;
             let ciphertext = fetcher
                 .evx_exchange(peer, packet)
@@ -149,6 +209,7 @@ impl AppState {
             if !self.evx_owner_active(from).await || !(responder.allows)(from, to) {
                 return Err("EpixNet source unavailable");
             }
+            self.require_evx_key(to, &target_key).await?;
             reply.read(&ciphertext).ok_or("invalid EpixNet reply")
         })
         .await
@@ -169,10 +230,11 @@ impl AppState {
                 }
                 responder.incoming.acquire()?;
                 let key = self.xite_privatekey(&target).await?;
+                let seed = self.evx_owner_seed(&target).await?;
                 if !(responder.allows)(&target, "") {
                     return None;
                 }
-                let (channel, proof) = Inbound::open(&target, &key, &hello)?;
+                let (channel, proof) = Inbound::open(&target, &key, &seed, &hello)?;
                 let mut pending = responder.pending.lock().ok()?;
                 pending.retain(|_, item| item.opened.elapsed() < CALL_TIMEOUT);
                 if pending.len() >= MAX_PENDING {
@@ -198,6 +260,9 @@ impl AppState {
                 }
                 let target = pending.target;
                 let (reply, source, data) = pending.channel.read(&ciphertext)?;
+                self.require_evx_key(&source, reply.source_key())
+                    .await
+                    .ok()?;
                 if source == target
                     || !self.evx_owner_active(&target).await
                     || !(responder.allows)(&target, &source)
@@ -213,6 +278,9 @@ impl AppState {
                 if !self.evx_owner_active(&target).await || !(responder.allows)(&target, &source) {
                     return None;
                 }
+                self.require_evx_key(&source, reply.source_key())
+                    .await
+                    .ok()?;
                 reply.send(&response)
             }
         }

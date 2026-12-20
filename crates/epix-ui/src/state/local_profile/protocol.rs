@@ -1,14 +1,23 @@
 //! Versioned, xite-bound local profiles. Keys never cross the command boundary.
-//! Private groups use existing ECIES independently for each authenticated member.
+//! Version 2 requires both signatures and hybrid recipient encryption.
+//! Version 1 remains readable for local history only.
 //! This format does not provide forward secrecy or conceal traffic metadata.
 use base64::{engine::general_purpose::STANDARD, Engine};
+use epix_crypt::{hybrid, sealed};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use zeroize::Zeroizing;
 
-pub(super) const PROTOCOL: &str = "epix-local-profile/1";
+pub(super) const LEGACY: &str = "epix-local-profile/1";
+pub(super) const PROTOCOL: &str = "epix-local-profile/2";
+pub(super) const DOCUMENT_DOMAIN: &str = "EpixNet-local-profile-document-v2";
+const SIGN_DOMAIN: &str = "EpixNet-local-profile-v2";
 pub(super) const MAX_MEMBERS: usize = 8;
 pub(super) const MAX_TEXT: usize = 4096;
-pub(super) const MAX_RECORD: usize = 192 * 1024;
+const LEGACY_MAX_RECORD: usize = 192 * 1024;
+// Includes eight signed profiles with optional xID links, a signed group,
+// message, key wraps and envelope. Documents retain their 512 KiB cap.
+pub(super) const MAX_RECORD: usize = 288 * 1024;
 pub(super) const MAX_BOX: usize = 16 * 1024;
 
 #[derive(Clone)]
@@ -17,7 +26,11 @@ pub(super) struct Keys {
     pub author: String,
     sign: String,
     encrypt: String,
+    legacy_public: String,
     pub public: String,
+    signing_seed: Zeroizing<[u8; 32]>,
+    recipient_seed: Zeroizing<[u8; 32]>,
+    pub dsa_key: String,
 }
 
 impl Keys {
@@ -35,10 +48,24 @@ impl Keys {
             "epix/local-profile/encrypt/v1",
             xite,
         ));
+        let signing_seed = Zeroizing::new(super::super::AppState::consumer_seed(
+            seed,
+            "epix/local-profile/ml-dsa-65/v2",
+            xite,
+        ));
+        let recipient_seed = Zeroizing::new(super::super::AppState::consumer_seed(
+            seed,
+            "epix/local-profile/x-wing/v2",
+            xite,
+        ));
         Ok(Self {
+            dsa_key: hybrid::public_key(&signing_seed),
+            public: sealed::public_key(&recipient_seed),
+            signing_seed,
+            recipient_seed,
             xite: xite.into(),
             author: epix_crypt::privatekey_to_address(&sign)?,
-            public: hex::encode(epix_crypt::private_to_compressed_pubkey(&encrypt)?),
+            legacy_public: hex::encode(epix_crypt::private_to_compressed_pubkey(&encrypt)?),
             sign,
             encrypt,
         })
@@ -50,40 +77,80 @@ impl Keys {
             .map_err(|error| error.to_string())
     }
 
-    fn sign(&self, mut record: Value) -> Result<Value, String> {
-        record["sign"] = json!(epix_crypt::sign(&signed_data(&record), &self.sign)?);
+    pub fn document_signature(&self, data: &[u8]) -> Result<String, String> {
+        hybrid::sign_detached(&self.signing_seed, DOCUMENT_DOMAIN, data)
+    }
+
+    fn sign(&self, record: Value) -> Result<Value, String> {
+        self.sign_with(record, &self.sign)
+    }
+
+    fn sign_with(&self, mut record: Value, classical_key: &str) -> Result<Value, String> {
+        record["dsa_key"] = json!(self.dsa_key);
+        let payload = signed_data(&record);
+        record["sign"] = json!({
+            "secp256k1":epix_crypt::sign(&payload, classical_key)?,
+            "ml_dsa_65":hybrid::sign_detached(&self.signing_seed, SIGN_DOMAIN, payload.as_bytes())?,
+        });
         Ok(record)
+    }
+
+    pub fn check_own(&self, profile: &Value) -> Result<(), String> {
+        verify_profile(profile, &self.xite)?;
+        let matches = if is_v2(profile) {
+            profile["encryption_key"] == self.public && profile["dsa_key"] == self.dsa_key
+        } else {
+            profile["encryption_key"] == self.legacy_public
+        };
+        if profile["author"] != self.author || !matches {
+            return Err("Stored local profile does not match this identity".into());
+        }
+        Ok(())
     }
 
     pub fn profile(&self, name: &str, old: Option<&Value>) -> Result<Value, String> {
         bounded_text(name, 80)?;
         if let Some(old) = old {
-            verify_profile(old, &self.xite)?;
-            if old["author"] != self.author || old["encryption_key"] != self.public {
-                return Err("Stored local profile does not match this identity".into());
+            self.check_own(old)?;
+            if !is_v2(old) && !old["xid"].is_null() {
+                return Err("Relink the xID to upgrade this local profile".into());
             }
         }
+        self.new_profile(name, old)
+    }
+
+    fn new_profile(&self, name: &str, old: Option<&Value>) -> Result<Value, String> {
         self.sign(json!({"protocol":PROTOCOL,"kind":"profile","xite":self.xite,
             "author":self.author,"encryption_key":self.public,"display_name":name,
             "created_at":old.and_then(|v|v["created_at"].as_u64()).unwrap_or_else(|| epix_core::now_secs().max(0) as u64),
-            "xid":old.and_then(|v|v.get("xid")).cloned().unwrap_or(Value::Null)}))
+            "xid":old.filter(|record|is_v2(record)).and_then(|v|v.get("xid")).cloned().unwrap_or(Value::Null)}))
+    }
+
+    pub fn upgrade(&self, profile: &Value) -> Result<Value, String> {
+        if is_v2(profile) {
+            self.check_own(profile)?;
+            Ok(profile.clone())
+        } else {
+            self.profile(string(profile, "display_name")?, Some(profile))
+        }
     }
 
     pub fn link(&self, profile: &Value, identity: &epix_user::Identity) -> Result<Value, String> {
-        verify_profile(profile, &self.xite)?;
-        let mut link = json!({"protocol":PROTOCOL,"kind":"xid-link","xite":self.xite,
+        self.check_own(profile)?;
+        let link = self.sign_with(
+            json!({"protocol":PROTOCOL,"kind":"xid-link","xite":self.xite,
             "author":identity.auth_address,"name":identity.xid(),"profile_author":self.author,
-            "encryption_key":self.public});
-        link["sign"] = json!(epix_crypt::sign(
-            &signed_data(&link),
-            &identity.auth_privatekey
-        )?);
-        let mut profile = profile.clone();
+            "encryption_key":self.public}),
+            &identity.auth_privatekey,
+        )?;
+        let mut profile = self.new_profile(string(profile, "display_name")?, Some(profile))?;
         profile["xid"] = link;
         self.sign(profile)
     }
 
     pub fn public_post(&self, profile: &Value, room: &str, text: &str) -> Result<Value, String> {
+        self.check_own(profile)?;
+        require_v2(profile)?;
         bounded_text(room, 80)?;
         bounded_text(text, MAX_TEXT)?;
         self.sign(json!({"protocol":PROTOCOL,"kind":"public","xite":self.xite,
@@ -93,6 +160,11 @@ impl Keys {
 
     pub fn group(&self, title: &str, profiles: &[Value], own: &Value) -> Result<Value, String> {
         bounded_text(title, 120)?;
+        self.check_own(own)?;
+        require_v2(own)?;
+        for member in profiles {
+            require_v2(member)?;
+        }
         let mut members = profiles.to_vec();
         if !members.iter().any(|p| p["author"] == self.author) {
             members.push(own.clone());
@@ -105,8 +177,9 @@ impl Keys {
     }
 
     pub fn seal(&self, group: &Value, kind: &str, text: &str) -> Result<Value, String> {
+        require_v2(group)?;
         let members = verify_group(group, &self.xite)?;
-        require_member(members, &self.author, &self.public)?;
+        self.require_member(members, group)?;
         if kind == "message" {
             bounded_text(text, MAX_TEXT)?;
         } else if kind != "invitation" || !text.is_empty() {
@@ -117,31 +190,26 @@ impl Keys {
         let message = self.sign(json!({"protocol":PROTOCOL,"kind":kind,"xite":self.xite,
             "author":self.author,"id":id,"sent_at":sent_at,"text":text,
             "group_id":group_id(group),"group":group}))?;
-        let plaintext = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
-        if plaintext.len() > MAX_BOX - 256 {
-            return Err("Private message exceeds the bounded format".into());
-        }
-        let mut boxes = Vec::with_capacity(members.len());
-        for member in members {
-            let key = hex::decode(string(member, "encryption_key")?)
-                .map_err(|_| "Invalid encryption key")?;
-            let (encrypted, _) = epix_crypt::ecies::ecies_encrypt(&plaintext, &key)?;
-            boxes.push(STANDARD.encode(encrypted));
-        }
-        // Random ordering avoids exposing the canonical member ordering.
-        for i in (1..boxes.len()).rev() {
-            let mut random = [0u8; 8];
-            getrandom::fill(&mut random).map_err(|_| "Random source unavailable")?;
-            boxes.swap(i, (u64::from_le_bytes(random) % (i as u64 + 1)) as usize);
-        }
-        self.sign(
-            json!({"protocol":PROTOCOL,"kind":"private","xite":self.xite,
-            "author":self.author,"id":id,"sent_at":sent_at,"boxes":boxes}),
-        )
+        let mut envelope = json!({"protocol":PROTOCOL,"kind":"private","xite":self.xite,
+            "author":self.author,"id":id,"sent_at":sent_at});
+        super::boxes::seal(&mut envelope, members, &message)?;
+        self.sign(envelope)
     }
 
     pub fn open(&self, envelope: &Value, budget: &mut usize) -> Result<Value, String> {
         verify_envelope(envelope, &self.xite)?;
+        let bytes = Zeroizing::new(if is_v2(envelope) {
+            super::boxes::open(envelope, &self.recipient_seed, budget)?
+        } else {
+            self.open_legacy(envelope, budget)?
+        });
+        let message: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid private message")?;
+        self.verify_opened(&message, envelope)?;
+        Ok(message)
+    }
+
+    fn open_legacy(&self, envelope: &Value, budget: &mut usize) -> Result<Vec<u8>, String> {
         for ciphertext in envelope["boxes"].as_array().ok_or("Missing boxes")? {
             if *budget == 0 {
                 return Err("Private read budget exhausted".into());
@@ -153,13 +221,21 @@ impl Keys {
             let Ok(plaintext) = epix_crypt::ecies::ecies_decrypt(&blob, &self.encrypt) else {
                 continue;
             };
-            let message: Value =
-                serde_json::from_slice(&plaintext).map_err(|_| "Invalid private message")?;
-            self.verify_opened(&message, envelope)?;
-            return Ok(message);
+            return Ok(plaintext);
         }
         Err("Not a recipient".into())
     }
+    fn require_member(&self, members: &[Value], record: &Value) -> Result<(), String> {
+        let member = members
+            .iter()
+            .find(|p| p["author"] == self.author)
+            .ok_or("Not a group member")?;
+        if member["protocol"] != record["protocol"] {
+            return Err("Membership protocol mismatch".into());
+        }
+        self.check_own(member)
+    }
+
     fn verify_opened(&self, message: &Value, envelope: &Value) -> Result<(), String> {
         verify_signed(message, &self.xite)?;
         fields(
@@ -169,14 +245,20 @@ impl Keys {
                 "sign",
             ],
         )?;
-        for name in ["id", "author", "sent_at"] {
+        for name in ["protocol", "id", "author", "sent_at", "dsa_key"] {
             if message[name] != envelope[name] {
                 return Err("Private message binding mismatch".into());
             }
         }
         let members = verify_group(&message["group"], &self.xite)?;
-        require_member(members, &self.author, &self.public)?;
-        if !members.iter().any(|p| p["author"] == message["author"]) {
+        if message["protocol"] != message["group"]["protocol"] {
+            return Err("Private group protocol mismatch".into());
+        }
+        if envelope["boxes"].as_array().map(Vec::len) != Some(members.len()) {
+            return Err("Private group recipient count mismatch".into());
+        }
+        self.require_member(members, message)?;
+        if !members.iter().any(|p| same_signer(p, message)) {
             return Err("Sender is not a group member".into());
         }
         if message["group_id"] != group_id(&message["group"]) {
@@ -192,9 +274,25 @@ impl Keys {
     }
 }
 
+pub(super) fn is_v2(record: &Value) -> bool {
+    record["protocol"] == PROTOCOL
+}
+
+fn require_v2(record: &Value) -> Result<(), String> {
+    if !is_v2(record) {
+        return Err("Upgrade member profiles and create a new private group before sending".into());
+    }
+    Ok(())
+}
+
+fn same_signer(a: &Value, b: &Value) -> bool {
+    a["author"] == b["author"] && a["protocol"] == b["protocol"] && a["dsa_key"] == b["dsa_key"]
+}
+
 fn signed_data(record: &Value) -> String {
+    let version = if is_v2(record) { 2 } else { 1 };
     format!(
-        "epix/local-profile/record/v1\0{}",
+        "epix/local-profile/record/v{version}\0{}",
         epix_content::record_signed_data(record)
     )
 }
@@ -207,14 +305,34 @@ pub(super) fn group_id(group: &Value) -> String {
 
 fn verify_signed(record: &Value, xite: &str) -> Result<(), String> {
     let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_RECORD || record["protocol"] != PROTOCOL || record["xite"] != xite {
+    let max = match record["protocol"].as_str() {
+        Some(PROTOCOL) => MAX_RECORD,
+        Some(LEGACY) => LEGACY_MAX_RECORD,
+        _ => return Err("Unsupported local profile protocol".into()),
+    };
+    if bytes.len() > max || record["xite"] != xite {
         return Err("Invalid local profile scope or size".into());
     }
     let author = string(record, "author")?;
-    let signature = string(record, "sign")?;
+    let payload = signed_data(record);
+    let signature = if is_v2(record) {
+        let sig = &record["sign"];
+        fields(sig, &["secp256k1", "ml_dsa_65"])?;
+        if !hybrid::verify_detached(
+            string(record, "dsa_key")?,
+            SIGN_DOMAIN,
+            payload.as_bytes(),
+            string(sig, "ml_dsa_65")?,
+        ) {
+            return Err("Invalid local profile ML-DSA signature".into());
+        }
+        string(sig, "secp256k1")?
+    } else {
+        string(record, "sign")?
+    };
     if !epix_crypt::is_valid_address(author)
         || !epix_crypt::is_canonical_recoverable_signature(signature)
-        || !epix_crypt::verify(&signed_data(record), author, signature)
+        || !epix_crypt::verify(&payload, author, signature)
     {
         return Err("Invalid local profile signature".into());
     }
@@ -242,15 +360,26 @@ pub(super) fn verify_profile(profile: &Value, xite: &str) -> Result<(), String> 
     }
     bounded_text(string(profile, "display_name")?, 80)?;
     let public = string(profile, "encryption_key")?;
+    if is_v2(profile) {
+        if !sealed::valid_public_key(public) {
+            return Err("Invalid profile X-Wing key".into());
+        }
+    } else {
+        check_legacy_key(public)?;
+    }
+    if !profile["xid"].is_null() {
+        verify_link(&profile["xid"], profile, xite)?;
+    }
+    Ok(())
+}
+
+fn check_legacy_key(public: &str) -> Result<(), String> {
     let bytes = hex::decode(public).map_err(|_| "Invalid profile encryption key")?;
     if bytes.len() != 33 || !matches!(bytes[0], 2 | 3) {
         return Err("Invalid profile encryption key".into());
     }
     // This validates the curve point too, without creating or retaining a private key.
     epix_crypt::pubkey_to_address(&bytes)?;
-    if !profile["xid"].is_null() {
-        verify_link(&profile["xid"], profile, xite)?;
-    }
     Ok(())
 }
 
@@ -271,6 +400,8 @@ fn verify_link(link: &Value, profile: &Value, xite: &str) -> Result<(), String> 
     )?;
     if link["kind"] != "xid-link"
         || link["profile_author"] != profile["author"]
+        || link["protocol"] != profile["protocol"]
+        || link["dsa_key"] != profile["dsa_key"]
         || link["encryption_key"] != profile["encryption_key"]
     {
         return Err("Invalid xID profile binding".into());
@@ -303,7 +434,7 @@ pub(super) fn verify_public(record: &Value, xite: &str) -> Result<(), String> {
     bounded_text(string(record, "room")?, 80)?;
     bounded_text(string(record, "text")?, MAX_TEXT)?;
     verify_profile(&record["profile"], xite)?;
-    if record["profile"]["author"] != record["author"] {
+    if !same_signer(&record["profile"], record) {
         return Err("Author profile mismatch".into());
     }
     Ok(())
@@ -321,6 +452,11 @@ pub(super) fn verify_envelope(record: &Value, xite: &str) -> Result<(), String> 
         return Err("Not a private envelope".into());
     }
     message_id(record)?;
+    if is_v2(record) {
+        // The authenticated body and exact-length X-Wing wraps are bounded
+        // and checked together immediately before decryption.
+        return Ok(());
+    }
     let boxes = record["boxes"].as_array().ok_or("Missing ciphertexts")?;
     if boxes.is_empty() || boxes.len() > MAX_MEMBERS {
         return Err("Invalid recipient count".into());
@@ -359,27 +495,19 @@ pub(super) fn verify_group<'a>(group: &'a Value, xite: &str) -> Result<&'a Vec<V
     let mut previous = "";
     for profile in members {
         verify_profile(profile, xite)?;
+        if profile["protocol"] != group["protocol"] {
+            return Err("Group contains mismatched profile versions".into());
+        }
         let author = string(profile, "author")?;
         if !seen.insert(author) || author <= previous {
             return Err("Group members must be unique and sorted".into());
         }
         previous = author;
     }
-    if !seen.contains(string(group, "author")?) {
+    if !members.iter().any(|p| same_signer(p, group)) {
         return Err("Group creator is not a member".into());
     }
     Ok(members)
-}
-
-fn require_member(members: &[Value], author: &str, public: &str) -> Result<(), String> {
-    if members
-        .iter()
-        .any(|p| p["author"] == author && p["encryption_key"] == public)
-    {
-        Ok(())
-    } else {
-        Err("Not a group member".into())
-    }
 }
 
 pub(super) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -399,7 +527,14 @@ pub(super) fn bounded_text(text: &str, limit: usize) -> Result<(), String> {
 }
 fn fields(value: &Value, allowed: &[&str]) -> Result<(), String> {
     let object = value.as_object().ok_or("Expected object")?;
-    if object.len() != allowed.len() || object.keys().any(|k| !allowed.contains(&k.as_str())) {
+    let mut expected = allowed.to_vec();
+    if is_v2(value) {
+        expected.push("dsa_key");
+        if value["kind"] == "private" {
+            expected.push("body");
+        }
+    }
+    if object.len() != expected.len() || expected.iter().any(|k| !object.contains_key(*k)) {
         Err("Invalid record fields".into())
     } else {
         Ok(())

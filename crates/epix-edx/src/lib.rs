@@ -3,8 +3,8 @@
 //! One protocol over every overlay: frames are postcard-encoded with a
 //! small header and ≤64 KiB continuation frames, multiplexed yamux-style
 //! over the single ordered `PeerStream` a `Transport` yields, so the same
-//! code path serves clearnet TCP (Noise-XX mandatory, node-key channel
-//! binding), Tor, I2P, and Reticulum. Object bytes travel as bao verified
+//! code path serves clearnet TCP, Tor, I2P, and Reticulum with mandatory
+//! hybrid Noise and node-key channel binding. Object bytes travel as bao verified
 //! streams decoded incrementally into the sparse store — a whole range is
 //! never buffered in RAM.
 //!
@@ -24,6 +24,8 @@ pub mod link;
 pub mod msg;
 pub mod noise;
 mod noise_crypto;
+mod noise_kem;
+pub mod proof;
 pub mod pace;
 pub mod sched;
 pub mod server;
@@ -32,7 +34,7 @@ pub mod sim;
 /// First-byte magic for EDX framing. The clearnet accept loop drops a
 /// connection whose first byte is not `MAGIC[0]` before spending anything
 /// on it — BT crawlers hit the announced fileserver port constantly.
-pub const MAGIC: [u8; 4] = *b"EDX1";
+pub const MAGIC: [u8; 4] = *b"EDX2";
 
 /// Maximum payload bytes in one frame. Large verified ranges are split
 /// into continuation frames of at most this size so a slow stream cannot

@@ -1,15 +1,16 @@
-//! The published key bundle, version 5, and the prekey generation behind it.
+//! The published key bundle, version 6, and the prekey generation behind it.
 //!
-//! A device publishes one bundle: its permanent identity key `ik`, and one
+//! A device publishes its permanent keys (`ik` and `dsa_pk`) and one
 //! prekey generation, which is an X25519 prekey `spk` together with an
 //! ML-KEM-1024 key `pqk`. A generation is made from fresh randomness, stored by
-//! the node and deleted when it is no longer needed; nothing here can be
-//! computed again from the device seed. The node signs the bundle with the
-//! identity's linked auth key and stores it in the directory.
+//! the node and deleted when it is no longer needed. Only the permanent
+//! keys can be recovered from the device seed. The linked auth key and the
+//! device's ML-DSA-65 key both sign the entire bundle.
 //!
 //! ```json
-//! {"v":5,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
-//!  "pk_idx":7,"exp":2986,"inst":"<16 bytes, base64>","auth":"...","auth_sig":"..."}
+//! {"v":6,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
+//!  "pk_idx":7,"exp":2986,"inst":"<16 bytes, base64>","auth":"...","auth_sig":"...",
+//!  "dsa_pk":"<1952 bytes, base64>","dsa_sig":"<3309 bytes, base64>"}
 //! ```
 //!
 //! - `pk_idx` counts the generations of one device.
@@ -21,17 +22,22 @@
 use crate::crypto::kdf;
 use crate::{curve, pq};
 use base64::Engine as _;
+use ml_dsa::{
+    EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, Signer, SigningKey, Verifier,
+    VerifyingKey,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// The only bundle version this build reads or writes.
-/// Version 5 commits the signer to the Triple Ratchet. There is no optional
-/// capability bit or fallback to a version 4 conversation.
-pub const BUNDLE_V: i64 = 5;
+/// Version 6 requires both signatures. There is no classical-only fallback.
+pub const BUNDLE_V: i64 = 6;
 
 /// The exact field set of a signed bundle.
 const FIELDS: &[&str] = &[
-    "auth", "auth_sig", "exp", "ik", "inst", "pk_idx", "pqk", "spk", "v", "xid",
+    "auth", "auth_sig", "dsa_pk", "dsa_sig", "exp", "ik", "inst", "pk_idx", "pqk", "spk", "v",
+    "xid",
 ];
 
 /// A sender refuses a bundle whose `exp` is more than this many weeks after
@@ -39,24 +45,50 @@ const FIELDS: &[&str] = &[
 pub const MAX_EXP_AHEAD_WEEKS: i64 = 17;
 
 const PREKEY_INFO: &str = "epix-channel/prekey/v2";
-const AUTH_PREFIX: &str = "epix-channel/bundle-auth/v3";
+const AUTH_PREFIX: &str = "epix-channel/bundle-auth/v4";
+const DSA_INFO: &str = "epix-channel/bundle-signing/ml-dsa-65/v1";
 const INST_PREFIX: &[u8] = b"epix-channel/inst/v2";
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+fn decode_exact(s: &str, out: &mut [u8]) -> Option<()> {
+    if s.len() != base64::encoded_len(out.len(), true)? {
+        return None;
+    }
+    let n = base64::engine::general_purpose::STANDARD
+        .decode_slice(s, out)
+        .ok()?;
+    (n == out.len()).then_some(())
+}
+
 fn b64d<const N: usize>(s: &str) -> Option<[u8; N]> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .ok()?
-        .try_into()
-        .ok()
+    let mut bytes = [0u8; N];
+    decode_exact(s, &mut bytes)?;
+    Some(bytes)
 }
 
 /// The permanent identity private key of a device.
 pub fn ik_priv(seed: &[u8; 32]) -> [u8; 32] {
     crate::crypto::kdf32("epix-channel/ik/v1", &[], seed)
+}
+
+/// Independent of the linked signing key and of all prekey generations.
+fn signing_key(seed: &[u8; 32]) -> SigningKey<MlDsa65> {
+    let mut secret = Zeroizing::new(ml_dsa::Seed::default());
+    kdf(DSA_INFO, &[], seed, secret.as_mut_slice());
+    SigningKey::from_seed(&secret)
+}
+
+fn signing_public_key(key: &SigningKey<MlDsa65>) -> String {
+    b64(&key.as_ref().encode())
+}
+
+fn read_signing_key(bundle: &Value) -> Option<EncodedVerifyingKey<MlDsa65>> {
+    let mut pk = EncodedVerifyingKey::<MlDsa65>::default();
+    decode_exact(bundle.get("dsa_pk")?.as_str()?, &mut pk)?;
+    Some(pk)
 }
 
 /// The private half of one prekey generation.
@@ -101,8 +133,7 @@ impl PrekeySecret {
     }
 }
 
-/// The unsigned bundle of a device for one generation. The node adds `auth`
-/// and `auth_sig`.
+/// The unsigned bundle of a device for one generation.
 pub fn build_bundle(
     seed: &[u8; 32],
     xid: &str,
@@ -115,6 +146,7 @@ pub fn build_bundle(
         "v": BUNDLE_V,
         "xid": xid,
         "ik": b64(&curve::public_key(&ik_priv(seed))),
+        "dsa_pk": signing_public_key(&signing_key(seed)),
         "spk": b64(&prekey.spk()),
         "pqk": b64(&prekey.pqk()),
         "pk_idx": pk_idx,
@@ -123,8 +155,8 @@ pub fn build_bundle(
     })
 }
 
-/// The payload the linked auth key signs: a fixed prefix, then every field of
-/// the bundle except the signature, rebuilt field by field in sorted order, so
+/// The payload both keys sign: a fixed prefix, then every field of
+/// the bundle except the two signatures, rebuilt field by field in sorted order, so
 /// that neither the order of the JSON nor an unknown field can change what was
 /// signed.
 pub fn bundle_auth_payload(bundle: &Value) -> Option<String> {
@@ -133,6 +165,7 @@ pub fn bundle_auth_payload(bundle: &Value) -> Option<String> {
     }
     let payload = json!({
         "auth": bundle.get("auth")?.as_str()?,
+        "dsa_pk": bundle.get("dsa_pk")?.as_str()?,
         "exp": bundle.get("exp")?.as_i64()?,
         "ik": bundle.get("ik")?.as_str()?,
         "inst": bundle.get("inst")?.as_str()?,
@@ -148,6 +181,35 @@ pub fn bundle_auth_payload(bundle: &Value) -> Option<String> {
     ))
 }
 
+/// Stage the two signatures together. The ML-DSA signer is deterministic so
+/// republishing an unchanged generation yields the same file.
+pub(crate) fn sign_bundle(
+    seed: &[u8; 32],
+    bundle: &mut Value,
+    auth_privatekey: &str,
+) -> Option<()> {
+    let key = signing_key(seed);
+    if bundle.get("dsa_pk")?.as_str()? != signing_public_key(&key)
+        || bundle.get("ik")?.as_str()? != b64(&curve::public_key(&ik_priv(seed)))
+        || !bundle
+            .as_object()?
+            .keys()
+            .all(|field| FIELDS.contains(&field.as_str()))
+    {
+        return None;
+    }
+    let mut candidate = bundle.clone();
+    let auth = epix_crypt::privatekey_to_address(auth_privatekey).ok()?;
+    candidate["auth"] = json!(auth);
+    let payload = bundle_auth_payload(&candidate)?;
+    let classical = epix_crypt::sign_keccak(&payload, auth_privatekey).ok()?;
+    let dsa = key.try_sign(payload.as_bytes()).ok()?;
+    candidate["auth_sig"] = json!(classical);
+    candidate["dsa_sig"] = json!(b64(&dsa.encode()));
+    *bundle = candidate;
+    Some(())
+}
+
 /// SHA-256 of the signed payload. It names the bundle, and so the generation,
 /// in the handshake: a first contact opens only under the bundle it was sealed
 /// to.
@@ -159,6 +221,8 @@ pub fn bundle_hash(bundle: &Value) -> Option<[u8; 32]> {
 #[derive(Clone)]
 pub struct BundleKeys {
     pub ik: [u8; 32],
+    /// SHA-256 of the device's ML-DSA verification key.
+    pub signing_key_hash: [u8; 32],
     pub spk: [u8; 32],
     pub pqk: Box<[u8; pq::PK_LEN]>,
     pub pk_idx: u32,
@@ -168,14 +232,23 @@ pub struct BundleKeys {
     pub hash: [u8; 32],
 }
 
-/// Read the keys of a version 5 bundle. `None` when a field is missing or
+/// Read the keys of a version 6 bundle. `None` when a field is missing or
 /// malformed, when `ik` or `spk` is a point of small order (every exchange
 /// with such a key gives a public constant), or when `pqk` is not a valid
-/// ML-KEM-1024 key. The signature is checked by [`verify_bundle`].
+/// ML-KEM-1024 key. Both signatures are checked by [`verify_bundle`].
 pub fn bundle_keys(bundle: &Value) -> Option<BundleKeys> {
-    if bundle.get("v").and_then(Value::as_i64) != Some(BUNDLE_V) {
-        return None;
-    }
+    read_keys(
+        bundle,
+        &read_signing_key(bundle)?,
+        &bundle_auth_payload(bundle)?,
+    )
+}
+
+fn read_keys(
+    bundle: &Value,
+    signing_key: &EncodedVerifyingKey<MlDsa65>,
+    payload: &str,
+) -> Option<BundleKeys> {
     let field = |name: &str| bundle.get(name).and_then(Value::as_str);
     let ik: [u8; 32] = b64d(field("ik")?)?;
     let spk: [u8; 32] = b64d(field("spk")?)?;
@@ -191,17 +264,18 @@ pub fn bundle_keys(bundle: &Value) -> Option<BundleKeys> {
     let inst: [u8; 16] = b64d(field("inst")?)?;
     Some(BundleKeys {
         ik,
+        signing_key_hash: Sha256::digest(signing_key).into(),
         spk,
         pqk,
         pk_idx,
         exp,
         inst,
-        hash: bundle_hash(bundle)?,
+        hash: Sha256::digest(payload.as_bytes()).into(),
     })
 }
 
-/// Validate a signed version 5 bundle: exactly the ten fields, usable keys,
-/// and the linked auth key's signature over [`bundle_auth_payload`]. The
+/// Validate a signed version 6 bundle: exactly the twelve fields, usable keys,
+/// and both signatures over [`bundle_auth_payload`]. The
 /// loader separately binds the signed xID and auth address to the directory
 /// entry the bundle came from.
 pub fn verify_bundle(bundle: &Value) -> bool {
@@ -219,9 +293,19 @@ pub(crate) fn verified_keys(bundle: &Value) -> Option<BundleKeys> {
     if !epix_crypt::is_canonical_recoverable_signature(auth_sig) {
         return None;
     }
-    let keys = bundle_keys(bundle)?;
+    let pk = read_signing_key(bundle)?;
+    let mut sig = EncodedSignature::<MlDsa65>::default();
+    decode_exact(bundle.get("dsa_sig")?.as_str()?, &mut sig)?;
     let payload = bundle_auth_payload(bundle)?;
-    epix_crypt::verify_keccak(&payload, auth, auth_sig).then_some(keys)
+    let keys = read_keys(bundle, &pk, &payload)?;
+    if !epix_crypt::verify_keccak(&payload, auth, auth_sig) {
+        return None;
+    }
+    let signature = Signature::<MlDsa65>::decode(&sig)?;
+    VerifyingKey::<MlDsa65>::decode(&pk)
+        .verify(payload.as_bytes(), &signature)
+        .ok()?;
+    Some(keys)
 }
 
 /// Whether a sender may start a thread with a bundle of expiry `exp` in a
@@ -264,10 +348,7 @@ pub(crate) mod tests {
     ) -> (Value, PrekeySecret) {
         let prekey = PrekeySecret::generate(seed, &rand32(), pk_idx);
         let mut bundle = build_bundle(seed, xid, &prekey, pk_idx, exp, inst);
-        let key = epix_crypt::new_seed();
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
-        let payload = bundle_auth_payload(&bundle).unwrap();
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        sign_bundle(seed, &mut bundle, &epix_crypt::new_seed()).unwrap();
         (bundle, prekey)
     }
 
@@ -277,28 +358,36 @@ pub(crate) mod tests {
         let inst = [7u8; 16];
         let (bundle, prekey) = signed_bundle(&seed, "bob.epix", 3, 2990, &inst);
         assert!(verify_bundle(&bundle));
-        assert_eq!(bundle.as_object().unwrap().len(), 10);
-        assert_eq!(bundle["v"], 5);
+        assert_eq!(bundle.as_object().unwrap().len(), 12);
+        assert_eq!(bundle["v"], 6);
         assert!(bundle_auth_payload(&bundle)
             .unwrap()
-            .starts_with("epix-channel/bundle-auth/v3\n"));
+            .starts_with("epix-channel/bundle-auth/v4\n"));
         let keys = bundle_keys(&bundle).unwrap();
         assert_eq!(keys.ik, curve::public_key(&ik_priv(&seed)));
         assert_eq!(keys.spk, prekey.spk());
         assert_eq!(*keys.pqk, prekey.pqk());
         assert_eq!((keys.pk_idx, keys.exp, keys.inst), (3, 2990, inst));
         assert_eq!(Some(keys.hash), bundle_hash(&bundle));
+        let pk = b64d::<1952>(bundle["dsa_pk"].as_str().unwrap()).unwrap();
+        let fingerprint: [u8; 32] = Sha256::digest(pk).into();
+        assert_eq!(keys.signing_key_hash, fingerprint);
+        assert!(b64d::<3309>(bundle["dsa_sig"].as_str().unwrap()).is_some());
     }
 
     #[test]
-    fn a_signed_v4_bundle_cannot_be_relabelled_or_used_for_v5() {
+    fn a_signed_v5_bundle_cannot_be_relabelled_or_used_for_v6() {
+        let seed = rand32();
         let key = epix_crypt::new_seed();
-        let mut bundle = signed_bundle(&rand32(), "bob.epix", 2, 2990, &[7; 16]).0;
-        bundle.as_object_mut().unwrap().remove("auth_sig");
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
-        bundle["v"] = json!(4);
+        let mut current = signed_bundle(&seed, "bob.epix", 2, 2990, &[7; 16]).0;
+        sign_bundle(&seed, &mut current, &key).unwrap();
+        let mut bundle = current.clone();
+        for field in ["auth_sig", "dsa_pk", "dsa_sig"] {
+            bundle.as_object_mut().unwrap().remove(field);
+        }
+        bundle["v"] = json!(5);
         bundle.as_object_mut().unwrap().sort_keys();
-        let payload = format!("epix-channel/bundle-auth/v2\n{bundle}");
+        let payload = format!("epix-channel/bundle-auth/v3\n{bundle}");
         let signature = epix_crypt::sign_keccak(&payload, &key).unwrap();
         assert!(epix_crypt::verify_keccak(
             &payload,
@@ -311,16 +400,57 @@ pub(crate) mod tests {
         assert!(bundle_keys(&bundle).is_none());
         assert!(!verify_bundle(&bundle));
 
-        bundle["v"] = json!(5);
+        bundle["v"] = json!(6);
         assert!(!verify_bundle(&bundle));
-        // Even a signature over all v5 fields in the retired domain must fail.
-        let payload = bundle_auth_payload(&bundle).unwrap().replacen(
+        bundle["dsa_sig"] = current["dsa_sig"].clone();
+        bundle["dsa_pk"] = current["dsa_pk"].clone();
+        assert!(!verify_bundle(&bundle));
+
+        // Even a signature over all v6 fields in the retired domain must fail.
+        let payload = bundle_auth_payload(&current).unwrap().replacen(
+            AUTH_PREFIX,
             "epix-channel/bundle-auth/v3",
-            "epix-channel/bundle-auth/v2",
             1,
         );
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
-        assert!(!verify_bundle(&bundle));
+        current["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        assert!(!verify_bundle(&current));
+    }
+
+    #[test]
+    fn each_signature_must_cover_the_same_generation() {
+        let seed = rand32();
+        let auth = epix_crypt::new_seed();
+        let signed = |idx, inst| {
+            let secret = PrekeySecret::generate(&seed, &rand32(), idx);
+            let mut b = build_bundle(&seed, "bob.epix", &secret, idx, 2990, &inst);
+            sign_bundle(&seed, &mut b, &auth).unwrap();
+            assert!(verify_bundle(&b));
+            b
+        };
+        let first = signed(1, [1; 16]);
+        let next = signed(2, [2; 16]);
+        assert_eq!(first["dsa_pk"], next["dsa_pk"]);
+        assert_ne!(first["pqk"], next["pqk"]);
+        for field in ["auth_sig", "dsa_sig"] {
+            let mut mixed = next.clone();
+            mixed[field] = first[field].clone();
+            assert!(!verify_bundle(&mixed), "{field}");
+        }
+        let mut repeated = next.clone();
+        sign_bundle(&seed, &mut repeated, &auth).unwrap();
+        assert_eq!(repeated, next);
+    }
+
+    #[test]
+    fn signing_is_atomic_and_requires_the_matching_device() {
+        let seed = rand32();
+        let (original, _) = signed_bundle(&seed, "bob.epix", 2, 2990, &[7; 16]);
+        let mut b = original.clone();
+        assert!(sign_bundle(&seed, &mut b, "invalid").is_none());
+        assert_eq!(b, original);
+        assert!(sign_bundle(&rand32(), &mut b, &epix_crypt::new_seed()).is_none());
+        assert_eq!(b, original);
+        assert!(sign_bundle(&seed, &mut Value::Null, &epix_crypt::new_seed()).is_none());
     }
 
     #[test]
@@ -347,7 +477,9 @@ pub(crate) mod tests {
     fn every_signed_field_is_covered_by_the_signature() {
         let (bundle, _) = signed_bundle(&rand32(), "bob.epix", 3, 2990, &[7u8; 16]);
         let (other, _) = signed_bundle(&rand32(), "eve.epix", 4, 2991, &[8u8; 16]);
-        for field in ["xid", "ik", "spk", "pqk", "pk_idx", "exp", "inst", "auth"] {
+        for field in [
+            "xid", "ik", "spk", "pqk", "pk_idx", "exp", "inst", "auth", "dsa_pk",
+        ] {
             let mut changed = bundle.clone();
             changed[field] = other[field].clone();
             assert!(!verify_bundle(&changed), "{field}");
@@ -357,13 +489,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bundle_with_a_missing_extra_or_unusable_field_is_refused() {
-        let (bundle, _) = signed_bundle(&rand32(), "bob.epix", 3, 2990, &[7u8; 16]);
+        let seed = rand32();
+        let dsa_key = signing_key(&seed);
+        let (bundle, _) = signed_bundle(&seed, "bob.epix", 3, 2990, &[7u8; 16]);
         // Re-sign after a change, so that only the rule under test can fail.
         let resign = |mut b: Value| {
             let key = epix_crypt::new_seed();
             b["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
             if let Some(payload) = bundle_auth_payload(&b) {
                 b["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+                b["dsa_sig"] = json!(b64(&dsa_key.try_sign(payload.as_bytes()).unwrap().encode()));
             }
             b
         };
@@ -412,6 +547,31 @@ pub(crate) mod tests {
         let mut forged = bundle.clone();
         forged["auth"] = json!(epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap());
         assert!(!verify_bundle(&forged));
+    }
+
+    #[test]
+    fn malformed_dsa_encodings_are_refused() {
+        let (bundle, _) = signed_bundle(&rand32(), "bob.epix", 3, 2990, &[7; 16]);
+        for field in ["dsa_pk", "dsa_sig"] {
+            let mut changed = bundle.clone();
+            let original = changed[field].as_str().unwrap().to_owned();
+            for invalid in [
+                original[1..].to_string(),
+                format!("{original}="),
+                "!".repeat(original.len()),
+            ] {
+                changed[field] = json!(invalid);
+                assert!(!verify_bundle(&changed), "{field}");
+            }
+        }
+        let mut bad = bundle.clone();
+        bad["dsa_sig"] = json!(b64(&[255u8; 3309]));
+        assert!(!verify_bundle(&bad));
+        // Noncanonical padding bits in the last base64 quartet.
+        let mut pk = b64(&[0u8; 1952]);
+        pk.replace_range(pk.len() - 2..pk.len() - 1, "B");
+        bad["dsa_pk"] = json!(pk);
+        assert!(bundle_keys(&bad).is_none());
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //! cert-aware auth key, so canonicalization only ever runs in Rust - there is
 //! no JS/Rust byte-parity surface for signing.
 
+pub mod hybrid;
+
 use crate::canonical::dumps_sorted;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -68,19 +70,26 @@ pub struct RecordContext {
     pub expected: String,
     /// The hub requires records to carry `ctx`.
     pub required: bool,
+    record_keys: Option<Value>,
 }
 
 impl RecordContext {
     /// The context of merge file `inner_path` of the hub `canonical`; the
     /// hub's root content.json says whether `ctx` is mandatory.
     pub fn of(canonical: &str, inner_path: &str, hub_root: Option<&Value>) -> Self {
+        let record_keys = hub_root.and_then(|root| root.get(hybrid::KEYS)).cloned();
         Self {
             expected: record_context_value(canonical, inner_path),
-            required: hub_root
+            required: record_keys.is_some() || hub_root
                 .and_then(|root| root.get(RECORD_CONTEXT_POLICY_KEY))
                 .and_then(Value::as_str)
                 == Some("required"),
+            record_keys,
         }
+    }
+
+    pub fn hybrid_required(&self) -> bool {
+        self.record_keys.is_some()
     }
 
     /// No context known: only a record's own signature rules apply.
@@ -103,6 +112,7 @@ pub fn verify_record_in(
     now_ms: i64,
     context: &RecordContext,
 ) -> Result<(), RecordError> {
+    hybrid::check_pin(record, context)?;
     verify_record(record, valid_signers, now_ms)?;
     match record.get(RECORD_CONTEXT_FIELD) {
         Some(Value::String(ctx)) => {
@@ -233,6 +243,9 @@ pub fn verify_record(
         return Err(RecordError::BadSignature);
     }
 
+    if obj.contains_key(hybrid::PROOF) {
+        return hybrid::verify(record, valid_signers, sign);
+    }
     let payload = record_signed_data(record);
     // A cross-author MODERATION tombstone (`deleted: true, moderated: true`)
     // may be signed by ANY authorized signer of the directory (a moderator or

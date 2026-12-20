@@ -7,7 +7,7 @@
 //! - the identities and the state of their setup job;
 //! - the device's incarnation (`inst`) and its prekey generations, with their
 //!   private keys;
-//! - the pinned bundle of each peer device;
+//! - the pinned signing and identity keys and latest bundle of each peer device;
 //! - the consumed-opener set, which makes every thread opener single use;
 //! - finalized device revocations;
 //! - the list of channel files this node has created;
@@ -26,6 +26,7 @@ use crate::identity_rows::{self, canonical_xid};
 use epix_core::{Error, Result};
 use epix_db::Database;
 use epix_envelope::{OpenerClaim, OpenerLedger};
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 const SCHEMA: &str = "\
@@ -76,6 +77,16 @@ CREATE TABLE IF NOT EXISTS retired_prekey (
 CREATE TABLE IF NOT EXISTS prekey_floor (
     identity_id INTEGER PRIMARY KEY NOT NULL,
     pk_idx INTEGER NOT NULL);
+
+-- The long-lived keys of a linked device. Unlike the generation counter,
+-- these bindings never move when a newer bundle is published.
+CREATE TABLE IF NOT EXISTS peer_signing_pin (
+    xid              TEXT NOT NULL,
+    auth_address     TEXT NOT NULL,
+    ik               BLOB NOT NULL CHECK(length(ik) = 32),
+    signing_key_hash BLOB NOT NULL CHECK(length(signing_key_hash) = 32),
+    PRIMARY KEY(xid, auth_address),
+    UNIQUE(xid, ik));
 
 -- The highest bundle seen for each peer device (a name and an identity key).
 CREATE TABLE IF NOT EXISTS peer_pin (
@@ -263,13 +274,20 @@ impl IdentityDb {
         let version: i64 = tx
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db_err)?;
-        if !(0..=1).contains(&version) {
+        if !(0..=2).contains(&version) {
             return Err(Error::Db(format!("unsupported identity schema {version}")));
         }
         tx.execute_batch(SCHEMA).map_err(db_err)?;
         if version == 0 {
             me.retire_v4_bundles(&tx)?;
-            tx.execute_batch("PRAGMA user_version=1").map_err(db_err)?;
+        }
+        if version < 2 {
+            // A peer restored from its seed can start its first hybrid bundle
+            // at generation one under the same IK. The v6 verifier refuses
+            // all earlier bundles. Keep our own v5 prekeys for delayed mail.
+            // Older clients refuse version 2 and cannot rewrite the new pins.
+            tx.execute_batch("DELETE FROM peer_pin; PRAGMA user_version=2;")
+                .map_err(db_err)?;
         }
         let sealed = me.seal_plain_prekeys(&tx)?;
         tx.commit().map_err(db_err)?;
@@ -310,9 +328,7 @@ impl IdentityDb {
         Ok(found)
     }
 
-    /// Retire v4 prekeys and pins together. A restored peer can legitimately
-    /// start the separate v5 domain at generation one. Old bundles cannot
-    /// satisfy the v5 verifier. Retain local counters, publication holds,
+    /// Retire v4 prekeys. Retain local counters, publication holds,
     /// revocations and replay witnesses across the change.
     fn retire_v4_bundles(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
         use zeroize::Zeroize;
@@ -336,7 +352,6 @@ impl IdentityDb {
                  SELECT identity_id, MAX(pk_idx) FROM prekey GROUP BY identity_id
                  ON CONFLICT(identity_id) DO UPDATE SET pk_idx=MAX(pk_idx,excluded.pk_idx);
              DELETE FROM prekey;
-             DELETE FROM peer_pin;
              UPDATE consumed_opener SET state=1 WHERE state=0;",
         )
         .map_err(db_err)?;
@@ -666,6 +681,50 @@ impl IdentityDb {
     }
 
     // --- peer pins ----------------------------------------------------------
+
+    /// Check the permanent identity key and SHA-256 of the ML-DSA public key
+    /// of a verified bundle. Only allow first use after verifying the device's
+    /// link to the name. Without that permission a missing pin returns false.
+    /// Every channel shares these bindings, including across prekey rotations.
+    pub fn check_signing_pin(
+        &self,
+        xid: &str,
+        auth: &str,
+        ik: &[u8; 32],
+        signing_key_hash: &[u8; 32],
+        allow_first_use: bool,
+    ) -> Result<bool> {
+        let xid = canonical_xid(&xid.to_ascii_lowercase());
+        let conn = self.db.conn()?;
+        let params = rusqlite::params![xid, auth, ik.as_slice(), signing_key_hash.as_slice()];
+        // Existing pins are immutable, so the common path needs no writer lock.
+        let check = || {
+            conn.query_row(
+                "SELECT ik=?3 AND signing_key_hash=?4 FROM peer_signing_pin
+                 WHERE xid=?1 AND auth_address=?2",
+                params,
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(db_err)
+        };
+        if let Some(matches) = check()? {
+            return Ok(matches);
+        }
+        if !allow_first_use {
+            return Ok(false);
+        }
+        // Both uniqueness constraints are enforced by one atomic insert.
+        // A concurrent first use may have pinned the exact same keys.
+        let inserted = conn
+            .execute(
+                "INSERT INTO peer_signing_pin (xid, auth_address, ik, signing_key_hash)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                params,
+            )
+            .map_err(db_err)?;
+        Ok(inserted == 1 || check()? == Some(true))
+    }
 
     pub fn pin(&self, xid: &str, ik: &[u8; 32]) -> Result<Option<PeerPin>> {
         let conn = self.db.conn()?;
@@ -1289,14 +1348,14 @@ mod tests {
             }
         );
 
-        // Prior v4 pins cannot lock out a restored v5 peer. New pins and
+        // Prior v4 pins cannot lock out a restored v6 peer. New pins and
         // locally published generations survive subsequent starts.
         assert!(db.pin("bob.epix", &[9; 32]).unwrap().is_none());
         let pin = db
             .observe_bundle("bob.epix", &[9; 32], 2, &[7; 16], &[6; 32])
             .unwrap();
         db.insert_prekey(id, &prekey(9, 3)).unwrap();
-        db.set_identity_bundle(id, Some(r#"{"v":5}"#)).unwrap();
+        db.set_identity_bundle(id, Some(r#"{"v":6}"#)).unwrap();
         drop(db);
         let db = IdentityDb::open_encrypted(&path, key).unwrap();
         assert_eq!(db.prekeys(id).unwrap()[0].pk_idx, 9);
@@ -1312,7 +1371,7 @@ mod tests {
                 .unwrap()
                 .bundle_json
                 .as_deref(),
-            Some(r#"{"v":5}"#)
+            Some(r#"{"v":6}"#)
         );
     }
 
@@ -1413,6 +1472,130 @@ mod tests {
         assert_ne!(raw, vec![0x5A; 96]);
         assert!(!raw.windows(8).any(|w| w == [0x5A; 8]));
         assert_eq!(db.prekeys(id).unwrap()[0].secret, vec![0x5A; 96]);
+    }
+
+    #[test]
+    fn signing_pins_bind_both_keys_to_one_device_of_a_name() {
+        let db = IdentityDb::memory().unwrap();
+        let check = |name, auth, ik, signer, allow| {
+            db.check_signing_pin(name, auth, &[ik; 32], &[signer; 32], allow)
+                .unwrap()
+        };
+        // A read during a resolver outage cannot establish a pin.
+        assert!(!check("bob", ADDR, 1, 2, false));
+        assert!(check("bob.epix", ADDR, 3, 4, true));
+        assert!(check(" Bob.EPIX. ", ADDR, 3, 4, false));
+        assert!(!check("bob", ADDR, 3, 5, true));
+        assert!(!check("bob", ADDR, 6, 4, true));
+        assert!(!check("bob", ADDR, 6, 5, true));
+        assert!(!check("bob", CHANNEL, 3, 5, true));
+        assert!(check("bob", CHANNEL, 6, 5, true));
+        assert!(check("bob", ADDR, 3, 4, false));
+        assert!(check("bob", CHANNEL, 6, 5, false));
+    }
+
+    #[test]
+    fn v5_upgrade_resets_only_peer_generations_and_only_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity.db");
+        let key = [17; 32];
+        let db = IdentityDb::open_encrypted(&path, key).unwrap();
+        let id = db
+            .upsert_identity("alice.epix", ADDR, 0, Some(r#"{"v":5}"#))
+            .unwrap();
+        db.set_inst(id, &[4; 16]).unwrap();
+        db.insert_prekey(id, &prekey(7, 1)).unwrap();
+        db.delete_prekey(id, 7, 42).unwrap();
+        db.insert_prekey(id, &prekey(8, 2)).unwrap();
+        db.set_publish_hold(id, Some("retired")).unwrap();
+        db.remember_revoked_devices(
+            &[RevokedDevice {
+                xid: "bob.epix".into(),
+                auth_address: "revoked".into(),
+                peer_ik: "old".into(),
+            }],
+            5,
+        )
+        .unwrap();
+        let ik = [1; 32];
+        db.observe_bundle("bob", &ik, 10, &[7; 16], &[8; 32])
+            .unwrap();
+        // A v5 installation has generation pins but no signing pin table.
+        db.db
+            .execute_batch("DROP TABLE peer_signing_pin; PRAGMA user_version=1;")
+            .unwrap();
+        drop(db);
+
+        let db = IdentityDb::open_encrypted(&path, key).unwrap();
+        let version: i64 = db
+            .db
+            .conn()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(db.inst(id).unwrap(), Some([4; 16]));
+        assert_eq!(db.prekeys(id).unwrap()[0].secret, vec![2; 96]);
+        assert!(db.is_own_bundle(id, &[1; 32]).unwrap());
+        assert_eq!(db.highest_own_pk_idx(id).unwrap(), Some(8));
+        assert_eq!(db.publish_hold(id).unwrap().as_deref(), Some("retired"));
+        assert_eq!(db.revoked_devices().unwrap()[0].auth_address, "revoked");
+        assert_eq!(db.pin("bob", &ik).unwrap(), None);
+        assert!(!db
+            .check_signing_pin("bob", ADDR, &ik, &[2; 32], false)
+            .unwrap());
+        assert!(db
+            .check_signing_pin("bob", ADDR, &ik, &[2; 32], true)
+            .unwrap());
+        let pin = db
+            .observe_bundle("bob", &ik, 1, &[9; 16], &[10; 32])
+            .unwrap();
+        assert_eq!(pin.pk_idx, 1);
+        drop(db);
+
+        let db = IdentityDb::open_encrypted(&path, key).unwrap();
+        assert_eq!(db.pin("bob", &ik).unwrap(), Some(pin));
+        assert!(!db
+            .check_signing_pin("bob", ADDR, &ik, &[3; 32], true)
+            .unwrap());
+        assert!(db
+            .check_signing_pin("bob", ADDR, &ik, &[2; 32], false)
+            .unwrap());
+    }
+
+    #[test]
+    fn newer_identity_schemas_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity.db");
+        let db = IdentityDb::open(&path).unwrap();
+        db.db.execute_batch("PRAGMA user_version=3;").unwrap();
+        drop(db);
+        assert!(matches!(
+            IdentityDb::open(&path),
+            Err(Error::Db(message)) if message == "unsupported identity schema 3"
+        ));
+    }
+
+    #[test]
+    fn concurrent_first_use_accepts_only_one_signer_across_channels() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("identity.db");
+        let db = IdentityDb::open(&path).unwrap();
+        let start = std::sync::Barrier::new(4);
+        let check = |signer| {
+            start.wait();
+            db.check_signing_pin("bob", ADDR, &[1; 32], &[signer; 32], true)
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| check(2));
+            let b = scope.spawn(|| check(3));
+            let c = scope.spawn(|| check(2));
+            let d = check(3);
+            assert_ne!(a.join().unwrap(), d);
+            assert_eq!(b.join().unwrap(), d);
+            assert_ne!(c.join().unwrap(), d);
+        });
     }
 
     #[test]

@@ -98,6 +98,12 @@ ALTER TABLE runs ADD COLUMN occurrence TEXT;
 ALTER TABLE runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'once';
 ";
 
+/// A publisher pin survives revocation, one-shot consent and Xite re-downloads.
+pub(crate) const SCHEMA_V14: &str = "
+CREATE TABLE IF NOT EXISTS xite_publishers (
+ xite TEXT PRIMARY KEY, ml_dsa_65_sha256 TEXT NOT NULL);
+";
+
 const XITE_GRANT_COLUMNS: &str = "xite, publisher, enabled, capabilities, runtime_profiles, \
                                   limits, allow_run_once, allow_background, created_unix, \
                                   expires_unix, label, tracker_signer, tracker_urls, network_digest";
@@ -389,6 +395,34 @@ pub(crate) fn revoke_xite_rows(conn: &Connection, xite: &str) -> Result<()> {
 }
 
 impl DurableState {
+    /// Record the first authenticated ML-DSA-65 publisher key digest. Reject
+    /// later removals or replacements, including across different hosts
+    /// sharing this database. The caller must first verify the signed root.
+    pub fn check_xite_publisher(&self, xite: &str, digest: Option<&str>) -> Result<()> {
+        identifier(xite)?;
+        let conn = crate::connect(&self.path)?;
+        if let Some(key) = digest {
+            // No update path. If two first observations race, exactly one
+            // wins and the following read checks the winner in either case.
+            conn.execute(
+                "INSERT INTO xite_publishers (xite, ml_dsa_65_sha256) VALUES (?1, ?2) \
+                 ON CONFLICT(xite) DO NOTHING",
+                params![xite, sha256_hex(key)?],
+            )?;
+        }
+        let pinned: Option<String> = conn
+            .query_row(
+                "SELECT ml_dsa_65_sha256 FROM xite_publishers WHERE xite=?1",
+                [xite],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if pinned.as_deref() != digest {
+            return Err(Error::denied("EVX publisher key differs from pinned ML-DSA-65 key"));
+        }
+        Ok(())
+    }
+
     /// Change only limits while preserving the current consent and authority.
     /// A stale management caller must not reconstruct and restore a grant
     /// that was revoked or replaced while its request was in flight.

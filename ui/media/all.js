@@ -1624,6 +1624,118 @@ if (window.getComputedStyle(document.body).transform) {
     return "unknown error";
   };
 
+  // Both signing surfaces share one choice for the bound root. Never derive
+  // enrollment from an editable file, a checkbox or a publish acknowledgement.
+  class HybridSigning {
+    constructor(wrapper) {
+      this.wrapper = wrapper;
+      this.locked = false;
+      this.requested = false;
+      this.busy = false;
+    }
+
+    refresh() {
+      const info = this.wrapper.xite_info;
+      if (!info) return;
+      const root = info.content || {};
+      if (root.epix_publisher && root.epix_publisher.ml_dsa_65) this.locked = true;
+      const quorum = Number(root.signs_required) > 1;
+      if (this.locked || quorum || window.ui_restrict) this.requested = false;
+      const path = document.getElementById("input-contents");
+      this.render("checkbox-hybrid", !path || path.value !== "content.json", quorum);
+      this.render("infopanel-hybrid", false, quorum);
+    }
+
+    render(id, hidden, quorum) {
+      const input = document.getElementById(id);
+      if (!input) return;
+      const section = input.closest(".hybrid-signing");
+      section.hidden = hidden || !!window.ui_restrict;
+      input.checked = this.locked || this.requested;
+      input.disabled = this.locked || this.busy || quorum;
+      input.onchange = () => {
+        if (!input.disabled) this.requested = input.checked;
+        this.refresh();
+      };
+      section.querySelector(".hybrid-lock").hidden = !this.locked;
+      section.querySelector(".hybrid-hint").textContent = this.hint(quorum);
+    }
+
+    plain(value) {
+      return $("<span>").text(String(value)).html();
+    }
+
+    hint(quorum) {
+      if (this.locked) return "Both signatures are required for every root update.";
+      if (quorum) return "Enrollment requires a single owner approval.";
+      return "Adds a post-quantum signature. Permanent after signing.";
+    }
+
+    // Ask before using even a saved key. A dismissed dialog, failed request
+    // or old node must never fall through to an ordinary sign and publish.
+    start(publish, refreshSidebar) {
+      if (window.ui_restrict || this.busy || this.locked || !this.requested) return;
+      this.busy = true;
+      this.refresh();
+      const wrapper = this.wrapper;
+      const address = this.plain(wrapper.xite_info.address);
+      wrapper.displayChoice("hybrid-signing",
+        "<b>Enable hybrid signing permanently?</b><code class='hybrid-address'>" + address + "</code>" +
+        "Back up your node master seed and Xite private key first. " +
+        "Once signed, this Xite will require both signatures even if publishing fails. " +
+        "Older clients cannot verify these updates.",
+        [{caption: "Cancel", value: "cancel", safe: true}, {caption: "Enable and sign", value: "enable-hybrid"}],
+        choice => {
+          if (choice !== "enable-hybrid" || !this.requested) return this.finish();
+          this.withOwnerKey(key => this.sign(key, publish, refreshSidebar));
+        });
+    }
+
+    withOwnerKey(sign) {
+      if (this.wrapper.xite_info.privatekey) return sign("stored");
+      let answered = false;
+      const answer = key => {
+        if (answered) return;
+        answered = true;
+        if (key && this.requested) sign(key);
+        else this.finish();
+      };
+      this.wrapper.displayPrompt("Enter your Xite private key", "password", "Sign", "",
+        answer, () => answer(null), "hybrid-owner-key");
+    }
+
+    finish() {
+      this.busy = false;
+      this.refresh();
+    }
+
+    sign(key, publish, refreshSidebar) {
+      const wrapper = this.wrapper;
+      wrapper.displayProgress("sign", "Signing with both keys…", 0);
+      wrapper.ws.cmd("siteSignHybrid", {
+        inner_path: "content.json", privatekey: key, update_changed_files: true
+      }, result => {
+        if (result !== "hybrid-v1") {
+          this.finish();
+          wrapper.displayProgress("sign", "Hybrid signing failed", -1);
+          const reason = result === "ok" ? "The node did not confirm hybrid signing." : cmdError(result);
+          wrapper.notifications.add("hybrid-error", "error", this.plain(reason));
+          return;
+        }
+        this.locked = true;
+        this.finish();
+        wrapper.displayProgress("sign", "Hybrid signing enabled", 100);
+        if (refreshSidebar) refreshSidebar();
+        // Publish the exact root just signed. A publish failure cannot undo
+        // local enrollment and retrying publication needs no private key.
+        if (publish) wrapper.ws.cmd("sitePublish", {inner_path: "content.json", sign: false}, response => {
+          if (response !== "ok") wrapper.notifications.add("hybrid-publish", "error",
+            "Hybrid signing is enabled. Publishing failed. " + this.plain(cmdError(response)));
+        });
+      });
+    }
+  }
+
   Wrapper = (function () {
     function Wrapper(ws_url) {
       this.reloadIframe = bind(this.reloadIframe, this);
@@ -1646,6 +1758,7 @@ if (window.getComputedStyle(document.body).transform) {
       this.loading = new Loading(this);
       this.notifications = new Notifications($(".notifications"));
       this.infopanel = new Infopanel($(".infopanel"));
+      this.hybridSigning = new HybridSigning(this);
       this.infopanel.onClosed = (function (_this) {
         return function () {
           return _this.ws.cmd("siteSetSettingsValue", ["modified_files_notification", false]);
@@ -2018,7 +2131,7 @@ if (window.getComputedStyle(document.body).transform) {
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionEvxRequest(message);
       } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
-                 cmd === "siteSignerList" || cmd === "siteSignerReview" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
+                 cmd === "siteSignHybrid" || cmd === "siteSignerList" || cmd === "siteSignerReview" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
                  cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete") {
         // Only the trusted wrapper can manage grants, change root signers
         // or request signing with an identity or external wallet.
@@ -4723,6 +4836,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       if (xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
       this.xite_info = xite_info;
+      if (this.hybridSigning) this.hybridSigning.refresh();
       // Progress can arrive before the first siteInfo response. Permission
       // requests and identity storage must wait for actual settings.
       if (Array.isArray(xite_info.settings.permissions)) {
@@ -4798,6 +4912,11 @@ if (window.getComputedStyle(document.body).transform) {
             _this.infopanel.setTitle(res.modified_files.length + " modified file" + (num > 1 ? 's' : ''), res.modified_files.join(", "));
             _this.infopanel.setClosedNum(num);
             _this.infopanel.setAction("Sign & Publish", function () {
+              if (_this.hybridSigning.busy) return false;
+              if (_this.hybridSigning.requested) {
+                _this.hybridSigning.start(true);
+                return false;
+              }
               _this.siteSign("content.json", function (res) {
                 if (res) {
                   _this.notifications.add("sign", "done", "content.json Signed!", 5000);

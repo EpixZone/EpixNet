@@ -85,8 +85,8 @@ gtk = "0.19"
 tempfile = "3"
 
 [build-dependencies]
+epix-tls = { path = "../epix-tls", features = ["blocking"] }
 epix-build = { path = "../epix-build" }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 # Verify the downloaded wallet archive against shells/wallet-ext.sha256
 # before extracting it into the packaged extension.
 sha2 = "0.11"

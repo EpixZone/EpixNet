@@ -9,6 +9,7 @@ publish = false
 # Deleted once epix-chain exists.
 
 [dependencies]
+epix-tls = { path = "../epix-tls", features = ["blocking"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde_json = "1"
 sha2 = "0.11"

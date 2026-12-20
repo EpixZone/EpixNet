@@ -2341,7 +2341,7 @@ async fn refresh_snowflake_params(
     state
         .log("INFO", "Snowflake: refreshing rendezvous params from Tor's Moat API".to_string())
         .await;
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(60));
+    let mut builder = epix_tls::http_client().timeout(Duration::from_secs(60));
     if let Some(port) = socks_port {
         if let Ok(proxy) = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")) {
             builder = builder.proxy(proxy);
@@ -2754,8 +2754,7 @@ async fn run_tor_generation(
                     // for as long as we accept inbound streams (the process
                     // lifetime).
                     let _svc = svc;
-                    // Onion streams are already encrypted, so EDX skips Noise
-                    // here (the overlay hook).
+                    // Run hybrid EDX with the overlay identity inside the onion stream.
                     let Some(es) = edx::ensure_edx_serve(&hook_cell, &hook_state).await else {
                         return;
                     };
@@ -2910,7 +2909,7 @@ async fn i2p_loop(
         let hook_state = state.clone();
         let inbound_ready = inbound_ready.clone();
         tokio::spawn(async move {
-            // I2P streams are already encrypted, so EDX skips Noise here.
+            // Run hybrid EDX with the overlay identity inside the I2P stream.
             let Some(es) = edx::ensure_edx_serve(&edx_cell, &hook_state).await else { return };
             let edx_hook = es.overlay_hook();
             inbound_ready.store(true, std::sync::atomic::Ordering::Release);

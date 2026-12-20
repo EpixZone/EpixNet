@@ -14,7 +14,7 @@ use epix_envelope::{
     ProcessOutcome,
 };
 use epix_pairwise_engine::PairwiseEngine;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::Path;
 
 /// The channel the scanned pool is bound to. Any address does: a synthetic
@@ -55,14 +55,9 @@ impl Scanner {
             let mut bundle =
                 engine.build_bundle(&secret, XID, &prekey, pk_idx, EXP_WEEK, &[0x5c; 16]);
             let key = epix_crypt::new_seed();
-            bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key)
-                .map_err(|e| format!("auth address: {e}"))?);
-            let payload = engine
-                .bundle_auth_payload(&bundle)
-                .ok_or("a built bundle has every signed field")?;
-            bundle["auth_sig"] =
-                json!(epix_crypt::sign_keccak(&payload, &key)
-                    .map_err(|e| format!("auth sign: {e}"))?);
+            engine
+                .sign_bundle(&secret, &mut bundle, &key)
+                .map_err(|_| "could not sign benchmark device bundle")?;
             let info = engine
                 .bundle_info(&bundle)
                 .ok_or("a built bundle is well formed")?;
@@ -140,6 +135,7 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use super::*;
     use epix_content::pool::PoolRule;
     use epix_envelope::{Dest, SendRequest};

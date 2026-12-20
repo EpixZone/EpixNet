@@ -5,6 +5,7 @@ edition = "2021"
 description = "EpixNet's native BitTorrent bridge: magnet/metainfo parsing, hash-verified piece store, and web-seed + peer-wire sources - so the NODE fetches magnet-referenced media (through Tor when enabled) and streams it to a xite over the local Range endpoint. Compiled in only on desktop/Android (the `bittorrent` feature); the iOS build omits it entirely."
 
 [dependencies]
+epix-tls = { path = "../epix-tls", features = ["http"] }
 # BitTorrent v1 info-hashes are SHA-1 over the bencoded info dict.
 sha1 = "0.11.0"
 hex = "0.4"

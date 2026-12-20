@@ -1003,6 +1003,14 @@ struct VerifiedMergeAuthority {
     max_size: Option<u64>,
 }
 
+impl VerifiedMergeAuthority {
+    fn record_context(&self, path: &str) -> epix_content::RecordContext {
+        epix_content::RecordContext::of(
+            &self.canonical, path, self.accepted_contents.get("content.json"),
+        )
+    }
+}
+
 #[derive(Clone)]
 struct VerifiedChildAuthority {
     canonical: String,
@@ -4997,7 +5005,50 @@ pub struct UserContentSigner {
 struct SignedFileWrite {
     inner_path: String,
     bytes: Vec<u8>,
-    expected: Vec<u8>,
+    expected: Option<Vec<u8>>,
+    identity_publication: bool,
+}
+
+impl SignedFileWrite {
+    /// Compare the actual contents under the manifest and tree locks. A new
+    /// user file is permitted only if the path is still absent.
+    fn check(
+        &self,
+        storage: &XiteStorage,
+        manifest_path: &str,
+        content: &Value,
+    ) -> Result<(), String> {
+        let prefix = manifest_path.strip_suffix("content.json").unwrap();
+        let relative = self.inner_path.strip_prefix(prefix)
+            .ok_or("signed write escaped its governing manifest")?;
+        let declared = |section: &str| {
+            content.get(section).and_then(|files| files.get(relative)).is_some()
+        };
+        if (!self.identity_publication && !declared("files"))
+            || ["files_optional", "files_merged", "files_shard"].into_iter().any(declared)
+        {
+            return Err("signed writes require an existing required hashed file".into());
+        }
+        // A signed folder can arrive before its device files. Rebuilding it
+        // from incomplete or stale disk contents would drop a sibling or
+        // mistake its primary slot for a vacant one.
+        if self.identity_publication {
+            for file in AppState::signed_child_required_files(manifest_path, content)? {
+                if !storage.verify(&file.inner_path, &file.sha512) {
+                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
+                }
+            }
+        }
+        let current = match storage.read(&self.inner_path) {
+            Ok(bytes) => Some(bytes),
+            Err(epix_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Could not read file before signed write: {error}")),
+        };
+        if current != self.expected {
+            return Err("File changed since it was read. Reload and retry the update.".into());
+        }
+        Ok(())
+    }
 }
 
 impl UserContentSigner {
@@ -11279,6 +11330,7 @@ impl AppState {
                 "signers_required",
                 "signers_sign",
                 epix_content::signers::POLICY,
+                epix_content::publisher::POLICY,
                 "address_index",
                 "inner_path",
             ] {
@@ -12942,7 +12994,8 @@ impl AppState {
         commit_xite.content = self.xites.read().await.values()
             .filter(|xite| xite.storage.root() == storage.root())
             .filter_map(|xite| xite.content.as_ref())
-            .find(|root| root.get(epix_content::signers::POLICY).is_some())
+            .find(|root| root.get(epix_content::signers::POLICY).is_some()
+                || root.get(epix_content::publisher::POLICY).is_some())
             .cloned();
         let store = self.edx_store().await;
         if store.is_none()
@@ -18616,6 +18669,9 @@ impl AppState {
     /// Delete a downloaded optional file. `optionalFileDelete`.
     pub async fn optional_file_delete(&self, address: &str, inner_path: &str,
     ) -> Result<Value, String> {
+        if Self::names_root_manifest(&crate::page_path::canonical(inner_path)?) {
+            return Err("The Xite root cannot be an optional file".into());
+        }
         let _activation = self.activation_read_fresh().await;
         let (info, optional) =
             self.file_info_any(address, inner_path).await.ok_or("file not declared")?;
@@ -19810,6 +19866,16 @@ impl AppState {
     pub async fn derive_consumer_seed(&self, domain: &str, key: &str) -> [u8; 32] {
         let seed = self.master_seed().await;
         Self::consumer_seed(&seed, domain, key)
+    }
+
+    pub(crate) async fn application_scope(&self, canonical: &str) -> String {
+        format!("{}:{canonical}", self.user.read().await.master_address)
+    }
+
+    pub(crate) async fn publisher_seed(&self, address: &str) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.derive_consumer_seed(
+            "epix/publisher/ml-dsa-65/v1", address,
+        ).await)
     }
 
     fn consumer_seed(seed: &str, domain: &str, key: &str) -> [u8; 32] {
@@ -27354,6 +27420,47 @@ impl AppState {
         inner_path.ends_with(".json") && !inner_path.ends_with("content.json")
     }
 
+    fn names_root_manifest(path: &str) -> bool {
+        !path.contains('/') && crate::page_path::same_name(path, "content.json")
+    }
+
+    /// Called under the manifest and tree locks. A draft may change metadata
+    /// but cannot change publisher credentials. Deleting the root would also
+    /// erase the saved pin on restart. Whole-Xite removal is a separate action.
+    async fn check_local_root_edit(
+        &self,
+        address: &str,
+        storage: &XiteStorage,
+        inner_path: &str,
+        replacement: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if !Self::names_root_manifest(inner_path) {
+            return Ok(());
+        }
+        if inner_path != "content.json" {
+            return Err("Use the exact name content.json for the Xite root".into());
+        }
+        let root = self.content(address).await;
+        if let Some(current) = root.as_ref() {
+            Xite::require_single_signer(current)?;
+        } else {
+            // A locally edited hybrid root may no longer verify on startup.
+            // Preserve the draft for re-signing without trusting its keys.
+            let stored = storage.read(inner_path).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if stored.as_ref().is_some_and(|r| r.get(epix_content::publisher::POLICY).is_some()) {
+                return Err("Sign or restore the edited hybrid Xite root first".into());
+            }
+        }
+        let draft = replacement.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        for field in [epix_content::publisher::POLICY, epix_content::record::hybrid::KEYS] {
+            if root.as_ref().and_then(|r| r.get(field)) != draft.as_ref().and_then(|r| r.get(field)) {
+                return Err("Cannot remove or change hybrid credentials through file edits".into());
+            }
+        }
+        Ok(())
+    }
+
     async fn write_file_owned(
         &self,
         address: &str,
@@ -27399,11 +27506,7 @@ impl AppState {
                 "the manifest governing {inner_path} changed while waiting to write"
             ));
         }
-        if inner_path == "content.json" {
-            if let Some(root) = self.content(address).await {
-                Xite::require_single_signer(&root)?;
-            }
-        }
+        self.check_local_root_edit(address, &storage, inner_path, Some(bytes)).await?;
         let merge_file = self.is_declared_merge_file(address, inner_path).await;
         let incoming = merge_file
             .then(|| {
@@ -27411,6 +27514,10 @@ impl AppState {
                     .map_err(|error| format!("merge file not JSON: {error}"))
             })
             .transpose()?;
+        if let Some(draft) = &incoming {
+            let context = self.record_context(&canonical, inner_path).await;
+            epix_content::record::hybrid::check_local_draft(draft, &context, epix_core::now_ms())?;
+        }
         let mutation = self.prepare_local_store_mutation(
             self.edx_store().await,
             &canonical,
@@ -27421,8 +27528,8 @@ impl AppState {
         // A declared merge file (posts.json) is a signed CRDT: UNION the write
         // with what is already on disk instead of replacing it, so a blank or
         // partial write from a stale page view can never wipe the on-disk set.
-        // Local writes are trusted (the client just signed the records); inbound
-        // peer updates verify each record on their own path. Keep the first
+        // Hybrid hubs also preflight every incoming local proof above.
+        // Peer updates verify each record on their own path. Keep the first
         // pre-edit snapshot until a peer accepts the publish. The publisher
         // derives a compact record delta from it, so the new post can ride in
         // the update push without sending the whole ever-growing merge file.
@@ -27620,7 +27727,8 @@ impl AppState {
             }
         };
         let is_optional = verified_optional || local_optional;
-        if governing == "content.json" && (inner_path == "content.json" || is_optional) {
+        self.check_local_root_edit(address, &storage, inner_path, None).await?;
+        if governing == "content.json" && is_optional {
             if let Some(root) = self.content(address).await {
                 Xite::require_single_signer(&root)?;
             }
@@ -27708,16 +27816,62 @@ impl AppState {
         privatekey: &str,
         opts: epix_xite::SignOpts,
     ) -> Result<Vec<u8>, String> {
+        self.sign_xite_with_hybrid(address, privatekey, opts, false).await
+    }
+
+    /// Enroll only on explicit operator request. Later signatures inherit
+    /// the credential pinned by the accepted root, even through an alias.
+    pub async fn sign_xite_with_hybrid(
+        &self,
+        address: &str,
+        privatekey: &str,
+        opts: epix_xite::SignOpts,
+        enroll: bool,
+    ) -> Result<Vec<u8>, String> {
         let state = self.owned_state();
         let address = address.to_string();
         let privatekey = privatekey.to_string();
         tokio::spawn(async move {
             state
-                .sign_xite_with_owned(&address, &privatekey, opts)
+                .sign_xite_with_owned(&address, &privatekey, opts, enroll)
                 .await
         })
         .await
         .map_err(|error| format!("Root signing completion failed: {error}"))?
+    }
+
+    /// Prefer the operator's on-disk edits and keep the new timestamp
+    /// strictly later than the draft, even if the clock moved backwards.
+    fn root_signing_view(
+        canonical: String,
+        storage: XiteStorage,
+        managed_content: Option<Value>,
+        version: &str,
+    ) -> Result<(Xite, f64), String> {
+        let addr = Address::parse(canonical).map_err(|error| error.to_string())?;
+        let mut view = Xite::new(addr, storage);
+        view.content = match view.storage.read("content.json") {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|error| format!("could not parse content.json before signing: {error}"))?,
+            ),
+            Err(epix_core::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => managed_content,
+            Err(error) => {
+                return Err(format!("could not read content.json before signing: {error}"));
+            }
+        };
+        if let Some(map) = view.content.as_mut().and_then(Value::as_object_mut) {
+            map.insert("epixnet_version".into(), json!(version));
+        }
+        let previous_modified = view
+            .content
+            .as_ref()
+            .and_then(|content| content.get("modified"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let modified = (now_secs() as f64).max(previous_modified + 1.0);
+        Ok((view, modified))
     }
 
     async fn sign_xite_with_owned(
@@ -27725,6 +27879,7 @@ impl AppState {
         address: &str,
         privatekey: &str,
         opts: epix_xite::SignOpts,
+        enroll: bool,
     ) -> Result<Vec<u8>, String> {
         let activation = self.activation_read_fresh().await;
         let (storage, canonical) = {
@@ -27752,6 +27907,14 @@ impl AppState {
             }
             current.content.clone()
         };
+        let pinned = epix_content::publisher::public_key(
+            managed_content.as_ref().unwrap_or(&Value::Null),
+        )?.is_some();
+        // An edited hybrid draft fails signature verification at startup
+        // and therefore has no managed root. Only resume a draft with the
+        // exact credential derived independently from the local master seed.
+        let resume_draft = managed_content.is_none();
+        let publisher_seed = self.publisher_seed(&canonical).await;
         let worker_storage = storage.clone();
         let worker_canonical = canonical.clone();
         let version = self.version.clone();
@@ -27781,31 +27944,20 @@ impl AppState {
                         }
                     }
                 }
-                let addr = Address::parse(canonical.clone()).map_err(|error| error.to_string())?;
-                let mut view = Xite::new(addr, storage.clone());
-                view.content = match storage.read("content.json") {
-                    Ok(bytes) => Some(
-                        serde_json::from_slice::<Value>(&bytes)
-                            .map_err(|error| format!("could not parse content.json before signing: {error}"))?,
-                    ),
-                    Err(epix_core::Error::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound => managed_content,
-                    Err(error) => {
-                        return Err(format!("could not read content.json before signing: {error}"));
-                    }
-                };
-                if let Some(map) = view.content.as_mut().and_then(Value::as_object_mut) {
-                    map.insert("epixnet_version".into(), json!(version));
+                let (view, modified) = Self::root_signing_view(
+                    canonical, storage, managed_content, &version,
+                )?;
+                let draft_key = epix_content::publisher::public_key(
+                    view.content.as_ref().unwrap_or(&Value::Null),
+                )?;
+                // prepare_hybrid_sign_opts also verifies that an existing
+                // credential belongs to this node before signing anything.
+                if pinned || enroll || (resume_draft && draft_key.is_some()) {
+                    view.prepare_hybrid_sign_opts(&privatekey, &publisher_seed, modified, opts)
+                } else {
+                    view.prepare_sign_opts(&privatekey, modified, opts)
                 }
-                let previous_modified = view
-                    .content
-                    .as_ref()
-                    .and_then(|content| content.get("modified"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let modified = (now_secs() as f64).max(previous_modified + 1.0);
-                view.prepare_sign_opts(&privatekey, modified, opts)
-                    .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())
             })();
             (result, manifest_guard, tree)
         })
@@ -28375,8 +28527,9 @@ impl AppState {
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
     async fn record_context(&self, canonical: &str, inner_path: &str) -> epix_content::RecordContext {
-        let root = self.content(canonical).await;
-        epix_content::RecordContext::of(canonical, inner_path, root.as_ref())
+        let xites = self.xites.read().await;
+        let root = self.resolve_xite(&xites, canonical).and_then(|x| x.content.as_ref());
+        epix_content::RecordContext::of(canonical, inner_path, root)
     }
 
     fn verify_merge_copy(
@@ -28490,7 +28643,7 @@ impl AppState {
         transaction: &ManifestTransaction,
     ) -> Result<Option<MergeRecordsResult>, String> {
         let authority = self.verified_merge_authority(address, inner_path).await?;
-        let context = self.record_context(&authority.canonical, inner_path).await;
+        let context = authority.record_context(inner_path);
         if Self::verify_merge_copy(bytes, &authority.signers, &context).is_err() {
             return Ok(None);
         }
@@ -28700,13 +28853,13 @@ impl AppState {
             (e.storage.clone(), canonical_address(e.content.as_ref(), address),
             )
         };
-        let context = self.record_context(&canonical, inner_path).await;
         let authority = match self.verified_merge_authority(address, inner_path).await {
             Ok(authority)
                 if authority.canonical == canonical
                     && authority.storage.root() == storage.root() => authority,
             _ => return MergeFetchOutcome::default(),
         };
+        let context = authority.record_context(inner_path);
         // Try the sender first (it just announced this), then its self-declared
         // addresses. Callers that want a broader sweep (the resync anti-entropy
         // net) pass connectable peers in `sender_peers`.
@@ -29137,13 +29290,21 @@ impl AppState {
             .lock_owned()
             .await;
         let rule_limit = authority.max_size.unwrap_or(max_bytes);
-        read_regular_xite_file_bounded(
+        let bytes = read_regular_xite_file_bounded(
             &authority.storage,
             inner_path,
             max_bytes.min(rule_limit),
-        )
-        .ok()
-        .map(|bytes| (bytes, signers))
+        ).ok()?;
+        let context = authority.record_context(inner_path);
+        let bytes = if context.hybrid_required() {
+            // Feed and EDX readers must apply the same roster as inbound
+            // merges, including after a moderator is retired.
+            let (verified, _) = Self::verify_merge_copy(&bytes, &signers, &context).ok()?;
+            Self::encode_merge_with_limit(inner_path, &verified, Some(max_bytes.min(rule_limit))).ok()?
+        } else {
+            bytes
+        };
+        Some((bytes, signers))
     }
 
     /// The merge files one content.json unit declares that belong to `desc`, as
@@ -29834,7 +29995,33 @@ impl AppState {
     /// record payload (`record` minus `sign`). Returns the record with `sign`
     /// embedded. Backs the `recordSign` WS command so record canonicalization
     /// only ever runs in Rust - no JS/Rust byte-parity surface for signing.
-    pub async fn sign_record(&self, address: &str, mut record: Value) -> Result<Value, String> {
+    pub async fn sign_record(&self, address: &str, record: Value) -> Result<Value, String> {
+        let context = self.record_context(address, "").await;
+        if context.hybrid_required() {
+            return Err("This hub requires a merge file path for recordSign".into());
+        }
+        self.sign_record_in(address, record, address, &context).await
+    }
+
+    async fn record_seed(&self, hub: &str, signer: &str) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.derive_consumer_seed(
+            "epix/record/ml-dsa-65/v1", &format!("{hub}/{signer}"),
+        ).await)
+    }
+
+    pub(crate) async fn record_signing_key(&self, address: &str, hub: &str) -> Result<Value, String> {
+        let key = self.user.read().await.auth_privatekey(address)?;
+        let signer = epix_crypt::privatekey_to_address(&key)?;
+        let seed = self.record_seed(hub, &signer).await;
+        let mut credential = epix_content::record::hybrid::enrollment(&signer, &seed)?;
+        credential["hub"] = json!(hub);
+        Ok(credential)
+    }
+
+    pub(crate) async fn sign_record_in(
+        &self, address: &str, mut record: Value, hub: &str,
+        context: &epix_content::RecordContext,
+    ) -> Result<Value, String> {
         if !record.is_object() {
             return Err("record must be a JSON object".into());
         }
@@ -29867,6 +30054,11 @@ impl AppState {
                 };
                 obj.insert("post_id".into(), Value::from(pid));
             }
+        }
+        if context.hybrid_required() {
+            let seed = self.record_seed(hub, &author).await;
+            epix_content::record::hybrid::sign(&mut record, &key, &seed, context)?;
+            return Ok(record);
         }
         let payload = epix_content::record_signed_data(&record);
         let sig = epix_crypt::sign(&payload, &key).map_err(|e| e.to_string())?;
@@ -29971,6 +30163,48 @@ impl AppState {
             .await
     }
 
+    /// Stage and sign a single file in a linked identity's own directory.
+    /// This node-only operation can create a file, unlike page edits. The
+    /// signed folder and file commit together, even on first publication.
+    pub async fn write_identity_file_signed(
+        &self,
+        address: &str,
+        identity: &epix_user::Identity,
+        filename: &str,
+        bytes: &[u8],
+        expected: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let xid = identity.xid();
+        let directory = format!("data/users/{xid}");
+        let inner_path = format!("{directory}/{filename}");
+        if xid.contains('/') || filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
+            || !epix_content::verify::is_valid_relative_path(&inner_path)
+        {
+            return Err("identity writes require a direct user data file".into());
+        }
+        let replacement = SignedFileWrite {
+            inner_path,
+            bytes: bytes.to_vec(),
+            expected,
+            identity_publication: true,
+        };
+        let state = self.owned_state();
+        let address = address.to_string();
+        let signer = UserContentSigner::for_identity(identity);
+        tokio::spawn(async move {
+            state.sign_user_content_owned(
+                &address,
+                &format!("{directory}/content.json"),
+                Some(signer),
+                None,
+                Some(replacement),
+                &address,
+            ).await
+        })
+        .await
+        .map_err(|error| format!("Signed identity file completion failed: {error}"))?
+    }
+
     /// Replace an existing required child file and its verified signature in
     /// one staged transaction. A stale page or rejected signer changes neither
     /// the live file nor the accepted manifest.
@@ -30014,7 +30248,8 @@ impl AppState {
         let replacement = SignedFileWrite {
             inner_path: inner_path.to_string(),
             bytes: bytes.to_vec(),
-            expected: expected.to_vec(),
+            expected: Some(expected.to_vec()),
+            identity_publication: false,
         };
         tokio::spawn(async move {
             state
@@ -30172,21 +30407,7 @@ impl AppState {
             if self.content_inner_path(address, path).await != content_inner_path {
                 return Err("the governing manifest changed before the signed write".into());
             }
-            let prefix = content_inner_path.strip_suffix("content.json").unwrap();
-            let relative = path.strip_prefix(prefix)
-                .ok_or("signed write escaped its governing manifest")?;
-            if !current_content.get("files").and_then(|files| files.get(relative)).is_some()
-                || ["files_optional", "files_merged", "files_shard"].iter().any(|section| {
-                    current_content.get(section).and_then(|files| files.get(relative)).is_some()
-                })
-            {
-                return Err("signed writes require an existing required hashed file".into());
-            }
-            let current = storage.read(path)
-                .map_err(|error| format!("Could not read file before signed write: {error}"))?;
-            if current != replacement.expected {
-                return Err("File changed since it was read. Reload and retry the update.".into());
-            }
+            replacement.check(&storage, content_inner_path, &current_content)?;
             replacements.insert(path.clone(), replacement.bytes.clone());
         }
         let rules = Self::child_rules_from_authority(
@@ -30220,10 +30441,20 @@ impl AppState {
             storage: Some(&storage),
             staged: None,
         };
+        let publisher_seed = if live_contents.get("content.json").is_some_and(|root| {
+            epix_content::publisher::requires_owner(root, content_inner_path)
+        }) {
+            Some(self.publisher_seed(&canonical).await)
+        } else {
+            None
+        };
         let prepared = xite
-            .prepare_child_sign_with_replacements(
+            .prepare_child_sign_with_staged_files(
                 content_inner_path,
-                &key,
+                epix_xite::xite::ChildSigner {
+                    private_key: &key,
+                    publisher_seed: publisher_seed.as_deref(),
+                },
                 modified,
                 &extend,
                 &context,
@@ -30252,16 +30483,18 @@ impl AppState {
                 .write_atomic_durable(&staged_inner, bytes)
                 .map_err(|error| error.to_string())?;
         }
-        if let Some(replacement) = &replacement {
+        if let Some((edit, expected)) = replacement.as_ref()
+            .and_then(|edit| edit.expected.as_deref().map(|bytes| (edit, bytes)))
+        {
             // Preserve the first JSON version until the existing inline diff
             // publisher consumes it. The snapshot is committed with the edit,
             // so a rejected signature cannot leave even a transient draft.
-            let old_path = format!("{}-old", replacement.inner_path);
-            if replacement.inner_path.ends_with(".json") && !storage.exists(&old_path) {
+            let old_path = format!("{}-old", edit.inner_path);
+            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
                 let staged_inner = transaction.lease.register_staged_bytes(
-                    &storage, &old_path, &replacement.expected,
+                    &storage, &old_path, expected,
                 )?;
-                stage_storage.write_atomic_durable(&staged_inner, &replacement.expected)
+                stage_storage.write_atomic_durable(&staged_inner, expected)
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -30648,6 +30881,7 @@ impl AppState {
                 let active = xite.content.as_ref();
                 let protected = [active, stored.as_ref()].into_iter().flatten().any(|root| {
                     root.get(epix_content::signers::POLICY).is_some()
+                        || root.get(epix_content::publisher::POLICY).is_some()
                         || epix_content::signers::required(root) != Ok(1)
                 });
                 if protected {
@@ -48342,6 +48576,44 @@ mod tests {
         state.write_file(&address, "asset.bin", b"initial").await.unwrap();
         state.sign_xite(&address, &key).await.unwrap();
         assert_eq!(state.xite_info(&address).await["settings"]["own"], true);
+    }
+
+    #[tokio::test]
+    async fn hybrid_root_cannot_be_removed_by_local_file_operations() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let (address, owner) = state.create_xite().await.unwrap();
+        let path = state.xite_dir(&address).unwrap().join("content.json");
+        let legacy = std::fs::read(&path).unwrap();
+        let pinned = state
+            .sign_xite_with_hybrid(&address, &owner, Default::default(), true)
+            .await
+            .unwrap();
+        for name in ["content.json", "CONTENT.JSON", "content.json. ", "content.json/."] {
+            assert!(state.delete_file(&address, name, None).await.is_err(), "{name}");
+            assert!(state.write_file(&address, name, &legacy).await.is_err(), "{name}");
+            assert!(state.optional_file_delete(&address, name).await.is_err(), "{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), pinned);
+        }
+        // A normal metadata edit preserves the policy but invalidates the old
+        // signature. The draft must stay protected until it is signed again.
+        let mut root = state.content(&address).await.unwrap();
+        root["title"] = json!("Edited");
+        let draft = serde_json::to_vec(&root).unwrap();
+        state.write_file(&address, "content.json", &draft).await.unwrap();
+        drop(state);
+
+        let state = AppState::with_data_dir("test", dir.path());
+        state.restore_xites().await;
+        assert!(state.delete_file(&address, "content.json", None).await.is_err());
+        assert!(state.write_file(&address, "content.json", &legacy).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), draft);
+        state.sign_xite(&address, &owner).await.unwrap();
+        let signed = state.content(&address).await.unwrap();
+        assert_eq!(signed["epix_publisher"], root["epix_publisher"]);
+        assert_eq!(signed["title"], "Edited");
+        assert!(state.remove_xite(&address).await);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

@@ -68,6 +68,8 @@ pub struct HeldPrekey {
 pub struct BundleInfo {
     /// The device's permanent identity key.
     pub ik: [u8; 32],
+    /// SHA-256 of the raw ML-DSA-65 verification key, for the device pin.
+    pub signing_key_hash: [u8; 32],
     /// The device's generation counter.
     pub pk_idx: u32,
     /// The last week in which a thread may be started with this bundle.
@@ -178,7 +180,7 @@ pub trait Engine: Send + Sync {
     fn new_prekey(&self, id: &IdentitySecret, random: &[u8; 32], pk_idx: u32) -> PrekeySecret;
 
     /// The unsigned bundle of a device for one generation: public keys only.
-    /// The node adds `auth` and `auth_sig`.
+    /// Call [`Engine::sign_bundle`] to bind these keys to the linked address.
     fn build_bundle(
         &self,
         id: &IdentitySecret,
@@ -189,14 +191,23 @@ pub trait Engine: Send + Sync {
         inst: &[u8; 16],
     ) -> Value;
 
-    /// The payload the linked auth key signs for `bundle` (which must carry
-    /// `auth`).
+    /// Set the linked address and sign with both its private key and the
+    /// device's ML-DSA key. On failure leave the supplied bundle unchanged.
+    fn sign_bundle(
+        &self,
+        id: &IdentitySecret,
+        bundle: &mut Value,
+        auth_privatekey: &str,
+    ) -> Result<(), EngineError>;
+
+    /// The common payload for both signatures. The bundle must carry `auth`.
     fn bundle_auth_payload(&self, bundle: &Value) -> Option<String>;
 
-    /// Validate a peer's signed bundle: structure, usable keys and signature.
+    /// Validate a peer's signed bundle: structure, usable keys and both signatures.
     fn verify_bundle(&self, bundle: &Value) -> bool;
 
-    /// The sender rules' view of a bundle. `None` for a malformed one.
+    /// Parse bundle metadata without checking signatures. Only pin keys
+    /// from a bundle already authenticated by [`Engine::verify_bundle`].
     fn bundle_info(&self, bundle: &Value) -> Option<BundleInfo>;
 
     /// The identity key of the device with this seed.

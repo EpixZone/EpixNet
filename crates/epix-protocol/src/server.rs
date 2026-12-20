@@ -21,7 +21,7 @@ pub const FIRST_MSG_TIMEOUT: Duration = Duration::from_secs(60);
 /// limit, which killed the accept loop AND all outbound dials.
 pub const MAX_INBOUND: usize = 400;
 
-/// First byte of `epix_edx::MAGIC` ("EDX1"). Checked here rather than
+/// First byte of `epix_edx::MAGIC` ("EDX2"). Checked here rather than
 /// depending on `epix-edx` for one byte; `epix_edx::magic_starts_with_e` pins
 /// the two together.
 const EDX_FIRST_BYTE: u8 = b'E';
@@ -151,10 +151,10 @@ mod tests {
         tokio::spawn(PeerServer::new(echo_hook(hits.clone())).serve(listener));
 
         let mut sock = TcpStream::connect(addr).await.unwrap();
-        sock.write_all(b"EDX1").await.unwrap();
+        sock.write_all(b"EDX2").await.unwrap();
         let mut back = [0u8; 4];
         sock.read_exact(&mut back).await.unwrap();
-        assert_eq!(&back, b"EDX1");
+        assert_eq!(&back, b"EDX2");
         assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 

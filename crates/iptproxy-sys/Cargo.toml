@@ -14,9 +14,8 @@ links = "epix_snowflake"
 libloading = "0.9"
 
 [build-dependencies]
-# Download the pinned epix-iptproxy release asset for the build target. rustls,
-# not native-tls, to match the rest of the tree (no OpenSSL on cross builds).
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# Download the pinned epix-iptproxy release asset with the shared rustls client.
+epix-tls = { path = "../epix-tls", features = ["blocking"] }
 # Verify downloaded release assets against the pinned digests in
 # iptproxy.sha256 before linking them into the build.
 sha2 = "0.11"

@@ -1149,11 +1149,21 @@ impl EvxService {
         Some(grant_json(&grant, &generations, now_unix().ok()?, None))
     }
 
+    /// This is separate from the lifetime of the grant. Replacing a cached
+    /// root or revoking and re-enabling a program must not lose the pin.
+    fn check_publisher(&self, xite: &str, content: &Value) -> Result<(), String> {
+        let digest = epix_content::publisher::public_key(content)?
+            .map(|key| epix_crypt::hybrid::fingerprint(key).ok_or("Invalid ML-DSA-65 publisher key"))
+            .transpose()?;
+        self.state.check_xite_publisher(xite, digest.as_deref())
+            .map_err(|error| format!("EVX state: {error}"))
+    }
+
     /// Read, verify, parse, digest and bind `xite`'s declaration. Inert for
     /// the xite: nothing is compiled, instantiated or spawned, and no
     /// program file is opened; the hashes reported are the signed
-    /// manifest's. The one write is the service's own bookkeeping: when the
-    /// xite holds a live grant with `allow_background`, the declaration's
+    /// manifest's. The service pins authenticated hybrid publishers. When a
+    /// Xite holds a live grant with `allow_background`, the declaration's
     /// jobs are registered with the scheduler from what was just verified
     /// (see [`EvxService::register_jobs`]), so a re-signed declaration is
     /// picked up by whoever looks at it first, a page, the dialog or the
@@ -1261,6 +1271,7 @@ impl EvxService {
             grant,
         };
         if inspection.integrity == Integrity::Verified {
+            self.check_publisher(xite, &inspection.content)?;
             // Bookkeeping that fails (a declaration past the state's job
             // bound, say) is the operator's to see in the log; it does not
             // hide the declaration from the dialog that would let them act.
@@ -2669,6 +2680,9 @@ impl EvxService {
             let _source = self.source_lock.lock().map_err(|_| AuthenticationError::new("EVX source policy unavailable"))?;
             self.check_source_admission(xite, &bound.program, admitted.source_proof.as_deref())
                 .map_err(AuthenticationError::new)?;
+            // A concurrent inspection may have enrolled the publisher
+            // while a previous classical activation waited or compiled.
+            self.check_publisher(xite, &content).map_err(AuthenticationError::new)?;
             persisted = checkpoint::admit(&checkpoints, xite, &floor, candidate);
             persisted.clone().map_err(AuthenticationError::new)?;
             if let Some(invocation) = invocation {

@@ -5,10 +5,7 @@ use crate::{
     safe_path, validate, Catalog, CATALOG, CHUNK, MAX_ARCHIVE, MAX_CATALOG,
 };
 use anyhow::{ensure, Context, Result};
-use reqwest::{
-    blocking::Client,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, REFERER},
-};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ORIGIN, REFERER};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -100,7 +97,7 @@ pub fn export(options: ExportOptions<'_>) -> Result<Catalog> {
     if let Some(expected) = options.expected_snapshot {
         ensure!(valid_digest(expected), "Invalid snapshot pin");
     }
-    let client = Client::builder()
+    let client = epix_tls::blocking_client()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(300))

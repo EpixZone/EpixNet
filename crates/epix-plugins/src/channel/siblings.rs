@@ -218,6 +218,8 @@ mod tests {
         // The sibling still advertises the retired version of the handshake.
         let mut previous = sibling.clone();
         previous["v"] = json!(4);
+        previous.as_object_mut().unwrap().remove("dsa_pk");
+        previous.as_object_mut().unwrap().remove("dsa_sig");
         previous.as_object_mut().unwrap().remove("auth_sig");
         previous.as_object_mut().unwrap().sort_keys();
         let payload = format!("epix-channel/bundle-auth/v2\n{previous}");

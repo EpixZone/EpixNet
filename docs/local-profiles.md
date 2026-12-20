@@ -28,7 +28,7 @@ Pass a string to that wrapper command. Every native command below takes an objec
 
 Mutation results contain `record` and `publish`. `publish.status` is `accepted_by_peers` when a peer accepted the signed update, or `local_only` when it is saved locally without such an acknowledgement. Peer acceptance is not proof that another person read a message. The API does not promise a durable delivery queue.
 
-Profile results contain `author`, `display_name`, `encryption_key`, `own`, `signed_profile`, and optional `xid`. Treat `signed_profile` as opaque input for group creation. Public messages contain `id`, `author`, `display_name`, `room`, `text`, `sent_at`, and `own`. Private messages instead carry `group_id`, `title`, `members`, and `kind` (`invitation` or `message`). Group membership is immutable. Create a new group to add or remove members.
+Profile results contain `protocol`, `author`, `display_name`, `encryption_key`, `own`, `signed_profile`, and optional `xid`. Treat `signed_profile` as opaque input for group creation. Public messages contain `id`, `author`, `display_name`, `room`, `text`, `sent_at`, and `own`. Private messages instead carry `group_id`, `title`, `members`, and `kind` (`invitation` or `message`). Group membership is immutable. Create a new group to add or remove members.
 
 An xID link is optional and binds the xite, local signing identity, and encryption key. Its status is `verified`, `stale`, `revoked`, or `unknown`, depending on the chain-backed resolution available to this node. A signed link alone is not proof of current name ownership. Offline or unresolved links never prevent local profile messaging.
 
@@ -53,12 +53,47 @@ The native implementation writes only its own `data/users/<local-author>/data.js
 
 The node stages the new file and signed manifest together and uses the existing child verification, publication, Store receipts, and rollback path. Reads accept only current verified manifest chains and exact file hashes. Loose files, unsigned profiles, changed parent manifests, and invalid message signatures do not become chat records. User switching and permission revocation wait for accepted native profile operations to finish, including writes whose requesting page has disconnected.
 
+## Hybrid profile upgrade
+
+The node writes `epix-local-profile/2`. The same master seed retains the
+existing per-Xite `epix1…` author address. Separate per-Xite derivations
+produce an ML-DSA-65 signing key and an X-Wing encryption key. Version 2
+stores the base64 X-Wing public key in `encryption_key` and the base64
+ML-DSA-65 public key in `dsa_key`. Treat signed profiles as opaque records.
+Forward both keys as part of the original record when creating a group.
+
+Both secp256k1 and ML-DSA-65 must authenticate each version 2 record over the
+same canonical payload. This includes the profile, public posts, group,
+private message, outer envelope and optional xID link. The link uses the
+linked xID's classical key and the local profile's ML-DSA key. The chain still
+authorizes that xID through its existing mechanism. A separate document
+signature covers the revision, current profile and retained history. The
+ordinary signed child manifest authenticates the file hash and directory.
+
+The first write upgrades an unlinked version 1 profile. For an old xID link,
+select the linked identity and use `localProfileLinkXid` to approve the new
+keys. Earlier records and groups remain readable with their original
+authentication and encryption. New sends require version 2 profiles for all
+members. Create a new group once everyone has upgraded. A member's keys must
+match the signed group and cannot be replaced within that group. Older
+clients cannot read upgraded documents. Back up the full node before upgrading.
+
 ## Privacy and limits
 
-Public profiles, public messages, and signed child metadata are public xite data. Private message bodies, group titles, and member lists are inside authenticated ECIES ciphertext. Each member gets an independently encrypted copy, including the sender for history. The outer envelope still exposes the sender, timestamp, message ID, ciphertext sizes, and number of copies. It does not list recipient identities.
+Public profiles, public messages, and signed child metadata are public Xite data.
+The node encrypts the signed private message, group title and membership list
+once with ChaCha20-Poly1305 under a fresh random content key. It wraps that key
+independently for each member, including the sender, using X-Wing (X25519 and
+ML-KEM-768). Each wrap binds the encrypted body, Xite, sender, message ID and
+timestamp. The public envelope exposes the sender, timestamp, message ID,
+ciphertext sizes and number of wraps. It omits recipient identities.
 
-The protocol uses the existing native ECIES implementation and xite-bound signed records. It does not provide forward secrecy. A compromised master seed can decrypt retained history, and a recipient can copy or disclose plaintext. Use a new group for membership changes; that does not revoke copies already held by former members.
+This format has no forward secrecy. A compromised master seed can decrypt
+retained history. A recipient can disclose plaintext. First contact still
+depends on verification of the published profile and the signed Xite directory.
+Changing membership requires a new group and cannot revoke previously
+delivered copies.
 
-Groups support up to eight members, including self. Message text is limited to 4096 UTF-8 bytes. Each user document keeps at most 128 public and 32 private records and 512 KiB total; the oldest records are removed when a limit is reached. This is bounded chat history, not permanent archival storage. Back up data you need to retain.
+Groups support up to eight members, including self. Message text is limited to 4096 UTF-8 bytes. Version 2 requests and records are capped at 288 KiB. Each user document keeps at most 128 public records, 32 private records and 512 KiB total. Larger signatures and group rosters consume this limit sooner. The oldest records are removed when a limit is reached. Back up data you need to retain.
 
 One list operation attempts at most 128 user documents, accepts at most 64 and reads at most 8 MiB, verifies at most 512 messages, and performs at most 256 private-box decrypt attempts. The result reports `truncated` when a limit is reached and `rejected` for invalid inputs. The native API does not expose private keys, arbitrary signing, arbitrary decryption, or an arbitrary file-write command.

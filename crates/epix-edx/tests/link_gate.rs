@@ -1,6 +1,6 @@
 //! Stage 1 gate for the Phase C node integration: the assembled link
 //! helpers (magic + Noise + Conn::start) establish a working EDX link over
-//! a real TCP socket, on both the Noise (clearnet) and no-Noise (overlay)
+//! a real TCP socket, on both clearnet and overlay
 //! variants.
 
 use std::sync::Arc;
@@ -112,11 +112,8 @@ async fn assembled_link_streams_a_verified_range_over_tcp() {
 }
 
 #[tokio::test]
-async fn overlay_link_no_noise_streams_a_verified_range() {
-    // Overlays (Tor/I2P/Reticulum) already encrypt, so EDX skips Noise: the
-    // no-Noise link variant exchanges the magic and starts the mux, and a
-    // verified range still transfers. (Here plain TCP stands in for the
-    // already-encrypted overlay stream.)
+async fn overlay_link_hybrid_noise_streams_a_verified_range() {
+    // An ordinary stream exercises the same hybrid handshake as Tor, I2P or mesh.
     let (server_store, _sg) = temp_store();
     let data = test_data(500_000);
     let id = ObjId::of(&data);
@@ -134,7 +131,7 @@ async fn overlay_link_no_noise_streams_a_verified_range() {
                 let Ok((conn, incoming)) = link::accept_overlay(Box::pin(sock)).await else {
                     return;
                 };
-                // No handshake hash on overlay links.
+                // The connection retains the transcript.
                 serve(conn, incoming, ctx, None).await;
             });
         }
@@ -148,13 +145,14 @@ async fn overlay_link_no_noise_streams_a_verified_range() {
         now: || 0,
         ..ServeCtx::new(client_store.clone(), Arc::new(FixtureProvider), CLIENT_KEY.into())
     };
-    // No channel binding over an overlay: pass None.
+    // None preserves overlay reach and cannot disable the proof.
     let id_srv = epix_edx::server::client_hello(&conn, &cctx, vec![], None).await.unwrap();
+    assert_eq!(id_srv.node_pk.len(), 33 + 32);
     assert_eq!(id_srv.address, epix_crypt::privatekey_to_address(SERVER_KEY).unwrap());
 
     client_store.ensure_sparse(id, Ns::Plain, data.len() as u64, 1).unwrap();
     let got = fetch::fetch_ranges(&conn, &client_store, id, data.len() as u64, &[100_000u64..160_000], 100, 2)
         .await
         .unwrap();
-    assert!(got > 0, "the no-Noise overlay link fetched and verified a range");
+    assert!(got > 0, "the hybrid overlay link fetched and verified a range");
 }

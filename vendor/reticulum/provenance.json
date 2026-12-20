@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/BeechatNetworkSystemsLtd/Reticulum-rs",
   "revision": "dc4e03bb08a2069d03ba038bcc63eb9358201dd5",
-  "patch_sha256": "bd6fe40474a445bb375170fd1dc017cf473d1cf1335fdb60fbb63f07f800f586",
+  "patch_sha256": "19185c2b6938eb789bd66b5b79d758f8e4356c3c40183152d8c163310d11cb6e",
   "files": {
     "LICENSE": {
       "upstream_sha256": "3815a3099d9af387e0e0fa90de91e48b446d6da927596b9ffa86fbb87ba1018c",
@@ -128,7 +128,7 @@
     },
     "src/transport.rs": {
       "upstream_sha256": "4c45e4a1a4359342d7abad071910391f3f5806ae95853d9e2e53d14100b3eef7",
-      "vendored_sha256": "dae7a0fc22ccb9b8e45de05ae9fb75c822ec47c2097eda6eb89a5a8fa64a924b"
+      "vendored_sha256": "eecafceac731cb4e714a9016b527b61b76adcd9288e24b05bfa67d3551621981"
     },
     "src/utils.rs": {
       "upstream_sha256": "d5ff9f79dbc856ec5434bab9c2b9040491e32a37b89a5716d9cf3f37bb6283db",

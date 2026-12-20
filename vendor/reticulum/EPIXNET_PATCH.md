@@ -16,7 +16,11 @@ The transport changes are limited to `src/transport.rs` and `src/channel.rs`:
 - Route initial and retried link requests through the learned transport hop.
   Preserve direct one-hop requests and the existing no-path behavior.
 - Find outbound links by their actual link ID so public close cancels them.
-- Permit Channel retransmissions through duplicate filtering.
+- Filter exact Channel packet echoes, including packets sent by this node.
+  A broadcast relay has already sent a frame to all other interfaces. Avoid
+  also forwarding that frame towards the original link destination, which
+  can reflect replies into the responder's receive sequence. The three-node
+  radio test covers the asymmetric EDX2 handshake and relay reconnection.
 - Re-encrypt retries with the same Channel sequence and payload, as official
   Python Reticulum `Packet.resend()` does. Keep the original delivery handle
   and accept signed receipts for the bounded set of attempted packet hashes.

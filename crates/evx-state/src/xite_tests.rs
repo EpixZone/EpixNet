@@ -91,6 +91,26 @@ macro_rules! assert_err {
 }
 
 #[test]
+fn publisher_pin_survives_migration_reopening_and_revocation() {
+    let f = fixture();
+    f.state.set_xite_grant(&grant("game-a")).unwrap();
+    connect(&f.db_path).unwrap()
+        .execute_batch("DROP TABLE xite_publishers; PRAGMA user_version=13;")
+        .unwrap();
+    let upgraded = DurableState::open(&f.db_path).unwrap();
+    upgraded.check_xite_publisher("game-a", None).unwrap();
+    assert!(upgraded.check_xite_publisher("game-a", Some("invalid")).is_err());
+    upgraded.check_xite_publisher("game-a", Some(DIGEST_A)).unwrap();
+    assert_eq!(generations(&upgraded, "game-a"), (1, 1));
+    upgraded.revoke_xite("game-a").unwrap();
+    let reopened = DurableState::open(&f.db_path).unwrap();
+    assert_err!(reopened.check_xite_publisher("game-a", None), Error::Denied(_));
+    assert_err!(reopened.check_xite_publisher("game-a", Some(DIGEST_B)), Error::Denied(_));
+    reopened.check_xite_publisher("game-a", Some(DIGEST_A)).unwrap();
+    reopened.check_xite_publisher("game-b", Some(DIGEST_B)).unwrap();
+}
+
+#[test]
 fn xite_grant_round_trips_every_field_and_derives_a_policy_row() {
     let f = fixture();
     let mut wanted = grant("game-a");

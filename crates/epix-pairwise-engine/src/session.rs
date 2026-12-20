@@ -1245,13 +1245,13 @@ mod tests {
         let (tag, slot) = run();
         assert_eq!((tag, slot.clone()), run());
         // The wire bytes of a first contact, frozen. A deliberate change to
-        // the schedule or the slot layout changes this value: print the new
+        // the bundle, schedule or slot layout changes this value: print the new
         // one with `-- --nocapture` and paste it.
         let digest = hex::encode(Sha256::digest([&tag[..], &slot[..]].concat()));
         println!("first-contact digest: {digest}");
         assert_eq!(
             digest,
-            "14f69879a0370142b6d8a6a1e692a3b04bf27bace2e196440e4bf57fb7174b58"
+            "22928fa03001056878500f876da1fbad8cf5d7f34a0a3e2a783567c6d8b24580"
         );
         let receiver = Receiver::new(&seed_b);
         let prekey = Prekey::new(2, &secret, keys.hash);

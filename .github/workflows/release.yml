@@ -400,12 +400,16 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the release verifier before loading credentials
+        if: vars.EPIX_RELEASE_SIGNER != '' || vars.EPIX_RELEASE_MLDSA_PIN != ''
+        run: cargo build --locked -p epix-crypt --example release_manifest
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Collect final release assets
         run: |
           shopt -s nullglob
           files=(
@@ -421,13 +425,47 @@ jobs:
             artifacts/epix-android/*.apk
             artifacts/epix-android/*.aab
           )
+          (( ${#files[@]} > 0 ))
+          printf '%s\0' "${files[@]}" > "$RUNNER_TEMP/release-assets"
+      - name: Sign the exact asset inventory with both release keys
+        if: vars.EPIX_RELEASE_SIGNER != '' || vars.EPIX_RELEASE_MLDSA_PIN != ''
+        env:
+          EPIX_RELEASE_SIGNER: ${{ vars.EPIX_RELEASE_SIGNER }}
+          EPIX_RELEASE_MLDSA_PIN: ${{ vars.EPIX_RELEASE_MLDSA_PIN }}
+          EPIX_RELEASE_PRIVATE_KEY: ${{ secrets.EPIX_RELEASE_PRIVATE_KEY }}
+          EPIX_RELEASE_MLDSA_SEED: ${{ secrets.EPIX_RELEASE_MLDSA_SEED }}
+        run: |
+          mapfile -d '' -t files < "$RUNNER_TEMP/release-assets"
+          target/debug/examples/release_manifest sign epix-release-v1.json \
+            "$GITHUB_REF_NAME" "$GITHUB_SHA" "$EPIX_RELEASE_SIGNER" "$EPIX_RELEASE_MLDSA_PIN" "${files[@]}"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EPIX_RELEASE_SIGNER: ${{ vars.EPIX_RELEASE_SIGNER }}
+          EPIX_RELEASE_MLDSA_PIN: ${{ vars.EPIX_RELEASE_MLDSA_PIN }}
+        run: |
+          mapfile -d '' -t files < "$RUNNER_TEMP/release-assets"
+          if [[ -n "$EPIX_RELEASE_SIGNER" || -n "$EPIX_RELEASE_MLDSA_PIN" ]]; then
+            target/debug/examples/release_manifest verify epix-release-v1.json \
+              "$GITHUB_REF_NAME" "$GITHUB_SHA" "$EPIX_RELEASE_SIGNER" "$EPIX_RELEASE_MLDSA_PIN" "${files[@]}"
+            files+=(epix-release-v1.json)
+          fi
           # A release may already exist for this tag: creating one in the GitHub
           # UI makes the tag (which triggers this workflow), and a re-run finds
           # its own earlier release. In that case attach the artifacts to the
           # existing release (--clobber replaces same-named assets on a re-run)
           # instead of failing on "release already exists". Otherwise (a bare
           # `git push` of the tag) create the release.
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets > "$RUNNER_TEMP/current-assets.json"; then
+            # A rerun cannot replace a signed set with unsigned files, or
+            # leave older assets next to a new manifest that omits them.
+            python3 - "$RUNNER_TEMP/current-assets.json" "${files[@]}" <<'PYTHON'
+          import json, pathlib, sys
+          old = {item["name"] for item in json.loads(pathlib.Path(sys.argv[1]).read_text())["assets"]}
+          new = {pathlib.Path(path).name for path in sys.argv[2:]}
+          if "epix-release-v1.json" in (old | new) and old - new:
+              raise SystemExit("Existing assets would be missing from this release. Use a new tag.")
+          PYTHON
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
               --clobber "${files[@]}"
           else

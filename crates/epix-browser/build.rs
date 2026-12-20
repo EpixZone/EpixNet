@@ -179,7 +179,7 @@ fn download_wallet(url: &str, dest: &Path) -> Result<(), Box<dyn std::error::Err
     // archive is verified against shells/wallet-ext.sha256
     // (verify_wallet_sha256) before extraction; a missing or mismatched
     // digest fails the build.
-    let bytes = reqwest::blocking::Client::builder() // NOSONAR: digest-verified download, see above
+    let bytes = epix_tls::blocking_client() // NOSONAR: digest-verified download, see above
         .user_agent("epix-browser-build")
         .build()?
         .get(url)

@@ -81,6 +81,25 @@ async fn evx_ping_reaches_only_an_active_clones_owner_over_edx() {
     let elapsed = client.ping_evx_host(&address).await.unwrap();
     assert!(!elapsed.is_zero());
     client.ping_evx_host(&address).await.unwrap();
+    // Once the target's signed root has been accepted, even a valid
+    // response by the same classical owner must have its pinned PQ key.
+    let pinned_root = |seed: &[u8; 32]| {
+        serde_json::json!({
+            "address": address, "inner_path": "content.json",
+            "epix_publisher": {"v": 1, "ml_dsa_65": epix_crypt::hybrid::public_key(seed)}
+        })
+    };
+    let expected = host
+        .derive_consumer_seed("epix/publisher/ml-dsa-65/v1", &address)
+        .await;
+    client
+        .update_content(&address, Some(pinned_root(&[9; 32])))
+        .await;
+    assert!(client.ping_evx_host(&address).await.is_err());
+    client
+        .update_content(&address, Some(pinned_root(&expected)))
+        .await;
+    client.ping_evx_host(&address).await.unwrap();
     let third = tempfile::tempdir().unwrap();
     let stranger = AppState::with_data_dir("discovery", third.path());
     enable_serving(&stranger, third.path(), epix_crypt::new_seed(), None)
@@ -91,6 +110,16 @@ async fn evx_ping_reaches_only_an_active_clones_owner_over_edx() {
     stranger.set_transport(lookup).await;
     stranger.ping_evx_host(&address).await.unwrap();
     assert!(!stranger.has_xite(&address).await);
+    // Discovering a peer by address must still enforce an enrolled root
+    // registered only under a human-readable alias.
+    let alias = "ping-test.epix";
+    stranger.add_xite(alias, XiteEntry {
+        storage: XiteStorage::new(third.path().join("data").join(alias)),
+        content: Some(pinned_root(&[9; 32])),
+    }).await;
+    assert!(stranger.ping_evx_host(&address).await.is_err());
+    stranger.update_content(alias, Some(pinned_root(&expected))).await;
+    stranger.ping_evx_host(&address).await.unwrap();
     // A fresh check on the same multiplexed session must see revocation.
     allowed.store(false, Ordering::SeqCst);
     assert!(client.ping_evx_host(&address).await.is_err());

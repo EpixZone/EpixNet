@@ -110,8 +110,10 @@ pub(super) fn rebuild(
     let required = signers::required(&next)?;
     let list = signers::delegates(&owner, &next)?;
     let signs = next["signs"].as_object().ok_or("Missing approvals")?;
+    let needs_owner = epix_content::publisher::public_key(root)?.is_some()
+        && !signs.contains_key(&owner);
     if signs.is_empty()
-        || signs.len() as u64 >= required
+        || (signs.len() as u64 >= required && !needs_owner)
         || (changing && !signs.contains_key(&owner))
     {
         return Err(

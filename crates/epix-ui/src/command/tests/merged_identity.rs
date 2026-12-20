@@ -19,6 +19,7 @@ struct Fixture {
     _directory: tempfile::TempDir,
     state: Arc<AppState>,
     hub: String,
+    hub_key: String,
     storage: XiteStorage,
     merger: String,
     default_id: String,
@@ -89,6 +90,7 @@ async fn fixture_with(default_name: &str, picked_name: &str, rules: Value) -> Fi
         _directory: directory,
         state,
         hub,
+        hub_key,
         storage,
         merger,
         default_id,
@@ -1142,4 +1144,45 @@ async fn record_sign_output_is_bound_to_its_file() {
         epix_content::verify_record_in(&legacy, &signers, 1_000, &required),
         Err(epix_content::RecordError::MissingContext)
     );
+}
+
+#[tokio::test]
+async fn hybrid_record_signing_uses_the_selected_identity_and_hub() {
+    let f = fixture("hyrecord", "hysecond").await;
+    let registry = CommandRegistry::with_defaults();
+    let merger = WsSession::new(f.state.clone(), Some(f.merger.clone()));
+    let attacker = f06_attacker_page(&f).await;
+    let request = json!([f.hub]);
+    assert!(registry.dispatch(&attacker, "recordSigningKey", &request, 1).await.is_err());
+    let enrollment = registry.dispatch(&merger, "recordSigningKey", &request, 2).await.unwrap();
+    assert_eq!(enrollment["hub"], f.hub);
+    assert_eq!(enrollment["signer"], f.default_id);
+    assert_eq!(enrollment["fingerprint"].as_str().unwrap().len(), 64);
+    assert_eq!(enrollment.as_object().unwrap().len(), 5);
+
+    let mut root = f.state.content(&f.hub).await.unwrap();
+    root["modified"] = json!(2);
+    root["inner_path"] = json!("content.json");
+    root["epix_record_keys"] = json!({&f.default_id: enrollment["fingerprint"]});
+    epix_content::publisher::sign(&mut root, &f.hub_key, &[2; 32]).unwrap();
+    f.storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+    f.state.add_xite(&f.hub, XiteEntry {
+        storage: f.storage.clone(),
+        content: Some(root.clone()),
+    }).await;
+
+    let path = "data/users/hyrecord.epix/posts.json";
+    let body = json!({"key":"note", "date_added":1, "clock":1, "body":"hello"});
+    let signed = registry
+        .dispatch(&merger, "recordSign", &json!([body, path, f.hub]), 3)
+        .await
+        .unwrap();
+    let context = epix_content::RecordContext::of(&f.hub, path, Some(&root));
+    let signers = std::slice::from_ref(&f.default_id);
+    assert_eq!(epix_content::verify_record_in(&signed, signers, 100, &context), Ok(()));
+    assert_eq!(signed["epix_record_proof"]["signer"], f.default_id);
+    let hub = WsSession::new(f.state.clone(), Some(f.hub.clone()));
+    assert!(registry.dispatch(&hub, "recordSign", &json!([body]), 4).await.is_err());
+    let forged = json!([{"key":"note", "epix_record_proof": {}}, path]);
+    assert!(registry.dispatch(&hub, "recordSign", &forged, 5).await.is_err());
 }

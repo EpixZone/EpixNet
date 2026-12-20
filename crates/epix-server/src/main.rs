@@ -79,7 +79,7 @@ fn print_help() {
     println!();
     println!("Actions: siteCreate, siteSign, sitePublish, siteVerify, siteList,");
     println!("         siteDelete, siteDownload, siteSignMessage, dbRebuild, dbQuery,");
-    println!("         importBundle,");
+    println!("         importBundle, siteSignHybridMessage, cryptHybridSign, cryptHybridVerify,");
     println!("         cryptSign, cryptVerify, cryptGetPrivatekey,");
     println!("         cryptPrivatekeyToAddress, peerPing, siteCmd");
     println!();

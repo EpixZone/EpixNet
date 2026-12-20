@@ -16,19 +16,20 @@ struct Responder {
 
 fn challenge(address: &str, nonce: &[u8; 32]) -> String {
     // Neither peer nor guest can select arbitrary bytes to be signed.
-    format!("EpixNet/EDX/EVX-PING/v1\n{address}\n{}", hex::encode(nonce))
+    format!("EpixNet/EDX/EVX-PING/v2\n{address}\n{}", hex::encode(nonce))
 }
 
-async fn probe(fetcher: Arc<dyn EdxFetcher>, peer: PeerAddr, address: String) -> Option<Duration> {
+async fn probe(
+    fetcher: Arc<dyn EdxFetcher>,
+    peer: PeerAddr,
+    address: String,
+    expected: Option<&str>,
+) -> Option<(Duration, String)> {
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).ok()?;
     let (bytes, elapsed) = fetcher.evx_ping(peer, &address, nonce).await?;
-    // Base64 encoding of a recoverable 65-byte xite signature.
-    if bytes.len() != 88 {
-        return None;
-    }
-    let signature = std::str::from_utf8(&bytes).ok()?;
-    epix_crypt::verify(&challenge(&address, &nonce), &address, signature).then_some(elapsed)
+    let key = epix_edx::proof::verify(&challenge(&address, &nonce), &address, &bytes, expected)?;
+    Some((elapsed, key.to_owned()))
 }
 
 impl AppState {
@@ -55,7 +56,7 @@ impl AppState {
             return None;
         }
         let xites = self.xites.read().await;
-        let xite = xites.get(address)?;
+        let xite = self.resolve_xite(&xites, address)?;
         if !xite.settings.own || !xite.settings.serving {
             return None;
         }
@@ -78,12 +79,11 @@ impl AppState {
             *budget = Some(next + Duration::from_millis(50));
         }
         let key = self.xite_privatekey(address).await?;
+        let seed = self.evx_owner_seed(address).await?;
         if !(responder.allows)(address) {
             return None;
         }
-        epix_crypt::sign(&challenge(address, &nonce), &key)
-            .ok()
-            .map(String::into_bytes)
+        epix_edx::proof::sign(&challenge(address, &nonce), &key, &seed).ok()
     }
 
     /// Find the owner via known peers, or via passive Epix tracker and DHT
@@ -93,11 +93,17 @@ impl AppState {
         if address.len() != 43 || !epix_crypt::is_valid_address(address) {
             return Err("Invalid EpixNet host address".into());
         }
-        tokio::time::timeout(Duration::from_secs(5), self.find_evx_host(address, probe))
+        let expected = self.evx_publisher_key(address).await?;
+        let probes = self.find_evx_host(address, |fetcher, peer, target| {
+            probe(fetcher, peer, target, expected.as_deref())
+        });
+        let (elapsed, key) = tokio::time::timeout(Duration::from_secs(5), probes)
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| "No authenticated reply from EpixNet host".to_string())
+            .ok_or_else(|| "No authenticated reply from EpixNet host".to_string())?;
+        self.require_evx_key(address, &key).await?;
+        Ok(elapsed)
     }
 
     /// Only race probes. A caller with data to deliver must send it once,

@@ -108,6 +108,11 @@ pub fn write_channel_xite(key: &str, address: &str, storage: &epix_xite::XiteSto
 /// once, so call this once per test binary, before a runtime starts and
 /// before anything asks which xites they are.
 pub fn name_lab_xites(mail: &str, directory: &str) {
+    // The lab identities only exist on this node. Without a validator
+    // checkpoint, verified resolution stays offline and these tests exercise
+    // local pins without asking a public RPC about synthetic names.
+    epix_chain::set_verify_finality(true);
+    assert!(!epix_chain::trust_usable());
     std::env::set_var(epix_plugins::channel::MAIL_XITE_ENV, mail);
     std::env::set_var(epix_plugins::channel::DIRECTORY_XITE_ENV, directory);
     assert_eq!(epix_plugins::channel::mail_xite(), mail);
@@ -154,9 +159,7 @@ impl Device {
         let prekey = engine.new_prekey(&secret, &random, 1);
         let mut bundle = engine.build_bundle(&secret, xid, &prekey, 1, exp, &inst);
         let key = epix_crypt::new_seed();
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
-        let payload = engine.bundle_auth_payload(&bundle).unwrap();
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        engine.sign_bundle(&secret, &mut bundle, &key).unwrap();
         assert!(engine.verify_bundle(&bundle));
         let hash = engine.bundle_info(&bundle).unwrap().hash;
         let db = ChannelDb::memory().unwrap();

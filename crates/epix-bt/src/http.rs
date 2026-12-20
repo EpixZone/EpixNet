@@ -196,7 +196,7 @@ pub async fn read_window(
 /// engine holds one and reuses it, so this is mainly for one-shot fetches
 /// (a `.torrent`).
 pub fn client(timeout: Duration) -> Result<reqwest::Client, HttpError> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = epix_tls::http_client()
         .timeout(timeout)
         .dns_resolver(Arc::new(PublicResolver))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

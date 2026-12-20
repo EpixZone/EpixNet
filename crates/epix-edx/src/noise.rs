@@ -1,20 +1,9 @@
-//! Noise-XX-first clearnet encryption with node-key channel binding.
+//! EDX2 uses hybrid Noise XXhfs on every link, including overlays.
+//! EDX1 is rejected before the handshake. X25519 and ML-KEM-1024
+//! contribute to the same session through snow's HFS pattern.
 //!
-//! EDX mandates Noise on `PeerAddr::Ip`: dial → magic →
-//! Noise-XX → everything else inside the tunnel. No negotiation, no
-//! downgrade surface. Overlay transports (Tor/I2P/Reticulum) already
-//! encrypt and skip this layer entirely.
-//!
-//! The Noise static key is per-process; identity comes from the CHANNEL
-//! BINDING: the `Hello` exchanged inside the tunnel carries a signature
-//! by the node's ethsecp256k1 key over the Noise handshake hash, which
-//! uniquely fingerprints this session (both sides compute it, an
-//! attacker in the middle cannot produce a session with the same hash).
-//! The payload also commits to the signer's [`Role`], so the two
-//! directions of the handshake sign different strings and neither can be
-//! reflected as the other. Without proof of possession a peer could spoof
-//! a victim's node id to claim its reciprocity standing -
-//! `verify_binding` is what stops that.
+//! The Noise static key is per-connection. The role-specific Hello proof
+//! binds the node's two signing keys to the resulting session.
 //!
 //! Transport records: `u16-LE length ‖ noise ciphertext`, stateless
 //! transport mode with per-direction implicit nonces (order = nonce), so
@@ -28,7 +17,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The one cipher suite EDX speaks. Fixed - negotiation is a downgrade
 /// surface, and every node ships the same build.
-pub const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+pub const PATTERN: &str = "Noise_XXhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s";
+const XX_REPLY: usize = crate::noise_kem::NN_REPLY + 48; // encrypted static
+const XX_FINISH: usize = 48 + 16; // encrypted static and empty payload tag
 
 /// Max plaintext per noise record (65535 - 16 tag, rounded down).
 const RECORD_PLAINTEXT: usize = 60_000;
@@ -64,44 +55,50 @@ impl Role {
 }
 
 /// Domain-separated payload the node key signs to bind its identity AND
-/// its role to this session. The version is v2 because the role was added
-/// to the payload; both sides of the protocol upgrade together, so there
-/// is no v1 fallback.
-pub fn binding_payload(handshake_hash: &[u8; 32], role: Role) -> String {
+/// its role to this session. Version 3 requires a hybrid proof.
+fn binding_payload(handshake_hash: &[u8; 32], role: Role, caps: u32, version: &str) -> String {
+    use crate::msg::NET_ID;
     let mut hex = String::with_capacity(64);
     for b in handshake_hash {
         use std::fmt::Write;
         let _ = write!(hex, "{b:02x}");
     }
-    format!("epix-edx-binding-v2:{}:{hex}", role.tag())
+    format!("epix-edx-binding-v3:{}:{hex}\n{NET_ID}\n{caps}\n{version}", role.tag())
 }
 
-/// Sign the channel binding with the node's ethsecp256k1 key, in `role`.
-/// The dialer signs its `Hello` as [`Role::Initiator`], the accepting side
-/// signs its `HelloAck` as [`Role::Responder`].
+/// Bind the session, role, network, capabilities and version with both
+/// node keys. The dialer signs its Hello as [`Role::Initiator`] and the
+/// acceptor signs its HelloAck as [`Role::Responder`].
 pub fn sign_binding(
     handshake_hash: &[u8; 32],
     privatekey: &str,
+    seed: &[u8; 32],
     role: Role,
+    caps: u32,
+    version: &str,
 ) -> io::Result<Vec<u8>> {
-    epix_crypt::sign(&binding_payload(handshake_hash, role), privatekey)
-        .map(String::into_bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    let challenge = binding_payload(handshake_hash, role, caps, version);
+    crate::proof::sign(&challenge, privatekey, seed).map_err(io::Error::other)
 }
 
-/// Verify a peer's binding signature against its claimed node key, in the
-/// role that peer signed in. A `Hello` whose signature fails this check is
-/// a spoofed identity; a `HelloAck` carrying an initiator's signature is a
-/// reflection of the dialer's own identity and fails too.
-pub fn verify_binding(handshake_hash: &[u8; 32], node_pk: &[u8], sig: &[u8], role: Role) -> bool {
-    let Ok(address) = epix_crypt::pubkey_to_address(node_pk) else { return false };
-    let Ok(sig) = std::str::from_utf8(sig) else { return false };
-    epix_crypt::verify(&binding_payload(handshake_hash, role), &address, sig)
+/// Verify a Hello or HelloAck against its claimed node address and the
+/// expected role, returning the authenticated ML-DSA key for peer identity.
+pub fn verify_binding<'a>(
+    handshake_hash: &[u8; 32],
+    address: &str,
+    sig: &'a [u8],
+    role: Role,
+    caps: u32,
+    version: &str,
+) -> Option<&'a str> {
+    let challenge = binding_payload(handshake_hash, role, caps, version);
+    crate::proof::verify(&challenge, address, sig, None)
 }
 
 /// A secured stream plus the session facts the handshake produced.
 pub struct Secured {
     pub stream: PeerStream,
+    pub(crate) pumps: [tokio::task::AbortHandle; 2],
     /// Uniquely fingerprints this session; what the binding signs.
     pub handshake_hash: [u8; 32],
     /// The peer's Noise static public key (NOT its identity - identity
@@ -123,10 +120,12 @@ fn noise_err(e: snow::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("noise: {e}"))
 }
 
-async fn read_record(inner: &mut PeerStream, buf: &mut Vec<u8>) -> io::Result<()> {
+async fn read_record(inner: &mut PeerStream, buf: &mut [u8]) -> io::Result<()> {
     let mut len = [0u8; 2];
     inner.read_exact(&mut len).await?;
-    buf.resize(u16::from_le_bytes(len) as usize, 0);
+    if usize::from(u16::from_le_bytes(len)) != buf.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong XXhfs record length"));
+    }
     inner.read_exact(buf).await?;
     Ok(())
 }
@@ -140,10 +139,7 @@ async fn write_record(inner: &mut PeerStream, bytes: &[u8]) -> io::Result<()> {
 
 /// A handshake builder for [`PATTERN`] on this crate's primitives.
 fn builder<'a>() -> snow::Builder<'a> {
-    snow::Builder::with_resolver(
-        PATTERN.parse().expect("static pattern"),
-        Box::new(crate::noise_crypto::Resolver),
-    )
+    crate::noise_kem::builder("XXhfs", PATTERN)
 }
 
 async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
@@ -155,26 +151,25 @@ async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
         builder.build_responder().map_err(noise_err)?
     };
 
-    let mut out = vec![0u8; 1024];
-    let mut payload = vec![0u8; 1024];
-    let mut record = Vec::new();
+    let mut out = vec![0u8; XX_REPLY];
+    let mut record = vec![0u8; XX_REPLY];
     if initiator {
-        // -> e
+        // -> e, e1
         let n = hs.write_message(&[], &mut out).map_err(noise_err)?;
         write_record(&mut inner, &out[..n]).await?;
-        // <- e, ee, s, es
+        // <- e, ee, ekem1, s, es
         read_record(&mut inner, &mut record).await?;
-        hs.read_message(&record, &mut payload).map_err(noise_err)?;
+        hs.read_message(&record, &mut []).map_err(noise_err)?;
         // -> s, se
         let n = hs.write_message(&[], &mut out).map_err(noise_err)?;
         write_record(&mut inner, &out[..n]).await?;
     } else {
-        read_record(&mut inner, &mut record).await?;
-        hs.read_message(&record, &mut payload).map_err(noise_err)?;
+        read_record(&mut inner, &mut record[..crate::noise_kem::FIRST]).await?;
+        hs.read_message(&record[..crate::noise_kem::FIRST], &mut []).map_err(noise_err)?;
         let n = hs.write_message(&[], &mut out).map_err(noise_err)?;
         write_record(&mut inner, &out[..n]).await?;
-        read_record(&mut inner, &mut record).await?;
-        hs.read_message(&record, &mut payload).map_err(noise_err)?;
+        read_record(&mut inner, &mut record[..XX_FINISH]).await?;
+        hs.read_message(&record[..XX_FINISH], &mut []).map_err(noise_err)?;
     }
 
     let handshake_hash: [u8; 32] = hs
@@ -203,10 +198,15 @@ async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
     // a peer that stays connected and silent, and the socket plus its registry
     // row leak for the life of the process even after the idle reaper fired.
     let (gone_tx, gone_rx) = tokio::sync::mpsc::channel::<()>(1);
-    spawn_outbound_pump(net_read, inner_write, transport.clone(), gone_tx);
-    spawn_inbound_pump(inner_read, net_write, transport, gone_rx);
+    let writer = spawn_outbound_pump(net_read, inner_write, transport.clone(), gone_tx);
+    let reader = spawn_inbound_pump(inner_read, net_write, transport, gone_rx);
 
-    Ok(Secured { stream: Box::pin(user), handshake_hash, remote_static })
+    Ok(Secured {
+        stream: Box::pin(user),
+        pumps: [writer, reader],
+        handshake_hash,
+        remote_static,
+    })
 }
 
 /// Outbound pump: plaintext -> records, nonce = record index. Owns the write
@@ -217,7 +217,8 @@ fn spawn_outbound_pump<R, W>(
     mut inner_write: W,
     ts: Arc<snow::StatelessTransportState>,
     gone_tx: tokio::sync::mpsc::Sender<()>,
-) where
+) -> tokio::task::AbortHandle
+where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -254,7 +255,7 @@ fn spawn_outbound_pump<R, W>(
         // releases the other half of the caller's stream.
         let _ = inner_write.shutdown().await;
         drop(gone_tx);
-    });
+    }).abort_handle()
 }
 
 /// Inbound pump: records -> plaintext, nonce = record index. Any tamper fails
@@ -265,7 +266,8 @@ fn spawn_inbound_pump<R, W>(
     mut net_write: W,
     transport: Arc<snow::StatelessTransportState>,
     mut gone_rx: tokio::sync::mpsc::Receiver<()>,
-) where
+) -> tokio::task::AbortHandle
+where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -308,7 +310,7 @@ fn spawn_inbound_pump<R, W>(
             }
         }
         let _ = net_write.shutdown().await;
-    });
+    }).abort_handle()
 }
 
 #[cfg(test)]
@@ -325,6 +327,16 @@ mod tests {
         let (a, b) =
             tokio::join!(secure_initiator(a), secure_responder(b));
         (a.unwrap(), b.unwrap())
+    }
+
+    #[tokio::test]
+    async fn rejects_legacy_and_oversized_handshake_records_before_reading_the_body() {
+        for length in [32u16, u16::MAX] {
+            let (mut remote, local) = pair();
+            remote.write_all(&length.to_le_bytes()).await.unwrap();
+            let error = secure_responder(local).await.err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[tokio::test]
@@ -374,10 +386,10 @@ mod tests {
                         Ok(n) => n,
                     };
                     // Flip a byte deep in the stream (after the
-                    // handshake, which for XX is ~3 records ~200 bytes).
+                    // hybrid handshake, ~1.7 KiB in this direction).
                     for byte in buf[..n].iter_mut() {
                         total += 1;
-                        if total == 400 {
+                        if total == 1900 {
                             *byte ^= 0x80;
                         }
                     }
@@ -404,7 +416,7 @@ mod tests {
         let (a, b) = tokio::join!(secure_initiator(a_end), secure_responder(b_end));
         let (mut a, mut b) = (a.unwrap(), b.unwrap());
 
-        // Push enough data through a->b to cross byte 400 on the wire.
+        // Push enough data through a->b to cross byte 1900 on the wire.
         let payload = vec![7u8; 2000];
         let _ = a.stream.write_all(&payload).await;
         let mut got = vec![0u8; 2000];
@@ -416,21 +428,24 @@ mod tests {
     async fn channel_binding_signs_and_verifies() {
         let (a, b) = secured_pair().await;
         let priv_hex = "11b913374fe145476b2798a4f6b88753c6228d8ea950f905723bcdbb343df0e7";
-        let node_pk = epix_crypt::private_to_compressed_pubkey(priv_hex).unwrap();
+        let address = epix_crypt::privatekey_to_address(priv_hex).unwrap();
 
-        let sig = sign_binding(&a.handshake_hash, priv_hex, Role::Initiator).unwrap();
+        let sig = sign_binding(&a.handshake_hash, priv_hex, &[7; 32], Role::Initiator, 3, "v1").unwrap();
         // The peer verifies with the SAME hash (it has its own copy).
-        assert!(verify_binding(&b.handshake_hash, &node_pk, &sig, Role::Initiator));
+        assert!(verify_binding(&b.handshake_hash, &address, &sig, Role::Initiator, 3, "v1").is_some());
+
+        assert!(verify_binding(&b.handshake_hash, &address, &sig, Role::Initiator, 2, "v1").is_none());
+        assert!(verify_binding(&b.handshake_hash, &address, &sig, Role::Initiator, 3, "v2").is_none());
 
         // A different session's signature does not transfer (spoofing a
         // node id across sessions fails).
         let (c, _d) = secured_pair().await;
-        assert!(!verify_binding(&c.handshake_hash, &node_pk, &sig, Role::Initiator));
+        assert!(verify_binding(&c.handshake_hash, &address, &sig, Role::Initiator, 3, "v1").is_none());
 
         // A different key's signature fails against this node_pk.
         let other_priv = "2222222222222222222222222222222222222222222222222222222222222222";
-        let bad = sign_binding(&a.handshake_hash, other_priv, Role::Initiator).unwrap();
-        assert!(!verify_binding(&b.handshake_hash, &node_pk, &bad, Role::Initiator));
+        let bad = sign_binding(&a.handshake_hash, other_priv, &[7; 32], Role::Initiator, 3, "v1").unwrap();
+        assert!(verify_binding(&b.handshake_hash, &address, &bad, Role::Initiator, 3, "v1").is_none());
     }
 
     /// A binding signed in one role must not verify in the other. Without
@@ -440,22 +455,22 @@ mod tests {
     async fn a_binding_does_not_transfer_between_roles() {
         let (a, b) = secured_pair().await;
         let priv_hex = "11b913374fe145476b2798a4f6b88753c6228d8ea950f905723bcdbb343df0e7";
-        let node_pk = epix_crypt::private_to_compressed_pubkey(priv_hex).unwrap();
+        let address = epix_crypt::privatekey_to_address(priv_hex).unwrap();
 
         // What a dialer puts in its Hello: valid as an initiator, and the
         // reflection back as a HelloAck must fail.
-        let hello_sig = sign_binding(&a.handshake_hash, priv_hex, Role::Initiator).unwrap();
-        assert!(verify_binding(&b.handshake_hash, &node_pk, &hello_sig, Role::Initiator));
+        let hello_sig = sign_binding(&a.handshake_hash, priv_hex, &[7; 32], Role::Initiator, 3, "v1").unwrap();
+        assert!(verify_binding(&b.handshake_hash, &address, &hello_sig, Role::Initiator, 3, "v1").is_some());
         assert!(
-            !verify_binding(&b.handshake_hash, &node_pk, &hello_sig, Role::Responder),
+            verify_binding(&b.handshake_hash, &address, &hello_sig, Role::Responder, 3, "v1").is_none(),
             "an initiator's signature must not pass as a responder's"
         );
 
         // And the mirror: an acceptor's HelloAck signature is not a Hello.
-        let ack_sig = sign_binding(&a.handshake_hash, priv_hex, Role::Responder).unwrap();
-        assert!(verify_binding(&b.handshake_hash, &node_pk, &ack_sig, Role::Responder));
+        let ack_sig = sign_binding(&a.handshake_hash, priv_hex, &[7; 32], Role::Responder, 3, "v1").unwrap();
+        assert!(verify_binding(&b.handshake_hash, &address, &ack_sig, Role::Responder, 3, "v1").is_some());
         assert!(
-            !verify_binding(&b.handshake_hash, &node_pk, &ack_sig, Role::Initiator),
+            verify_binding(&b.handshake_hash, &address, &ack_sig, Role::Initiator, 3, "v1").is_none(),
             "a responder's signature must not pass as an initiator's"
         );
     }
@@ -494,7 +509,11 @@ mod tests {
             ephemeral: &'a [u8],
             prologue: &'a [u8],
         ) -> snow::Builder<'a> {
-            builder()
+            // This published vector checks the classical primitives only.
+            snow::Builder::with_resolver(
+                "Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap(),
+                Box::new(crate::noise_crypto::Resolver),
+            )
                 .local_private_key(secret)
                 .unwrap()
                 .fixed_ephemeral_key_for_testing_only(ephemeral)
@@ -554,7 +573,7 @@ mod tests {
             .unwrap()
             .build_responder()
             .unwrap();
-        let mut wire = [0u8; 256];
+        let mut wire = [0u8; XX_REPLY];
         let mut plain = [0u8; 256];
         for turn in 0..3 {
             let (sender, receiver) = if turn % 2 == 0 {
@@ -563,6 +582,7 @@ mod tests {
                 (&mut responder, &mut initiator)
             };
             let sent = sender.write_message(&[], &mut wire).unwrap();
+            assert_eq!(sent, [crate::noise_kem::FIRST, XX_REPLY, XX_FINISH][turn]);
             receiver.read_message(&wire[..sent], &mut plain).unwrap();
         }
         let initiator = initiator.into_stateless_transport_mode().unwrap();

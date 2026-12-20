@@ -17,7 +17,7 @@ pub struct PortCheck {
 }
 
 fn client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    epix_tls::http_client()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.11 (KHTML, like Gecko) \

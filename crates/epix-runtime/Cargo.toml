@@ -5,6 +5,7 @@ edition = "2021"
 description = "The persistent node runtime: supervised background loops (announce + re-sync) over the app state."
 
 [dependencies]
+epix-tls = { path = "../epix-tls", features = ["http"], optional = true }
 epix-core = { path = "../epix-core" }
 epix-ui = { path = "../epix-ui" }
 epix-xite = { path = "../epix-xite" }
@@ -52,13 +53,13 @@ local-discovery = ["dep:if-addrs"]
 # Inbound file server so peers can pull our files (seeding), plus UPnP port
 # mapping so the fileserver port is reachable through a home router. Off on
 # mobile, which should not accept inbound connections or poke router ports.
-inbound-seeding = ["dep:igd-next", "dep:reqwest"]
+inbound-seeding = ["dep:igd-next", "dep:reqwest", "dep:epix-tls"]
 # In-process Tor (Arti): dial .onion peers, host an onion service for inbound,
 # and a local SOCKS listener for the browser shells. On all platforms.
 tor = ["dep:epix-tor"]
 # In-process Tor pluggable transports (Snowflake) for censored networks. Implies
 # tor; forwards to epix-tor's bridges feature (which links IPtProxy).
-bridges = ["tor", "epix-tor/bridges", "dep:reqwest"]
+bridges = ["tor", "epix-tor/bridges", "dep:reqwest", "dep:epix-tls"]
 # I2P support (External router mode): dial + host .b32.i2p peers via a running
 # router's SAM bridge. Light - no embedded router, no reseeder. Mobile uses
 # this.

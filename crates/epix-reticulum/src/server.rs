@@ -20,8 +20,7 @@ pub struct ReticulumServer {
 }
 
 impl ReticulumServer {
-    /// `edx` must be the no-Noise OVERLAY hook: an RNS link is already
-    /// encrypted and endpoint-authenticated, so EDX skips Noise over it.
+    /// Use the overlay hook for the hybrid EDX handshake inside each RNS link.
     pub fn new(edx: EdxHook) -> Self {
         Self { edx }
     }

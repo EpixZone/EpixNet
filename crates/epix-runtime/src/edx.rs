@@ -58,7 +58,7 @@ fn handshake_info(version: &str, node_pk: &[u8]) -> HandshakeInfo {
 }
 
 /// How long an accepted peer gets to finish the EDX handshake (magic, then
-/// Noise on clearnet). The accept loop's reaper only covers the FIRST byte, so
+/// hybrid Noise). The accept loop's reaper only covers the FIRST byte, so
 /// without this a connection that opens with `E` and then stalls holds a socket
 /// and a task forever - the same fd leak, one byte later.
 const ACCEPT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1447,7 +1447,7 @@ fn edx_hook_with_sessions(
             let provider: Arc<dyn SignedProvider> = Arc::new(AppStateProvider {
                 state: state.clone(), incoming: session.clone(),
             });
-            let mut ctx = serve_ctx(&state, store, provider, privatekey, control, shards);
+            let mut ctx = serve_ctx(&state, store, provider, privatekey, control, shards).await;
             if let Some(c) = choker {
                 ctx = ctx.with_choker(c);
             }
@@ -1479,7 +1479,7 @@ fn control_provider(
 /// `caps::CONTROL`), reports this node's release version in its Hello -
 /// which is what the Stats page's `client` column shows - and credits
 /// served bytes to the node's upload counters.
-fn serve_ctx(
+async fn serve_ctx(
     state: &Arc<AppState>,
     store: Arc<Store>,
     provider: Arc<dyn SignedProvider>,
@@ -1487,7 +1487,9 @@ fn serve_ctx(
     control: Arc<dyn ControlProvider>,
     shards: bool,
 ) -> ServeCtx {
+    let binding = binding_seed(state, &privatekey).await;
     let mut ctx = ServeCtx::new(store, provider, privatekey)
+        .with_binding_seed(binding)
         .with_version(epix_protocol::self_advert_version())
         .with_control(control)
         .with_shards(shards)
@@ -1516,8 +1518,13 @@ fn upload_recorder(state: Arc<AppState>) -> epix_edx::server::ServedHook {
     })
 }
 
-/// Build the OVERLAY accept-hook (Tor/I2P/Reticulum): the transport already
-/// encrypts, so this skips Noise and serves with no channel binding.
+/// Derive a distinct companion key for each routing identity. The private
+/// scalar alone cannot recover the independently seeded ML-DSA key.
+async fn binding_seed(state: &AppState, key: &str) -> [u8; 32] {
+    state.derive_consumer_seed("epix/edx/binding/ml-dsa-65/v1", key).await
+}
+
+/// Build the overlay accept hook. Hybrid Noise runs inside the transport.
 pub fn edx_hook_overlay(
     state: Arc<AppState>,
     store: Arc<Store>,
@@ -1570,7 +1577,7 @@ fn edx_hook_overlay_with_sessions(
             let provider: Arc<dyn SignedProvider> = Arc::new(AppStateProvider {
                 state: state.clone(), incoming: session.clone(),
             });
-            let mut ctx = serve_ctx(&state, store, provider, privatekey, control, shards);
+            let mut ctx = serve_ctx(&state, store, provider, privatekey, control, shards).await;
             if let Some(c) = choker {
                 ctx = ctx.with_choker(c);
             }
@@ -1618,7 +1625,7 @@ impl EdxServe {
             Some(self.fetcher.clone()),
         )
     }
-    /// The overlay (no-Noise) accept hook for Tor/I2P/Reticulum. Presents
+    /// The overlay accept hook for Tor/I2P/Reticulum. Presents
     /// the overlay identity key, never the clearnet one.
     pub fn overlay_hook(&self) -> EdxHook {
         edx_hook_overlay_with_sessions(
@@ -2583,7 +2590,10 @@ impl RuntimeEdxFetcher {
             .collect();
         let provider: Arc<dyn SignedProvider> =
             Arc::new(AppStateProvider { state: self.state.clone(), incoming: None });
-        let mut ctx = ServeCtx::new(store, provider, link_node_key(&self.privatekey, class))
+        let privatekey = link_node_key(&self.privatekey, class);
+        let binding = binding_seed(&self.state, &privatekey).await;
+        let mut ctx = ServeCtx::new(store, provider, privatekey)
+            .with_binding_seed(binding)
             .with_on_served(upload_recorder(self.state.clone()))
             .with_foreground(edx_foreground_flag())
             .with_version(epix_protocol::self_advert_version());
@@ -2623,8 +2633,7 @@ impl RuntimeEdxFetcher {
             let stream = transport.dial_lane(peer, lane).await.map_err(|e| e.to_string())?;
             let (reg, stream) =
                 ConnHandle::new(Direction::Out, peer.clone()).attach(stream);
-            // Clearnet TCP needs Noise; overlays (Tor/I2P/Reticulum) already
-            // encrypt, so they skip it and bind with no handshake hash.
+            // Both paths bind the connection. Preserve overlay reach policy.
             let (conn, incoming, hh, reach) = if matches!(peer, PeerAddr::Ip(_)) {
                 let l = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
                 (l.conn, l.incoming, Some(l.handshake_hash), Reach::Clearnet)
@@ -7350,7 +7359,10 @@ mod tests {
         std::mem::forget(store_dir);
 
         let server_key = epix_crypt::new_seed();
-        let server_pk = epix_crypt::private_to_compressed_pubkey(&server_key).unwrap();
+        let server_pk = epix_edx::server::PeerIdentity::accounting_key(
+            &epix_crypt::private_to_compressed_pubkey(&server_key).unwrap(),
+            &epix_crypt::hybrid::public_key(&binding_seed(&state_b, &server_key).await),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = epix_protocol::PeerServer::new(edx_hook(
@@ -11827,6 +11839,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("mode 1"), "expected a mode refusal, got {err}");
+    }
+
+    #[tokio::test]
+    async fn hybrid_node_identity_survives_upgrade_and_separates_overlay_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = epix_crypt::new_seed();
+        write_key_file(&dir.path().join("edx-node.key"), &original).unwrap();
+        let first = AppState::with_data_dir("test", dir.path());
+        let direct = node_key(&first).await;
+        assert_eq!(direct, original);
+        let pk = |seed: [u8; 32]| epix_crypt::hybrid::public_key(&seed);
+        let direct_pk = pk(binding_seed(&first, &direct).await);
+        let overlay_pk = pk(binding_seed(&first, &overlay_node_key(&direct)).await);
+        assert_ne!(direct_pk, overlay_pk);
+        drop(first);
+        let restarted = AppState::with_data_dir("test", dir.path());
+        let key = node_key(&restarted).await;
+        assert_eq!(key, original);
+        assert_eq!(direct_pk, pk(binding_seed(&restarted, &key).await));
+        assert_eq!(overlay_pk, pk(binding_seed(&restarted, &overlay_node_key(&key)).await));
     }
 
     /// An overlay link presents a key that cannot be tied

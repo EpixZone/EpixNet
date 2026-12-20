@@ -2,7 +2,7 @@
 //! A later link or a temporarily missing bundle is discovered on the next pass.
 use super::{
     channel_rln_send_context, channel_staging_guard, classify_published_name, identity_ctx_for,
-    norm_xid, now_ms, prepare_outbound_records, rand_u64_below, read_device_bundle,
+    norm_xid, now_ms, prepare_outbound_records, rand_u64_below, read_candidate_bundle,
     send_jitter_max_secs, ChannelSendRequest, ChannelState, LocalChannelSender,
     PublishedBundleSources, PublishedBundles, SessionPeerMap,
 };
@@ -62,7 +62,30 @@ async fn sync_identity(
         auth: ctx.auth,
         secret: ctx.secret,
     };
-    for sibling in candidates {
+    // Admit the whole folder together so conflicts cannot be resolved by file order.
+    let mut published = PublishedBundles::default();
+    let mut revoked = Vec::new();
+    let sessions = SessionPeerMap::new();
+    let sources = PublishedBundleSources {
+        state,
+        ms,
+        sessions_by_name: &sessions,
+    };
+    classify_published_name(
+        &sources,
+        name,
+        candidates,
+        &mut published,
+        &mut revoked,
+    )
+    .await?;
+    if !revoked.is_empty() {
+        ms.db
+            .remember_revoked_devices(&revoked, now_ms())
+            .map_err(|e| e.to_string())?;
+        super::registry::share_revocations(state, &revoked)?;
+    }
+    for sibling in published.verified_siblings(&sender) {
         if let Err(error) = sync_sibling(state, ms, &sender, &sibling).await {
             state
                 .log(
@@ -83,10 +106,10 @@ async fn pending_siblings(
     name: &str,
     auth: &str,
     identity_id: i64,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<super::signing::Device>, String> {
     let directory = format!("data/users/{name}");
     let mut candidates = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut pending = false;
     for entry in state
         .list_dir(&ms.directory, &directory)
         .await
@@ -97,23 +120,22 @@ async fn pending_siblings(
         };
         let path = format!("{directory}/{file}");
         let Some((_, bundle)) =
-            read_device_bundle(state, &ms.directory, &path, ms.engine.as_ref()).await
+            read_candidate_bundle(state, &ms.directory, &path).await
         else {
             continue;
         };
-        let Some(ik) = ms.engine.bundle_info(&bundle).map(|info| info.ik) else {
+        let Some(device) = super::signing::Device::verified(ms, name, bundle) else {
             continue;
         };
-        // `bundle_info` reads the current bundle version only.
-        if bundle["auth"].as_str() != Some(auth)
-            && seen.insert(ik.to_vec())
-            && ms
-                .db
-                .has_pending_sent_history(identity_id, &hex::encode(ik))
-                .map_err(|e| e.to_string())?
-        {
-            candidates.push(bundle);
+        if device.auth == auth {
+            continue;
         }
+        pending |= ms.db.has_pending_sent_history(identity_id, &hex::encode(device.keys.ik))
+            .map_err(|e| e.to_string())?;
+        candidates.push(device);
+    }
+    if !pending {
+        candidates.clear();
     }
     Ok(candidates)
 }
@@ -129,33 +151,6 @@ async fn sync_sibling(
             .bundle_info(sibling).map(|info| info.ik)
             .ok_or("missing sibling device key")?,
     );
-    let name = norm_xid(&sender.xid);
-    let mut published = PublishedBundles::default();
-    let mut revoked = Vec::new();
-    let sessions = SessionPeerMap::new();
-    let sources = PublishedBundleSources {
-        state,
-        engine: ms.engine.as_ref(),
-        db: &ms.db,
-        sessions_by_name: &sessions,
-    };
-    classify_published_name(
-        &sources,
-        name,
-        vec![sibling.clone()],
-        &mut published,
-        &mut revoked,
-    )
-    .await?;
-    if !revoked.is_empty() {
-        ms.db
-            .remember_revoked_devices(&revoked, now_ms())
-            .map_err(|e| e.to_string())?;
-        super::registry::share_revocations(state, &revoked)?;
-    }
-    if published.verified_siblings(sender).is_empty() {
-        return Ok(());
-    }
     // Hold the same staging guard as a live send while selecting the page,
     // committing its outbox records and advancing this device's cursor.
     let _guard = channel_staging_guard(ms).await?;

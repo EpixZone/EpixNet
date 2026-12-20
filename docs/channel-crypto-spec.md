@@ -12,10 +12,12 @@ class of the pool is in `crates/epix-content/src/pool.rs`. The design reasons
 are in [`channel-per-xite-pools.md`](channel-per-xite-pools.md), section 14;
 the overview is [`channels.md`](channels.md).
 
-This version requires a signed version 5 bundle, handshake 3 and encrypted
-payload 2. A device publishes a new incarnation before starting new sessions.
-A version 4 signature cannot authenticate the new profile. An incompatible
-peer must upgrade before mail can resume.
+A device publishes a version 6 bundle with two signatures. The ECX
+handshake (3), encrypted payload (2), and stored session format stay
+unchanged. Versions through 5 cannot authenticate a current bundle. The
+linked review and symbolic models cover the previous bundle version.
+See [upgrade notes](channels.md#upgrading-device-signatures) and the
+[post-quantum migration plan](pqc-migration.md).
 
 ---
 
@@ -66,6 +68,11 @@ node's master seed never reaches the engine.
 - **Identity key.** `IK_priv = HKDF(salt = empty, ikm = seed,
   info = "epix-channel/ik/v1", 32)`. It is permanent and comes back when the
   device is restored from its seed.
+- **Signing key.** A separate 32-byte seed for deterministic, pure
+  [ML-DSA-65](https://csrc.nist.gov/pubs/fips/204/final) is
+  `HKDF(empty, seed, "epix-channel/bundle-signing/ml-dsa-65/v1", 32)`.
+  Use the empty ML-DSA context. The node regenerates this key locally.
+  Rotating the encryption prekeys leaves the signing key unchanged.
 - **Prekey generation.** One X25519 prekey `SPK` and one ML-KEM-1024 key `PQK`.
   A generation is made from 32 fresh random bytes `r`:
 
@@ -87,8 +94,9 @@ node's master seed never reaches the engine.
 under the name's folder:
 
 ```json
-{"v":5,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
- "pk_idx":7,"exp":2986,"inst":"<16 bytes, base64>","auth":"...","auth_sig":"..."}
+{"v":6,"xid":"...","ik":"...","spk":"...","pqk":"<1568 bytes, base64>",
+ "pk_idx":7,"exp":2986,"inst":"<16 bytes, base64>","auth":"...","auth_sig":"...",
+ "dsa_pk":"<1952 bytes, base64>","dsa_sig":"<3309 bytes, base64>"}
 ```
 
 | Field | Meaning |
@@ -97,19 +105,35 @@ under the name's folder:
 | `pk_idx` | counts the generations of this device; a restored device continues above the highest number it finds published |
 | `exp` | the last week in which a sender may start a thread with this bundle |
 | `inst` | 16 random bytes that stay the same across generations and change only when the device lost its sessions |
-| `auth`, `auth_sig` | the linked address of the device and its signature |
+| `auth`, `auth_sig` | the linked address and its canonical recoverable secp256k1 signature |
+| `dsa_pk`, `dsa_sig` | ML-DSA-65 public key and signature, standard padded base64 |
 
-A reader accepts a bundle only when all of this holds:
+The verifier accepts exactly these 12 fields, with `v` equal to 6. Both
+signatures cover the same bytes. Start with the ASCII string
+`epix-channel/bundle-auth/v4`, append one LF, then append the compact UTF-8
+JSON for the ten non-signature fields in this order.
 
-- It has exactly these 10 fields and `v` is 5.
-- `ik` and `spk` are not points of small order, and `pqk` is a valid ML-KEM-1024
-  key.
-- `auth_sig` is a valid signature by `auth` over the line
-  `epix-channel/bundle-auth/v3`, a newline, and the nine other fields as JSON,
-  rebuilt field by field in sorted order. Neither the order of the stored JSON
-  nor an added field can change what was signed.
-- The chain says that `auth` is an active linked address of the name `xid`
-  (a Merkle-verified xID lookup). A revoked device's bundle is dropped.
+```text
+auth, dsa_pk, exp, ik, inst, pk_idx, pqk, spk, v, xid
+```
+
+The engine reconstructs the payload from typed fields. It verifies
+`auth_sig` using EpixNet's existing Keccak signing convention and `dsa_sig`
+over the payload itself. It checks fixed lengths, rejects small-order
+`ik` and `spk`, and validates the ML-KEM-1024 public key. A missing or
+invalid signature rejects the entire bundle.
+
+The directory loader binds the signed name and device address to the
+directory and slot. On first use of a remote device it requires an active
+address in a finalized xID snapshot and a currently usable generation.
+Conflicting first-use claims for the same address or identity key are
+rejected. The local node can bind its own keys directly when signing.
+The shared identity database records the permanent IK and SHA-256 of the
+raw ML-DSA public key under the canonical xID and linked address. An IK
+can belong to only one linked address of a name. Every subsequent bundle
+must match both pinned values, including when the directory advertises
+a higher generation. An unavailable resolver cannot enroll a new key.
+Known revocations take precedence over pins.
 
 A sender starts a thread with a bundle only in a week up to its `exp`, and
 only when `exp` is at most 17 weeks ahead of that week. A device so cannot
@@ -454,11 +478,13 @@ These are enforced by the node (`crates/epix-envelope/src/indexer.rs`,
 
 - **No outside review.** The construction, the Kemeleon code and the hybrid
   combiner are ours. Treat every claim above as a claim to be checked.
-- **Authentication is not post-quantum.** A bundle is signed with a chain key
-  (secp256k1). An attacker who has a quantum computer at the time of the attack
-  can forge a bundle and take a name's place in new threads. Mail that was
-  already sent stays protected. The signed payload is versioned so the
-  signature scheme can change with the chain.
+- **Scope of hybrid authentication.** Device bundle signatures provide
+  continuity after first use. EpixChain still authorizes addresses using
+  classical keys. First enrollment, additional linked addresses, recovery
+  after losing pins and name ownership depend on that trust. The opener
+  still uses X25519 for implicit sender authentication. The bundle
+  signature does not prove that a message sender holds the signing key.
+  This release makes no claim of end-to-end post-quantum authentication.
 - **Ongoing compromise.** A persistent attacker, an active impersonator,
   compromised randomness, rollback of a device image or indefinite packet
   loss can prevent recovery. Access to local mail or backups is outside

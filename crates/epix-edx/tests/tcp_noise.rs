@@ -154,6 +154,21 @@ async fn verified_streaming_over_real_tcp_with_noise() {
     }
 }
 
+fn signed_hello(hash: &[u8; 32]) -> Hello {
+    let version = "tcp-fixture";
+    let sig = noise::sign_binding(
+        hash, CLIENT_KEY, &[7; 32], noise::Role::Initiator, caps::MESH, version,
+    ).unwrap();
+    Hello {
+        net: epix_edx::msg::NET_ID.into(),
+        node_pk: epix_crypt::private_to_compressed_pubkey(CLIENT_KEY).unwrap(),
+        binding_sig: sig,
+        caps: caps::MESH,
+        listen: vec![],
+        version: version.into(),
+    }
+}
+
 #[tokio::test]
 async fn spoofed_hello_is_rejected_over_real_tcp() {
     let (server_store, _sg) = temp_store();
@@ -162,15 +177,8 @@ async fn spoofed_hello_is_rejected_over_real_tcp() {
 
     // The attacker claims the victim's node_pk but can only sign the
     // channel binding with its own key. The Hello gate must refuse it.
-    let victim_pk = epix_crypt::private_to_compressed_pubkey(VICTIM_KEY).unwrap();
-    let spoofed = Hello {
-        net: epix_edx::msg::NET_ID.into(),
-        node_pk: victim_pk,
-        binding_sig: noise::sign_binding(&hh, CLIENT_KEY, noise::Role::Initiator).unwrap(),
-        caps: caps::MESH,
-        listen: vec![],
-        version: String::new(),
-    };
+    let mut spoofed = signed_hello(&hh);
+    spoofed.node_pk = epix_crypt::private_to_compressed_pubkey(VICTIM_KEY).unwrap();
     match conn.request(Req::Hello(spoofed)).await {
         Ok(Resp::Err { .. }) => {}
         Ok(other) => panic!("spoofed Hello must be refused, got {other:?}"),
@@ -194,22 +202,16 @@ async fn replayed_binding_from_another_session_is_rejected() {
     let (server_store, _sg) = temp_store();
     let addr = spawn_tcp_server(server_store).await;
 
-    // Capture a valid binding signature from session 1...
-    let (_conn1, hh1) = dial_noise(addr).await;
-    let old_sig = noise::sign_binding(&hh1, CLIENT_KEY, noise::Role::Initiator).unwrap();
+    // Accept the exact Hello on session 1 before replaying it on session 2.
+    let (conn1, hh1) = dial_noise(addr).await;
+    let replayed = signed_hello(&hh1);
+    assert!(matches!(
+        conn1.request(Req::Hello(replayed.clone())).await,
+        Ok(Resp::HelloAck(_))
+    ));
 
-    // ...and replay it on session 2: the handshake hash differs, so the
-    // signature no longer covers this session and must be refused.
     let (conn2, hh2) = dial_noise(addr).await;
     assert_ne!(hh1, hh2, "each Noise session has a fresh handshake hash");
-    let replayed = Hello {
-        net: epix_edx::msg::NET_ID.into(),
-        node_pk: epix_crypt::private_to_compressed_pubkey(CLIENT_KEY).unwrap(),
-        binding_sig: old_sig,
-        caps: caps::MESH,
-        listen: vec![],
-        version: String::new(),
-    };
     match conn2.request(Req::Hello(replayed)).await {
         Ok(Resp::Err { .. }) => {}
         Ok(other) => panic!("replayed binding must be refused, got {other:?}"),

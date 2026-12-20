@@ -194,7 +194,7 @@ jobs:
         run: cargo test -p epix-browser --locked
       - name: Test generated proxy routes and wrapper behavior
         run: |
-          cargo test -p epix-browser-net --locked
+          cargo test -p epix-browser-net -p epix-tls --features epix-tls/blocking --locked
           python3 scripts/test_android_native.py
           python3 scripts/test_mobile_wallet.py
           node --test crates/epix-browser/tests/pac-routing.test.cjs
@@ -211,7 +211,9 @@ jobs:
       # Run the deterministic crypto vectors (sslcrypto + Python interop), so a
       # change that compiles but breaks byte-compatibility is caught too.
       - name: Test crypto byte-compatibility
-        run: cargo test -p epix-crypt --locked
+        run: |
+          cargo test -p epix-crypt --locked
+          cargo test -p epix-crypt --locked --example release_manifest
       # The EDX gates: frozen slice format golden vectors, store crash-reopen,
       # wire protocol over sim and real TCP+Noise, self-encryption KATs, the
       # disk-audit and independent-recompute gates. These are the proofs the

@@ -743,7 +743,10 @@ impl TransportHandler {
                 allow_duplicate = true;
             }
             PacketType::Data => {
-                allow_duplicate = matches!(packet.context, PacketContext::KeepAlive | PacketContext::Channel);
+                // A Channel retry is freshly encrypted and has a new packet
+                // hash. An exact duplicate can be our own bytes reflected by
+                // a relay, with a sequence still valid in the other direction.
+                allow_duplicate = packet.context == PacketContext::KeepAlive;
             }
             PacketType::Proof => {
                 if packet.context == PacketContext::LinkRequestProof {
@@ -891,7 +894,11 @@ async fn handle_data<'a>(packet: &Packet, mut handler: MutexGuard<'a, TransportH
 
         if !local_out_link_handled {
             let lookup = handler.link_table.original_destination(&packet.destination);
-            if lookup.is_some() {
+            // Broadcast already sent this Channel frame to every interface
+            // except its source. Routing it again towards the original link
+            // destination would echo a reply back to the responder.
+            let broadcast_channel = handler.config.broadcast && packet.context == PacketContext::Channel;
+            if lookup.is_some() && !broadcast_channel {
                 let sent = send_to_next_hop(packet, &handler, lookup).await;
 
                 log::trace!(
@@ -1538,6 +1545,31 @@ mod tests {
     use super::*;
 
     use crate::packet::HeaderType;
+
+    #[tokio::test]
+    async fn channel_rejects_a_reflection_but_accepts_a_fresh_retry() {
+        let transport = TransportConfig::default().set_broadcast(true).build();
+        let mut sent = Packet {
+            context: PacketContext::Channel,
+            data: PacketDataBuffer::new_from_slice(b"original frame"),
+            ..Default::default()
+        };
+        sent.header.destination_type = DestinationType::Link;
+        transport.send_packet(sent).await;
+        let handler = transport.get_handler();
+        let handler = handler.lock().await;
+        let mut reflected = sent;
+        reflected.header.hops += 1;
+        reflected.header.header_type = HeaderType::Type2;
+        reflected.transport = Some(AddressHash::new_from_slice(&[3; 32]));
+        assert!(!handler.filter_duplicate_packets(&reflected).await);
+        let retry = Packet {
+            data: PacketDataBuffer::new_from_slice(b"freshly encrypted retry"),
+            ..reflected
+        };
+        assert!(handler.filter_duplicate_packets(&retry).await);
+        assert!(!handler.filter_duplicate_packets(&retry).await);
+    }
 
     #[tokio::test]
     async fn drop_duplicates() {

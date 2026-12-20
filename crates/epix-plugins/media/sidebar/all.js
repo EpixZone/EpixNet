@@ -1461,6 +1461,7 @@ window.initScrollable = function (chrome) {
 
     Sidebar.prototype.updateContentSelection = function() {
       var path = this.tag.find("#input-contents").val();
+      this.wrapper.hybridSigning.refresh();
       this.tag.find(".contents-content").each(function() {
         var selected = this.getAttribute("data-content-path") === path;
         this.setAttribute("aria-pressed", String(selected));
@@ -1779,6 +1780,18 @@ window.initScrollable = function (chrome) {
       return false;
     };
 
+    Sidebar.prototype.startSigning = function(inner_path, publish) {
+      const hybrid = this.wrapper.hybridSigning;
+      if (hybrid.busy || this.signing_key_pending || this.pending_actions?.["#button-sign-publish"]) return;
+      if (inner_path === "content.json" && hybrid.requested) {
+        return hybrid.start(publish, () => { if (this.tag) this.updateHtmlTag(); });
+      }
+      this.withSigningKey(inner_path, key => {
+        if (publish) this.publish(inner_path, key);
+        else this.sign(inner_path, key);
+      });
+    };
+
     Sidebar.prototype.sign = function(inner_path, privatekey) {
       if (this.pending_actions && this.pending_actions["#button-sign-publish"]) return;
       if (inner_path === "content.json" && privatekey === null && this.signers) return this.signers.sign("local", false);
@@ -2095,7 +2108,7 @@ window.initScrollable = function (chrome) {
         return function() {
           var inner_path;
           inner_path = _this.tag.find("#input-contents").val();
-          _this.withSigningKey(inner_path, function(key) { _this.sign(inner_path, key); });
+          _this.startSigning(inner_path, false);
           _this.tag.find(".contents + .flex").removeClass("active");
           return menu.hide();
         };
@@ -2133,7 +2146,7 @@ window.initScrollable = function (chrome) {
         return function() {
           var inner_path;
           inner_path = _this.tag.find("#input-contents").val();
-          _this.withSigningKey(inner_path, function(key) { _this.publish(inner_path, key); });
+          _this.startSigning(inner_path, true);
           return false;
         };
       })(this));

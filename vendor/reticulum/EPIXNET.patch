@@ -846,7 +846,7 @@ index 348fae2..d6ac207 100644
 +    }
 +}
 diff --git a/src/transport.rs b/src/transport.rs
-index aee7bb1..15979d0 100644
+index aee7bb1..a192e24 100644
 --- a/src/transport.rs
 +++ b/src/transport.rs
 @@ -8,7 +8,7 @@ use path_requests::PathRequests;
@@ -1034,16 +1034,17 @@ index aee7bb1..15979d0 100644
              packet,
          };
  
-@@ -640,7 +743,7 @@ impl TransportHandler {
+@@ -640,6 +743,9 @@ impl TransportHandler {
                  allow_duplicate = true;
              }
              PacketType::Data => {
--                allow_duplicate = packet.context == PacketContext::KeepAlive;
-+                allow_duplicate = matches!(packet.context, PacketContext::KeepAlive | PacketContext::Channel);
++                // A Channel retry is freshly encrypted and has a new packet
++                // hash. An exact duplicate can be our own bytes reflected by
++                // a relay, with a sequence still valid in the other direction.
+                 allow_duplicate = packet.context == PacketContext::KeepAlive;
              }
              PacketType::Proof => {
-                 if packet.context == PacketContext::LinkRequestProof {
-@@ -726,10 +829,10 @@ async fn send_to_next_hop<'a>(
+@@ -726,10 +832,10 @@ async fn send_to_next_hop<'a>(
  
  async fn handle_keepalive_response<'a>(
      packet: &Packet,
@@ -1056,7 +1057,7 @@ index aee7bb1..15979d0 100644
      {
          let lookup = handler.link_table.handle_keepalive(packet);
  
-@@ -747,7 +850,7 @@ async fn handle_keepalive_response<'a>(
+@@ -747,7 +853,7 @@ async fn handle_keepalive_response<'a>(
      false
  }
  
@@ -1065,7 +1066,7 @@ index aee7bb1..15979d0 100644
      let mut data_handled = false;
  
      if packet.header.destination_type == DestinationType::Link {
-@@ -782,7 +885,7 @@ async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandl
+@@ -782,13 +888,17 @@ async fn handle_data<'a>(packet: &Packet, handler: MutexGuard<'a, TransportHandl
              }
          }
  
@@ -1074,7 +1075,18 @@ index aee7bb1..15979d0 100644
              return;
          }
  
-@@ -843,6 +946,11 @@ async fn handle_announce<'a>(
+         if !local_out_link_handled {
+             let lookup = handler.link_table.original_destination(&packet.destination);
+-            if lookup.is_some() {
++            // Broadcast already sent this Channel frame to every interface
++            // except its source. Routing it again towards the original link
++            // destination would echo a reply back to the responder.
++            let broadcast_channel = handler.config.broadcast && packet.context == PacketContext::Channel;
++            if lookup.is_some() && !broadcast_channel {
+                 let sent = send_to_next_hop(packet, &handler, lookup).await;
+
+                 log::trace!(
+@@ -843,6 +953,11 @@ async fn handle_announce<'a>(
          return;
      }
  
@@ -1086,7 +1098,7 @@ index aee7bb1..15979d0 100644
      if let Some(blocked_until) = handler.announce_limits.check(&packet.destination) {
          log::info!(
              "tp({}): too many announces from {}, blocked for {} seconds",
-@@ -853,9 +961,7 @@ async fn handle_announce<'a>(
+@@ -853,9 +968,7 @@ async fn handle_announce<'a>(
          return;
      }
  
@@ -1097,7 +1109,7 @@ index aee7bb1..15979d0 100644
          let dest_hash = destination.identity.address_hash;
          let destination = Arc::new(Mutex::new(destination));
  
-@@ -876,6 +982,13 @@ async fn handle_announce<'a>(
+@@ -876,6 +989,13 @@ async fn handle_announce<'a>(
  
          handler.announce_table.add(packet, dest_hash, iface);
  
@@ -1111,7 +1123,7 @@ index aee7bb1..15979d0 100644
          handler
              .path_table
              .handle_announce(packet, packet.transport, iface);
-@@ -955,15 +1068,17 @@ async fn handle_path_request<'a>(
+@@ -955,15 +1075,17 @@ async fn handle_path_request<'a>(
              }
          }
  
@@ -1132,7 +1144,7 @@ index aee7bb1..15979d0 100644
                  })
                  .await;
          }
-@@ -988,6 +1103,7 @@ async fn handle_link_request_as_destination<'a>(
+@@ -988,6 +1110,7 @@ async fn handle_link_request_as_destination<'a>(
      packet: &Packet,
      mut handler: MutexGuard<'a, TransportHandler>,
  ) {
@@ -1140,7 +1152,7 @@ index aee7bb1..15979d0 100644
      let mut destination = destination.lock().await;
      match destination.handle_packet(packet) {
          DestinationHandleStatus::LinkProof => {
-@@ -1032,12 +1148,12 @@ async fn handle_link_request_as_intermediate<'a>(
+@@ -1032,12 +1155,12 @@ async fn handle_link_request_as_intermediate<'a>(
      packet: &Packet,
      mut handler: MutexGuard<'a, TransportHandler>,
  ) {
@@ -1155,7 +1167,7 @@ index aee7bb1..15979d0 100644
  
      send_to_next_hop(packet, &handler, None).await;
  }
-@@ -1165,8 +1281,9 @@ async fn handle_keep_links<'a>(handler: MutexGuard<'a, TransportHandler>) {
+@@ -1165,8 +1288,9 @@ async fn handle_keep_links<'a>(handler: MutexGuard<'a, TransportHandler>) {
      }
  }
  
@@ -1166,7 +1178,7 @@ index aee7bb1..15979d0 100644
  }
  
  async fn retransmit_announces<'a>(
-@@ -1230,6 +1347,12 @@ async fn manage_transport(
+@@ -1230,6 +1354,12 @@ async fn manage_transport(
  
                          let packet = message.packet;
  
@@ -1179,7 +1191,39 @@ index aee7bb1..15979d0 100644
                          let mut handler = handler.lock().await;
  
                          if PACKET_TRACE {
-@@ -1497,4 +1620,17 @@ mod tests {
+@@ -1416,6 +1546,31 @@ mod tests {
+
+     use crate::packet::HeaderType;
+
++    #[tokio::test]
++    async fn channel_rejects_a_reflection_but_accepts_a_fresh_retry() {
++        let transport = TransportConfig::default().set_broadcast(true).build();
++        let mut sent = Packet {
++            context: PacketContext::Channel,
++            data: PacketDataBuffer::new_from_slice(b"original frame"),
++            ..Default::default()
++        };
++        sent.header.destination_type = DestinationType::Link;
++        transport.send_packet(sent).await;
++        let handler = transport.get_handler();
++        let handler = handler.lock().await;
++        let mut reflected = sent;
++        reflected.header.hops += 1;
++        reflected.header.header_type = HeaderType::Type2;
++        reflected.transport = Some(AddressHash::new_from_slice(&[3; 32]));
++        assert!(!handler.filter_duplicate_packets(&reflected).await);
++        let retry = Packet {
++            data: PacketDataBuffer::new_from_slice(b"freshly encrypted retry"),
++            ..reflected
++        };
++        assert!(handler.filter_duplicate_packets(&retry).await);
++        assert!(!handler.filter_duplicate_packets(&retry).await);
++    }
++
+     #[tokio::test]
+     async fn drop_duplicates() {
+         let transport = TransportConfig::default()
+@@ -1497,4 +1652,17 @@ mod tests {
                  .await
          );
      }

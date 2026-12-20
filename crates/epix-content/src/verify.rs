@@ -220,19 +220,27 @@ pub(crate) fn count_signatures(
         return 0;
     };
     let data = signed_data(content);
+    // The owner must approve every hybrid manifest. The two signatures
+    // count as one vote. Other eligible signers may complete a quorum.
     let mut accepted = std::collections::HashSet::new();
+    if content.get(crate::publisher::POLICY).is_some() {
+        let Some(sig) = signs.get(owner).and_then(Value::as_str) else {
+            return 0;
+        };
+        if !crate::verify_content_signature(&data, owner, owner, sig) {
+            return 0;
+        }
+        accepted.insert(sig);
+    }
     for address in signers {
+        if accepted.len() as u64 >= required {
+            break;
+        }
         let Some(sig) = signs.get(address).and_then(Value::as_str) else {
             continue;
         };
         if !accepted.contains(sig) && crate::verify_content_signature(&data, owner, address, sig) {
-            if required == 1 {
-                return 1;
-            }
             accepted.insert(sig);
-            if accepted.len() as u64 >= required {
-                break;
-            }
         }
     }
     accepted.len() as u64
@@ -729,6 +737,7 @@ fn verify_content_rules(
     raw_len: i64,
     ctx: &dyn VerifyContext,
 ) -> Result<(), VerifyError> {
+    crate::publisher::check_manifest(inner_path, content, ctx).map_err(VerifyError)?;
     // Address must match the xite.
     if let Some(addr) = content.get("address").and_then(|v| v.as_str()) {
         if addr != ctx.xite_address() {
@@ -1465,6 +1474,7 @@ fn regex_prefix_match(pattern: &str, text: &str) -> bool {
 /// `signers` list is present.
 pub fn is_single_owner_signed(content: &Value, xite_address: &str) -> bool {
     crate::signers::required(content) == Ok(1)
+        && (content.get(crate::publisher::POLICY).is_none() || content["inner_path"] == "content.json")
         && content.get("signers").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
         && (content.get(crate::signers::POLICY).is_none()
             || crate::signers::validate_policy(xite_address, content).is_ok())

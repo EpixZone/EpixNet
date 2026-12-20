@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+epix-tls = { path = "../epix-tls" }
 epix-core = { path = "../epix-core" }
 # The network-share journal policy for Arti's SQLite directory cache.
 epix-db = { path = "../epix-db" }
@@ -24,9 +25,6 @@ safelog = "0.10"
 tor-rtcompat = { version = "0.47", features = ["tokio", "rustls"] }
 tor-cell = "0.47"
 tor-proto = "0.47"
-# rustls 0.23 won't auto-pick a crypto provider when several are in the tree;
-# we install `ring` explicitly before bootstrap (see `install_crypto_provider`).
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
 async-trait = "0.1"
 # Expanded-key signing for the tracker onion-ownership challenge. Built on
 # curve25519 directly: Arti stores hs identity keys as uniform reduced
@@ -61,6 +59,8 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 bridges = ["arti-client/bridge-client", "arti-client/pt-client", "dep:iptproxy-sys"]
 
 [dev-dependencies]
+# Inspect the process provider installed by the real bootstrap path.
+rustls = { version = "0.23", default-features = false }
 # Independent Ed25519 verifier for the OnionKey signing test.
 ed25519-dalek = { version = "3", default-features = false }
 # Compare Arti's storage permission settings in tests.

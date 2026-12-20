@@ -25,6 +25,7 @@ pub(crate) use registry::{
 };
 pub(crate) mod prekeys;
 mod sent_history;
+mod signing;
 pub(crate) mod siblings;
 pub(crate) mod unclaimed;
 mod waiting;
@@ -671,7 +672,7 @@ pub(crate) fn ensure_identity_bundle(
         return Ok(bundle);
     }
     // The generation was published under another signed payload: the name or
-    // the incarnation changed since. One `pk_idx` names one bundle, so the
+    // the incarnation or the signing scheme changed since. One `pk_idx` names one bundle, so the
     // changed bundle is a new generation.
     let pk_idx = prekeys::add_generation(ms, identity_id, &ctx.secret, at_least, now_ms)?;
     let (bundle, hash) = sign_newest_generation(ms, ctx, &inst, auth_privatekey)?;
@@ -707,16 +708,9 @@ fn sign_newest_generation(
         newest.exp_week,
         inst,
     );
-    let object = bundle
-        .as_object_mut()
-        .ok_or("could not build the channel bundle")?;
-    object.insert("auth".into(), json!(ctx.auth));
-    let payload = ms
-        .engine
-        .bundle_auth_payload(&bundle)
-        .ok_or("could not canonicalize channel bundle")?;
-    bundle["auth_sig"] =
-        json!(epix_crypt::sign_keccak(&payload, auth_privatekey).map_err(|e| e.to_string())?);
+    ms.engine
+        .sign_bundle(&ctx.secret, &mut bundle, auth_privatekey)
+        .map_err(|_| "could not sign the device key bundle")?;
     if !ms.engine.verify_bundle(&bundle) {
         return Err("generated channel bundle failed authenticated verification".into());
     }
@@ -724,6 +718,13 @@ fn sign_newest_generation(
         .engine
         .bundle_info(&bundle)
         .ok_or("generated channel bundle has no usable keys")?;
+    // This binding comes from our own linked device and locally derived
+    // signing key. It needs no network lookup, even on the first publish.
+    if !ms.identity_db.check_signing_pin(
+        &ctx.xid, &ctx.auth, &info.ik, &info.signing_key_hash, true,
+    ).map_err(|e| e.to_string())? {
+        return Err("local device keys disagree with the trusted xID signing key".into());
+    }
     Ok((bundle, info.hash))
 }
 
@@ -732,9 +733,13 @@ fn sign_newest_generation(
 pub(crate) mod test_support {
     use epix_envelope::{Engine, IdentitySecret};
     use epix_pairwise_engine::PairwiseEngine;
-    use serde_json::{json, Value};
+    use serde_json::Value;
 
-    /// The signed version 5 bundle of a device with this seed, under `xid`,
+    pub(crate) fn device_seed() -> [u8; 32] {
+        super::random_bytes().unwrap()
+    }
+
+    /// The signed hybrid bundle of a device with this seed, under `xid`,
     /// with the linked auth key given. Returns the bundle and the prekey it
     /// publishes.
     pub(crate) fn signed_bundle_with_key(
@@ -762,9 +767,7 @@ pub(crate) mod test_support {
         let mut inst = [0u8; 16];
         inst.copy_from_slice(&seed[..16]);
         let mut bundle = engine.build_bundle(&id, xid, &secret, pk_idx, exp, &inst);
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(auth_key).unwrap());
-        let payload = engine.bundle_auth_payload(&bundle).unwrap();
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, auth_key).unwrap());
+        engine.sign_bundle(&id, &mut bundle, auth_key).unwrap();
         assert!(engine.verify_bundle(&bundle));
         let hash = engine.bundle_info(&bundle).unwrap().hash;
         (
@@ -883,11 +886,12 @@ fn bundle_filename_matches_auth(file: &str, bundle: &Value) -> bool {
 /// identity snapshot per name. Only an address explicitly marked revoked becomes
 /// a durable tombstone. An address absent from a definite snapshot is blocked for
 /// that refresh, but is not tombstoned, so a newly-linked device can become usable
-/// once a later snapshot reports it active. Resolver outages remain fail-open for
-/// non-tombstoned devices.
+/// once a later snapshot reports it active. Only previously pinned devices can
+/// be used without a finalized chain snapshot.
 #[derive(Clone, Default)]
 struct PublishedBundles {
     active: std::collections::HashMap<String, Vec<Value>>,
+    untrusted: std::collections::HashSet<String>,
     revoked_names: std::collections::HashSet<String>,
     /// Present only when this pass obtained a finalized snapshot for the name.
     confirmed_auths: std::collections::HashMap<String, std::collections::HashSet<String>>,
@@ -964,35 +968,32 @@ impl PublishedBundles {
 }
 
 type PublishedBundleMap = std::collections::HashMap<String, Vec<Value>>;
+type CandidateMap = std::collections::HashMap<String, Vec<signing::Device>>;
 type SessionPeerMap =
     std::collections::HashMap<String, Vec<epix_channel::SessionPeer>>;
 
 struct PublishedBundleSources<'a> {
     state: &'a Arc<AppState>,
-    engine: &'a dyn Engine,
-    db: &'a ChannelDb,
+    ms: &'a ChannelState,
     sessions_by_name: &'a SessionPeerMap,
 }
 
 /// Published device bundles from the directory, classified against the chain.
 async fn load_published_bundles(
     state: &Arc<AppState>,
-    xites: &[String],
-    engine: &dyn Engine,
-    db: &ChannelDb,
+    ms: &ChannelState,
 ) -> Result<PublishedBundles, String> {
-    let mut by_name = read_published_bundle_files(state, xites, engine).await;
-    db.backfill_session_peer_auth(&published_auth_bindings(engine, &by_name))
-        .map_err(|error| error.to_string())?;
+    let db = &ms.db;
+    let engine = ms.engine.as_ref();
+    let mut out = PublishedBundles::default();
+    let mut by_name = read_published_bundle_files(state, ms, &mut out).await;
     let sessions_by_name = session_peers_by_name(db, &mut by_name)?;
     include_local_identity_names(db, &mut by_name)?;
 
-    let mut out = PublishedBundles::default();
     let mut newly_revoked = Vec::<RevokedDevice>::new();
     let sources = PublishedBundleSources {
         state,
-        engine,
-        db,
+        ms,
         sessions_by_name: &sessions_by_name,
     };
     for (name, devs) in by_name {
@@ -1005,6 +1006,9 @@ async fn load_published_bundles(
         )
         .await?;
     }
+    // Never bind a legacy session to a directory file rejected by pinning.
+    db.backfill_session_peer_auth(&published_auth_bindings(engine, &out.active))
+        .map_err(|error| error.to_string())?;
     db.remember_revoked_devices(&newly_revoked, now_ms())
         .map_err(|error| error.to_string())?;
     if !newly_revoked.is_empty() {
@@ -1013,11 +1017,10 @@ async fn load_published_bundles(
     Ok(out)
 }
 
-async fn read_device_bundle(
+async fn read_candidate_bundle(
     state: &AppState,
     xite: &str,
     path: &str,
-    engine: &dyn Engine,
 ) -> Option<(String, Value)> {
     let (dir, file) = bundle_path_parts(path)?;
     let name = norm_xid(dir);
@@ -1026,22 +1029,25 @@ async fn read_device_bundle(
     // The directory supplies the name, and the signed device address must
     // also match its secondary filename when it uses one.
     (bundle_xid_matches_directory(&bundle, &name)
-        && engine.verify_bundle(&bundle)
         && bundle_filename_matches_auth(file, &bundle))
         .then_some((name, bundle))
 }
 
 async fn read_published_bundle_files(
-    state: &Arc<AppState>,
-    xites: &[String],
-    engine: &dyn Engine,
-) -> PublishedBundleMap {
-    let mut by_name = PublishedBundleMap::new();
-    for xite in xites {
-        for path in state.list_xite_files(xite).await {
-            if let Some((name, bundle)) = read_device_bundle(state, xite, &path, engine).await {
-                by_name.entry(name).or_default().push(bundle);
-            }
+    state: &AppState,
+    ms: &ChannelState,
+    out: &mut PublishedBundles,
+) -> CandidateMap {
+    let mut by_name = CandidateMap::new();
+    for path in state.list_xite_files(&ms.directory).await {
+        let Some((name, bundle)) = read_candidate_bundle(state, &ms.directory, &path).await else {
+            continue;
+        };
+        // Do not initiate a chain lookup on the strength of a legacy or invalid file.
+        if let Some(device) = signing::Device::verified(ms, &name, bundle) {
+            by_name.entry(name).or_default().push(device);
+        } else {
+            out.untrusted.insert(name);
         }
     }
     by_name
@@ -1067,7 +1073,7 @@ fn published_auth_bindings(
 
 fn session_peers_by_name(
     db: &ChannelDb,
-    by_name: &mut PublishedBundleMap,
+    by_name: &mut CandidateMap,
 ) -> Result<SessionPeerMap, String> {
     let mut sessions_by_name = SessionPeerMap::new();
     for peer in db.session_peers().map_err(|e| e.to_string())? {
@@ -1082,7 +1088,7 @@ fn session_peers_by_name(
 
 fn include_local_identity_names(
     db: &ChannelDb,
-    by_name: &mut PublishedBundleMap,
+    by_name: &mut CandidateMap,
 ) -> Result<(), String> {
     for identity in db.identities().map_err(|error| error.to_string())? {
         by_name.entry(norm_xid(&identity.xid)).or_default();
@@ -1093,9 +1099,9 @@ fn include_local_identity_names(
 async fn published_identity_snapshot(
     state: &Arc<AppState>,
     name: &str,
-) -> Option<epix_chain::XidIdentitySnapshot> {
+) -> epix_chain::Result<Option<epix_chain::XidIdentitySnapshot>> {
     match state.xid_identity_snapshot(name).await {
-        Ok(Some(snapshot)) if norm_xid(&snapshot.canonical_name) == name => Some(snapshot),
+        Ok(Some(snapshot)) if norm_xid(&snapshot.canonical_name) == name => Ok(Some(snapshot)),
         Ok(Some(_)) => {
             state
                 .log(
@@ -1103,9 +1109,9 @@ async fn published_identity_snapshot(
                     &format!("ignoring mismatched xID identity snapshot for {name}"),
                 )
                 .await;
-            None
+            Ok(None)
         }
-        Ok(None) => None,
+        Ok(None) => Ok(None),
         Err(error) => {
             state
                 .log(
@@ -1113,7 +1119,7 @@ async fn published_identity_snapshot(
                     &format!("xID identity snapshot unavailable for {name}: {error}"),
                 )
                 .await;
-            None
+            Err(error)
         }
     }
 }
@@ -1204,92 +1210,59 @@ fn classify_session_peer(
 }
 
 fn classify_session_peers(
-    db: &ChannelDb,
-    sessions_by_name: &SessionPeerMap,
+    sources: &PublishedBundleSources<'_>,
     name: &str,
     snapshot: Option<&epix_chain::XidIdentitySnapshot>,
+    trusted: &[Value],
     out: &mut PublishedBundles,
     newly_revoked: &mut Vec<RevokedDevice>,
 ) -> Result<(), String> {
-    for peer in sessions_by_name.get(name).into_iter().flatten() {
-        classify_session_peer(db, name, snapshot, peer, out, newly_revoked)?;
+    for peer in sources.sessions_by_name.get(name).into_iter().flatten() {
+        // Apply the same authenticated backfill in memory before deciding if
+        // a still-unbound legacy leg must be revoked. Persist after the pass.
+        let mut peer = peer.clone();
+        if peer.peer_auth.is_none() {
+            peer.peer_auth = trusted.iter().find_map(|bundle| {
+                let keys = sources.ms.engine.bundle_info(bundle)?;
+                let auth = bundle["auth"].as_str()?;
+                (hex::encode(keys.ik) == peer.peer_ik).then(|| auth.to_owned())
+            });
+        }
+        classify_session_peer(&sources.ms.db, name, snapshot, &peer, out, newly_revoked)?;
     }
     Ok(())
-}
-
-fn retain_active_bundles(
-    engine: &dyn Engine,
-    db: &ChannelDb,
-    name: &str,
-    devs: Vec<Value>,
-    snapshot: Option<&epix_chain::XidIdentitySnapshot>,
-    out: &mut PublishedBundles,
-    newly_revoked: &mut Vec<RevokedDevice>,
-) -> Result<Vec<Value>, String> {
-    let status_for = |auth: &str| snapshot.and_then(|value| value.status_for(auth));
-    let mut retained = Vec::new();
-    for bundle in refine_device_bundles(devs, &[]) {
-        let Some(auth) = bundle.get("auth").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(peer_ik) = engine.bundle_info(&bundle).map(|info| info.ik).map(hex::encode) else {
-            continue;
-        };
-        let explicitly_revoked =
-            status_for(auth) == Some(epix_chain::XidIdentityStatus::Revoked);
-        if explicitly_revoked {
-            newly_revoked.push(RevokedDevice {
-                xid: name.to_string(),
-                auth_address: auth.to_string(),
-                peer_ik: peer_ik.clone(),
-            });
-            out.revoked_devices
-                .insert((name.to_string(), peer_ik.clone()));
-        }
-        let snapshot_allows = snapshot.is_none()
-            || status_for(auth) == Some(epix_chain::XidIdentityStatus::Active);
-        if snapshot_allows
-            && !out
-                .revoked_devices
-                .contains(&(name.to_string(), peer_ik.clone()))
-            && !db
-                .is_device_revoked(name, Some(auth), &peer_ik)
-                .map_err(|error| error.to_string())?
-        {
-            retained.push(bundle);
-        }
-    }
-    Ok(retained)
 }
 
 async fn classify_published_name(
     sources: &PublishedBundleSources<'_>,
     name: String,
-    devs: Vec<Value>,
+    devs: Vec<signing::Device>,
     out: &mut PublishedBundles,
     newly_revoked: &mut Vec<RevokedDevice>,
 ) -> Result<(), String> {
-    let snapshot = published_identity_snapshot(sources.state, &name).await;
+    let snapshot = match published_identity_snapshot(sources.state, &name).await {
+        Ok(Some(snapshot)) => Some(snapshot),
+        Ok(None) => {
+            // A missing name cannot authorize even a pinned device during
+            // this refresh. Absence alone is not a durable revocation.
+            out.untrusted.insert(name);
+            return Ok(());
+        }
+        Err(_) => None, // During outages only exact pin matches are eligible.
+    };
     record_snapshot_revocations(&name, snapshot.as_ref(), out, newly_revoked);
-    classify_session_peers(
-        sources.db,
-        sources.sessions_by_name,
-        &name,
-        snapshot.as_ref(),
-        out,
-        newly_revoked,
+    let engine = sources.ms.engine.as_ref();
+    let mut retained = signing::trusted_devices(
+        sources.ms, &name, devs, snapshot.as_ref(), out, newly_revoked,
     )?;
-    let retained = retain_active_bundles(
-        sources.engine,
-        sources.db,
-        &name,
-        devs,
-        snapshot.as_ref(),
-        out,
-        newly_revoked,
-    )?;
+    classify_session_peers(sources, &name, snapshot.as_ref(), &retained, out, newly_revoked)?;
+    retained.retain(|bundle| {
+        engine.bundle_info(bundle).is_some_and(|info| {
+            !out.revoked_devices.contains(&(name.clone(), hex::encode(info.ik)))
+        })
+    });
     if let Some(snapshot) = snapshot.as_ref() {
-        out.confirm_mail_devices(sources.db, sources.engine, &name, snapshot, &retained)?;
+        out.confirm_mail_devices(&sources.ms.db, engine, &name, snapshot, &retained)?;
     }
     if !retained.is_empty() {
         out.active.insert(name, retained);
@@ -1550,7 +1523,7 @@ async fn index_context(
     // Published bundles, so that the check of a first contact's sender can
     // look a name up inside spawn_blocking.
     let bundles =
-        load_published_bundles(state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db)
+        load_published_bundles(state, ms)
             .await
             .map_err(|e| format!("channel revocation refresh failed closed: {e}"))?;
     Ok(Some(Arc::new(IndexContext { channel, bundles })))
@@ -2965,23 +2938,32 @@ impl WsCommand for ChannelKeyLookup {
         // deduped device bundles (the same view the send fan-out uses). Sends
         // go to the hub, so only hub bundles count as reachable.
         let published =
-            load_published_bundles(&s.state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await?;
+            load_published_bundles(&s.state, &ms).await?;
         let mut out = serde_json::Map::new();
         for x in xids {
             let Some(xid) = x.as_str() else { continue };
             let dir = norm_xid(xid);
             // A revoked identity has no usable bundle, even if a stale data.json
-            // is still on disk (fail open on an indeterminate chain result).
+            // is still on disk. Offline, only a known signing key is usable.
             let revoked = published.revoked_names.contains(&dir);
             let devices = published
                 .active
                 .get(&dir)
-                .map(|d| d.iter().filter(|b| ms.engine.verify_bundle(b)).count())
-                .unwrap_or(0);
-            out.insert(
-                dir,
-                json!({ "has_bundle": !revoked && devices > 0, "revoked": revoked, "devices": devices }),
-            );
+                .map_or(0, Vec::len);
+            let mut info = json!({
+                "has_bundle": !revoked && devices > 0, "revoked": revoked, "devices": devices
+            });
+            if s.trusted {
+                let mut pins = serde_json::Map::new();
+                for bundle in published.active.get(&dir).into_iter().flatten() {
+                    if let (Some(auth), Some(keys)) = (bundle["auth"].as_str(), ms.engine.bundle_info(bundle)) {
+                        pins.insert(auth.to_string(), Value::String(hex::encode(keys.signing_key_hash)));
+                    }
+                }
+                info["signing_fingerprints"] = Value::Object(pins);
+                info["unconfirmed_device"] = Value::Bool(published.untrusted.contains(&dir));
+            }
+            out.insert(dir, info);
         }
         Ok(Value::Object(out))
     }
@@ -3047,6 +3029,9 @@ async fn resolve_destinations(
             .cloned()
             .collect();
         if devices.is_empty() {
+            if published.untrusted.contains(recip) {
+                return Err(format!("Cannot confirm the device keys for {recip}. Check the xID link and signing key, and make sure the recipient has upgraded EpixNet and republished."));
+            }
             return Err(format!("{recip} has not published channel keys"));
         }
         groups.push((recip.clone(), devices));
@@ -4240,7 +4225,7 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
     let members = channel_conversation_members(&request.recipients, &sender.xid);
     // The directory holds device bundles. Only the selected pool receives the record.
     let published =
-        load_published_bundles(&s.state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await?;
+        load_published_bundles(&s.state, &ms).await?;
     let destinations = resolve_destinations(&ms, &request, &sender, &published).await?;
 
     let _staging_outbox_guard = channel_staging_guard(&ms).await?;

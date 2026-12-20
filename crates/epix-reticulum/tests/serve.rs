@@ -42,7 +42,7 @@ async fn run(aspect: &str, port: u16) {
 
     // Server: register + announce a destination, bring EDX up on every
     // inbound link. An RNS link is already encrypted, so this is the
-    // no-Noise overlay accept.
+    // hybrid overlay accept.
     let (served_tx, mut served_rx) = mpsc::channel::<()>(4);
     let hook: EdxHook = Arc::new(move |_peer, stream| {
         let served_tx = served_tx.clone();

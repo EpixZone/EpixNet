@@ -53,6 +53,38 @@ async function refresh(page) {
   await action(page, "sidebarGetHtmlTag", () => page.evaluate(() => sidebar.updateHtmlTag()));
   await page.waitForTimeout(100);
 }
+async function hybridSigning(page, contentPath) {
+  const root = () => JSON.parse(fs.readFileSync(contentPath, "utf8"));
+  const toggle = page.locator("#checkbox-hybrid");
+  const sign = async () => {
+    await page.locator("#menu-sign-publish").click();
+    await page.locator(".menu.visible .menu-item").filter({hasText: /^Sign$/}).click();
+  };
+  assert.equal(root().epix_publisher, undefined, "Ordinary signing preserves the original policy");
+  await toggle.check();
+  await sign();
+  const enable = page.locator(".button-choice-enable-hybrid");
+  await enable.waitFor();
+  assert.equal(root().epix_publisher, undefined, "Enabling hybrid signing requires owner confirmation");
+  await page.waitForTimeout(550);
+  assert.equal(await action(page, "siteSignHybrid", () => enable.click()), "hybrid-v1");
+  const enrolled = root();
+  assert.ok(enrolled.epix_publisher.ml_dsa_65);
+  assert.match(enrolled.signs[fixture.address], /^hybrid-v1:/);
+  await wait(page, () => document.querySelector("#checkbox-hybrid")?.disabled);
+  assert.equal(await toggle.isChecked(), true);
+
+  await open(page);
+  await tab(page, "manage");
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await toggle.isDisabled(), true, "Enrollment survives a fresh wrapper");
+  fs.appendFileSync(path.join(fixture.xite_dir, "style.css"), "\n/* hybrid update */\n");
+  assert.equal(await action(page, "siteSign", sign), "ok");
+  const signed = root();
+  assert.notEqual(signed.files["style.css"].sha512, enrolled.files["style.css"].sha512);
+  assert.deepEqual(signed.epix_publisher, enrolled.epix_publisher);
+  assert.match(signed.signs[fixture.address], /^hybrid-v1:/);
+}
 async function notification(page, text) {
   await wait(page, text => [...document.querySelectorAll(".notification")].some(element => element.textContent.includes(text)), text);
 }
@@ -220,6 +252,10 @@ async function noOverflow(page) {
     await notification(page, "Publishing failed");
     assert.ok(!(await page.locator(".notifications").innerText()).includes("Signed and published!"));
     results.cases.push({items: [7], check: "Offline publish reports actual failure without contradictory success"});
+
+    await clearNotifications(page);
+    await hybridSigning(page, contentPath);
+    results.cases.push({items: [7], check: "Owner confirms hybrid signing once. The locked control and signatures persist after reload and re-signing."});
 
     await tab(page, "overview"); await clearNotifications(page);
     await action(page, "siteUpdate", () => page.locator("#button-update").click());

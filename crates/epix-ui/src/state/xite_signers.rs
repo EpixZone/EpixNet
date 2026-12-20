@@ -165,6 +165,23 @@ fn unsigned_root(
     Ok(fresh)
 }
 
+fn check_candidate_signer(owner: &str, signer: &str, candidate: &Value) -> Result<(), String> {
+    if signer != owner {
+        if !signers::delegates(owner, candidate)?.iter().any(|id| id == signer) {
+            return Err("This address is not authorized to sign this xite".into());
+        }
+        if candidate.get("evx").is_some() && candidate[signers::POLICY]["publish"] != true {
+            return Err("The owner must remove and re-add legacy signers to grant EVX publishing access".into());
+        }
+    }
+    if candidate["signs"].get(signer).is_some() {
+        return Err(
+            "This address already signed the update. Choose a different signer.".into(),
+        );
+    }
+    Ok(())
+}
+
 // Retain the manifest and tree locks through the entire blocking preparation,
 // including when the original WebSocket task is cancelled.
 fn prepare(
@@ -174,6 +191,7 @@ fn prepare(
     bundle: Option<String>,
     revision: String,
     version: &str,
+    publisher_seed: Option<&[u8; 32]>,
 ) -> Result<Outcome, String> {
     let bytes = view
         .storage
@@ -213,8 +231,12 @@ fn prepare(
                 _ => return Err("Choose a signer or a signature threshold".into()),
             }
             next["modified"] = json!(modified.max(pending_modified + 1.0) as i64);
-            let signature = epix_crypt::sign_keccak(&domain(&owner, &next), &key)?;
-            next["signs"] = json!({ (owner): signature });
+            if let Some(seed) = publisher_seed {
+                epix_content::publisher::sign(&mut next, &key, seed)?;
+            } else {
+                let signature = epix_crypt::sign_keccak(&domain(&owner, &next), &key)?;
+                next["signs"] = json!({ (owner.clone()): signature });
+            }
             next
         }
         op => {
@@ -233,22 +255,13 @@ fn prepare(
                 Operation::Complete { prompt, .. } => prompt.signer.clone(),
                 Operation::Change { .. } => unreachable!(),
             };
-            if signer != owner {
-                if !signers::delegates(&owner, &candidate)?.contains(&signer) {
-                    return Err("This address is not authorized to sign this xite".into());
-                }
-                if candidate.get("evx").is_some() && candidate[signers::POLICY]["publish"] != true {
-                    return Err("The owner must remove and re-add legacy signers to grant EVX publishing access".into());
-                }
-            }
-            if candidate["signs"].get(&signer).is_some() {
-                return Err(
-                    "This address already signed the update. Choose a different signer.".into(),
-                );
-            }
+            check_candidate_signer(&owner, &signer, &candidate)?;
             let payload = domain(&owner, &candidate);
             let signature = match op {
-                Operation::Local { key, .. } => epix_crypt::sign_keccak(&payload, &key)?,
+                Operation::Local { key, .. } => match publisher_seed.filter(|_| signer == owner) {
+                    Some(seed) => epix_content::publisher::approve(&mut candidate, &key, seed)?,
+                    None => epix_crypt::sign_keccak(&payload, &key)?,
+                },
                 Operation::Prepare { .. } => {
                     let message = epix_content::wallet_root_message(&payload, &signer)
                         .ok_or("Invalid Xite root for wallet signing")?;
@@ -284,7 +297,8 @@ fn prepare(
         .as_object()
         .ok_or("Missing signatures")?
         .len() as u64;
-    if count < signers::required(&content)? {
+    let missing_owner = publisher_seed.is_some() && content["signs"].get(&owner).is_none();
+    if missing_owner || count < signers::required(&content)? {
         return Ok(Outcome::Partial(approvals::describe(
             &root, &content, &revision,
         )?));
@@ -434,7 +448,7 @@ impl AppState {
                 identity: signer,
                 bundle,
             } => {
-                let key = if signer == canonical && signers::required(&root)? > 1 {
+                let key = if signer == canonical && (signers::required(&root)? > 1 || epix_content::publisher::public_key(&root)?.is_some()) {
                     owner_key
                         .clone()
                         .ok_or("This node lacks the xite owner key")?
@@ -472,9 +486,14 @@ impl AppState {
             return Err("This signer list is out of date. Refresh and try again.".into());
         }
         let version = self.version.clone();
+        let seed = if epix_content::publisher::public_key(&root)?.is_some() {
+            Some(self.publisher_seed(&canonical).await)
+        } else {
+            None
+        };
         let (outcome, guard, tree) = tokio::task::spawn_blocking(move || {
             (
-                prepare(view, root, operation, bundle, revision, &version),
+                prepare(view, root, operation, bundle, revision, &version, seed.as_deref()),
                 guard,
                 tree,
             )

@@ -37,7 +37,7 @@ use crate::channel::{
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
-use epix_ui::state::{AppState, IdentityEvent, IdentityStatusProvider, UserContentSigner};
+use epix_ui::state::{AppState, IdentityEvent, IdentityStatusProvider};
 use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -137,6 +137,16 @@ pub(crate) fn setup_json(row: &IdentityRow, hold: Option<&str>) -> Value {
     })
 }
 
+fn published_fingerprint(row: &IdentityRow) -> Option<String> {
+    let bundle: Value = serde_json::from_str(row.bundle_json.as_deref()?).ok()?;
+    if bundle["auth"] != row.auth_address || bundle["xid"] != row.xid
+        || !epix_pairwise_engine::bundle::verify_bundle(&bundle)
+    {
+        return None;
+    }
+    epix_crypt::hybrid::fingerprint(bundle["dsa_pk"].as_str()?)
+}
+
 /// The Config page column for one identity: summary, detail, and the actions
 /// (WS commands run as the node) that make sense in its state.
 pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
@@ -157,6 +167,11 @@ pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
         STATE_FAILED => row.setup.error.clone().unwrap_or_else(|| "setup failed".to_string()),
         STATE_OFF => "channels are off for this identity".to_string(),
         _ => "keys derived; publish pending".to_string(),
+    };
+    let fingerprint = (state == STATE_PUBLISHED).then(|| published_fingerprint(row)).flatten();
+    let detail = match &fingerprint {
+        Some(hex) => format!("{detail}. ML-DSA-65 fingerprint {hex}"),
+        None => detail,
     };
     let mut actions = Vec::new();
     if matches!(state, STATE_FAILED | STATE_PENDING | STATE_KEYS) {
@@ -190,6 +205,7 @@ pub(crate) fn status_value(row: &IdentityRow, hold: Option<&str>) -> Value {
         "state": state,
         "summary": format!("channels: {state}"),
         "detail": detail,
+        "signing_fingerprint": fingerprint,
         "actions": actions,
     })
 }
@@ -574,27 +590,31 @@ async fn publish_identity_bundle(
     // Slot: the primary data.json when it is free or already ours, else this
     // device's own file - two devices of one name never clobber each other.
     let dir = format!("data/users/{xid}");
-    let primary = format!("{dir}/data.json");
-    let held_by_other = state
-        .read_xite_file(&ms.directory, &primary)
-        .await
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    let primary = state.read_xite_file(&ms.directory, &format!("{dir}/data.json")).await;
+    let held_by_other = primary.as_deref()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
         .is_some_and(|existing| existing.get("auth").and_then(Value::as_str) != Some(auth));
-    let path = if held_by_other { format!("{dir}/{}", device_bundle_file(auth)) } else { primary };
+    let (filename, expected) = if held_by_other {
+        let filename = device_bundle_file(auth);
+        let previous = state.read_xite_file(&ms.directory, &format!("{dir}/{filename}")).await;
+        (filename, previous)
+    } else {
+        ("data.json".to_owned(), primary)
+    };
+    let path = format!("{dir}/{filename}");
 
     if !channels_enabled(state).await {
         return Err(SetupError::Disabled);
     }
     let bytes = serde_json::to_vec(&bundle).map_err(|e| SetupError::Definite(e.to_string()))?;
+    // The limit covers the signed manifest and all devices of this name.
+    // Stage the larger bundle and validate the exact candidate before replacing
+    // either file. A sibling update racing slot selection must also retry.
     state
-        .write_file_unchecked(&ms.directory, &path, &bytes)
+        .write_identity_file_signed(&ms.directory, identity, &filename, &bytes, expected)
         .await
         .map_err(classify)?;
     let content_path = format!("{dir}/content.json");
-    state
-        .sign_user_content_as(&ms.directory, &content_path, UserContentSigner::for_identity(identity), None)
-        .await
-        .map_err(classify)?;
     ms.identity_db
         .set_identity_bundle(identity_id, Some(&bundle.to_string()))
         .map_err(|e| SetupError::Transient(e.to_string()))?;
@@ -801,6 +821,9 @@ impl WsCommand for ChannelIdentityStatus {
 }
 
 #[cfg(test)]
+mod publication_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -947,6 +970,24 @@ mod tests {
         assert!(note.contains(&address) && note.contains("pow_bits"));
         state.remove_permission(&address, PRIVATE_CHANNELS).await;
         assert!(refused_channel_notes(&state).await.is_none());
+    }
+
+    #[test]
+    fn only_matching_published_bundles_display_a_fingerprint() {
+        let mut local = row(STATE_PUBLISHED, true);
+        let mut bundle = crate::channel::test_support::signed_bundle(
+            crate::channel::test_support::device_seed(),
+            &local.xid,
+        );
+        local.auth_address = bundle["auth"].as_str().unwrap().to_owned();
+        local.bundle_json = Some(bundle.to_string());
+        let pin = epix_crypt::hybrid::fingerprint(bundle["dsa_pk"].as_str().unwrap()).unwrap();
+        let status = status_value(&local, None);
+        assert_eq!(status["signing_fingerprint"], pin);
+        assert!(status["detail"].as_str().unwrap().contains(&pin));
+        bundle["dsa_sig"] = Value::Null;
+        local.bundle_json = Some(bundle.to_string());
+        assert!(status_value(&local, None)["signing_fingerprint"].is_null());
     }
 
     #[test]
