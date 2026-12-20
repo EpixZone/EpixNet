@@ -163,7 +163,7 @@ mod tests {
         now_ms, trusted_devices, week_of_ms, ChannelState, Device, PublishedBundles,
         XidIdentitySnapshot, XidIdentityStatus,
     };
-    use crate::channel::test_support::{signed_bundle_until, signed_bundle_with_key};
+    use crate::channel::test_support::{device_seed, signed_bundle_until, signed_bundle_with_key};
     use epix_chain::{XidFinalityBinding, XidIdentityAuth};
     use epix_channel::{ChannelDb, IdentityDb};
     use epix_pairwise_engine::PairwiseEngine;
@@ -222,7 +222,8 @@ mod tests {
     fn chain_status_signatures_and_expiry_gate_first_use() {
         let ms = channel(Arc::new(IdentityDb::memory().unwrap()), "one");
         let key = epix_crypt::new_seed();
-        let bundle = signed_bundle_with_key([1; 32], NAME, &key, 1).0;
+        let seed = device_seed();
+        let bundle = signed_bundle_with_key(seed, NAME, &key, 1).0;
         let active = view(&bundle);
         let mut unconfirmed = active.clone();
         unconfirmed.finality = None;
@@ -237,7 +238,7 @@ mod tests {
         let mut revoked = active.clone();
         revoked.identities[0].status = XidIdentityStatus::Revoked;
         assert!(accept(&ms, &[&bundle], Some(&revoked)).is_empty());
-        let expired = signed_bundle_until([1; 32], NAME, &key, 1, week_of_ms(now_ms()) - 1).0;
+        let expired = signed_bundle_until(seed, NAME, &key, 1, week_of_ms(now_ms()) - 1).0;
         assert!(accept(&ms, &[&expired], Some(&active)).is_empty());
         for field in ["auth_sig", "dsa_sig"] {
             let mut invalid = bundle.clone();
@@ -262,9 +263,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("identity.db");
         let key = epix_crypt::new_seed();
-        let first = signed_bundle_with_key([2; 32], NAME, &key, 1).0;
-        let rotated = signed_bundle_with_key([2; 32], NAME, &key, 2).0;
-        let different = signed_bundle_with_key([3; 32], NAME, &key, 99).0;
+        let seed = device_seed();
+        let first = signed_bundle_with_key(seed, NAME, &key, 1).0;
+        let rotated = signed_bundle_with_key(seed, NAME, &key, 2).0;
+        let different = signed_bundle_with_key(device_seed(), NAME, &key, 99).0;
         let active = view(&first);
         {
             let ms = channel(Arc::new(IdentityDb::open(&path).unwrap()), "one");
@@ -289,9 +291,9 @@ mod tests {
             std::slice::from_ref(&rotated)
         );
         let other = epix_crypt::new_seed();
-        let rebound = signed_bundle_with_key([2; 32], NAME, &other, 100).0;
+        let rebound = signed_bundle_with_key(seed, NAME, &other, 100).0;
         assert!(accept(&ms, &[&rebound], Some(&view(&rebound))).is_empty());
-        let sibling = signed_bundle_with_key([4; 32], NAME, &other, 1).0;
+        let sibling = signed_bundle_with_key(device_seed(), NAME, &other, 1).0;
         assert_eq!(
             accept(&ms, &[&sibling], Some(&view(&sibling))),
             std::slice::from_ref(&sibling)

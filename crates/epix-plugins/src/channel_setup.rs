@@ -975,7 +975,10 @@ mod tests {
     #[test]
     fn only_matching_published_bundles_display_a_fingerprint() {
         let mut local = row(STATE_PUBLISHED, true);
-        let mut bundle = crate::channel::test_support::signed_bundle([6; 32], &local.xid);
+        let mut bundle = crate::channel::test_support::signed_bundle(
+            crate::channel::test_support::device_seed(),
+            &local.xid,
+        );
         local.auth_address = bundle["auth"].as_str().unwrap().to_owned();
         local.bundle_json = Some(bundle.to_string());
         let pin = epix_crypt::hybrid::fingerprint(bundle["dsa_pk"].as_str().unwrap()).unwrap();

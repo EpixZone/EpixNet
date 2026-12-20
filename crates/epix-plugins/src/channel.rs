@@ -735,6 +735,10 @@ pub(crate) mod test_support {
     use epix_pairwise_engine::PairwiseEngine;
     use serde_json::Value;
 
+    pub(crate) fn device_seed() -> [u8; 32] {
+        super::random_bytes().unwrap()
+    }
+
     /// The signed hybrid bundle of a device with this seed, under `xid`,
     /// with the linked auth key given. Returns the bundle and the prekey it
     /// publishes.
