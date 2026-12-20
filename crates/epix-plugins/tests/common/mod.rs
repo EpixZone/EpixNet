@@ -154,9 +154,7 @@ impl Device {
         let prekey = engine.new_prekey(&secret, &random, 1);
         let mut bundle = engine.build_bundle(&secret, xid, &prekey, 1, exp, &inst);
         let key = epix_crypt::new_seed();
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
-        let payload = engine.bundle_auth_payload(&bundle).unwrap();
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        engine.sign_bundle(&secret, &mut bundle, &key).unwrap();
         assert!(engine.verify_bundle(&bundle));
         let hash = engine.bundle_info(&bundle).unwrap().hash;
         let db = ChannelDb::memory().unwrap();

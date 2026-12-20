@@ -65,7 +65,9 @@ results, retry queues, read state and notifications stay separate.
 
 ### Key generations
 
-A device's bundle carries its permanent identity key and one **prekey
+A device signs its bundle with both its linked secp256k1 key and a
+permanent ML-DSA-65 signing key. Every channel Xite uses the same binding.
+The bundle also carries its permanent X25519 identity key and one **prekey
 generation**: an X25519 key and an ML-KEM-1024 key, numbered by `pk_idx`.
 
 - A new generation is made 8 weeks after the newest one, plus up to 7 days.
@@ -236,10 +238,12 @@ chain key. Fresh ML-KEM exchanges also replace the keys that locate and
 open headers. Recovery after a one-time session leak requires both devices
 to contribute fresh randomness and exchange enough traffic. A stolen
 identity key, a device that stays compromised or an active attacker can
-defeat recovery. Device signatures still use classical secp256k1. The
-[protocol and limits](channel-crypto-spec.md#8-limits) await external review.
+defeat recovery. The [protocol and limits](channel-crypto-spec.md#8-limits)
+describe the remaining classical authentication steps and the need for
+independent review.
 
-Upgrading retires earlier sessions. Indexed conversations stay readable.
+The earlier upgrade from version 4 to version 5 retired existing sessions.
+Indexed conversations stayed readable.
 Unpublished version 4 ciphertext cannot be sent to a version 5 session.
 Check mail marked **Not sent** and resend as needed after peers upgrade.
 Old mail that a device had never indexed may be missed. The original
@@ -419,6 +423,36 @@ reports it as `retention`, and the xite's settings hold
 - "Sent" means one other node stored the record. Nothing tells the node that
   a recipient got or opened a message.
 
+## Upgrading device signatures
+
+Upgrade communicating devices together. A version 6 device requires both
+signatures. Earlier releases cannot verify these files, and a version 5
+device must upgrade and publish before it can be addressed by a new client.
+No xID relinking or EpixChain upgrade is required for a normal migration.
+
+- Setup publishes a fresh prekey generation once. Existing sessions, message
+  history, held prekeys, publication holds and revocations stay in place.
+  Schema 2 of `private/channels/identity.db` retires earlier peer generation
+  counters. Older software cannot open that schema. Test on a copy before
+  deployment and preserve the complete previous node for rollback.
+- A device bundle is about 9.5 KB. The current 65,536-byte xID folder limit
+  includes sibling files and the user manifest. Roughly six devices fit.
+  If the signed quota is exceeded, publication fails without replacing the
+  previous files. The directory publisher must provide enough capacity.
+- The first verified remote bundle needs a finalized active xID link.
+  EpixNet remembers the device's public signing key fingerprint and permanent
+  identity key across restarts and channel Xites. It can reuse this binding
+  during a resolver outage. A changed key under the same address cannot
+  replace a pin, even if it claims a newer generation.
+- If a device loses its seed, link a new device address and revoke the
+  retired one. The same master seed and linked auth address recover the
+  local signing key. The separate
+  private database of trusted peers is excluded from seed backups, so a
+  restored installation verifies remote keys afresh. There is no automatic
+  key reset or signature downgrade.
+
+See the [migration plan](pqc-migration.md) for the rollout prerequisites.
+
 ## Upgrading from a release with one shared file
 
 A node that still has `private/channels.db` is moved over when it starts, with
@@ -516,7 +550,7 @@ grep -lE '"(from_xid|to|recipient|members|conv_id|peer_xid|subject)"' <data>/*/p
 grep -lr '\.epix' <data>/epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa/pool/                      # nothing
 
 # Bundles are only in the directory, in the current format:
-grep -L '"pqk"' <data>/epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c/data/users/*/data*.json       # only names that have not upgraded
+grep -L '"dsa_sig"' <data>/epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c/data/users/*/data*.json       # only names that have not upgraded
 
 # The private files:
 ls <private>/channels/      # <channel address>.db  identity.db  (unclaimed.db, old-pool/ after an upgrade)

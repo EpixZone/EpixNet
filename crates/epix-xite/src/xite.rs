@@ -2669,6 +2669,30 @@ impl Xite {
         context: &dyn VerifyContext,
         replacements: &std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<PreparedChildSign> {
+        for path in replacements.keys() {
+            if !self.storage.exists(path) {
+                return Err(Error::Protocol(format!(
+                    "replacement is not an existing required file of {inner_path}: {path}"
+                )));
+            }
+        }
+        self.prepare_child_sign_with_staged_files(
+            inner_path, privatekey, modified, extend, context, replacements,
+        )
+    }
+
+    /// A node publishing an identity's data may also stage a new file directly
+    /// in that user's folder. Apply the same filters and signed size rules to
+    /// the candidate before any bytes become visible.
+    pub fn prepare_child_sign_with_staged_files(
+        &self,
+        inner_path: &str,
+        privatekey: &str,
+        modified: f64,
+        extend: &serde_json::Map<String, Value>,
+        context: &dyn VerifyContext,
+        replacements: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<PreparedChildSign> {
         let Some((dir, name)) = inner_path.rsplit_once('/') else {
             return Err(Error::Protocol(format!("not a child content.json: {inner_path}")));
         };
@@ -2748,6 +2772,21 @@ impl Xite {
             None,
             Some(&pruned_files),
         )?;
+        // hash_unit_files enumerates live files. A new direct child has no
+        // disk entry yet, and cannot fall within a nested signed subtree.
+        let user_folder = dir.strip_prefix("data/users/").is_some_and(|name| !name.contains('/'));
+        for (path, bytes) in replacements {
+            let Some(relative) = path.strip_prefix(&format!("{dir}/")) else { continue };
+            if user_folder && !relative.contains('/')
+                && !files.contains_key(relative) && !self.storage.exists(path)
+                && unit_file_class(
+                    relative, &[], &declared_optional, &declared_merged, &ignore, &optional,
+                ) == Some(false)
+            {
+                let entry = hash_entry(relative, bytes, None, &mut SignCache::new());
+                files.insert(relative.to_string(), entry);
+            }
+        }
         // Sign-time cutover prune, the plain-file counterpart of the
         // files_merged prune above: a leftover data file the owner's CURRENT
         // rules no longer allow-list (e.g. a pre-ECX messages.json still on

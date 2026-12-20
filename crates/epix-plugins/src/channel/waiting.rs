@@ -202,13 +202,10 @@ pub(crate) async fn retry_waiting(state: &Arc<AppState>, ms: &ChannelState) -> b
         Ok(waiting) if !waiting.is_empty() => waiting,
         _ => return false,
     };
-    let published =
-        match load_published_bundles(state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db)
-            .await
-        {
-            Ok(published) => published,
-            Err(_) => return false,
-        };
+    let published = match load_published_bundles(state, ms).await {
+        Ok(published) => published,
+        Err(_) => return false,
+    };
     let identities = state.identities().await;
     let mut sent_any = false;
     for (identity_id, msg_id, names) in waiting {
@@ -314,13 +311,7 @@ impl WsCommand for ChannelSendAgain {
             .map_err(|e| e.to_string())?
             .ok_or("channelSendAgain: no such message")?;
         let sender = validated_local_sender(&s.state, &ms, ctx).await?;
-        let published = load_published_bundles(
-            &s.state,
-            &[ms.directory.clone()],
-            ms.engine.as_ref(),
-            &ms.db,
-        )
-        .await?;
+        let published = load_published_bundles(&s.state, &ms).await?;
         // A name that cannot be written to now is no error: the message
         // waits for it, and the answer says so.
         let envelopes =

@@ -956,20 +956,30 @@ mod tests {
     }
 
     #[test]
-    fn a_published_v4_generation_is_replaced_once_when_the_suite_changes() {
+    fn an_older_generation_is_replaced_once_when_the_suite_changes() {
+        for version in [4, 5] {
+            check_bundle_migration(version);
+        }
+    }
+
+    fn check_bundle_migration(version: u32) {
         let key = epix_crypt::new_seed();
         let (ms, id, _) = computer(&key);
         let mut old = publish(&ms, id, &key, "alice.epix", 0);
-        old["v"] = serde_json::json!(4);
+        old["v"] = serde_json::json!(version);
+        old.as_object_mut().unwrap().remove("dsa_pk");
+        old.as_object_mut().unwrap().remove("dsa_sig");
         old.as_object_mut().unwrap().remove("auth_sig");
         old.as_object_mut().unwrap().sort_keys();
-        let old_payload = format!("epix-channel/bundle-auth/v2\n{old}");
+        let old_payload = format!("epix-channel/bundle-auth/v{}\n{old}", version - 2);
         old["auth_sig"] = serde_json::json!(epix_crypt::sign_keccak(&old_payload, &key).unwrap());
         let old_hash = sha2::Sha256::digest(old_payload).into();
         ms.identity_db.set_prekey_bundle_hash(id, 1, &old_hash).unwrap();
         assert_eq!(classify_own_slot(&ms, id, Some(&old)).unwrap(), OwnSlot::Missing);
         let current = publish(&ms, id, &key, "alice.epix", 0);
-        assert_eq!(current["v"], 5);
+        assert_eq!(current["v"], 6);
+        assert!(!ms.engine.verify_bundle(&old));
+        assert!(ms.engine.verify_bundle(&current));
         assert_eq!(current["pk_idx"], 2);
         assert_eq!(current["ik"], old["ik"]);
         assert_ne!(current["spk"], old["spk"]);

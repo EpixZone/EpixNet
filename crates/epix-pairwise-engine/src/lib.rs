@@ -9,8 +9,8 @@
 //!
 //! The protocol is in `docs/channel-crypto-spec.md`. No outside
 //! cryptographer has reviewed it. Elligator2 comes from the alpha release of
-//! `curve25519-elligator2`; ML-KEM from `libcrux-ml-kem`; Kemeleon is written
-//! here ([`kemeleon`]).
+//! `curve25519-elligator2`, ML-KEM from `libcrux-ml-kem` and ML-DSA from
+//! RustCrypto's `ml-dsa`. Kemeleon is written here ([`kemeleon`]).
 
 mod braid;
 pub mod bundle;
@@ -117,6 +117,15 @@ impl Engine for PairwiseEngine {
         }
     }
 
+    fn sign_bundle(
+        &self,
+        id: &IdentitySecret,
+        bundle: &mut Value,
+        auth_privatekey: &str,
+    ) -> Result<(), EngineError> {
+        bundle::sign_bundle(&id.seed, bundle, auth_privatekey).ok_or(EngineError::Malformed)
+    }
+
     fn bundle_auth_payload(&self, bundle: &Value) -> Option<String> {
         bundle::bundle_auth_payload(bundle)
     }
@@ -129,6 +138,7 @@ impl Engine for PairwiseEngine {
         let keys = bundle::bundle_keys(bundle)?;
         Some(BundleInfo {
             ik: keys.ik,
+            signing_key_hash: keys.signing_key_hash,
             pk_idx: keys.pk_idx,
             exp: keys.exp,
             inst: keys.inst,

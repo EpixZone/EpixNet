@@ -165,7 +165,7 @@ impl Route {
     }
 
     async fn confirmed(&self, state: &Arc<AppState>) -> bool {
-        let Some(own) = published_identity_snapshot(state, &self.local.name).await else {
+        let Ok(Some(own)) = published_identity_snapshot(state, &self.local.name).await else {
             return false;
         };
         if !self.local.confirmed(&own) {
@@ -174,9 +174,10 @@ impl Route {
         if self.local.name == self.peer.name {
             return self.peer.confirmed(&own);
         }
-        published_identity_snapshot(state, &self.peer.name)
-            .await
-            .is_some_and(|snapshot| self.peer.confirmed(&snapshot))
+        matches!(
+            published_identity_snapshot(state, &self.peer.name).await,
+            Ok(Some(snapshot)) if self.peer.confirmed(&snapshot)
+        )
     }
 
     fn allowed(&self, ms: &ChannelState, id: i64) -> Result<bool, String> {
@@ -268,6 +269,11 @@ async fn resolve(
         return Ok(None);
     }
     let keys = &route.peer.keys;
+    // Controls only advance an existing session. They cannot establish a
+    // new trust binding from a single file outside the full directory scan.
+    if !super::signing::matches_pin(ms, &route.peer.name, &route.peer.auth, keys, false)? {
+        return Ok(None);
+    }
     ms.identity_db
         .observe_bundle(
             &route.peer.name,

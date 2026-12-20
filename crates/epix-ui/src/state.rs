@@ -4997,7 +4997,50 @@ pub struct UserContentSigner {
 struct SignedFileWrite {
     inner_path: String,
     bytes: Vec<u8>,
-    expected: Vec<u8>,
+    expected: Option<Vec<u8>>,
+    identity_publication: bool,
+}
+
+impl SignedFileWrite {
+    /// Compare the actual contents under the manifest and tree locks. A new
+    /// user file is permitted only if the path is still absent.
+    fn check(
+        &self,
+        storage: &XiteStorage,
+        manifest_path: &str,
+        content: &Value,
+    ) -> Result<(), String> {
+        let prefix = manifest_path.strip_suffix("content.json").unwrap();
+        let relative = self.inner_path.strip_prefix(prefix)
+            .ok_or("signed write escaped its governing manifest")?;
+        let declared = |section: &str| {
+            content.get(section).and_then(|files| files.get(relative)).is_some()
+        };
+        if (!self.identity_publication && !declared("files"))
+            || ["files_optional", "files_merged", "files_shard"].into_iter().any(declared)
+        {
+            return Err("signed writes require an existing required hashed file".into());
+        }
+        // A signed folder can arrive before its device files. Rebuilding it
+        // from incomplete or stale disk contents would drop a sibling or
+        // mistake its primary slot for a vacant one.
+        if self.identity_publication {
+            for file in AppState::signed_child_required_files(manifest_path, content)? {
+                if !storage.verify(&file.inner_path, &file.sha512) {
+                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
+                }
+            }
+        }
+        let current = match storage.read(&self.inner_path) {
+            Ok(bytes) => Some(bytes),
+            Err(epix_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("Could not read file before signed write: {error}")),
+        };
+        if current != self.expected {
+            return Err("File changed since it was read. Reload and retry the update.".into());
+        }
+        Ok(())
+    }
 }
 
 impl UserContentSigner {
@@ -29971,6 +30014,48 @@ impl AppState {
             .await
     }
 
+    /// Stage and sign a single file in a linked identity's own directory.
+    /// This node-only operation can create a file, unlike page edits. The
+    /// signed folder and file commit together, even on first publication.
+    pub async fn write_identity_file_signed(
+        &self,
+        address: &str,
+        identity: &epix_user::Identity,
+        filename: &str,
+        bytes: &[u8],
+        expected: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let xid = identity.xid();
+        let directory = format!("data/users/{xid}");
+        let inner_path = format!("{directory}/{filename}");
+        if xid.contains('/') || filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
+            || !epix_content::verify::is_valid_relative_path(&inner_path)
+        {
+            return Err("identity writes require a direct user data file".into());
+        }
+        let replacement = SignedFileWrite {
+            inner_path,
+            bytes: bytes.to_vec(),
+            expected,
+            identity_publication: true,
+        };
+        let state = self.owned_state();
+        let address = address.to_string();
+        let signer = UserContentSigner::for_identity(identity);
+        tokio::spawn(async move {
+            state.sign_user_content_owned(
+                &address,
+                &format!("{directory}/content.json"),
+                Some(signer),
+                None,
+                Some(replacement),
+                &address,
+            ).await
+        })
+        .await
+        .map_err(|error| format!("Signed identity file completion failed: {error}"))?
+    }
+
     /// Replace an existing required child file and its verified signature in
     /// one staged transaction. A stale page or rejected signer changes neither
     /// the live file nor the accepted manifest.
@@ -30014,7 +30099,8 @@ impl AppState {
         let replacement = SignedFileWrite {
             inner_path: inner_path.to_string(),
             bytes: bytes.to_vec(),
-            expected: expected.to_vec(),
+            expected: Some(expected.to_vec()),
+            identity_publication: false,
         };
         tokio::spawn(async move {
             state
@@ -30172,21 +30258,7 @@ impl AppState {
             if self.content_inner_path(address, path).await != content_inner_path {
                 return Err("the governing manifest changed before the signed write".into());
             }
-            let prefix = content_inner_path.strip_suffix("content.json").unwrap();
-            let relative = path.strip_prefix(prefix)
-                .ok_or("signed write escaped its governing manifest")?;
-            if !current_content.get("files").and_then(|files| files.get(relative)).is_some()
-                || ["files_optional", "files_merged", "files_shard"].iter().any(|section| {
-                    current_content.get(section).and_then(|files| files.get(relative)).is_some()
-                })
-            {
-                return Err("signed writes require an existing required hashed file".into());
-            }
-            let current = storage.read(path)
-                .map_err(|error| format!("Could not read file before signed write: {error}"))?;
-            if current != replacement.expected {
-                return Err("File changed since it was read. Reload and retry the update.".into());
-            }
+            replacement.check(&storage, content_inner_path, &current_content)?;
             replacements.insert(path.clone(), replacement.bytes.clone());
         }
         let rules = Self::child_rules_from_authority(
@@ -30221,7 +30293,7 @@ impl AppState {
             staged: None,
         };
         let prepared = xite
-            .prepare_child_sign_with_replacements(
+            .prepare_child_sign_with_staged_files(
                 content_inner_path,
                 &key,
                 modified,
@@ -30252,16 +30324,18 @@ impl AppState {
                 .write_atomic_durable(&staged_inner, bytes)
                 .map_err(|error| error.to_string())?;
         }
-        if let Some(replacement) = &replacement {
+        if let Some((edit, expected)) = replacement.as_ref()
+            .and_then(|edit| edit.expected.as_deref().map(|bytes| (edit, bytes)))
+        {
             // Preserve the first JSON version until the existing inline diff
             // publisher consumes it. The snapshot is committed with the edit,
             // so a rejected signature cannot leave even a transient draft.
-            let old_path = format!("{}-old", replacement.inner_path);
-            if replacement.inner_path.ends_with(".json") && !storage.exists(&old_path) {
+            let old_path = format!("{}-old", edit.inner_path);
+            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
                 let staged_inner = transaction.lease.register_staged_bytes(
-                    &storage, &old_path, &replacement.expected,
+                    &storage, &old_path, expected,
                 )?;
-                stage_storage.write_atomic_durable(&staged_inner, &replacement.expected)
+                stage_storage.write_atomic_durable(&staged_inner, expected)
                     .map_err(|error| error.to_string())?;
             }
         }

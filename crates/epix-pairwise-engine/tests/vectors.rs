@@ -23,6 +23,9 @@ const PREKEY_SPK_PRIV: &str = "af4d602b38a401ee0d8eac6a2f36958cf4c09a54d7a131d02
 const PREKEY_PQ_SEED: &str = "6297c0eb534632ad30cc723fc0415bf0a25c459266b7f2ff99033dba4aa9743b\
                               aa97f5a78a8d423ce0c4996340e150e05eccf2afe1664a517302d7e78d718441";
 const INCARNATION: &str = "d1b8a51f8f862b50";
+const DSA_PK_HASH: &str = "c3d74735fce6b68b01b7e7e1ce2096c708bed1171e0bb4d6f6a2be78e991b3d3";
+const BUNDLE_HASH: &str = "8486e272e2d0c83aff9d4f01a88930762a8c1cb942f1f7aeee4eedd1d33926c2";
+const DSA_SIG_HASH: &str = "edfb17ef480cda31106915e3be6bd6cc0f8f42f5d909c715168e93811934688b";
 
 fn h(b: &[u8]) -> String {
     hex::encode(b)
@@ -65,4 +68,28 @@ fn frozen_vectors_match() {
 
     // The incarnation tag: SHA-256("epix-channel/inst/v2" | inst)[0..8].
     assert_eq!(h(&bundle::incarnation_tag(&[4u8; 16])), INCARNATION);
+}
+
+#[test]
+fn frozen_device_signature() {
+    use base64::Engine as _;
+    use epix_envelope::{Engine, IdentitySecret};
+    use epix_pairwise_engine::PairwiseEngine;
+    use sha2::{Digest, Sha256};
+
+    let engine = PairwiseEngine;
+    let id = IdentitySecret::new([2; 32]);
+    let generation = engine.new_prekey(&id, &[3; 32], 7);
+    let mut bundle = engine.build_bundle(&id, "bob.epix", &generation, 7, 2990, &[4; 16]);
+    engine.sign_bundle(&id, &mut bundle, &hex::encode([5; 32])).unwrap();
+    assert!(engine.verify_bundle(&bundle));
+    let info = engine.bundle_info(&bundle).unwrap();
+    // The deterministic ML-DSA-65 signature was also verified with OpenSSL
+    // 3.6.5 using a separate serialization of the ten signed fields.
+    let signature = base64::engine::general_purpose::STANDARD
+        .decode(bundle["dsa_sig"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(h(&info.hash), BUNDLE_HASH);
+    assert_eq!(h(&info.signing_key_hash), DSA_PK_HASH);
+    assert_eq!(h(&Sha256::digest(&signature)), DSA_SIG_HASH);
 }

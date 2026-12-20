@@ -142,9 +142,7 @@ impl Node {
             self.engine
                 .build_bundle(&self.secret, &self.xid, &secret, pk_idx, exp_week, &self.inst);
         let key = epix_crypt::new_seed();
-        bundle["auth"] = json!(epix_crypt::privatekey_to_address(&key).unwrap());
-        let payload = self.engine.bundle_auth_payload(&bundle).unwrap();
-        bundle["auth_sig"] = json!(epix_crypt::sign_keccak(&payload, &key).unwrap());
+        self.engine.sign_bundle(&self.secret, &mut bundle, &key).unwrap();
         assert!(self.engine.verify_bundle(&bundle));
         let info = self.engine.bundle_info(&bundle).unwrap();
         self.held.push((
