@@ -100,8 +100,17 @@ test("a foreign document cannot bypass origin binding with the xID message short
   f.send(B, { data: { type: "xid-identity-linked", address: "fixture-address", wrapper_nonce: "fixtureNonce" } });
   assert.equal(f.directCommands.length, 0);
   f.send(A, { data: { type: "xid-identity-linked", address: "fixture-address" } });
-  assert.equal(f.directCommands.length, 1);
-  assert.equal(f.directCommands[0].command, "identityLinkComplete");
+  assert.equal(f.directCommands.length, 0, "an ordinary xite cannot elevate an identity change");
+  const xid = fixture({src: B + "/index.html"});
+  xid.window.is_xid_xite = true;
+  xid.send(A, { data: { type: "xid-identity-linked", address: "fixture-address" } });
+  assert.equal(xid.directCommands.length, 0);
+  xid.send(B, { data: { type: "xid-identity-linked", address: "fixture-address" } });
+  assert.equal(xid.directCommands.length, 1);
+  assert.equal(xid.directCommands[0].command, "identityLinkComplete");
+  xid.window.ui_restrict = true;
+  xid.send(B, { data: { type: "xid-identity-linked", address: "fixture-address" } });
+  assert.equal(xid.directCommands.length, 1, "gateway visitors cannot select identities");
 });
 
 test("origin comparison uses the trusted initial URL after cross-origin navigation", () => {

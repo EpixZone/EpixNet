@@ -40,6 +40,7 @@ function wrapper(windowOverrides) {
   vm.runInContext(`var Wrapper = function() {}; var indexOf = [].indexOf;
     ${method("setXiteInfo")}
     ${method("actionPermissionAdd")}
+    ${method("toHtmlSafe")}
     ${method("handleMessage")}
   `, context);
   const instance = Object.create(context.Wrapper.prototype);
@@ -131,6 +132,39 @@ test("a raw permissionAdd from the page is routed to the prompt, never forwarded
   assert.equal(commands.length, 0);
   prompts[0].accept();
   assert.deepEqual(commands, [{ command: "permissionAdd", params: "ADMIN" }]);
+});
+
+test("private messages need fresh consent even if a legacy channel grant is present", () => {
+  const { instance, prompts, commands, replies, forwarded } = wrapper({ is_homepage: false });
+  instance.setXiteInfo(fullInfo(["CHANNELS", "Channels:mail"]));
+  const params = "PRIVATE_CHANNELS";
+  const request = id => instance.handleMessage({ cmd: "wrapperPermissionAdd", params: [params], id });
+  request(5);
+  assert.deepEqual(commands, [{ command: "permissionDetails", params }]);
+  assert.match(prompts[0].message, /PRIVATE_CHANNELS/);
+  prompts[0].dismiss();
+  assert.equal(replies[0].result.error, "cancelled");
+  request(6);
+  prompts[1].accept();
+  assert.deepEqual(commands.map(c => c.command), ["permissionDetails", "permissionDetails", "permissionAdd"]);
+  assert.deepEqual(commands[2], { command: "permissionAdd", params });
+  assert.equal(replies[1].result, "ok");
+  assert.equal(forwarded.length, 0);
+});
+
+test("unavailable channels do not produce a dead-end permission dialog", () => {
+  const { instance, prompts, replies } = wrapper({ is_homepage: false });
+  instance.setXiteInfo(fullInfo([]));
+  instance.ws.cmd = (command, params, callback) => {
+    assert.equal(command, "permissionDetails");
+    callback(params === "PRIVATE_CHANNELS" ? {error: "Private channels are disabled"} : "");
+  };
+  for (const permission of ["PRIVATE_CHANNELS", "Channels:mail"]) {
+    instance.handleMessage({cmd: "permissionAdd", params: [permission], id: 3});
+  }
+  assert.equal(prompts.length, 0);
+  assert.match(replies[0].result.error, /disabled/);
+  assert.match(replies[1].result.error, /unavailable/);
 });
 
 test("a page cannot answer the node's dialogs or claim an elevated id", () => {

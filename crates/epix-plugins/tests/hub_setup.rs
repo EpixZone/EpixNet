@@ -167,8 +167,7 @@ async fn setup_end_to_end(
     let info = info_cmd.handle(&mail, &json!([{ "xid": "alice.epix" }])).await.unwrap();
     assert_eq!(info["identity"]["xid"], "alice.epix");
 
-    // Only Epix Mail has a channel: another xite is refused, whatever channel
-    // grant an older node stored for it. ADMIN opens the commands.
+    // A Xite without a channel cannot use an old grant to read Mail.
     state
         .add_xite("epix1talk", XiteEntry {
             storage: XiteStorage::new(home.path().join("data/epix1talk")),

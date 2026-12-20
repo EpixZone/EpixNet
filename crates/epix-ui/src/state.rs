@@ -12,6 +12,7 @@ mod user_content_sync;
 pub use tracker_contribution::TrackerContribution;
 mod xite_removal_progress;
 mod xite_removal_transaction;
+mod private_channels;
 mod sidebar_mutations;
 mod sidebar_details;
 mod sidebar_peers;
@@ -161,11 +162,15 @@ pub struct ResolvedHost {
 pub const DASHBOARD_XITE_ADDRESS: &str = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
 
 /// The Epix chain's xID xite: where identities are linked on chain, and (as
-/// the channel hub) where key bundles and the envelope pool live. EpixNet's
+/// the channel hub) where identities publish their key bundles. EpixNet's
 /// `xid_xite`.
 pub const XID_XITE_ADDRESS: &str = "epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c";
 
-/// Epix Mail, the built-in channel client (`epix_plugins::channel::EPIX_MAIL_XITE`).
+/// A fresh permission under the xite's registered address. Old CHANNELS and
+/// `Channels:<app>` grants never confer this authority.
+pub const PRIVATE_CHANNELS: &str = "PRIVATE_CHANNELS";
+
+/// Epix Mail, an optional channel client (`epix_plugins::channel::EPIX_MAIL_XITE`).
 pub const EPIX_MAIL_XITE_ADDRESS: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
 /// Extra peer discovery beyond the trackers - the runtime installs a DHT
@@ -3828,8 +3833,8 @@ impl Default for CloneStatus {
 
 impl ManagedXite {
     fn permission_scope(&self, address: &str, permission: &str) -> Option<String> {
-        if permission == "LOCAL_PROFILE" {
-            self.local_profile_address.clone()
+        if matches!(permission, "LOCAL_PROFILE" | PRIVATE_CHANNELS) {
+            self.registered_address.clone()
         } else {
             Some(canonical_address(self.content.as_ref(), address))
         }
@@ -3841,8 +3846,8 @@ struct ManagedXite {
     storage: XiteStorage,
     content: Option<Value>,
     /// Captured from the registered address, or a verified alias registration.
-    /// Editable root drafts never change the native local-profile key scope.
-    local_profile_address: Option<String>,
+    /// Editable root drafts never change local profile or private channel scope.
+    registered_address: Option<String>,
     /// Stable only for this served membership. Removing and re-adding the
     /// same address creates a new value, invalidating capabilities such as a
     /// pending bigfile upload nonce.
@@ -4413,6 +4418,7 @@ pub struct AppState {
     /// [`Self::subscribe_pool_deltas`] and filters by address. Decoupled so the
     /// pool machinery has no knowledge of its consumers.
     pub(crate) pool_events: tokio::sync::broadcast::Sender<crate::pool::PoolDelta>,
+    pub(crate) private_channel_changes: tokio::sync::watch::Sender<()>,
     /// Per-shard sweep backoff, keyed by "address\0inner_path": how many
     /// consecutive sweeps found nothing new there, and the earliest time to ask
     /// again. Most shard paths are permanently empty (a pool fans out over 16
@@ -5044,6 +5050,9 @@ pub(crate) mod xid_test {
 pub struct UiEvent {
     pub channel: Option<String>,
     pub target: Option<String>,
+    /// Private events require an exact Xite match. Merger and all-site
+    /// subscriptions cannot extend their audience.
+    pub(crate) target_only: bool,
     pub payload: String,
     /// Connection id that must NOT receive this event: the one whose own
     /// command produced it. EpixNet's actionFileWrite notifies `ws != self` -
@@ -6214,6 +6223,7 @@ impl AppState {
             pool_shard_locks: std::sync::Mutex::new(HashMap::new()),
             pool_sweep_backoff: std::sync::Mutex::new(HashMap::new()),
             pool_events: tokio::sync::broadcast::channel(1024).0,
+            private_channel_changes: tokio::sync::watch::channel(()).0,
             pool_admission: RwLock::new(None),
             capabilities: std::sync::RwLock::new(HashMap::new()),
             evx_grant_summary_source: std::sync::RwLock::new(None),
@@ -6411,10 +6421,15 @@ impl AppState {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(empty_filters);
         let grants_path = dir.join("permissions.json");
-        let grants = std::fs::read(&grants_path)
+        let mut grants: HashMap<String, Vec<String>> = std::fs::read(&grants_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        // Never advertise the old blanket grants to a wrapper or save them
+        // again the next time the user changes a permission.
+        for permissions in grants.values_mut() {
+            permissions.retain(|p| p != "CHANNELS" && !p.starts_with("Channels:"));
+        }
         let chart = crate::chart::ChartDb::file(dir.join("chart.db"))
             .or_else(crate::chart::ChartDb::memory)
             .expect("chart db");
@@ -7448,6 +7463,9 @@ impl AppState {
         if matches!(key, "mesh" | "offline") {
             self.native_mesh_policy_changed().await;
         }
+        if matches!(key, "channel_enabled" | "plugins_disabled" | "plugins_enabled") {
+            self.private_channel_changes.send_replace(());
+        }
         if matches!(key, "plugins_disabled" | "plugins_enabled") {
             self.plugin_changes.send_replace(());
         }
@@ -7764,9 +7782,6 @@ impl AppState {
                 settings.own = true;
             }
         }
-        if let Some(granted) = self.grants.read().await.get(&canonical) {
-            settings.permissions = granted.clone();
-        }
         if let Some(content) = &entry.content {
             settings.apply_content_stats(&content_stats(content));
             // The node adds a xite after cloning+verifying it, so having content
@@ -7806,21 +7821,13 @@ impl AppState {
         } else {
             None
         };
-        let local_profile_address = if epix_crypt::is_valid_address(&address) {
+        let registered_address = if epix_crypt::is_valid_address(&address) {
             Some(address.clone())
         } else if verified_index.is_some() && epix_crypt::is_valid_address(&canonical) {
             Some(canonical.clone())
         } else {
             None
         };
-        settings.permissions.retain(|permission| permission != "LOCAL_PROFILE");
-        if let Some(scope) = &local_profile_address {
-            if self.grants.read().await.get(scope)
-                .is_some_and(|grants| grants.iter().any(|grant| grant == "LOCAL_PROFILE"))
-            {
-                settings.permissions.push("LOCAL_PROFILE".into());
-            }
-        }
         let accepted_db_snapshot = match verified_index.as_ref() {
             Some(index) => Self::db_snapshot_from_authority(
                 &canonical,
@@ -7894,6 +7901,10 @@ impl AppState {
         // children may not be on disk yet).
         settings.size_optional = settings.size_optional.max(optional_declared);
         {
+            // Read scoped grants immediately before registration under the same
+            // lock used by grant/revoke, including when an alias is added.
+            let _metadata = self.metadata_persistence_lock.lock().await;
+            settings.permissions = self.registration_permissions(&canonical, registered_address.as_deref()).await;
             let mut xites = self.xites.write().await;
             // A wrapper rendered while this xite was still being added embedded
             // reserved keys (`wrapper_keys`): the page holding them is the one
@@ -7911,7 +7922,7 @@ impl AppState {
             ManagedXite {
                 storage: entry.storage,
                 content: entry.content,
-                local_profile_address,
+                registered_address,
                 membership_generation: self.next_db_generation(),
                 settings,
                 display: None,
@@ -7974,6 +7985,7 @@ impl AppState {
         } else {
             drop(_activation);
         }
+        self.private_channel_changes.send_replace(());
         // The wrapper and its WebSocket can arrive before on-demand discovery
         // registers this placeholder. Rearm without waiting for metadata.
         if self.has_bound_conn(&address) && self.has_on_demand().await {
@@ -9237,7 +9249,10 @@ impl AppState {
         let Some(x) = xites.get_mut(canonical) else { return;
         };
         x.settings.own = saved.own;
-        x.settings.serving = saved.serving;
+        if x.settings.serving != saved.serving {
+            x.settings.serving = saved.serving;
+            self.private_channel_changes.send_replace(());
+        }
         x.settings.size_limit = saved.size_limit;
         x.settings.pool_retention_weeks = saved.pool_retention_weeks;
         x.settings.autodownloadoptional = saved.autodownloadoptional && saved.download_optional;
@@ -16921,6 +16936,7 @@ impl AppState {
             json!({ "cmd": "notification", "params": ["ask", body], "id": id }).to_string();
         self.send_event(UiEvent {
             channel: None,
+            target_only: false,
             target: asker.is_none().then(|| address.to_string()),
             payload,
             exclude: None,
@@ -18835,14 +18851,63 @@ impl AppState {
 
     // --- MergerSite ----------------------------------------------------------
 
+    async fn registration_permissions(&self, canonical: &str, registered: Option<&str>) -> Vec<String> {
+        let grants = self.grants.read().await;
+        let mut permissions = grants.get(canonical).cloned().unwrap_or_default();
+        if registered != Some(canonical) {
+            // A draft can name a different address. Never borrow its grants
+            // for the native profile or the private message index.
+            let scoped = |p: &String| matches!(p.as_str(), "LOCAL_PROFILE" | PRIVATE_CHANNELS);
+            permissions.retain(|p| !scoped(p));
+            if let Some(saved) = registered.and_then(|key| grants.get(key)) {
+                permissions.extend(saved.iter().filter(|p| scoped(p)).cloned());
+            }
+        }
+        permissions
+    }
+
+    /// Refresh every verified alias of a channel so a second wrapper cannot
+    /// keep answering "already granted" after a revocation.
+    pub(crate) async fn push_permission_info(&self, address: &str, permission: &str) {
+        self.push_xite_info(address).await;
+        if permission != PRIVATE_CHANNELS {
+            return;
+        }
+        let aliases: Vec<_> = {
+            let xites = self.xites.read().await;
+            let Some(owner) = xites.get(address).and_then(|x| x.registered_address.as_ref()) else {
+                return;
+            };
+            xites.iter()
+                .filter(|(key, x)| key.as_str() != address && x.registered_address.as_ref() == Some(owner))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        for alias in aliases {
+            self.push_xite_info(&alias).await;
+        }
+    }
+
     /// Grant a permission to a xite (e.g. `ADMIN`, `Merger:EpixPost`). Idempotent.
     /// The grant is keyed by the signed content address (so every alias of the
     /// same xite shares it) and persisted so it survives restarts.
     pub async fn add_permission(&self, address: &str, permission: &str) {
+        let _ = self.grant_permission(address, permission).await;
+    }
+
+    /// Check the held channel under the same lock as the grant. A paused,
+    /// removed or redirected xite cannot claim an earlier prompt.
+    pub(crate) async fn grant_permission(&self, address: &str, permission: &str) -> Result<(), String> {
         let _metadata = self.metadata_persistence_lock.lock().await;
         let mut xites = self.xites.write().await;
-        let Some(target) = self.resolve_xite(&xites, address) else { return };
-        let Some(canonical) = target.permission_scope(address, permission) else { return };
+        let canonical = if permission == PRIVATE_CHANNELS {
+            self.private_channel_scope(&xites, address)
+                .ok_or("This xite has no active private channel")?.to_owned()
+        } else {
+            self.resolve_xite(&xites, address)
+                .and_then(|target| target.permission_scope(address, permission))
+                .ok_or("No registered xite for this permission")?
+        };
         if permission.starts_with("Merger:") {
             self.bump_db_source_epoch(&canonical);
         }
@@ -18863,12 +18928,17 @@ impl AppState {
             }
         }
         self.save_grants().await;
+        drop(_metadata);
+        if matches!(permission, PRIVATE_CHANNELS | "ADMIN") {
+            self.private_channel_changes.send_replace(());
+        }
         if permission == "LOCAL_PROFILE" && !self.nearby_profile_candidates(address).await.is_empty() {
             self.request_xite_update(address).await;
         }
         if permission.starts_with("Merger:") {
             self.rebuild_merger_dbs().await;
         }
+        Ok(())
     }
 
     /// Revoke a permission from a xite (and every alias of the same xite).
@@ -18912,6 +18982,10 @@ impl AppState {
             entry.retain(|p| p != permission);
         }
         self.save_grants().await;
+        drop(_metadata);
+        if matches!(permission, PRIVATE_CHANNELS | "ADMIN") {
+            self.private_channel_changes.send_replace(());
+        }
         if merger_permission {
             self.rebuild_merger_dbs().await;
         }
@@ -19789,6 +19863,7 @@ impl AppState {
         self.send_event(UiEvent {
             channel: channel.map(str::to_string),
             target,
+            target_only: cmd == "channelEvent",
             payload,
             exclude,
             only,
@@ -20964,6 +21039,7 @@ impl AppState {
             let audience = self.asker_audience(conn);
             self.send_event(UiEvent {
                 channel: None,
+                target_only: false,
                 target: None,
                 payload: payload.clone(),
                 exclude: None,
@@ -20988,6 +21064,7 @@ impl AppState {
         if has_conn {
             let _ = self.events.send(UiEvent {
                 channel: None,
+                target_only: false,
                 target,
                 payload: payload.clone(),
                 exclude: None,
@@ -21115,6 +21192,7 @@ impl AppState {
         for payload in routes.open(conn_id, page, tokio::time::Instant::now()) {
             let _ = self.events.send(UiEvent {
                 channel: None,
+                target_only: false,
                 target: None,
                 payload,
                 exclude: None,
@@ -21210,6 +21288,7 @@ impl AppState {
     pub fn deliver_payload_to(&self, conn_id: u64, payload: String) {
         self.send_event(UiEvent {
             channel: None,
+            target_only: false,
             target: None,
             payload,
             exclude: None,

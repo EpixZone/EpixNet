@@ -182,7 +182,7 @@ impl AppState {
             (
                 entry.storage.clone(),
                 entry
-                    .local_profile_address
+                    .registered_address
                     .clone()
                     .ok_or("No registered local profile scope")?,
                 entry.content.clone(),
@@ -216,7 +216,7 @@ impl AppState {
             (
                 entry.storage.clone(),
                 entry
-                    .local_profile_address
+                    .registered_address
                     .clone()
                     .ok_or("No registered local profile scope")?,
                 entry.content.clone(),
@@ -297,7 +297,7 @@ impl AppState {
             (
                 entry.storage.clone(),
                 entry
-                    .local_profile_address
+                    .registered_address
                     .clone()
                     .ok_or("No registered local profile scope")?,
                 entry.content.clone(),

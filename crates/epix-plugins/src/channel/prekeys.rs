@@ -18,6 +18,7 @@ use epix_envelope::IdentitySecret;
 use epix_ui::state::AppState;
 use serde_json::Value;
 use sha2::Digest as _;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -186,15 +187,15 @@ pub(crate) fn deletion_state(exp_week: i64, week: i64) -> Deletion {
     }
 }
 
-/// What a catch-up came to: the last look at the pool before a deletion.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CatchUp {
-    /// Some peer answered the request for the pool's weeks.
-    pub answered: bool,
-    /// The local copy of the pool was scanned to the end without an error.
-    pub scanned: bool,
+/// The last look at every active pool before deleting a shared generation.
+#[derive(Debug, Clone, Copy)]
+struct CatchUp {
+    /// At least one peer answered for each pool.
+    answered: bool,
+    /// Every local pool was scanned to the end without an error.
+    scanned: bool,
     /// The catch-up has been tried for [`GIVE_UP_AFTER`] of running time.
-    pub gave_up: bool,
+    gave_up: bool,
 }
 
 /// Whether a record of the weeks a generation covers is in `records` with
@@ -220,13 +221,38 @@ fn has_unsettled_record(
     Ok(false)
 }
 
-/// Delete every generation of an identity that the rule lets go, given the
-/// local copy of the pool and what the catch-up came to. The newest
-/// generation always stays. Returns the `pk_idx` of each one deleted.
-pub(crate) fn delete_due(
+/// Each pool owns its processing marks. Remember only the generations that
+/// still need work so one pool's scan can be dropped before reading the next.
+fn collect_unsettled(
     ms: &ChannelState,
     identity_id: i64,
     records: &[ScannedRecord],
+    week: i64,
+    unsettled: &mut HashSet<(i64, u32)>,
+) -> Result<(), String> {
+    let held = ms
+        .identity_db
+        .prekeys(identity_id)
+        .map_err(|e| e.to_string())?;
+    for row in held.iter().rev().skip(1) {
+        let key = (identity_id, row.pk_idx);
+        if deletion_state(row.exp_week, week) == Deletion::WhenSettled
+            && !unsettled.contains(&key)
+            && has_unsettled_record(ms, identity_id, row, records)?
+        {
+            unsettled.insert(key);
+        }
+    }
+    Ok(())
+}
+
+/// Delete every generation of an identity that the rule lets go after all
+/// pools were checked. The newest generation always stays. Returns the
+/// `pk_idx` of each one deleted.
+fn delete_after_catch_up(
+    ms: &ChannelState,
+    identity_id: i64,
+    unsettled: &HashSet<(i64, u32)>,
     catch_up: CatchUp,
     now_ms: i64,
 ) -> Result<Vec<u32>, String> {
@@ -249,7 +275,7 @@ pub(crate) fn delete_due(
                         .identity_db
                         .has_claimed_openers(identity_id, row.pk_idx)
                         .map_err(db_err)?
-                    && !has_unsettled_record(ms, identity_id, row, records)?
+                    && !unsettled.contains(&(identity_id, row.pk_idx))
             }
         };
         if goes {
@@ -310,10 +336,19 @@ fn pause_after_pass(worker: &Worker) -> Duration {
 /// Rotate and delete prekey generations for as long as the node runs.
 pub(crate) async fn run_prekey_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
     let mut worker = Worker::default();
-    tokio::time::sleep(FIRST_PASS_DELAY).await;
+    let mut pause = FIRST_PASS_DELAY;
     loop {
-        let mut pause = PASS_INTERVAL;
-        if state.config_bool("channel_enabled", true).await
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            _ = super::wait_for_channel_change(&state, true) => {
+                // Offline time cannot count toward giving up on an unanswered
+                // pool. Refresh again before rotating after a suspension.
+                worker = Worker::default();
+                super::wait_for_channel_change(&state, false).await;
+            }
+        }
+        pause = REFRESH_WAIT;
+        if super::channels_enabled(&state).await
             && ms
                 .directory_ready
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -321,12 +356,10 @@ pub(crate) async fn run_prekey_worker(state: Arc<AppState>, ms: Arc<ChannelState
             pass(&state, &ms, &mut worker).await;
             pause = pause_after_pass(&worker);
         }
-        tokio::time::sleep(pause).await;
     }
 }
 
-async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker) {
-    let now = now_ms();
+async fn prune_channel_sessions(state: &Arc<AppState>, ms: &Arc<ChannelState>) {
     match super::prune_sessions(ms).await {
         Ok(0) => {}
         Ok(removed) => {
@@ -345,6 +378,72 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
                 )
                 .await;
         }
+    }
+}
+
+/// A peer must answer for each active pool and each local scan must
+/// finish. With no active pool, there is no history to fetch or scan.
+async fn catch_up_pools(
+    state: &Arc<AppState>,
+    identities: &[(i64, epix_user::Identity)],
+    week: i64,
+    since: Instant,
+) -> Option<(CatchUp, HashSet<(i64, u32)>)> {
+    let mut unsettled = HashSet::new();
+    let mut answered = true;
+    let mut scanned = true;
+    let channels = super::active_channels(state).await;
+    for channel in &channels {
+        if !super::channel_active(state, channel).await {
+            return None;
+        }
+        answered &= state.backfill_pool_shards(&channel.xite, 0).await;
+        if !super::channel_active(state, channel).await {
+            return None;
+        }
+        let mut records = Vec::new();
+        let scan = index_pool(state, channel, Some(&mut records))
+            .await
+            .and_then(|_| {
+                identities.iter().try_for_each(|(identity_id, _)| {
+                    collect_unsettled(channel, *identity_id, &records, week, &mut unsettled)
+                })
+            });
+        if let Err(error) = scan {
+            scanned = false;
+            state
+                .log(
+                    "WARNING",
+                    format!("channels: the scan before deleting old channel keys failed: {error}"),
+                )
+                .await;
+        }
+    }
+    // A grant can arrive during a network fetch. Include its pool on the
+    // next pass before dropping keys that might still open its records.
+    if !super::channels_enabled(state).await
+        || super::active_channels(state)
+            .await
+            .iter()
+            .any(|active| !channels.iter().any(|scanned| Arc::ptr_eq(scanned, active)))
+    {
+        return None;
+    }
+    let catch_up = CatchUp {
+        answered,
+        scanned,
+        gave_up: since.elapsed() >= GIVE_UP_AFTER,
+    };
+    Some((catch_up, unsettled))
+}
+
+async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker) {
+    let now = now_ms();
+    for channel in super::active_channels(state).await {
+        prune_channel_sessions(state, &channel).await;
+    }
+    if !super::channels_enabled(state).await {
+        return;
     }
     let mut identities = Vec::new();
     for identity in state.identities().await {
@@ -382,6 +481,9 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
             let seed = state
                 .derive_consumer_seed("channel", &identity.auth_address)
                 .await;
+            if !super::channels_enabled(state).await {
+                return;
+            }
             match add_generation(ms, *identity_id, &IdentitySecret::new(seed), 0, now) {
                 Ok(pk_idx) => {
                     state
@@ -421,29 +523,11 @@ async fn pass(state: &Arc<AppState>, ms: &Arc<ChannelState>, worker: &mut Worker
         return;
     }
     let since = *worker.catching_up_since.get_or_insert_with(Instant::now);
-    // The last look: ask peers for every week the pool keeps, then scan the
-    // local copy to the end.
-    let answered = state.backfill_pool_shards(&ms.xite, 0).await;
-    let mut records = Vec::new();
-    let scanned = match index_pool(state, ms, Some(&mut records)).await {
-        Ok(_) => true,
-        Err(error) => {
-            state
-                .log(
-                    "WARNING",
-                    format!("channels: the scan before deleting old channel keys failed: {error}"),
-                )
-                .await;
-            false
-        }
-    };
-    let catch_up = CatchUp {
-        answered,
-        scanned,
-        gave_up: since.elapsed() >= GIVE_UP_AFTER,
+    let Some((catch_up, unsettled)) = catch_up_pools(state, &identities, week, since).await else {
+        return;
     };
     for (identity_id, identity) in &identities {
-        match delete_due(ms, *identity_id, &records, catch_up, now) {
+        match delete_after_catch_up(ms, *identity_id, &unsettled, catch_up, now) {
             Ok(deleted) if !deleted.is_empty() => {
                 state
                     .log(
@@ -520,6 +604,18 @@ mod tests {
         scanned: true,
         gave_up: false,
     };
+
+    fn delete_due(
+        ms: &ChannelState,
+        identity_id: i64,
+        records: &[ScannedRecord],
+        catch_up: CatchUp,
+        now: i64,
+    ) -> Result<Vec<u32>, String> {
+        let mut unsettled = HashSet::new();
+        collect_unsettled(ms, identity_id, records, week_of_ms(now), &mut unsettled)?;
+        delete_after_catch_up(ms, identity_id, &unsettled, catch_up, now)
+    }
 
     /// A rotation that is due waits for one refresh of the directory, not
     /// for the next hourly pass: a node that only ever runs for a short
@@ -648,6 +744,81 @@ mod tests {
         // Ruled out for this identity: it no longer blocks.
         ms.db.mark_no_first_contact(&inside.id, id).unwrap();
         assert_eq!(delete_due(&ms, id, &records, ALL_DONE, now).unwrap(), [1]);
+    }
+
+    #[tokio::test]
+    async fn re_enabling_channels_wakes_a_suspended_prekey_worker() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("prekey-toggle", home.path());
+        let ms = Arc::new(ChannelState::for_test(
+            Arc::new(ChannelDb::memory().unwrap()),
+            Arc::new(PairwiseEngine),
+            XITE.into(),
+        ));
+        ms.directory_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        let auth = state.test_support_link_identity("prekeytoggle").await;
+        state
+            .config_set("channel_enabled", Value::Bool(false))
+            .await;
+        let worker = run_prekey_worker(state.clone(), ms.clone());
+        tokio::pin!(worker);
+        // Poll once while paused to subscribe before enabling channels.
+        tokio::select! {
+            biased;
+            _ = &mut worker => panic!("prekey worker stopped"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(ms.identity_db.identity_by_auth(&auth).unwrap().is_none());
+        state.config_set("channel_enabled", Value::Bool(true)).await;
+        tokio::select! {
+            _ = &mut worker => panic!("prekey worker stopped"),
+            _ = async {
+                while ms.identity_db.identity_by_auth(&auth).unwrap().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("prekey worker did not wake"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_held_channel_needs_no_history_fetch_before_cleanup() {
+        let state = AppState::new("channel-less");
+        let (catch_up, unsettled) = catch_up_pools(&state, &[], week_of_ms(NOW), Instant::now())
+            .await
+            .unwrap();
+        assert!(catch_up.answered && catch_up.scanned);
+        assert!(unsettled.is_empty());
+    }
+
+    #[test]
+    fn a_shared_generation_waits_for_processing_in_each_channels_own_database() {
+        let (first, id, week) = two_generations();
+        let second = ChannelState::new(
+            Arc::new(ChannelDb::memory().unwrap()),
+            first.identity_db.clone(),
+            first.engine.clone(),
+            first.directory.clone(),
+            epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap(),
+        );
+        second
+            .db
+            .mirror_identity(id, "alice.epix", "epix1alice", true)
+            .unwrap();
+        let now = NOW + 18 * WEEK_MS;
+        let records = [record("c2lnbi1pbnNpZGU=", week + 3)];
+        let run_pass = || {
+            let mut unsettled = HashSet::new();
+            for channel in [&first, &second] {
+                collect_unsettled(channel, id, &records, week_of_ms(now), &mut unsettled).unwrap();
+            }
+            delete_after_catch_up(&first, id, &unsettled, ALL_DONE, now).unwrap()
+        };
+        first.db.mark_no_first_contact(&records[0].id, id).unwrap();
+        assert!(run_pass().is_empty());
+        second.db.mark_no_first_contact(&records[0].id, id).unwrap();
+        assert_eq!(run_pass(), [1]);
     }
 
     #[test]

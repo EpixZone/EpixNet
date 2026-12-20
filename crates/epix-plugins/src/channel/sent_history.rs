@@ -1,4 +1,4 @@
-//! Re-seal locally authored Mail for another verified device of the same xID.
+//! Re-seal locally authored messages for another verified device of the same xID.
 //! A later link or a temporarily missing bundle is discovered on the next pass.
 use super::{
     channel_rln_send_context, channel_staging_guard, classify_published_name, identity_ctx_for,
@@ -25,7 +25,7 @@ pub(super) async fn run(state: Arc<AppState>, ms: Arc<ChannelState>) {
 }
 
 pub(crate) async fn reconcile_sent_history(state: &Arc<AppState>, ms: &Arc<ChannelState>) {
-    if !state.config_bool("channel_enabled", true).await {
+    if !super::channel_active(state, ms).await {
         return;
     }
     for identity in state.identities().await {
@@ -147,9 +147,12 @@ async fn sync_sibling(
         &mut revoked,
     )
     .await?;
-    ms.db
-        .remember_revoked_devices(&revoked, now_ms())
-        .map_err(|e| e.to_string())?;
+    if !revoked.is_empty() {
+        ms.db
+            .remember_revoked_devices(&revoked, now_ms())
+            .map_err(|e| e.to_string())?;
+        super::registry::share_revocations(state, &revoked)?;
+    }
     if published.verified_siblings(sender).is_empty() {
         return Ok(());
     }
@@ -173,11 +176,11 @@ async fn sync_sibling(
         .pool_rules_for(&ms.xite)
         .await
         .into_iter()
-        .next()
+        .find(|rule| rule.is_class_2() && rule.is_bound() && rule.channel == ms.xite)
         .ok_or("missing channel pool")?;
     let rln = channel_rln_send_context(state, ms, &rule, &sender.auth).await?;
     for row in page {
-        if !state.config_bool("channel_enabled", true).await {
+        if !super::channel_active(state, ms).await {
             return Ok(());
         }
         let msg_id = row.msg_id;
@@ -185,7 +188,7 @@ async fn sync_sibling(
             stage_history_row(state, ms, sender, sibling, &rule, rln.clone(), row).await
         {
             // One unsuccessful seal per sibling per sweep bounds PoW and RLN
-            // work during an outage. A later sweep can still stage smaller mail.
+            // work during an outage. A later sweep can still stage smaller messages.
             ms.db
                 .defer_sent_history(sender.identity_id, &sender.xid, &peer_ik, msg_id)
                 .map_err(|e| e.to_string())?;

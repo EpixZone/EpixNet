@@ -1,8 +1,10 @@
-# Private channels (mail) over an anonymous pool
+# Private channels for Xites
 
-How private messaging works in an EpixNet node: what is stored where, who may
-use it, and what an observer can and cannot learn. Mail is the surface that
-exists today.
+Private Channels is enabled by default. The node prepares each linked
+identity in the xID directory even when no messaging client is installed.
+Epix Mail is optional. The node never installs it to start channels or adds
+it back after removal. Upgrades leave existing installations and inboxes in
+place.
 
 The design and its reasons are in
 [`channel-per-xite-pools.md`](channel-per-xite-pools.md). The cryptography is in
@@ -25,11 +27,11 @@ outside cryptographer has reviewed it yet.
 - **Engine**: the cryptography that seals and opens records
   (`epix-pairwise-engine`, behind the `epix_envelope::Engine` trait).
 
-## Two xites, two roles
+## The directory and channel Xites
 
 | | the directory | a channel xite |
 |---|---|---|
-| which xite | the xID xite, `epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c` | Epix Mail, `epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa` |
+| which xite | the xID xite, `epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c` | Any eligible Xite, for example Epix Mail at `epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa` |
 | holds | key bundles, under `data/users/<name>.epix/` | the pool, under `pool/w<week>/<xx>.json` |
 | private file on the node | `private/channels/identity.db` | `private/channels/<channel address>.db` |
 
@@ -38,9 +40,9 @@ exactly one channel: the channel address is part of what the record's
 signature and proof of work cover, and of the handshake inside it, so a record
 copied into another pool is refused there.
 
-In this release a node reads one channel: Epix Mail's. The file names, the
-record format and the handshake already carry the channel address, so more
-channels need no change to stored data.
+Each eligible Xite has its own pool. A node can hold several, including
+Xites with identical conversation IDs. Their messages, sessions, search
+results, retry queues, read state and notifications stay separate.
 
 ## Identities
 
@@ -100,17 +102,49 @@ instead.
 
 ## Who may use channels
 
-- A page of Epix Mail, by address, with no prompt.
-- A page of a xite the user gave `ADMIN` (the dashboard).
-- The operator's own session (`admin.sock`).
-- No other xite in this release. A `CHANNELS` or `Channels:<app>` grant that
-  an earlier release stored gives nothing, and neither can be granted any
-  more. `channelSubscribe` is removed.
-- On a public gateway every page is refused, Mail included.
+A Xite author declares an `epix-pool-2` pool in the signed root, as in
+[the example below](#what-the-two-xites-declare). The root address must match
+the registered Xite. The node replicates eligible public pool data while the
+Xite is held and serving. Reading messages and sending as the user require
+separate consent. A copy of Mail at a different address follows this same
+rule.
 
-`channelEvent` messages go to Mail's pages, when the identity Mail acts as is
-the one the event names. A page may still pass `app: "mail"` to a command (the
-Mail page of v0.7.0 does); the node ignores it.
+After a user action, request `PRIVATE_CHANNELS` through the wrapper. For
+example, in a client whose `cmd` method returns a promise for the response.
+
+```js
+const result = await client.cmd("wrapperPermissionAdd", ["PRIVATE_CHANNELS"])
+if (result === "ok") {
+  const session = await client.cmd("channelSessionInfo", [])
+  if (session.identity && session.channel_state === "ready") {
+    const inbox = await client.cmd("channelThreads", [{ folder: "all" }])
+  }
+}
+```
+
+- Call `channelSend` with `[[recipient], subject, body]`. To reply, pass a
+  fourth argument containing the conversation ID. Use `channelConversation`
+  with `[{conv_id}]` to read it. The node selects the channel from the page's
+  verified Xite and uses the identity selected for that Xite. With anonymous
+  browsing, reads are empty and sends require an identity.
+- Only the selected identity is visible to an ordinary page. A channel grant
+  gives no authority to manage other identities or change retention.
+  `channelEvent` carries the owning address in `channel`. Message and setup
+  events go to the owner's pages using the corresponding identity.
+- The canonical Epix Mail client has access to its own channel without a
+  prompt and retains its account switcher. `ADMIN` and operator sessions may
+  specify `{channel: address}` in command options to select an authorized
+  channel. Unqualified administrative calls retain the legacy Mail default.
+  The legacy `app` field does not select a channel.
+- The old `CHANNELS` and `Channels:<app>` grants remain inert. Pages on a
+  public gateway cannot use the channel API or see its private feed or badges.
+
+Use the Xite sidebar to revoke permission. Revoking access, pausing the Xite,
+or removing it stops private indexing, retries, events and dashboard entries
+for that channel. The node keeps the private history and queued records.
+Removing a third-party Xite also clears its grant. Once the Xite is serving
+and permitted again, the node scans retained records and resumes delivery.
+Messages that no peer retained or whose opening keys expired can be lost.
 
 ## Layers
 
@@ -280,8 +314,9 @@ acknowledgement only confirms delivery to a pool peer.
   Outbox badge. `device_sync` counts separate records for linked devices.
   The legacy `queued` and `outbox_pending` totals include all records,
   including sync copies and automatic key updates. `failed` and
-  `waiting_bundle` count messages and can overlap. `parked` is always 0.
-- The node pushes `channelEvent {type: "outbox"}` to Mail's pages when one of
+  `waiting_bundle` count messages and can overlap. In an inactive Mail
+  view, `parked` counts queued records awaiting reactivation.
+- The node pushes `channelEvent {type: "outbox"}` to the owning Xite when one of
   these states changed without a call from the page.
 - A wait has no time limit. A name that never publishes usable keys again
   keeps the message waiting until the user stops the wait.
@@ -302,8 +337,8 @@ A node carries a pool only when its rule is at or above the node's floors:
 `pow_bits` of 16 or more, record sizes from 20480, 40960 and 131072 only, and
 at most 256 MiB of shards a week (`fanout` times `max_shard_bytes`). A pool
 below them is not asked for, accepted, served or read, and the node logs a
-warning. `channelSessionInfo.channel_state` is then `below_floor`, with the
-reason. The floors also apply to the old record class.
+warning. The identity settings show the reason for a refused pool on a
+previously authorized Xite. The floors also apply to the old record class.
 
 ## How a node finds its mail
 
@@ -354,7 +389,7 @@ at least the weeks its rate-limit check still needs.
   in the gap, and cannot open a conversation whose first message it never saw.
 
 `channelSetRetention([choice])` with `forever`, `10y`, `5y`, `1y`, `6m`, `3m`
-or `1m` sets it, from Mail's page or an admin session. `channelSessionInfo`
+or `1m` sets it, from Mail's page for its own pool or an admin session for the selected channel. `channelSessionInfo`
 reports it as `retention`, and the xite's settings hold
 `pool_retention_weeks`.
 
@@ -421,12 +456,12 @@ session under the same conversation.
 ## Settings
 
 The dashboard feed shows the latest received message in each unarchived
-Mail conversation. Sending a message or syncing sent mail from another
+conversation on each active channel. Sending a message or syncing sent mail from another
 device leaves the feed entry and its timestamp unchanged.
 
 | key | meaning |
 |---|---|
-| `channel_enabled` | channels on or off for the node |
+| `channel_enabled` | enables private channels on this node by default |
 | `channel_feed_per_identity` | one unread badge per identity on the dashboard; off shows one badge for all |
 | `channel_feed_snippets` | include the received message's subject alongside its sender in the feed |
 | `channel_backfill_weeks` | weeks of pool history fetched at start (0 = all). A node that was away longer fetches everything since peers last answered |
@@ -474,7 +509,7 @@ It declares no pool.
 ## Checking a node
 
 ```
-# Records are only in Mail's folder, and name nobody:
+# Check a held channel. This example uses Mail.
 ls <data>/epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa/pool/w*/
 ls <data>/epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c/pool        # nothing
 grep -lE '"(from_xid|to|recipient|members|conv_id|peer_xid|subject)"' <data>/*/pool/w*/*.json   # nothing
@@ -484,5 +519,5 @@ grep -lr '\.epix' <data>/epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa/pool/      
 grep -L '"pqk"' <data>/epix1xauthduuyn63k6kj54jzgp4l8nnjlhrsyaku8c/data/users/*/data*.json       # only names that have not upgraded
 
 # The private files:
-ls <private>/channels/      # <Mail address>.db  identity.db  (unclaimed.db, old-pool/ after an upgrade)
+ls <private>/channels/      # <channel address>.db  identity.db  (unclaimed.db, old-pool/ after an upgrade)
 ```

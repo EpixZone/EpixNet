@@ -781,6 +781,68 @@ async fn page_forwarded_frame_never_carries_chrome_authority() {
     assert!(state.xite_has_admin(&xite).await);
 }
 
+/// Private channel messages share the ordinary siteChanged subscription,
+/// but only the owning Xite may receive their contents.
+#[tokio::test]
+async fn private_channel_events_skip_mergers_and_all_site_subscribers() {
+    async fn subscribe(addr: std::net::SocketAddr, key: &str, method: &str) -> Ws {
+        let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let id = 1_000_001;
+        let join = json!({"cmd":method, "id":id, "params":{"channels":["siteChanged"]}});
+        let reply = raw_call(&mut ws, join, id).await;
+        assert_eq!(reply["result"], "ok", "{reply}");
+        ws
+    }
+
+    // A later ordinary update travels through the same FIFO. Receiving it
+    // proves that the connection is subscribed without a negative timeout.
+    async fn until_update(ws: &mut Ws) -> Vec<Value> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut messages = Vec::new();
+            loop {
+                let frame = ws.next().await.expect("socket closed").unwrap();
+                let Message::Text(text) = frame else { continue };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["cmd"] == "setSiteInfo" && event["params"]["event"][1] == "marker.json" {
+                    return messages;
+                }
+                if event["cmd"] == "channelEvent" {
+                    messages.push(event["params"].clone());
+                }
+            }
+        }).await.expect("missing ordinary siteChanged update")
+    }
+
+    let (addr, _, all_key, state, _home) = start_server_with_state().await;
+    let sites = tempfile::tempdir().unwrap();
+    let owner = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    let merger = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    for (address, root) in [
+        (&owner, json!({"address":owner, "merged_type":"Notes", "files":{}})),
+        (&merger, json!({"address":merger, "files":{}})),
+    ] {
+        let storage = XiteStorage::new(sites.path().join(address));
+        state.add_xite(address, XiteEntry { storage, content: Some(root) }).await;
+    }
+    state.add_permission(&merger, "Merger:Notes").await;
+    let (owner_key, _) = state.wrapper_keys(&owner).await;
+    let (merger_key, _) = state.wrapper_keys(&merger).await;
+    let mut own = subscribe(addr, &owner_key, "channelJoin").await;
+    let mut merged = subscribe(addr, &merger_key, "channelJoin").await;
+    let mut all = subscribe(addr, &all_key, "channelJoinAllsite").await;
+
+    let private = json!({"type":"new_message", "channel":owner, "snippet":"private note"});
+    state.push_site_event(&owner, "channelEvent", private.clone());
+    state.push_site_event(&owner, "setSiteInfo", json!({
+        "address":owner, "title":"channelEvent", "event":["file_done", "marker.json"]
+    }));
+
+    assert_eq!(until_update(&mut own).await, vec![private]);
+    assert!(until_update(&mut merged).await.is_empty());
+    assert!(until_update(&mut all).await.is_empty());
+}
+
 #[tokio::test]
 async fn own_write_is_not_echoed_back() {
     // EpixNet notifies `ws != self`: the connection whose fileWrite produced a

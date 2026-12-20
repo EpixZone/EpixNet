@@ -28,6 +28,151 @@ async fn served(state: &Arc<AppState>, root: &std::path::Path, content: Value) -
     (address, storage)
 }
 
+fn channel_root(address: &str, class: &str) -> Value {
+    json!({
+        "address": address, "files": {},
+        "pool": {"chat": {
+            "dir": "pool", "class": class, "since_week": 0, "fanout": 16, "pow_bits": 20,
+            "pad_buckets": [20480, 40960, 131072], "max_record_bytes": 200000,
+            "max_shard_bytes": 6000000
+        }}
+    })
+}
+
+#[tokio::test]
+async fn private_channel_consent_is_scoped_and_revocable() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("test", dir.path());
+    let registry = CommandRegistry::with_defaults();
+    let addr = new_address();
+    let wrapper = WsSession::new_wrapper(state.clone(), Some(addr.clone()));
+    let page = WsSession::new(state.clone(), Some(addr.clone()));
+    let grant = json!([PRIVATE_CHANNELS]);
+    let request = || registry.dispatch(&wrapper, "permissionAdd", &grant, WRAPPER_ID_BASE);
+    assert!(request().await.is_err(), "no held xite");
+
+    let root = channel_root(&addr, "epix-pool-2");
+    served(&state, dir.path(), root.clone()).await;
+    let other = new_address();
+    served(&state, dir.path(), channel_root(&other, "epix-pool-2")).await;
+    let mut changes = state.subscribe_private_channel_changes();
+    assert!(registry.dispatch(&page, "permissionAdd", &grant, WRAPPER_ID_BASE).await.is_err());
+    assert!(registry.dispatch(&wrapper, "permissionAdd", &grant, 9).await.is_err());
+    state.config_set("ui_restrict", json!(true)).await;
+    assert!(request().await.unwrap_err().contains("gateway"));
+    state.config_set("ui_restrict", json!(false)).await;
+    state.config_set("channel_enabled", json!(false)).await;
+    assert!(request().await.unwrap_err().contains("disabled"));
+    state.config_set("channel_enabled", json!(true)).await;
+    assert!(state.set_serving(&addr, false).await);
+    assert!(request().await.is_err());
+    assert!(state.xite_permissions(&addr).await.is_empty());
+    assert!(state.private_channel_address(&addr).await.is_none());
+    assert_eq!(state.private_channel_addresses().await, [other.clone()]);
+    changes.borrow_and_update();
+    assert!(state.set_serving(&addr, true).await);
+    assert!(changes.has_changed().unwrap());
+
+    let details = registry.dispatch(&wrapper, "permissionDetails", &grant, WRAPPER_ID_BASE).await.unwrap();
+    let text = details.as_str().unwrap();
+    assert!(text.contains("read and send") && text.contains("its own channel"));
+    assert!(text.contains("selected identity"));
+    changes.borrow_and_update();
+    assert_eq!(request().await.unwrap(), "ok");
+    assert!(changes.has_changed().unwrap());
+    assert_eq!(state.private_channel_address(&addr).await, Some(addr.clone()));
+    assert_eq!(state.xite_permissions(&addr).await, [PRIVATE_CHANNELS]);
+    assert!(state.xite_permissions(&other).await.is_empty());
+    assert!(!state.xite_has_admin(&addr).await);
+    changes.borrow_and_update();
+    registry.dispatch(&wrapper, "permissionRemove", &grant, WRAPPER_ID_BASE).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    assert!(state.xite_permissions(&addr).await.is_empty());
+
+    request().await.unwrap();
+    changes.borrow_and_update();
+    assert!(state.remove_xite(&addr).await);
+    assert!(changes.has_changed().unwrap());
+    assert!(state.private_channel_address(&addr).await.is_none());
+    served(&state, dir.path(), root).await;
+    assert!(state.xite_permissions(&addr).await.is_empty(), "re-adding must require fresh consent");
+}
+
+#[tokio::test]
+async fn private_channel_requires_a_carried_pool_bound_to_the_registered_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new("test");
+    let address = new_address();
+    let mut cheap = channel_root(&address, "epix-pool-2");
+    cheap["pool"]["chat"]["pow_bits"] = json!(0);
+    served(&state, dir.path(), cheap).await;
+    served(&state, dir.path(), channel_root(&new_address(), "epix-pool-1")).await;
+    let foreign = new_address();
+    state.add_xite(&foreign, XiteEntry {
+        storage: XiteStorage::new(dir.path().join(&foreign)),
+        content: Some(channel_root(&address, "epix-pool-2")),
+    }).await;
+    assert!(state.private_channel_addresses().await.is_empty());
+    let refused = state.refused_private_channels().await;
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0, address);
+    assert!(refused[0].1.contains("pow_bits"));
+    state.set_pool_floors(None).await;
+    assert!(state.refused_private_channels().await.is_empty());
+    assert_eq!(state.private_channel_addresses().await, [address.clone()]);
+    state.add_permission(&address, PRIVATE_CHANNELS).await;
+    assert!(state.xite_permissions(&foreign).await.is_empty());
+    assert!(state.private_channel_address(&foreign).await.is_none());
+    assert!(state.private_channel_address(&format!("cors-{address}/")).await.is_none());
+    state.retire_pool(&address).await;
+    assert!(state.private_channel_addresses().await.is_empty());
+}
+
+#[tokio::test]
+async fn private_channel_grant_follows_verified_aliases_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let mut root = channel_root(&address, "epix-pool-2");
+    root["modified"] = json!(1.0);
+    epix_content::sign(&mut root, &key).unwrap();
+    let alias = "chat.epix";
+    let storage = XiteStorage::new(dir.path().join("data").join(&address));
+    storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+    let entry = || XiteEntry { storage: storage.clone(), content: Some(root.clone()) };
+    let old_grants = json!({ &address: ["CHANNELS", "Channels:mail"] });
+    let private = dir.path().join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    let permissions = private.join("permissions.json");
+    std::fs::write(&permissions, old_grants.to_string()).unwrap();
+    {
+        let state = AppState::with_data_dir("test", dir.path());
+        state.add_xite(&address, entry()).await;
+        state.add_xite(alias, entry()).await;
+        assert_eq!(state.private_channel_address(alias).await.as_ref(), Some(&address));
+        assert_eq!(state.private_channel_addresses().await, [address.clone()]);
+        assert!(state.xite_permissions(alias).await.is_empty());
+        state.add_permission(alias, PRIVATE_CHANNELS).await;
+        assert_eq!(state.xite_permissions(&address).await, [PRIVATE_CHANNELS]);
+    }
+    let state = AppState::with_data_dir("test", dir.path());
+    state.add_xite(&address, entry()).await;
+    state.add_xite(alias, entry()).await;
+    for addr in [alias, &address] {
+        assert_eq!(state.xite_permissions(addr).await, [PRIVATE_CHANNELS]);
+    }
+    let saved: Value = serde_json::from_slice(&std::fs::read(permissions).unwrap()).unwrap();
+    assert_eq!(saved[&address], json!([PRIVATE_CHANNELS]));
+    let mut events = state.subscribe_events();
+    let wrapper = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    CommandRegistry::with_defaults()
+        .dispatch(&wrapper, "permissionRemove", &json!(PRIVATE_CHANNELS), WRAPPER_ID_BASE)
+        .await.unwrap();
+    assert!(state.xite_permissions(alias).await.is_empty());
+    assert_eq!(events.try_recv().unwrap().target.as_ref(), Some(&address));
+    assert_eq!(events.try_recv().unwrap().target.as_deref(), Some(alias));
+}
+
 /// A page of a xite the node does not own rewrites that xite's root
 /// content.json with another xite's address. The node adopts the draft,
 /// scopes grants by its address, and a permission the user later grants the
@@ -313,6 +458,76 @@ async fn page_cannot_switch_on_bulk_optional_download_without_consent() {
     assert!(pushed_confirm(&mut events).await.is_none(), "no dialog for ADMIN");
 }
 
+#[tokio::test]
+async fn private_channel_pages_cannot_silently_switch_to_another_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new("test");
+    let address = new_address();
+    served(&state, dir.path(), channel_root(&address, "epix-pool-2")).await;
+    state.add_permission(&address, PRIVATE_CHANNELS).await;
+    let alice = state.test_link_identity("consentalice").await;
+    let bob = state.test_link_identity("consentbob").await;
+    state.identity_select(&address, Some(&bob)).await.unwrap();
+    let tab = Arc::new(WsSession::new_wrapper(state.clone(), Some(address.clone())));
+    state.register_bound_conn(&address, tab.id);
+    let registry = Arc::new(CommandRegistry::with_defaults());
+    let mut events = state.subscribe_events();
+
+    for (cmd, params) in [
+        ("identitySelect", json!(alice)),
+        ("identitySelect", json!([alice])),
+        ("identitySelect", json!({"auth_address": null})),
+        ("identityLinkComplete", json!({"auth_address": alice, "name": "consentalice"})),
+        ("certXid", json!(["consentalice"])),
+        ("certXid", json!({"xid_name": "consentalice.epix"})),
+    ] {
+        let (registry, tab) = (registry.clone(), tab.clone());
+        let request = tokio::spawn(async move { registry.dispatch(&tab, cmd, &params, 7).await });
+        let confirm = pushed_confirm(&mut events).await.expect(cmd);
+        assert_eq!(confirm["params"][1], "Use identity");
+        assert!(state.resolve_callback(confirm["id"].as_i64().unwrap(), json!(false)));
+        assert!(request.await.unwrap().is_err());
+        assert_eq!(state.identity_for(&address).await.unwrap().auth_address, bob);
+    }
+    assert!(registry.dispatch(&tab, "certSet", &json!(["xid.epix"]), 8).await.is_err());
+    assert!(registry.dispatch(&tab, "as", &json!([address, "identitySelect", [alice]]), 9).await.is_err());
+    let forged = WsSession::new(state.clone(), Some(address.clone()));
+    assert!(registry.dispatch(&forged, "identitySelect", &json!(alice), WRAPPER_ID_BASE).await.is_err());
+    assert_eq!(state.identity_for(&address).await.unwrap().auth_address, bob);
+
+    // A named request still works after the user explicitly approves.
+    let (commands, requester) = (registry.clone(), tab.clone());
+    let request = tokio::spawn(async move {
+        commands.dispatch(&requester, "certXid", &json!("consentalice.epix"), 10).await
+    });
+    let confirm = pushed_confirm(&mut events).await.unwrap();
+    assert!(confirm["params"][0].as_str().unwrap().contains("consentalice.epix"));
+    assert!(state.resolve_callback(confirm["id"].as_i64().unwrap(), json!(true)));
+    assert_eq!(request.await.unwrap().unwrap(), "ok");
+    assert_eq!(state.identity_for(&address).await.unwrap().auth_address, alice);
+
+    state.config_set("ui_restrict", json!(true)).await;
+    for cmd in ["identitySelect", "identityLinkComplete", "certXid", "certSelect", "certSet"] {
+        let result = registry.dispatch(&tab, cmd, &json!([bob]), WRAPPER_ID_BASE).await;
+        assert!(result.unwrap_err().contains("gateway"), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn trusted_identity_clients_keep_direct_account_selection() {
+    let state = AppState::new("test");
+    let alice = state.test_link_identity("switchalice").await;
+    let bob = state.test_link_identity("switchbob").await;
+    let commands = CommandRegistry::with_defaults();
+    for xite in [crate::state::XID_XITE_ADDRESS, crate::state::EPIX_MAIL_XITE_ADDRESS] {
+        let page = WsSession::new(state.clone(), Some(xite.into()));
+        commands.dispatch(&page, "identitySelect", &json!([bob]), 1).await.unwrap();
+        assert_eq!(state.identity_for(xite).await.unwrap().auth_address, bob);
+        commands.dispatch(&page, "certXid", &json!({"xid_name": "switchalice"}), 2).await.unwrap();
+        assert_eq!(state.identity_for(xite).await.unwrap().auth_address, alice);
+    }
+}
+
 /// A xite the user browses anonymously (picked "None") still receives
 /// every linked xID with its auth address in siteInfo and identityList, so one
 /// visit links all of the user's personas.
@@ -386,6 +601,15 @@ async fn page_of_an_anonymous_xite_cannot_list_the_users_identities() {
     let old_page = WsSession::new(state.clone(), Some(old_grant.clone()));
     let list = registry.dispatch(&old_page, "identityList", &json!({}), 9).await.unwrap();
     assert!(rows(&list).len() < 2, "a stored CHANNELS grant lists every identity: {list}");
+
+    // A private channel grant still limits the page to its selected identity.
+    let chat = new_address();
+    served(&state, dir.path(), channel_root(&chat, "epix-pool-2")).await;
+    state.add_permission(&chat, PRIVATE_CHANNELS).await;
+    assert_eq!(state.xite_permissions(&chat).await, [PRIVATE_CHANNELS]);
+    let client = WsSession::new(state.clone(), Some(chat));
+    let list = registry.dispatch(&client, "identityList", &json!({}), 10).await.unwrap();
+    assert!(rows(&list).len() < 2, "a private channel grant exposed every identity: {list}");
 
     // The identity manager, the mail client and xites the user granted ADMIN
     // keep the full list (they act across identities).

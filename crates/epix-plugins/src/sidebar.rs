@@ -74,6 +74,10 @@ impl WsCommand for SidebarGetHtmlTag {
         let mut info = s.state.xite_info(&address).await;
         info["sidebar_details"] = s.state.sidebar_details(&address).await;
         info["sidebar_details"]["peer_share_url"] = json!(s.state.sidebar_peer_share_url(&address).await);
+        let granted = info["settings"]["permissions"].as_array().is_some_and(|permissions| {
+            permissions.iter().any(|p| p == epix_ui::state::PRIVATE_CHANNELS)
+        });
+        info["sidebar_details"]["can_revoke_channel"] = json!(granted && !s.state.ui_restrict().await);
         info["sidebar_language"] = json!(s.state.ui_language().await);
         let counts = s.state.peer_counts(&address).await;
         let (recv, sent) = s.state.transfer(&address).await;
@@ -332,6 +336,20 @@ fn signer_panel(language: &str) -> String {
     )
 }
 
+fn render_channel_grant(detail: &Value, language: &str) -> String {
+    if !detail["can_revoke_channel"].as_bool().unwrap_or(false) {
+        return String::new();
+    }
+    format!(
+        "<li class='sidebar-section'><div class='sidebar-section-heading'><h2>{}</h2>\
+         <a href='#Revoke' id='button-revoke-channel' class='link-right'>{}</a></div>\
+         <p class='sidebar-help'>{}</p></li>",
+        esc(i18n::translate(language, "Private messages")),
+        esc(i18n::translate(language, "Revoke grant")),
+        esc(i18n::translate(language, "This permission lets the xite read and send messages in its own channel using your selected identity.")),
+    )
+}
+
 /// Build focused properties tabs from the current xite runtime. Existing
 /// action IDs remain stable for the sidebar's command handlers.
 fn render_sidebar(
@@ -525,10 +543,11 @@ fn render_sidebar(
         "<li class='sidebar-section'><div class='sidebar-section-heading'><h2>{label_identity}</h2>\
           <a href='#Change' id='button-identity' class='link-right'>{action}</a></div>\
          <span class='console-address'>{identity}</span>\
-         {identity_details}<p class='sidebar-help'>{label_used_when_you_interact_with_this_xite}</p></li>\
+         {identity_details}<p class='sidebar-help'>{label_used_when_you_interact_with_this_xite}</p></li>{channel}\
          </ul></section>\
          <section class='sidebar-panel' id='sidebar-panel-files' data-panel='files' role='tabpanel' aria-labelledby='sidebar-tab-files' hidden><ul class='fields'>",
         identity_details = details::identity(info, language),
+        channel = render_channel_grant(detail, language),
     ));
 
     // Files
@@ -665,6 +684,18 @@ fn render_sidebar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_channel_revocation_only_appears_for_an_active_grant() {
+        let render = |info: &Value| render_sidebar("chat.epix", info, PeerCounts::default(), 0, 0, &[], true);
+        let mut info = json!({"sidebar_details": {}});
+        assert!(!render(&info).contains("button-revoke-channel"));
+        info["sidebar_details"]["can_revoke_channel"] = json!(true);
+        let html = render(&info);
+        assert!(html.contains("id='button-revoke-channel'"));
+        assert!(html.contains("Revoke grant"));
+        assert!(html.contains("its own channel"));
+    }
 
     #[test]
     fn restored_details_preserve_actions_and_escape_xite_metadata() {

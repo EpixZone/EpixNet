@@ -19,6 +19,10 @@
 mod cutover;
 mod ratchet_control;
 mod rescan;
+mod registry;
+pub(crate) use registry::{
+    active_channels, channel_active, channel_granted, channel_state, identity_channel_state,
+};
 pub(crate) mod prekeys;
 mod sent_history;
 pub(crate) mod siblings;
@@ -54,8 +58,8 @@ const OUTBOX_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// channel xite owns its own pool.
 pub const DIRECTORY_XITE: &str = epix_ui::state::XID_XITE_ADDRESS;
 
-/// The Epix Mail xite: the mail client, and the channel xite every node adds
-/// by itself. Its pool holds the mail records and feed rows link to it.
+/// The optional first-party Mail client. Its address also identifies the
+/// private file used for existing mail and the legacy operator API.
 pub const EPIX_MAIL_XITE: &str = "epix1pvta40a8d944w3npr9ztqrfh3wec53hh2je4fa";
 
 /// Environment variable that names another xite as Epix Mail, for test
@@ -150,6 +154,8 @@ pub fn directory_xite() -> &'static str {
 }
 
 pub struct ChannelState {
+    /// Weak so the registry can own both active and parked channels.
+    registry: std::sync::OnceLock<std::sync::Weak<registry::Registry>>,
     pub db: Arc<ChannelDb>,
     /// What belongs to an identity and not to one channel: prekey
     /// generations, peer pins, consumed openers.
@@ -162,15 +168,15 @@ pub struct ChannelState {
     pub xite: String,
     /// Set once the directory is on the node with its verified user rules.
     /// Gates bundle publishing and key lookups, nothing else.
-    pub directory_ready: std::sync::atomic::AtomicBool,
-    pub directory_ready_notify: tokio::sync::Notify,
+    pub directory_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub directory_ready_notify: Arc<tokio::sync::Notify>,
     /// Set once the channel xite is on the node and declares its pool.
     pub channel_ready: std::sync::atomic::AtomicBool,
     /// Wakes the per-identity setup worker (see `channel_setup`).
-    pub setup_wake: tokio::sync::Notify,
+    pub setup_wake: Arc<tokio::sync::Notify>,
     /// Per identity: when this device signs its name's folder again because a
     /// sibling's bundle in it is one no sender can use (see [`siblings`]).
-    pub(crate) sibling_nudges: std::sync::Mutex<std::collections::HashMap<i64, siblings::Nudge>>,
+    pub(crate) sibling_nudges: Arc<std::sync::Mutex<std::collections::HashMap<i64, siblings::Nudge>>>,
     /// Serializes the send path. Detection tags and AEAD nonces are a pure
     /// deterministic function of ratchet state, so two concurrent sends that read
     /// the SAME session before either persists would seal from identical state —
@@ -180,7 +186,7 @@ pub struct ChannelState {
     pub send_lock: tokio::sync::Mutex<()>,
     /// Serializes SQLite staging with RLN usage reconciliation/finalization.
     /// Network delivery never holds this lock.
-    pub outbox_lock: tokio::sync::Mutex<()>,
+    pub outbox_lock: Arc<tokio::sync::Mutex<()>>,
     /// Coalesces immediate and background delivery attempts without blocking a
     /// new logical send from sealing and staging while a peer dial is slow.
     pub delivery_lock: tokio::sync::Mutex<()>,
@@ -189,7 +195,7 @@ pub struct ChannelState {
     pub(crate) waiting_retry_ms: std::sync::atomic::AtomicI64,
     /// False while provisional RLN usage has not been durably reconciled. No
     /// queued record may become externally visible and be acknowledged then.
-    pub rln_usage_ready: std::sync::atomic::AtomicBool,
+    pub rln_usage_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Coalesces failed index attempts into one persistent retained-shard scan
     /// worker. Notify keeps one wakeup while the worker is already retrying.
     pub index_retry: tokio::sync::Notify,
@@ -211,21 +217,22 @@ impl ChannelState {
         xite: String,
     ) -> Self {
         Self {
+            registry: Default::default(),
             db,
             identity_db,
             engine,
             directory,
             xite,
-            directory_ready: std::sync::atomic::AtomicBool::new(false),
-            directory_ready_notify: tokio::sync::Notify::new(),
+            directory_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            directory_ready_notify: Arc::new(tokio::sync::Notify::new()),
             channel_ready: std::sync::atomic::AtomicBool::new(false),
-            setup_wake: tokio::sync::Notify::new(),
-            sibling_nudges: std::sync::Mutex::new(std::collections::HashMap::new()),
+            setup_wake: Arc::new(tokio::sync::Notify::new()),
+            sibling_nudges: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             send_lock: tokio::sync::Mutex::new(()),
-            outbox_lock: tokio::sync::Mutex::new(()),
+            outbox_lock: Arc::new(tokio::sync::Mutex::new(())),
             delivery_lock: tokio::sync::Mutex::new(()),
             waiting_retry_ms: std::sync::atomic::AtomicI64::new(0),
-            rln_usage_ready: std::sync::atomic::AtomicBool::new(false),
+            rln_usage_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index_retry: tokio::sync::Notify::new(),
             initial_scan: tokio::sync::OnceCell::new(),
             rescans: rescan::Rescans::default(),
@@ -287,7 +294,12 @@ fn active_rln_outbox_reservations(
 }
 
 fn reconcile_rln_usage(ms: &ChannelState, rln: &crate::rln::RlnAdmission) -> Result<(), String> {
-    let active = active_rln_outbox_reservations(&ms.db, &ms.xite)?;
+    // Include parked channels so disabling a client never frees a
+    // reservation for an already staged message.
+    let mut active = Vec::new();
+    for (address, db) in ms.databases() {
+        active.extend(active_rln_outbox_reservations(&db, &address)?);
+    }
     rln.reconcile_outbox_reservations(&active)
 }
 
@@ -395,19 +407,7 @@ fn normalized_recipients(values: &[Value]) -> Vec<String> {
     recipients
 }
 
-/// The plugin state, after the client gate: the calling xite must be a channel
-/// client. Epix Mail is the one xite with a channel in this release; a trusted
-/// operator session and a xite the user gave ADMIN qualify too. Nothing else
-/// may read the inbox or send.
-pub(crate) async fn channel_state(s: &WsSession) -> Result<Arc<ChannelState>, String> {
-    let ms = s
-        .state
-        .capability::<ChannelState>(CHANNEL_CAP)
-        .ok_or_else(|| "channels are not enabled".to_string())?;
-    channel_client_ok(s).await?;
-    Ok(ms)
-}
-
+/// Node-wide identity administration remains restricted to trusted clients.
 async fn channel_client_ok(s: &WsSession) -> Result<(), String> {
     if s.trusted {
         return Ok(());
@@ -420,11 +420,10 @@ async fn channel_client_ok(s: &WsSession) -> Result<(), String> {
         return Err("Channels are unavailable on public gateways".to_string());
     }
     let xite = s.address().map_err(|_| "channels: no xite bound".to_string())?;
-    if xite == mail_xite() {
+    if xite == mail_xite() && registry::event_allowed(&s.state, xite).await {
         return Ok(());
     }
-    // Only Epix Mail has a channel in this release. A grant an older node
-    // stored for another xite (`CHANNELS`, `Channels:<app>`) opens nothing.
+    // A private channel grant never grants identity administration.
     if s.state.xite_permissions(xite).await.iter().any(|p| p == "ADMIN") {
         return Ok(());
     }
@@ -456,13 +455,21 @@ pub(crate) async fn resolve_identity(
     ms: &ChannelState,
     p: &Value,
 ) -> Result<Option<IdentityCtx>, String> {
-    let explicit = first_param_object(p).and_then(|o| {
-        o.get("auth_address")
-            .or_else(|| o.get("auth"))
-            .or_else(|| o.get("xid"))
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-    });
+    let explicit = registry::identity_selector(p)?;
+    if !registry::can_choose_identity(s).await {
+        let current = s.state.identity_for(s.address()?).await;
+        if let Some(key) = explicit {
+            let key = key.trim().to_lowercase();
+            let bare = key.strip_suffix(".epix").unwrap_or(&key);
+            if !current.as_ref().is_some_and(|id| id.auth_address == key || id.name == bare) {
+                return Err("channels: only the selected identity is available".into());
+            }
+        }
+        return match current {
+            Some(identity) => identity_ctx_for(&s.state, ms, &identity).await.map(Some),
+            None => Ok(None),
+        };
+    }
     let identity = match explicit {
         Some(key) => {
             let key = key.trim().to_lowercase();
@@ -536,7 +543,14 @@ pub(crate) fn ensure_identity_row(
             true,
         ),
     };
-    ms.db.mirror_identity(identity_id, &xid, auth, enabled).map_err(db_err)?;
+    // The node setup worker also covers identities linked after activation.
+    if ms.is_setup_context() {
+        for (_, db) in ms.databases() {
+            db.mirror_identity(identity_id, &xid, auth, enabled).map_err(db_err)?;
+        }
+    } else {
+        ms.db.mirror_identity(identity_id, &xid, auth, enabled).map_err(db_err)?;
+    }
     Ok(identity_id)
 }
 
@@ -549,14 +563,18 @@ pub(crate) fn set_identity_enabled(
 ) -> Result<(), String> {
     let db_err = |e: epix_core::Error| e.to_string();
     ms.identity_db.set_identity_enabled(identity_id, enabled).map_err(db_err)?;
-    ms.db.set_identity_enabled(identity_id, enabled).map_err(db_err)
+    for (_, db) in ms.databases() {
+        db.set_identity_enabled(identity_id, enabled).map_err(db_err)?;
+    }
+    Ok(())
 }
 
-/// Forget an identity: its keys and setup state, and its mail in the channel
-/// file.
+/// Forget the identity and its messages in every active and parked file.
 pub(crate) fn delete_identity(ms: &ChannelState, identity_id: i64) -> Result<(), String> {
     let db_err = |e: epix_core::Error| e.to_string();
-    ms.db.delete_identity(identity_id).map_err(db_err)?;
+    for (_, db) in ms.databases() {
+        db.delete_identity(identity_id).map_err(db_err)?;
+    }
     ms.identity_db.delete_identity(identity_id).map_err(db_err)
 }
 
@@ -989,6 +1007,9 @@ async fn load_published_bundles(
     }
     db.remember_revoked_devices(&newly_revoked, now_ms())
         .map_err(|error| error.to_string())?;
+    if !newly_revoked.is_empty() {
+        registry::share_revocations(state, &newly_revoked)?;
+    }
     Ok(out)
 }
 
@@ -1482,7 +1503,7 @@ pub(crate) async fn channel_address(state: &Arc<AppState>, ms: &ChannelState) ->
         .pool_rules_for(&ms.xite)
         .await
         .into_iter()
-        .find(|rule| rule.is_class_2() && rule.is_bound())
+        .find(|rule| rule.is_class_2() && rule.is_bound() && rule.channel == ms.xite)
         .map(|rule| rule.channel)
 }
 
@@ -1664,30 +1685,35 @@ async fn index_with(
             .await;
     }
     for ev in events {
-        deliver_channel_event(state, ev).await;
+        deliver_channel_event(state, &ms.xite, ev).await;
     }
     Ok(progress)
 }
 
-/// Push a `channelEvent` to Epix Mail's pages when the identity Mail acts as
-/// is the one the event names (an event without `auth` always goes out).
-/// Nothing is ever pushed to the directory xite: no page of it reads mail.
-pub(crate) async fn deliver_channel_event(state: &Arc<AppState>, ev: Value) {
-    let client = mail_xite();
-    let auth = ev.get("auth").and_then(Value::as_str).filter(|a| !a.is_empty());
-    let for_this_identity = match auth {
-        Some(auth) => state
-            .identity_for(client)
-            .await
-            .is_some_and(|identity| identity.auth_address == auth),
-        None => true,
-    };
-    // A public gateway's pages belong to its visitors, so the node's own
-    // messages are never pushed to them (the commands refuse them too).
-    if for_this_identity && !state.ui_restrict().await {
-        state.push_site_event(client, "channelEvent", ev.clone());
+/// A shared identity update belongs only to clients using that identity.
+pub(crate) async fn deliver_identity_event(state: &Arc<AppState>, ev: Value) {
+    for ms in active_channels(state).await {
+        deliver_channel_event(state, &ms.xite, ev.clone()).await;
     }
-    // A message that landed is activity on Epix Mail even though no
+}
+
+/// Private events are addressed to the originating Xite, never broadcast.
+pub(crate) async fn deliver_channel_event(state: &Arc<AppState>, client: &str, mut ev: Value) {
+    if state.ui_restrict().await || !registry::event_allowed(state, client).await {
+        return;
+    }
+    ev["channel"] = json!(client);
+    let auth = ev.get("auth").and_then(Value::as_str).filter(|a| !a.is_empty());
+    let aliases = state.private_channel_aliases(client).await;
+    for page in std::iter::once(client).chain(aliases.iter().map(String::as_str)) {
+        if let Some(auth) = auth {
+            if !state.identity_for(page).await.is_some_and(|id| id.auth_address == auth) {
+                continue;
+            }
+        }
+        state.push_site_event(page, "channelEvent", ev.clone());
+    }
+    // A message that landed is activity on this Xite even though no
     // content.json of it changed. Advance its "last updated" so its dashboard
     // row says "just now" instead of the age of its last signed release, and
     // push its siteInfo so an open dashboard redraws without a reload.
@@ -1733,7 +1759,7 @@ async fn retry_index_records(state: Arc<AppState>, ms: Arc<ChannelState>) {
             let state = state.clone();
             let ms = ms.clone();
             async move {
-                if !state.config_bool("channel_enabled", true).await {
+                if !channels_enabled(&state).await {
                     return true;
                 }
                 match index_and_prune(&state, &ms, Scan::Pool).await {
@@ -1753,7 +1779,7 @@ async fn retry_index_records(state: Arc<AppState>, ms: Arc<ChannelState>) {
             }
         })
         .await;
-        if !state.config_bool("channel_enabled", true).await {
+        if !channels_enabled(&state).await {
             return;
         }
     }
@@ -1771,6 +1797,9 @@ async fn index_and_prune(
     ms: &Arc<ChannelState>,
     scan: Scan,
 ) -> Result<IndexProgress, String> {
+    if !channel_active(state, ms).await {
+        return Ok(IndexProgress::default());
+    }
     let progress = index_scan(state, ms, scan).await?;
     if progress.new_session {
         // A new session may be a leg's fifth.
@@ -1857,7 +1886,33 @@ async fn open_db(
         None => IdentityDb::open(&identity_path),
     }
     .map_err(|e| format!("could not open {}: {e}", identity_path.display()))?;
-    let (db, lost) = ChannelDb::open_tracked(&channel_path, key, &identity_db, channel, now_ms())
+    // On a fresh node only identity.db is persistent. The empty legacy
+    // operator view cannot receive, queue or publish anything. If Mail is
+    // added later the registry opens its durable file before activating it.
+    // Tracked files, even missing ones, must go through recovery at boot.
+    let db = if channel == mail_xite()
+        && !channel_path.try_exists().map_err(|e| e.to_string())?
+        && !identity_db.channel_files().map_err(|e| e.to_string())?.iter().any(|c| c == channel)
+        && state.private_channel_address(channel).await.is_none()
+    {
+        Arc::new(ChannelDb::memory().map_err(|e| e.to_string())?)
+    } else {
+        open_channel_file(state, &channel_path, key, &identity_db, channel).await?
+    };
+    Ok((db, Arc::new(identity_db)))
+}
+
+async fn open_channel_file(
+    state: &Arc<AppState>,
+    channel_path: &std::path::Path,
+    key: Option<[u8; 32]>,
+    identity_db: &IdentityDb,
+    channel: &str,
+) -> Result<Arc<ChannelDb>, String> {
+    if channel_path.is_symlink() {
+        return Err(format!("refusing symlink at {}", channel_path.display()));
+    }
+    let (db, lost) = ChannelDb::open_tracked(channel_path, key, identity_db, channel, now_ms())
         .map_err(|e| format!("could not open {}: {e}", channel_path.display()))?;
     if lost {
         state
@@ -1878,14 +1933,14 @@ async fn open_db(
         .and_then(|()| identity_db.revoked_devices())
         .and_then(|on_record| db.remember_revoked_devices(&on_record, now_ms()))
         .map_err(|e| format!("could not copy the revoked devices of {channel}: {e}"))?;
-    Ok((Arc::new(db), Arc::new(identity_db)))
+    Ok(Arc::new(db))
 }
 
 /// A dashboard feed + badge source backed by the PRIVATE channel index. Nothing it
 /// returns is ever shared — it is computed and rendered only on this node.
 struct ChannelFeedSource {
     db: Arc<ChannelDb>,
-    /// The mail CLIENT xite the rows deep-link to (never the hub).
+    /// The client Xite whose private file produced these rows.
     client_xite: String,
     snippets: bool,
     /// Badge each account (xID) separately when the node holds more than one.
@@ -1951,7 +2006,7 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                 // `?Thread/<conv_id>`. Without a url the dashboard links to
                 // `<xite>/undefined`.
                 let conv_id = t.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
-                let url = if conv_id.is_empty() {
+                let url = if conv_id.is_empty() || self.client_xite != mail_xite() {
                     String::new()
                 } else {
                     format!("?Thread/{conv_id}")
@@ -1968,6 +2023,7 @@ impl epix_ui::local_feed::LocalFeedSource for ChannelFeedSource {
                     "body": body,
                     "date_added": last_ms as f64 / 1000.0,
                     "site": self.client_xite,
+                    "channel": self.client_xite,
                     "url": url,
                     "feed_name": "channel",
                     "app": DEFAULT_APP,
@@ -2092,11 +2148,6 @@ async fn install_channel_rln(
         rln.refresh(state, xite).await;
     }
     state.install_capability(crate::rln::RLN_CAP, rln.clone());
-    tokio::spawn(crate::rln::monitor_xid_roster(
-        state.clone(),
-        rln.clone(),
-        xite.to_string(),
-    ));
     tokio::spawn(monitor_rln_usage_reconciliation(
         state.clone(),
         ms.clone(),
@@ -2104,21 +2155,19 @@ async fn install_channel_rln(
     ));
 }
 
-fn spawn_channel_outbox_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
-    tokio::spawn(async move {
-        loop {
-            waiting::settle(&state, &ms).await;
-            if let Err(error) = deliver_due_outbox(&state, &ms).await {
-                state
-                    .log(
-                        "WARNING",
-                        &format!("channel outbox delivery failed: {error}"),
-                    )
-                    .await;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+async fn run_channel_outbox_worker(state: Arc<AppState>, ms: Arc<ChannelState>) {
+    loop {
+        waiting::settle(&state, &ms).await;
+        if let Err(error) = deliver_due_outbox(&state, &ms).await {
+            state
+                .log(
+                    "WARNING",
+                    &format!("channel outbox delivery failed: {error}"),
+                )
+                .await;
         }
-    });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 /// Weeks of pool history a boot should fetch: the configured depth, or
@@ -2139,42 +2188,42 @@ pub(crate) fn backfill_weeks(configured: u64, last_sync_ms: Option<i64>, now_ms:
     configured.max(since)
 }
 
-fn spawn_channel_backfill(state: Arc<AppState>, ms: Arc<ChannelState>, xite: String, configured: u64) {
-    tokio::spawn(async move {
-        let last = ms.db.pool_last_sync_ms(&xite).ok().flatten();
-        let weeks = backfill_weeks(configured, last, now_ms());
-        if weeks != configured {
-            state
-                .log(
-                    "INFO",
-                    format!(
-                        "channels: {xite}: peers last answered a pool sync {} day(s) ago; backfilling {weeks} week(s) of history (configured: {configured})",
-                        last.map(|l| (now_ms() - l).max(0) / 86_400_000).unwrap_or(0)
-                    ),
-                )
-                .await;
-        }
-        // A boot's peer table is often empty for the first minute (Tor still
-        // bootstrapping, discovery cold), and one silent attempt would leave
-        // the history unfetched until the next restart. Retry with backoff
-        // until some peer serves a shard; give up after a bounded number of
-        // passes so an empty pool on a quiet network does not poll forever.
-        for attempt in 0..BACKFILL_ATTEMPTS {
-            if state.backfill_pool_shards(&xite, weeks).await {
-                let _ = ms.db.set_pool_last_sync_ms(&xite, now_ms());
-                return;
-            }
-            tokio::time::sleep(backfill_retry_delay(attempt)).await;
-        }
+async fn run_channel_backfill(state: Arc<AppState>, ms: Option<Arc<ChannelState>>, xite: String, configured: u64) {
+    let last = ms.as_ref().and_then(|ms| ms.db.pool_last_sync_ms(&xite).ok().flatten());
+    let weeks = backfill_weeks(configured, last, now_ms());
+    if weeks != configured {
         state
             .log(
                 "INFO",
                 format!(
-                    "channels: {xite}: no peer served any pool shard in {BACKFILL_ATTEMPTS} backfill passes; the periodic sweep continues"
+                    "channels: {xite}: peers last answered a pool sync {} day(s) ago; backfilling {weeks} week(s) of history (configured: {configured})",
+                    last.map(|l| (now_ms() - l).max(0) / 86_400_000).unwrap_or(0)
                 ),
             )
             .await;
-    });
+    }
+    // A boot's peer table is often empty for the first minute (Tor still
+    // bootstrapping, discovery cold), and one silent attempt would leave
+    // the history unfetched until the next restart. Retry with backoff
+    // until some peer serves a shard; give up after a bounded number of
+    // passes so an empty pool on a quiet network does not poll forever.
+    for attempt in 0..BACKFILL_ATTEMPTS {
+        if state.backfill_pool_shards(&xite, weeks).await {
+            if let Some(ms) = &ms {
+                let _ = ms.db.set_pool_last_sync_ms(&xite, now_ms());
+            }
+            return;
+        }
+        tokio::time::sleep(backfill_retry_delay(attempt)).await;
+    }
+    state
+        .log(
+            "INFO",
+            format!(
+                "channels: {xite}: no peer served any pool shard in {BACKFILL_ATTEMPTS} backfill passes; the periodic sweep continues"
+            ),
+        )
+        .await;
 }
 
 /// Boot backfill passes before giving up: 15 s doubling to the 5 minute cap,
@@ -2186,21 +2235,21 @@ fn backfill_retry_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs((15u64 << attempt.min(5)).min(300))
 }
 
-fn spawn_channel_sweep(state: Arc<AppState>, ms: Arc<ChannelState>, xite: String) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(SWEEP_INTERVAL).await;
-            if !state.config_bool("channel_enabled", true).await {
-                continue;
-            }
-            // Only a pass some peer answered counts as a sync: a mute pass
-            // (nothing served) must not advance the mark, or the next boot
-            // would skip the weeks this node was effectively offline.
-            if state.resync_pool_shards_for(&xite).await {
+async fn run_channel_sweep(state: Arc<AppState>, ms: Option<Arc<ChannelState>>, xite: String) {
+    loop {
+        tokio::time::sleep(SWEEP_INTERVAL).await;
+        if !channels_enabled(&state).await {
+            continue;
+        }
+        // Only a pass some peer answered counts as a sync: a mute pass
+        // (nothing served) must not advance the mark, or the next boot
+        // would skip the weeks this node was effectively offline.
+        if state.resync_pool_shards_for(&xite).await {
+            if let Some(ms) = &ms {
                 let _ = ms.db.set_pool_last_sync_ms(&xite, now_ms());
             }
         }
-    });
+    }
 }
 
 // A mobile wake must wait for commits to the private index, including
@@ -2210,13 +2259,27 @@ type MailBarrier = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>;
 const MAIL_BARRIER: &str = "channel.index-barrier";
 
 pub async fn flush_mobile_mail(state: &AppState) -> bool {
-    let Some(queue) = state.capability::<MailBarrier>(MAIL_BARRIER) else { return false };
+    if let Some(queue) = state.capability::<MailBarrier>(MAIL_BARRIER) {
+        return wait_for_index(&queue).await;
+    }
+    registry::flush(state, mail_xite(), false).await
+}
+
+/// No private work is due for a public-only Xite.
+pub async fn flush_mobile_channel(state: &AppState, channel: &str) -> bool {
+    registry::flush(state, channel, true).await
+}
+
+async fn wait_for_index(queue: &MailBarrier) -> bool {
     let (tx, rx) = tokio::sync::oneshot::channel();
     queue.send(tx).await.is_ok() && rx.await.is_ok()
 }
 
 pub async fn mobile_mail_batch(state: &AppState) -> Option<(u64, bool)> {
     let ms = state.capability::<ChannelState>(CHANNEL_CAP)?;
+    if !channel_active(state, &ms).await {
+        return None;
+    }
     tokio::task::spawn_blocking(move || ms.db.mobile_mail_batch()).await.ok()?.ok()
 }
 
@@ -2352,6 +2415,7 @@ async fn ensure_directory(state: Arc<AppState>, ms: Arc<ChannelState>) {
     wait_for_identity(&state, &directory).await;
     let mut attempt = 0u32;
     while !directory_present(&state, &directory).await {
+        wait_for_channel_change(&state, false).await;
         if state.has_on_demand().await {
             let added = state.ensure_xite(&directory).await;
             if !added && attempt % 10 == 0 {
@@ -2398,50 +2462,6 @@ async fn directory_needed(state: &Arc<AppState>, directory: &str) -> bool {
     state.has_xite(directory).await || !state.identities().await.is_empty()
 }
 
-/// Wait until the channel xite is on the node and its root declares the
-/// channel pool, adding it when the node may. Every channels-enabled node adds
-/// Epix Mail this way; a user who removes it gets it back at the next boot.
-///
-/// A copy from before this release is on the node but declares no such pool.
-/// Adding it again does nothing then, so the node asks its peers for the
-/// current root and looks again.
-async fn ensure_channel_xite(state: &Arc<AppState>, ms: &ChannelState) {
-    let xite = ms.xite.clone();
-    let mut attempt = 0u32;
-    while channel_address(state, ms).await.is_none() {
-        if state.has_xite(&xite).await {
-            state.request_xite_update(&xite).await;
-            if attempt % 10 == 0 {
-                state
-                    .log(
-                        "INFO",
-                        format!(
-                            "channels: {xite} is on this node but its root declares no channel pool yet; asking peers for the current one"
-                        ),
-                    )
-                    .await;
-            }
-        } else if state.has_on_demand().await {
-            let added = state.ensure_xite(&xite).await;
-            if !added && attempt % 10 == 0 {
-                state
-                    .log(
-                        "INFO",
-                        format!("channels: the channel xite {xite} is not available yet (attempt {attempt})"),
-                    )
-                    .await;
-            }
-        } else if attempt == 0 {
-            state
-                .log("INFO", format!("channels: waiting for the channel xite {xite}"))
-                .await;
-        }
-        attempt += 1;
-        tokio::time::sleep(boot_wait(attempt)).await;
-    }
-    ms.channel_ready.store(true, std::sync::atomic::Ordering::Release);
-}
-
 /// Say which xites play the two roles when a lab variable moved one, and why
 /// a value was refused.
 async fn log_lab_xites(state: &Arc<AppState>) {
@@ -2467,12 +2487,22 @@ async fn log_lab_xites(state: &Arc<AppState>) {
     }
 }
 
-async fn run_channel_plugin(state: Arc<AppState>) {
-    // ON by default: metadata-private channels are a core feature, not an
-    // opt-in. `channel_enabled=false` remains the explicit off switch.
-    if !state.config_bool("channel_enabled", true).await {
-        return;
+pub(crate) async fn channels_enabled(state: &AppState) -> bool {
+    state.private_channels_enabled().await
+}
+
+/// Both the plugin and the feature can be toggled while the node is running.
+pub(crate) async fn wait_for_channel_change(state: &AppState, was_enabled: bool) {
+    let mut changes = state.subscribe_private_channel_changes();
+    while channels_enabled(state).await == was_enabled {
+        if changes.changed().await.is_err() {
+            break;
+        }
     }
+}
+
+async fn run_channel_plugin(state: Arc<AppState>) {
+    wait_for_channel_change(&state, false).await;
     log_lab_xites(&state).await;
     strip_removed_config(&state).await;
     let directory = directory_xite().to_string();
@@ -2504,9 +2534,9 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     // lazily per linked identity by the setup worker and by the first command
     // that acts as one.
     let ms = Arc::new(ChannelState::new(
-        db.clone(),
+        db,
         identity_db,
-        engine.clone(),
+        engine,
         directory,
         xite.clone(),
     ));
@@ -2516,14 +2546,17 @@ async fn run_channel_plugin(state: Arc<AppState>) {
             .await;
         return;
     }
-    if state.mobile_notifications_enabled(mail_xite()).await {
-        let index = db.clone();
-        if !matches!(tokio::task::spawn_blocking(move || index.init_mobile_mail()).await, Ok(Ok(()))) {
-            state.log("WARN", "Could not initialize mobile mail notifications").await;
+    // Recover every channel's identity references and queued reservations
+    // before allowing new identities, publishing or starting the indexers.
+    let registry = match registry::Registry::restore(&state, ms.clone()).await {
+        Ok(registry) => registry,
+        Err(error) => {
+            state.log("ERROR", format!("channels could not restore private files: {error}")).await;
+            return;
         }
-    }
-    let (barrier_tx, barriers) = tokio::sync::mpsc::channel(1);
-    state.install_capability(MAIL_BARRIER, Arc::new(barrier_tx));
+    };
+    install_channel_rln(&state, &ms, &xite).await;
+    registry.install(&state).await;
     state.install_capability(CHANNEL_CAP, ms.clone());
     state.register_identity_status_provider(
         "channels",
@@ -2532,11 +2565,6 @@ async fn run_channel_plugin(state: Arc<AppState>) {
             state: Arc::downgrade(&state),
         }),
     );
-    {
-        let s = state.clone();
-        let m = ms.clone();
-        tokio::spawn(retry_index_records(s, m));
-    }
     // Per-identity setup: derive keys and publish each identity's bundle into
     // the directory. Runs from boot so a user who never opens Mail still gets
     // set up. It waits for the directory, and for nothing else.
@@ -2544,43 +2572,7 @@ async fn run_channel_plugin(state: Arc<AppState>) {
     tokio::spawn(crate::channel_setup::run_setup_worker(state.clone(), ms.clone()));
     tokio::spawn(prekeys::run_prekey_worker(state.clone(), ms.clone()));
 
-    let snippets = state.config_bool("channel_feed_snippets", false).await;
-    let per_identity = state.config_bool("channel_feed_per_identity", true).await;
-    state
-        .register_local_source(Arc::new(ChannelFeedSource {
-            db: db.clone(),
-            client_xite: mail_xite().to_string(),
-            snippets,
-            per_identity,
-        }))
-        .await;
-
-    // Subscribe to the pool-delta bus BEFORE the channel xite lands and
-    // backfill starts, so no record's delta is missed.
-    let rx = state.subscribe_pool_deltas();
-
-    // RLN comes first: a send is refused until its usage is reconciled, and
-    // that must not wait for either xite.
-    install_channel_rln(&state, &ms, &xite).await;
-
-    // Reconcile every provisional RLN range before any durable record can
-    // publish or be acknowledged. The exact record and ratchet advance already
-    // committed together, so retry remains idempotent.
-    spawn_channel_outbox_worker(state.clone(), ms.clone());
-    tokio::spawn(sent_history::run(state.clone(), ms.clone()));
-    // Keep the directory refresh and proof off the indexing and outbox tasks.
-    let (control_state, control_channel) = (state.clone(), ms.clone());
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            if let Err(error) = ratchet_control::send_due(&control_state, &control_channel).await {
-                control_state.log("WARNING", &format!("channel ratchet control failed: {error}")).await;
-            }
-        }
-    });
-
-    tokio::spawn(run_channel_pool(state.clone(), ms.clone()));
-    run_channel_indexer(&state, &ms, rx, barriers).await;
+    registry.run(state).await;
 }
 
 /// Boot and mobile refresh share a single pass over retained shards.
@@ -2620,20 +2612,6 @@ async fn finish_mobile_index(state: &Arc<AppState>, ms: &Arc<ChannelState>) -> b
         }
     }
     !ms.rescans.pending()
-}
-
-async fn run_channel_pool(state: Arc<AppState>, ms: Arc<ChannelState>) {
-    ensure_channel_xite(&state, &ms).await;
-    ensure_initial_scan(&state, &ms).await;
-
-    // Newest-first historical backfill and the periodic anti-entropy sweep.
-    let weeks = state
-        .config_get("channel_backfill_weeks")
-        .await
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-        .unwrap_or(4);
-    spawn_channel_backfill(state.clone(), ms.clone(), ms.xite.clone(), weeks);
-    spawn_channel_sweep(state.clone(), ms.clone(), ms.xite.clone());
 }
 
 // ===========================================================================
@@ -2729,7 +2707,10 @@ impl WsCommand for ChannelSetRetention {
         "channelSetRetention"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        // Retention may immediately delete local pool history. A message
+        // grant alone does not authorize changing this node setting.
+        channel_client_ok(s).await?;
+        let ms = channel_state(s, p).await?;
         let choice = p
             .as_array()
             .and_then(|a| a.first())
@@ -2755,14 +2736,16 @@ impl WsCommand for ChannelSessionInfo {
         "channelSessionInfo"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let identity = resolve_identity(s, &ms, p).await?;
-        // Every identity's state, for the account switcher.
+        // Only the first-party switcher and operators can enumerate accounts.
+        let all = registry::can_choose_identity(s).await;
         let identities: Vec<Value> = ms
             .identity_db
             .identities()
             .map_err(|e| e.to_string())?
             .into_iter()
+            .filter(|row| all || identity.as_ref().is_some_and(|i| i.identity_id == row.identity_id))
             .map(|row| {
                 json!({
                     "auth": row.auth_address,
@@ -2821,8 +2804,7 @@ impl WsCommand for ChannelSessionInfo {
                 "queued": outbox.queued,
                 "pending_messages": outbox.pending_messages,
                 "device_sync": outbox.device_sync,
-                // Only Epix Mail has a channel, and it cannot be removed.
-                "parked": 0,
+                "parked": if channel_active(&s.state, &ms).await { 0 } else { outbox.queued },
                 "failed": outbox.failed,
                 "waiting_bundle": outbox.waiting_bundle,
                 "error": outbox.error,
@@ -2891,9 +2873,9 @@ impl WsCommand for ChannelRlnStatus {
         "channelRlnStatus"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let identity = resolve_identity(s, &ms, p).await?;
-        let Some(rule) = s.state.pool_rules_for(&ms.xite).await.into_iter().next() else {
+        let Some(rule) = s.state.pool_rules_for(&ms.xite).await.into_iter().find(|r| r.is_class_2() && r.channel == ms.xite) else {
             return Ok(json!({ "rln_required": false, "retention_weeks": 0 }));
         };
         let retention_weeks = rule.retention_weeks;
@@ -2949,7 +2931,7 @@ impl WsCommand for ChannelKeyBundlePublish {
         "channelKeyBundlePublish"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = identity_channel_state(s).await?;
         let ctx = require_identity(s, &ms, p).await?;
         crate::channel_setup::request_setup(&ms, ctx.identity_id)?;
         let row = ms
@@ -2973,7 +2955,7 @@ impl WsCommand for ChannelKeyLookup {
         "channelKeyLookup"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let xids = p
             .as_array()
             .and_then(|a| a.first())
@@ -3012,7 +2994,7 @@ impl WsCommand for ChannelContacts {
         "channelContacts"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!([]));
         };
@@ -3436,7 +3418,7 @@ async fn recover_outbound_representation(
         .pool_rules_for(&ms.xite)
         .await
         .into_iter()
-        .next()
+        .find(|r| r.is_class_2() && r.is_bound() && r.channel == ms.xite)
         .ok_or("this xite has no pool configured")?;
     let mut record = pending.record.clone();
     let original_work = epix_content::pool::record_work_bits(&record, &rule);
@@ -3554,6 +3536,9 @@ async fn append_outbound(
         .db
         .outbound_route_cleanup(pending.outbox_id)
         .map_err(|error| error.to_string())?;
+    if !channel_active(state, ms).await {
+        return Err("channel is inactive".into());
+    }
     let confirmation = state
         .clone()
         .append_pool_record_confirmed_migrating_status(
@@ -3595,6 +3580,12 @@ async fn deliver_due_outbox(state: &Arc<AppState>, ms: &ChannelState) -> Result<
     };
     let mut first_error = None;
     for pending in due {
+        if !channel_active(state, ms).await {
+            break;
+        }
+        if pending.identity_id > 0 && !identity_enabled(ms, pending.identity_id)? {
+            continue;
+        }
         if let Err(e) = append_outbound(state, ms, &pending).await {
             let retry_at = now_ms() + OUTBOX_RETRY_INTERVAL.as_millis() as i64;
             ms.db
@@ -3808,12 +3799,21 @@ async fn local_sender_snapshot(
     }
 }
 
+fn identity_enabled(ms: &ChannelState, identity_id: i64) -> Result<bool, String> {
+    ms.identity_db.identity_by_id(identity_id)
+        .map(|row| row.is_some_and(|r| r.enabled))
+        .map_err(|e| e.to_string())
+}
+
 async fn validated_local_sender(
     state: &Arc<AppState>,
     ms: &ChannelState,
     ctx: IdentityCtx,
 ) -> Result<LocalChannelSender, String> {
     let IdentityCtx { identity_id, auth, xid, secret } = ctx;
+    if !identity_enabled(ms, identity_id)? {
+        return Err("private channels are disabled for this identity".into());
+    }
     let snapshot = local_sender_snapshot(state, &xid).await;
     let active_addrs: Vec<String> = snapshot
         .as_ref()
@@ -3833,6 +3833,9 @@ async fn validated_local_sender(
         ms.db
             .remember_revoked_device(&norm_xid(&xid), Some(&auth), "", now_ms())
             .map_err(|error| error.to_string())?;
+        registry::share_revocations(state, &[RevokedDevice {
+            xid: norm_xid(&xid), auth_address: auth.clone(), peer_ik: String::new(),
+        }])?;
     }
     let tombstoned = ms
         .db
@@ -4022,6 +4025,11 @@ async fn stage_prepared_outbound(
     rln_batch: Option<&crate::rln::RlnReservationBatch>,
     marks: epix_channel::SendMarks<'_>,
 ) -> Result<Vec<PendingOutbound>, String> {
+    // A proof can take seconds. Check consent again before committing a
+    // new record or advancing any sessions in the durable index.
+    if !channel_active(state, ms).await {
+        return Err("channel is inactive".into());
+    }
     validate_prepared_record_sizes(&prepared, rule)?;
     let commits: Vec<_> = prepared.iter().map(|value| value.commit.clone()).collect();
     let staged = ms
@@ -4108,6 +4116,9 @@ async fn prepare_outbound_records(
     )?;
     let db_err = |error: epix_core::Error| error.to_string();
     if dests.is_empty() {
+        if !channel_active(state, ms).await {
+            return Err("channel is inactive".into());
+        }
         // Every name waits: nothing is sealed, the message is kept. A new
         // message is stored with the names it waits for in one write.
         let msg_id = match own {
@@ -4221,25 +4232,28 @@ async fn immediate_channel_delivery(
 }
 
 async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String> {
-    let ms = channel_state(s).await?;
+    let ms = channel_state(s, p).await?;
     let request = parse_channel_send_request(p)?;
     let ctx = require_identity(s, &ms, p).await?;
     let sender = validated_local_sender(&s.state, &ms, ctx).await?;
     let conv = request.conv_hint.unwrap_or_else(epix_envelope::new_conv_id);
     let members = channel_conversation_members(&request.recipients, &sender.xid);
-    // The directory holds the device bundles. The sealed record goes to Mail.
+    // The directory holds device bundles. Only the selected pool receives the record.
     let published =
         load_published_bundles(&s.state, &[ms.directory.clone()], ms.engine.as_ref(), &ms.db).await?;
     let destinations = resolve_destinations(&ms, &request, &sender, &published).await?;
 
     let _staging_outbox_guard = channel_staging_guard(&ms).await?;
     let _rule_transaction = s.state.pool_rule_transaction(&ms.xite).await;
+    if !channel_active(&s.state, &ms).await {
+        return Err("channel is inactive".into());
+    }
     let rule = s
         .state
         .pool_rules_for(&ms.xite)
         .await
         .into_iter()
-        .next()
+        .find(|r| r.is_class_2() && r.is_bound() && r.channel == ms.xite)
         .ok_or("this xite has no pool configured")?;
     let rln = channel_rln_send_context(&s.state, &ms, &rule, &sender.auth).await?;
     let send_jitter = send_jitter_max_secs(&s.state).await;
@@ -4310,7 +4324,7 @@ impl WsCommand for ChannelThreads {
         "channelThreads"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!({ "threads": [] }));
         };
@@ -4336,7 +4350,7 @@ impl WsCommand for ChannelSent {
         "channelSent"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!({ "messages": [] }));
         };
@@ -4361,7 +4375,7 @@ impl WsCommand for ChannelOutbox {
     }
 
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let Some(ctx) = resolve_identity(s, &ms, p).await? else {
             return Ok(json!({ "messages": [] }));
         };
@@ -4384,7 +4398,7 @@ impl WsCommand for ChannelConversation {
         "channelConversation"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let conv = p
             .as_array()
             .and_then(|a| a.first())
@@ -4406,7 +4420,7 @@ impl WsCommand for ChannelSearch {
         "channelSearch"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let a = p.as_array();
         let query = a.and_then(|a| a.first()).and_then(|v| v.as_str()).ok_or("channelSearch: query required")?;
         let limit = a.and_then(|a| a.get(1)).and_then(|v| v.as_i64()).unwrap_or(100);
@@ -4428,7 +4442,7 @@ impl WsCommand for ChannelMarkRead {
         "channelMarkRead"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let a = p.as_array();
         let conv = a.and_then(|a| a.first()).and_then(|v| v.as_str()).ok_or("channelMarkRead: conv_id required")?;
         let read = a.and_then(|a| a.get(1)).and_then(|v| v.as_bool()).unwrap_or(true);
@@ -4445,7 +4459,7 @@ impl WsCommand for ChannelSetConvState {
         "channelSetConvState"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let a = p.as_array().ok_or("channelSetConvState: [conv_id, {starred?, archived?}]")?;
         let conv = a.first().and_then(|v| v.as_str()).ok_or("channelSetConvState: conv_id required")?;
         let opts = a.get(1);
@@ -4464,7 +4478,7 @@ impl WsCommand for ChannelDeleteLocal {
         "channelDeleteLocal"
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
-        let ms = channel_state(s).await?;
+        let ms = channel_state(s, p).await?;
         let conv = p.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).ok_or("channelDeleteLocal: conv_id required")?;
         let ctx = require_identity(s, &ms, p).await?;
         ms.db.delete_conversation(ctx.identity_id, conv).map_err(|e| e.to_string())?;
@@ -4772,7 +4786,7 @@ mod multi_device_tests {
     #[tokio::test]
     async fn failed_or_zero_peer_publish_keeps_the_exact_outbox_row() {
         use base64::Engine as _;
-        use epix_content::{pool, record_signed_data};
+        use epix_content::pool;
         use epix_ui::state::{AppState, XiteEntry};
         use epix_xite::XiteStorage;
         use std::sync::Arc;
@@ -4791,8 +4805,12 @@ mod multi_device_tests {
                     storage: XiteStorage::new(&root),
                     content: Some(json!({
                         "address": XITE,
-                        "pool": { "channels": {
-                            "dir": "pool", "class": "epix-pool-1", "since_week": 0,
+                        "pool": { "another": {
+                            "dir": "other", "class": "epix-pool-1", "since_week": 0,
+                            "fanout": 2, "pow_bits": 0, "pad_buckets": [64],
+                            "max_record_bytes": 4096, "max_shard_bytes": 1_000_000
+                        }, "channels": {
+                            "dir": "pool", "class": "epix-pool-2", "since_week": 0,
                             "fanout": 2, "pow_bits": 0, "pad_buckets": [64],
                             "max_record_bytes": 4096, "max_shard_bytes": 1_000_000
                         }}
@@ -4800,7 +4818,10 @@ mod multi_device_tests {
                 },
             )
             .await;
-        let rule = state.pool_rules_for(XITE).await.remove(0);
+        let rules = state.pool_rules_for(XITE).await;
+        assert_eq!(rules.len(), 2);
+        assert!(!rules[0].is_class_2());
+        let rule = rules.into_iter().find(|rule| rule.is_class_2()).unwrap();
         let epoch = pool::epoch_now(super::now_ms());
         let tag = [7u8; 32];
         let key = epix_crypt::new_seed();
@@ -4812,7 +4833,7 @@ mod multi_device_tests {
             "pow": 0,
             "author": epix_crypt::privatekey_to_address(&key).unwrap(),
         });
-        record["sign"] = json!(epix_crypt::sign(&record_signed_data(&record), &key).unwrap());
+        record["sign"] = json!(epix_crypt::sign(&pool::signed_data(&record, &rule), &key).unwrap());
         let shard = pool::shard_path(&rule, epoch, &tag);
 
         let db_path = home.path().join("private").join("channels.db");
@@ -4923,8 +4944,12 @@ mod multi_device_tests {
                     storage: XiteStorage::new(&root),
                     content: Some(json!({
                         "address": XITE,
-                        "pool": { "channels": {
-                            "dir": "pool", "class": "epix-pool-1", "since_week": 0,
+                        "pool": { "another": {
+                            "dir": "other", "class": "epix-pool-1", "since_week": 0,
+                            "fanout": 2, "pow_bits": 0, "pad_buckets": [64],
+                            "max_record_bytes": 4096, "max_shard_bytes": 1_000_000
+                        }, "channels": {
+                            "dir": "pool", "class": "epix-pool-2", "since_week": 0,
                             "fanout": 4, "pow_bits": 0, "pad_buckets": [64],
                             "max_record_bytes": 4096, "max_shard_bytes": 1_000_000
                         }}
@@ -5118,7 +5143,7 @@ mod readiness_tests {
         });
         state.update_content(&address, Some(root.clone())).await;
         assert_eq!(channel_readiness(&state, &ms).await.0, "ready");
-        super::ensure_channel_xite(&state, &ms).await;
+        ms.channel_ready.store(true, std::sync::atomic::Ordering::Release);
         assert!(super::ensure_initial_scan(&state, &ms).await);
         assert!(admission.is_member(&address, &member));
         assert!(state.server_errors().await.is_empty());
@@ -5411,7 +5436,7 @@ mod client_xite_tests {
         let state = epix_ui::state::AppState::new("test");
         let mut events = state.subscribe_events();
         let ev = json!({ "type": "new_message", "app": "mail", "conv_id": "cv1" });
-        deliver_channel_event(&state, ev).await;
+        deliver_channel_event(&state, super::mail_xite(), ev).await;
         let targets: Vec<Option<String>> = std::iter::from_fn(|| events.try_recv().ok())
             .filter(|ev| ev.payload.contains("\"channelEvent\""))
             .map(|ev| ev.target)
@@ -5434,11 +5459,11 @@ mod client_xite_tests {
         };
         let ev = json!({ "type": "setup", "xid": "a.epix", "state": "published" });
 
-        deliver_channel_event(&state, ev.clone()).await;
+        deliver_channel_event(&state, super::mail_xite(), ev.clone()).await;
         assert_eq!(channel_events(&mut events), 1, "Mail gets it on a normal node");
 
         state.config_set("ui_restrict", json!(true)).await;
-        deliver_channel_event(&state, ev).await;
+        deliver_channel_event(&state, super::mail_xite(), ev).await;
         assert_eq!(channel_events(&mut events), 0, "no page gets it on a gateway");
     }
 }
@@ -5828,10 +5853,7 @@ mod hardening_tests {
         assert!(run(&bundles, &records).0.is_empty());
     }
 
-    /// Only Epix Mail has a channel in this release, so only its pages, a
-    /// xite the user gave ADMIN and the operator's own session reach the
-    /// channel commands. The grants an older node stored for other xites
-    /// (`CHANNELS`, `Channels:<app>`) open nothing.
+    /// Legacy grants never confer identity administration rights.
     #[tokio::test]
     async fn a_channel_grant_from_an_older_node_opens_nothing() {
         use epix_ui::state::{AppState, XiteEntry};

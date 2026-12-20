@@ -2085,6 +2085,7 @@ async fn render_wrapper(
         ("file_inner_path", script_string(&inner_path)),
         ("query_string", script_string(&query_string)),
         ("address", script_string(&wrapper_identity)),
+        ("xid_xite_address", crate::state::XID_XITE_ADDRESS.into()),
         ("wrapper_nonce", nonce),
         ("wrapper_key", wrapper_key),
         ("ajax_key", ajax_key),
@@ -4132,9 +4133,14 @@ async fn handle_ws(
     // dropped (EpixNet writes to each websocket's own queue the same way).
     let mut broadcast_rx = ctx.state.subscribe_events();
     let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Pumped>();
+    let bound_xite = session.xite.clone();
     let pump = tokio::spawn(async move {
         loop {
             let item = match broadcast_rx.recv().await {
+                // Keep private messages out of unrelated sockets' queues.
+                // The wider siteChanged subscriptions below apply only to
+                // ordinary Xite updates. Missing targets fail closed.
+                Ok(ev) if ev.target_only && (ev.target.is_none() || ev.target != bound_xite) => continue,
                 Ok(ev) => Pumped::Event(ev),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Pumped::Lagged,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

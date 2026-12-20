@@ -156,10 +156,8 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "button:identityDiscover",
     ),
     // --- Channels (metadata-private mail / DMs / forum over the envelope pool)
-    // ON by default. Key bundles live in the xID xite and every channel xite
-    // owns its pool; the node adds both xID and Epix Mail by itself, so
-    // encrypted mail works out of the box for every linked identity. Which
-    // xites those are is not a setting. The default MUST match the
+    // ON by default. Key bundles live in xID. Each channel xite owns
+    // its own pool, and Epix Mail is optional. The default MUST match the
     // ChannelPlugin's code default (`config_bool("channel_enabled", true)`) -
     // a test in epix-plugins pins it.
     ("Channels", "channel_enabled", "Private channels", "true", "bool"),
@@ -167,7 +165,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ("Channels", "channel_send_jitter_max_secs", "Send delay (seconds)", "0", "text"),
     ("Channels", "channel_burst_jitter_max_secs", "Group send gap (seconds)", "60", "text"),
     ("Channels", "channel_feed_snippets", "Message snippets", "false", "bool"),
-    // Badge each identity's unread mail separately on the dashboard. Off
+    // Badge each identity's unread messages separately on the dashboard. Off
     // collapses them into one badge, so a shared screen does not reveal which
     // personas this node holds.
     ("Channels", "channel_feed_per_identity", "Unread badges by identity", "true", "bool"),
