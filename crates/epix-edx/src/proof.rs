@@ -15,10 +15,11 @@ fn payload(challenge: &str, address: &str, public: &str) -> String {
 
 pub fn sign(challenge: &str, key: &str, seed: &[u8; 32]) -> Result<Vec<u8>, String> {
     let address = epix_crypt::privatekey_to_address(key).map_err(|e| e.to_string())?;
-    let public = hybrid::public_key(seed);
+    let signing_key = hybrid::SigningKey::from_seed(seed);
+    let public = signing_key.public_key();
     let body = payload(challenge, &address, &public);
     let classic = epix_crypt::sign(&body, key).map_err(|e| e.to_string())?;
-    let dsa = hybrid::sign_detached(seed, DOMAIN, body.as_bytes())?;
+    let dsa = signing_key.sign_detached(DOMAIN, body.as_bytes())?;
     Ok([classic.as_bytes(), public.as_bytes(), dsa.as_bytes()].concat())
 }
 

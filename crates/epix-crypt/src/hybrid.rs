@@ -3,31 +3,45 @@
 //! The seed must come from a separate secret, never the classical scalar.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, SigningKey, VerifyingKey};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 
-fn signer(seed: &[u8; 32]) -> SigningKey<MlDsa65> {
-    SigningKey::from_seed(seed.into())
+/// Expand the seed once for a proof which includes its own public key.
+/// Keep this key local to the signing operation.
+pub struct SigningKey(ml_dsa::SigningKey<MlDsa65>);
+
+impl SigningKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(ml_dsa::SigningKey::from_seed(seed.into()))
+    }
+
+    pub fn public_key(&self) -> String {
+        STANDARD.encode(self.0.as_ref().encode())
+    }
+
+    /// An explicit FIPS 204 context separates the different protocols.
+    pub fn sign_detached(&self, domain: &str, message: &[u8]) -> Result<String, String> {
+        if domain.is_empty() {
+            return Err("Missing ML-DSA context".into());
+        }
+        self.0
+            .expanded_key()
+            .sign_deterministic(message, domain.as_bytes())
+            .map(|sig| STANDARD.encode(sig.encode()))
+            .map_err(|_| "ML-DSA signing failed".to_owned())
+    }
 }
 
 pub fn public_key(seed: &[u8; 32]) -> String {
-    STANDARD.encode(signer(seed).as_ref().encode())
+    SigningKey::from_seed(seed).public_key()
+}
+
+pub fn sign_detached(seed: &[u8; 32], domain: &str, message: &[u8]) -> Result<String, String> {
+    SigningKey::from_seed(seed).sign_detached(domain, message)
 }
 
 fn decode(input: &str, dest: &mut [u8]) -> bool {
     base64::encoded_len(dest.len(), true) == Some(input.len())
         && STANDARD.decode_slice(input, dest).ok() == Some(dest.len())
-}
-
-/// Use an explicit FIPS 204 context so a signature cannot be reused across protocols.
-pub fn sign_detached(seed: &[u8; 32], domain: &str, message: &[u8]) -> Result<String, String> {
-    if domain.is_empty() {
-        return Err("Missing ML-DSA context".into());
-    }
-    signer(seed)
-        .expanded_key()
-        .sign_deterministic(message, domain.as_bytes())
-        .map(|sig| STANDARD.encode(sig.encode()))
-        .map_err(|_| "ML-DSA signing failed".to_owned())
 }
 
 pub fn verify_detached(public_key: &str, domain: &str, message: &[u8], signature: &str) -> bool {
@@ -105,19 +119,20 @@ impl Proof {
         purpose: &str,
         message: &str,
     ) -> Result<Self, String> {
+        let signing_key = SigningKey::from_seed(seed);
         let mut proof = Self {
             v: 1,
             signer: crate::privatekey_to_address(private)?,
             xite: xite.to_owned(),
             role: role.to_owned(),
             purpose: purpose.to_owned(),
-            ml_dsa_65: public_key(seed),
+            ml_dsa_65: signing_key.public_key(),
             secp256k1: String::new(),
             signature: String::new(),
         };
         let transcript = proof.transcript(message)?;
         proof.secp256k1 = crate::sign_keccak(&transcript, private)?;
-        proof.signature = sign_detached(seed, MESSAGE_DOMAIN, transcript.as_bytes())?;
+        proof.signature = signing_key.sign_detached(MESSAGE_DOMAIN, transcript.as_bytes())?;
         Ok(proof)
     }
 
