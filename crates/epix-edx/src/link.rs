@@ -40,6 +40,7 @@ pub async fn dial(stream: PeerStream) -> io::Result<Link> {
     let sec = noise::secure_initiator(stream).await?;
     let (mut conn, incoming) = Conn::start(sec.stream, true);
     conn.binding = Some(sec.handshake_hash);
+    conn.pumps = Some(sec.pumps);
     Ok(Link { conn, incoming, handshake_hash: sec.handshake_hash })
 }
 
@@ -54,6 +55,7 @@ pub async fn accept(stream: PeerStream) -> io::Result<Link> {
     let sec = noise::secure_responder(stream).await?;
     let (mut conn, incoming) = Conn::start(sec.stream, false);
     conn.binding = Some(sec.handshake_hash);
+    conn.pumps = Some(sec.pumps);
     Ok(Link { conn, incoming, handshake_hash: sec.handshake_hash })
 }
 

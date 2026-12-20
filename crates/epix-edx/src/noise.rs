@@ -98,6 +98,7 @@ pub fn verify_binding<'a>(
 /// A secured stream plus the session facts the handshake produced.
 pub struct Secured {
     pub stream: PeerStream,
+    pub(crate) pumps: [tokio::task::AbortHandle; 2],
     /// Uniquely fingerprints this session; what the binding signs.
     pub handshake_hash: [u8; 32],
     /// The peer's Noise static public key (NOT its identity - identity
@@ -197,10 +198,15 @@ async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
     // a peer that stays connected and silent, and the socket plus its registry
     // row leak for the life of the process even after the idle reaper fired.
     let (gone_tx, gone_rx) = tokio::sync::mpsc::channel::<()>(1);
-    spawn_outbound_pump(net_read, inner_write, transport.clone(), gone_tx);
-    spawn_inbound_pump(inner_read, net_write, transport, gone_rx);
+    let writer = spawn_outbound_pump(net_read, inner_write, transport.clone(), gone_tx);
+    let reader = spawn_inbound_pump(inner_read, net_write, transport, gone_rx);
 
-    Ok(Secured { stream: Box::pin(user), handshake_hash, remote_static })
+    Ok(Secured {
+        stream: Box::pin(user),
+        pumps: [writer, reader],
+        handshake_hash,
+        remote_static,
+    })
 }
 
 /// Outbound pump: plaintext -> records, nonce = record index. Owns the write
@@ -211,7 +217,8 @@ fn spawn_outbound_pump<R, W>(
     mut inner_write: W,
     ts: Arc<snow::StatelessTransportState>,
     gone_tx: tokio::sync::mpsc::Sender<()>,
-) where
+) -> tokio::task::AbortHandle
+where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -248,7 +255,7 @@ fn spawn_outbound_pump<R, W>(
         // releases the other half of the caller's stream.
         let _ = inner_write.shutdown().await;
         drop(gone_tx);
-    });
+    }).abort_handle()
 }
 
 /// Inbound pump: records -> plaintext, nonce = record index. Any tamper fails
@@ -259,7 +266,8 @@ fn spawn_inbound_pump<R, W>(
     mut net_write: W,
     transport: Arc<snow::StatelessTransportState>,
     mut gone_rx: tokio::sync::mpsc::Receiver<()>,
-) where
+) -> tokio::task::AbortHandle
+where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -302,7 +310,7 @@ fn spawn_inbound_pump<R, W>(
             }
         }
         let _ = net_write.shutdown().await;
-    });
+    }).abort_handle()
 }
 
 #[cfg(test)]

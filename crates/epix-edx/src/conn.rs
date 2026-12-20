@@ -113,6 +113,9 @@ pub struct Conn {
     /// Retain the transcript on all established EDX links. In particular,
     /// overlay peers keep their distinct reach policy without skipping proof.
     pub(crate) binding: Option<[u8; 32]>,
+    /// Only explicit shutdown cancels the Noise pumps. Normal closes drain
+    /// queued frames through the duplex stream.
+    pub(crate) pumps: Option<[tokio::task::AbortHandle; 2]>,
     /// Priority lane: control frames (Hello/Ack/Ping/Pong/Cancel/Resp) and
     /// first-paint range data. The writer drains this fully before touching
     /// `bulk`, so tight traffic preempts a large background transfer sharing
@@ -206,7 +209,7 @@ impl Conn {
         // going away.
         spawn_reader(read_half, shared.clone(), hi_tx.downgrade(), in_tx, gone_rx, in_budget);
 
-        (Conn { binding: None, outbound: hi_tx, bulk: lo_tx, inner, shared }, in_rx)
+        (Conn { binding: None, pumps: None, outbound: hi_tx, bulk: lo_tx, inner, shared }, in_rx)
     }
 
     fn alloc_stream(&self) -> u64 {
@@ -235,6 +238,13 @@ impl Conn {
         // writer between selects still sees it on its next poll.
         self.shared.closed.store(true, Ordering::Relaxed);
         self.shared.shutdown.notify_one();
+        // A lost mesh relay can strand a pump in flush awaiting a receipt.
+        // Release both stream halves so an immediate redial gets a new link.
+        if let Some(pumps) = &self.pumps {
+            for pump in pumps {
+                pump.abort();
+            }
+        }
     }
 
     /// How many handles share this link. The reader and writer tasks hold

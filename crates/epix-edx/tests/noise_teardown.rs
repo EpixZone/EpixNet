@@ -10,7 +10,7 @@
 //! zero activity, still listed after two and a half hours.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -21,6 +21,13 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 struct Tracked {
     inner: DuplexStream,
     dropped: Arc<AtomicUsize>,
+    gate: Arc<FlushGate>,
+}
+
+#[derive(Default)]
+struct FlushGate {
+    blocked: AtomicBool,
+    waiting: tokio::sync::Notify,
 }
 
 impl Drop for Tracked {
@@ -48,6 +55,10 @@ impl AsyncWrite for Tracked {
         Pin::new(&mut self.inner).poll_write(cx, data)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.gate.blocked.load(Ordering::SeqCst) {
+            self.gate.waiting.notify_one();
+            return Poll::Pending;
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -68,7 +79,11 @@ async fn settle() {
 async fn dropping_the_tunnel_frees_the_stream_while_the_peer_stays_connected() {
     let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
     let dropped = Arc::new(AtomicUsize::new(0));
-    let tracked = Tracked { inner: srv_io, dropped: dropped.clone() };
+    let tracked = Tracked {
+        inner: srv_io,
+        dropped: dropped.clone(),
+        gate: Arc::default(),
+    };
 
     let (srv, cli) = tokio::join!(
         epix_edx::noise::secure_responder(Box::pin(tracked)),
@@ -92,6 +107,37 @@ async fn dropping_the_tunnel_frees_the_stream_while_the_peer_stays_connected() {
          neither half stays parked on the socket"
     );
     drop(cli);
+}
+
+/// The last radio packet is waiting for a receipt when the relay vanishes.
+/// A redial must not wait for the old link's delivery timeout.
+#[tokio::test]
+async fn explicit_shutdown_frees_a_mesh_stream_blocked_in_flush() {
+    let (server, client) = tokio::io::duplex(64 * 1024);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(FlushGate::default());
+    let tracked = Tracked {
+        inner: client,
+        dropped: dropped.clone(),
+        gate: gate.clone(),
+    };
+    let (server, client) = tokio::join!(
+        epix_edx::link::accept_overlay(Box::pin(server)),
+        epix_edx::link::dial_overlay(Box::pin(tracked)),
+    );
+    let (peer, _requests) = server.unwrap();
+    let (connection, _incoming) = client.unwrap();
+    gate.blocked.store(true, Ordering::SeqCst);
+    let ping = connection.clone();
+    let task = tokio::spawn(async move { ping.ping().await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), gate.waiting.notified())
+        .await
+        .expect("the write reached the mesh stream");
+    connection.shutdown();
+    settle().await;
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(task.is_finished());
+    peer.shutdown();
 }
 
 /// The tunnel still carries traffic both ways. A teardown signal that fired
