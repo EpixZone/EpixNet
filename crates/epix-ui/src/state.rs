@@ -27808,6 +27808,40 @@ impl AppState {
         .map_err(|error| format!("Root signing completion failed: {error}"))?
     }
 
+    /// Prefer the operator's on-disk edits and keep the new timestamp
+    /// strictly later than the draft, even if the clock moved backwards.
+    fn root_signing_view(
+        canonical: String,
+        storage: XiteStorage,
+        managed_content: Option<Value>,
+        version: &str,
+    ) -> Result<(Xite, f64), String> {
+        let addr = Address::parse(canonical).map_err(|error| error.to_string())?;
+        let mut view = Xite::new(addr, storage);
+        view.content = match view.storage.read("content.json") {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|error| format!("could not parse content.json before signing: {error}"))?,
+            ),
+            Err(epix_core::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => managed_content,
+            Err(error) => {
+                return Err(format!("could not read content.json before signing: {error}"));
+            }
+        };
+        if let Some(map) = view.content.as_mut().and_then(Value::as_object_mut) {
+            map.insert("epixnet_version".into(), json!(version));
+        }
+        let previous_modified = view
+            .content
+            .as_ref()
+            .and_then(|content| content.get("modified"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let modified = (now_secs() as f64).max(previous_modified + 1.0);
+        Ok((view, modified))
+    }
+
     async fn sign_xite_with_owned(
         &self,
         address: &str,
@@ -27878,29 +27912,9 @@ impl AppState {
                         }
                     }
                 }
-                let addr = Address::parse(canonical.clone()).map_err(|error| error.to_string())?;
-                let mut view = Xite::new(addr, storage.clone());
-                view.content = match storage.read("content.json") {
-                    Ok(bytes) => Some(
-                        serde_json::from_slice::<Value>(&bytes)
-                            .map_err(|error| format!("could not parse content.json before signing: {error}"))?,
-                    ),
-                    Err(epix_core::Error::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound => managed_content,
-                    Err(error) => {
-                        return Err(format!("could not read content.json before signing: {error}"));
-                    }
-                };
-                if let Some(map) = view.content.as_mut().and_then(Value::as_object_mut) {
-                    map.insert("epixnet_version".into(), json!(version));
-                }
-                let previous_modified = view
-                    .content
-                    .as_ref()
-                    .and_then(|content| content.get("modified"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let modified = (now_secs() as f64).max(previous_modified + 1.0);
+                let (view, modified) = Self::root_signing_view(
+                    canonical, storage, managed_content, &version,
+                )?;
                 let draft_key = epix_content::publisher::public_key(
                     view.content.as_ref().unwrap_or(&Value::Null),
                 )?;

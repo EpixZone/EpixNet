@@ -165,6 +165,23 @@ fn unsigned_root(
     Ok(fresh)
 }
 
+fn check_candidate_signer(owner: &str, signer: &str, candidate: &Value) -> Result<(), String> {
+    if signer != owner {
+        if !signers::delegates(owner, candidate)?.iter().any(|id| id == signer) {
+            return Err("This address is not authorized to sign this xite".into());
+        }
+        if candidate.get("evx").is_some() && candidate[signers::POLICY]["publish"] != true {
+            return Err("The owner must remove and re-add legacy signers to grant EVX publishing access".into());
+        }
+    }
+    if candidate["signs"].get(signer).is_some() {
+        return Err(
+            "This address already signed the update. Choose a different signer.".into(),
+        );
+    }
+    Ok(())
+}
+
 // Retain the manifest and tree locks through the entire blocking preparation,
 // including when the original WebSocket task is cancelled.
 fn prepare(
@@ -238,19 +255,7 @@ fn prepare(
                 Operation::Complete { prompt, .. } => prompt.signer.clone(),
                 Operation::Change { .. } => unreachable!(),
             };
-            if signer != owner {
-                if !signers::delegates(&owner, &candidate)?.contains(&signer) {
-                    return Err("This address is not authorized to sign this xite".into());
-                }
-                if candidate.get("evx").is_some() && candidate[signers::POLICY]["publish"] != true {
-                    return Err("The owner must remove and re-add legacy signers to grant EVX publishing access".into());
-                }
-            }
-            if candidate["signs"].get(&signer).is_some() {
-                return Err(
-                    "This address already signed the update. Choose a different signer.".into(),
-                );
-            }
+            check_candidate_signer(&owner, &signer, &candidate)?;
             let payload = domain(&owner, &candidate);
             let signature = match op {
                 Operation::Local { key, .. } => match publisher_seed.filter(|_| signer == owner) {

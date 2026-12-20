@@ -59,6 +59,8 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 bridges = ["arti-client/bridge-client", "arti-client/pt-client", "dep:iptproxy-sys"]
 
 [dev-dependencies]
+# Inspect the process provider installed by the real bootstrap path.
+rustls = { version = "0.23", default-features = false }
 # Independent Ed25519 verifier for the OnionKey signing test.
 ed25519-dalek = { version = "3", default-features = false }
 # Compare Arti's storage permission settings in tests.

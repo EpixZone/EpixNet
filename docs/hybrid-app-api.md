@@ -9,6 +9,11 @@ hybrid protection should fail if a peer lacks the command or its credential.
 
 ## Signing and verification
 
+Select a linked xID for the Xite before using `hybridSign`, `cryptHybridSign`,
+`hybridRecipient` or `hybridDecrypt`. Publisher challenges use the enrolled
+owner directly. For offline identities without an xID, use
+[local profiles](local-profiles.md).
+
 Use `hybridSign` with a `purpose` and `message`. The wrapper asks the user to
 confirm the exact challenge and origin. Choose a purpose of 1–64 ASCII
 letters, digits or `_.-/` and a nonempty UTF-8 message up to 4,096 bytes.
