@@ -14343,51 +14343,9 @@ impl AppState {
                 )
                 .map_err(|error| error.to_string())?;
             let content: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-            let (archive_targets, archive_prune_dirs) = if content.get("user_contents").is_some() {
-                let accepted_contents = self
-                    .verified_manifest_contents
-                    .read()
-                    .expect("verified_manifest_contents")
-                    .get(&lease.canonical)
-                    .cloned()
-                    .unwrap_or_default();
-                let accepted_chains = self
-                    .verified_manifest_chains
-                    .read()
-                    .expect("verified_manifest_chains")
-                    .get(&lease.canonical)
-                    .cloned()
-                    .unwrap_or_default();
-                let previous_archive_contents = accepted_contents
-                    .iter()
-                    .filter(|(path, _)| {
-                        path.as_str() == inner_path
-                            || accepted_chains
-                                .get(path.as_str())
-                                .is_some_and(|chain| chain.iter().any(|entry| entry == inner_path))
-                    })
-                    .map(|(path, value)| (path.clone(), value.clone()))
-                    .collect::<HashMap<_, _>>();
-                let mut protected_archive_contents = accepted_contents
-                    .into_iter()
-                    .filter(|(path, _)| {
-                        path != inner_path
-                            && !accepted_chains
-                                .get(path)
-                                .is_some_and(|chain| chain.iter().any(|entry| entry == inner_path))
-                    })
-                    .collect::<HashMap<_, _>>();
-                protected_archive_contents.insert(inner_path.to_string(), content.clone());
-                Self::accepted_archive_plan(
-                    &xite.storage,
-                    inner_path,
-                    &content,
-                    &previous_archive_contents,
-                    &protected_archive_contents,
-                )?
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let (archive_targets, archive_prune_dirs) = self.child_archive_plan(
+                &lease.canonical, &xite.storage, inner_path, &content,
+            )?;
             let (merge_signers, merge_limits) = Self::verified_child_merge_rules(
                 &lease.canonical,
                 &xite.storage,
@@ -14497,16 +14455,23 @@ impl AppState {
                 .await;
         }
         if first_slot {
-            self.register_xid_slot(&lease, &xite.storage).await;
+            self.register_xid_slot(lease, &xite.storage).await;
         } else {
-            self.register_new_manifest_objects(&lease.canonical, &xite.storage, transaction, Vec::new()).await;
+            self.register_new_manifest_objects(
+                &lease.canonical, &xite.storage, transaction, Vec::new(),
+            ).await;
         }
+        self.ingest_promoted_files(key, lease, &promoted).await;
+        Ok(promoted)
+    }
+
+    async fn ingest_promoted_files(&self, key: &str, lease: &ManifestLease, promoted: &[String]) {
         let merge_paths = epix_content::declared_merge_files(&lease.content)
             .into_iter()
-            .map(|relative| Self::child_merge_full_path(inner_path, &relative))
+            .map(|relative| Self::child_merge_full_path(&lease.governing, &relative))
             .collect::<std::collections::HashSet<_>>();
         let mut promoted_merge = false;
-        for promoted_path in &promoted {
+        for promoted_path in promoted {
             self.note_materialized(key, promoted_path).await;
             self.ingest_file_from(key, promoted_path, None).await;
             promoted_merge |= merge_paths.contains(promoted_path);
@@ -14514,7 +14479,6 @@ impl AppState {
         if promoted_merge {
             self.recompute_feeds(key).await;
         }
-        Ok(promoted)
     }
 
     async fn commit_pending_child(
@@ -26723,6 +26687,33 @@ impl AppState {
             }
         }
         Ok(())
+    }
+
+    /// A leaf cannot archive other directories. Only a manifest governing
+    /// user content needs a snapshot of the rest of the accepted tree.
+    fn child_archive_plan(
+        &self,
+        canonical: &str,
+        storage: &XiteStorage,
+        path: &str,
+        candidate: &Value,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        if candidate.get("user_contents").is_none() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (previous, mut protected): (HashMap<_, _>, HashMap<_, _>) = {
+            let chains = self.verified_manifest_chains.read().expect("verified_manifest_chains");
+            let contents = self.verified_manifest_contents.read().expect("verified_manifest_contents");
+            contents.get(canonical).into_iter().flatten()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .partition(|(key, _)| {
+                    key == path || chains.get(canonical)
+                        .and_then(|index| index.get(key))
+                        .is_some_and(|chain| chain.iter().any(|entry| entry == path))
+                })
+        };
+        protected.insert(path.to_string(), candidate.clone());
+        Self::accepted_archive_plan(storage, path, candidate, &previous, &protected)
     }
 
     /// Build an archive plan only from the prior accepted manifest graph and

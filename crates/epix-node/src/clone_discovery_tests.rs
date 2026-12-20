@@ -443,11 +443,13 @@ async fn xid_million_name_lookup_requests_only_rules_and_the_selected_name() {
     let Ok(key) = std::env::var(WORKER) else {
         let key = epix_crypt::new_seed();
         let address = epix_crypt::privatekey_to_address(&key).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "clone_discovery_tests::xid_million_name_lookup_requests_only_rules_and_the_selected_name"])
             .env("EPIX_LAB_DIRECTORY_XITE", address)
             .env(WORKER, key)
-            .status().unwrap();
+            .status()
+            .await
+            .unwrap();
         assert!(status.success());
         return;
     };

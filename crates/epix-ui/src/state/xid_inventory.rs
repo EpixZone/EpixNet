@@ -17,7 +17,7 @@ const MAX_DIRECTORY_DECLARATIONS: usize = 8_000_000;
 pub(super) fn removal_limit(root: &Path) -> usize {
     let name = root
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default();
     let address = name
         .strip_prefix('.')
