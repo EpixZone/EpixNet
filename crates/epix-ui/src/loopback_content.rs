@@ -794,6 +794,7 @@ async fn read_access(
 
 async fn file_response(
     ctx: &Ctx,
+    method: &Method,
     request: &ResourceRequest<'_>,
     target: ResourceTarget,
 ) -> Response {
@@ -806,6 +807,7 @@ async fn file_response(
         Err(error) => return error.into_response(),
     };
     super::serve_file(
+        method.clone(),
         State(ctx.clone()),
         Path((target.xite, inner)),
         query,
@@ -909,7 +911,7 @@ async fn serve(
         Ok(granted) => granted,
         Err(response) => return response,
     };
-    let mut response = file_response(ctx, &request, target).await;
+    let mut response = file_response(ctx, method, &request, target).await;
     resource_headers(&mut response, &request, cors_grant, foreign_resource);
     response
 }

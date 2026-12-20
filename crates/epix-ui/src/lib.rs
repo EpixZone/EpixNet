@@ -3219,7 +3219,19 @@ fn download_wait_response(is_html: bool) -> Response {
     ).into_response()
 }
 
+// A real click in a sandboxed Xite navigates the frame. Images, scripts,
+// speculative requests and individual media ranges are transient reads.
+fn selected_file_navigation(method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+    let value = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    method == axum::http::Method::GET
+        && !headers.contains_key(header::RANGE)
+        && value("sec-fetch-user") == Some("?1")
+        && matches!(value("sec-fetch-mode"), None | Some("navigate"))
+        && matches!(value("sec-fetch-dest"), None | Some("document" | "iframe" | "frame" | "empty"))
+}
+
 async fn serve_file(
+    method: axum::http::Method,
     State(ctx): State<Ctx>,
     Path((address, mut path)): Path<(String, String)>,
     Query(q): Query<FileQuery>,
@@ -3405,9 +3417,26 @@ async fn serve_file(
             } else {
                 std::time::Duration::from_secs(45)
             };
-            let need = ctx.state.file_need(&address, &path);
+            let selected = optional && selected_file_navigation(&method, &headers)
+                && !ctx.state.ui_restrict().await;
+            let need = async {
+                if selected {
+                    ctx.state.request_optional_file(&address, &path).await
+                } else {
+                    ctx.state.file_need(&address, &path).await
+                }
+            };
             match tokio::time::timeout(need_deadline, need).await {
                 Ok(Ok(true)) => {} // on disk now - the normal Range/read path serves it
+                _ if selected && ctx.state.pending_optional_downloads(&address).await.contains(&path) => {
+                    // A non-success status keeps the browser from saving this
+                    // notice as the file. Reopening must try the local copy.
+                    return (
+                        StatusCode::NOT_FOUND,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        "Download pending. EpixNet will retry when peers are available. You can cancel in the Xite sidebar under Pending downloads.",
+                    ).into_response();
+                }
                 _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
             }
         }

@@ -108,6 +108,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "serverShutdown",
     "serverUpdate",
     "sidebarGetHtmlTag",
+    "sidebarCancelOptionalDownload",
     "sidebarGetPeers",
     "siteAdd",
     "siteDelete",
@@ -538,6 +539,13 @@ impl CommandRegistry {
         // gateway restrictions entirely (that is the sanctioned way to change a
         // locked-down node).
         let restrict = session.state.ui_restrict().await && !session.trusted;
+        // Only the user's local sidebar may control their personal queue.
+        // A page forwarded by the wrapper still carries its own small id.
+        if (cmd == "sidebarCancelOptionalDownload" && (restrict || !session.elevated(req_id)))
+            || (cmd == "sidebarGetHtmlTag" && session.wrapper && !session.elevated(req_id))
+        {
+            return Err(format!("{cmd} requires the local sidebar"));
+        }
         if crate::state::xite_signers::COMMANDS.contains(&cmd)
             && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
         {

@@ -5049,10 +5049,9 @@ async fn serve(
     // State-initiated announces (ensure_optional_peers) build the same full
     // tracker set the announce loop uses - including this bootstrap list.
     state.set_bootstrap_trackers(trackers.clone()).await;
-    // Background optional-file retry loop: any xite whose "Download optional
-    // files" / "Help distribute" toggle is on keeps fetching its missing
-    // optional files - resuming interrupted downloads at startup and retrying
-    // (with backoff) until everything arrived or the node stops. Registered
+    // Retry selected files independently of whole-Xite and directory
+    // prefetch. On-demand permission alone never selects other files.
+    // Resume at startup and when peers arrive, with backoff. Registered
     // after the bootstrap trackers so its on-demand announces have the full
     // tracker set.
     if !offline {

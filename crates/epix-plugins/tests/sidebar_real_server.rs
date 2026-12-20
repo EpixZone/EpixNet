@@ -9,6 +9,82 @@ use epix_xite::XiteStorage;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+#[tokio::test]
+async fn only_the_local_sidebar_can_see_and_cancel_a_persisted_download() {
+    use epix_ui::{command::WRAPPER_ID_BASE, WsSession};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("sidebar-test", root.path());
+    let address = state.create_xite().await.unwrap().0;
+    let other = state.create_xite().await.unwrap().0;
+    drop(state);
+
+    // Two xites have a pending file at the same path when the node restarts.
+    let path = "downloads/manual.pdf";
+    let registry_path = root.path().join("private/xites.json");
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&registry_path).unwrap()).unwrap();
+    let mut registry = read();
+    for key in [&address, &other] {
+        registry[key]["download_optional"] = json!(true);
+        registry[key]["requested_optional"][path] = json!("ab".repeat(32));
+    }
+    std::fs::write(&registry_path, registry.to_string()).unwrap();
+    let state = AppState::with_data_dir("sidebar-test", root.path());
+    assert!(state.restore_xites().await >= 2);
+    state.set_plugins(vec!["Sidebar".into()]).await;
+    let mut plugins = PluginRegistry::new();
+    plugins.register(Arc::new(SidebarPlugin));
+    let commands = plugins.command_registry();
+    let wrapper = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    let page = WsSession::new(state.clone(), Some(address.clone()));
+    let params = json!({"inner_path": path});
+    let cancel = "sidebarCancelOptionalDownload";
+    let panel = "sidebarGetHtmlTag";
+    let id = WRAPPER_ID_BASE;
+    assert!(state.xite_info(&address).await["settings"]
+        .get("requested_optional")
+        .is_none());
+    assert!(commands.dispatch(&page, cancel, &params, id).await.is_err());
+    assert!(commands
+        .dispatch(&wrapper, cancel, &params, 1)
+        .await
+        .is_err());
+    assert!(commands
+        .dispatch(&wrapper, panel, &json!({}), 1)
+        .await
+        .is_err());
+
+    state.config_set("ui_restrict", json!(true)).await;
+    let public = commands
+        .dispatch(&wrapper, panel, &json!({}), id)
+        .await
+        .unwrap();
+    assert!(!public.as_str().unwrap().contains(path));
+    assert!(commands
+        .dispatch(&wrapper, cancel, &params, id)
+        .await
+        .is_err());
+
+    state.config_set("ui_restrict", json!(false)).await;
+    let local = commands
+        .dispatch(&wrapper, panel, &json!({}), id)
+        .await
+        .unwrap();
+    assert!(local.as_str().unwrap().contains(path));
+    assert_eq!(
+        commands
+            .dispatch(&wrapper, cancel, &params, id)
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert!(state.pending_optional_downloads(&address).await.is_empty());
+    assert_eq!(state.pending_optional_downloads(&other).await, [path]);
+    let saved = read();
+    assert!(saved[&address].get("requested_optional").is_none());
+    assert!(saved[&other]["requested_optional"][path].is_string());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Node, Playwright and EPIX_BROWSER_TEST_TOOLS"]
 async fn sidebar_actions_use_the_real_server_and_persist() {

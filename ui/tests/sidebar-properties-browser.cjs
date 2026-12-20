@@ -171,6 +171,10 @@ wss.on("connection", ws => {
     else if (cmd === "siteSetLimit") {info.size_limit = Number(first); changed = true;}
     else if (cmd === "siteSetAutodownloadBigfileLimit") {info.settings.autodownload_bigfile_size_limit = Number(params.limit ?? first); changed = true;}
     else if (cmd === "siteDownloadOptionalPrevious") result = {status: "started"};
+    else if (cmd === "sidebarCancelOptionalDownload") {
+      info.sidebar_details.pending_downloads = info.sidebar_details.pending_downloads.filter(file => file !== params.inner_path);
+      changed = true;
+    }
     else if (cmd === "siteUpdate") {
       result = "Updated";
       if (!holdUpdateCompletion) setTimeout(() => publishUpdate(params.update_request_id), 30);
@@ -669,6 +673,20 @@ async function testXiteSigners(newPage) {
       "Live refresh keeps an opened storage breakdown open");
     assert.ok((await page.locator("#sidebar-panel-files").textContent()).includes("Available disk space"));
     await noOverflow(page);
+    const selected = ["first/manual.pdf", "second/Jo's <guide> & tools/manual.pdf"];
+    info.sidebar_details.pending_downloads = selected;
+    await refresh(page, "Pending downloads");
+    const rows = page.locator(".sidebar-downloads .sidebar-detail-path");
+    assert.deepEqual(await rows.allTextContents(), selected);
+    const cancel = await command(page, "sidebarCancelOptionalDownload", () => page.locator(".cancel-download").last().click());
+    assert.deepEqual(cancel.params, {inner_path: selected[1]});
+    await waitFor(page, () => document.querySelectorAll(".cancel-download").length === 1);
+    assert.deepEqual(await rows.allTextContents(), [selected[0]]);
+    assert.equal(info.settings.autodownloadoptional, false);
+    info.sidebar_details.pending_downloads = [];
+    await refresh(page, "Last selected download finished");
+    assert.equal(await page.locator(".sidebar-downloads").count(), 0);
+    results.cases.push("individual downloads show exact paths and cancel only the selected file");
     await page.locator("#input-xitelimit").fill("250");
     const limit = await command(page, "siteSetLimit", () => page.locator("#button-xitelimit").click());
     assert.equal(Array.isArray(limit.params) ? limit.params[0] : limit.params, "250");
@@ -807,8 +825,13 @@ async function testXiteSigners(newPage) {
     await cleanDesktop.close();
     for (const setup of [{width: 320, scale: 1}, {width: 390, scale: 1}, {width: 390, scale: 0.5}]) {
       scale = setup.scale;
+      info.sidebar_details.pending_downloads = ["downloads/" + "long-".repeat(20) + "archive.zip"];
       const mobile = await newPage({viewport: {width: setup.width, height: 844}, isMobile: true, hasTouch: true});
       for (const name of ["overview", "files", "manage"]) {await tab(mobile, name); await noOverflow(mobile);}
+      await tab(mobile, "files");
+      await command(mobile, "sidebarCancelOptionalDownload", () => mobile.locator(".cancel-download").tap());
+      await mobile.locator(".sidebar-downloads").waitFor({state: "detached"});
+      await tab(mobile, "manage");
       await mobile.screenshot({path: path.join(output, `mobile-${setup.width}-scale-${scale}.png`)});
       if (setup.width === 390 && scale === 1) {
         await tab(mobile, "overview");

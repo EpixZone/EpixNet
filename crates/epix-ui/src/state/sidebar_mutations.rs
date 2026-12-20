@@ -34,6 +34,18 @@ impl AppState {
         address: &str,
         change: impl Fn(&mut XiteSettings),
     ) -> Result<(), String> {
+        self.change_xite_settings_if(address, |settings| {
+            change(settings);
+            true
+        }).await.map(|_| ())
+    }
+
+    /// Skip the disk write for a duplicate request or an already removed path.
+    pub(super) async fn change_xite_settings_if(
+        &self,
+        address: &str,
+        change: impl Fn(&mut XiteSettings) -> bool,
+    ) -> Result<bool, String> {
         let _registry = self.xite_registry_lock.lock().await;
         if self.boot_restore_pending() {
             return Err("Xites are still being restored. Try again after startup.".into());
@@ -50,10 +62,12 @@ impl AppState {
                     return None;
                 }
                 let previous = xite.settings.clone();
-                change(&mut xite.settings);
-                Some((key.clone(), previous))
+                change(&mut xite.settings).then(|| (key.clone(), previous))
             })
             .collect();
+        if previous.is_empty() {
+            return Ok(false);
+        }
         let saved = self
             .xite_registry_bytes(&xites, &Default::default())
             .and_then(|bytes| self.write_xite_registry_bytes(&bytes));
@@ -63,7 +77,7 @@ impl AppState {
             }
             return Err(format!("Could not save xite settings: {error}"));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// User mutations keep the previous in-memory identity on write failure.
@@ -142,7 +156,10 @@ impl AppState {
         self.change_sidebar_settings(address, |settings| settings.serving = serving)
             .await?;
         self.private_channel_changes.send_replace(());
-        if !serving {
+        self.optional_requests.changed.send_replace(());
+        if serving {
+            self.wake_selected_for(address);
+        } else {
             self.optional_one_shots.lock().unwrap().remove(address);
         }
         self.push_xite_info(address).await;
@@ -189,11 +206,13 @@ impl AppState {
             settings.download_optional = on;
             if !on {
                 settings.autodownloadoptional = false;
+                settings.requested_optional.clear();
             }
         })
         .await?;
         if !on {
             self.optional_one_shots.lock().unwrap().remove(address);
+            self.optional_requests.changed.send_replace(());
             self.optional_prompts.lock().unwrap().remove(address);
             self.retention_consents.lock().unwrap().remove(address);
             self.set_optional_progress(address, None).await;

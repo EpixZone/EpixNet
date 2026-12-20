@@ -14,6 +14,7 @@ mod xite_removal_progress;
 mod xite_removal_transaction;
 mod private_channels;
 mod sidebar_mutations;
+mod optional_requests;
 mod sidebar_details;
 mod sidebar_peers;
 mod merger_index;
@@ -4756,6 +4757,7 @@ pub struct AppState {
     /// Woken whenever a [`CloneAttempt`] ends.
     clone_attempt_ended: tokio::sync::Notify,
     download_retry_wake: tokio::sync::Notify,
+    optional_requests: optional_requests::OptionalRequests,
     /// Xite addresses with a bulk optional-file download running
     /// ([`Self::download_optional_files`]), so overlapping triggers (the
     /// sidebar toggle plus a resync tick) don't walk the same xite twice.
@@ -6016,6 +6018,7 @@ pub fn public_settings(settings: &XiteSettings) -> Value {
     if let Value::Object(map) = &mut value {
         map.remove("wrapper_key");
         map.remove("ajax_key");
+        map.remove("requested_optional");
     }
     value
 }
@@ -6315,6 +6318,7 @@ impl AppState {
             clone_attempts: std::sync::Mutex::new(HashMap::new()),
             clone_attempt_ended: tokio::sync::Notify::new(),
             download_retry_wake: tokio::sync::Notify::new(),
+            optional_requests: Default::default(),
             optional_downloads_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             optional_one_shots: std::sync::Mutex::new(std::collections::HashSet::new()),
             optional_dirty: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -7723,6 +7727,7 @@ impl AppState {
                 settings.autodownloadoptional = prev.autodownloadoptional && prev.download_optional;
                 settings.autodownload_bigfile_size_limit = prev.autodownload_bigfile_size_limit;
                 settings.optional_help = prev.optional_help;
+                settings.requested_optional = prev.requested_optional;
                 settings.modified_files_notification = prev.modified_files_notification;
                 settings.favorite = prev.favorite;
                 // Lifetime transfer totals (the ratio badge) and the per-file
@@ -9259,6 +9264,7 @@ impl AppState {
         x.settings.autodownload_bigfile_size_limit = saved.autodownload_bigfile_size_limit;
         x.settings.download_optional = saved.download_optional;
         x.settings.optional_help = saved.optional_help;
+        x.settings.requested_optional = saved.requested_optional;
         x.settings.modified_files_notification = saved.modified_files_notification;
         x.settings.favorite = saved.favorite;
         // Lifetime transfer totals (the ratio badge) carry across restarts.
@@ -12569,6 +12575,7 @@ impl AppState {
         self.listener_wake.send_replace(());
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
+        self.wake_requested_downloads().await;
         self.request_all_xite_updates().await;
         if let Some(hook) = self.on_demand.read().await.clone() {
             hook.network_changed();
@@ -17560,6 +17567,7 @@ impl AppState {
             let mut f = self.filters.write().await;
             f["siteblocks"][xite_address] = json!({ "reason": reason, "date_added": now_secs() });
         }
+        self.optional_requests.changed.send_replace(());
         self.save_filters().await;
     }
 
@@ -17568,6 +17576,7 @@ impl AppState {
             m.remove(xite_address);
         }
         self.save_filters().await;
+        self.wake_selected_for(xite_address);
     }
 
     /// The siteblock map (`xite_address -> info`).
@@ -17709,7 +17718,7 @@ impl AppState {
     /// so the fetch runs at the tight deadline. Background work uses
     /// [`Self::file_need_background`].
     pub async fn file_need(&self, address: &str, inner_path: &str) -> Result<bool, String> {
-        self.file_need_at(address, inner_path, false, None).await
+        self.file_need_at(address, inner_path, false, None, None).await
     }
 
     /// [`Self::file_need`] for work nothing is waiting on: the retention
@@ -17723,7 +17732,7 @@ impl AppState {
         address: &str,
         inner_path: &str,
     ) -> Result<bool, String> {
-        self.file_need_at(address, inner_path, true, None).await
+        self.file_need_at(address, inner_path, true, None, None).await
     }
 
     /// [`Self::file_need_background`] for one file of the bulk worker pool:
@@ -17736,7 +17745,7 @@ impl AppState {
         inner_path: &str,
         on_fetched: EdxFetchedHook,
     ) -> Result<bool, String> {
-        self.file_need_at(address, inner_path, true, Some(on_fetched)).await
+        self.file_need_at(address, inner_path, true, Some(on_fetched), None).await
     }
 
     async fn file_need_at(
@@ -17745,12 +17754,15 @@ impl AppState {
         inner_path: &str,
         background: bool,
         on_fetched: Option<EdxFetchedHook>,
+        selected: Option<&str>,
     ) -> Result<bool, String> {
         let (entry, _, optional) = self
             .declared_entry(address, inner_path)
             .await
             .ok_or("file not declared in content.json")?;
-        if background && optional {
+        // A retry of a user-selected file has background scheduling, but
+        // is still an explicit download under the automatic size policy.
+        if background && optional && selected.is_none() {
             let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
             if self.optional_file_limit_bytes(address).await.is_some_and(|limit| size > limit) {
                 return Err("This optional file exceeds the xite's automatic file download limit".into());
@@ -17804,7 +17816,7 @@ impl AppState {
         if entry.get("b3").is_none() {
             return Err(format!("{inner_path} has no b3 and cannot be fetched"));
         }
-        self.edx_fetch_with_resume(address, inner_path, background, on_fetched).await
+        self.edx_fetch_with_resume(address, inner_path, background, on_fetched, selected).await
     }
 
     /// Fetch one EDX file, retrying a failed pass instead of surfacing the
@@ -17827,6 +17839,7 @@ impl AppState {
         inner_path: &str,
         background: bool,
         on_fetched: Option<EdxFetchedHook>,
+        selected: Option<&str>,
     ) -> Result<bool, String> {
         const ATTEMPTS: usize = 3;
         const MAX_ATTEMPTS: usize = 10;
@@ -17834,6 +17847,11 @@ impl AppState {
         let mut no_progress = 0usize;
         let mut have = self.edx_have_bytes(address, inner_path).await;
         for attempt in 1..=MAX_ATTEMPTS {
+            if let Some(expected) = selected {
+                if self.optional_object(address, inner_path).await.as_deref() != Some(expected) {
+                    return Err("Selected file has changed".into());
+                }
+            }
             let result = match &on_fetched {
                 Some(hook) => {
                     self.edx_fetch_file_pooled(address, inner_path, hook.clone()).await
@@ -33212,8 +33230,9 @@ impl AppState {
                 // The prompt was raised by ONE file; enable the toggle but fetch
                 // just that file here (trigger_download = false), not the whole
                 // optional set.
-                state.set_download_optional(&address, true, false).await;
-                let _ = state.file_need(&address, &inner_path).await;
+                if state.set_download_optional(&address, true, false).await {
+                    let _ = state.request_optional_file(&address, &inner_path).await;
+                }
                 state.push_xite_info(&address).await;
             }
         });
@@ -33788,7 +33807,8 @@ impl AppState {
     /// its candidate check, then prune schedule entries whose scope left the
     /// watched sets (toggled off, paused, or deleted).
     async fn optional_retry_tick(self: &Arc<Self>, schedule: &mut HashMap<String, (u32, i64)>) {
-        for address in self.clone_retry_dirty.lock().unwrap().drain() {
+        let dirty = std::mem::take(&mut *self.clone_retry_dirty.lock().unwrap());
+        for address in &dirty {
             schedule.remove(&format!("core:{address}"));
         }
         // Dirty addresses bypass their delay this tick.
@@ -33796,6 +33816,7 @@ impl AppState {
             schedule.remove(&format!("full:{addr}"));
             schedule.remove(&addr);
         }
+        let selections = self.retry_selected_downloads(schedule, &dirty).await;
         let flagged = self.optional_retry_flagged().await;
         for (addr, dirs) in &flagged {
             self.retry_optional_candidate(addr, dirs, schedule).await;
@@ -33843,7 +33864,8 @@ impl AppState {
         }
         schedule.retain(|key, _| match key.strip_prefix("resolve:") {
             Some(host) => resolve_watch.iter().any(|watched| watched == host),
-            None => Self::retry_key_watched(key, &flagged, &full_watch, &core_watch),
+            None => selections.contains(key)
+                || Self::retry_key_watched(key, &flagged, &full_watch, &core_watch),
         });
     }
 
@@ -37298,6 +37320,10 @@ fn next_size_limit(size_bytes: i64) -> i64 {
     }
     999999
 }
+
+#[cfg(test)]
+#[path = "state/tests/optional_request_tests.rs"]
+mod optional_request_tests;
 
 #[cfg(test)]
 #[path = "state/tests/xite_key_recovery.rs"]
