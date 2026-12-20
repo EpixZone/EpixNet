@@ -62,7 +62,7 @@ function fixture() {
 test("a xite cannot access the wrapper’s developer or wallet signing commands", () => {
   const f = fixture(), replies = [];
   f.wrapper.sendInner = message => replies.push(message);
-  for (const cmd of ["siteSignerList", "siteSignerChange", "siteSignerSign",
+  for (const cmd of ["siteSignHybrid", "siteSignerList", "siteSignerChange", "siteSignerSign",
     "siteSignerReview", "siteSignerAddress", "siteSignerPrepare", "siteSignerComplete"]) {
     const id = replies.length + 1;
     f.post({cmd, id, params: {action: "add", signer: ADDR}});

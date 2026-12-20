@@ -18669,6 +18669,9 @@ impl AppState {
     /// Delete a downloaded optional file. `optionalFileDelete`.
     pub async fn optional_file_delete(&self, address: &str, inner_path: &str,
     ) -> Result<Value, String> {
+        if Self::names_root_manifest(&crate::page_path::canonical(inner_path)?) {
+            return Err("The Xite root cannot be an optional file".into());
+        }
         let _activation = self.activation_read_fresh().await;
         let (info, optional) =
             self.file_info_any(address, inner_path).await.ok_or("file not declared")?;
@@ -27417,6 +27420,47 @@ impl AppState {
         inner_path.ends_with(".json") && !inner_path.ends_with("content.json")
     }
 
+    fn names_root_manifest(path: &str) -> bool {
+        !path.contains('/') && crate::page_path::same_name(path, "content.json")
+    }
+
+    /// Called under the manifest and tree locks. A draft may change metadata
+    /// but cannot change publisher credentials. Deleting the root would also
+    /// erase the saved pin on restart. Whole-Xite removal is a separate action.
+    async fn check_local_root_edit(
+        &self,
+        address: &str,
+        storage: &XiteStorage,
+        inner_path: &str,
+        replacement: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if !Self::names_root_manifest(inner_path) {
+            return Ok(());
+        }
+        if inner_path != "content.json" {
+            return Err("Use the exact name content.json for the Xite root".into());
+        }
+        let root = self.content(address).await;
+        if let Some(current) = root.as_ref() {
+            Xite::require_single_signer(current)?;
+        } else {
+            // A locally edited hybrid root may no longer verify on startup.
+            // Preserve the draft for re-signing without trusting its keys.
+            let stored = storage.read(inner_path).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if stored.as_ref().is_some_and(|r| r.get(epix_content::publisher::POLICY).is_some()) {
+                return Err("Sign or restore the edited hybrid Xite root first".into());
+            }
+        }
+        let draft = replacement.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        for field in [epix_content::publisher::POLICY, epix_content::record::hybrid::KEYS] {
+            if root.as_ref().and_then(|r| r.get(field)) != draft.as_ref().and_then(|r| r.get(field)) {
+                return Err("Cannot remove or change hybrid credentials through file edits".into());
+            }
+        }
+        Ok(())
+    }
+
     async fn write_file_owned(
         &self,
         address: &str,
@@ -27462,20 +27506,7 @@ impl AppState {
                 "the manifest governing {inner_path} changed while waiting to write"
             ));
         }
-        if inner_path == "content.json" {
-            let root = self.content(address).await;
-            if let Some(current) = root.as_ref() {
-                Xite::require_single_signer(current)?;
-            }
-            // A local draft becomes active immediately. It is never a source
-            // of publisher enrollment, rotation or record-key authorization.
-            let draft = serde_json::from_slice::<Value>(bytes).ok();
-            for field in [epix_content::publisher::POLICY, "epix_record_keys"] {
-                if root.as_ref().and_then(|r| r.get(field)) != draft.as_ref().and_then(|r| r.get(field)) {
-                    return Err("Change hybrid credentials through signed operator updates".into());
-                }
-            }
-        }
+        self.check_local_root_edit(address, &storage, inner_path, Some(bytes)).await?;
         let merge_file = self.is_declared_merge_file(address, inner_path).await;
         let incoming = merge_file
             .then(|| {
@@ -27696,7 +27727,8 @@ impl AppState {
             }
         };
         let is_optional = verified_optional || local_optional;
-        if governing == "content.json" && (inner_path == "content.json" || is_optional) {
+        self.check_local_root_edit(address, &storage, inner_path, None).await?;
+        if governing == "content.json" && is_optional {
             if let Some(root) = self.content(address).await {
                 Xite::require_single_signer(&root)?;
             }
@@ -48544,6 +48576,44 @@ mod tests {
         state.write_file(&address, "asset.bin", b"initial").await.unwrap();
         state.sign_xite(&address, &key).await.unwrap();
         assert_eq!(state.xite_info(&address).await["settings"]["own"], true);
+    }
+
+    #[tokio::test]
+    async fn hybrid_root_cannot_be_removed_by_local_file_operations() {
+        let dir = tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let (address, owner) = state.create_xite().await.unwrap();
+        let path = state.xite_dir(&address).unwrap().join("content.json");
+        let legacy = std::fs::read(&path).unwrap();
+        let pinned = state
+            .sign_xite_with_hybrid(&address, &owner, Default::default(), true)
+            .await
+            .unwrap();
+        for name in ["content.json", "CONTENT.JSON", "content.json. ", "content.json/."] {
+            assert!(state.delete_file(&address, name, None).await.is_err(), "{name}");
+            assert!(state.write_file(&address, name, &legacy).await.is_err(), "{name}");
+            assert!(state.optional_file_delete(&address, name).await.is_err(), "{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), pinned);
+        }
+        // A normal metadata edit preserves the policy but invalidates the old
+        // signature. The draft must stay protected until it is signed again.
+        let mut root = state.content(&address).await.unwrap();
+        root["title"] = json!("Edited");
+        let draft = serde_json::to_vec(&root).unwrap();
+        state.write_file(&address, "content.json", &draft).await.unwrap();
+        drop(state);
+
+        let state = AppState::with_data_dir("test", dir.path());
+        state.restore_xites().await;
+        assert!(state.delete_file(&address, "content.json", None).await.is_err());
+        assert!(state.write_file(&address, "content.json", &legacy).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), draft);
+        state.sign_xite(&address, &owner).await.unwrap();
+        let signed = state.content(&address).await.unwrap();
+        assert_eq!(signed["epix_publisher"], root["epix_publisher"]);
+        assert_eq!(signed["title"], "Edited");
+        assert!(state.remove_xite(&address).await);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

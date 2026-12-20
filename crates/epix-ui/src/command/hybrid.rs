@@ -204,8 +204,143 @@ impl WsCommand for Hybrid {
 #[cfg(test)]
 mod tests {
     use super::{Hybrid, WsCommand, WsSession};
-    use crate::{command::CommandRegistry, state::AppState};
+    use crate::{
+        command::{CommandRegistry, WRAPPER_ID_BASE},
+        state::AppState,
+    };
     use serde_json::{json, Value};
+
+    fn enrollment(key: &str) -> Value {
+        json!({"inner_path":"content.json","privatekey":key,"update_changed_files":true})
+    }
+
+    #[tokio::test]
+    async fn hybrid_enrollment_requires_local_wrapper_authority_even_for_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("hybrid", dir.path());
+        let (site, key) = state.create_xite().await.unwrap();
+        state.add_permission(&site, "ADMIN").await;
+        assert!(state.xite_has_admin(&site).await);
+        let registry = CommandRegistry::with_defaults();
+        let wrapper = WsSession::new_wrapper(state.clone(), Some(site.clone()));
+        let unbound = WsSession::new_wrapper(state.clone(), None);
+        let page = WsSession::new(state.clone(), Some(site.clone()));
+        let operator = WsSession::new_trusted(state.clone(), Some(site.clone()));
+        let params = enrollment(&key);
+        let cmd = "siteSignHybrid";
+        let elevated = WRAPPER_ID_BASE;
+        for (caller, id) in [
+            (&wrapper, elevated - 1),
+            (&page, elevated),
+            (&page, i64::MAX),
+            (&unbound, elevated),
+        ] {
+            assert!(registry.dispatch(caller, cmd, &params, id).await.is_err());
+        }
+        let rebound = json!([site, cmd, params]);
+        for caller in [&wrapper, &operator] {
+            assert!(registry
+                .dispatch(caller, "as", &rebound, elevated)
+                .await
+                .is_err());
+        }
+        state.config_set("ui_restrict", json!(true)).await;
+        assert!(registry
+            .dispatch(&wrapper, cmd, &params, elevated)
+            .await
+            .is_err());
+        assert!(state
+            .content(&site)
+            .await
+            .unwrap()
+            .get("epix_publisher")
+            .is_none());
+        // Only the filesystem-guarded admin socket can enroll on a gateway.
+        assert_eq!(
+            registry.dispatch(&operator, cmd, &params, 1).await.unwrap(),
+            "hybrid-v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_enrollment_requires_the_exact_bound_root_and_owner_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("hybrid", dir.path());
+        let (site, key) = state.create_xite().await.unwrap();
+        let (other, other_key) = state.create_xite().await.unwrap();
+        let registry = CommandRegistry::with_defaults();
+        let wrapper = WsSession::new_wrapper(state.clone(), Some(site.clone()));
+        let original = state.content(&site).await.unwrap();
+        let cmd = "siteSignHybrid";
+        for bad in [
+            json!({"privatekey": key}),
+            json!({"inner_path":"content.json"}),
+            json!({"inner_path":"data/users/content.json","privatekey":key}),
+            json!({"inner_path":format!("merged-Test/{other}/content.json"),"privatekey":other_key}),
+            json!({"inner_path":format!("cors-{other}/content.json"),"privatekey":other_key}),
+            json!({"inner_path":"content.json","address":other,"privatekey":key}),
+            enrollment(&other_key),
+        ] {
+            assert!(registry
+                .dispatch(&wrapper, cmd, &bad, WRAPPER_ID_BASE)
+                .await
+                .is_err());
+        }
+        assert_eq!(state.content(&site).await.unwrap(), original);
+        assert!(state
+            .content(&other)
+            .await
+            .unwrap()
+            .get("epix_publisher")
+            .is_none());
+        let result = registry
+            .dispatch(&wrapper, cmd, &enrollment(&key), WRAPPER_ID_BASE)
+            .await;
+        assert_eq!(result.unwrap(), "hybrid-v1");
+    }
+
+    #[tokio::test]
+    async fn hybrid_enrollment_updates_the_wrapper_and_cannot_be_toggled_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("hybrid", dir.path());
+        let (site, key) = state.create_xite().await.unwrap();
+        state.set_xite_privatekey(&site, &key).await.unwrap();
+        let registry = CommandRegistry::with_defaults();
+        let wrapper = WsSession::new_wrapper(state.clone(), Some(site.clone()));
+        let mut events = state.subscribe_events();
+        let mut params = enrollment("stored");
+        assert_eq!(
+            registry
+                .dispatch(&wrapper, "siteSignHybrid", &params, WRAPPER_ID_BASE)
+                .await
+                .unwrap(),
+            "hybrid-v1"
+        );
+        let first = state.content(&site).await.unwrap();
+        assert!(epix_content::publisher::public_key(&first)
+            .unwrap()
+            .is_some());
+        assert!(epix_content::verify_signer(&first, &site));
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            let payload: Value = serde_json::from_str(&event.payload).unwrap();
+            event.target.as_ref() == Some(&site)
+                && payload["cmd"] == "setSiteInfo"
+                && payload["params"]["content"]["epix_publisher"] == first["epix_publisher"]
+        }));
+
+        params["hybrid"] = json!(false);
+        assert_eq!(
+            registry
+                .dispatch(&wrapper, "siteSign", &params, WRAPPER_ID_BASE + 1)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        let next = state.content(&site).await.unwrap();
+        assert_eq!(next["epix_publisher"], first["epix_publisher"]);
+        assert_ne!(next["signs"], first["signs"]);
+        assert!(epix_content::verify_signer(&next, &site));
+    }
 
     #[tokio::test]
     async fn publisher_enrollment_is_explicit_and_persists_on_normal_signing() {

@@ -180,6 +180,10 @@ pub const EVX_WRAPPER_COMMANDS: &[&str] = &[
     "evxRecoverWorkspace",
 ];
 
+/// One-way publisher enrollment is a separate command so older nodes cannot
+/// ignore an unfamiliar flag and return a classical signature instead.
+const ENROLL_PUBLISHER: &str = "siteSignHybrid";
+
 /// Commands that create or clone a new xite - blocked by NoNewSites.
 const NEW_XITE_COMMANDS: &[&str] = &["siteAdd", "siteClone", "mergerSiteAdd"];
 
@@ -542,6 +546,11 @@ impl CommandRegistry {
         // gateway restrictions entirely (that is the sanctioned way to change a
         // locked-down node).
         let restrict = session.state.ui_restrict().await && !session.trusted;
+        // A page may sign ordinary updates, but only the local owner UI or
+        // operator socket may opt the bound root into permanent hybrid signing.
+        if cmd == ENROLL_PUBLISHER && (restrict || !session.elevated(req_id)) {
+            return Err("Hybrid enrollment requires the local signing UI or operator socket".into());
+        }
         // Only the user's local sidebar may control their personal queue.
         // A page forwarded by the wrapper still carries its own small id.
         if (cmd == "sidebarCancelOptionalDownload" && (restrict || !session.elevated(req_id)))
@@ -780,7 +789,9 @@ impl CommandRegistry {
             if inner_cmd == "evxCheckBuild" {
                 return Err("EVX compiler output cannot be submitted through as".into());
             }
-            if inner_cmd.starts_with("hybrid") || inner_cmd == "siteSignHybridMessage" {
+            if inner_cmd.starts_with("hybrid")
+                || matches!(inner_cmd.as_str(), "siteSignHybridMessage" | ENROLL_PUBLISHER)
+            {
                 return Err("Hybrid credentials cannot be accessed through as".into());
             }
             if LocalProfileCommand::is_command(&inner_cmd) {
@@ -894,6 +905,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(BadCert),
         Arc::new(XiteSetSettingsValue),
         Arc::new(XiteSign),
+        Arc::new(XiteSignHybrid),
         Arc::new(XitePublish),
         Arc::new(FileWrite),
         Arc::new(FileWriteSign),
@@ -2683,6 +2695,44 @@ impl WsCommand for XiteSign {
         // it the sidebar keeps showing the pre-sign modified-files/sign panel.
         s.state.push_xite_info(&address).await;
         Ok(Value::from(if enroll { "hybrid-v1" } else { "ok" }))
+    }
+}
+
+/// The wrapper confirms enrollment before invoking this command. Require the
+/// exact bound root and an explicit owner key or the saved-key sentinel.
+struct XiteSignHybrid;
+#[async_trait]
+impl WsCommand for XiteSignHybrid {
+    fn name(&self) -> &'static str {
+        ENROLL_PUBLISHER
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let address = s.address()?;
+        let fields = p.as_object().ok_or("Expected hybrid signing parameters")?;
+        if p["inner_path"] != "content.json"
+            || fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "inner_path" | "privatekey" | "update_changed_files"
+                )
+            })
+        {
+            return Err("Hybrid enrollment only accepts the bound Xite's content.json".into());
+        }
+        let key = sign_privatekey(p).ok_or("Choose the owner key to enable hybrid signing")?;
+        sign_for(
+            s,
+            address,
+            "content.json",
+            Some(key),
+            Default::default(),
+            address,
+            true,
+        )
+        .await?;
+        s.state.push_xite_info(address).await;
+        Ok(Value::from("hybrid-v1"))
     }
 }
 

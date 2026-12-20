@@ -23,7 +23,7 @@ const walletSigner = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
 const account = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 const payload = "EpixNet Xite update v1\nXite: " + address + "\nSigner: " + walletSigner + "\nSHA-256: " + "ab".repeat(32);
 const signature = "0x" + "12".repeat(64) + "1b";
-let revision, signers, wrongDomain, publishFailure;
+let revision, signers, wrongDomain, publishFailure, modifiedFiles;
 function signerState() {
   return {owner: address, identity: developer, signers, signs_required: 1, revision: String(revision),
     can_manage: info.privatekey, legacy_evx: info.legacy, can_sign: !info.legacy && signers.includes(developer)};
@@ -54,6 +54,7 @@ function reset() {
   signers = [];
   wrongDomain = false;
   publishFailure = false;
+  modifiedFiles = [];
   info = {
     address, peers: 3, peers_serving: 3, size_limit: 100, next_size_limit: 100,
     auth_address: "epix1fixtureauthor", cert_user_id: null, privatekey: false,
@@ -182,10 +183,19 @@ wss.on("connection", ws => {
     else if (cmd === "certXid") {info.cert_user_id = "fixture.epix"; changed = true;}
     else if (cmd === "certSet") {info.cert_user_id = null; changed = true;}
     else if (cmd === "fileGet") result = JSON.stringify({...info.content, includes: Object.fromEntries(includes.map(name => [name, {}]))});
-    else if (cmd === "fileRules") result = {signers: [info.auth_address]};
+    else if (cmd === "fileRules") result = {signers: [params.inner_path === "content.json" ? address : info.auth_address], signs_required: 1};
+    else if (cmd === "siteListModifiedFiles") result = {modified_files: modifiedFiles};
     else if (cmd === "fileWrite") {info.content = {...info.content, ...JSON.parse(Buffer.from(params[1], "base64").toString())}; changed = true;}
     else if (cmd === "fileWriteSign") result = {error: "fileWriteSign does not sign root manifests"};
     else if (cmd === "siteSign") result = signFailure ? {error: "Fixture signing failure"} : "ok";
+    else if (cmd === "siteSignHybrid") {
+      // Only the explicit enrollment receipt can authorize a subsequent publish.
+      result = signFailure ? "ok" : "hybrid-v1";
+      if (!signFailure) {
+        info.content.epix_publisher = {v: 1, ml_dsa_65: "fixture-public-key"};
+        changed = true;
+      }
+    }
     else if (cmd === "sitePublish" && publishFailure) result = {error: "No peers available"};
     else if (cmd === "siteSignerList") result = signerState();
     else if (cmd === "siteSignerReview" || (cmd === "siteSignerChange" && params.action === "threshold")) {
@@ -340,6 +350,93 @@ async function globeInteraction(page) {
   await waitFor(page, before => Math.hypot(...window.globeFrames.position) > before + 30, zoomed);
   await page.evaluate(() => sidebar.globe.reset());
   await page.waitForTimeout(500);
+}
+
+async function testHybridSigning(newPage) {
+  reset();
+  info.settings.own = true;
+  modifiedFiles = ["index.html"];
+  const page = await newPage({viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true});
+  const toggle = page.locator("#checkbox-hybrid");
+  const quick = page.locator("#infopanel-hybrid");
+  const requestsSince = start => commands.slice(start).filter(item => ["siteSign", "siteSignHybrid", "sitePublish"].includes(item.cmd));
+  async function choose(enable) {
+    const button = page.locator(enable ? ".button-choice-enable-hybrid" : ".button-choice-cancel");
+    await button.waitFor();
+    await page.waitForTimeout(550); // Trusted wrapper choice guard.
+    await button.tap();
+    await button.waitFor({state: "detached"});
+  }
+
+  await tab(page, "manage");
+  await noOverflow(page);
+  assert.equal(await toggle.isChecked(), false);
+  await page.evaluate(() => {
+    window.ui_restrict = true;
+    sidebar.wrapper.hybridSigning.refresh();
+  });
+  assert.equal(await toggle.isVisible(), false, "A gateway never offers owner key enrollment");
+  await page.evaluate(() => {
+    window.ui_restrict = false;
+    sidebar.wrapper.xite_info.content.signs_required = 2;
+    sidebar.wrapper.hybridSigning.refresh();
+  });
+  assert.equal(await toggle.isDisabled(), true, "A quorum cannot enroll a new owner key");
+  await page.evaluate(() => {
+    sidebar.wrapper.xite_info.content.signs_required = 1;
+    sidebar.wrapper.hybridSigning.refresh();
+  });
+  await page.locator('.contents-content[data-content-path="data/users/content.json"]').tap();
+  assert.equal(await toggle.isVisible(), false, "An include cannot enroll the root");
+  await page.locator('.contents-content[data-content-path="content.json"]').tap();
+  await toggle.check();
+  assert.equal(await quick.isChecked(), true);
+  await refresh(page, "Pending hybrid selection");
+  assert.equal(await toggle.isChecked(), true);
+
+  const start = commands.length;
+  await page.locator("#button-sign-publish").tap();
+  await choose(false);
+  assert.deepEqual(requestsSince(start), [], "Cancellation must leave the root untouched");
+  assert.equal(await toggle.isEnabled(), true);
+  await toggle.check();
+  signFailure = true;
+  await page.locator("#button-sign-publish").tap();
+  await choose(true);
+  const prompt = page.locator(".notification-ask").filter({has: page.locator('input[type="password"]')});
+  await prompt.locator('input[type="password"]').fill("fixture-owner-key");
+  const attempt = await command(page, "siteSignHybrid", () => prompt.getByRole("link", {name: "Sign", exact: true}).tap());
+  assert.equal(attempt.params.privatekey, "fixture-owner-key");
+  await waitFor(page, () => document.querySelector(".notifications").textContent.includes("did not confirm hybrid signing"));
+  assert.deepEqual(requestsSince(start).map(item => item.cmd), ["siteSignHybrid"], "An ordinary ok cannot trigger publication");
+  assert.equal(await toggle.isEnabled(), true);
+
+  signFailure = false;
+  info.privatekey = true;
+  publishFailure = true;
+  await page.reload();
+  await page.locator(".infopanel-container.visible #infopanel-hybrid").waitFor();
+  assert.equal(await quick.isChecked(), false, "An unconfirmed enrollment is not persisted");
+  await quick.check();
+  const retry = commands.length;
+  await page.locator(".infopanel .button-submit").tap();
+  const publish = await command(page, "sitePublish", () => choose(true));
+  const signed = requestsSince(retry);
+  assert.deepEqual(signed.map(item => item.cmd), ["siteSignHybrid", "sitePublish"]);
+  assert.equal(signed[0].params.inner_path, "content.json");
+  assert.equal(signed[0].params.privatekey, "stored");
+  assert.equal(publish.params.sign, false);
+  assert.equal(publish.params.inner_path, "content.json");
+  await waitFor(page, () => document.querySelector(".notifications").textContent.includes("Publishing failed"));
+  assert.equal(await quick.isChecked(), true);
+  assert.equal(await quick.isDisabled(), true);
+  await open(page);
+  await tab(page, "manage");
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await toggle.isDisabled(), true);
+  await noOverflow(page);
+  await page.close();
+  reset();
 }
 
 // Exercise trusted confirmations with real browser clicks. Check the exact
@@ -585,6 +682,8 @@ async function testXiteSigners(newPage) {
     }
     await testXiteSigners(newPage);
     results.cases.push("delegated addresses, stale revisions, direct EVX publishing, wallet confirmation and revocation");
+    await testHybridSigning(newPage);
+    results.cases.push("mobile hybrid signing, root-only selection, cancellation, explicit receipt and locked enrollment");
     const page = await newPage();
     assert.equal(await page.locator(".sidebar-donation, .sidebar-donation-note").count(), 0);
     assert.equal(await page.locator('.sidebar a[href="https://fixture.example/support"], .sidebar a[href^="bitcoin:"], .sidebar a[href^="monero:"], .sidebar a[href^="web+cardano:"]').count(), 0,

@@ -15,6 +15,24 @@ master seed and the Xite private key. The second key is derived from the
 master seed and canonical Xite address. The Xite private key alone cannot
 restore it. There is no automatic rotation, downgrade or recovery override.
 
+### From the signing interface
+
+1. Open **Xite properties → Manage → Content publishing** on the owner's
+   node. Select the root `content.json`. Enrollment requires a single
+   approval. Other paths have their own signing rules.
+2. Turn on **Hybrid signing**. You can still turn it off or cancel until
+   you sign. The modified-files panel offers the same switch.
+3. Choose **Sign** from the menu to sign locally or **Sign and publish**
+   to also send the update to peers. Check the Xite address and choose
+   **Enable and sign**. If prompted, enter the owner's Xite private key.
+
+**Locked** means the root was signed with both keys. Even if no peer
+accepts the publication, enrollment has taken effect locally. To retry,
+choose **Publish** from the menu. Future root updates require both
+signatures. A page inside the Xite cannot request enrollment on its own.
+
+### From the command line
+
 Run these commands with the saved owner key in the publishing data directory.
 Replace `$ADDRESS` with the existing Xite address.
 

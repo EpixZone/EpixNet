@@ -916,6 +916,69 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 }
 
 
+/* The root signing switch is shared by the modified-files panel and Manage. */
+.hybrid-signing {
+	font: 500 13px/1.4 var(--epix-font-sans);
+	color: var(--properties-text, var(--epix-text));
+}
+.hybrid-signing[hidden], .hybrid-signing [hidden] { display: none; }
+.hybrid-signing label {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	min-height: 44px;
+	cursor: pointer;
+}
+.hybrid-signing input[role="switch"] {
+	appearance: none;
+	-webkit-appearance: none;
+	flex: none;
+	box-sizing: border-box;
+	width: 42px;
+	height: 24px;
+	margin: 0;
+	padding: 3px;
+	border: 0;
+	border-radius: 16px;
+	background: var(--epix-text-low);
+	cursor: pointer;
+}
+.hybrid-signing input[role="switch"]::before {
+	content: "";
+	display: block;
+	width: 18px;
+	height: 18px;
+	border-radius: 50%;
+	background: white;
+}
+.hybrid-signing input[role="switch"]:checked { background: var(--properties-primary, var(--epix-accent)); }
+.hybrid-signing input[role="switch"]:checked::before { margin-inline-start: 18px; }
+.hybrid-signing input[role="switch"]:focus-visible { outline: 2px solid var(--epix-focus); outline-offset: 3px; }
+.hybrid-signing input[role="switch"]:disabled { opacity: .8; cursor: default; }
+.hybrid-signing .hybrid-hint {
+	margin: 0;
+	color: var(--properties-muted, var(--epix-text-mid));
+	font-size: 12px;
+	font-weight: 400;
+	line-height: 1.45;
+}
+.hybrid-signing .hybrid-lock {
+	font-size: 11px;
+	padding: 1px 7px;
+	border: 1px solid var(--properties-border, var(--epix-border));
+	border-radius: 12px;
+}
+.notification .hybrid-address {
+	display: block;
+	margin: 6px 0 10px;
+	font: 12px/1.5 var(--epix-font-mono);
+	overflow-wrap: anywhere;
+	direction: ltr;
+	unicode-bidi: isolate;
+}
+.infopanel .hybrid-signing { border-top: 1px solid var(--epix-border); margin-top: 10px; }
+.infopanel .hybrid-hint { max-width: 320px; }
+
 /* Infopanel ("N modified files" + Sign and Publish) */
 
 .infopanel-container {
@@ -936,7 +999,8 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 .infopanel {
 	pointer-events: auto;
 	position: absolute;
-	z-index: 999;
+	/* Confirmation prompts must remain above the signing shortcuts. */
+	z-index: 997;
 	right: 24px;
 	bottom: 24px;
 	padding: 12px 14px;
@@ -1494,8 +1558,8 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 		right: 8px;
 	}
 
-	.body-sidebar .infopanel {
-		right: 0;
+	.body-sidebar .infopanel-container {
+		display: none;
 	}
 }
 

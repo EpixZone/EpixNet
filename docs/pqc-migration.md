@@ -120,7 +120,8 @@ not establish peer identity.
 ## 3. Authenticate content and executable code
 
 - [Xite roots and direct includes](hybrid-publishing.md) can require an
-  owner proof under both keys. Run `siteSign <address> --hybrid` to enroll.
+  owner proof under both keys. Enable **Hybrid signing** in the publishing
+  controls or run `siteSign <address> --hybrid` to enroll.
   A pinned owner remains mandatory when a delegated quorum is used. Wallet
   votes and xID user certificates remain classical. Plan authenticated key
   rotation and recovery before relying on a long-lived pin.

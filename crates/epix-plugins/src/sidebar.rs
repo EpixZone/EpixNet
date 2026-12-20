@@ -676,6 +676,11 @@ fn render_sidebar(
            <label for='input-contents'>{label_content_file}</label>\
             <input type='text' class='text' value='content.json' id='input-contents'/>\
            {contents_list}\
+           <div class='hybrid-signing' hidden>\
+            <label><input type='checkbox' role='switch' id='checkbox-hybrid' aria-describedby='sidebar-hybrid-hint'/>\
+             {hybrid_label} <span class='hybrid-lock' hidden>{locked}</span></label>\
+            <p class='hybrid-hint' id='sidebar-hybrid-hint'></p>\
+           </div>\
            <div class='flex sidebar-publish-actions'>\
             <a href='#Sign-and-Publish' id='button-sign-publish' class='button'>{label_sign_and_publish}</a>\
             <a href='#Sign-or-Publish' id='menu-sign-publish' role='button' aria-label='{label_more_publishing_actions}' aria-haspopup='menu'>\u{22EE}</a>\
@@ -685,6 +690,8 @@ fn render_sidebar(
         desc = esc(description),
         xid = esc(xid_name),
         contents_list = signable_contents(includes, language),
+        hybrid_label = esc(i18n::translate(language, "Hybrid signing")),
+        locked = esc(i18n::translate(language, "Locked")),
         saved_key = details::saved_key(info, language),
     ));
 

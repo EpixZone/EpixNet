@@ -50,6 +50,8 @@ test('failed preference saves report failure without reverting the visible choic
 test('content choices highlight only the exact editable path, including after a custom path', () => {
   const sidebar = instance('updateContentSelection');
   let value = 'content.json';
+  const refreshed = [];
+  sidebar.wrapper = {hybridSigning: {refresh() { refreshed.push(value); }}};
   const choices = ['content.json', 'data/users/content.json'].map(content => ({
     selected: false, pressed: null,
     getAttribute(name) { assert.equal(name, 'data-content-path'); return content; },
@@ -69,4 +71,5 @@ test('content choices highlight only the exact editable path, including after a 
   assert.deepEqual(choices.map(choice => choice.pressed), ['false', 'false']);
   value = 'content.json'; sidebar.updateContentSelection();
   assert.deepEqual(choices.map(choice => choice.selected), [true, false]);
+  assert.deepEqual(refreshed, ['content.json', 'data/users/content.json', 'custom/content.json', 'content.json']);
 });
