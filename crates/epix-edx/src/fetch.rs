@@ -16,7 +16,7 @@ use epix_blob::store::Store;
 use epix_blob::{Ns, ObjId};
 
 use crate::conn::Conn;
-use crate::msg::{err, FrameBody, Req, Resp};
+use crate::msg::{err, FrameBody, Req, Resp, XID_PAGE_LIMIT};
 
 // Client-side caps on a multi-frame reply. The peer decides when a stream
 // ends (`last: true`), so every drain loop needs its own budget or a peer
@@ -474,6 +474,17 @@ pub async fn push_update(
 /// the request carries no size hint, so without a cap a peer could stream
 /// bytes into our RAM for as long as it liked.
 pub async fn fetch_signed(conn: &Conn, xite: &str, inner_path: &str) -> std::io::Result<Vec<u8>> {
+    fetch_signed_bounded(conn, xite, inner_path, MAX_SIGNED_BYTES).await
+}
+
+/// Apply a narrower per-path limit while assembling a signed response.
+pub async fn fetch_signed_bounded(
+    conn: &Conn,
+    xite: &str,
+    inner_path: &str,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let limit = max_bytes.min(MAX_SIGNED_BYTES);
     let mut rx = conn
         .request_stream(Req::GetSigned { xite: xite.into(), inner_path: inner_path.into() })
         .await?;
@@ -483,7 +494,7 @@ pub async fn fetch_signed(conn: &Conn, xite: &str, inner_path: &str) -> std::io:
         match rx.recv().await {
             Some(FrameBody::Resp { last, resp: Resp::Signed { bytes } }) => {
                 frames += 1;
-                if frames > MAX_REPLY_FRAMES || out.len() + bytes.len() > MAX_SIGNED_BYTES {
+                if frames > MAX_REPLY_FRAMES || out.len() + bytes.len() > limit {
                     return Err(proto_err("oversize Signed reply"));
                 }
                 out.extend_from_slice(&bytes);
@@ -517,14 +528,45 @@ pub async fn list_signed(
     xite: &str,
     since: u64,
 ) -> std::io::Result<Vec<(String, u64, u64)>> {
-    let mut rx = conn.request_stream(Req::ListSigned { xite: xite.into(), since }).await?;
+    let request = Req::ListSigned { xite: xite.into(), since };
+    signed_list_reply(conn, request, MAX_LIST_ENTRIES, MAX_REPLY_FRAMES).await
+}
+
+/// Ask a peer advertising `caps::XID_PAGE` for one bounded directory page.
+/// The caller validates xID names and fetches each manifest independently.
+pub async fn list_xid(
+    conn: &Conn,
+    xite: &str,
+    after: &str,
+) -> std::io::Result<Vec<(String, u64, u64)>> {
+    let request = Req::ListXid { xite: xite.into(), after: after.into() };
+    // Even 512 full-length user directory names fit comfortably in eight
+    // frames. Bound bytes as well as rows before trusting a peer's paths.
+    let entries = signed_list_reply(conn, request, XID_PAGE_LIMIT, 8).await?;
+    let mut previous = after;
+    for (path, _, _) in &entries {
+        if path.as_str() <= previous {
+            return Err(proto_err("non-advancing xID page"));
+        }
+        previous = path;
+    }
+    Ok(entries)
+}
+
+async fn signed_list_reply(
+    conn: &Conn,
+    request: Req,
+    max_entries: usize,
+    max_frames: usize,
+) -> std::io::Result<Vec<(String, u64, u64)>> {
+    let mut rx = conn.request_stream(request).await?;
     let mut out: Vec<(String, u64, u64)> = Vec::new();
     let mut frames = 0usize;
     loop {
         match rx.recv().await {
             Some(FrameBody::Resp { last, resp: Resp::SignedList { entries } }) => {
                 frames += 1;
-                if frames > MAX_REPLY_FRAMES || out.len() + entries.len() > MAX_LIST_ENTRIES {
+                if frames > max_frames || out.len() + entries.len() > max_entries {
                     return Err(proto_err("oversize SignedList reply"));
                 }
                 out.extend(entries);
@@ -1074,6 +1116,28 @@ mod tests {
         drop(server);
     }
 
+    #[tokio::test]
+    async fn xid_pages_reject_repeated_cursors_reordered_paths_and_excess_rows() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, mut incoming) = Conn::start(b, false);
+        let entry = |i| (format!("data/users/user{i:06}.epix/content.json"), 1, 700);
+        for entries in [
+            vec![entry(0)],
+            vec![entry(2), entry(1)],
+            vec![entry(1), entry(1)],
+            (1..=XID_PAGE_LIMIT + 1).map(entry).collect(),
+        ] {
+            let send = async {
+                let request = incoming.recv().await.unwrap();
+                server.respond(request.stream, Resp::SignedList { entries }).await.unwrap();
+            };
+            let cursor = entry(0).0;
+            let (result, ()) = tokio::join!(list_xid(&client, "directory", &cursor), send);
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
     /// A signed body larger than one frame arrives as several `Signed`
     /// frames and must reassemble byte-identically (see `serve_signed`).
     #[tokio::test]
@@ -1108,6 +1172,24 @@ mod tests {
         let got = fetch_signed(&client, "1Abc", "content.json").await.unwrap();
         assert_eq!(got, expect, "every chunk survives reassembly");
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_narrow_signed_reply_limit_applies_across_frames() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, mut incoming) = Conn::start(b, false);
+        let send = async {
+            let inc = incoming.recv().await.unwrap();
+            for last in [false, true] {
+                let resp = Resp::Signed { bytes: vec![0; 512] };
+                let body = FrameBody::Resp { last, resp };
+                server.send(Frame { stream: inc.stream, body }).await.unwrap();
+            }
+        };
+        let receive = fetch_signed_bounded(&client, "directory", "child/content.json", 1023);
+        let (result, ()) = tokio::join!(receive, send);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     }
 
     /// The peer decides when a streamed body ends and `GetSigned` carries no

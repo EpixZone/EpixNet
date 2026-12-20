@@ -59,8 +59,10 @@ pub fn verbatim_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     Ok(prefixed)
 }
 
+/// Hold one directory against replacement and reject reparse points.
+/// Callers pin each untrusted ancestor for the lifetime of the walk.
 #[cfg(windows)]
-fn pin_windows_directory(path: &Path) -> io::Result<std::fs::File> {
+pub fn pin_windows_directory(path: &Path) -> io::Result<std::fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,

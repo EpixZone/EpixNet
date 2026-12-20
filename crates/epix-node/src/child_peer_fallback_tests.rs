@@ -370,3 +370,67 @@ async fn mobile_sync_fetches_signed_peer_update_once_per_interval() {
     assert_eq!((early.attempted, early.total), (0, 0));
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xid_refresh_accepts_newer_signed_bundle_from_second_peer_only() {
+    const TARGET: &str = "data/users/alice.epix/content.json";
+    const UNRELATED: &str = "data/users/other.epix/content.json";
+    const BUNDLE: &str = "data/users/alice.epix/data.json";
+    let reader = Node::new().await;
+    let stale = Node::new().await;
+    let current = Node::new().await;
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let sign = |mut content| {
+        epix_content::sign(&mut content, &key).unwrap();
+        serde_json::to_vec(&content).unwrap()
+    };
+    // Root-signed includes keep this loopback transfer independent of a
+    // network xID resolver. The production apply and file checks still run.
+    let root = sign(json!({
+        "address": address, "inner_path": "content.json", "modified": 1, "files": {},
+        "includes": {
+            (TARGET): { "signers": [address], "signers_required": 1 },
+            (UNRELATED): { "signers": [address], "signers_required": 1 }
+        }
+    }));
+    let old = sign(json!({
+        "address": address, "inner_path": TARGET, "modified": 2, "files": {}
+    }));
+    let unrelated = sign(json!({
+        "address": address, "inner_path": UNRELATED, "modified": 3, "files": {}
+    }));
+    let fresh = sign(json!({
+        "address": address, "inner_path": TARGET, "modified": 4,
+        "files": { "data.json": {
+            "sha512": XiteStorage::hash_bytes(PAYLOAD), "b3": ObjId::of(PAYLOAD).to_string(),
+            "size": PAYLOAD.len()
+        }}
+    }));
+    let storage = reader.install(&address, &root, &[(TARGET, &old)]).await;
+    stale.install(&address, &root, &[(TARGET, &old)]).await;
+    current
+        .install(
+            &address,
+            &root,
+            &[(TARGET, &fresh), (BUNDLE, PAYLOAD), (UNRELATED, &unrelated)],
+        )
+        .await;
+    let mut xite = Xite::new(Address::parse(address).unwrap(), storage.clone());
+    assert!(xite.load_content().unwrap());
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::xid_directory::pull(
+            &reader.state,
+            &mut xite,
+            &["alice.epix".into()],
+            &[stale.peer.clone(), current.peer.clone()],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(storage.read(TARGET).unwrap(), fresh);
+    assert_eq!(storage.read(BUNDLE).unwrap(), PAYLOAD);
+    assert!(!storage.exists(UNRELATED));
+}

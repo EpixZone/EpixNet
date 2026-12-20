@@ -7,6 +7,7 @@
 //! background runtime loops, and - when enabled - in-process Tor).
 
 pub mod mobile_sync;
+mod xid_directory;
 
 use epix_core::{Address, PeerAddr};
 use epix_transport::{TcpTransport, Transport};
@@ -1885,10 +1886,24 @@ async fn apply_fetched_child_manifest(
         .ok()
         .and_then(|content| content.get("modified").and_then(serde_json::Value::as_f64));
     retry_child_manifest_apply(|| {
-        state.apply_inbound_update(
+        stage_child_manifest(state, address, inner_path, &bytes, modified, &peer_fallbacks)
+    })
+    .await
+}
+
+async fn stage_child_manifest(
+    state: &Arc<AppState>,
+    address: &str,
+    inner_path: &str,
+    bytes: &[u8],
+    modified: Option<f64>,
+    peer_fallbacks: &[PeerAddr],
+) -> Result<epix_ui::state::InboundUpdate, String> {
+    state
+        .apply_inbound_update(
             address,
             inner_path,
-            Some(bytes.clone()),
+            Some(bytes.to_vec()),
             modified,
             None,
             None,
@@ -1898,10 +1913,9 @@ async fn apply_fetched_child_manifest(
                 defer_required_fetch: true,
                 ..epix_ui::state::UpdatePayload::default()
             },
-            peer_fallbacks.clone(),
+            peer_fallbacks.to_vec(),
         )
-    })
-    .await
+        .await
 }
 
 // One page = one GetSigned session round. Applies no longer pull files
@@ -3232,6 +3246,7 @@ struct OnDemand {
     /// task that finally dies cannot remove the slot of the clone that took
     /// over from it.
     in_flight_token: std::sync::atomic::AtomicU64,
+    xid_cursors: xid_directory::Cursors,
     /// Whether Tor is expected to come up (mode != Disable). Gates the
     /// cold-start wait in `await_tor_ready`. Set once, after the Tor mode is
     /// resolved in `serve`.
@@ -3597,6 +3612,10 @@ fn needs_chain_resolve(data_root: &std::path::Path, host: &str) -> bool {
 
 #[async_trait::async_trait]
 impl epix_ui::ContentSyncer for OnDemand {
+    async fn sync_xid_names(&self, address: &str, names: &[String]) -> Result<(), String> {
+        self.pull_xid_names(address, names).await
+    }
+
     async fn sync_user_content(&self, address: &str) -> (u64, Vec<String>) {
         if self.network_disabled {
             return (0, Vec::new());
@@ -3610,19 +3629,17 @@ impl epix_ui::ContentSyncer for OnDemand {
         if !xite.load_content().unwrap_or(false) || xite.includes().is_empty() {
             return (0, Vec::new());
         }
+        if self.state.is_xid_directory(address).await {
+            // The ordinary discovery path enumerates both the remote and
+            // local directory. Branch before even starting a listing probe.
+            self.refresh_xid_directory(&mut xite).await;
+            return (0, Vec::new());
+        }
         let (peers, listing) = user_content_sources(
             self.state.nearby_profile_candidates(address).await,
             self.state.connectable_peers(address, 20).await,
             |peers| start_child_list_probes(peers, Some(&self.state), address),
-            async {
-                let trackers = self.state.all_trackers(&self.trackers).await;
-                let peers = self.state.announce_to_trackers(address, &trackers).await;
-                if peers.is_empty() {
-                    self.state.find_peers_dht(address).await
-                } else {
-                    peers
-                }
-            },
+            self.discover_content_peers(address),
         )
         .await;
         if peers.is_empty() {
@@ -3641,6 +3658,16 @@ impl epix_ui::ContentSyncer for OnDemand {
 }
 
 impl OnDemand {
+    async fn discover_content_peers(&self, address: &str) -> Vec<PeerAddr> {
+        let trackers = self.state.all_trackers(&self.trackers).await;
+        let peers = self.state.announce_to_trackers(address, &trackers).await;
+        if peers.is_empty() {
+            self.state.find_peers_dht(address).await
+        } else {
+            peers
+        }
+    }
+
     /// Claim the in-flight slot for `address`, stealing it from a wedged
     /// predecessor (one that never registered its xite inside
     /// `STALE_CLONE_STEAL`, or whose xite was deleted out from under it -
@@ -5072,6 +5099,7 @@ async fn serve(
         me: me.clone(),
         in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         in_flight_token: std::sync::atomic::AtomicU64::new(0),
+        xid_cursors: Default::default(),
         tor_expected: std::sync::atomic::AtomicBool::new(false),
         tor_always: std::sync::atomic::AtomicBool::new(false),
         resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -6911,6 +6939,7 @@ mod tests {
             network_disabled: false, me: std::sync::Weak::new(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: std::sync::atomic::AtomicU64::new(0),
+            xid_cursors: Default::default(),
             tor_expected: std::sync::atomic::AtomicBool::new(false),
             tor_always: std::sync::atomic::AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -7794,6 +7823,7 @@ mod tests {
             network_disabled: false, me: std::sync::Weak::new(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: AtomicU64::new(0),
+            xid_cursors: Default::default(),
             tor_expected: AtomicBool::new(true),
             tor_always: AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -7838,6 +7868,7 @@ mod tests {
             network_disabled: false, me: me.clone(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: std::sync::atomic::AtomicU64::new(0),
+            xid_cursors: Default::default(),
             tor_expected: std::sync::atomic::AtomicBool::new(false),
             tor_always: std::sync::atomic::AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -7955,6 +7986,7 @@ mod tests {
             me: std::sync::Weak::new(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: std::sync::atomic::AtomicU64::new(0),
+            xid_cursors: Default::default(),
             tor_expected: std::sync::atomic::AtomicBool::new(false),
             tor_always: std::sync::atomic::AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),

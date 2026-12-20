@@ -5,6 +5,9 @@
 //! This file holds ONE test on purpose: the two lab variables are read once
 //! per process.
 mod common;
+#[path = "support/directory_sync.rs"]
+mod directory_sync;
+use directory_sync::DirectorySync;
 #[path = "support/mail_fair_history.rs"]
 mod mail_fair_history;
 #[path = "support/mail_finality.rs"]
@@ -249,22 +252,6 @@ impl Device {
             .clone()
     }
 
-    fn deliver_bundle(&self, destination: &Self) {
-        let prefix = format!("data/users/{}/", self.xid);
-        for path in self
-            .directory_files
-            .list_files()
-            .unwrap()
-            .into_iter()
-            .filter(|p| p.starts_with(&prefix))
-        {
-            destination
-                .directory_files
-                .write(&path, &self.directory_files.read(&path).unwrap())
-                .unwrap();
-        }
-    }
-
     async fn relay(&self, hub: &Hub, others: &[&Self]) {
         for path in self
             .files
@@ -415,14 +402,14 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
     }
     laptop.start().await;
     bob.start().await;
-    laptop.deliver_bundle(&phone);
-    bob.deliver_bundle(&phone);
-    bob.deliver_bundle(&laptop);
+    DirectorySync::new(&laptop, &phone).copy_signed_folder(&hub.directory).await;
+    DirectorySync::new(&bob, &phone).copy_signed_folder(&hub.directory).await;
+    DirectorySync::new(&bob, &laptop).copy_signed_folder(&hub.directory).await;
     // The new phone publishes a second independently signed device bundle.
     // The laptop's initial history pass can run before this file arrives.
     phone.start().await;
-    phone.deliver_bundle(&laptop);
-    phone.deliver_bundle(&bob);
+    DirectorySync::new(&phone, &laptop).copy_signed_folder(&hub.directory).await;
+
     // Both publishers need a genuine encrypted peer receipt before a later
     // record on the same ratchet can leave the durable outbox.
     let public_relay = hub.start_relay(&tmp.path().join("public-relay")).await;
@@ -431,6 +418,9 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
         .await;
     bob.connect_relay(&tmp.path().join("bob"), &hub, public_relay)
         .await;
+    // Bob has never spoken to Alice, and has no replica of her folder.
+    let directory_peer = Arc::new(DirectorySync::new(&phone, &bob));
+    bob.state.set_content_syncer(directory_peer.clone()).await;
     let sent = laptop.send(&bob.xid, "new reply").await;
     assert_eq!(sent["ok"], true);
     assert_eq!(
@@ -439,8 +429,12 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
     );
     assert_eq!(sent["conv_id"], CONVERSATION);
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut verified = false;
     loop {
         laptop.relay(&hub, &[&phone, &bob]).await;
+        if !verified {
+            verified = directory_sync::check_pending_action(&hub, &bob, &directory_peer).await;
+        }
         if bob
             .messages()
             .await
@@ -455,6 +449,7 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(verified, "Bob must confirm a first contact before fetching a claimed name");
     assert_eq!(bob.send(&laptop.xid, "confirmation").await["recipients"], 1);
 
     // Let the scheduled historical worker discover the late bundle and replay

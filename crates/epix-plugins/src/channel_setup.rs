@@ -263,6 +263,9 @@ impl IdentityStatusProvider for ChannelIdentityStatusProvider {
         let row = self.ms.identity_db.identity_by_auth(auth_address).ok()??;
         let mut status = status_value(&row, hold_of(&self.ms, row.identity_id).as_deref());
         if let Some(state) = self.state.upgrade() {
+            if row.enabled && channels_enabled(&state).await {
+                crate::channel::append_pending_actions(&state, &row, &mut status).await;
+            }
             let refusal = refused_channel_notes(&state).await;
             let set_aside = crate::channel::unclaimed::set_aside(&state).await;
             crate::channel::unclaimed::add_node_notes(&mut status, refusal.as_deref(), &set_aside);
@@ -380,12 +383,18 @@ async fn own_slot(
     identity: &epix_user::Identity,
     identity_id: i64,
 ) -> OwnSlot {
+    // A selective replica may not have seen another device's publication.
+    // Refresh before choosing a generation, writing a slot or lifting a hold.
+    let name = norm_xid(&identity.xid());
+    if ms.directory_ready.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = state.sync_xid_names(&ms.directory, std::slice::from_ref(&name)).await;
+    }
     let committed = own_committed_bundle(
         state,
         &ms.directory,
         ms.engine.as_ref(),
         &identity.auth_address,
-        &norm_xid(&identity.xid()),
+        &name,
     )
     .await;
     prekeys::classify_own_slot(ms, identity_id, committed.as_ref()).unwrap_or(OwnSlot::Missing)
@@ -581,6 +590,12 @@ async fn publish_identity_bundle(
     if !channels_enabled(state).await {
         return Err(SetupError::Disabled);
     }
+    // The network refresh above may have overlapped a pause or hold.
+    let row = ms.identity_db.identity_by_id(identity_id)
+        .map_err(|error| SetupError::Transient(error.to_string()))?;
+    if !row.is_some_and(|row| row.enabled) || hold_of(ms, identity_id).is_some() {
+        return Err(SetupError::Disabled);
+    }
     let bundle = ensure_identity_bundle(ms, &ctx, &identity.auth_privatekey, at_least, now_ms())
         .map_err(SetupError::Definite)?;
     drop(ctx.secret);
@@ -590,13 +605,17 @@ async fn publish_identity_bundle(
     // Slot: the primary data.json when it is free or already ours, else this
     // device's own file - two devices of one name never clobber each other.
     let dir = format!("data/users/{xid}");
-    let primary = state.read_xite_file(&ms.directory, &format!("{dir}/data.json")).await;
+    let primary = state
+        .read_xite_file_bounded(&ms.directory, &format!("{dir}/data.json"), epix_content::xid::DIRECTORY_BYTES)
+        .await.ok();
     let held_by_other = primary.as_deref()
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
         .is_some_and(|existing| existing.get("auth").and_then(Value::as_str) != Some(auth));
     let (filename, expected) = if held_by_other {
         let filename = device_bundle_file(auth);
-        let previous = state.read_xite_file(&ms.directory, &format!("{dir}/{filename}")).await;
+        let previous = state
+            .read_xite_file_bounded(&ms.directory, &format!("{dir}/{filename}"), epix_content::xid::DIRECTORY_BYTES)
+            .await.ok();
         (filename, previous)
     } else {
         ("data.json".to_owned(), primary)
@@ -821,7 +840,7 @@ impl WsCommand for ChannelIdentityStatus {
 }
 
 #[cfg(test)]
-mod publication_tests;
+pub(crate) mod publication_tests;
 
 #[cfg(test)]
 mod tests {

@@ -202,7 +202,9 @@ pub(crate) async fn retry_waiting(state: &Arc<AppState>, ms: &ChannelState) -> b
         Ok(waiting) if !waiting.is_empty() => waiting,
         _ => return false,
     };
-    let published = match load_published_bundles(state, ms).await {
+    let targets: Vec<_> = waiting.iter().flat_map(|(_, _, names)| names.iter().cloned()).collect();
+    let query = super::BundleQuery::Requested(&targets);
+    let published = match load_published_bundles(state, ms, query).await {
         Ok(published) => published,
         Err(_) => return false,
     };
@@ -311,7 +313,8 @@ impl WsCommand for ChannelSendAgain {
             .map_err(|e| e.to_string())?
             .ok_or("channelSendAgain: no such message")?;
         let sender = validated_local_sender(&s.state, &ms, ctx).await?;
-        let published = load_published_bundles(&s.state, &ms).await?;
+        let published =
+            load_published_bundles(&s.state, &ms, super::BundleQuery::Requested(&names)).await?;
         // A name that cannot be written to now is no error: the message
         // waits for it, and the answer says so.
         let envelopes =

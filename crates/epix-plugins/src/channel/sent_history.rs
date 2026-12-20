@@ -2,7 +2,7 @@
 //! A later link or a temporarily missing bundle is discovered on the next pass.
 use super::{
     channel_rln_send_context, channel_staging_guard, classify_published_name, identity_ctx_for,
-    norm_xid, now_ms, prepare_outbound_records, rand_u64_below, read_candidate_bundle,
+    norm_xid, now_ms, prepare_outbound_records, rand_u64_below, candidate_bundle,
     send_jitter_max_secs, ChannelSendRequest, ChannelState, LocalChannelSender,
     PublishedBundleSources, PublishedBundles, SessionPeerMap,
 };
@@ -107,21 +107,10 @@ async fn pending_siblings(
     auth: &str,
     identity_id: i64,
 ) -> Result<Vec<super::signing::Device>, String> {
-    let directory = format!("data/users/{name}");
     let mut candidates = Vec::new();
     let mut pending = false;
-    for entry in state
-        .list_dir(&ms.directory, &directory)
-        .await
-        .unwrap_or_default()
-    {
-        let Some(file) = entry["name"].as_str() else {
-            continue;
-        };
-        let path = format!("{directory}/{file}");
-        let Some((_, bundle)) =
-            read_candidate_bundle(state, &ms.directory, &path).await
-        else {
+    for (path, bytes) in state.xid_bundle_files(&ms.directory, name).await {
+        let Some(bundle) = candidate_bundle(name, &path, &bytes) else {
             continue;
         };
         let Some(device) = super::signing::Device::verified(ms, name, bundle) else {

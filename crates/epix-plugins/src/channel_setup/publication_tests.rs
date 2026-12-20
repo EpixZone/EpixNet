@@ -68,7 +68,7 @@ async fn assert_over_limit(
     assert!(row.bundle_json.is_none());
 }
 
-async fn publication_fixture(
+pub(crate) async fn publication_fixture(
     home: &tempfile::TempDir,
     name: &str,
     headroom: usize,

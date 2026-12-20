@@ -5,6 +5,8 @@ mod child_promotion;
 mod evx_ping;
 mod evx_connect;
 mod xite_export;
+mod xid_directory;
+mod xid_inventory;
 pub(crate) mod xite_signers;
 mod tracker_contribution;
 mod tracker_lists;
@@ -193,6 +195,11 @@ pub trait ContentSyncer: Send + Sync {
     /// Sync `address`'s included/user content; returns bytes downloaded and
     /// the inner paths of the files that arrived (for `file_done` events).
     async fn sync_user_content(&self, address: &str) -> (u64, Vec<String>);
+
+    /// Refresh only these validated directory slots. Never fall back to a census.
+    async fn sync_xid_names(&self, _address: &str, _names: &[String]) -> Result<(), String> {
+        Err("targeted xID sync is unavailable".into())
+    }
 }
 
 /// Largest immutable record delta accepted from a live update source.
@@ -465,6 +472,13 @@ pub trait EdxFetcher: Send + Sync {
         address: &str,
         since: u64,
     ) -> Result<Option<Vec<(String, u64, u64)>>, String>;
+
+    /// Full mirrors only. Older peers can still answer exact GetSigned requests.
+    async fn list_xid(
+        &self, _peer: PeerAddr, _address: &str, _after: &str,
+    ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
+        Ok(None)
+    }
 
     /// Peer exchange over EDX (`Req::Pex`): send the peers we already know
     /// of `address`, get back up to `need` we lack plus the peer's own
@@ -1492,12 +1506,12 @@ fn remove_xite_directory_durable(path: &Path) -> Result<(), String> {
 #[cfg(unix)]
 fn remove_xite_directory_contents_at(
     directory: &std::fs::File,
+    limit: usize,
     visited: &mut usize,
     on_removed: &mut dyn FnMut(),
 ) -> Result<(), String> {
     use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 
-    const MAX_REMOVAL_ENTRIES: usize = 1_000_000;
     let entries = Dir::read_from(directory)
         .map_err(|error| format!("could not open removal directory: {error}"))?;
     for entry in entries {
@@ -1507,9 +1521,9 @@ fn remove_xite_directory_contents_at(
             continue;
         }
         *visited = visited.saturating_add(1);
-        if *visited > MAX_REMOVAL_ENTRIES {
+        if *visited > limit {
             return Err(format!(
-                "refusing to remove more than {MAX_REMOVAL_ENTRIES} xite entries"
+                "refusing to remove more than {limit} xite entries"
             ));
         }
         match rustix::fs::openat(
@@ -1520,7 +1534,7 @@ fn remove_xite_directory_contents_at(
         ) {
             Ok(child) => {
                 let child = std::fs::File::from(child);
-                remove_xite_directory_contents_at(&child, visited, on_removed)?;
+                remove_xite_directory_contents_at(&child, limit, visited, on_removed)?;
                 rustix::fs::unlinkat(directory, name, AtFlags::REMOVEDIR)
                     .map_err(std::io::Error::from)
                     .map_err(|error| format!("could not remove directory entry: {error}"))?;
@@ -1593,7 +1607,7 @@ fn remove_xite_directory_durable_with_progress(
         }
     };
     let mut visited = 1usize;
-    remove_xite_directory_contents_at(&root, &mut visited, on_removed)?;
+    remove_xite_directory_contents_at(&root, xid_inventory::removal_limit(path), &mut visited, on_removed)?;
     rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)
         .map_err(std::io::Error::from)
         .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
@@ -1607,7 +1621,7 @@ fn remove_xite_directory_tree_path(
     path: &Path,
     on_removed: &mut dyn FnMut(),
 ) -> Result<(), String> {
-    const MAX_REMOVAL_ENTRIES: usize = 1_000_000;
+    let limit = xid_inventory::removal_limit(path);
 
     enum Frame {
         Entry(PathBuf),
@@ -1640,9 +1654,9 @@ fn remove_xite_directory_tree_path(
             }
         };
         visited = visited.saturating_add(1);
-        if visited > MAX_REMOVAL_ENTRIES {
+        if visited > limit {
             return Err(format!(
-                "refusing to remove more than {MAX_REMOVAL_ENTRIES} entries below {}",
+                "refusing to remove more than {limit} entries below {}",
                 path.display()
             ));
         }
@@ -4354,6 +4368,7 @@ pub struct AppState {
     peer_finder: RwLock<Option<Arc<dyn PeerFinder>>>,
     /// Included/user-content syncer, installed by the node.
     content_syncer: RwLock<Option<Arc<dyn ContentSyncer>>>,
+    xid_requests: xid_directory::Requests,
     /// One included-content pull per serving registration, shared by clone and resync.
     user_content_syncs: user_content_sync::Passes,
     /// Content-addressed EDX object store (bao-verified sparse objects +
@@ -4376,7 +4391,7 @@ pub struct AppState {
     /// the already-verified parent chain to update only their governing unit,
     /// avoiding a full xite walk on every post ACK.
     verified_manifest_chains:
-        std::sync::RwLock<HashMap<String, HashMap<String, Vec<String>>>>,
+        std::sync::RwLock<HashMap<String, std::collections::BTreeMap<String, Vec<String>>>>,
     /// Exact content snapshots accepted with `verified_manifest_chains`.
     /// Authorization lookups must use these rather than a closer parseable
     /// but revoked child left on disk.
@@ -6252,6 +6267,7 @@ impl AppState {
             xite_domain_lookups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             peer_finder: RwLock::new(None),
             content_syncer: RwLock::new(None),
+            xid_requests: Default::default(),
             user_content_syncs: std::sync::Mutex::new(HashMap::new()),
             edx_store: RwLock::new(None),
             store_mutation_blocked: AtomicBool::new(false),
@@ -9605,7 +9621,7 @@ impl AppState {
         // still arrives from an ephemeral port unless its handshake advertised
         // a fileserver port; trackers cover clearnet self-advertising, so
         // those are not recorded here.
-        if from.is_overlay() {
+        if from.is_overlay() && !self.is_xid_directory(xite).await {
             got.push(from.clone());
         }
         // Only absorb addresses that round-trip through the packed wire form.
@@ -9622,6 +9638,9 @@ impl AppState {
         self.add_peers(xite, got).await;
 
         let mut reply = self.pex_peers(xite, need, &exclude).await;
+        if self.xid_selective(xite).await {
+            return reply;
+        }
 
         // Advertise our own reachable overlay address of the requester's
         // transport class (an onion requester learns our onion, an i2p one
@@ -9662,6 +9681,12 @@ impl AppState {
     /// include / per-user content.json on disk.
     pub async fn list_modified(&self, address: &str, since: f64) -> serde_json::Map<String, Value> {
         let mut out = serde_json::Map::new();
+        if self.is_xid_directory(address).await {
+            for (path, modified, _) in self.xid_public_listing(address, since, 8 * 1024 * 1024).await {
+                out.insert(path, json!(modified));
+            }
+            return out;
+        }
         let xites = self.xites.read().await;
         let Some(x) = self.resolve_xite(&xites, address) else { return out;
         };
@@ -9712,6 +9737,9 @@ impl AppState {
             let epoch = self.verified_index_epoch(&canonical);
             (canonical, xite.storage.root().to_path_buf(), epoch)
         };
+        if self.is_xid_directory(&canonical).await {
+            return self.xid_public_listing(address, since, max_bytes).await;
+        }
         let slot = {
             let mut memos = self.edx_signed_list_memos.lock().unwrap();
             // Drop memos nobody is using that have aged out (xites that went
@@ -9798,7 +9826,7 @@ impl AppState {
             true => None,
             false => match self.verified_xite_index(address, &canonical, &storage).await {
                 Ok(index) => Some((
-                    index.manifest_chains.clone(),
+                    index.manifest_chains.clone().into_iter().collect::<std::collections::BTreeMap<_, _>>(),
                     index
                         .manifests
                         .iter()
@@ -9885,6 +9913,9 @@ impl AppState {
         inner_path: &str,
         max_bytes: u64,
     ) -> Option<Vec<u8>> {
+        if !self.xid_wants_manifest(address, inner_path).await {
+            return None;
+        }
         let is_manifest = inner_path == "content.json"
             || inner_path.strip_suffix("/content.json").is_some();
         if !epix_content::verify::is_valid_relative_path(inner_path) {
@@ -10461,7 +10492,7 @@ impl AppState {
             }
         };
         let mut advert = self.self_advert().await;
-        if !can_advertise {
+        if !can_advertise || self.xid_selective(&key).await {
             // Empty clones still discover peers, but cannot serve even the
             // signed root. Advertising them would crowd actual holders out of
             // the tracker reply. A verified partial copy remains useful: it
@@ -14253,7 +14284,7 @@ impl AppState {
                 Vec<String>,
                 Vec<String>,
                 Vec<epix_blob::ObjId>,
-                Vec<ObjectDeclarationCandidate>,
+                bool,
             ),
             String,
         > = async {
@@ -14261,8 +14292,7 @@ impl AppState {
                 .tree_mutation_lock(&lease.canonical)
                 .lock_owned()
                 .await;
-            let previous_declarations =
-                self.verified_object_declarations_for(&lease.canonical);
+            let first_slot = self.new_xid_slot(&lease.canonical, inner_path);
             let unfetchable = Self::unfetchable_child_paths(
                 inner_path,
                 serde_json::from_slice::<Value>(bytes).ok().as_ref(),
@@ -14313,47 +14343,51 @@ impl AppState {
                 )
                 .map_err(|error| error.to_string())?;
             let content: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-            let accepted_contents = self
-                .verified_manifest_contents
-                .read()
-                .expect("verified_manifest_contents")
-                .get(&lease.canonical)
-                .cloned()
-                .unwrap_or_default();
-            let accepted_chains = self
-                .verified_manifest_chains
-                .read()
-                .expect("verified_manifest_chains")
-                .get(&lease.canonical)
-                .cloned()
-                .unwrap_or_default();
-            let previous_archive_contents = accepted_contents
-                .iter()
-                .filter(|(path, _)| {
-                    path.as_str() == inner_path
-                        || accepted_chains
-                            .get(path.as_str())
-                            .is_some_and(|chain| chain.iter().any(|entry| entry == inner_path))
-                })
-                .map(|(path, value)| (path.clone(), value.clone()))
-                .collect::<HashMap<_, _>>();
-            let mut protected_archive_contents = accepted_contents
-                .into_iter()
-                .filter(|(path, _)| {
-                    path != inner_path
-                        && !accepted_chains
-                            .get(path)
-                            .is_some_and(|chain| chain.iter().any(|entry| entry == inner_path))
-                })
-                .collect::<HashMap<_, _>>();
-            protected_archive_contents.insert(inner_path.to_string(), content.clone());
-            let (archive_targets, archive_prune_dirs) = Self::accepted_archive_plan(
-                &xite.storage,
-                inner_path,
-                &content,
-                &previous_archive_contents,
-                &protected_archive_contents,
-            )?;
+            let (archive_targets, archive_prune_dirs) = if content.get("user_contents").is_some() {
+                let accepted_contents = self
+                    .verified_manifest_contents
+                    .read()
+                    .expect("verified_manifest_contents")
+                    .get(&lease.canonical)
+                    .cloned()
+                    .unwrap_or_default();
+                let accepted_chains = self
+                    .verified_manifest_chains
+                    .read()
+                    .expect("verified_manifest_chains")
+                    .get(&lease.canonical)
+                    .cloned()
+                    .unwrap_or_default();
+                let previous_archive_contents = accepted_contents
+                    .iter()
+                    .filter(|(path, _)| {
+                        path.as_str() == inner_path
+                            || accepted_chains
+                                .get(path.as_str())
+                                .is_some_and(|chain| chain.iter().any(|entry| entry == inner_path))
+                    })
+                    .map(|(path, value)| (path.clone(), value.clone()))
+                    .collect::<HashMap<_, _>>();
+                let mut protected_archive_contents = accepted_contents
+                    .into_iter()
+                    .filter(|(path, _)| {
+                        path != inner_path
+                            && !accepted_chains
+                                .get(path)
+                                .is_some_and(|chain| chain.iter().any(|entry| entry == inner_path))
+                    })
+                    .collect::<HashMap<_, _>>();
+                protected_archive_contents.insert(inner_path.to_string(), content.clone());
+                Self::accepted_archive_plan(
+                    &xite.storage,
+                    inner_path,
+                    &content,
+                    &previous_archive_contents,
+                    &protected_archive_contents,
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let (merge_signers, merge_limits) = Self::verified_child_merge_rules(
                 &lease.canonical,
                 &xite.storage,
@@ -14437,10 +14471,10 @@ impl AppState {
                 });
             }
             let (promoted, warnings, retired) = promotion.finish(transaction);
-            Ok((promoted, warnings, retired, previous_declarations))
+            Ok((promoted, warnings, retired, first_slot))
         }
         .await;
-        let (promoted, warnings, retired, previous_declarations) = result?;
+        let (promoted, warnings, retired, first_slot) = result?;
         transaction.lease.release_manifest_mutex();
         for warning in warnings {
             self.log(
@@ -14462,13 +14496,11 @@ impl AppState {
             )
                 .await;
         }
-        self.register_new_manifest_objects(
-            &lease.canonical,
-            &xite.storage,
-            transaction,
-            previous_declarations,
-        )
-        .await;
+        if first_slot {
+            self.register_xid_slot(&lease, &xite.storage).await;
+        } else {
+            self.register_new_manifest_objects(&lease.canonical, &xite.storage, transaction, Vec::new()).await;
+        }
         let merge_paths = epix_content::declared_merge_files(&lease.content)
             .into_iter()
             .map(|relative| Self::child_merge_full_path(inner_path, &relative))
@@ -14583,8 +14615,11 @@ impl AppState {
         // A local commit must reach readers even if every outbound link
         // stalls. Always advertise the hint, including when the best-effort
         // push budget is busy. Never queue unbounded payloads on mobile.
-        self.record_update_hint(canonical, pending.modified as i64).await;
-        if self.transport.read().await.is_some() {
+        let relay_slot = self.xid_wants_manifest(canonical, &pending.inner_path).await;
+        if relay_slot {
+            self.record_update_hint(canonical, pending.modified as i64).await;
+        }
+        if relay_slot && self.transport.read().await.is_some() {
             if let Ok(slot) = self.child_announcements.clone().try_acquire_owned() {
                 let state = self.clone();
                 let key = pending.keys[0].clone();
@@ -17481,6 +17516,20 @@ impl AppState {
         };
         let mut marked = 0usize;
         for (canonical, storage) in candidates {
+            // Directory activation inventories local slots. Subsequent slot
+            // commits update the index directly and unresolved signers already
+            // join the deferred retry. Revisit the whole directory only when
+            // a parent change dropped its descendants.
+            if xid_directory::directory_address(&canonical) {
+                if self.descendants_revoked.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&canonical)
+                {
+                    self.mark_xid_deferred(&canonical);
+                    marked += 1;
+                }
+                continue;
+            }
             let stored = match tokio::task::spawn_blocking(move || {
                 Self::stored_manifest_paths_bounded(&storage)
             })
@@ -19248,8 +19297,13 @@ impl AppState {
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
+        let selective = self.xid_selective(address).await;
         for peer in ours.iter().take(max_peers) {
-            let have = self.pex_have_addrs(&ours, peer).await;
+            let have = if selective {
+                ours.iter().filter(|p| !p.is_private()).cloned().collect()
+            } else {
+                self.pex_have_addrs(&ours, peer).await
+            };
             let Some(Ok(found)) =
                 self.edx_pex(peer.clone(), &canonical, need, have).await
             else {
@@ -23270,7 +23324,7 @@ impl AppState {
                     .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
                     .collect(),
             );
-            chains.insert(canonical, index.manifest_chains);
+            chains.insert(canonical, index.manifest_chains.into_iter().collect());
             for declaration in index.declarations {
                 paths.entry(declaration.id).or_default().push(declaration);
             }
@@ -23548,7 +23602,7 @@ impl AppState {
         if chains.is_empty() {
             map.remove(canonical);
         } else {
-            map.insert(canonical.to_string(), chains);
+            map.insert(canonical.to_string(), chains.into_iter().collect());
         }
     }
 
@@ -23605,6 +23659,10 @@ impl AppState {
             content,
             &mut declarations,
         )?;
+        if self.new_xid_slot(canonical, governing) {
+            self.insert_xid_slot(canonical, governing, authority_chain, content, &declarations);
+            return Ok(declarations);
+        }
         let revoked = {
             let mut chains = self
                 .verified_manifest_chains
@@ -23763,6 +23821,14 @@ impl AppState {
         if self.db_filter_epoch() != filter_epoch
             || epix_db::path_is_excluded(inner_path, &muted)
         {
+            return;
+        }
+        // A directory without a database needs only the notification for
+        // this name. Building a database snapshot would visit every user.
+        if schema.is_none() && db.is_none() && xid_directory::directory_address(&canonical)
+            && epix_content::xid::slot_name(inner_path).is_some()
+        {
+            self.notify_xid_file(address, &canonical, inner_path, origin).await;
             return;
         }
         let accepted_authority = self
@@ -24475,7 +24541,7 @@ impl AppState {
             .ok_or_else(|| format!("declaration count overflow in {governing}"))?;
         if manifest_count > MAX_VERIFIED_DECLARATIONS_PER_MANIFEST
             || declarations.len().saturating_add(manifest_count)
-                > MAX_VERIFIED_DECLARATIONS_PER_XITE
+                > xid_inventory::declaration_limit(canonical, governing)
         {
             return Err(format!("too many verified object declarations in {governing}"));
         }
@@ -24600,11 +24666,21 @@ impl AppState {
         signed_root: Option<&[u8]>,
     ) -> Result<VerifiedXiteIndex, String> {
         let walk_storage = storage.clone();
+        let directory = xid_directory::directory_address(canonical);
         let paths = tokio::task::spawn_blocking(move || {
-            Self::stored_manifest_paths_bounded(&walk_storage)
+            if directory {
+                xid_inventory::manifest_paths(&walk_storage)
+            } else {
+                Self::stored_manifest_paths_bounded(&walk_storage)
+            }
         })
         .await
         .map_err(|error| error.to_string())??;
+        let max_manifests = if directory {
+            xid_inventory::MAX_MANIFESTS
+        } else {
+            MAX_VERIFIED_MANIFESTS_PER_XITE
+        };
         let address = Address::parse(canonical.to_string()).map_err(|error| error.to_string())?;
         let mut xite = Xite::new(address, storage.clone());
         let mut walk = match signed_root {
@@ -24612,12 +24688,12 @@ impl AppState {
                 .begin_verified_manifest_walk_from_root(
                     root,
                     paths,
-                    MAX_VERIFIED_MANIFESTS_PER_XITE,
+                    max_manifests,
                 )
                 .map_err(|error| error.to_string())?,
             None => {
                 let Some(walk) = xite
-                    .begin_verified_manifest_walk(paths, MAX_VERIFIED_MANIFESTS_PER_XITE)
+                    .begin_verified_manifest_walk(paths, max_manifests)
                     .map_err(|error| error.to_string())?
                 else {
                     return Err("root content.json is not verified".into());
@@ -25844,27 +25920,23 @@ impl AppState {
         canonical: &str,
         child_path: &str,
     ) -> Result<(String, Vec<String>), String> {
-        let contents = self
-            .verified_manifest_contents
-            .read()
-            .expect("verified_manifest_contents")
-            .get(canonical)
-            .cloned()
+        // governing_content_path only probes ancestors. Borrow the installed
+        // index in the same lock order as verified_manifest_content_locked.
+        let chains = self.verified_manifest_chains.read().expect("verified_manifest_chains");
+        let installed = self.verified_manifest_contents.read().expect("verified_manifest_contents");
+        let contents = installed.get(canonical)
             .ok_or_else(|| format!("no verified manifest index for {canonical}"))?;
         let empty_xids = HashMap::new();
         let context = VerifiedAuthorityContext {
             canonical,
-            contents: &contents,
+            contents,
             xid_map: &empty_xids,
             storage: None,
             staged: None,
         };
         let parent = epix_content::verify::governing_content_path(child_path, &context)
             .ok_or_else(|| format!("no verified governing parent for {child_path}"))?;
-        let chain = self
-            .verified_manifest_chains
-            .read()
-            .expect("verified_manifest_chains")
+        let chain = chains
             .get(canonical)
             .and_then(|chains| chains.get(&parent))
             .cloned()
@@ -29036,6 +29108,10 @@ impl AppState {
     pub async fn resync_merge_files_for_registration(
         self: &Arc<Self>, address: &str, generation: u64,
     ) {
+        // Directory slots contain hash-declared bundles, never merge records.
+        if self.is_xid_directory(address).await {
+            return;
+        }
         if !self.xite_update_is_current(address, generation).await {
             return;
         }
@@ -31830,6 +31906,10 @@ impl AppState {
         mut payload: UpdatePayload,
         sender_peers: Vec<PeerAddr>,
     ) -> Result<InboundUpdate, String> {
+        // Only internal, explicitly requested pulls set defer_required_fetch.
+        if !payload.defer_required_fetch && !self.xid_wants_manifest(xite, inner_path).await {
+            return Err("this reader does not mirror the requested xID".into());
+        }
         // A xite may be served under aliases (raw address + `.epix` name); an
         // update applies to every key sharing the pushed canonical address.
         // An entry served under an ADDRESS is this xite only when its content
@@ -32694,7 +32774,7 @@ impl AppState {
         can_republish: bool,
     ) {
         if outcome.relay_ready {
-            if !can_republish {
+            if !can_republish && self.xid_wants_manifest(canonical, &finish.inner_path).await {
                 self.record_update_hint(canonical, modified).await;
             }
             return;
@@ -32735,7 +32815,9 @@ impl AppState {
         outcome: &InboundFinishOutcome,
         can_republish: bool,
     ) {
-        if !outcome.relay_ready || !can_republish {
+        if !outcome.relay_ready || !can_republish
+            || !self.xid_wants_manifest(&finish.keys[0], &finish.inner_path).await
+        {
             return;
         }
         let relay = finish.payload.relay_form();
@@ -34972,6 +35054,10 @@ impl AppState {
         let Some(content) = content else {
             return Default::default();
         };
+        // A publisher's retention policy cannot turn a reader into an xID mirror.
+        if !reader && self.xid_selective(address).await {
+            return Default::default();
+        }
         let policy = if reader {
             epix_blob::policy::DistributionPolicy::complete_everything()
         } else {

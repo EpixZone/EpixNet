@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 /// Network identifier — connections to another net are refused.
 pub const NET_ID: &str = "epixnet-edx-2";
 
+/// Maximum directory manifest hints per ListXid response.
+pub const XID_PAGE_LIMIT: usize = 512;
+
 /// Capability bitflags in `Hello::caps`.
 pub mod caps {
     /// Serves the encrypted-shard namespace (disk cache node).
@@ -54,6 +57,8 @@ pub mod caps {
     pub const EVX_PING: u32 = 1 << 6;
     /// Understands one-use EVX request channels. No guest is advertised.
     pub const EVX_CONNECT: u32 = 1 << 7;
+    /// Understands ListXid. Only a replica serves directory pages.
+    pub const XID_PAGE: u32 = 1 << 8;
 
     /// Whether every bit in `required` was advertised by the peer.
     pub const fn supports(advertised: u32, required: u32) -> bool {
@@ -187,6 +192,11 @@ pub enum Req {
     EvxPing { xite: String, nonce: [u8; 32] },
     /// One step of a private EVX exchange, answered by `Resp::Payload`.
     EvxConnect(crate::evx::Packet),
+    /// One page of xID manifest hints in ascending path order. The cursor
+    /// is the last path seen (exclusive), or empty to start. A terminal
+    /// empty SignedList ends this sweep. Sizes are unknown (zero) until
+    /// an exact GetSigned. Requires `caps::XID_PAGE`.
+    ListXid { xite: String, after: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -404,6 +414,12 @@ mod tests {
                     id: [4; 32], ciphertext: vec![7; 128],
                 })),
             },
+            Frame {
+                stream: 18,
+                body: FrameBody::Req(Req::ListXid {
+                    xite: "epix1".into(), after: "data/users/alice.epix/content.json".into(),
+                }),
+            },
         ];
         for f in &frames {
             assert_eq!(&round_trip(f), f);
@@ -415,6 +431,7 @@ mod tests {
         let bits = [
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
+            caps::XID_PAGE,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -473,6 +490,7 @@ mod tests {
             (Req::HasShards { addrs: vec![] }, 14),
             (Req::EvxPing { xite: String::new(), nonce: [0; 32] }, 15),
             (Req::EvxConnect(crate::evx::Packet::Open { target: String::new(), hello: vec![0; 1600] }), 16),
+            (Req::ListXid { xite: String::new(), after: String::new() }, 17),
         ];
         for (req, disc) in reqs {
             let bytes =

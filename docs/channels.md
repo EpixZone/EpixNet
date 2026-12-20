@@ -44,6 +44,46 @@ Each eligible Xite has its own pool. A node can hold several, including
 Xites with identical conversation IDs. Their messages, sessions, search
 results, retry queues, read state and notifications stay separate.
 
+## Looking up public keys
+
+By default, a node syncs the directory's root, its signed rules and the
+names linked on this device. Sending or checking a recipient asks directory
+peers for that name's signed manifest at
+`data/users/<name>.epix/content.json` and the files it declares. One lookup
+still covers all devices linked to the name. `channelKeyLookup` accepts up to
+64 distinct names. Concurrent requests share a refresh for 15 seconds.
+
+Each name can occupy up to 512 KiB under the current directory rules.
+The node checks the signed declaration, hashes and sizes before using a
+bundle. Chain checks, key pins and revocations still apply to cached files.
+A lookup can use a verified local copy during a peer outage. Previously
+downloaded files stay on disk. Deleting an identity or disabling mirroring
+does not erase those files.
+
+Directory peers can see the names requested over their connections.
+Readers do not list cached contacts, accept pushes for unrelated names or
+advertise themselves as directory mirrors. A new sender's claim alone
+cannot cause an automatic lookup. See [Receiving a first message](#receiving-a-first-message).
+
+### Running a mirror
+
+Before deploying selective readers, enable **Config → Storage → Mirror the
+xID directory** (`xid_directory_replica`) on independent, reachable nodes.
+**Keep full copies** (`full_retention`) also opts a node into mirroring.
+Check that each node has enough storage, memory and bandwidth. An uncached
+lookup needs a reachable peer with the signed slot, especially when the
+publisher is offline. Operators can turn off both options to stop mirroring.
+
+Mirrors exchange ordered pages of at most 512 names using the EDX
+`XID_PAGE` capability. A page is a discovery hint. Each manifest and its
+files must still pass verification. A failed slot is retried without
+blocking later names. Cursors stay in memory and start over after restart.
+Older peers can serve exact paths but cannot supply these pages. A full
+mirror's disk, memory and startup checks grow with its local inventory.
+The inventory allows up to four million entries under `data/users` and
+eight million object declarations. The limits bound resource use.
+Actual capacity depends on hardware and the number of devices per name.
+
 ## Identities
 
 - **One channel identity per linked xID.** A node may hold several linked
@@ -359,6 +399,15 @@ reads the pool one shard file at a time and does this for every record:
 Nearly every record is ruled out this way, and none of that holds the lock a
 send waits on, so mail can be sent while a long scan runs. Only a record that
 may hold something is opened and stored under that lock.
+
+### Receiving a first message
+
+If an unknown sender's public keys are missing, open **Config → Identities
+→ Channels** and select **Verify unconfirmed sender** beside the claimed
+name. This asks directory peers for that name's public keys. A successful
+check must match the opening handshake and the active, pinned identity.
+The sender stays unverified if that check fails. An explicit key lookup
+from an authorized channel client can also supply the missing bundle.
 
 When a first message opens before the sender's directory bundle arrives,
 the node keeps it and its session private until the bundle confirms the
