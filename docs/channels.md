@@ -62,8 +62,9 @@ does not erase those files.
 
 Directory peers can see the names requested over their connections.
 Readers do not list cached contacts, accept pushes for unrelated names or
-advertise themselves as directory mirrors. A new sender's claim alone
-cannot cause an automatic lookup. See [Receiving a first message](#receiving-a-first-message).
+advertise themselves as directory mirrors. By default a first message
+that opens on this device can trigger a lookup for its claimed sender.
+See [Receiving a first message](#receiving-a-first-message).
 
 ### Running a mirror
 
@@ -402,12 +403,21 @@ may hold something is opened and stored under that lock.
 
 ### Receiving a first message
 
-If an unknown sender's public keys are missing, open **Config → Identities
-→ Channels** and select **Verify unconfirmed sender** beside the claimed
-name. This asks directory peers for that name's public keys. A successful
-check must match the opening handshake and the active, pinned identity.
-The sender stays unverified if that check fails. An explicit key lookup
-from an authorized channel client can also supply the missing bundle.
+**Config → Channels → Automatically verify unknown senders** is on by
+default. When this device opens a first message, it can ask directory
+peers for that sender's public keys. The message stays private until the
+handshake matches the signed bundle and the usual chain, key pin and
+revocation checks pass. A recipient list or public pool entry alone cannot
+trigger a lookup. Automatic checks for unknown senders are limited to
+one request per name and 256 names per minute across all channels.
+
+For more privacy, turn the setting off. This stops new automatic directory
+requests for unknown senders. Peers can see the names you request, and
+an existing request may already have reached them. If keys are missing,
+go to **Config → Identities → Channels** and choose **Verify unconfirmed
+sender** beside the name. This approves a lookup. Verification is still
+required. Existing conversations and checks using locally available
+bundles continue. An authorized client can still request keys explicitly.
 
 When a first message opens before the sender's directory bundle arrives,
 the node keeps it and its session private until the bundle confirms the
@@ -551,6 +561,7 @@ device leaves the feed entry and its timestamp unchanged.
 | key | meaning |
 |---|---|
 | `channel_enabled` | enables private channels on this node by default |
+| `channel_auto_verify_senders` | on by default. Turn off to approve directory lookups for unknown senders manually |
 | `channel_feed_per_identity` | one unread badge per identity on the dashboard; off shows one badge for all |
 | `channel_feed_snippets` | include the received message's subject alongside its sender in the feed |
 | `channel_backfill_weeks` | weeks of pool history fetched at start (0 = all). A node that was away longer fetches everything since peers last answered |

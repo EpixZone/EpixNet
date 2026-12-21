@@ -106,6 +106,68 @@ async fn exact_readers_coalesce_retry_and_refuse_untrusted_paths() {
 }
 
 #[tokio::test]
+async fn privacy_change_applies_to_queued_lookups_and_preserves_explicit_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = directory(&XiteStorage::new(temp.path())).await;
+    let recorder = Arc::new(Recorder::default());
+    state.set_content_syncer(recorder.clone()).await;
+    let names = [NAME.to_owned()];
+    assert!(state.auto_verify_senders().await);
+    let guard = state.xid_requests.0.lock().await;
+    let pending = state.sync_unknown_senders(XID, &names);
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("lookup skipped its queue: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    state
+        .config_set("channel_auto_verify_senders", json!("false"))
+        .await;
+    drop(guard);
+    pending.await.unwrap();
+    state.sync_unknown_senders(XID, &names).await.unwrap();
+    assert!(recorder.0.lock().unwrap().is_empty());
+
+    state
+        .config_set("channel_auto_verify_senders", json!(true))
+        .await;
+    assert!(state.sync_unknown_senders(XID, &names).await.is_err());
+    state.sync_unknown_senders(XID, &names).await.unwrap();
+    assert_eq!(
+        recorder.0.lock().unwrap().len(),
+        1,
+        "do not hammer an offline peer"
+    );
+
+    state
+        .config_set("channel_auto_verify_senders", json!(false))
+        .await;
+    state.sync_xid_names(XID, &names).await.unwrap();
+    assert_eq!(
+        recorder.0.lock().unwrap().as_slice(),
+        [vec![NAME], vec![NAME]]
+    );
+}
+
+#[test]
+fn pending_lookups_share_a_bounded_retry_budget_across_channels() {
+    let mut recent = super::Recent::default();
+    let mut names: Vec<_> = (0..300).map(|i| format!("sender{i}.epix")).collect();
+    recent.limit_sender_queries(1, &mut names);
+    assert_eq!(names.len(), 256);
+    let mut next = vec![NAME.to_owned()];
+    recent.limit_sender_queries(1, &mut next);
+    assert!(next.is_empty());
+    for at in recent.attempts.values_mut() {
+        *at -= std::time::Duration::from_secs(61);
+    }
+    next.push(NAME.to_owned());
+    recent.limit_sender_queries(1, &mut next);
+    assert_eq!(next, [NAME]);
+}
+
+#[tokio::test]
 async fn cached_files_must_match_the_accepted_slot_and_remain_unlisted() {
     let temp = tempfile::tempdir().unwrap();
     let storage = XiteStorage::new(temp.path());

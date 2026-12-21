@@ -24,6 +24,20 @@ impl DirectorySync {
         }
     }
 
+    pub(super) fn assert_sender_lookups(&self, receiver: &Device, expected: usize) {
+        let calls = self.queries.lock().unwrap();
+        assert_eq!(
+            calls.iter().filter(|name| **name == self.name).count(),
+            expected,
+            "directory lookups for {} on {}: {calls:?}",
+            self.name,
+            receiver.xid,
+        );
+        assert!(calls
+            .iter()
+            .all(|name| *name == self.name || *name == receiver.xid));
+    }
+
     pub(super) async fn copy_signed_folder(&self, directory: &str) {
         let prefix = format!("data/users/{}", self.name);
         let manifest = format!("{prefix}/content.json");
@@ -87,17 +101,13 @@ pub(super) async fn check_pending_action(hub: &Hub, bob: &Device, peer: &Directo
         .dispatch(&bob.session, "channelVerifySender", &action["params"], 2)
         .await
         .is_err());
-    assert!(!peer.queries.lock().unwrap().contains(&peer.name));
+    peer.assert_sender_lookups(bob, 0);
 
     let operator = epix_ui::WsSession::new_trusted(bob.state.clone(), None);
     bob.registry
         .dispatch(&operator, "channelVerifySender", &action["params"], 3)
         .await
         .unwrap();
-    let calls = peer.queries.lock().unwrap();
-    assert_eq!(calls.iter().filter(|name| **name == peer.name).count(), 1);
-    assert!(calls
-        .iter()
-        .all(|name| *name == peer.name || *name == bob.xid));
+    peer.assert_sender_lookups(bob, 1);
     true
 }

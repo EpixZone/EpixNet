@@ -18,10 +18,42 @@ const RECENT_LIMIT: usize = 1024;
 const RECHECK: Duration = Duration::from_secs(15);
 const ROOT: &str = "content.json";
 
-/// Serialize small refresh batches. Dropping the caller also releases the
-/// guard. No network failure, response bytes or trust decision is cached.
+/// Directory work is shared by all channels. Only automatic first-contact
+/// requests spend a retry budget. Explicit lookups can still retry offline
+/// failures immediately. Neither map stores keys or verification decisions.
 #[derive(Default)]
-pub(super) struct Requests(Mutex<HashMap<(u64, String), Instant>>);
+pub(super) struct Requests(Mutex<Recent>);
+
+#[derive(Default)]
+struct Recent {
+    refreshed: HashMap<(u64, String), Instant>,
+    attempts: HashMap<(u64, String), Instant>,
+}
+
+impl Recent {
+    fn limit_sender_queries(&mut self, generation: u64, names: &mut Vec<String>) {
+        // Bound requests even if many pool updates follow an unreachable
+        // peer. Each private pending inbox can hold at most 256 openers.
+        const PER_MINUTE: usize = 256;
+        self.attempts
+            .retain(|_, at| at.elapsed() < Duration::from_secs(60));
+        let now = Instant::now();
+        names.retain(|name| {
+            let key = (generation, name.clone());
+            if self.attempts.len() >= PER_MINUTE || self.attempts.contains_key(&key) {
+                return false;
+            }
+            self.attempts.insert(key, now);
+            true
+        });
+    }
+}
+
+#[derive(PartialEq)]
+enum Lookup {
+    Regular,
+    UnknownSender,
+}
 
 pub(super) fn directory_address(address: &str) -> bool {
     static LAB: OnceLock<Option<String>> = OnceLock::new();
@@ -70,6 +102,34 @@ impl AppState {
     }
 
     pub async fn sync_xid_names(&self, address: &str, names: &[String]) -> Result<(), String> {
+        self.refresh_xid_names(address, names, Lookup::Regular)
+            .await
+    }
+
+    pub async fn auto_verify_senders(&self) -> bool {
+        self.config_bool("channel_auto_verify_senders", true).await
+    }
+
+    /// For names from decrypted, privately pending first messages only.
+    /// A lookup never authorizes delivery. The channel verifies the result.
+    pub async fn sync_unknown_senders(
+        &self,
+        address: &str,
+        names: &[String],
+    ) -> Result<(), String> {
+        if !self.auto_verify_senders().await {
+            return Ok(());
+        }
+        self.refresh_xid_names(address, names, Lookup::UnknownSender)
+            .await
+    }
+
+    async fn refresh_xid_names(
+        &self,
+        address: &str,
+        names: &[String],
+        lookup: Lookup,
+    ) -> Result<(), String> {
         if names.is_empty() {
             return Ok(());
         }
@@ -99,23 +159,37 @@ impl AppState {
         if self.xite_membership_generation(&canonical).await != Some(generation) {
             return Err("xID directory registration changed".into());
         }
-        recent.retain(|_, at| at.elapsed() < RECHECK);
-        let missing: Vec<_> = names
+        recent.refreshed.retain(|_, at| at.elapsed() < RECHECK);
+        let mut missing: Vec<_> = names
             .iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|name| !recent.contains_key(&(generation, (*name).clone())))
+            .filter(|name| {
+                !recent
+                    .refreshed
+                    .contains_key(&(generation, (*name).clone()))
+            })
             .cloned()
             .collect();
+        if lookup == Lookup::UnknownSender {
+            // The operator may have disabled automatic checks while this
+            // request waited behind an earlier directory refresh.
+            if !self.auto_verify_senders().await || !self.private_channels_enabled().await {
+                return Ok(());
+            }
+            recent.limit_sender_queries(generation, &mut missing);
+        }
         if missing.is_empty() {
             return Ok(());
         }
         syncer.sync_xid_names(&canonical, &missing).await?;
-        if recent.len() + missing.len() > RECENT_LIMIT {
-            recent.clear();
+        if recent.refreshed.len() + missing.len() > RECENT_LIMIT {
+            recent.refreshed.clear();
         }
         let now = Instant::now();
-        recent.extend(missing.into_iter().map(|name| ((generation, name), now)));
+        recent
+            .refreshed
+            .extend(missing.into_iter().map(|name| ((generation, name), now)));
         Ok(())
     }
 

@@ -143,9 +143,8 @@ impl Targets {
         })
     }
 
-    /// A guessed contact name must not reveal the address book. Refresh a
-    /// pending sender automatically only when the opened handshake proves
-    /// possession of a key already used on this channel.
+    /// A name alone never makes a sender known. In manual mode only a
+    /// handshake matching an established key may refresh a contact.
     fn known(&self, name: &str, query: &BundleQuery<'_>) -> bool {
         if self.local.contains(name) {
             return true;
@@ -178,6 +177,19 @@ impl Targets {
                 }
                 BundleQuery::Pending(_) => self.known(name, query),
             })
+            .cloned()
+            .collect()
+    }
+
+    /// No automatic lookups from pool metadata or other recipients. Only
+    /// a locally opened first message can request its claimed sender's keys.
+    fn unknown_senders(&self, query: &BundleQuery<'_>) -> Vec<String> {
+        if !matches!(query, BundleQuery::Pending(_)) {
+            return Vec::new();
+        }
+        self.selected
+            .iter()
+            .filter(|name| !self.known(name, query))
             .cloned()
             .collect()
     }
@@ -229,6 +241,9 @@ pub(super) async fn load_published_bundles(
         // finality, pin and revocation checks below apply regardless.
         let _ = state.sync_xid_names(&ms.directory, names).await;
     }
+    for names in targets.unknown_senders(&query).chunks(LOOKUP_LIMIT) {
+        let _ = state.sync_unknown_senders(&ms.directory, names).await;
+    }
     let mut out = PublishedBundles::default();
     let mut newly_revoked = Vec::new();
     let sources = PublishedBundleSources {
@@ -274,6 +289,12 @@ pub(crate) async fn append_pending_actions(
         return;
     };
     let previous = actions.len();
+    let automatic = state.auto_verify_senders().await;
+    let label = if automatic {
+        "Retry verification for"
+    } else {
+        "Verify unconfirmed sender"
+    };
     for ms in super::active_channels(state).await {
         let Ok(claims) = PendingClaims::for_channel(&ms).await else {
             continue;
@@ -282,14 +303,19 @@ pub(crate) async fn append_pending_actions(
             actions.push(json!({
                 "cmd": VERIFY_SENDER,
                 "params": [{"channel": ms.xite, "auth_address": row.auth_address, "sender": name}],
-                "label": format!("Verify unconfirmed sender {name}"),
+                "label": format!("{label} {name}"),
             }));
         }
     }
     if actions.len() != previous {
         let detail = status["detail"].as_str().unwrap_or_default();
+        let message = if automatic {
+            "A message is waiting for verification. EpixNet will retry automatically."
+        } else {
+            "A message is waiting for verification. Approve a sender below to look up their keys."
+        };
         status["detail"] = json!(format!(
-            "{detail}. A message is waiting for verification. Checking a name asks directory peers for its public keys."
+            "{detail}. {message} Directory peers can see the requested name."
         ));
     }
 }
@@ -427,6 +453,7 @@ mod tests {
         let query = BundleQuery::Pending(&claims);
         let mut targets = Targets::for_query(&ms.db, &query).unwrap();
         assert_eq!(targets.refresh(&query), ["bob.epix"]);
+        assert_eq!(targets.unknown_senders(&query), [name]);
         assert!(!targets.needs_snapshot(&query, name, &devices));
         targets.sessions.insert(
             name.to_owned(),
@@ -437,6 +464,7 @@ mod tests {
             }],
         );
         assert_eq!(targets.refresh(&query), ["bob.epix"]);
+        assert_eq!(targets.unknown_senders(&query), [name]);
         assert!(!targets.needs_snapshot(&query, name, &devices));
         claims
             .keys
@@ -445,6 +473,11 @@ mod tests {
             .insert(hex::encode(devices[0].keys.ik));
         let query = BundleQuery::Pending(&claims);
         assert_eq!(targets.refresh(&query), ["alice.epix", "bob.epix"]);
+        assert!(targets.unknown_senders(&query).is_empty());
+        assert!(targets.unknown_senders(&BundleQuery::Scan).is_empty());
+        assert!(targets
+            .unknown_senders(&BundleQuery::Requested(&[]))
+            .is_empty());
         assert!(targets.needs_snapshot(&query, name, &devices));
         targets.sessions.clear();
         assert!(targets.needs_snapshot(&query, name, &devices));

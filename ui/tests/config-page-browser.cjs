@@ -114,11 +114,13 @@ async function run() {
     await field("optional_files").selectOption("prefetch_only");
     await page.setViewportSize({width: 1280, height: 1050});
     await category("Channels");
+    assert.ok(await field("channel_auto_verify_senders").isChecked(), "first-contact verification defaults on");
+    await field("channel_auto_verify_senders").uncheck();
     await field("channel_enabled").uncheck();
     await category("Network");
     await field("fileserver_port").fill("26553");
     await page.locator("#review").click();
-    assert.deepEqual(await visibleKeys(), ["startup_browser", "fileserver_port", "optional_files", "channel_enabled"]);
+    assert.deepEqual(await visibleKeys(), ["startup_browser", "fileserver_port", "optional_files", "channel_enabled", "channel_auto_verify_senders"]);
     assert.ok(await page.locator("#bottom-save").evaluate(el =>
       el.contains(document.elementFromPoint(innerWidth / 2, innerHeight - 35))));
     await snapshot(page, "review");
@@ -131,9 +133,10 @@ async function run() {
       ]);
     }
     await save();
-    assert.deepEqual([...posts[0].keys()].sort(), ["channel_enabled", "csrf", "fileserver_port", "optional_files", "startup_browser"]);
+    assert.deepEqual([...posts[0].keys()].sort(), ["channel_auto_verify_senders", "channel_enabled", "csrf", "fileserver_port", "optional_files", "startup_browser"]);
     const stored = config();
     assert.equal(stored.channel_enabled, "false");
+    assert.equal(stored.channel_auto_verify_senders, "false");
     assert.equal(stored.fileserver_port, "26553");
     assert.equal(stored.browser, "system");
     assert.equal(stored.download_optional_default, "false");
@@ -203,10 +206,14 @@ async function run() {
     await basic.goto(url);
     assert.ok(await basic.locator("#general").isVisible());
     assert.ok(await basic.locator("#channels").isVisible());
+    const automatic = basic.locator("[name=channel_auto_verify_senders]");
+    assert.ok(!await automatic.isChecked(), "manual privacy mode survives a reload");
+    await automatic.check();
     await basic.locator("[name=channel_enabled]").check();
     await basic.locator("[name=startup_browser]").selectOption("none");
     await Promise.all([basic.waitForEvent("load"), basic.getByRole("button", {name: "Save settings", exact: true}).click()]);
     assert.equal(config().channel_enabled, "true");
+    assert.equal(config().channel_auto_verify_senders, "true");
     assert.equal(config().browser, "system");
     assert.equal(config().open_browser, "false");
     assert.deepEqual(errors, []);

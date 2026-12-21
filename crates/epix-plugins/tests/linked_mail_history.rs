@@ -403,7 +403,6 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
     laptop.start().await;
     bob.start().await;
     DirectorySync::new(&laptop, &phone).copy_signed_folder(&hub.directory).await;
-    DirectorySync::new(&bob, &phone).copy_signed_folder(&hub.directory).await;
     DirectorySync::new(&bob, &laptop).copy_signed_folder(&hub.directory).await;
     // The new phone publishes a second independently signed device bundle.
     // The laptop's initial history pass can run before this file arrives.
@@ -418,9 +417,15 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
         .await;
     bob.connect_relay(&tmp.path().join("bob"), &hub, public_relay)
         .await;
-    // Bob has never spoken to Alice, and has no replica of her folder.
-    let directory_peer = Arc::new(DirectorySync::new(&phone, &bob));
-    bob.state.set_content_syncer(directory_peer.clone()).await;
+    // Neither receiver has the other name's bundle. Bob requires approval,
+    // while Alice's phone keeps the default when Bob first writes back.
+    bob.state
+        .config_set("channel_auto_verify_senders", json!(false))
+        .await;
+    let bob_directory = Arc::new(DirectorySync::new(&phone, &bob));
+    bob.state.set_content_syncer(bob_directory.clone()).await;
+    let phone_directory = Arc::new(DirectorySync::new(&bob, &phone));
+    phone.state.set_content_syncer(phone_directory.clone()).await;
     let sent = laptop.send(&bob.xid, "new reply").await;
     assert_eq!(sent["ok"], true);
     assert_eq!(
@@ -433,7 +438,7 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
     loop {
         laptop.relay(&hub, &[&phone, &bob]).await;
         if !verified {
-            verified = directory_sync::check_pending_action(&hub, &bob, &directory_peer).await;
+            verified = directory_sync::check_pending_action(&hub, &bob, &bob_directory).await;
         }
         if bob
             .messages()
@@ -449,7 +454,11 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(verified, "Bob must confirm a first contact before fetching a claimed name");
+    assert!(verified, "manual mode must wait for Bob to approve the lookup");
+    // Bob appearing in the recipients of a linked sent copy cannot trigger
+    // a lookup. Only his actual opener should fetch his keys on the phone.
+    phone_directory.assert_sender_lookups(&phone, 0);
+    assert!(phone.state.xid_bundle_files(&hub.directory, &bob.xid).await.is_empty());
     assert_eq!(bob.send(&laptop.xid, "confirmation").await["recipients"], 1);
 
     // Let the scheduled historical worker discover the late bundle and replay
@@ -468,6 +477,7 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     };
+    phone_directory.assert_sender_lookups(&phone, 1);
     let source = headers(&laptop_rows);
     let linked = headers(&phone_rows);
     assert_eq!(
@@ -483,6 +493,7 @@ async fn live_and_preupgrade_sent_mail(hub: Hub) {
         linked, source,
         "phone must retain the original direction and timestamp"
     );
+    assert_eq!(phone_rows[2]["sender_xid"], bob.xid);
     assert_eq!(
         phone_rows
             .iter()

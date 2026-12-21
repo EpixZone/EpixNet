@@ -1554,8 +1554,8 @@ async fn index_with(
 ) -> Result<IndexProgress, String> {
     let mut progress = index_pass(state, ms, context, identities, batch).await?;
     if progress.unresolved {
-        // A new sender can already have a verified directory entry on this
-        // node. Deliver the opener on this same scan.
+        // Check cached keys and, when allowed, fetch the missing sender's
+        // keys now so a first message can arrive on this same scan.
         progress.add(&index_pending(state, ms).await?);
     }
     Ok(progress)
@@ -5443,6 +5443,8 @@ mod default_config_tests {
         };
         let (_, _, _, enabled_default, _) = row("channel_enabled");
         assert_eq!(*enabled_default, "true", "channels are ON by default");
+        let (section, _, _, automatic, kind) = row("channel_auto_verify_senders");
+        assert_eq!((*section, *automatic, *kind), ("Channels", "true", "bool"));
         assert_eq!(super::DIRECTORY_XITE, epix_ui::state::XID_XITE_ADDRESS, "the directory is the xID xite");
         // The two roles are constants, not settings.
         for key in super::REMOVED_CONFIG_KEYS {

@@ -162,6 +162,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     // ChannelPlugin's code default (`config_bool("channel_enabled", true)`) -
     // a test in epix-plugins pins it.
     ("Channels", "channel_enabled", "Private channels", "true", "bool"),
+    ("Channels", "channel_auto_verify_senders", "Automatically verify unknown senders", "true", "bool"),
     ("Channels", "channel_backfill_weeks", "History (weeks)", "4", "text"),
     ("Channels", "channel_send_jitter_max_secs", "Send delay (seconds)", "0", "text"),
     ("Channels", "channel_burst_jitter_max_secs", "Group send gap (seconds)", "60", "text"),
