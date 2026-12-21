@@ -35,7 +35,9 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
 
     let second = tempfile::tempdir().unwrap();
     let caller = AppState::with_data_dir("caller", second.path());
-    let (from, caller_key) = caller.create_xite().await.unwrap();
+    let (from, _) = caller.create_xite().await.unwrap();
+    assert!(epix_crypt::is_pq_xite(&from));
+    assert!(epix_crypt::is_pq_xite(&to));
     let (other, _) = caller.create_xite().await.unwrap();
     let (_, fetcher) =
         enable_serving_with_sessions(&caller, second.path(), epix_crypt::new_seed(), None)
@@ -59,7 +61,15 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
 
     let live = Arc::new(AtomicBool::new(true));
     let enabled = live.clone();
-    let allowed = from.clone();
+    // The manual replay checks below use an independent native origin
+    // with no installed root on the responder.
+    let key = epix_crypt::new_seed();
+    let origin = epix_crypt::pq_xite_address(
+        &epix_crypt::private_to_compressed_pubkey(&key).unwrap(),
+        &epix_crypt::hybrid::public_key(&[77; 32]),
+    )
+    .unwrap();
+    let allowed = [from.clone(), origin.clone()];
     let listener = to.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -67,7 +77,7 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
         move |target, source| {
             enabled.load(Ordering::SeqCst)
                 && target == listener
-                && (source.is_empty() || source == allowed)
+                && (source.is_empty() || allowed.iter().any(|name| source == name))
         },
         move |_, _, mut bytes| {
             count.fetch_add(1, Ordering::SeqCst);
@@ -97,7 +107,7 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
     let (reply, packet) = dial
         .verify(&proof, None)
         .unwrap()
-        .request(&from, &caller_key, &[77; 32], b"abc")
+        .request(&origin, &key, &[77; 32], b"abc")
         .unwrap();
     let (a, b) = tokio::join!(
         fetcher.evx_exchange(peer.clone(), packet.clone()),
@@ -112,7 +122,7 @@ async fn evx_connect_real_peers_authenticate_owners_and_consume_each_request_onc
     let (_, packet) = dial
         .verify(&proof, None)
         .unwrap()
-        .request(&from, &caller_key, &[77; 32], b"late")
+        .request(&origin, &key, &[77; 32], b"late")
         .unwrap();
     live.store(false, Ordering::SeqCst);
     assert!(fetcher.evx_exchange(peer, packet).await.is_none());

@@ -7901,9 +7901,9 @@ impl AppState {
         } else {
             None
         };
-        let registered_address = if epix_crypt::is_valid_address(&address) {
+        let registered_address = if epix_crypt::is_xite_address(&address) {
             Some(address.clone())
-        } else if verified_index.is_some() && epix_crypt::is_valid_address(&canonical) {
+        } else if verified_index.is_some() && epix_crypt::is_xite_address(&canonical) {
             Some(canonical.clone())
         } else {
             None
@@ -11370,6 +11370,8 @@ impl AppState {
                 "signers_sign",
                 epix_content::signers::POLICY,
                 epix_content::publisher::POLICY,
+                epix_content::record::hybrid::KEYS,
+                "sign",
                 "address_index",
                 "inner_path",
             ] {
@@ -11551,7 +11553,9 @@ impl AppState {
                 // signed below with the new owner's key. Whoever the template
                 // listed as a signer of its includes or of its users' content
                 // must not come along under that signature.
-                if strip_delegated_signers(&mut manifest) {
+                // A template's publisher keys belong to its original address.
+                let removed = manifest.as_object_mut().and_then(|m| m.remove(epix_content::publisher::POLICY));
+                if strip_delegated_signers(&mut manifest) || removed.is_some() {
                     dst_storage
                         .write(&path, epix_content::dumps_content(&manifest).as_bytes())
                         .map_err(|e| format!("Could not initialize cloned manifest {path}: {e}"))?;
@@ -11630,8 +11634,24 @@ impl AppState {
     /// and owned. Returns (address, privatekey WIF) - the caller shows the
     /// key to the author once.
     pub async fn create_xite(self: &Arc<Self>) -> Result<(String, String), String> {
-        let NewXiteData { address, privatekey, address_index } =
-            self.user.write().await.new_xite_data()?;
+        let data = self.user.write().await.new_xite_data()?;
+        self.initialize_owned_xite(data).await
+    }
+
+    /// Exercise migration of sites predating native addresses. This is never
+    /// available as a creation mode to a page, a CLI caller or a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn create_legacy_xite(self: &Arc<Self>) -> Result<(String, String), String> {
+        let key = epix_crypt::new_seed();
+        let address_index = epix_user::User::address_auth_index(&key);
+        let privatekey = epix_crypt::hd_privatekey(&self.master_seed().await, address_index)?;
+        let address = epix_crypt::privatekey_to_address(&privatekey)?;
+        self.user.write().await.set_xite_privatekey(&address, &privatekey)?;
+        self.initialize_owned_xite(NewXiteData { address, privatekey, address_index }).await
+    }
+
+    async fn initialize_owned_xite(self: &Arc<Self>, data: NewXiteData) -> Result<(String, String), String> {
+        let NewXiteData { address, privatekey, address_index } = data;
         self.save_user().await;
         let dir = self.xite_dir(&address).ok_or("No data root")?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -19898,7 +19918,16 @@ impl AppState {
         format!("{}:{canonical}", self.user.read().await.master_address)
     }
 
-    pub(crate) async fn publisher_seed(&self, address: &str) -> zeroize::Zeroizing<[u8; 32]> {
+    pub(crate) async fn publisher_seed(
+        &self,
+        address: &str,
+        classical_owner: &str,
+    ) -> zeroize::Zeroizing<[u8; 32]> {
+        if epix_crypt::is_pq_xite(address) {
+            // The native address itself depends on both public keys. Derive
+            // from the same account as at creation, including after restore.
+            return epix_crypt::pq_publisher_seed(&self.master_seed().await, classical_owner);
+        }
         zeroize::Zeroizing::new(self.derive_consumer_seed(
             "epix/publisher/ml-dsa-65/v1", address,
         ).await)
@@ -24156,7 +24185,7 @@ impl AppState {
             Ok(p) => p,
             Err(e) => return json!({ "error": e }),
         };
-        match epix_crypt::privatekey_to_address(&privatekey) {
+        match Self::owner_address(address, &seed, &privatekey) {
             Ok(derived) if derived == address => {
                 match self.set_xite_privatekey(address, &privatekey).await {
                     Ok(()) => json!("ok"),
@@ -24166,6 +24195,14 @@ impl AppState {
             _ => {
                 json!({ "error": "Unable to deliver private key for this xite from current user's master_seed" })
             }
+        }
+    }
+
+    fn owner_address(address: &str, master_seed: &str, key: &str) -> Result<String, String> {
+        if epix_crypt::is_pq_xite(address) {
+            epix_crypt::new_xite_address(master_seed, key)
+        } else {
+            epix_crypt::privatekey_to_address(key)
         }
     }
 
@@ -24179,8 +24216,11 @@ impl AppState {
     /// the user it was saved.
     pub async fn set_xite_privatekey(&self, address: &str, privatekey: &str) -> Result<(), String> {
         if !privatekey.is_empty() {
-            let signer = epix_crypt::privatekey_to_address(privatekey)
+            let signer = Self::owner_address(address, &self.master_seed().await, privatekey)
                 .map_err(|_| "That is not a valid private key".to_string())?;
+            if signer != address && epix_crypt::is_pq_xite(address) {
+                return Err("This Xite requires its owner key and the original publishing master seed".into());
+            }
             if signer != address {
                 return Err(format!(
                     "That private key belongs to {signer}, not to this xite ({address})"
@@ -27980,12 +28020,14 @@ impl AppState {
         };
         let pinned = epix_content::publisher::public_key(
             managed_content.as_ref().unwrap_or(&Value::Null),
-        )?.is_some();
+        )?.is_some() || epix_crypt::is_pq_xite(&canonical);
         // An edited hybrid draft fails signature verification at startup
         // and therefore has no managed root. Only resume a draft with the
         // exact credential derived independently from the local master seed.
         let resume_draft = managed_content.is_none();
-        let publisher_seed = self.publisher_seed(&canonical).await;
+        let account = epix_crypt::privatekey_to_address(privatekey)
+            .map_err(|_| "That is not a valid private key".to_string())?;
+        let publisher_seed = self.publisher_seed(&canonical, &account).await;
         let worker_storage = storage.clone();
         let worker_canonical = canonical.clone();
         let version = self.version.clone();
@@ -30524,7 +30566,8 @@ impl AppState {
         let publisher_seed = if live_contents.get("content.json").is_some_and(|root| {
             epix_content::publisher::requires_owner(root, content_inner_path)
         }) {
-            Some(self.publisher_seed(&canonical).await)
+            let account = epix_crypt::privatekey_to_address(&key)?;
+            Some(self.publisher_seed(&canonical, &account).await)
         } else {
             None
         };
@@ -31926,7 +31969,7 @@ impl AppState {
                 .iter()
                 .filter(|(k, x)| {
                     let canonical = canonical_address(x.content.as_ref(), k);
-                    if epix_crypt::is_valid_address(k) {
+                    if epix_crypt::is_xite_address(k) {
                         k.as_str() == xite && canonical == xite
                     } else {
                         k.as_str() == xite || canonical == xite
@@ -48672,7 +48715,7 @@ mod tests {
     async fn hybrid_root_cannot_be_removed_by_local_file_operations() {
         let dir = tempdir().unwrap();
         let state = AppState::with_data_dir("test", dir.path());
-        let (address, owner) = state.create_xite().await.unwrap();
+        let (address, owner) = state.create_legacy_xite().await.unwrap();
         let path = state.xite_dir(&address).unwrap().join("content.json");
         let legacy = std::fs::read(&path).unwrap();
         let pinned = state

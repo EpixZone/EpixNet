@@ -20,12 +20,19 @@ letters, digits or `_.-/` and a nonempty UTF-8 message up to 4,096 bytes.
 For authentication, issue a fresh unpredictable challenge, check its expiry
 and consume it once. Use `siteSignHybridMessage` for a publisher challenge.
 It requires ADMIN and the [enrolled owner's keys](hybrid-publishing.md).
+New Xites and clones are enrolled at creation. The classical
+`siteSignMessage` command is available only for legacy Xite addresses.
+Applications that accept ownership claims must handle the full
+63-character native address and verify the hybrid proof.
 
 Both return a `proof` and a lowercase hex `fingerprint` of the raw ML-DSA-65
 public key under SHA-256. Compare the first fingerprint through a trusted
 channel or provision it through a signed directory. Keep it with the
 expected signer and Xite, and reject changes until independently verified.
-Never copy the expected fingerprint from the reply being checked.
+For a native publisher you can obtain this fingerprint by hashing the
+decoded `epix_publisher.ml_dsa_65` key from a root verified against the
+expected Xite address. Never copy the expected fingerprint from the reply
+being checked.
 
 ```js
 frame.cmd("hybridVerify", {

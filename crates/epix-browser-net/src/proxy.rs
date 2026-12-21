@@ -331,6 +331,8 @@ fn is_opaque_subresource(req: &Request) -> bool {
 mod tests {
     use super::*;
 
+    const NATIVE: &str = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y";
+
     #[tokio::test]
     async fn http_upgrades_fold_only_valid_xite_hosts() {
         let dir = tempfile::tempdir().unwrap();
@@ -416,6 +418,8 @@ mod tests {
             ("TaLk.EpIx".into(), "talk.epix".into()),
             ("EPiX1Shop.EPIX".into(), "epix1shop.epix".into()),
             ("Unresolved.EPIX".into(), "unresolved.epix".into()),
+            (NATIVE.into(), format!("{NATIVE}.epix")),
+            (format!("{NATIVE}.epix"), format!("{NATIVE}.epix")),
             (upper.clone(), format!("{dash}.epix")),
             (format!("{upper}.EpIx"), format!("{dash}.epix")),
             (format!("{dash}.EPIX"), format!("{dash}.epix")),
@@ -427,6 +431,8 @@ mod tests {
             );
         }
         for invalid in [
+            NATIVE.to_ascii_uppercase(),
+            format!("{}q", &NATIVE[..NATIVE.len() - 1]),
             format!("E{}", &dash[1..]),
             format!("{}q", &dash[..dash.len() - 1]),
         ] {
@@ -485,7 +491,11 @@ mod tests {
         let classical = connector(rustls::crypto::ring::default_provider());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             use rustls::NamedGroup::{X25519, X25519MLKEM768};
+            let wrapper = format!("{NATIVE}.epix");
+            let content = format!("{NATIVE}.content.epix");
             for (host, client, expected) in [
+                (wrapper.as_str(), &modern, Some(X25519MLKEM768)),
+                (content.as_str(), &classical, Some(X25519)),
                 ("dashboard.epix", &modern, Some(X25519MLKEM768)),
                 ("dashboard.epix", &classical, Some(X25519)),
                 ("example.com", &modern, None),
@@ -513,7 +523,7 @@ mod tests {
                 let connection = tls.get_ref().1;
                 assert_eq!(connection.negotiated_key_exchange_group().unwrap().name(), group);
                 tls.write_all(
-                    b"GET / HTTP/1.1\r\nHost: dashboard.epix\r\nConnection: close\r\n\r\n",
+                    format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
                 )
                 .await
                 .unwrap();

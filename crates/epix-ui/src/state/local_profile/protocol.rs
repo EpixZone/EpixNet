@@ -35,7 +35,7 @@ pub(super) struct Keys {
 
 impl Keys {
     pub fn from_seed(seed: &str, xite: &str) -> Result<Self, String> {
-        if !epix_crypt::is_valid_address(xite) {
+        if !epix_crypt::is_xite_address(xite) {
             return Err("Invalid canonical xite".into());
         }
         let sign = epix_crypt::private_to_wif(&super::super::AppState::consumer_seed(

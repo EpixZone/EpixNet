@@ -157,7 +157,7 @@ impl AppState {
             || directory_address(address)
             || !opted_in(root)
             || root.get("address").and_then(Value::as_str) != Some(address)
-            || !epix_crypt::is_valid_address(address)
+            || !epix_crypt::is_xite_address(address)
         {
             return Err("Xite does not support userSync".into());
         }

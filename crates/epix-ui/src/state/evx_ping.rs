@@ -28,7 +28,7 @@ async fn probe(
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).ok()?;
     let (bytes, elapsed) = fetcher.evx_ping(peer, &address, nonce).await?;
-    let key = epix_edx::proof::verify(&challenge(&address, &nonce), &address, &bytes, expected)?;
+    let key = epix_edx::proof::verify_xite(&challenge(&address, &nonce), &address, &bytes, expected)?;
     Some((elapsed, key.to_owned()))
 }
 
@@ -52,7 +52,7 @@ impl AppState {
             return None;
         }
         let responder = self.capability::<Responder>(RESPONDER)?;
-        if address.len() != 43 || !epix_crypt::is_valid_address(address) {
+        if !epix_crypt::is_xite_address(address) {
             return None;
         }
         let xites = self.xites.read().await;
@@ -79,18 +79,18 @@ impl AppState {
             *budget = Some(next + Duration::from_millis(50));
         }
         let key = self.xite_privatekey(address).await?;
-        let seed = self.evx_owner_seed(address).await?;
+        let seed = self.evx_owner_seed(address, &key).await?;
         if !(responder.allows)(address) {
             return None;
         }
-        epix_edx::proof::sign(&challenge(address, &nonce), &key, &seed).ok()
+        epix_edx::proof::sign_xite(&challenge(address, &nonce), address, &key, &seed).ok()
     }
 
     /// Find the owner via known peers, or via passive Epix tracker and DHT
     /// lookups. No registration, join or self-announcement is required.
     /// Dropping the future cancels the pending probes.
     pub async fn ping_evx_host(&self, address: &str) -> Result<Duration, String> {
-        if address.len() != 43 || !epix_crypt::is_valid_address(address) {
+        if !epix_crypt::is_xite_address(address) {
             return Err("Invalid EpixNet host address".into());
         }
         let expected = self.evx_publisher_key(address).await?;

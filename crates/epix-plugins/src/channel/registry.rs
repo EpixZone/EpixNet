@@ -112,7 +112,7 @@ fn selector(p: &Value) -> Result<Option<String>, String> {
         };
         let address = value
             .as_str()
-            .filter(|a| epix_crypt::is_valid_address(a))
+            .filter(|a| epix_crypt::is_xite_address(a))
             .ok_or("channels: invalid channel address")?
             .to_ascii_lowercase();
         if selected.replace(address).is_some() {
@@ -220,7 +220,7 @@ fn saved_channels(dir: &Path) -> std::io::Result<Vec<String>> {
         let Some(name) = filename.to_str().and_then(|n| n.strip_suffix(".db")) else {
             continue;
         };
-        if epix_crypt::is_valid_address(name) {
+        if epix_crypt::is_xite_address(name) {
             addresses.push(name.to_owned());
         }
     }
@@ -303,7 +303,7 @@ impl Registry {
         state: &Arc<AppState>,
         address: &str,
     ) -> Result<Arc<ChannelState>, String> {
-        if !epix_crypt::is_valid_address(address) || address != address.to_ascii_lowercase() {
+        if !epix_crypt::is_xite_address(address) || address != address.to_ascii_lowercase() {
             return Err("invalid private channel address".into());
         }
         if let Some(ms) = self.files.read().expect("channel files lock").get(address) {

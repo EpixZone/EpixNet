@@ -341,8 +341,13 @@ async fn forum_source(state: &Arc<AppState>, root: &tempfile::TempDir) -> (Strin
 
 fn assert_owned_manifest(storage: &XiteStorage, path: &str, owner: &str) -> Value {
     let content: Value = serde_json::from_slice(&storage.read(path).unwrap()).unwrap();
+    let root: Value = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+    assert_eq!(root["address"], owner);
+    assert!(epix_content::verify_signer(&root, owner));
+    let account = epix_content::publisher::classical_owner(&root).unwrap();
+    let signer = if epix_content::publisher::requires_owner(&root, path) { owner } else { &account };
     assert!(
-        epix_content::verify_signer(&content, owner),
+        epix_content::verify_signer(&content, signer),
         "{path} must be signed by the clone owner"
     );
     assert_eq!(content["address"], owner);
@@ -641,7 +646,8 @@ async fn clone_drops_template_include_signers() {
     let mut pushed = child.clone();
     pushed["modified"] = json!(child["modified"].as_f64().unwrap() + 10.0);
     epix_content::sign(&mut pushed, &attacker_key).unwrap();
-    assert!(!pushed["signs"].as_object().unwrap().contains_key(&clone));
+    let owner_account = epix_content::publisher::classical_owner(&clone_root).unwrap();
+    assert!(!epix_content::verify_signer(&pushed, &owner_account));
     let result = state
         .apply_inbound_update(
             &clone,
@@ -656,11 +662,8 @@ async fn clone_drops_template_include_signers() {
         .await;
     let stored: Value =
         serde_json::from_slice(&storage.read("js/content.json").unwrap()).unwrap();
-    assert!(
-        stored["signs"].as_object().unwrap().contains_key(&clone),
-        "the clone now serves js/content.json signed by the template author \
-         (update result {result:?}): {stored}"
-    );
+    assert_eq!(stored, child, "a rejected update changed the clone's child");
+    assert!(epix_content::verify_signer(&stored, &owner_account));
     assert!(result.is_err(), "the template author's update was accepted: {result:?}");
     assert_eq!(
         delegated_signers(&clone_root),
@@ -753,4 +756,30 @@ async fn clone_drops_template_user_content_signers() {
         .sign_user_content(&clone, &own, Some(author_key), None)
         .await
         .expect("users keep signing their own directory");
+}
+
+#[tokio::test]
+async fn native_clone_binds_protected_includes_to_fresh_publisher_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("native-clone", dir.path());
+    let (source, owner) = state.create_xite().await.unwrap();
+    let storage = XiteStorage::new(state.xite_dir(&source).unwrap());
+    let path = "assets/content.json";
+    let mut root = state.content(&source).await.unwrap();
+    root["includes"] = json!({(path): {"hybrid_owner": true, "max_size": 65536}});
+    storage.write(path, br#"{"files":{}}"#).unwrap();
+    storage.write("assets/file.txt", b"hello").unwrap();
+    storage.write("content.json", epix_content::dumps_content(&root).as_bytes()).unwrap();
+    state.sign_xite(&source, &owner).await.unwrap();
+    state.sign_user_content(&source, path, Some(owner), None).await.unwrap();
+    let original = assert_owned_manifest(&storage, path, &source);
+    let target = state.clone_xite(&source, "", None).await.unwrap();
+    assert!(epix_crypt::is_pq_xite(&target));
+    let local = XiteStorage::new(state.xite_dir(&target).unwrap());
+    let copied = assert_owned_manifest(&local, path, &target);
+    let publisher = &copied["epix_publisher"];
+    assert_eq!(publisher["v"], 2);
+    assert_eq!(*publisher, state.content(&target).await.unwrap()["epix_publisher"]);
+    assert_ne!(*publisher, original["epix_publisher"]);
+    assert!(!epix_content::verify_signer(&copied, &source));
 }

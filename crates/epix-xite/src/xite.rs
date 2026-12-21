@@ -578,10 +578,13 @@ impl Xite {
     /// its files can be opened and then signed. Never call this on bytes
     /// received from a peer. A threshold or hybrid root always needs all
     /// approvals, even when opening a local working tree after a restart.
+    /// For native addresses the storage context itself selects this rule,
+    /// even if the on-disk copy no longer declares a publisher.
     pub fn load_content_local(&mut self) -> bool {
         let Ok(bytes) = self.storage.read("content.json") else { return false };
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { return false };
-        if epix_content::signers::required(&json) != Ok(1)
+        if epix_crypt::is_pq_xite(self.address.as_str())
+            || epix_content::signers::required(&json) != Ok(1)
             || json.get(epix_content::publisher::POLICY).is_some()
             || json.get(epix_content::record::hybrid::KEYS).is_some()
             || self.content.as_ref().is_some_and(|old| old.get(epix_content::publisher::POLICY).is_some())
@@ -790,6 +793,11 @@ impl Xite {
         bytes: &[u8],
         context: &dyn VerifyContext,
     ) -> Result<PreparedArchiveUpdate> {
+        if context.xite_address() != self.address.as_str()
+            || !epix_content::verify::is_child_manifest_path(inner_path)
+        {
+            return Err(Error::Protocol("Expected a child manifest of this Xite".into()));
+        }
         self.storage.path(inner_path)?;
         let content: Value = serde_json::from_slice(bytes)?;
         epix_content::verify_content_file(inner_path, &content, bytes.len() as i64, context)
@@ -1799,8 +1807,8 @@ impl Xite {
     /// their own signed units), set `modified` (must exceed the previous value),
     /// stamp the address, sign, and write.
     ///
-    /// The key must own the xite (its address must equal the xite address),
-    /// otherwise the resulting signature wouldn't verify.
+    /// For a classical root the key must own the Xite. Native addresses and
+    /// enrolled publishers use [`Self::sign_hybrid_opts`] with both keys.
     pub fn sign(&mut self, privatekey: &str, modified: f64) -> Result<()> {
         self.sign_opts(privatekey, modified, SignOpts::default())
     }
@@ -1893,7 +1901,12 @@ impl Xite {
         // and there is nothing actionable in the detail: the key is unusable.
         let signer = epix_crypt::privatekey_to_address(privatekey)
             .map_err(|_| Error::Crypt("that is not a valid private key".into()))?;
-        if signer != self.address.as_str() {
+        if epix_crypt::is_pq_xite(self.address.as_str()) {
+            // publisher::sign verifies the full pair against the address.
+            if seed.is_none() {
+                return Err(Error::Crypt("Native Xite roots require both publisher keys".into()));
+            }
+        } else if signer != self.address.as_str() {
             return Err(Error::Crypt(format!(
                 "private key address {signer} does not own xite {}",
                 self.address.as_str()

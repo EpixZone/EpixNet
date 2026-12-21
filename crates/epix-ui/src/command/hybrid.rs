@@ -105,7 +105,7 @@ async fn sign(s: &WsSession, site: &str, p: &Value, role: &str) -> Result<Value,
     });
     let signer = epix_crypt::privatekey_to_address(&key)?;
     let seed = if role == "publisher" {
-        s.state.publisher_seed(site).await
+        s.state.publisher_seed(site, &signer).await
     } else {
         identity_seed(s, site, &signer, "epix/app/sign/ml-dsa-65/v1").await
     };
@@ -218,7 +218,7 @@ mod tests {
     async fn hybrid_enrollment_requires_local_wrapper_authority_even_for_admin() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir("hybrid", dir.path());
-        let (site, key) = state.create_xite().await.unwrap();
+        let (site, key) = state.create_legacy_xite().await.unwrap();
         state.add_permission(&site, "ADMIN").await;
         assert!(state.xite_has_admin(&site).await);
         let registry = CommandRegistry::with_defaults();
@@ -266,8 +266,8 @@ mod tests {
     async fn hybrid_enrollment_requires_the_exact_bound_root_and_owner_key() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir("hybrid", dir.path());
-        let (site, key) = state.create_xite().await.unwrap();
-        let (other, other_key) = state.create_xite().await.unwrap();
+        let (site, key) = state.create_legacy_xite().await.unwrap();
+        let (other, other_key) = state.create_legacy_xite().await.unwrap();
         let registry = CommandRegistry::with_defaults();
         let wrapper = WsSession::new_wrapper(state.clone(), Some(site.clone()));
         let original = state.content(&site).await.unwrap();
@@ -303,7 +303,7 @@ mod tests {
     async fn hybrid_enrollment_updates_the_wrapper_and_cannot_be_toggled_off() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir("hybrid", dir.path());
-        let (site, key) = state.create_xite().await.unwrap();
+        let (site, key) = state.create_legacy_xite().await.unwrap();
         state.set_xite_privatekey(&site, &key).await.unwrap();
         let registry = CommandRegistry::with_defaults();
         let wrapper = WsSession::new_wrapper(state.clone(), Some(site.clone()));
@@ -346,7 +346,7 @@ mod tests {
     async fn publisher_enrollment_is_explicit_and_persists_on_normal_signing() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::with_data_dir("hybrid", dir.path());
-        let (site, key) = state.create_xite().await.unwrap();
+        let (site, key) = state.create_legacy_xite().await.unwrap();
         state.set_xite_privatekey(&site, &key).await.unwrap();
         let registry = CommandRegistry::with_defaults();
         let local = WsSession::new_trusted(state.clone(), Some(site.clone()));
@@ -401,6 +401,35 @@ mod tests {
             assert_eq!(state.content(&site).await.unwrap(), next);
         }
         assert!(epix_content::verify_signer(&next, &site));
+    }
+
+    #[tokio::test]
+    async fn new_xite_and_clone_can_sign_publisher_challenges_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("hybrid", dir.path());
+        let (site, _) = state.create_xite().await.unwrap();
+        let cloned = state.clone_xite(&site, "", None).await.unwrap();
+        let challenge = json!({"purpose":"listing","message":"confirm-123"});
+        let mut pins = Vec::new();
+        for address in [site, cloned] {
+            assert!(epix_crypt::is_pq_xite(&address));
+            let local = WsSession::new_trusted(state.clone(), Some(address.clone()));
+            let signed = Hybrid("siteSignHybridMessage")
+                .handle(&local, &challenge)
+                .await
+                .unwrap();
+            let verify = json!({"purpose":"listing","message":"confirm-123","signer":address,
+                "role":"publisher","proof":signed["proof"],"expected_fingerprint":signed["fingerprint"]});
+            assert_eq!(
+                Hybrid("hybridVerify")
+                    .handle(&local, &verify)
+                    .await
+                    .unwrap(),
+                true
+            );
+            pins.push(signed["fingerprint"].clone());
+        }
+        assert_ne!(pins[0], pins[1]);
     }
 
     #[tokio::test]

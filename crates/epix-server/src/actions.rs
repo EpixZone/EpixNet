@@ -213,7 +213,7 @@ async fn dispatch(
             let (address, privatekey) = state.create_xite().await?;
             println!("----------------------------------------------------------------------");
             println!("Xite private key: {privatekey}");
-            println!("          !!! ^ Save it now, required to modify the xite ^ !!!");
+            println!("          Back up the owner key AND the publishing master seed. Both are needed for this Xite.");
             println!("Xite address:     {address}");
             println!("----------------------------------------------------------------------");
             println!("Xite created! You can find it in {}", state.data_root_path().unwrap().join("data").join(&address).display());
@@ -402,6 +402,9 @@ async fn dispatch(
             let [address, rest @ ..] = args else {
                 return Err("usage: siteSignMessage <address> [message]".into());
             };
+            if epix_crypt::is_pq_xite(address) {
+                return Err("Use siteSignHybridMessage for this Xite's ownership proof".into());
+            }
             let message = match rest.first() {
                 Some(m) if !m.is_empty() => m.clone(),
                 _ => prompt_line("Message to sign: ")?,
@@ -680,15 +683,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hybrid_site_sign_enrolls_once_and_reuses_the_same_key_after_restart() {
+    async fn site_create_enrolls_both_keys_and_reuses_them_after_restart() {
         let root = tempfile::tempdir().unwrap();
         let state = open_fixture_state(root.path()).await.unwrap();
         let (address, _) = state.create_xite().await.unwrap();
         let path = state.xite_dir(&address).unwrap().join("content.json");
         let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(read().get("epix_publisher").is_none());
+        assert!(epix_crypt::is_pq_xite(&address));
+        assert_eq!(read()["epix_publisher"]["v"], 2);
+        let original = read()["epix_publisher"].clone();
         sign_offline(&state, &address, None, "content.json", Default::default(), true).await.unwrap();
         let pinned = read();
+        assert_eq!(original, pinned["epix_publisher"]);
         assert_eq!(pinned["address"], address);
         assert!(pinned["epix_publisher"]["ml_dsa_65"].is_string());
         assert!(pinned["signs"][&address].as_str().unwrap().starts_with("hybrid-v1:"));

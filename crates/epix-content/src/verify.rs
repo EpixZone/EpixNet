@@ -202,10 +202,27 @@ fn signers_resolved_by(
         .collect();
     signers.extend(resolved);
     let xite = ctx.xite_address().to_string();
+    if let Some(account) = child_owner_account(inner_path, ctx).filter(|a| !signers.contains(a)) {
+        signers.push(account);
+    }
     if !signers.contains(&xite) {
         signers.push(xite);
     }
     signers
+}
+
+/// Existing include and user rules refer to signing accounts. A native
+/// owner's classical account is eligible only through the authenticated root.
+fn child_owner_account(inner_path: &str, ctx: &dyn VerifyContext) -> Option<String> {
+    let xite = ctx.xite_address();
+    if inner_path == "content.json" || !epix_crypt::is_pq_xite(xite) {
+        return None;
+    }
+    let root = ctx.loaded_content("content.json")?;
+    if root["address"] != xite || crate::publisher::requires_owner(&root, inner_path) {
+        return None;
+    }
+    crate::publisher::classical_owner(&root).ok()
 }
 
 /// Count approvals over a single canonical payload. A repeated signer maps to
@@ -989,6 +1006,7 @@ pub fn verify_content_file(
     // child's own `modified`.
     let signers = if inner_path == "content.json" {
         let owner = ctx.xite_address();
+        crate::publisher::check_root(owner, content).map_err(VerifyError)?;
         if let Some(previous) = ctx.loaded_content(inner_path) {
             crate::signers::check_transition(owner, &previous, content).map_err(VerifyError)?;
         }
@@ -1105,6 +1123,12 @@ fn sum_file_sizes(content: &Value, node: &str) -> Result<i64, VerifyError> {
             .ok_or_else(|| VerifyError(format!("{node} size total overflow")))?;
     }
     Ok(total)
+}
+
+/// A child manifest must live below its own directory. A path alias such
+/// as `./content.json` cannot select child rules for the root.
+pub fn is_child_manifest_path(path: &str) -> bool {
+    path.ends_with("/content.json") && is_valid_relative_path(path)
 }
 
 /// EpixNet's `isValidRelativePath`: no `..` traversal, no leading slash, no
@@ -1474,6 +1498,7 @@ fn regex_prefix_match(pattern: &str, text: &str) -> bool {
 /// `signers` list is present.
 pub fn is_single_owner_signed(content: &Value, xite_address: &str) -> bool {
     crate::signers::required(content) == Ok(1)
+        && crate::publisher::check_root(xite_address, content).is_ok()
         && (content.get(crate::publisher::POLICY).is_none() || content["inner_path"] == "content.json")
         && content.get("signers").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
         && (content.get(crate::signers::POLICY).is_none()

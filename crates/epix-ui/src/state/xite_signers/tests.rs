@@ -810,3 +810,25 @@ async fn first_delegate_can_join_without_ever_getting_sole_signing_power() {
     assert_eq!(f.root()[signers::POLICY]["revision"], 1);
     assert_eq!(f.root()["signs"].as_object().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn native_publisher_is_mandatory_when_a_delegate_approves_first() {
+    let mut f = Fixture::new().await;
+    (f.owner, f.key) = f.state.create_xite().await.unwrap();
+    f.state.identity_select(&f.owner, Some(&f.delegate)).await.unwrap();
+    f.storage = XiteStorage::new(f.state.xite_dir(&f.owner).unwrap());
+    f.conn = WsSession::new_wrapper(f.state.clone(), Some(f.owner.clone()));
+    let list = f.add().await;
+    let before = f.root();
+    assert_eq!(before["epix_publisher"]["v"], 2);
+    f.storage.write("index.html", b"a native update").unwrap();
+    let partial = f.sign_update(&list, &f.delegate).await.unwrap();
+    assert_eq!(partial["pending"]["approved"], json!([f.delegate]));
+    assert_eq!(f.root(), before);
+    f.sign_update(&partial, &f.owner).await.unwrap();
+    let updated = f.root();
+    assert_ne!(updated["files"], before["files"]);
+    assert_eq!(updated["epix_publisher"], before["epix_publisher"]);
+    assert!(epix_content::verify_signer(&updated, &f.owner));
+    assert!(epix_content::verify_signer(&updated, &f.delegate));
+}

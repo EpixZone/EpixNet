@@ -132,7 +132,7 @@ impl XiteGrant {
         let publisher = publisher.into();
         evx_api::validate_identifier(&xite)
             .map_err(|_| AuthenticationError::new("invalid fixture identifier"))?;
-        if !epix_crypt::is_valid_address(&publisher) {
+        if !epix_crypt::is_xite_address(&publisher) {
             return Err(AuthenticationError::new("invalid publisher root address"));
         }
         Ok(XiteGrant {

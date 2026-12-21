@@ -1,5 +1,63 @@
 use epix_core::Address;
 use epix_xite::{SignOpts, Xite, XiteStorage};
+use serde_json::json;
+
+#[test]
+fn native_restart_checks_the_address_even_if_the_local_root_has_no_publisher() {
+    let home = tempfile::tempdir().unwrap();
+    let storage = XiteStorage::new(home.path());
+    let key = epix_crypt::new_private_key();
+    let account = epix_crypt::privatekey_to_address(&key).unwrap();
+    let master = "native restart";
+    let address = epix_crypt::new_xite_address(master, &key).unwrap();
+    let seed = epix_crypt::pq_publisher_seed(master, &account);
+    let open = || Xite::new(Address::parse(address.clone()).unwrap(), storage.clone());
+    let mut owner = open();
+    assert!(owner.sign(&key, 1.0).is_err());
+    assert!(!storage.exists("content.json"));
+    owner
+        .sign_hybrid_opts(&key, &seed, 1.0, SignOpts::default())
+        .unwrap();
+    assert!(open().load_content_local());
+    let bytes = storage.read("content.json").unwrap();
+    assert!(owner
+        .prepare_child_archive_update("content.json", &bytes, &Default::default())
+        .is_err());
+
+    let mut stripped = owner.content.unwrap();
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove(epix_content::publisher::POLICY);
+    let mut replacement = stripped.clone();
+    replacement["address"] = json!(account);
+    epix_content::sign(&mut replacement, &key).unwrap();
+    for candidate in [stripped, replacement] {
+        storage
+            .write("content.json", &serde_json::to_vec(&candidate).unwrap())
+            .unwrap();
+        let mut restarted = open();
+        assert!(restarted.load_content().is_err());
+        assert!(!restarted.load_content_local());
+        assert!(restarted.content.is_none());
+    }
+
+    // siteSign reads the operator's draft directly, without first trusting
+    // it as a served root. Both keys must approve its edits before reopening.
+    let draft = json!({"address":address, "inner_path":"content.json", "title":"Edited locally"});
+    storage
+        .write("content.json", &serde_json::to_vec(&draft).unwrap())
+        .unwrap();
+    let mut view = open();
+    assert!(!view.load_content_local());
+    view.content = Some(draft);
+    assert!(view.sign(&key, 2.0).is_err());
+    view.sign_hybrid_opts(&key, &seed, 2.0, SignOpts::default())
+        .unwrap();
+    let mut restarted = open();
+    assert!(restarted.load_content().unwrap());
+    assert_eq!(restarted.content.unwrap()["title"], "Edited locally");
+}
 
 #[test]
 fn signing_and_promoting_roots_preserve_the_pinned_publisher_across_restarts() {

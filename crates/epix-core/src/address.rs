@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// A validated EpixNet address. Construction guarantees the value is a
-/// well-formed `epix1…` bech32 address (20-byte payload).
+/// valid legacy Bech32 address or a native Bech32m Xite address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Address(String);
@@ -12,7 +12,7 @@ pub struct Address(String);
 impl Address {
     pub fn parse(s: impl Into<String>) -> Result<Self> {
         let s = s.into();
-        if epix_crypt::is_valid_address(&s) {
+        if epix_crypt::is_xite_address(&s) {
             Ok(Address(s))
         } else {
             Err(Error::InvalidAddress(s))
@@ -23,10 +23,13 @@ impl Address {
         &self.0
     }
 
-    /// The 20-byte hash160 payload.
-    pub fn hash160(&self) -> [u8; 20] {
-        // Safe: an `Address` is only ever constructed from a validated string.
-        epix_crypt::address_to_hash160(&self.0).expect("validated address")
+    pub fn is_account(&self) -> bool {
+        self.hash160().is_some()
+    }
+
+    /// Native Xite commitments have no account payload. Never truncate one.
+    pub fn hash160(&self) -> Option<[u8; 20]> {
+        epix_crypt::address_to_hash160(&self.0).ok()
     }
 }
 
@@ -73,7 +76,7 @@ pub enum LabelClass {
 
 /// Classify `label` against the address space (see [`LabelClass`]).
 pub fn classify_label(label: &str) -> LabelClass {
-    if epix_crypt::is_valid_address(label) {
+    if epix_crypt::is_xite_address(label) {
         return LabelClass::Address;
     }
     // Check the original checksum first: Bech32 rejects mixed case. Folding
@@ -101,8 +104,11 @@ mod tests {
     fn parse_valid_and_invalid() {
         let a = Address::parse(DASH).unwrap();
         assert_eq!(a.as_str(), DASH);
-        assert_eq!(a.hash160().len(), 20);
+        assert_eq!(a.hash160().unwrap().len(), 20);
         assert!(Address::parse("not-an-address").is_err());
+        let pq = epix_crypt::new_xite_address(&"12".repeat(32), &"34".repeat(32)).unwrap();
+        assert_eq!(classify_label(&pq), LabelClass::Address);
+        assert!(Address::parse(pq).unwrap().hash160().is_none());
     }
 
     #[test]

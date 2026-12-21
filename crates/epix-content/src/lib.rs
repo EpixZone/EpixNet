@@ -3,6 +3,7 @@
 //! The signed payload is `content` minus its `sign`/`signs` fields, serialized
 //! via [`canonical::dumps_sorted`] (Python-compatible), then signed/recovered
 //! with `epix-crypt`'s recoverable ECDSA over Keccak256 or legacy double-SHA256.
+//! Native Xite roots also require the address-bound ML-DSA-65 signature.
 
 pub mod canonical;
 pub mod diff;
@@ -73,12 +74,14 @@ pub fn wallet_root_message(payload: &str, signer: &str) -> Option<String> {
     use std::fmt::Write as _;
 
     let (owner, data) = root_scope(payload)?;
-    for address in [owner, signer] {
-        if !epix_crypt::is_valid_address(address) || address.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
+    if !epix_crypt::is_xite_address(owner)
+        || (signer != owner && !epix_crypt::is_valid_address(signer))
+        || owner.bytes().chain(signer.bytes()).any(|b| b.is_ascii_uppercase())
+    {
+        return None;
     }
     let root: Value = serde_json::from_str(data).ok()?;
+    publisher::check_root(owner, &root).ok()?;
     if root["address"] != owner
         || root["inner_path"] != "content.json"
         || !root["files"].is_object()
@@ -187,13 +190,21 @@ pub fn verify_all(content: &Value) -> Vec<(String, bool)> {
         .unwrap_or_default()
 }
 
+fn require_classical_scope(content: &Value, xite: Option<&str>) -> Result<()> {
+    let child = content["inner_path"].as_str().is_some_and(verify::is_child_manifest_path);
+    let native_root = !child && content["address"].as_str().into_iter()
+        .chain(xite).any(epix_crypt::is_pq_xite);
+    if content.get(publisher::POLICY).is_some() || native_root {
+        return Err(Error::Crypt("Use the pinned hybrid publisher key to sign this Xite".into()));
+    }
+    Ok(())
+}
+
 /// Sign `content` with a single private key: strips any prior `sign`/`signs`,
 /// signs the canonical payload, and sets `signs = {address: signature}`.
 /// Returns the base64 signature. (Multisig / `signers_sign` live a layer up.)
 pub fn sign(content: &mut Value, privatekey: &str) -> Result<String> {
-    if content.get(publisher::POLICY).is_some() {
-        return Err(Error::Crypt("Use the pinned hybrid publisher key to sign this Xite".into()));
-    }
+    require_classical_scope(content, None)?;
     let data = signed_data(content);
     // Signing a user content.json comes here with a key the user typed, so the
     // failure is user-facing. The base58check/curve detail underneath says
@@ -216,9 +227,7 @@ pub fn sign(content: &mut Value, privatekey: &str) -> Result<String> {
 /// ([`domain_signed_data`]) of xite `xite_address`. Nodes from this release
 /// on verify it; signers switch to it once peers have upgraded.
 pub fn sign_domain(content: &mut Value, privatekey: &str, xite_address: &str) -> Result<String> {
-    if content.get(publisher::POLICY).is_some() {
-        return Err(Error::Crypt("Use the pinned hybrid publisher key to sign this Xite".into()));
-    }
+    require_classical_scope(content, Some(xite_address))?;
     let data = domain_signed_data(xite_address, &signed_data(content));
     let address = epix_crypt::privatekey_to_address(privatekey)
         .map_err(|_| Error::Crypt("that is not a valid private key".into()))?;

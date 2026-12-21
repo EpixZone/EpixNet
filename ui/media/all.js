@@ -4184,10 +4184,13 @@ if (window.getComputedStyle(document.body).transform) {
         var label = dotted ? reference.slice(0, -5) : reference;
         var folded = label.toLowerCase();
         var charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-        if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$/i.test(label) &&
-            (label === folded || label === label.toUpperCase())) {
-          // Classic Bech32, HRP "epix", exactly 20 bytes. Validate before
-          // folding case, so mixed-case address typos never become origins.
+        // Legacy addresses allow uniform case. The 32-byte Bech32m format
+        // is lowercase with four zero padding bits in its final data word.
+        var native = label.length === 63;
+        var canonicalCase = label === folded || (!native && label === label.toUpperCase());
+        if ((native || label.length === 43) && canonicalCase &&
+            /^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i.test(label) &&
+            (!native || "qs".includes(label.at(-7)))) {
           var values = [3, 3, 3, 3, 0, 5, 16, 9, 24];
           for (var i = 5; i < folded.length; i++) values.push(charset.indexOf(folded[i]));
           var checksum = 1;
@@ -4199,7 +4202,7 @@ if (window.getComputedStyle(document.body).transform) {
               if ((high >>> bit) & 1) checksum ^= generators[bit];
             }
           }
-          if (checksum === 1) return folded + ".epix";
+          if (checksum === (native ? 0x2bc830a3 : 1)) return folded + ".epix";
         }
         // Address-shaped labels are never xID names, including bad checksums.
         if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}$/.test(folded)) return null;

@@ -7,11 +7,13 @@ that survives the loss of a classical public-key algorithm.
 
 **Status.** EpixNet now implements hybrid channel credentials, EDX2,
 EVX connections and Xite activation checks, local profiles and reusable
-Xite commands. Publisher enrollment, attributed record policies and release
-signing require operator action. HTTPS negotiates hybrid key exchange when
-supported by the server. Existing `epix1…` addresses and aliases stay valid.
-EpixChain still controls ownership and first enrollment. These changes do
-not establish system-wide post-quantum authentication or FIPS validation.
+Xite commands. New Xites and clones require hybrid publisher signatures
+by default. Existing Xites retain their addresses and aliases. Legacy
+publisher enrollment, attributed record policies and release signing
+require operator action. HTTPS negotiates hybrid key exchange when supported
+by the server. EpixChain still controls name ownership and xID enrollment.
+These changes do not establish system-wide post-quantum authentication or
+FIPS validation.
 
 **Deployment order**
 
@@ -21,8 +23,10 @@ not establish system-wide post-quantum authentication or FIPS validation.
 2. Coordinate an EDX2 cutover across seeders, clients, relays and mesh
    endpoints. EDX1 and EDX2 nodes cannot communicate on an EDX link.
    Upgrade channel devices and republish their bundles together.
-3. Upgrade content readers before enrolling Xites. Verify the new root
-   offline, check quotas, then publish. Confirm fingerprints independently.
+3. Upgrade readers and seeders before publishing new Xites, cloning or
+   enrolling existing Xites. Verify the new root offline, check quotas,
+   then publish. Share the full address through a trusted channel.
+   Confirm fingerprints independently.
    Enroll record signers before requiring hybrid records. Keep a complete
    pre-upgrade copy of local profiles and refresh old xID links.
 4. Configure both release identities and distribute their public pins
@@ -103,7 +107,7 @@ authentication and device revocation are covered.
 
 | Surface | Implemented | Remaining work |
 | --- | --- | --- |
-| [EDX2 and EVX](edx-hybrid.md) | X25519 and ML-KEM-1024 via Noise HFS. Both secp256k1 and ML-DSA-65 authenticate peer Hello and EVX proofs. EVX Connect adds end-to-end encryption. | Independently review the protocol. Exercise relay failures, handoff and low-memory devices. Peer identities are self-authenticated. EVX discovery without an enrolled root still relies on the classical address. |
+| [EDX2 and EVX](edx-hybrid.md) | X25519 and ML-KEM-1024 via Noise HFS. Both secp256k1 and ML-DSA-65 authenticate peer Hello and EVX proofs. EVX Connect adds end-to-end encryption. | Independently review the protocol. Exercise relay failures, handoff and low-memory devices. Peer identities are self-authenticated. For legacy Xites without an enrolled root, EVX discovery still relies on the classical address. |
 | [HTTPS clients and proxy](../crates/epix-tls/src/lib.rs) | Shared rustls provider prefers X25519MLKEM768. Tests check the negotiated group and compatibility with classical endpoints. | Certificates, local CA issuance and third-party clients have separate trust requirements. Record negotiated coverage by target. |
 | [Local profiles](local-profiles.md) | Version 2 uses two signatures and separate X-Wing recipient keys with authenticated encryption. New sends require compatible recipients. Version 1 history remains readable. | Test multi-device recovery and interrupted upgrades. Refresh existing xID links explicitly. |
 | [Xite commands](hybrid-app-api.md) | Scoped hybrid signatures, publisher challenges, recipient credentials and encrypted boxes. | Migrate callers of the legacy ECDSA and ECIES commands. Verify pins independently. Review the X-Wing draft profile before rollout. |
@@ -119,12 +123,19 @@ not establish peer identity.
 
 ## 3. Authenticate content and executable code
 
-- [Xite roots and direct includes](hybrid-publishing.md) can require an
-  owner proof under both keys. Enable **Hybrid signing** in the publishing
-  controls or run `siteSign <address> --hybrid` to enroll.
-  A pinned owner remains mandatory when a delegated quorum is used. Wallet
-  votes and xID user certificates remain classical. Plan authenticated key
-  rotation and recovery before relying on a long-lived pin.
+- [New Xites and clones](hybrid-publishing.md) use a 63-character
+  `epix1…` Bech32m address. It commits to both publisher keys. Readers
+  check both signatures against that commitment on the first root and
+  every update, including delegated publications. A native address cannot
+  switch to a single-key policy. Back up the profile's master seed and
+  Xite private key together.
+- Existing 43-character Xites can enroll through **Hybrid signing** or
+  `siteSign <address> --hybrid`. Their classical address authenticates
+  enrollment. The accepted root pins the ML-DSA key. A native address
+  requires a new Xite or clone and new links. Direct includes can require
+  both signatures with `hybrid_owner`. Wallet votes and xID user
+  certificates remain classical. Plan authenticated key rotation and
+  recovery before relying on a long-lived pin.
 - [Attributed records](hybrid-publishing.md) can require enrolled keys for
   contributions and moderation. A revocation invalidates historical records
   on reverification. Check historical data, storage and replication overhead

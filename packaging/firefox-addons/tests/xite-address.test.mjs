@@ -35,9 +35,16 @@ test("only an unrestricted address-bar EPIX address gets a local navigation resu
     assert.deepEqual(result.payload, { title: url, url });
     assert.equal(result.heuristic, true);
   }
+  const native = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y";
+  const nativeUrl = "https://" + native + ".epix/";
+  assert.deepEqual(provider.matchUnknownUrl({ ...context, searchString: native }).payload, { title: nativeUrl, url: nativeUrl });
   assert.equal(original.mock.callCount(), 0);
 
   const cases = [
+    { searchString: native.toUpperCase() }, { searchString: native.slice(0, -1) + "q" },
+    { searchString: "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc03qd7j8k" },
+    { searchString: "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sg86tlx" },
+    { searchString: "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnrp0rnq" },
     { searchString: "ordinary query" }, { searchString: "? " + address },
     { searchString: "search " + address }, { searchString: address + " nearby" },
     { searchString: "https://example.test/?q=" + address }, { searchString: address + ".epix" },

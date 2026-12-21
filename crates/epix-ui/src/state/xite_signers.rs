@@ -387,10 +387,11 @@ impl AppState {
             return Err("Sign or revert pending content.json edits before managing signers".into());
         }
         let revision = digest(&bytes);
+        let classical_owner = epix_content::publisher::classical_owner(&root)?;
         let (identity, owner_key) = {
             let user = self.user.read().await;
             let key = user.xite_privatekey(&canonical).filter(|key| {
-                epix_crypt::privatekey_to_address(key).ok().as_ref() == Some(&canonical)
+                epix_crypt::privatekey_to_address(key).ok().as_ref() == Some(&classical_owner)
             });
             (user.auth_address(address).ok(), key)
         };
@@ -456,7 +457,8 @@ impl AppState {
                     check_local_delegate(&active, &signer, identity.as_deref(), bundle.is_some())?;
                     self.user_cert_auth_privatekey(address).await?
                 };
-                if epix_crypt::privatekey_to_address(&key)? != signer {
+                let expected_key = if signer == canonical { &classical_owner } else { &signer };
+                if epix_crypt::privatekey_to_address(&key)? != *expected_key {
                     return Err("Developer identity changed".into());
                 }
                 (revision, Operation::Local { signer, key }, bundle)
@@ -487,7 +489,7 @@ impl AppState {
         }
         let version = self.version.clone();
         let seed = if epix_content::publisher::public_key(&root)?.is_some() {
-            Some(self.publisher_seed(&canonical).await)
+            Some(self.publisher_seed(&canonical, &classical_owner).await)
         } else {
             None
         };

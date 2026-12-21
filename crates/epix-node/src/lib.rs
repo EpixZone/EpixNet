@@ -2760,7 +2760,7 @@ async fn nearby_child_listing(mut probes: ChildListProbes) -> ChildListing {
         if list.iter().any(|(path, _)| {
             path.strip_prefix("data/users/")
                 .and_then(|tail| tail.strip_suffix("/content.json"))
-                .is_some_and(|author| Address::parse(author).is_ok())
+                .is_some_and(|author| Address::parse(author).is_ok_and(|a| a.is_account()))
         }) {
             deadline = deadline.min(Instant::now() + Duration::from_millis(500));
         }

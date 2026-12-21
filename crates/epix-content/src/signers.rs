@@ -38,9 +38,15 @@ pub fn delegates(owner: &str, root: &Value) -> Result<Vec<String>, String> {
     required(root)?;
     let mut list = Vec::new();
     if let Some(value) = root.get("signers") {
+        let classical = epix_crypt::is_pq_xite(owner)
+            .then(|| crate::publisher::classical_owner(root))
+            .transpose()?;
         let mut seen = std::collections::HashSet::new();
         for signer in value.as_array().ok_or("Unsupported signer list")? {
             let signer = signer.as_str().ok_or("Invalid signer address")?;
+            if classical.as_deref() == Some(signer) {
+                return Err("The owner's classical account cannot also be a delegate".into());
+            }
             if !address(signer) || !seen.insert(signer) {
                 return Err("Expected distinct, lowercase epix1 signer addresses".into());
             }
@@ -92,6 +98,12 @@ pub fn revision(owner: &str, root: &Value) -> Result<u64, String> {
 
 fn policy_revision(owner: &str, root: &Value) -> Result<u64, String> {
     let threshold = required(root)?;
+    if epix_crypt::is_pq_xite(owner)
+        && root.get(POLICY).is_none()
+        && !delegates(owner, root)?.is_empty()
+    {
+        return Err("Native Xites require a versioned signer policy for delegates".into());
+    }
     if threshold > 1 && root[POLICY]["publish"] != true {
         return Err("Multiple signatures require a versioned publishing policy".into());
     }
@@ -107,17 +119,26 @@ fn policy_revision(owner: &str, root: &Value) -> Result<u64, String> {
         .ok_or("Missing signer policy signature")?;
     let list = delegates(owner, root)?;
     let publish = policy["publish"] == true;
-    if !verify_owner_proof(
-        &statement(owner, serial, &list, threshold, publish),
-        owner,
-        signature,
-    ) {
+    // The list and policy are both covered by the mandatory dual-signed
+    // root. Their independent proofs retain the full Xite address in scope.
+    let native = epix_crypt::is_pq_xite(owner)
+        .then(|| crate::publisher::native_key(root))
+        .transpose()?;
+    let authorizes = |data: &str, proof: &str| match &native {
+        Some(public) => {
+            proof.len() == 88
+                && epix_crypt::is_canonical_recoverable_signature(proof)
+                && epix_crypt::verify_keccak_pubkey(data, public, proof)
+        }
+        None => verify_owner_proof(data, owner, proof),
+    };
+    if !authorizes(&statement(owner, serial, &list, threshold, publish), signature) {
         return Err("Invalid signer policy signature".into());
     }
     let proof = root["signers_sign"]
         .as_str()
         .ok_or("Missing signers_sign")?;
-    if !verify_owner_proof(&authorization(owner, &list, threshold), owner, proof) {
+    if !authorizes(&authorization(owner, &list, threshold), proof) {
         return Err("Invalid signers_sign!".into());
     }
     Ok(serial)
@@ -126,6 +147,7 @@ fn policy_revision(owner: &str, root: &Value) -> Result<u64, String> {
 /// Check the independent owner proofs before asking anyone to sign a draft.
 /// This does not authorize publication until the content signatures also pass.
 pub fn validate_policy(owner: &str, root: &Value) -> Result<(), String> {
+    crate::publisher::check_root(owner, root)?;
     if root["address"] != owner {
         return Err("Wrong xite address for signer policy".into());
     }
@@ -155,7 +177,8 @@ pub fn verifies_publisher(owner: &str, root: &Value, active: Option<&Value>) -> 
         || active.is_some_and(|current| {
             current != root && [current, root].iter().any(|r| r.get(crate::publisher::POLICY).is_some())
         })
-        || (root.get(POLICY).is_some() && validate_policy(owner, root).is_err())
+        || ((root.get(POLICY).is_some() || epix_crypt::is_pq_xite(owner))
+            && validate_policy(owner, root).is_err())
     {
         return false;
     }
@@ -203,11 +226,17 @@ pub fn check_transition(owner: &str, old: &Value, new: &Value) -> Result<(), Str
 }
 
 fn owner_key(root: &Value, key: &str) -> Result<String, String> {
-    let owner = epix_crypt::privatekey_to_address(key).map_err(|_| "Invalid owner key")?;
-    if root.get("address").and_then(Value::as_str) != Some(owner.as_str()) {
+    let owner = root["address"].as_str().ok_or("Missing Xite owner")?;
+    let owns = if epix_crypt::is_pq_xite(owner) {
+        epix_crypt::private_to_compressed_pubkey(key).map_err(|_| "Invalid owner key")?
+            == crate::publisher::native_key(root)?
+    } else {
+        epix_crypt::privatekey_to_address(key).map_err(|_| "Invalid owner key")? == owner
+    };
+    if !owns {
         return Err("Only the xite owner may change signers".into());
     }
-    Ok(owner)
+    Ok(owner.to_owned())
 }
 
 /// Change the approvals required for this new root and future publications.
@@ -245,7 +274,7 @@ pub fn change_with_required(
         );
     }
     let owner = owner_key(root, key)?;
-    if !address(signer) || signer == owner {
+    if !address(signer) || signer == crate::publisher::classical_owner(root)? {
         return Err("Enter a lowercase epix1 address other than the owner".into());
     }
     let mut list = delegates(&owner, root)?;

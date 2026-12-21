@@ -251,7 +251,7 @@ impl PoolRule {
             return Some(self);
         }
         let address = address.trim().to_ascii_lowercase();
-        if !epix_crypt::is_valid_address(&address) {
+        if !epix_crypt::is_xite_address(&address) {
             return None;
         }
         self.channel = address;

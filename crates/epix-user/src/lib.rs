@@ -269,7 +269,7 @@ impl User {
         let index = u64::from_str_radix(&entropy[..12], 16).map_err(|e| e.to_string())?
             % 100_000_000;
         let privatekey = epix_crypt::hd_privatekey(&self.master_seed, index)?;
-        let address = epix_crypt::privatekey_to_address(&privatekey)?;
+        let address = epix_crypt::new_xite_address(&self.master_seed, &privatekey)?;
         if self.xites.contains_key(&address) {
             return Err("Random collision: xite already exists".into());
         }

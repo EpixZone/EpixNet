@@ -22,6 +22,8 @@ use sha3::Keccak256;
 pub mod ecies;
 pub mod hybrid;
 pub mod sealed;
+mod xite_address;
+pub use xite_address::{is_pq_xite, is_xite_address, new_xite_address, pq_publisher_seed, pq_xite_address, xite_key_matches, PQ_XITE_LEN};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -267,7 +269,7 @@ pub fn normalize_wallet_signature(signature: &str) -> Result<String, String> {
     Ok(signature)
 }
 
-fn recover_address(digest: &[u8; 32], sig_b64: &str) -> Result<String, String> {
+fn recover_public(digest: &[u8; 32], sig_b64: &str) -> Result<VerifyingKey, String> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(sig_b64)
         .map_err(|e| format!("b64: {e}"))?;
@@ -281,9 +283,21 @@ fn recover_address(digest: &[u8; 32], sig_b64: &str) -> Result<String, String> {
     let recovery_id = RecoveryId::from_byte(recid).ok_or("bad recovery id")?;
     let signature =
         Signature::from_slice(&raw[1..65]).map_err(|e| format!("sig parse: {e}"))?;
-    let vk = VerifyingKey::recover_from_prehash(digest, &signature, recovery_id)
-        .map_err(|e| format!("recover: {e}"))?;
-    let pubkey = vk.to_sec1_point(false);
+    VerifyingKey::recover_from_prehash(digest, &signature, recovery_id)
+        .map_err(|e| format!("recover: {e}"))
+}
+
+pub fn recover_compressed_keccak(data: &str, sig_b64: &str) -> Result<Vec<u8>, String> {
+    let key = recover_public(&digest_keccak(data.as_bytes()), sig_b64)?;
+    Ok(key.to_sec1_point(true).as_bytes().to_vec())
+}
+
+pub fn verify_keccak_pubkey(data: &str, compressed_secp: &[u8], sig_b64: &str) -> bool {
+    recover_compressed_keccak(data, sig_b64).as_deref() == Ok(compressed_secp)
+}
+
+fn recover_address(digest: &[u8; 32], sig_b64: &str) -> Result<String, String> {
+    let pubkey = recover_public(digest, sig_b64)?.to_sec1_point(false);
     public_key_to_address(pubkey.as_bytes())
 }
 

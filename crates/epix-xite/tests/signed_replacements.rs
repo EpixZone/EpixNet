@@ -69,6 +69,22 @@ fn snapshot(storage: &XiteStorage) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
+fn prepared_children_must_use_the_receiving_xites_authority() {
+    let (_directory, source, context) = fixture(json!({"files": {}}));
+    let mut child = json!({"address":context.address, "inner_path":CHILD, "files":{}});
+    epix_content::sign(&mut child, OWNER).unwrap();
+    let bytes = serde_json::to_vec(&child).unwrap();
+    source
+        .prepare_child_archive_update_with_context(CHILD, &bytes, &context)
+        .unwrap();
+    let target = epix_crypt::new_xite_address("other Xite", OWNER).unwrap();
+    let native = Xite::new(Address::parse(target).unwrap(), source.storage);
+    assert!(native
+        .prepare_child_archive_update_with_context(CHILD, &bytes, &context)
+        .is_err());
+}
+
+#[test]
 fn replacement_hashes_use_new_bytes_and_preparation_does_not_write_them() {
     let (_directory, xite, context) = fixture(json!({"files": {}}));
     let before = snapshot(&context.storage);

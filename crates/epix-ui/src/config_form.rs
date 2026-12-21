@@ -150,7 +150,7 @@ pub(super) fn validate(params: &HashMap<String, String>) -> Result<(), &'static 
     if let Some(list) = params.get("user_sync_mirrors") {
         let invalid = crate::config_schema::mirror_addresses(list).any(|address| {
             address == crate::state::XID_XITE_ADDRESS || !address.starts_with("epix1")
-                || !epix_crypt::is_valid_address(address)
+                || !epix_crypt::is_xite_address(address)
         });
         if invalid {
             return Err("Enter valid epix1 Xite addresses. Use the separate xID setting to mirror xID.");

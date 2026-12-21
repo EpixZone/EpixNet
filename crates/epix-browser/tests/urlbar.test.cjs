@@ -90,11 +90,16 @@ test("rewrites only bare address hosts and preserves search requests", () => {
     redirectUrl: `https://${ADDRESS}.epix/topic/1?x=2`,
   });
   assert.equal(redirect({ url: `https://${ADDRESS.toUpperCase()}/` }).redirectUrl, `https://${ADDRESS}.epix/`);
+  const native = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y";
+  assert.equal(redirect({url: "https://" + native + "/foo"}).redirectUrl, "https://" + native + ".epix/foo");
   for (const key of ["q", "query", "p", "text", "wd", "eq", "kw"]) {
     assert.deepEqual(plain(redirect({ url: `https://search.example/?${key}=%20${ADDRESS}%20` })), {});
   }
   for (const url of [
     "https://dashboard.epix/",
+    "https://epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc03qd7j8k/",
+    "https://epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sg86tlx/",
+    "https://epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnrp0rnq/",
     "https://epix1bookclubmembership2026/",
     `https://${ADDRESS.slice(0, -1)}q/`,
     `https://${"epix1" + "i".repeat(38)}/`,

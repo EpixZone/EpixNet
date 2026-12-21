@@ -108,11 +108,14 @@ private fun isXite(value: String): Boolean =
     Regex("epix1[a-z0-9]{20,}|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+epix", RegexOption.IGNORE_CASE)
         .matches(value)
 
-private fun isolatedXite(host: String): String? = host
-    .takeIf { it.startsWith("epix-") && it.endsWith(".localhost") }
-    ?.removePrefix("epix-")
-    ?.removeSuffix(".localhost")
-    ?.takeIf { Regex("epix1[a-z0-9]{20,}").matches(it) }
+private const val XITE_CHARS = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+private val legacyContentHost = Regex("epix-(epix1[$XITE_CHARS]{38})\\.localhost")
+private val nativeContentHost = Regex("(epix1[$XITE_CHARS]{58})\\.localhost")
+
+// Native addresses fill a DNS label on their own. The node verifies the
+// checksum before serving files. These shapes are for labels and tab restore.
+internal fun isolatedXite(host: String): String? =
+    (legacyContentHost.matchEntire(host) ?: nativeContentHost.matchEntire(host))?.groupValues?.get(1)
 
 private fun sameOrigin(left: URI, right: URI): Boolean =
     left.host != null && left.host.equals(right.host, ignoreCase = true) && sameProtocolAndPort(left, right)

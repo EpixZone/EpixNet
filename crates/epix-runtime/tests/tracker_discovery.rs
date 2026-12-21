@@ -654,6 +654,7 @@ async fn newly_created_and_resigned_owned_xites_remain_discoverable() {
             }
         }
         let (address, privatekey) = seed.state.create_xite().await.unwrap();
+        assert!(epix_crypt::is_pq_xite(&address));
         assert!(seed.state.xite_owned(&address).await);
         reader.register(&address).await;
         let trackers = [Tracker::Epix(tracker_addr)];
@@ -676,6 +677,7 @@ async fn newly_created_and_resigned_owned_xites_remain_discoverable() {
                 .unwrap()
                 .expect("owned root must be served");
             let root: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(epix_content::verify_signer(&root, &address));
             assert_eq!(Some(root), seed.state.content(&address).await);
         }
     }

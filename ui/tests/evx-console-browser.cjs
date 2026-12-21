@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {chromium} = require(process.env.EPIX_BROWSER_TEST_TOOLS ? path.join(process.env.EPIX_BROWSER_TEST_TOOLS, "playwright") : "playwright");
 const address = "epix15d5fe2khg8lfv9fqd0mejkqn5dd07ssku4kjl8";
+const native = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y";
 const m = 1048576;
 const limits = {memory_bytes:4*m,storage_bytes:2*m,process_rss_bytes:64*m,wall_seconds:10,process_cpu_seconds:3,host_call_seconds:1,host_calls:100,fuel:500000};
 const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,wall_seconds:20,process_cpu_seconds:10,host_call_seconds:5,host_calls:256,fuel:1000000};
@@ -508,13 +509,15 @@ async function main() {
     assert.equal(await page.locator("main").innerText(),"");assert.deepEqual(errors,[]);
     const desktop = await browser.newPage();
     await openFixture(desktop,"https://dashboard.epix/");
-    await desktop.evaluate(address=>{
+    await desktop.evaluate(({address,native})=>{
       const view=EvxConsoleView({xite_info:{address},...Wrapper.prototype,ws:{cmd(command,params,cb){
-        cb(command==="evxActivity" ? {running:[{xite:address,program:"pull",trigger:"job"}]} : {error:"content.json declares no evx section"});
+        cb(command==="evxActivity" ? {running:[address,native].map(xite=>({xite,program:"pull",trigger:"job"}))} : {error:"content.json declares no evx section"});
       }}},document.querySelector("main"));view.show();
-    },address);
+    },{address,native});
     await desktop.getByRole("combobox").selectOption("all");
-    assert.equal(await desktop.getByRole("link",{name:address}).getAttribute("href"),"https://"+address+".epix/#EpixNet:Console:EVX");
+    for (const xite of [address,native]) {
+      assert.equal(await desktop.getByRole("link",{name:xite}).getAttribute("href"),"https://"+xite+".epix/#EpixNet:Console:EVX");
+    }
     await sourceChecks(browser);
     console.log("EVX Console browser checks passed");
   } finally { await browser.close(); }

@@ -303,6 +303,11 @@ async function noOverflow(page) {
       if (blacklist) { assert.equal(await call(deleting, "userSetSitePrivatekey", [""]), "ok"); await refresh(deleting); }
       await tab(deleting, "manage");
       if (!blacklist) {
+        const native = (await call(deleting, "siteInfo")).content.epix_publisher;
+        assert.equal(native.v, 2);
+        const locked = deleting.locator("#checkbox-hybrid");
+        assert.equal(await locked.isChecked(), true);
+        assert.equal(await locked.isDisabled(), true, "Hybrid signing is mandatory from creation");
         // Registry compaction can safely defer after a durable deletion intent.
         // Fail the intent write itself to exercise a genuine precommit error.
         await blockFile(path.join(fixture.root, "private/xite-removals.json"), async () => {

@@ -128,7 +128,14 @@ impl LocalCa {
         params.not_after = now + time::Duration::days(90);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        params.distinguished_name.push(DnType::CommonName, host);
+        // RFC 5280 limits commonName to 64 characters. A native address
+        // plus ".epix" already needs 68. The SAN above holds the exact host.
+        if host.len() <= 64 {
+            params.distinguished_name.push(DnType::CommonName, host);
+        } else {
+            params.distinguished_name.remove(DnType::CommonName);
+            params.distinguished_name.push(DnType::OrganizationName, "EpixNet");
+        }
         // rcgen 0.14 signs against an Issuer (CA params + key) rather than the
         // CA cert + key directly. Rebuild it from the same deterministic params.
         let ca_params = Self::ca_params()?;

@@ -35,6 +35,7 @@ async fn evx_ping_reaches_only_an_active_clones_owner_over_edx() {
     let host = AppState::with_data_dir("owner", root.path());
     let (template, _) = host.create_xite().await.unwrap();
     let address = host.clone_xite(&template, "", None).await.unwrap();
+    assert!(epix_crypt::is_pq_xite(&address));
     let key = epix_crypt::new_seed();
     let store = enable_serving(&host, root.path(), key.clone(), None)
         .await
@@ -81,23 +82,18 @@ async fn evx_ping_reaches_only_an_active_clones_owner_over_edx() {
     let elapsed = client.ping_evx_host(&address).await.unwrap();
     assert!(!elapsed.is_zero());
     client.ping_evx_host(&address).await.unwrap();
-    // Once the target's signed root has been accepted, even a valid
-    // response by the same classical owner must have its pinned PQ key.
-    let pinned_root = |seed: &[u8; 32]| {
-        serde_json::json!({
-            "address": address, "inner_path": "content.json",
-            "epix_publisher": {"v": 1, "ml_dsa_65": epix_crypt::hybrid::public_key(seed)}
-        })
-    };
-    let expected = host
-        .derive_consumer_seed("epix/publisher/ml-dsa-65/v1", &address)
-        .await;
+    // The native address binds the advertised pair before the first
+    // successful probe. A conflicting local registration must fail closed.
+    let expected = host.content(&address).await.unwrap();
+    let mut conflicting = expected.clone();
+    conflicting["epix_publisher"]["ml_dsa_65"] =
+        serde_json::json!(epix_crypt::hybrid::public_key(&[9; 32]));
     client
-        .update_content(&address, Some(pinned_root(&[9; 32])))
+        .update_content(&address, Some(conflicting.clone()))
         .await;
     assert!(client.ping_evx_host(&address).await.is_err());
     client
-        .update_content(&address, Some(pinned_root(&expected)))
+        .update_content(&address, Some(expected.clone()))
         .await;
     client.ping_evx_host(&address).await.unwrap();
     let third = tempfile::tempdir().unwrap();
@@ -113,12 +109,17 @@ async fn evx_ping_reaches_only_an_active_clones_owner_over_edx() {
     // Discovering a peer by address must still enforce an enrolled root
     // registered only under a human-readable alias.
     let alias = "ping-test.epix";
-    stranger.add_xite(alias, XiteEntry {
-        storage: XiteStorage::new(third.path().join("data").join(alias)),
-        content: Some(pinned_root(&[9; 32])),
-    }).await;
+    stranger
+        .add_xite(
+            alias,
+            XiteEntry {
+                storage: XiteStorage::new(third.path().join("data").join(alias)),
+                content: Some(conflicting),
+            },
+        )
+        .await;
     assert!(stranger.ping_evx_host(&address).await.is_err());
-    stranger.update_content(alias, Some(pinned_root(&expected))).await;
+    stranger.update_content(alias, Some(expected)).await;
     stranger.ping_evx_host(&address).await.unwrap();
     // A fresh check on the same multiplexed session must see revocation.
     allowed.store(false, Ordering::SeqCst);
