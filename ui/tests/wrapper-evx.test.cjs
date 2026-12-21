@@ -752,8 +752,9 @@ const sanitised = id => "notification-" + id.replace(/[^A-Za-z0-9-]/g, "");
 function dialogWrapper(results) {
   const dom = fakeDom();
   const clock = { now: 100000 };
+  const reviews = [];
   const context = vm.createContext({
-    window: { is_homepage: false },
+    window: { is_homepage: false, EvxSourcePrompt: (_, review) => reviews.push(review) },
     $: dom.$,
     Date: { now: () => clock.now },
   });
@@ -837,13 +838,14 @@ function dialogWrapper(results) {
     size_limit: 10, content: {}, settings: { size: 0, own: false, permissions: [] },
   });
   const buttons = entry => entry.body.children.find(child => child.selector.includes("buttons")).children;
-  return { instance, shown, closed, commands, replies, progress, focused: dom.focused, clock, buttons };
+  return { instance, shown, closed, commands, replies, reviews, progress, focused: dom.focused, clock, buttons };
 }
 
 test("the consent dialog gives focus to Deny and never to a granting button", () => {
-  const { instance, shown, focused, buttons } = dialogWrapper();
+  const { instance, shown, focused, buttons, reviews } = dialogWrapper();
   instance.handleMessage({ cmd: "evxRequest", params: { program: "presence" }, id: 30 });
   assert.equal(shown.length, 1);
+  assert.equal(reviews[0].payload.declaration_digest, DIGEST);
   const [enable, once, deny] = buttons(shown[0]);
   assert.deepEqual([enable.content, once.content, deny.content], ["Enable EVX for this xite", "Allow once", "Deny"]);
   assert.deepEqual(focused, [deny], "Deny alone is focused");
@@ -1429,6 +1431,29 @@ test("a missing terminal ticket requires a wrapper confirmation before taking ov
   assert.deepEqual(plain(commands[2].params), {recover:true});
   assert.equal(replies[1].result.output, "still running");
   assert.ok(!JSON.stringify(replies).includes("new-private-ticket"));
+});
+
+test("a reconnect choice never opens source review and dismissal leaves the terminal untouched", () => {
+  for (const choice of ["close", "deny", "reconnect"]) {
+    const { instance, shown, commands, replies, reviews, buttons, clock } = dialogWrapper({
+      evxResumeTerminal: params => params.recover ? {terminal: "existing"} : {running: true},
+    });
+    instance.handleMessage({cmd: "evxResumeTerminal", params: {recover: true}, id: 41});
+    assert.deepEqual(reviews, [], "a running session has no new declaration to review");
+    const [reconnect, deny] = buttons(shown[0]);
+    clock.now += GUARD_MS;
+    if (choice === "close") shown[0].elem.parts[".close"].trigger("click");
+    else (choice === "deny" ? deny : reconnect).trigger("click");
+    reconnect.trigger("click");
+    assert.equal(replies.length, 1);
+    if (choice === "reconnect") {
+      assert.deepEqual(plain(commands[1].params), {recover: true});
+      assert.equal(replies[0].result.terminal, "existing");
+    } else {
+      assert.equal(commands.length, 1);
+      assert.deepEqual(plain(replies[0].result), {running: true});
+    }
+  }
 });
 
 test("saved terminal permissions do not cover a newly requested runtime setting", () => {
