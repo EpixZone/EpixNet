@@ -97,6 +97,58 @@ An ordinary include signed by a native Xite's owner uses the owner's
 43-character signing account. Protect direct includes individually when
 they also require post-quantum authentication.
 
+## Delegate a directory to a developer
+
+On a native 63-character Xite, open **Xite properties → Manage → Directory
+publishing**. Upgrade the owner, developer and seeding nodes first. A
+developer uses a separate ML-DSA-65 key derived from their own profile and
+the canonical Xite address. Neither owner key leaves the owner's node.
+
+**Epix Wallet** still works for eligible root co-signers. A wallet alone
+cannot replace the native owner's two signatures or sign a delegated
+directory. Register the developer's ML-DSA-65 public key for that directory,
+even if they already co-sign roots with their wallet.
+
+1. **Developer** — Open **My ML-DSA-65 public key** and use **Copy public
+   key**. Send it to the owner and confirm the full fingerprint with them
+   over a trusted channel. Back up your profile seed to recover this key.
+2. **Owner** — Enter a relative directory such as `web` or `web/assets`,
+   paste the developer's public key and choose **Grant access**. Check the
+   Xite, directory and fingerprint before you approve. The owner signs the
+   root with both keys. This control requires the saved owner keys and a
+   root that the owner can approve alone. It cannot bypass a root quorum.
+3. **Developer** — Sync the signed root and directory, then refresh the
+   panel. Edit the local files under the granted path, review them and use
+   **Sign and publish** on that directory. The developer signs the child
+   manifest alone. Other directories and the root stay unchanged.
+4. **Owner** — Select **Revoke** alongside the exact fingerprint and confirm
+   publication. Peers enforce revocation when they receive the new root.
+   Offline peers may still use older copies. If the removed key signed the
+   current edition, review or restore the local files and use **Sign as
+   owner**, or have another authorized publisher sign them. To avoid a gap
+   in availability, sign as owner before revoking. If publication fails,
+   retry from the panel once peers are reachable.
+
+A grant covers a static subtree governed by one direct `content.json`.
+The first grant can move existing signed file declarations into an
+owner-signed child. New or edited files require a separate review and
+signature. Use separate, non-overlapping directories for independent
+publishers. A grant cannot add nested signing rules, change root settings,
+publish EVX declarations or assign other publishers. A new clone drops
+the source's grants. **Only entrust HTML and JavaScript to developers you
+trust with the Xite.** Scripts loaded by the Xite can act in its context.
+
+The signed root stores `ml_dsa_delegates` beside `hybrid_owner: true` on
+the direct include. Each entry maps the lowercase SHA-256 fingerprint of
+the decoded public key to `ml_dsa_65` and a fresh random 32-byte `grant`
+encoded as hex. The child stores
+`ml-dsa-65-v1:<grant>:<base64 signature>` in `signs[<fingerprint>]`.
+ML-DSA uses the context `EpixNet-directory-publisher-v1` and signs the
+fingerprint, grant and canonical child payload, separated by zero bytes.
+The payload includes the Xite address and full manifest path. Regranting
+the same key creates a new grant ID, so old proofs stay invalid. Removing
+the last publisher leaves the directory under dual owner control.
+
 ## Verification
 
 The requested Xite address determines the allowed `epix_publisher` policy.
@@ -121,7 +173,7 @@ exact path and publisher policy. ML-DSA uses distinct contexts for roots
 and includes. EVX publisher checks also require an enrolled publication to
 match the active manifest when one is available.
 
-On a native Xite, delegating requires a versioned signer policy. Both
+On a native Xite, adding root co-signers requires a versioned signer policy. Both
 owner signatures cover the signer list and its authorization. The owner's
 classical account cannot count again as a delegate. A quorum of delegates
 alone cannot publish a root.

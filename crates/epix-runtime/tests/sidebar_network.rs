@@ -36,7 +36,7 @@ impl Drop for Node {
 
 impl Node {
     async fn start(content: &Value, files: &[(&str, &[u8])]) -> Self {
-        let address = epix_crypt::privatekey_to_address(KEY).unwrap();
+        let address = content["address"].as_str().unwrap().to_owned();
         let data = tempfile::tempdir().unwrap();
         let storage = XiteStorage::new(data.path().join("data").join(&address));
         storage
@@ -57,6 +57,15 @@ impl Node {
             .await;
         assert!(state.load_content_from_disk(&address).await);
         assert!(state.xite_info(&address).await["settings"]["downloaded"].is_number());
+        Self::serve(state, data, address, storage).await
+    }
+
+    async fn serve(
+        state: Arc<AppState>,
+        data: tempfile::TempDir,
+        address: String,
+        storage: XiteStorage,
+    ) -> Self {
         state.set_transport(Arc::new(TcpTransport)).await;
         let identity = epix_crypt::new_seed();
         let store = enable_serving(&state, data.path(), identity.clone(), None)
@@ -187,6 +196,116 @@ async fn sidebar_publish_only_and_sign_publish_reach_a_real_peer() {
     let received = wait_for_title(&receiver, "Signed and delivered").await;
     assert_eq!(received["title"], "Signed and delivered");
     assert!(epix_content::verify_signer(&received, &sender.address));
+}
+
+#[tokio::test]
+async fn directory_developer_delivers_signed_html_to_the_owner_over_edx() {
+    const ROOT: &str = "content.json";
+    const CHILD: &str = "web/content.json";
+    const FILE: &str = "web/pages/demo.html";
+    const HTML: &[u8] = b"<p>Published over EDX by a directory developer</p>";
+
+    let data = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("directory-owner", data.path());
+    let address = state.create_xite().await.unwrap().0;
+    let storage = XiteStorage::new(state.xite_dir(&address).unwrap());
+    let owner = Node::serve(state, data, address, storage).await;
+
+    // Bootstrap only the original public Xite. The grant and both child
+    // editions must cross the loopback connection between separate profiles.
+    let initial = serde_json::from_slice(&owner.storage.read(ROOT).unwrap()).unwrap();
+    let index = owner.storage.read("index.html").unwrap();
+    let developer = Node::start(&initial, &[("index.html", &index)]).await;
+    owner.connect_to(&developer).await;
+    developer.connect_to(&owner).await;
+    let profile = developer.command("siteDirectoryList", json!({})).await;
+    assert_eq!(profile["can_manage"], false);
+    let active = owner.command("siteDirectoryList", json!({})).await;
+    let granted = owner
+        .command(
+            "siteDirectoryChange",
+            json!({
+                "action":"grant", "directory":"web",
+                "public_key":profile["public_key"], "revision":active["revision"]
+            }),
+        )
+        .await;
+    assert_eq!(granted["initial_path"], CHILD);
+    for path in [ROOT, CHILD] {
+        assert_eq!(
+            owner
+                .command("sitePublish", json!({"inner_path":path, "sign":false}))
+                .await,
+            "ok"
+        );
+        wait_for_file(&developer, path, &owner.storage.read(path).unwrap()).await;
+    }
+
+    let access = developer.command("siteDirectoryList", json!({})).await;
+    assert_eq!(access["revision"], granted["revision"]);
+    assert_eq!(access["directories"][0]["can_sign"], true);
+    assert!(developer
+        .state
+        .xite_privatekey(&owner.address)
+        .await
+        .is_none());
+    let granted_root = owner.storage.read(ROOT).unwrap();
+    assert!(!owner.storage.exists(FILE));
+    developer.storage.write(FILE, HTML).unwrap();
+    assert_eq!(
+        developer
+            .command(
+                "siteDirectorySign",
+                json!({
+                    "directory":"web", "revision":access["revision"]
+                })
+            )
+            .await,
+        "ok"
+    );
+    let signed = developer.storage.read(CHILD).unwrap();
+    let child: Value = serde_json::from_slice(&signed).unwrap();
+    let fingerprint = profile["fingerprint"].as_str().unwrap();
+    assert!(child["signs"][fingerprint]
+        .as_str()
+        .unwrap()
+        .starts_with("ml-dsa-65-v1:"));
+    assert_eq!(
+        developer
+            .command("sitePublish", json!({"inner_path":CHILD, "sign":false}))
+            .await,
+        "ok"
+    );
+    // An acknowledgement alone is insufficient. Check both the committed
+    // signature and the verified file pulled from the publisher's store.
+    wait_for_file(&owner, CHILD, &signed).await;
+    wait_for_file(&owner, FILE, HTML).await;
+    assert_eq!(owner.storage.read(ROOT).unwrap(), granted_root);
+    assert_eq!(developer.storage.read(ROOT).unwrap(), granted_root);
+
+    // A peer still holding the old child must accept and enforce a newer
+    // owner root even though that root invalidates the cached signature.
+    let revoked = owner
+        .command(
+            "siteDirectoryChange",
+            json!({
+                "action":"revoke", "directory":"web",
+                "fingerprint":fingerprint, "revision":granted["revision"]
+            }),
+        )
+        .await;
+    owner
+        .command("sitePublish", json!({"inner_path":ROOT, "sign":false}))
+        .await;
+    wait_for_file(&developer, ROOT, &owner.storage.read(ROOT).unwrap()).await;
+    let after = developer.command("siteDirectoryList", json!({})).await;
+    assert_eq!(after["revision"], revoked["revision"]);
+    assert_eq!(after["directories"][0]["can_sign"], false);
+    assert!(developer
+        .state
+        .publish(&owner.address, CHILD, None, false)
+        .await
+        .is_err());
 }
 
 #[tokio::test]

@@ -936,7 +936,7 @@ fn verify_content_rules(
 /// Epix hashes are the first 32 bytes of SHA-512, encoded as 64 hex
 /// characters. BLAKE3 object IDs use the same encoded length. File consumers
 /// use signed `i64` sizes, so values outside that range are not valid metadata.
-fn verify_file_metadata(content: &Value) -> Result<(), VerifyError> {
+pub(crate) fn verify_file_metadata(content: &Value) -> Result<(), VerifyError> {
     for node in ["files", "files_optional"] {
         let Some(value) = content.get(node) else { continue };
         let Some(files) = value.as_object() else {
@@ -979,7 +979,7 @@ fn is_hash_hex(value: &Value) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-fn is_lower_hash_hex(value: &Value) -> bool {
+pub(crate) fn is_lower_hash_hex(value: &Value) -> bool {
     value.as_str().is_some_and(|hash| {
         hash.len() == 64
             && hash
@@ -1052,9 +1052,13 @@ pub fn verify_content_file(
         return err("This file is archived!");
     }
 
-    let valid = count_signatures(content, ctx.xite_address(), &signers, required);
-    if valid < required {
-        return err(format!("Valid signs: {valid}/{required}"));
+    if let Some((id, proof)) = crate::delegation::proof(content) {
+        crate::delegation::verify(inner_path, content, ctx, id, proof).map_err(VerifyError)?;
+    } else {
+        let valid = count_signatures(content, ctx.xite_address(), &signers, required);
+        if valid < required {
+            return err(format!("Valid signs: {valid}/{required}"));
+        }
     }
 
     verify_content_rules(inner_path, content, raw_len, ctx)
@@ -1184,7 +1188,7 @@ pub fn is_valid_relative_path(path: &str) -> bool {
 /// Unicode way, as a case-insensitive data folder compares names (`ı`
 /// upper-cases to `I`). Plain ASCII parts, nearly all of them, are borrowed:
 /// this runs for every file a manifest lists.
-fn folded_component(component: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn folded_component(component: &str) -> std::borrow::Cow<'_, str> {
     if component.is_ascii() {
         return std::borrow::Cow::Borrowed(
             component

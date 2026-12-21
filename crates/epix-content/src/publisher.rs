@@ -89,7 +89,7 @@ pub(crate) fn check_root(owner: &str, root: &Value) -> Result<(), String> {
         }
         native_key(root)?;
     }
-    Ok(())
+    crate::delegation::check_policy(root)
 }
 
 /// The accepted root pins the public key. Neither a new policy revision nor
@@ -100,6 +100,7 @@ pub fn check_transition(old: &Value, new: &Value) -> Result<(), String> {
     }
     crate::record::hybrid::check_policy(new)?;
     crate::record::hybrid::check_transition(old, new)?;
+    crate::delegation::check_transition(old, new)?;
     let current = public_key(old)?;
     let next = public_key(new)?;
     if current.is_some() && next != current {
@@ -128,7 +129,16 @@ pub(crate) fn check_manifest(
         return Err("Invalid native Xite child path".into());
     }
     let root = ctx.loaded_content("content.json").unwrap_or(Value::Null);
+    crate::delegation::check_child(&root, path, content)?;
     if requires_owner(&root, path) {
+        // The scoped proof is checked separately against the current root
+        // in verify_content_file. It is never a vote for a root or quorum.
+        if root["includes"][path].get(crate::delegation::POLICY).is_some()
+            && crate::delegation::proof(content).is_some()
+            && content.get(POLICY).is_none()
+        {
+            return Ok(());
+        }
         let expected = public_key(&root)?;
         if content["inner_path"] != path || expected.is_none() || public_key(content)? != expected {
             return Err("The include needs the pinned hybrid publisher key".into());
@@ -191,6 +201,7 @@ pub fn sign_include(
     {
         return Err("The root must authorize this hybrid include".into());
     }
+    crate::delegation::check_child(root, path, child)?;
     let mut candidate = child.clone();
     candidate[POLICY] = root[POLICY].clone();
     candidate["signs"] = json!({});
@@ -235,6 +246,8 @@ fn sign_manifest(
         check_includes(&candidate)?;
         if native {
             crate::signers::validate_policy(owner, &candidate)?;
+        } else {
+            crate::delegation::check_policy(&candidate)?;
         }
     }
     let data = payload(&candidate, owner)?;

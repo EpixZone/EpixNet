@@ -11,6 +11,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 pub(crate) const COMMANDS: &[&str] = &[
+    "siteDirectoryList",
+    "siteDirectoryFingerprint",
+    "siteDirectoryChange",
+    "siteDirectorySign",
     "siteSignerList",
     "siteSignerReview",
     "siteSignerChange",
@@ -331,24 +335,20 @@ fn check_local_delegate(
     Ok(())
 }
 
+pub(super) struct SigningLocks {
+    guard: ManifestGuard,
+    tree: tokio::sync::OwnedMutexGuard<()>,
+}
+
+pub(super) struct SigningRoot {
+    pub view: Xite,
+    pub root: Value,
+    pub bytes: Vec<u8>,
+    pub locks: SigningLocks,
+}
+
 impl AppState {
-    pub(crate) async fn signer_command(
-        &self,
-        address: &str,
-        name: &str,
-        params: &Value,
-        pending: &Mutex<Option<WalletPrompt>>,
-    ) -> Result<Value, String> {
-        let params = if name == "siteSignerList" && (params.is_null() || params == &json!([])) {
-            json!({})
-        } else {
-            params.clone()
-        };
-        let request: Request = serde_json::from_value(json!({ (name): params }))
-            .map_err(|_| "Invalid xite signer parameters")?;
-        if let Request::Address { account } = request {
-            return epix_crypt::signer_address(&account).map(Value::String);
-        }
+    pub(super) async fn lock_signing_root(&self, address: &str) -> Result<SigningRoot, String> {
         let activation = self.activation_read_fresh().await;
         let (canonical, storage) = {
             let xites = self.xites.read().await;
@@ -386,6 +386,64 @@ impl AppState {
         if view.content.as_ref() != Some(&root) {
             return Err("Sign or revert pending content.json edits before managing signers".into());
         }
+        Ok(SigningRoot { view, root, bytes, locks: SigningLocks { guard, tree } })
+    }
+
+    pub(super) async fn commit_signing_root(
+        &self,
+        address: &str,
+        canonical: &str,
+        storage: &epix_xite::XiteStorage,
+        content: Value,
+        signed: &[u8],
+        SigningLocks { guard, tree }: SigningLocks,
+    ) -> Result<(), String> {
+        let transaction =
+            Self::bind_manifest_transaction(storage, canonical, "content.json", signed, guard)?;
+        let aliases = self.alias_keys(canonical, address).await;
+        drop(tree);
+        if !self
+            .commit_root_update(
+                &aliases,
+                canonical,
+                storage,
+                content,
+                signed,
+                &transaction,
+            )
+            .await
+        {
+            return Err("Could not commit the signed root".into());
+        }
+        // Delegated signing never adopts ownership or persists an owner key.
+        self.verify_current_store_xite_activated(address, canonical, storage)
+            .await?;
+        self.push_xite_info(address).await;
+        Ok(())
+    }
+}
+
+impl AppState {
+    pub(crate) async fn signer_command(
+        &self,
+        address: &str,
+        name: &str,
+        params: &Value,
+        pending: &Mutex<Option<WalletPrompt>>,
+    ) -> Result<Value, String> {
+        let params = if name == "siteSignerList" && (params.is_null() || params == &json!([])) {
+            json!({})
+        } else {
+            params.clone()
+        };
+        let request: Request = serde_json::from_value(json!({ (name): params }))
+            .map_err(|_| "Invalid xite signer parameters")?;
+        if let Request::Address { account } = request {
+            return epix_crypt::signer_address(&account).map(Value::String);
+        }
+        let SigningRoot { view, root, bytes, locks } = self.lock_signing_root(address).await?;
+        let canonical = view.address.as_str().to_owned();
+        let storage = view.storage.clone();
         let revision = digest(&bytes);
         let classical_owner = epix_content::publisher::classical_owner(&root)?;
         let (identity, owner_key) = {
@@ -493,11 +551,10 @@ impl AppState {
         } else {
             None
         };
-        let (outcome, guard, tree) = tokio::task::spawn_blocking(move || {
+        let (outcome, locks) = tokio::task::spawn_blocking(move || {
             (
                 prepare(view, root, operation, bundle, revision, &version, seed.as_deref()),
-                guard,
-                tree,
+                locks,
             )
         })
         .await
@@ -516,27 +573,8 @@ impl AppState {
             Outcome::Signed(content, signed) => (content, signed),
         };
         let updated = describe(&content, &digest(&signed))?;
-        let transaction =
-            Self::bind_manifest_transaction(&storage, &canonical, "content.json", &signed, guard)?;
-        let aliases = self.alias_keys(&canonical, address).await;
-        drop(tree);
-        if !self
-            .commit_root_update(
-                &aliases,
-                &canonical,
-                &storage,
-                content,
-                &signed,
-                &transaction,
-            )
-            .await
-        {
-            return Err("Could not commit the signed root".into());
-        }
-        // Delegated signing never adopts ownership or persists an owner key.
-        self.verify_current_store_xite_activated(address, &canonical, &storage)
+        self.commit_signing_root(address, &canonical, &storage, content, &signed, locks)
             .await?;
-        self.push_xite_info(address).await;
         Ok(updated)
     }
 }

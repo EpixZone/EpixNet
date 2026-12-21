@@ -23,6 +23,18 @@ const walletSigner = "epix10e0525sfrf53yh2aljmm3sn9jq5njk7l3tzn82";
 const account = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 const payload = "EpixNet Xite update v1\nXite: " + address + "\nSigner: " + walletSigner + "\nSHA-256: " + "ab".repeat(32);
 const signature = "0x" + "12".repeat(64) + "1b";
+const directoryKey = Buffer.from(Array.from({length: 1952}, (_, i) => (i * 17 + 37) % 256)).toString("base64");
+const ownerDirectoryKey = Buffer.alloc(1952, 7).toString("base64");
+const directoryFingerprint = crypto.createHash("sha256").update(Buffer.from(directoryKey, "base64")).digest("hex");
+let directories;
+function directoryState() {
+  const local = !info.privatekey || !!info.localPublisher;
+  const public_key = local ? directoryKey : ownerDirectoryKey;
+  return {owner: address, available: true, can_manage: info.privatekey, revision: String(revision),
+    public_key, fingerprint: crypto.createHash("sha256").update(Buffer.from(public_key, "base64")).digest("hex"),
+    directories: directories.map(({directory, granted}) => ({directory, can_sign: granted && local,
+      delegates: granted ? [{fingerprint: directoryFingerprint, local}] : []}))};
+}
 let revision, signers, wrongDomain, publishFailure, modifiedFiles;
 function signerState() {
   return {owner: address, identity: developer, signers, signs_required: 1, revision: String(revision),
@@ -51,6 +63,7 @@ function releaseReplies() {heldCommand = null; for (const reply of heldReplies.s
 const counts = {total: 318, connected: 3, connectable: 318, onion: 49, local: 3};
 function reset() {
   revision = 1;
+  directories = [];
   signers = [];
   wrongDomain = false;
   publishFailure = false;
@@ -197,6 +210,17 @@ wss.on("connection", ws => {
       }
     }
     else if (cmd === "sitePublish" && publishFailure) result = {error: "No peers available"};
+    else if (cmd === "siteDirectoryList") result = directoryState();
+    else if (cmd === "siteDirectoryFingerprint") result = params.public_key === directoryKey ? directoryFingerprint : {error: "Invalid key"};
+    else if (cmd === "siteDirectoryChange" || cmd === "siteDirectorySign") {
+      if (params.revision !== String(revision)) result = {error: "Directory access changed. Refresh and try again."};
+      else if (cmd === "siteDirectoryChange") {
+        directories = [{directory: params.directory, granted: params.action === "grant"}];
+        revision++;
+        result = directoryState();
+        if (params.action === "grant") result.initial_path = params.directory + "/content.json";
+      } else if (signFailure) result = {error: "Directory signing failed"};
+    }
     else if (cmd === "siteSignerList") result = signerState();
     else if (cmd === "siteSignerReview" || (cmd === "siteSignerChange" && params.action === "threshold")) {
       result = {...signerState(), pending: {policy: true, bundle: "signed change", signers, approved: [address],
@@ -473,6 +497,146 @@ async function testNativeSigning(newPage) {
   reset();
 }
 
+async function testDirectoryPublishing(newPage) {
+  reset();
+  info.privatekey = true;
+  info.content.epix_publisher = {v: 2, secp256k1: "fixture-owner", ml_dsa_65: "fixture-key"};
+  const directory = "web/images";
+  const root = {inner_path: "content.json", sign: false}, child = {inner_path: directory + "/content.json", sign: false};
+  let page = await newPage();
+  const ready = () => waitFor(page, () => document.querySelector("#directory-publishing").getAttribute("aria-busy") === "false");
+  async function capture(name) {
+    const panel = page.locator("#directory-publishing");
+    await panel.evaluate(node => node.scrollIntoView({block: "center"}));
+    await page.waitForTimeout(250); // Let touch feedback fade before capturing.
+    const box = await panel.boundingBox();
+    await page.screenshot({path: path.join(output, name + ".png"), clip: {
+      x: box.x - 14, y: box.y, width: box.width + 28, height: box.height + 12,
+    }});
+  }
+  async function choose(selector, expected, approve = true) {
+    const offset = commands.length;
+    await page.locator(selector).press("Enter");
+    const button = page.locator(approve ? ".button-choice-confirm" : ".button-choice-cancel");
+    await button.waitFor();
+    const text = await page.locator(".notification .signer-confirm").innerText();
+    assert.ok(text.includes(address) && text.includes(directory + "/"), text);
+    if (selector !== ".directory-owner-sign") assert.ok(text.includes(directoryFingerprint), text);
+    assert.match(text, expected);
+    await page.waitForTimeout(550);
+    if (selector === ".directory-revoke" && !approve) await page.screenshot({path: path.join(output, "directory-revoke-mobile.png")});
+    await button.click();
+    await ready();
+    await button.waitFor({state: "detached"});
+    return commands.slice(offset).filter(c => ["siteDirectoryChange", "siteDirectorySign", "siteSign", "sitePublish"].includes(c.cmd));
+  }
+  await tab(page, "manage");
+  await ready();
+  assert.equal(await page.locator("#xite-signers h2").innerText(), "Root co-signers");
+  assert.match(await page.locator("#signers-policy").innerText(), /both owner keys/);
+  const key = page.locator("#directory-public-key"), input = page.locator("#directory-path");
+  const grant = "#directory-grant", warning = /HTML and JavaScript can run as this Xite/;
+  const initial = commands.length;
+  await input.fill("../web");
+  await key.fill("invalid");
+  await page.locator(grant).click();
+  assert.match(await page.locator("#directory-status").innerText(), /relative directory/);
+  await input.fill(directory + "/");
+  await page.locator(grant).click();
+  assert.match(await page.locator("#directory-status").innerText(), /ML-DSA-65/);
+  assert.ok(!commands.slice(initial).some(item => item.cmd === "siteDirectoryFingerprint"));
+  await key.fill(directoryKey);
+  await refresh(page, "Field notes");
+  assert.equal(await key.inputValue(), directoryKey);
+  assert.deepEqual(await choose(grant, warning, false), []);
+  revision++;
+  assert.deepEqual(await choose(grant, warning), [
+    {cmd: "siteDirectoryChange", params: {action: "grant", directory, public_key: directoryKey, revision: "1"}},
+  ]);
+  assert.match(await page.locator("#directory-status").innerText(), /Refresh/);
+  await page.locator("#directory-refresh").click();
+  await ready();
+  assert.deepEqual(await choose(grant, warning), [
+    {cmd: "siteDirectoryChange", params: {action: "grant", directory, public_key: directoryKey, revision: "2"}},
+    {cmd: "sitePublish", params: root},
+    {cmd: "sitePublish", params: child},
+  ]);
+  assert.equal(await key.inputValue(), "");
+  assert.equal(await page.locator(".directory-publisher code").innerText(), directoryFingerprint);
+  await noOverflow(page);
+  await capture("directory-owner");
+  info.localPublisher = true;
+  await page.locator("#directory-refresh").click();
+  await ready();
+  assert.equal(await page.locator(".directory-owner-sign").isVisible(), true);
+  assert.deepEqual(await choose(".directory-sign", /local files/), [
+    {cmd: "siteDirectorySign", params: {directory, revision: "3"}},
+    {cmd: "sitePublish", params: child},
+  ]);
+  delete info.localPublisher;
+  await page.close();
+
+  info.privatekey = false;
+  const mobile = {viewport: {width: 320, height: 760}, isMobile: true, hasTouch: true};
+  page = await newPage(mobile);
+  await tab(page, "manage");
+  await ready();
+  assert.equal(await page.locator("#form-directory-grant").isVisible(), false);
+  assert.equal(await page.locator(".directory-revoke, .directory-owner-sign").count(), 0);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.locator("#directory-share summary").tap();
+  await capture("directory-publisher-mobile");
+  await page.locator("#directory-copy").tap();
+  await waitFor(page, () => document.querySelector("#directory-status").textContent.includes("copied"));
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), directoryKey);
+  await noOverflow(page);
+  signFailure = true;
+  const sign = {cmd: "siteDirectorySign", params: {directory, revision: "3"}};
+  assert.deepEqual(await choose(".directory-sign", /local files/), [sign]);
+  assert.match(await page.locator("#directory-status").innerText(), /signing failed/);
+  signFailure = false;
+  publishFailure = true;
+  assert.deepEqual(await choose(".directory-sign", /local files/), [sign, {cmd: "sitePublish", params: child}]);
+  assert.match(await page.locator("#directory-status").innerText(), /No peers/);
+  publishFailure = false;
+  const retry = await command(page, "sitePublish", () => page.locator("#directory-publish").tap());
+  await ready();
+  assert.deepEqual(retry.params, child);
+  assert.equal(await page.locator("#directory-target").innerText(), child.inner_path);
+  await page.close();
+
+  info.privatekey = true;
+  page = await newPage({...mobile, colorScheme: "dark"});
+  await tab(page, "manage");
+  await ready();
+  await noOverflow(page);
+  await capture("directory-owner-mobile");
+  const revoke = ".directory-revoke", notice = /syncing the root.*must sign it again/;
+  assert.deepEqual(await choose(revoke, notice, false), []);
+  assert.deepEqual(await choose(revoke, notice), [
+    {cmd: "siteDirectoryChange", params: {action: "revoke", directory, fingerprint: directoryFingerprint, revision: "3"}},
+    {cmd: "sitePublish", params: root},
+  ]);
+  assert.equal(await page.locator(revoke).count(), 0);
+  assert.deepEqual(await choose(".directory-owner-sign", /both owner keys/), [
+    {cmd: "siteDirectorySign", params: {directory, revision: "4", as_owner: true}},
+    {cmd: "sitePublish", params: child},
+  ]);
+  info.privatekey = false;
+  await page.locator("#directory-refresh").tap();
+  await ready();
+  assert.equal(await page.locator(".directory-sign, .directory-owner-sign, .directory-revoke").count(), 0);
+  assert.equal(await page.locator("#directory-publish").isVisible(), false);
+  await tab(page, "overview");
+  await page.evaluate(() => {window.ui_restrict = true;});
+  const start = commands.length;
+  await tab(page, "manage");
+  assert.equal(await page.locator("#directory-publishing").isVisible(), false);
+  assert.ok(!commands.slice(start).some(item => item.cmd === "siteDirectoryList"));
+  await page.close();
+  reset();
+}
+
 // Exercise trusted confirmations with real browser clicks. Check the exact
 // message and selected account with controlled providers for both wallets.
 async function testXiteSigners(newPage) {
@@ -502,6 +666,7 @@ async function testXiteSigners(newPage) {
   }
   const input = page.locator("#signer-address");
   await input.waitFor();
+  assert.equal(await page.locator("#directory-publishing").isVisible(), false);
   assert.equal(await page.locator("#xite-signers h2").innerText(), "Delegated addresses");
   assert.equal(await page.locator("#signers-list code").count(), 0);
   assert.equal(await page.locator("#signer-wallet-connect").innerText(), "Connect wallet");
@@ -714,6 +879,8 @@ async function testXiteSigners(newPage) {
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(url); await open(page); return page;
     }
+    await testDirectoryPublishing(newPage);
+    results.cases.push("native directory grants, delegated publishing, retry, revocation and owner signing");
     await testXiteSigners(newPage);
     results.cases.push("delegated addresses, stale revisions, direct EVX publishing, wallet confirmation and revocation");
     await testHybridSigning(newPage);

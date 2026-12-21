@@ -2,6 +2,7 @@
 // WebSocket response comes from production handlers. Never point this at a user node.
 const fs = require("node:fs"), path = require("node:path"), assert = require("node:assert/strict");
 const {execFileSync} = require("node:child_process");
+const {createHash} = require("node:crypto");
 const tools = process.env.EPIX_BROWSER_TEST_TOOLS;
 const {chromium} = require(tools ? path.join(tools, "playwright") : "playwright");
 const fixture = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
@@ -87,6 +88,74 @@ async function hybridSigning(page, contentPath) {
   assert.notEqual(signed.files["style.css"].sha512, enrolled.files["style.css"].sha512);
   assert.deepEqual(signed.epix_publisher, enrolled.epix_publisher);
   assert.match(signed.signs[fixture.address], /^hybrid-v1:/);
+}
+async function directoryPublishing(page, address) {
+  const site = path.join(fixture.root, "data", address), directory = "web/assets";
+  const manifest = directory + "/content.json";
+  const read = name => fs.readFileSync(path.join(site, name), "utf8");
+  const root = () => read("content.json"), child = () => JSON.parse(read(manifest));
+  const ready = () => page.locator('#directory-publishing[aria-busy="false"]').waitFor();
+  await ready();
+  const key = await page.locator("#directory-key").inputValue();
+  const fingerprint = await page.locator("#directory-fingerprint").textContent();
+  const publicBytes = Buffer.from(key, "base64");
+  assert.equal(publicBytes.length, 1952);
+  assert.equal(fingerprint, createHash("sha256").update(publicBytes).digest("hex"));
+
+  async function approve(selector, command) {
+    await page.locator(selector).click();
+    const prompt = page.locator(".notification:has(.button-choice-confirm)");
+    await prompt.waitFor();
+    const message = await prompt.innerText();
+    assert.ok(message.includes(address) && message.includes(directory + "/"), message);
+    if (selector !== ".directory-owner-sign") assert.ok(message.includes(fingerprint), message);
+    await page.waitForTimeout(550);
+    const reply = await action(page, command, () => prompt.locator(".button-choice-confirm").click());
+    assert.ok(reply && !reply.error, reply?.error || command);
+    await ready();
+    await prompt.waitFor({state: "detached"});
+    await noOverflow(page);
+    return reply;
+  }
+
+  // Use this isolated profile's distinct developer key so the same test can
+  // exercise both signer choices without sharing the owner's credentials.
+  await page.locator("#directory-path").fill(directory);
+  await page.locator("#directory-public-key").fill(key);
+  await approve("#directory-grant", "siteDirectoryChange");
+  const granted = root();
+  const rule = JSON.parse(granted).includes[manifest];
+  assert.equal(rule.hybrid_owner, true);
+  const grant = rule.ml_dsa_delegates[fingerprint];
+  assert.equal(grant.ml_dsa_65, key);
+  assert.match(grant.grant, /^[a-f0-9]{64}$/);
+
+  const html = "<p>Directory publication</p>";
+  fs.writeFileSync(path.join(site, directory, "demo.html"), html);
+  assert.equal(await approve(".directory-sign", "siteDirectorySign"), "ok");
+  const signed = child();
+  assert.equal(root(), granted);
+  assert.equal(signed.address, address);
+  assert.equal(signed.inner_path, manifest);
+  assert.equal(signed.files["demo.html"].sha512, createHash("sha512").update(html).digest("hex").slice(0, 64));
+  assert.equal(signed.epix_publisher, undefined);
+  assert.deepEqual(Object.keys(signed.signs), [fingerprint]);
+  assert.ok(signed.signs[fingerprint].startsWith("ml-dsa-65-v1:" + grant.grant + ":"));
+
+  await approve(".directory-revoke", "siteDirectoryChange");
+  const revoked = root();
+  const protectedRule = JSON.parse(revoked).includes[manifest];
+  assert.equal(protectedRule.hybrid_owner, true);
+  assert.deepEqual(protectedRule.ml_dsa_delegates, {});
+  assert.equal(await page.locator(".directory-sign").count(), 0);
+  assert.equal(await approve(".directory-owner-sign", "siteDirectorySign"), "ok");
+  const reclaimed = child();
+  assert.equal(root(), revoked);
+  assert.deepEqual(reclaimed.epix_publisher, JSON.parse(revoked).epix_publisher);
+  assert.deepEqual(Object.keys(reclaimed.signs), [address]);
+  assert.match(reclaimed.signs[address], /^hybrid-v1:/);
+  assert.deepEqual(reclaimed.files, signed.files);
+  results.cases.push({items: [7], check: "Directory grant, ML-DSA child signature, revocation and owner recovery verified on disk"});
 }
 async function notification(page, text) {
   await wait(page, text => [...document.querySelectorAll(".notification")].some(element => element.textContent.includes(text)), text);
@@ -314,6 +383,7 @@ async function noOverflow(page) {
         assert.equal(await signing.locator(".hybrid-mode").innerText(), "Built in");
         assert.match(await signing.innerText(), /secp256k1.*ML-DSA-65/);
         assert.doesNotMatch(await signing.innerText(), /Locked/);
+        await directoryPublishing(deleting, address);
         // Registry compaction can safely defer after a durable deletion intent.
         // Fail the intent write itself to exercise a genuine precommit error.
         await blockFile(path.join(fixture.root, "private/xite-removals.json"), async () => {

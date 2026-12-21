@@ -712,13 +712,13 @@ window.initScrollable = function (chrome) {
     hasProp = {}.hasOwnProperty,
     indexOf = [].indexOf || function(item) { for (var i = 0, l = this.length; i < l; i++) { if (i in this && this[i] === item) return i; } return -1; };
 
-  // This controller lives in the wrapper. Only native code builds a manifest
+  // These controllers live in the wrapper. Only native code builds a manifest
   // or uses a local key. The xite cannot initiate any of these commands.
   const epixWalletChain = "epix_1916-1";
   const walletHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 
-  class XiteSigners {
-    constructor(sidebar, root) {
+  class PublishingPanel {
+    constructor(sidebar, root, prefix) {
       this.sidebar = sidebar;
       this.wrapper = sidebar.wrapper;
       this.root = root;
@@ -726,57 +726,18 @@ window.initScrollable = function (chrome) {
       this.address = this.currentAddress();
       this.t = text => sidebar.t(text);
       this.get = id => root.querySelector("#" + id);
-      this.get("signers-refresh").onclick = () => this.refresh();
-      this.get("form-addsigner").onsubmit = event => {
-        event.preventDefault();
-        this.change("add", this.get("signer-address").value.trim());
-      };
-      this.get("signer-address").oninput = () => {
-        if (this.state && this.adding !== !!this.get("signer-address").value.trim()) this.renderApprovals(this.state);
-      };
-      this.get("signers-required").onchange = event => {
-        this.get("signers-apply").hidden = this.adding || Number(event.target.value) === this.state.signs_required;
-      };
-      this.get("signers-apply").onclick = () => this.changeThreshold();
-      this.get("signers-load").onclick = () => this.loadApproval();
-      this.get("signers-copy").onclick = async () => {
-        const output = this.get("signers-bundle");
-        try {
-          await navigator.clipboard.writeText(output.value);
-          this.status("Approval copied. Send it to the next signer.");
-        } catch {
-          output.select();
-          this.status("Copy the selected approval and send it to the next signer.");
-        }
-      };
-      this.get("signers-clear").onclick = () => {
-        this.sidebar.signerApproval = null;
-        this.refresh();
-      };
-      this.get("signer-owner-sign").onclick = () => this.sign("owner", true);
-      this.get("signer-local-sign").onclick = () => this.sign("local", true);
-      this.get("signer-wallet-sign").onclick = () => this.sign("wallet", true);
-      this.get("signer-wallet-connect").onclick = () => this.connectWallet();
-      this.get("signers-publish").onclick = () => this.run(() => {
+      this.statusText = this.get(prefix + "-status");
+      this.retry = this.get(prefix + "-publish");
+      this.get(prefix + "-refresh").onclick = () => this.refresh();
+      this.retry.onclick = () => this.run(() => {
         this.checkContext();
         if (this.state?.revision !== this.lastSigned) throw new Error(this.t("Refresh before publishing."));
-        return this.publish(this.lastSigned);
+        return this.publish(this.lastSigned, this.lastPath);
       });
-      for (const method of ["local", "wallet"]) {
-        this.get("signer-" + method + "-copy").onclick = async () => {
-          const address = this.get("signer-" + method + "-address").textContent;
-          try {
-            await navigator.clipboard.writeText(address);
-            this.status("Signing address copied.");
-          } catch {
-            this.status("Select the signing address and copy it manually.", true);
-          }
-        };
-      }
     }
 
     status(message, error = false) {
-      const status = this.get("signers-status");
+      const status = this.statusText;
       status.textContent = this.t(message);
       status.classList.toggle("error", error);
       if (this.sidebar.scrollable) this.sidebar.scrollable();
@@ -791,7 +752,7 @@ window.initScrollable = function (chrome) {
     }
 
     checkContext() {
-      if (!this.root.isConnected || !this.sidebar.opened || this.sidebar.properties_tab !== "manage" ||
+      if (window.ui_restrict || this.root.hidden || !this.root.isConnected || !this.sidebar.opened || this.sidebar.properties_tab !== "manage" ||
           this.address !== this.currentAddress()) {
         throw new Error(this.t("The active xite changed. Open Manage and try again."));
       }
@@ -828,6 +789,97 @@ window.initScrollable = function (chrome) {
       }
     }
 
+    async copyText(id, copied, fallback) {
+      const output = this.get(id);
+      try {
+        await navigator.clipboard.writeText(output.value);
+        this.status(copied);
+      } catch {
+        output.select();
+        this.status(fallback);
+      }
+    }
+
+    async confirm(address, message, caption, directory) {
+      this.checkContext();
+      const escape = value => this.sidebar.escapeText(value);
+      let body = escape(this.t(message)) + "<br><br>" + escape(this.t("Xite")) +
+        "<code>" + escape(this.address) + "</code>";
+      if (directory) {
+        body += escape(this.t("Directory")) + "<code>" + escape(directory) + "/</code>";
+      }
+      if (address) body += escape(this.t(directory ? "ML-DSA-65 fingerprint" : "Signer")) + "<code>" + escape(address) + "</code>";
+      const style = directory ? "signer-confirm directory-confirm" : "signer-confirm";
+      body = "<span class='" + style + "'>" + body + "</span>";
+      const prompt = directory ? "directory-publisher" : "xite-signer";
+      const choice = await new Promise(resolve => this.wrapper.displayChoice(prompt, body, [
+        {value: "cancel", caption: this.t("Cancel"), safe: true},
+        {value: "confirm", caption: this.t(caption)}
+      ], resolve));
+      this.checkContext();
+      return choice === "confirm";
+    }
+
+    async publish(revision, path = "content.json", initialPath) {
+      this.checkContext();
+      this.lastSigned = revision;
+      this.lastPath = path;
+      this.retry.hidden = false;
+      this.retry.textContent = this.t("Retry publishing");
+      this.status("Signed locally. Publishing to peers…");
+      // Reuse the signed manifest. Asking sitePublish to sign again would use a
+      // different credential and could include other edits.
+      // Peers must learn the grant before receiving its first owner edition.
+      for (const inner_path of initialPath ? [path, initialPath] : [path]) {
+        this.checkContext();
+        const result = await this.request("sitePublish", {inner_path, sign: false});
+        if (result !== "ok") throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
+      }
+      // "ok" acknowledges the queue. Keep a retry available in case the
+      // asynchronous notification reports that no peer accepted the manifest.
+      this.retry.textContent = this.t("Publish again");
+      this.status("Signed locally. Check the publish notification for peer delivery.");
+    }
+  }
+
+  class XiteSigners extends PublishingPanel {
+    constructor(sidebar, root) {
+      super(sidebar, root, "signers");
+      this.get("form-addsigner").onsubmit = event => {
+        event.preventDefault();
+        this.change("add", this.get("signer-address").value.trim());
+      };
+      this.get("signer-address").oninput = () => {
+        if (this.state && this.adding !== !!this.get("signer-address").value.trim()) this.renderApprovals(this.state);
+      };
+      this.get("signers-required").onchange = event => {
+        this.get("signers-apply").hidden = this.adding || Number(event.target.value) === this.state.signs_required;
+      };
+      this.get("signers-apply").onclick = () => this.changeThreshold();
+      this.get("signers-load").onclick = () => this.loadApproval();
+      this.get("signers-copy").onclick = () => this.copyText("signers-bundle",
+        "Approval copied. Send it to the next signer.", "Copy the selected approval and send it to the next signer.");
+      this.get("signers-clear").onclick = () => {
+        this.sidebar.signerApproval = null;
+        this.refresh();
+      };
+      this.get("signer-owner-sign").onclick = () => this.sign("owner", true);
+      this.get("signer-local-sign").onclick = () => this.sign("local", true);
+      this.get("signer-wallet-sign").onclick = () => this.sign("wallet", true);
+      this.get("signer-wallet-connect").onclick = () => this.connectWallet();
+      for (const method of ["local", "wallet"]) {
+        this.get("signer-" + method + "-copy").onclick = async () => {
+          const address = this.get("signer-" + method + "-address").textContent;
+          try {
+            await navigator.clipboard.writeText(address);
+            this.status("Signing address copied.");
+          } catch {
+            this.status("Select the signing address and copy it manually.", true);
+          }
+        };
+      }
+    }
+
     refresh() {
       return this.run(async () => {
         this.get("signers-content").hidden = true;
@@ -840,6 +892,10 @@ window.initScrollable = function (chrome) {
         this.render(state);
         this.status("");
       });
+    }
+
+    get native() {
+      return this.wrapper.xite_info?.content?.epix_publisher?.v === 2;
     }
 
     eligible(address) {
@@ -864,6 +920,17 @@ window.initScrollable = function (chrome) {
         if (!pending.signers.includes(signer)) changes.push(this.t("Remove") + " " + signer);
       }
       return changes.join("\n");
+    }
+
+    policy(state, manage) {
+      if (this.native) return "Co-signers can help meet the root signature threshold. Every root update still requires both owner keys.";
+      if (state.pending) return "";
+      if (state.legacy_evx) return "The owner must remove and re-add earlier delegates to allow EVX updates.";
+      if (state.signs_required > 1) return "Any combination of eligible addresses can sign the same update. Only the owner can change the list or threshold.";
+      if (manage) return "Delegates can publish updates, including EVX code. Only the owner can change this list.";
+      if (state.can_sign) return "";
+      if (state.identity) return "Share your signing address with the owner to request access.";
+      return "Select an identity in Overview or connect a wallet to get your signing address.";
     }
 
     renderApprovals(state) {
@@ -932,12 +999,8 @@ window.initScrollable = function (chrome) {
       }
       this.get("form-addsigner").hidden = !manage;
       const local = state.pending ? this.eligible(state.identity) : state.can_sign;
-      this.get("signers-policy").textContent = this.t(state.pending ? "" :
-        state.legacy_evx ? "The owner must remove and re-add earlier delegates to allow EVX updates." :
-        state.signs_required > 1 ? "Any combination of eligible addresses can sign the same update. Only the owner can change the list or threshold." :
-        manage ? "Delegates can publish updates, including EVX code. Only the owner can change this list." :
-        state.can_sign ? "" : state.identity ? "Share your signing address with the owner to request access." :
-        "Select an identity in Overview or connect a wallet to get your signing address.");
+      this.root.querySelector("h2").textContent = this.t(this.native ? "Root co-signers" : "Delegated addresses");
+      this.get("signers-policy").textContent = this.t(this.policy(state, manage));
       this.get("signer-local").hidden = state.can_manage || !!local || !state.identity;
       this.get("signer-local-address").textContent = state.identity || "";
       this.get("signer-local-sign").hidden = !local;
@@ -954,20 +1017,6 @@ window.initScrollable = function (chrome) {
       this.get("signer-wallet-connect").textContent = this.t(this.wallet ? "Change wallet" : "Connect wallet");
       this.get("signers-content").hidden = false;
       this.get("signers-publish").hidden = !!state.pending || this.lastSigned !== state.revision;
-    }
-
-    async confirm(address, message, caption) {
-      this.checkContext();
-      const escape = value => this.sidebar.escapeText(value);
-      let body = escape(this.t(message)) + "<br><br>" + escape(this.t("Xite")) +
-        "<code>" + escape(this.address) + "</code>" + escape(this.t("Signer")) + "<code>" + escape(address) + "</code>";
-      body = "<span class='signer-confirm'>" + body + "</span>";
-      const choice = await new Promise(resolve => this.wrapper.displayChoice("xite-signer", body, [
-        {value: "cancel", caption: this.t("Cancel"), safe: true},
-        {value: "confirm", caption: this.t(caption)}
-      ], resolve));
-      this.checkContext();
-      return choice === "confirm";
     }
 
     loadApproval() {
@@ -1001,7 +1050,8 @@ window.initScrollable = function (chrome) {
         const count = required + " " + this.t("of") + " " + (state.signers.length + 1);
         const message = this.t("Require") + " " + count + " " + this.t("signatures for Xite updates, including EVX code?") +
           " " + this.t("The owner counts as one signer and can change the threshold.") +
-          " " + this.t(required > 1 ? "The new rule takes effect once enough signers approve it." :
+          " " + this.t(this.native ? "Both owner keys are always required." :
+            required > 1 ? "The new rule takes effect once enough signers approve it." :
             "Each signer will be able to publish independently.");
         if (!await this.confirm(state.owner, message, "Set threshold")) return;
         await this.finish(await this.request("siteSignerChange", {action: "threshold", required, revision: state.revision}));
@@ -1021,19 +1071,28 @@ window.initScrollable = function (chrome) {
         const required = add ? Number(this.get("signers-required").value) || state.signs_required : state.signs_required;
         const raising = required > state.signs_required;
         const multiple = required > 1;
-        const message = raising ? this.t("Add this address and require") + " " + required + " " +
-          this.t("of") + " " + (state.signers.length + 2) + " " +
-          this.t("signatures for Xite updates, including EVX code? Both changes take effect together.") : multiple ? (add ?
-          "Add this address as a signer for Xite updates, including EVX code? The threshold stays the same." :
-          "Remove this address? The remaining signers must approve the change.") : add ?
-          "This address can independently sign and publish all updates, including EVX code. Only the owner can add or remove addresses. Publish this list without pending file edits?" :
-          "Remove signing access for this address and publish the list without pending file edits?";
+        const message = this.signerMessage(add, raising, required, state.signers.length);
         if (!await this.confirm(signer, message, multiple ? "Sign change" : add ? "Add and publish" : "Remove and publish")) return;
         const next = await this.request("siteSignerChange", {action, signer, revision: state.revision,
           ...(raising ? {required} : {})});
         if (add) this.get("signer-address").value = "";
         await this.finish(next);
       });
+    }
+
+    signerMessage(add, raising, required, signerCount) {
+      if (this.native) {
+        const operation = this.t(add ? "Add this root co-signer?" : "Remove this root co-signer?");
+        const count = raising ? " " + this.t("New threshold") + " " + required + " " + this.t("of") + " " + (signerCount + 2) + "." : "";
+        return operation + count + " " + this.t("Every root update still requires both owner keys.");
+      }
+      return raising ? this.t("Add this address and require") + " " + required + " " +
+          this.t("of") + " " + (signerCount + 2) + " " +
+          this.t("signatures for Xite updates, including EVX code? Both changes take effect together.") : required > 1 ? (add ?
+          "Add this address as a signer for Xite updates, including EVX code? The threshold stays the same." :
+          "Remove this address? The remaining signers must approve the change.") : add ?
+          "This address can independently sign and publish all updates, including EVX code. Only the owner can add or remove addresses. Publish this list without pending file edits?" :
+          "Remove signing access for this address and publish the list without pending file edits?";
     }
 
     // Only the trusted top frame may choose a provider or approve signing.
@@ -1156,20 +1215,167 @@ window.initScrollable = function (chrome) {
         await this.finish(next, publish);
       });
     }
+  }
 
-    async publish(revision) {
-      this.lastSigned = revision;
-      this.get("signers-publish").hidden = false;
-      this.get("signers-publish").textContent = this.t("Retry publishing");
-      this.status("Signed locally. Publishing to peers…");
-      // Reuse the signed root. Asking sitePublish to sign again would use a
-      // different credential and could include other edits.
-      const result = await this.request("sitePublish", {inner_path: "content.json", sign: false});
-      if (result !== "ok") throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
-      // "ok" acknowledges the queue. Keep a retry available in case the
-      // asynchronous notification reports that no peer accepted the root.
-      this.get("signers-publish").textContent = this.t("Publish again");
-      this.status("Signed locally. Check the publish notification for peer delivery.");
+  class DirectoryPublishing extends PublishingPanel {
+    constructor(sidebar, root) {
+      super(sidebar, root, "directory");
+      this.form = this.get("form-directory-grant");
+      this.form.onsubmit = event => {
+        event.preventDefault();
+        this.grant();
+      };
+      this.get("directory-copy").onclick = () => this.copyText("directory-key",
+        "Public key copied.", "Copy the selected public key and send it to the Xite owner.");
+    }
+
+    refresh() {
+      return this.run(async () => {
+        this.state = null;
+        this.get("directory-content").hidden = true;
+        this.retry.hidden = true;
+        this.get("directory-target").textContent = "";
+        this.root.hidden = false;
+        this.status("Checking directory access…");
+        const state = await this.request("siteDirectoryList", {});
+        this.checkContext();
+        this.root.hidden = !state.available;
+        if (state.available) this.render(state);
+        this.status("");
+      });
+    }
+
+    render(state) {
+      if (state.owner !== this.address || !state.revision || !Array.isArray(state.directories)) {
+        throw new Error(this.t("Could not verify the xite owner. Refresh and try again."));
+      }
+      this.state = state;
+      this.form.hidden = !state.can_manage;
+      this.get("directory-policy").textContent = state.manage_error || this.t(state.can_manage ?
+        "Let a publisher update one directory while you keep control of the Xite root." :
+        "You can publish updates to directories that list your key.");
+      this.get("directory-share").hidden = !state.public_key;
+      this.get("directory-key").value = state.public_key || "";
+      this.get("directory-fingerprint").textContent = state.fingerprint || "";
+      const list = this.get("directory-list");
+      list.replaceChildren();
+      for (const entry of state.directories) list.append(this.directoryRow(entry));
+      this.retry.hidden = this.lastSigned !== state.revision || this.lastKey !== state.fingerprint ||
+        this.lastManaged !== state.can_manage;
+      this.get("directory-target").textContent = this.retry.hidden ? "" : this.lastPath;
+      this.get("directory-content").hidden = false;
+    }
+
+    directoryRow({directory, delegates, can_sign}) {
+      const group = document.createElement("div"), path = document.createElement("code");
+      group.className = "directory-row";
+      path.dir = "ltr";
+      path.textContent = directory + "/";
+      group.append(path);
+      for (const {fingerprint, local} of delegates) {
+        const row = document.createElement("div"), key = document.createElement("code");
+        row.className = "directory-publisher";
+        key.dir = "ltr";
+        key.textContent = fingerprint;
+        const label = document.createElement("span");
+        label.textContent = this.t(local ? "Your key fingerprint" : "Key fingerprint");
+        row.append(label);
+        if (this.state.can_manage) {
+          const revoke = document.createElement("button");
+          revoke.className = "link-right directory-revoke";
+          revoke.type = "button";
+          revoke.textContent = this.t("Revoke");
+          revoke.setAttribute("aria-label", this.t("Revoke") + " " + fingerprint + " · " + directory + "/");
+          revoke.onclick = () => this.revoke(directory, fingerprint);
+          row.append(revoke);
+        }
+        row.append(key);
+        group.append(row);
+      }
+      if (!delegates.length) {
+        const empty = document.createElement("p");
+        empty.className = "sidebar-help";
+        empty.textContent = this.t("Only the owner can publish here.");
+        group.append(empty);
+      }
+      const actions = document.createElement("div");
+      actions.className = "sidebar-publish-actions";
+      if (can_sign) actions.append(this.signButton(directory, false));
+      if (this.state.can_manage) actions.append(this.signButton(directory, true));
+      group.append(actions);
+      return group;
+    }
+
+    signButton(directory, owner) {
+      const sign = document.createElement("button");
+      sign.className = owner ? "button directory-owner-sign" : "button directory-sign";
+      sign.type = "button";
+      sign.textContent = this.t(owner ? "Sign as owner" : "Sign and publish");
+      sign.setAttribute("aria-label", sign.textContent + " " + directory + "/");
+      sign.onclick = () => this.sign(directory, owner);
+      return sign;
+    }
+
+    grant() {
+      return this.run(async () => {
+        this.checkContext();
+        const directory = this.get("directory-path").value.trim().replace(/\/$/, "");
+        const public_key = this.get("directory-public-key").value.trim();
+        // Show exactly the relative path submitted for approval.
+        if (directory.split("/").some(part => part === "." || part === ".." || !/^[a-zA-Z0-9_.-]+$/.test(part))) {
+          throw new Error(this.t("Enter a relative directory path such as web or web/images."));
+        }
+        // An ML-DSA-65 public key encodes 1952 bytes. Reject unrelated
+        // credentials here before asking the wrapper to validate the key.
+        if (!/^[a-zA-Z0-9+/]{2603}=$/.test(public_key)) {
+          throw new Error(this.t("Paste a complete ML-DSA-65 public key."));
+        }
+        const fingerprint = await this.request("siteDirectoryFingerprint", {public_key});
+        if (!/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error(this.t("Invalid public key fingerprint."));
+        const message = "Allow this key to publish in this directory? HTML and JavaScript can run as this Xite. Verify the fingerprint with the publisher before granting access.";
+        if (!await this.confirm(fingerprint, message, "Grant and publish", directory)) return;
+        await this.change({action: "grant", directory, public_key});
+      });
+    }
+
+    revoke(directory, fingerprint) {
+      return this.run(async () => {
+        const message = "Revoke access to this directory? Peers apply the change after syncing the root. If this key signed the current version, you or another publisher must sign it again to keep it available.";
+        if (!await this.confirm(fingerprint, message, "Revoke and publish", directory)) return;
+        await this.change({action: "revoke", directory, fingerprint});
+      });
+    }
+
+    async change(params) {
+      const state = await this.request("siteDirectoryChange", {...params, revision: this.state.revision});
+      this.checkContext();
+      this.render(state);
+      if (params.action === "grant") this.form.reset();
+      this.initialPath = state.initial_path;
+      await this.publish(state.revision);
+    }
+
+    sign(directory, owner) {
+      return this.run(async () => {
+        const {revision, fingerprint} = this.state;
+        const message = owner ?
+          "Sign the local files in this directory with both owner keys and publish them? Review the files before signing." :
+          "Sign and publish all local files in this directory?";
+        if (!await this.confirm(owner ? null : fingerprint, message, "Sign and publish", directory)) return;
+        const params = {directory, revision};
+        if (owner) params.as_owner = true;
+        const result = await this.request("siteDirectorySign", params);
+        if (result !== "ok") throw new Error(this.t("Signing failed"));
+        await this.publish(revision, directory + "/content.json");
+      });
+    }
+
+    publish(revision, path = "content.json") {
+      this.lastKey = this.state.fingerprint;
+      this.lastManaged = this.state.can_manage;
+      if (path !== "content.json") this.initialPath = null;
+      this.get("directory-target").textContent = this.initialPath ? path + " · " + this.initialPath : path;
+      return super.publish(revision, path, this.initialPath);
     }
   }
 
@@ -1469,6 +1675,28 @@ window.initScrollable = function (chrome) {
       });
     };
 
+    Sidebar.prototype.refreshPublishingPanel = function(name, selector, Controller, enabled, force) {
+      const panel = this.tag[0].querySelector(selector);
+      if (!panel) return;
+      const info = this.wrapper.xite_info;
+      if (!enabled || !info) {
+        panel.hidden = true;
+        return;
+      }
+      let controller = this[name];
+      const created = !controller || controller.root !== panel || controller.address !== controller.currentAddress();
+      if (created) {
+        controller = new Controller(this, panel);
+        this[name] = controller;
+      }
+      const source = [controller.address, info.auth_address, info.privatekey, info.content?.modified].join("/");
+      if (created || force || source !== controller.source) {
+        panel.hidden = false;
+        controller.source = source;
+        controller.refresh();
+      }
+    };
+
     Sidebar.prototype.selectPropertiesTab = function(tab, rememberScroll) {
       if (["overview", "files", "manage"].indexOf(tab) < 0) tab = "overview";
       var scroll = this.tag.find(".content-wrapper");
@@ -1483,17 +1711,9 @@ window.initScrollable = function (chrome) {
         this.hidden = this.getAttribute("data-panel") !== tab;
       });
       if (tab === "manage") {
-        const panel = this.tag[0].querySelector("#xite-signers");
-        if (panel && this.wrapper.xite_info) {
-          const created = !this.signers || this.signers.root !== panel || this.signers.address !== this.signers.currentAddress();
-          if (created) this.signers = new XiteSigners(this, panel);
-          const info = this.wrapper.xite_info;
-          const source = [this.signers.address, info.auth_address, info.privatekey, info.content && info.content.modified].join("/");
-          if (created || rememberScroll || source !== this.signers.source) {
-            this.signers.source = source;
-            this.signers.refresh();
-          }
-        }
+        const native = this.wrapper.xite_info?.content?.epix_publisher?.v === 2;
+        this.refreshPublishingPanel("directories", "#directory-publishing", DirectoryPublishing, native && !window.ui_restrict, rememberScroll);
+        this.refreshPublishingPanel("signers", "#xite-signers", XiteSigners, !window.ui_restrict, rememberScroll);
       }
       if (rememberScroll) scroll.scrollTop(this.properties_scroll[tab] || 0);
       if (this.scrollable) this.scrollable();

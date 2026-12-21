@@ -960,6 +960,10 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EcdsaVerify),
         Arc::new(EcdsaSign),
         Arc::new(SiteSignMessage),
+        Arc::new(XiteSigner("siteDirectoryList")),
+        Arc::new(XiteSigner("siteDirectoryFingerprint")),
+        Arc::new(XiteSigner("siteDirectoryChange")),
+        Arc::new(XiteSigner("siteDirectorySign")),
         Arc::new(XiteSigner("siteSignerList")),
         Arc::new(XiteSigner("siteSignerReview")),
         Arc::new(XiteSigner("siteSignerChange")),
@@ -3155,8 +3159,8 @@ impl WsCommand for EcdsaSign {
     }
 }
 
-/// Root signing is a native wrapper action. No private key travels over
-/// the websocket and no caller-supplied path or xite is accepted.
+/// Publishing is a native wrapper action bound to the current Xite.
+/// Directory paths are validated against its signed root.
 struct XiteSigner(&'static str);
 #[async_trait]
 impl WsCommand for XiteSigner {
@@ -3165,6 +3169,9 @@ impl WsCommand for XiteSigner {
     }
 
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        if self.0.starts_with("siteDirectory") {
+            return s.state.directory_command(s.address()?, self.0, p).await;
+        }
         s.state
             .signer_command(s.address()?, self.0, p, &s.signer_prompt)
             .await

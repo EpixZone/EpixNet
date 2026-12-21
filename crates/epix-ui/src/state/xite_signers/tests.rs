@@ -832,3 +832,62 @@ async fn native_publisher_is_mandatory_when_a_delegate_approves_first() {
     assert!(epix_content::verify_signer(&updated, &f.owner));
     assert!(epix_content::verify_signer(&updated, &f.delegate));
 }
+
+#[tokio::test]
+async fn native_directory_grants_coexist_with_epix_wallet_root_approvals() {
+    let mut f = Fixture::new().await;
+    (f.owner, f.key) = f.state.create_xite().await.unwrap();
+    f.storage = XiteStorage::new(f.state.xite_dir(&f.owner).unwrap());
+    f.conn = WsSession::new_wrapper(f.state.clone(), Some(f.owner.clone()));
+    let keys = f.invoke("siteDirectoryList", json!({})).await.unwrap();
+    let grant = f
+        .invoke(
+            "siteDirectoryChange",
+            json!({"action":"grant","directory":"web",
+                "public_key":keys["public_key"],"revision":keys["revision"]}),
+        )
+        .await
+        .unwrap();
+    let before = f.root();
+    let list = f.add().await;
+    let partial = f.threshold(&list, 2).await.unwrap();
+    let required = f
+        .sign_wallet(&partial, &f.delegate, &f.developer_key)
+        .await
+        .unwrap();
+    assert_eq!(required["signs_required"], 2);
+    let active = f.invoke("siteDirectoryList", json!({})).await.unwrap();
+    assert_ne!(grant["revision"], active["revision"]);
+    assert_eq!(active["can_manage"], false);
+    assert_eq!(active["directories"][0]["can_sign"], true);
+    assert!(f
+        .invoke(
+            "siteDirectoryChange",
+            json!({"action":"revoke","directory":"web",
+                "fingerprint":keys["fingerprint"],"revision":active["revision"]}),
+        )
+        .await
+        .is_err());
+    f.storage.write("index.html", b"wallet co-approved").unwrap();
+    let wallet = f
+        .sign_wallet(&required, &f.delegate, &f.developer_key)
+        .await
+        .unwrap();
+    assert_eq!(wallet["pending"]["approved"], json!([f.delegate]));
+    assert_eq!(f.root()["files"], before["files"]);
+    f.sign_update(&wallet, &f.owner).await.unwrap();
+    let signed = f.root();
+    assert_eq!(signed["includes"], before["includes"]);
+    assert_ne!(signed["files"], before["files"]);
+    assert!(epix_content::verify_signer(&signed, &f.owner));
+    assert!(epix_content::verify_signer(&signed, &f.delegate));
+    let updated = f.invoke("siteDirectoryList", json!({})).await.unwrap();
+    f.storage.write("web/demo.html", b"directory edition").unwrap();
+    f.invoke(
+        "siteDirectorySign",
+        json!({"directory":"web","revision":updated["revision"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.root(), signed);
+}

@@ -6,6 +6,7 @@
 //! Native Xite roots also require the address-bound ML-DSA-65 signature.
 
 pub mod canonical;
+pub mod delegation;
 pub mod diff;
 pub mod merge;
 pub mod pool;

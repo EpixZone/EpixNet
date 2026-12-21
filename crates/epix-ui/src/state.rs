@@ -2,6 +2,7 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod child_promotion;
+mod directory_delegates;
 mod evx_ping;
 mod evx_connect;
 mod xite_export;
@@ -5024,6 +5025,22 @@ pub struct UserContentSigner {
     pub cert_sign: Option<String>,
 }
 
+// A delegate request is constructed only by the trusted local wrapper.
+// A page-supplied private key or identity can never select that signer.
+enum ChildApproval {
+    User(UserContentSigner),
+    Directory { expected_revision: String, as_owner: bool },
+}
+
+struct ChildSigningDraft<'a> {
+    path: &'a str,
+    modified: f64,
+    rules: &'a Value,
+    governing_parent: &'a str,
+    context: VerifiedAuthorityContext<'a>,
+    replacements: &'a std::collections::BTreeMap<String, Vec<u8>>,
+}
+
 struct SignedFileWrite {
     inner_path: String,
     bytes: Vec<u8>,
@@ -5074,6 +5091,20 @@ impl SignedFileWrite {
 }
 
 impl UserContentSigner {
+    fn cert_fields(&self) -> serde_json::Map<String, Value> {
+        let mut fields = serde_json::Map::new();
+        if let Some(id) = &self.cert_user_id {
+            fields.insert("cert_user_id".into(), json!(id));
+        }
+        if let Some(auth_type) = &self.cert_auth_type {
+            fields.insert("cert_auth_type".into(), json!(auth_type));
+        }
+        if let Some(sign) = &self.cert_sign {
+            fields.insert("cert_sign".into(), json!(sign));
+        }
+        fields
+    }
+
     /// The signer for a linked identity.
     pub fn for_identity(identity: &epix_user::Identity) -> Self {
         Self {
@@ -5357,6 +5388,9 @@ fn strip_delegated_signers(manifest: &mut Value) -> bool {
             let Some(rule) = rule.as_object_mut() else {
                 continue;
             };
+            // A clone has a new owner. Preserve owner protection, but
+            // never authorize developers from the source Xite.
+            changed |= rule.remove(epix_content::delegation::POLICY).is_some();
             let delegates = rule
                 .get("signers")
                 .is_some_and(|signers| signers.as_array().is_none_or(|list| !list.is_empty()));
@@ -27962,10 +27996,12 @@ impl AppState {
         let addr = Address::parse(canonical).map_err(|error| error.to_string())?;
         let mut view = Xite::new(addr, storage);
         view.content = match view.storage.read("content.json") {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|error| format!("could not parse content.json before signing: {error}"))?,
-            ),
+            Ok(bytes) => {
+                let draft = serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|error| format!("could not parse content.json before signing: {error}"))?;
+                directory_delegates::check_unchanged(managed_content.as_ref(), &draft)?;
+                Some(draft)
+            }
             Err(epix_core::Error::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound => managed_content,
             Err(error) => {
@@ -30266,7 +30302,7 @@ impl AppState {
         origin: Option<u64>,
         identity_xite: &str,
     ) -> Result<(), String> {
-        let signer = privatekey.map(UserContentSigner::raw_key);
+        let signer = privatekey.map(UserContentSigner::raw_key).map(ChildApproval::User);
         self.sign_user_content_with(address, content_inner_path, signer, origin, identity_xite)
             .await
     }
@@ -30281,8 +30317,26 @@ impl AppState {
         signer: UserContentSigner,
         origin: Option<u64>,
     ) -> Result<(), String> {
-        self.sign_user_content_with(address, content_inner_path, Some(signer), origin, address)
-            .await
+        self.sign_user_content_with(
+            address, content_inner_path, Some(ChildApproval::User(signer)), origin, address,
+        )
+        .await
+    }
+
+    /// Sign local files only for the root revision reviewed in the directory UI.
+    pub(crate) async fn sign_directory_delegate(
+        &self,
+        address: &str,
+        path: &str,
+        expected_revision: &str,
+        as_owner: bool,
+    ) -> Result<(), String> {
+        epix_content::delegation::validate_path(path)?;
+        let approval = ChildApproval::Directory {
+            expected_revision: expected_revision.to_owned(),
+            as_owner,
+        };
+        self.sign_user_content_with(address, path, Some(approval), None, address).await
     }
 
     /// Stage and sign a single file in a linked identity's own directory.
@@ -30317,7 +30371,7 @@ impl AppState {
             state.sign_user_content_owned(
                 &address,
                 &format!("{directory}/content.json"),
-                Some(signer),
+                Some(ChildApproval::User(signer)),
                 None,
                 Some(replacement),
                 &address,
@@ -30387,7 +30441,7 @@ impl AppState {
                 .sign_user_content_owned(
                     &address,
                     &governing,
-                    privatekey.map(UserContentSigner::raw_key),
+                    privatekey.map(UserContentSigner::raw_key).map(ChildApproval::User),
                     origin,
                     Some(replacement),
                     &identity_xite,
@@ -30402,7 +30456,7 @@ impl AppState {
         &self,
         address: &str,
         content_inner_path: &str,
-        signer: Option<UserContentSigner>,
+        signer: Option<ChildApproval>,
         origin: Option<u64>,
         identity_xite: &str,
     ) -> Result<(), String> {
@@ -30446,11 +30500,73 @@ impl AppState {
         hint
     }
 
+    /// Called under the manifest and tree locks after the active parent chain
+    /// has been checked against the stored one. A revoked child's old proof
+    /// is never an authority for its replacement.
+    async fn prepare_child_signature(
+        &self,
+        approval: ChildApproval,
+        xite: &Xite,
+        draft: ChildSigningDraft<'_>,
+    ) -> Result<epix_xite::xite::PreparedChildSign, String> {
+        let ChildSigningDraft { path, modified, rules, governing_parent, context, replacements } = draft;
+        let canonical = context.canonical;
+        let root = context.contents.get("content.json").ok_or("missing verified root")?;
+        let user = match approval {
+            ChildApproval::User(user) => user,
+            ChildApproval::Directory { expected_revision, as_owner } => {
+                if governing_parent != "content.json"
+                    || !epix_crypt::is_pq_xite(canonical)
+                    || !epix_content::publisher::requires_owner(root, path)
+                    || rules.get(epix_content::delegation::POLICY).is_none()
+                    || !replacements.is_empty()
+                {
+                    return Err("Directory signing requires a direct grant on a native Xite".into());
+                }
+                if directory_delegates::revision(root) != expected_revision {
+                    return Err("Xite root changed. Refresh the directory grants and try again.".into());
+                }
+                if !as_owner {
+                    let seed = self.directory_delegate_seed(canonical).await;
+                    return xite.prepare_directory_sign(path, &seed, modified, &context)
+                        .map_err(|error| error.to_string());
+                }
+                Xite::require_single_signer(root)?;
+                let key = self.xite_privatekey(canonical).await.ok_or("Missing Xite owner key")?;
+                UserContentSigner::raw_key(key)
+            }
+        };
+        let mut extend = user.cert_fields();
+        // Auto-declare merge files only for identity and owner signatures.
+        if let Some(fm) = Self::merge_files_extend(path, &xite.storage, rules) {
+            extend.insert("files_merged".into(), fm);
+        }
+        let key = zeroize::Zeroizing::new(user.auth_privatekey);
+        let publisher_seed = if epix_content::publisher::requires_owner(root, path) {
+            let account = epix_crypt::privatekey_to_address(&key)?;
+            Some(self.publisher_seed(canonical, &account).await)
+        } else {
+            None
+        };
+        xite.prepare_child_sign_with_staged_files(
+            path,
+            epix_xite::xite::ChildSigner {
+                private_key: &key,
+                publisher_seed: publisher_seed.as_deref(),
+            },
+            modified,
+            &extend,
+            &context,
+            replacements,
+        )
+        .map_err(|error| error.to_string())
+    }
+
     async fn sign_user_content_owned(
         &self,
         address: &str,
         content_inner_path: &str,
-        signer: Option<UserContentSigner>,
+        signer: Option<ChildApproval>,
         origin: Option<u64>,
         replacement: Option<SignedFileWrite>,
         identity_xite: &str,
@@ -30474,32 +30590,21 @@ impl AppState {
                 let identity = user
                     .identity_for(identity_xite)
                     .ok_or_else(|| epix_user::XID_REQUIRED.to_string())?;
-                UserContentSigner::for_identity(identity)
+                ChildApproval::User(UserContentSigner::for_identity(identity))
             }
         };
-        let cert_hint =
-            Self::child_cert_hint(content_inner_path, &storage, signer.cert_user_id.as_deref());
+        let cert_hint = match &signer {
+            ChildApproval::User(user) => Some(Self::child_cert_hint(
+                content_inner_path, &storage, user.cert_user_id.as_deref(),
+            )),
+            ChildApproval::Directory { .. } => None,
+        };
         let authority = self
-            .verified_child_authority(address, content_inner_path, Some(&cert_hint))
+            .verified_child_authority(address, content_inner_path, cert_hint.as_ref())
             .await?;
         if authority.canonical != canonical || authority.storage.root() != storage.root() {
             return Err("child signing authority belongs to another xite".into());
         }
-
-        // The cert fields to extend the content.json with, and the signing key.
-        let (mut extend, key) = {
-            let mut extend = serde_json::Map::new();
-            if let Some(id) = &signer.cert_user_id {
-                extend.insert("cert_user_id".into(), json!(id));
-            }
-            if let Some(auth_type) = &signer.cert_auth_type {
-                extend.insert("cert_auth_type".into(), json!(auth_type));
-            }
-            if let Some(sign) = &signer.cert_sign {
-                extend.insert("cert_sign".into(), json!(sign));
-            }
-            (extend, signer.auth_privatekey.clone())
-        };
 
         let manifest = self
             .acquire_manifest_mutex(&canonical, content_inner_path)
@@ -30540,19 +30645,8 @@ impl AppState {
         )
         .ok_or_else(|| format!("no verified rules govern {content_inner_path}"))?;
 
-        let prev = storage
-            .read(content_inner_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|c| c.get("modified").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
+        let prev = current_content.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
         let modified = (now_secs() as f64).max(prev + 1.0);
-
-        // Auto-declare merge files (posts.json etc.): the client just writes
-        // records; the declaration is derived from the owner's merge_files rule.
-        if let Some(fm) = Self::merge_files_extend(content_inner_path, &storage, &rules) {
-            extend.insert("files_merged".into(), fm);
-        }
 
         let addr = Address::parse(canonical.clone()).map_err(|e| e.to_string())?;
         let xite = Xite::new(addr, storage.clone());
@@ -30563,27 +30657,16 @@ impl AppState {
             storage: Some(&storage),
             staged: None,
         };
-        let publisher_seed = if live_contents.get("content.json").is_some_and(|root| {
-            epix_content::publisher::requires_owner(root, content_inner_path)
-        }) {
-            let account = epix_crypt::privatekey_to_address(&key)?;
-            Some(self.publisher_seed(&canonical, &account).await)
-        } else {
-            None
+        let draft = ChildSigningDraft {
+            path: content_inner_path,
+            modified,
+            rules: &rules,
+            governing_parent: &authority.governing_parent,
+            context,
+            replacements: &replacements,
         };
-        let prepared = xite
-            .prepare_child_sign_with_staged_files(
-                content_inner_path,
-                epix_xite::xite::ChildSigner {
-                    private_key: &key,
-                    publisher_seed: publisher_seed.as_deref(),
-                },
-                modified,
-                &extend,
-                &context,
-                &replacements,
-            )
-            .map_err(|e| e.to_string())?;
+        let directory_sign = matches!(&signer, ChildApproval::Directory { .. });
+        let prepared = self.prepare_child_signature(signer, &xite, draft).await?;
         let signed = prepared.content().clone();
         let signed_bytes = prepared.bytes().to_vec();
         let files = Self::signed_child_required_files(content_inner_path, &signed)?;
@@ -30622,15 +30705,23 @@ impl AppState {
             }
         }
         drop(tree);
-        let mut payload = UpdatePayload::default();
-        self.commit_child_candidate(
+        // A fresh root could still authorize the same key. Bind this UI
+        // confirmation to the original root across the lock handoff too.
+        let check = || {
+            if directory_sign {
+                self.verify_child_authority_locked(&authority, content_inner_path)?;
+            }
+            Ok(())
+        };
+        self.commit_child_candidate_owned(
             address,
             &xite,
             content_inner_path,
             &signed_bytes,
             &files,
             &transaction,
-            &mut payload,
+            &mut UpdatePayload::default(),
+            Some(&check),
         )
         .await?;
         let store_result = self.verify_current_store_xite_activated(address, &canonical, &storage)
@@ -31019,6 +31110,8 @@ impl AppState {
                         .stage_content(&body)
                         .map_err(|e| format!("Collect all required signatures before publishing. {e}"))?;
                 }
+            } else if let Some(root) = &xite.content {
+                directory_delegates::verify_publication(root, inner_path, &body)?;
             }
             body
         };
