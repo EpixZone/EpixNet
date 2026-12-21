@@ -960,6 +960,10 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(EcdsaVerify),
         Arc::new(EcdsaSign),
         Arc::new(SiteSignMessage),
+        Arc::new(XiteSigner("siteDirectoryList")),
+        Arc::new(XiteSigner("siteDirectoryFingerprint")),
+        Arc::new(XiteSigner("siteDirectoryChange")),
+        Arc::new(XiteSigner("siteDirectorySign")),
         Arc::new(XiteSigner("siteSignerList")),
         Arc::new(XiteSigner("siteSignerReview")),
         Arc::new(XiteSigner("siteSignerChange")),
@@ -3155,8 +3159,8 @@ impl WsCommand for EcdsaSign {
     }
 }
 
-/// Root signing is a native wrapper action. No private key travels over
-/// the websocket and no caller-supplied path or xite is accepted.
+/// Publishing is a native wrapper action bound to the current Xite.
+/// Directory paths are validated against its signed root.
 struct XiteSigner(&'static str);
 #[async_trait]
 impl WsCommand for XiteSigner {
@@ -3165,6 +3169,9 @@ impl WsCommand for XiteSigner {
     }
 
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        if self.0.starts_with("siteDirectory") {
+            return s.state.directory_command(s.address()?, self.0, p).await;
+        }
         s.state
             .signer_command(s.address()?, self.0, p, &s.signer_prompt)
             .await
@@ -3177,8 +3184,8 @@ fn is_xite_signer_list(message: &str) -> bool {
     })
 }
 
-/// `siteSignMessage(message)` - sign an arbitrary message with the BOUND
-/// XITE's own private key, proving control of the xite address itself.
+/// `siteSignMessage(message)` proves control of the bound legacy Xite.
+/// Native Xites require both keys and use `siteSignHybridMessage`.
 ///
 /// This is how a xite owner answers an ownership challenge (a directory
 /// listing claim, say) without their key ever being typed, pasted, or passed
@@ -3208,10 +3215,13 @@ impl WsCommand for SiteSignMessage {
         {
             return Err("Use the wrapper to authorize xite signers".into());
         }
-        let address = s.address()?.to_string();
+        let address = s.address()?;
+        if epix_crypt::is_pq_xite(address) {
+            return Err("Use siteSignHybridMessage to prove ownership of this Xite".into());
+        }
         let key = s
             .state
-            .xite_privatekey(&address)
+            .xite_privatekey(address)
             .await
             .ok_or("No stored private key for this xite on this node")?;
         Ok(Value::from(epix_crypt::sign(message, &key)?))
@@ -6049,6 +6059,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(most.as_array().unwrap().len(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn native_xite_requires_a_hybrid_ownership_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let (address, _) = state.create_xite().await.unwrap();
+        let session = WsSession::new_trusted(state, Some(address));
+        let err = SiteSignMessage.handle(&session, &json!(["challenge"])).await.unwrap_err();
+        assert!(err.contains("siteSignHybridMessage"), "{err}");
     }
 
     #[tokio::test]

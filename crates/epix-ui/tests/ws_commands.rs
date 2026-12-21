@@ -30,6 +30,8 @@ async fn new_xite_contains_editable_metadata_defaults() {
     let bytes = std::fs::read(root.path().join("data").join(&address).join("content.json")).unwrap();
     let content: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(content["title"], "My new xite");
+    assert!(epix_crypt::is_pq_xite(&address));
+    assert_eq!(content["epix_publisher"]["v"], 2);
     assert_empty_authoring_fields(&content);
     assert!(epix_content::verify_signer(&content, &address));
 }
@@ -322,6 +324,8 @@ async fn xite_clone_copies_template_not_live_data() {
     assert_eq!(content["address"], new_address);
     assert_eq!(content["cloned_from"], address);
     assert_eq!(content["title"], "My Template Blog");
+    assert!(epix_crypt::is_pq_xite(&new_address));
+    assert_eq!(content["epix_publisher"]["v"], 2);
     assert!(content["signs"][&new_address].is_string(), "signed by the clone's key");
     assert!(epix_content::verify_signer(&content, &new_address), "signature verifies");
 

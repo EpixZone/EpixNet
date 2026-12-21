@@ -263,6 +263,27 @@ async fn canonical_address_alias_and_name_share_one_content_origin() {
 }
 
 #[tokio::test]
+async fn native_xite_uses_one_dns_label_and_isolated_content_origin() {
+    let fixture = Fixture::new().await;
+    let (address, _) = fixture.state.create_xite().await.unwrap();
+    assert!(epix_crypt::is_pq_xite(&address));
+    let host = format!("{address}.localhost:{PORT}");
+    assert_eq!(host.split('.').next().unwrap().len(), 63);
+    for reference in [address.clone(), format!("{address}.epix")] {
+        let wrapper = fixture.wrapper(NODE, &format!("/{reference}/")).await;
+        assert_eq!(wrapper_value(&wrapper, "address"), address);
+        assert!(wrapper_value(&wrapper, "iframe_src").starts_with(&format!("//{host}/index.html?")));
+    }
+    let raw = fixture.request(&host, "/index.html", IFRAME).await;
+    assert_eq!(raw.status(), StatusCode::OK);
+    assert!(text(raw).await.contains(&address));
+    for invalid in [format!("epix-{host}"), format!("{}.localhost:{PORT}", fixture.a)] {
+        let raw = fixture.request(&invalid, "/index.html", IFRAME).await;
+        assert_eq!(raw.status(), StatusCode::FORBIDDEN, "{invalid}");
+    }
+}
+
+#[tokio::test]
 async fn content_origin_preserves_the_local_node_port() {
     let fixture = Fixture::new().await;
     fixture.state.set_ui_port(31234).await;

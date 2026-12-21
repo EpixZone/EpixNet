@@ -1,9 +1,11 @@
-// An EPIX xite address encodes a 20-byte payload with a classic Bech32 checksum.
+// Legacy Xites use 20-byte Bech32. Native hybrid Xites use 32-byte Bech32m.
 function isEpixXiteAddress(text) {
-  // Four HRP characters, a separator, 32 data words and six checksum words.
-  if (typeof text !== "string" || text.length !== 43 || /[^A-Za-z0-9]/.test(text)) return false;
+  if (typeof text !== "string" || ![43, 63].includes(text.length) || /[^A-Za-z0-9]/.test(text)) return false;
+  const native = text.length === 63;
   const address = text.toLowerCase();
-  if (!address.startsWith("epix1") || (text !== address && text !== text.toUpperCase())) return false;
+  if (!address.startsWith("epix1") || (text !== address && (native || text !== text.toUpperCase()))) return false;
+  // The 52nd data word holds one payload bit followed by four zero bits.
+  if (native && !"qs".includes(address.at(-7))) return false;
 
   const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
   const generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
@@ -26,5 +28,5 @@ function isEpixXiteAddress(text) {
     if (word < 0) return false;
     addWord(word);
   }
-  return checksum === 1;
+  return checksum === (native ? 0x2bc830a3 : 1);
 }

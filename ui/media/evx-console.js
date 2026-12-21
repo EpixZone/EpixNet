@@ -317,7 +317,7 @@
     }
     function xiteLink(xite) {
       // Only canonical served addresses become links. Display other values as plain text.
-      if (typeof xite !== "string" || !/^epix1[a-z0-9]{38}$/.test(xite)) return String(xite || "");
+      if (typeof xite !== "string" || !/^epix1(?:[a-z0-9]{38}|[a-z0-9]{58})$/.test(xite)) return String(xite || "");
       const path = "/" + encodeURIComponent(xite) + "/#EpixNet:Console:EVX";
       const here = window.location.href;
       const canonical = wrapper.canonicalXiteLink(path, here, here, "_top");

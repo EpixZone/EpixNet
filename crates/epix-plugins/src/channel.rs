@@ -91,7 +91,7 @@ fn lab_xite_from(var: &str, default: &str, value: Option<&str>) -> Result<String
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(default.to_string());
     };
-    if !epix_crypt::is_valid_address(value) {
+    if !epix_crypt::is_xite_address(value) {
         return Err(format!("{var} is not a xite address: {value:?}"));
     }
     Ok(value.to_ascii_lowercase())

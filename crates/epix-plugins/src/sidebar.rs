@@ -280,6 +280,50 @@ fn render_optional_progress(progress: &Value, language: &str) -> String {
     )
 }
 
+/// Only the trusted wrapper can populate the directory list and local public key.
+fn directory_panel(language: &str) -> String {
+    let t = |label: &str| esc(i18n::translate(language, label));
+    format!(
+        "<li class='sidebar-section xite-signers noupdate' id='directory-publishing' hidden>\
+          <div class='sidebar-section-heading'><h2>{title}</h2>\
+           <button type='button' class='link-right' id='directory-refresh'>{refresh}</button></div>\
+          <div id='directory-content' hidden>\
+           <p class='sidebar-help' id='directory-policy'></p>\
+           <div id='directory-list'></div>\
+           <form id='form-directory-grant' hidden>\
+            <label for='directory-path'>{path}</label>\
+            <input class='text' id='directory-path' dir='ltr' placeholder='web' autocomplete='off' autocapitalize='off' spellcheck='false' required/>\
+            <label for='directory-public-key'>{delegate}</label>\
+            <textarea class='text' id='directory-public-key' rows='2' dir='ltr' placeholder='{paste}' autocomplete='off' autocapitalize='off' spellcheck='false' required></textarea>\
+            <button class='button' type='submit' id='directory-grant'>{grant}</button>\
+           </form>\
+           <details id='directory-share'>\
+            <summary>{key}</summary>\
+            <p class='sidebar-help'>{share}</p>\
+            <textarea class='text' id='directory-key' rows='2' readonly aria-label='{key}' dir='ltr' spellcheck='false'></textarea>\
+            <div class='sidebar-section-heading'><span>{fingerprint}</span>\
+             <button type='button' class='link-right' id='directory-copy'>{copy}</button></div>\
+            <code id='directory-fingerprint' dir='ltr'></code>\
+           </details>\
+          </div>\
+          <p class='sidebar-help' id='directory-status' role='status'></p>\
+          <code id='directory-target' dir='ltr'></code>\
+          <button class='button' type='button' id='directory-publish' hidden>{retry}</button>\
+         </li>",
+        title = t("Directory publishing"),
+        refresh = t("Refresh"),
+        path = t("Directory relative to the Xite root"),
+        delegate = t("Publisher’s ML-DSA-65 public key"),
+        paste = t("Paste the public key"),
+        grant = t("Grant access"),
+        key = t("My ML-DSA-65 public key"),
+        share = t("Share this public key with the owner to request publishing access. This key is specific to this Xite."),
+        fingerprint = t("Key fingerprint"),
+        copy = t("Copy public key"),
+        retry = t("Retry publishing"),
+    )
+}
+
 /// The wrapper fills this panel from the verified root, independently of
 /// the local "This is my xite" display preference.
 fn signer_panel(language: &str) -> String {
@@ -678,7 +722,10 @@ fn render_sidebar(
            {contents_list}\
            <div class='hybrid-signing' hidden>\
             <label><input type='checkbox' role='switch' id='checkbox-hybrid' aria-describedby='sidebar-hybrid-hint'/>\
-             {hybrid_label} <span class='hybrid-lock' hidden>{locked}</span></label>\
+             {hybrid_label}</label>\
+            <div class='hybrid-status' role='status' hidden>\
+             {hybrid_label}<span class='hybrid-mode'></span>\
+            </div>\
             <p class='hybrid-hint' id='sidebar-hybrid-hint'></p>\
            </div>\
            <div class='flex sidebar-publish-actions'>\
@@ -691,10 +738,10 @@ fn render_sidebar(
         xid = esc(xid_name),
         contents_list = signable_contents(includes, language),
         hybrid_label = esc(i18n::translate(language, "Hybrid signing")),
-        locked = esc(i18n::translate(language, "Locked")),
         saved_key = details::saved_key(info, language),
     ));
 
+    b.push_str(&directory_panel(language));
     b.push_str(&signer_panel(language));
 
     b.push_str(&format!(
@@ -833,6 +880,11 @@ mod tests {
         }
         assert!(files.contains("aria-labelledby='sidebar-tab-files' hidden>"));
         assert!(manage.contains("aria-labelledby='sidebar-tab-manage' hidden>"));
+        let directories = directory_panel("en");
+        assert!(manage.contains(&directories));
+        assert!(directories.contains("id='directory-publishing' hidden"));
+        assert!(directories.contains("id='form-directory-grant' hidden"));
+        assert!(directories.contains("id='directory-key' rows='2' readonly"));
         let signers = signer_panel("en");
         assert!(manage.contains(&signers));
         assert!(signers.contains("Delegated addresses"));

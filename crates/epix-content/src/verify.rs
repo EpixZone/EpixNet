@@ -202,10 +202,27 @@ fn signers_resolved_by(
         .collect();
     signers.extend(resolved);
     let xite = ctx.xite_address().to_string();
+    if let Some(account) = child_owner_account(inner_path, ctx).filter(|a| !signers.contains(a)) {
+        signers.push(account);
+    }
     if !signers.contains(&xite) {
         signers.push(xite);
     }
     signers
+}
+
+/// Existing include and user rules refer to signing accounts. A native
+/// owner's classical account is eligible only through the authenticated root.
+fn child_owner_account(inner_path: &str, ctx: &dyn VerifyContext) -> Option<String> {
+    let xite = ctx.xite_address();
+    if inner_path == "content.json" || !epix_crypt::is_pq_xite(xite) {
+        return None;
+    }
+    let root = ctx.loaded_content("content.json")?;
+    if root["address"] != xite || crate::publisher::requires_owner(&root, inner_path) {
+        return None;
+    }
+    crate::publisher::classical_owner(&root).ok()
 }
 
 /// Count approvals over a single canonical payload. A repeated signer maps to
@@ -919,7 +936,7 @@ fn verify_content_rules(
 /// Epix hashes are the first 32 bytes of SHA-512, encoded as 64 hex
 /// characters. BLAKE3 object IDs use the same encoded length. File consumers
 /// use signed `i64` sizes, so values outside that range are not valid metadata.
-fn verify_file_metadata(content: &Value) -> Result<(), VerifyError> {
+pub(crate) fn verify_file_metadata(content: &Value) -> Result<(), VerifyError> {
     for node in ["files", "files_optional"] {
         let Some(value) = content.get(node) else { continue };
         let Some(files) = value.as_object() else {
@@ -962,7 +979,7 @@ fn is_hash_hex(value: &Value) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-fn is_lower_hash_hex(value: &Value) -> bool {
+pub(crate) fn is_lower_hash_hex(value: &Value) -> bool {
     value.as_str().is_some_and(|hash| {
         hash.len() == 64
             && hash
@@ -989,6 +1006,7 @@ pub fn verify_content_file(
     // child's own `modified`.
     let signers = if inner_path == "content.json" {
         let owner = ctx.xite_address();
+        crate::publisher::check_root(owner, content).map_err(VerifyError)?;
         if let Some(previous) = ctx.loaded_content(inner_path) {
             crate::signers::check_transition(owner, &previous, content).map_err(VerifyError)?;
         }
@@ -1034,9 +1052,13 @@ pub fn verify_content_file(
         return err("This file is archived!");
     }
 
-    let valid = count_signatures(content, ctx.xite_address(), &signers, required);
-    if valid < required {
-        return err(format!("Valid signs: {valid}/{required}"));
+    if let Some((id, proof)) = crate::delegation::proof(content) {
+        crate::delegation::verify(inner_path, content, ctx, id, proof).map_err(VerifyError)?;
+    } else {
+        let valid = count_signatures(content, ctx.xite_address(), &signers, required);
+        if valid < required {
+            return err(format!("Valid signs: {valid}/{required}"));
+        }
     }
 
     verify_content_rules(inner_path, content, raw_len, ctx)
@@ -1107,6 +1129,12 @@ fn sum_file_sizes(content: &Value, node: &str) -> Result<i64, VerifyError> {
     Ok(total)
 }
 
+/// A child manifest must live below its own directory. A path alias such
+/// as `./content.json` cannot select child rules for the root.
+pub fn is_child_manifest_path(path: &str) -> bool {
+    path.ends_with("/content.json") && is_valid_relative_path(path)
+}
+
 /// EpixNet's `isValidRelativePath`: no `..` traversal, no leading slash, no
 /// control/quote characters, not absolute, and no Windows-reserved device names
 /// (a xite carrying `CON/x.txt` would be undownloadable on Windows peers).
@@ -1160,7 +1188,7 @@ pub fn is_valid_relative_path(path: &str) -> bool {
 /// Unicode way, as a case-insensitive data folder compares names (`ı`
 /// upper-cases to `I`). Plain ASCII parts, nearly all of them, are borrowed:
 /// this runs for every file a manifest lists.
-fn folded_component(component: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn folded_component(component: &str) -> std::borrow::Cow<'_, str> {
     if component.is_ascii() {
         return std::borrow::Cow::Borrowed(
             component
@@ -1474,6 +1502,7 @@ fn regex_prefix_match(pattern: &str, text: &str) -> bool {
 /// `signers` list is present.
 pub fn is_single_owner_signed(content: &Value, xite_address: &str) -> bool {
     crate::signers::required(content) == Ok(1)
+        && crate::publisher::check_root(xite_address, content).is_ok()
         && (content.get(crate::publisher::POLICY).is_none() || content["inner_path"] == "content.json")
         && content.get("signers").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
         && (content.get(crate::signers::POLICY).is_none()

@@ -152,7 +152,7 @@ internal fun restoreNodeUrl(url: String, previousBase: String, currentBase: Stri
     if (!uri.scheme.equals("http", ignoreCase = true) || uri.rawUserInfo != null ||
         uri.port != URI(previousBase).port) return url
     val host = uri.host ?: return url
-    if (host != "127.0.0.1" && !Regex("epix-epix1[a-z0-9]+\\.localhost").matches(host)) return url
+    if (host != "127.0.0.1" && isolatedXite(host) == null) return url
     val suffix = uri.rawPath.orEmpty() + (uri.rawQuery?.let { "?$it" } ?: "") +
         (uri.rawFragment?.let { "#$it" } ?: "")
     return "http://$host:${URI(currentBase).port}$suffix"

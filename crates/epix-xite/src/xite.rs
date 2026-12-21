@@ -578,10 +578,13 @@ impl Xite {
     /// its files can be opened and then signed. Never call this on bytes
     /// received from a peer. A threshold or hybrid root always needs all
     /// approvals, even when opening a local working tree after a restart.
+    /// For native addresses the storage context itself selects this rule,
+    /// even if the on-disk copy no longer declares a publisher.
     pub fn load_content_local(&mut self) -> bool {
         let Ok(bytes) = self.storage.read("content.json") else { return false };
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { return false };
-        if epix_content::signers::required(&json) != Ok(1)
+        if epix_crypt::is_pq_xite(self.address.as_str())
+            || epix_content::signers::required(&json) != Ok(1)
             || json.get(epix_content::publisher::POLICY).is_some()
             || json.get(epix_content::record::hybrid::KEYS).is_some()
             || self.content.as_ref().is_some_and(|old| old.get(epix_content::publisher::POLICY).is_some())
@@ -790,6 +793,11 @@ impl Xite {
         bytes: &[u8],
         context: &dyn VerifyContext,
     ) -> Result<PreparedArchiveUpdate> {
+        if context.xite_address() != self.address.as_str()
+            || !epix_content::verify::is_child_manifest_path(inner_path)
+        {
+            return Err(Error::Protocol("Expected a child manifest of this Xite".into()));
+        }
         self.storage.path(inner_path)?;
         let content: Value = serde_json::from_slice(bytes)?;
         epix_content::verify_content_file(inner_path, &content, bytes.len() as i64, context)
@@ -1699,12 +1707,20 @@ impl Xite {
             .storage
             .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?;
         // Directories governed by their own content.json own their subtrees.
-        let nested_dirs: Vec<String> = listing
+        let mut nested_dirs: Vec<String> = listing
             .iter()
             .filter_map(|f| f.strip_prefix(prefix.as_str()))
             .filter(|rel| rel.ends_with("/content.json"))
             .map(|rel| rel[..rel.len() - "content.json".len()].to_string())
             .collect();
+        // A root grant reserves its directory even before the first child
+        // arrives. Never absorb its files into the root or its EDX bundles.
+        if dir.is_empty() {
+            let includes = self.content.as_ref().and_then(|root| root["includes"].as_object());
+            nested_dirs.extend(includes.into_iter().flatten()
+                .filter(|(_, rules)| rules.get(epix_content::delegation::POLICY).is_some())
+                .filter_map(|(path, _)| path.strip_suffix("content.json").map(str::to_owned)));
+        }
         let mut files = serde_json::Map::new();
         let mut files_optional = serde_json::Map::new();
         let mut hashed_bytes = std::collections::BTreeMap::new();
@@ -1799,8 +1815,8 @@ impl Xite {
     /// their own signed units), set `modified` (must exceed the previous value),
     /// stamp the address, sign, and write.
     ///
-    /// The key must own the xite (its address must equal the xite address),
-    /// otherwise the resulting signature wouldn't verify.
+    /// For a classical root the key must own the Xite. Native addresses and
+    /// enrolled publishers use [`Self::sign_hybrid_opts`] with both keys.
     pub fn sign(&mut self, privatekey: &str, modified: f64) -> Result<()> {
         self.sign_opts(privatekey, modified, SignOpts::default())
     }
@@ -1893,7 +1909,12 @@ impl Xite {
         // and there is nothing actionable in the detail: the key is unusable.
         let signer = epix_crypt::privatekey_to_address(privatekey)
             .map_err(|_| Error::Crypt("that is not a valid private key".into()))?;
-        if signer != self.address.as_str() {
+        if epix_crypt::is_pq_xite(self.address.as_str()) {
+            // publisher::sign verifies the full pair against the address.
+            if seed.is_none() {
+                return Err(Error::Crypt("Native Xite roots require both publisher keys".into()));
+            }
+        } else if signer != self.address.as_str() {
             return Err(Error::Crypt(format!(
                 "private key address {signer} does not own xite {}",
                 self.address.as_str()
@@ -2102,6 +2123,18 @@ impl Xite {
             content.as_object_mut().and_then(|o| o.remove("files_optional"));
         }
         Ok(())
+    }
+
+    /// Repack the remaining root files after moving signed declarations to
+    /// a child manifest. Never hash unrelated local edits into the new root.
+    pub fn repack_root_files(&self, content: &mut Value) -> Result<()> {
+        let inputs = self.edx_bundle_inputs(content, Default::default())?;
+        for (path, bytes) in &inputs {
+            if content["files"][path]["sha512"] != XiteStorage::hash_bytes(bytes) {
+                return Err(Error::Crypt(format!("Review pending changes to {path} before moving this directory")));
+            }
+        }
+        self.stamp_edx_manifest(content, inputs)
     }
 
     /// EDX (docs/edx-manifest.md): bundle small required files with
@@ -2761,6 +2794,54 @@ impl Xite {
         context: &dyn VerifyContext,
         replacements: &std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<PreparedChildSign> {
+        self.prepare_child_candidate(
+            inner_path, modified, extend, context, replacements,
+            |content| {
+                if let Some(seed) = signer.publisher_seed {
+                    let root = context.loaded_content("content.json")
+                        .ok_or_else(|| Error::Crypt("Missing hybrid publisher root".into()))?;
+                    epix_content::publisher::sign_include(&root, content, signer.private_key, seed)
+                        .map_err(Error::Crypt)?;
+                } else {
+                    epix_content::sign(content, signer.private_key)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Sign only the directory's local files under a verified direct grant.
+    /// Unlike an identity write this cannot stage edits or supply cert fields.
+    pub fn prepare_directory_sign(
+        &self,
+        inner_path: &str,
+        seed: &[u8; 32],
+        modified: f64,
+        context: &dyn VerifyContext,
+    ) -> Result<PreparedChildSign> {
+        epix_content::delegation::validate_path(inner_path).map_err(Error::Crypt)?;
+        if context.xite_address() != self.address.as_str()
+            || !epix_crypt::is_pq_xite(self.address.as_str())
+        {
+            return Err(Error::Crypt("Directory signing requires this native Xite's root".into()));
+        }
+        let root = context.loaded_content("content.json")
+            .ok_or_else(|| Error::Crypt("Missing directory publisher root".into()))?;
+        self.prepare_child_candidate(
+            inner_path, modified, &Default::default(), context, &Default::default(),
+            |content| epix_content::delegation::sign(&root, content, seed).map_err(Error::Crypt),
+        )
+    }
+
+    fn prepare_child_candidate(
+        &self,
+        inner_path: &str,
+        modified: f64,
+        extend: &serde_json::Map<String, Value>,
+        context: &dyn VerifyContext,
+        replacements: &std::collections::BTreeMap<String, Vec<u8>>,
+        sign: impl FnOnce(&mut Value) -> Result<()>,
+    ) -> Result<PreparedChildSign> {
         let Some((dir, name)) = inner_path.rsplit_once('/') else {
             return Err(Error::Protocol(format!("not a child content.json: {inner_path}")));
         };
@@ -2899,14 +2980,7 @@ impl Xite {
         map.insert("address".into(), json!(self.address.as_str()));
         map.insert("inner_path".into(), json!(inner_path));
 
-        if let Some(seed) = signer.publisher_seed {
-            let root = context.loaded_content("content.json")
-                .ok_or_else(|| Error::Crypt("Missing hybrid publisher root".into()))?;
-            epix_content::publisher::sign_include(&root, &mut content, signer.private_key, seed)
-                .map_err(Error::Crypt)?;
-        } else {
-            epix_content::sign(&mut content, signer.private_key)?;
-        }
+        sign(&mut content)?;
         // Python-EpixNet's on-disk format (helper.jsonDumps), like the root.
         let bytes = epix_content::dumps_content(&content).into_bytes();
         let overlay = FileOverlayCtx {

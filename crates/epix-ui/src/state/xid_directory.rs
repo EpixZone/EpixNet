@@ -59,7 +59,7 @@ pub(super) fn directory_address(address: &str) -> bool {
         std::env::var("EPIX_LAB_DIRECTORY_XITE")
             .ok()
             .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| epix_crypt::is_valid_address(value))
+            .filter(|value| epix_crypt::is_xite_address(value))
     });
     address == XID_XITE_ADDRESS || lab.as_deref() == Some(address)
 }

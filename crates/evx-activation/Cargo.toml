@@ -13,7 +13,7 @@ fixtures = []
 evx-api = { path = "../evx-api" }
 # The content path digests exactly the bytes the owner signed
 # (`epix_content::signed_data`) and names the owner by root address
-# (`epix_crypt::is_valid_address`). Neither crate verifies anything here;
+# (`epix_crypt::is_xite_address`). Neither crate verifies anything here;
 # the node does that before calling the loader.
 epix-content = { path = "../epix-content" }
 epix-crypt = { path = "../epix-crypt" }

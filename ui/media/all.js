@@ -1630,6 +1630,7 @@ if (window.getComputedStyle(document.body).transform) {
     constructor(wrapper) {
       this.wrapper = wrapper;
       this.locked = false;
+      this.native = false;
       this.requested = false;
       this.busy = false;
     }
@@ -1638,7 +1639,11 @@ if (window.getComputedStyle(document.body).transform) {
       const info = this.wrapper.xite_info;
       if (!info) return;
       const root = info.content || {};
-      if (root.epix_publisher && root.epix_publisher.ml_dsa_65) this.locked = true;
+      const publisher = root.epix_publisher;
+      if (publisher && publisher.ml_dsa_65) {
+        this.locked = true;
+        if (publisher.v === 2) this.native = true;
+      }
       const quorum = Number(root.signs_required) > 1;
       if (this.locked || quorum || window.ui_restrict) this.requested = false;
       const path = document.getElementById("input-contents");
@@ -1657,7 +1662,13 @@ if (window.getComputedStyle(document.body).transform) {
         if (!input.disabled) this.requested = input.checked;
         this.refresh();
       };
-      section.querySelector(".hybrid-lock").hidden = !this.locked;
+      // Enrollment is a choice only while the root has no publisher.
+      input.closest("label").hidden = this.locked;
+      const status = section.querySelector(".hybrid-status");
+      status.hidden = !this.locked;
+      const mode = status.querySelector(".hybrid-mode");
+      const text = this.native ? "Built in" : "Enabled";
+      if (mode.textContent !== text) mode.textContent = text;
       section.querySelector(".hybrid-hint").textContent = this.hint(quorum);
     }
 
@@ -1666,7 +1677,8 @@ if (window.getComputedStyle(document.body).transform) {
     }
 
     hint(quorum) {
-      if (this.locked) return "Both signatures are required for every root update.";
+      if (this.native) return "This address requires both secp256k1 and post-quantum ML-DSA-65 signatures on every root update.";
+      if (this.locked) return "Every root update requires both secp256k1 and post-quantum ML-DSA-65 signatures.";
       if (quorum) return "Enrollment requires a single owner approval.";
       return "Adds a post-quantum signature. Permanent after signing.";
     }
@@ -4184,10 +4196,13 @@ if (window.getComputedStyle(document.body).transform) {
         var label = dotted ? reference.slice(0, -5) : reference;
         var folded = label.toLowerCase();
         var charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-        if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$/i.test(label) &&
-            (label === folded || label === label.toUpperCase())) {
-          // Classic Bech32, HRP "epix", exactly 20 bytes. Validate before
-          // folding case, so mixed-case address typos never become origins.
+        // Legacy addresses allow uniform case. The 32-byte Bech32m format
+        // is lowercase with four zero padding bits in its final data word.
+        var native = label.length === 63;
+        var canonicalCase = label === folded || (!native && label === label.toUpperCase());
+        if ((native || label.length === 43) && canonicalCase &&
+            /^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i.test(label) &&
+            (!native || "qs".includes(label.at(-7)))) {
           var values = [3, 3, 3, 3, 0, 5, 16, 9, 24];
           for (var i = 5; i < folded.length; i++) values.push(charset.indexOf(folded[i]));
           var checksum = 1;
@@ -4199,7 +4214,7 @@ if (window.getComputedStyle(document.body).transform) {
               if ((high >>> bit) & 1) checksum ^= generators[bit];
             }
           }
-          if (checksum === 1) return folded + ".epix";
+          if (checksum === (native ? 0x2bc830a3 : 1)) return folded + ".epix";
         }
         // Address-shaped labels are never xID names, including bad checksums.
         if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}$/.test(folded)) return null;

@@ -74,7 +74,7 @@ async fn verify_restarted_key_can_sign(
         key == expected_key,
         "the persisted key must match the original owner"
     );
-    assert_eq!(epix_crypt::privatekey_to_address(&key).unwrap(), address);
+    assert_eq!(AppState::owner_address(address, &restarted.master_seed().await, &key).unwrap(), address);
     let storage = XiteStorage::new(restarted.xite_dir(address).unwrap());
     let original = signed_manifest(&storage, address);
     storage
@@ -83,6 +83,7 @@ async fn verify_restarted_key_can_sign(
     restarted.sign_xite(address, &key).await.unwrap();
     let updated = signed_manifest(&storage, address);
     assert_eq!(updated.get("address_index"), original.get("address_index"));
+    assert_eq!(updated["epix_publisher"], original["epix_publisher"]);
     assert_ne!(
         updated["files"]["index.html"]["sha512"],
         original["files"]["index.html"]["sha512"]
@@ -124,6 +125,8 @@ async fn newly_created_xite_recovers_from_a_precreation_identity_backup() {
     let (owner, recovery) =
         nodes_from_precreation_identity(owner_root.path(), recovery_root.path());
     let (address, privatekey) = owner.create_xite().await.unwrap();
+    assert!(epix_crypt::is_pq_xite(&address));
+    assert_eq!(owner.content(&address).await.unwrap()["epix_publisher"]["v"], 2);
     copy_published_xite(&owner, &recovery, &address).await;
     recover_then_restart(recovery_root.path(), recovery, &address, &privatekey).await;
 }
@@ -137,6 +140,8 @@ async fn newly_cloned_xite_recovers_from_a_precreation_identity_backup() {
     let (source, _) = owner.create_xite().await.unwrap();
     let address = owner.clone_xite(&source, "", None).await.unwrap();
     assert_ne!(address, source);
+    assert!(epix_crypt::is_pq_xite(&address));
+    assert_ne!(owner.content(&address).await.unwrap()["epix_publisher"],owner.content(&source).await.unwrap()["epix_publisher"]);
     let privatekey = owner.xite_privatekey(&address).await.unwrap();
     copy_published_xite(&owner, &recovery, &address).await;
     recover_then_restart(recovery_root.path(), recovery, &address, &privatekey).await;
@@ -217,20 +222,35 @@ async fn recovery_stays_unowned_after_restart(
 
 #[tokio::test]
 async fn full_users_backup_retains_owner_key_without_manifest_recovery_index() {
+    check_full_backup_without_index(false).await;
+    check_full_backup_without_index(true).await;
+}
+
+async fn check_full_backup_without_index(native: bool) {
     let owner_root = tempfile::tempdir().unwrap();
     let recovery_root = tempfile::tempdir().unwrap();
     let owner = AppState::with_data_dir("key-recovery-test", owner_root.path());
-    let (address, privatekey) = owner.create_xite().await.unwrap();
-    // Model a previously created xite: its saved owner key exists but its
-    // valid published manifest has no recovery metadata.
+    let (address, privatekey) = if native {
+        owner.create_xite().await.unwrap()
+    } else {
+        owner.create_legacy_xite().await.unwrap()
+    };
+    // A saved owner key must still work when the verified manifest lacks
+    // recovery metadata. Use the correct signing policy for each format.
     let storage = XiteStorage::new(owner.xite_dir(&address).unwrap());
-    let mut legacy = signed_manifest(&storage, &address);
-    legacy.as_object_mut().unwrap().remove("address_index");
-    epix_content::sign(&mut legacy, &privatekey).unwrap();
+    let mut manifest = signed_manifest(&storage, &address);
+    manifest.as_object_mut().unwrap().remove("address_index");
+    if native {
+        let account = epix_crypt::privatekey_to_address(&privatekey).unwrap();
+        let seed = owner.publisher_seed(&address, &account).await;
+        epix_content::publisher::sign(&mut manifest, &privatekey, &seed).unwrap();
+    } else {
+        epix_content::sign(&mut manifest, &privatekey).unwrap();
+    }
     storage
         .write(
             "content.json",
-            epix_content::dumps_content(&legacy).as_bytes(),
+            epix_content::dumps_content(&manifest).as_bytes(),
         )
         .unwrap();
     std::fs::create_dir_all(recovery_root.path().join("private")).unwrap();
@@ -351,4 +371,20 @@ async fn changing_the_published_derivation_index_invalidates_the_owner_signature
     let mut changed = signed_manifest(&storage, &address);
     changed["address_index"] = json!(1);
     assert!(!epix_content::verify_signer(&changed, &address));
+}
+
+#[tokio::test]
+async fn imported_classical_key_alone_cannot_claim_a_native_xite() {
+    let owner_dir = tempfile::tempdir().unwrap();
+    let stranger_dir = tempfile::tempdir().unwrap();
+    let owner = AppState::with_data_dir("owner", owner_dir.path());
+    let stranger = AppState::with_data_dir("stranger", stranger_dir.path());
+    let (site, key) = owner.create_xite().await.unwrap();
+    copy_published_xite(&owner, &stranger, &site).await;
+    let before = stranger.content(&site).await.unwrap();
+    assert!(stranger.set_xite_privatekey(&site, &key).await.is_err());
+    assert!(stranger.xite_privatekey(&site).await.is_none());
+    assert!(stranger.sign_xite(&site, &key).await.is_err());
+    assert_eq!(stranger.content(&site).await.unwrap(), before);
+    assert!(!stranger.xite_owned(&site).await);
 }

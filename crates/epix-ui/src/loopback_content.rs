@@ -26,13 +26,21 @@ fn reserved(host: &str) -> bool {
 pub(super) fn address(host: &str) -> Option<String> {
     let authority = authority(host)?;
     let host = authority.host().to_ascii_lowercase();
-    let address = host.strip_prefix("epix-")?.strip_suffix(".localhost")?;
-    (epix_core::classify_label(address) == epix_core::LabelClass::Address)
-        .then(|| address.to_string())
+    let label = host.strip_suffix(".localhost")?;
+    // A 63-character native address fills the entire DNS label. Each
+    // address format has one canonical, isolated localhost origin.
+    if let Some(legacy) = label.strip_prefix("epix-") {
+        return epix_core::Address::parse(legacy)
+            .ok()
+            .filter(epix_core::Address::is_account)
+            .map(String::from);
+    }
+    epix_crypt::is_pq_xite(label).then(|| label.to_string())
 }
 
 fn content_server(address: &str, port: u16) -> String {
-    format!("epix-{address}.localhost:{port}")
+    let prefix = if epix_crypt::is_pq_xite(address) { "" } else { "epix-" };
+    format!("{prefix}{address}.localhost:{port}")
 }
 
 fn origin_identity(origin: &str, port: u16) -> Option<String> {

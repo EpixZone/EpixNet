@@ -651,7 +651,7 @@ mod lab {
                 .context("No created address")?
                 .to_string();
             ensure!(
-                epix_crypt::is_valid_address(&address),
+                epix_crypt::is_xite_address(&address),
                 "Invalid created fixture address"
             );
             let destination = root.join("data").join(&address);

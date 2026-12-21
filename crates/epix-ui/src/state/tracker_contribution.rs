@@ -91,7 +91,9 @@ impl AppState {
             .filter(|identity| identity.auth_address == auth)
             .ok_or("The tracker contribution's selected identity changed")?;
         let addr = Address::parse(xite.to_owned()).map_err(|e| e.to_string())?;
-        Address::parse(auth.to_owned()).map_err(|e| e.to_string())?;
+        if !Address::parse(auth).is_ok_and(|address| address.is_account()) {
+            return Err("Invalid tracker identity address".into());
+        }
         let manifest_path = format!("data/users/{auth}/content.json");
         let tracker_path = format!("data/users/{auth}/trackers.txt");
         let guard = self.acquire_manifest_guard(xite, &manifest_path).await?;

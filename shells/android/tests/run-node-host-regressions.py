@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix="epix-node-host-tests-") as directory:
     subprocess.run([
         os.environ["KOTLINC"],
         str(root / "app/src/main/java/zone/epix/app/StartupCoordinator.kt"),
+        str(root / "app/src/main/java/zone/epix/app/TabLabel.kt"),
         str(root / "tests/NodeHostRegressions.kt"), str(native),
         "-classpath", str(coroutines), "-no-reflect", "-include-runtime", "-d", str(jar),
     ], check=True, timeout=90)

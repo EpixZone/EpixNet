@@ -90,7 +90,7 @@ fn cookies(path: Option<&Path>, origin: &str) -> Result<Option<String>> {
 pub fn export(options: ExportOptions<'_>) -> Result<Catalog> {
     let origin = node_origin(options.node)?;
     ensure!(
-        epix_crypt::is_valid_address(options.address)
+        epix_crypt::is_xite_address(options.address)
             && options.address == options.address.to_ascii_lowercase(),
         "Use a checksum-valid canonical epix1 address"
     );

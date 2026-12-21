@@ -304,7 +304,7 @@ fn user_source(spec: &str) -> Option<(&str, Option<&str>)> {
     let spec = spec.strip_prefix("{data_dir}/").unwrap_or(spec);
     let (address, rest) = spec.split_once("/data/users/")?;
     let user = rest.strip_suffix("/trackers.txt")?;
-    if !epix_crypt::is_valid_address(address) {
+    if !epix_crypt::is_xite_address(address) {
         return None;
     }
     if user == "{newest_dir}" {

@@ -282,6 +282,39 @@ fn signed_content_activation_admits_with_the_bound_closure() {
 }
 
 #[test]
+fn native_xite_activation_keeps_the_full_publisher_commitment() {
+    let mut fx = Fixture::new();
+    let seed = [9; 32];
+    let native = epix_crypt::pq_xite_address(
+        &epix_crypt::private_to_compressed_pubkey(&fx.key).unwrap(),
+        &epix_crypt::hybrid::public_key(&seed),
+    )
+    .unwrap();
+    let mut content = fx.content.clone();
+    content["address"] = json!(native);
+    content["inner_path"] = json!("content.json");
+    epix_content::publisher::sign(&mut content, &fx.key, &seed).unwrap();
+    assert!(epix_content::signers::verifies_publisher(
+        &native, &content, None
+    ));
+    let program = bind(&content, PROGRAM_ID);
+    assert!(fx.verify_bound(&content, &program).is_err());
+    let grant = XiteGrant::for_root_address(
+        &native,
+        &native,
+        fx.grant.capabilities.clone(),
+        fx.grant.runtime_profiles.clone(),
+    )
+    .unwrap();
+    fx.loader = ActivationLoader::new(grant);
+    let pending = fx.verify_bound(&content, &program).unwrap();
+    let activation = fx.loader.admit(pending).unwrap();
+    assert_eq!(activation.publisher(), native);
+    assert_eq!(activation.xite(), native);
+    assert_eq!(activation.entry_bytes(), ENTRY);
+}
+
+#[test]
 fn verify_without_admit_leaves_the_floor_unchanged_for_content() {
     let fx = Fixture::new();
     let pending = fx.verify(&fx.content).unwrap();

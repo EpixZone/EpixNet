@@ -810,3 +810,84 @@ async fn first_delegate_can_join_without_ever_getting_sole_signing_power() {
     assert_eq!(f.root()[signers::POLICY]["revision"], 1);
     assert_eq!(f.root()["signs"].as_object().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn native_publisher_is_mandatory_when_a_delegate_approves_first() {
+    let mut f = Fixture::new().await;
+    (f.owner, f.key) = f.state.create_xite().await.unwrap();
+    f.state.identity_select(&f.owner, Some(&f.delegate)).await.unwrap();
+    f.storage = XiteStorage::new(f.state.xite_dir(&f.owner).unwrap());
+    f.conn = WsSession::new_wrapper(f.state.clone(), Some(f.owner.clone()));
+    let list = f.add().await;
+    let before = f.root();
+    assert_eq!(before["epix_publisher"]["v"], 2);
+    f.storage.write("index.html", b"a native update").unwrap();
+    let partial = f.sign_update(&list, &f.delegate).await.unwrap();
+    assert_eq!(partial["pending"]["approved"], json!([f.delegate]));
+    assert_eq!(f.root(), before);
+    f.sign_update(&partial, &f.owner).await.unwrap();
+    let updated = f.root();
+    assert_ne!(updated["files"], before["files"]);
+    assert_eq!(updated["epix_publisher"], before["epix_publisher"]);
+    assert!(epix_content::verify_signer(&updated, &f.owner));
+    assert!(epix_content::verify_signer(&updated, &f.delegate));
+}
+
+#[tokio::test]
+async fn native_directory_grants_coexist_with_epix_wallet_root_approvals() {
+    let mut f = Fixture::new().await;
+    (f.owner, f.key) = f.state.create_xite().await.unwrap();
+    f.storage = XiteStorage::new(f.state.xite_dir(&f.owner).unwrap());
+    f.conn = WsSession::new_wrapper(f.state.clone(), Some(f.owner.clone()));
+    let keys = f.invoke("siteDirectoryList", json!({})).await.unwrap();
+    let grant = f
+        .invoke(
+            "siteDirectoryChange",
+            json!({"action":"grant","directory":"web",
+                "public_key":keys["public_key"],"revision":keys["revision"]}),
+        )
+        .await
+        .unwrap();
+    let before = f.root();
+    let list = f.add().await;
+    let partial = f.threshold(&list, 2).await.unwrap();
+    let required = f
+        .sign_wallet(&partial, &f.delegate, &f.developer_key)
+        .await
+        .unwrap();
+    assert_eq!(required["signs_required"], 2);
+    let active = f.invoke("siteDirectoryList", json!({})).await.unwrap();
+    assert_ne!(grant["revision"], active["revision"]);
+    assert_eq!(active["can_manage"], false);
+    assert_eq!(active["directories"][0]["can_sign"], true);
+    assert!(f
+        .invoke(
+            "siteDirectoryChange",
+            json!({"action":"revoke","directory":"web",
+                "fingerprint":keys["fingerprint"],"revision":active["revision"]}),
+        )
+        .await
+        .is_err());
+    f.storage.write("index.html", b"wallet co-approved").unwrap();
+    let wallet = f
+        .sign_wallet(&required, &f.delegate, &f.developer_key)
+        .await
+        .unwrap();
+    assert_eq!(wallet["pending"]["approved"], json!([f.delegate]));
+    assert_eq!(f.root()["files"], before["files"]);
+    f.sign_update(&wallet, &f.owner).await.unwrap();
+    let signed = f.root();
+    assert_eq!(signed["includes"], before["includes"]);
+    assert_ne!(signed["files"], before["files"]);
+    assert!(epix_content::verify_signer(&signed, &f.owner));
+    assert!(epix_content::verify_signer(&signed, &f.delegate));
+    let updated = f.invoke("siteDirectoryList", json!({})).await.unwrap();
+    f.storage.write("web/demo.html", b"directory edition").unwrap();
+    f.invoke(
+        "siteDirectorySign",
+        json!({"directory":"web","revision":updated["revision"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.root(), signed);
+}

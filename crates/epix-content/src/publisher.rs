@@ -1,7 +1,6 @@
-//! A hybrid owner approval on a Xite root. The existing address identifies
-//! the owner. Both signatures cover the canonical root, including its ML-DSA
-//! key. After enrollment every update needs that same key, even when a
-//! delegate alone could otherwise satisfy the signature threshold.
+//! Hybrid publisher approvals. Legacy addresses pin the ML-DSA key on
+//! enrollment. A native address commits to both keys before the first root.
+//! Owner approvals are indexed by Xite address under either scheme.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use epix_crypt::hybrid;
 use serde_json::{json, Value};
@@ -11,32 +10,97 @@ const DOMAIN: &str = "EpixNet-publisher-v1";
 const INCLUDE_DOMAIN: &str = "EpixNet-publisher-include-v1";
 const PREFIX: &str = "hybrid-v1:";
 
-/// Read the credential of a previously authenticated root. Presence of an
-/// invalid policy is an error, never a request for legacy verification.
-pub fn public_key(root: &Value) -> Result<Option<&str>, String> {
+struct Credential<'a> {
+    public: &'a str,
+    secp: Option<[u8; 33]>,
+}
+
+/// A draft can have no policy yet. A present policy always has to match its
+/// address class, including when a client has never seen a previous root.
+fn credential(root: &Value) -> Result<Option<Credential<'_>>, String> {
     let Some(policy) = root.get(POLICY) else {
         return Ok(None);
     };
-    if policy["v"] != 1 || !policy.as_object().is_some_and(|object| object.len() == 2) {
-        return Err("Unsupported hybrid publisher policy".into());
-    }
-    let key = policy["ml_dsa_65"]
+    let address = root["address"].as_str().unwrap_or_default();
+    let public = policy["ml_dsa_65"]
         .as_str()
         .ok_or("Missing ML-DSA-65 publisher key")?;
-    let mut decoded = [0u8; 1952];
-    if Some(key.len()) != base64::encoded_len(decoded.len(), true)
-        || STANDARD.decode_slice(key, &mut decoded).ok() != Some(decoded.len())
-    {
-        return Err("Invalid ML-DSA-65 publisher key".into());
+    let fields = policy
+        .as_object()
+        .ok_or("Invalid hybrid publisher policy")?
+        .len();
+    let secp = if epix_crypt::is_pq_xite(address) {
+        if policy["v"] != 2 || fields != 3 {
+            return Err("Native Xite addresses require a version 2 publisher policy".into());
+        }
+        let encoded = policy["secp256k1"]
+            .as_str()
+            .ok_or("Missing secp256k1 publisher key")?;
+        let mut key = [0u8; 33];
+        if encoded.len() != 44
+            || STANDARD.decode_slice(encoded, &mut key).ok() != Some(key.len())
+            || epix_crypt::pq_xite_address(&key, public)? != address
+        {
+            return Err("Publisher keys do not match the Xite address".into());
+        }
+        Some(key)
+    } else {
+        if policy["v"] != 1 || fields != 2 {
+            return Err("Unsupported hybrid publisher policy".into());
+        }
+        let mut decoded = [0u8; 1952];
+        if Some(public.len()) != base64::encoded_len(decoded.len(), true)
+            || STANDARD.decode_slice(public, &mut decoded).ok() != Some(decoded.len())
+        {
+            return Err("Invalid ML-DSA-65 publisher key".into());
+        }
+        None
+    };
+    Ok(Some(Credential { public, secp }))
+}
+
+pub fn public_key(root: &Value) -> Result<Option<&str>, String> {
+    Ok(credential(root)?.map(|keys| keys.public))
+}
+
+pub(crate) fn native_key(root: &Value) -> Result<[u8; 33], String> {
+    credential(root)?
+        .and_then(|keys| keys.secp)
+        .ok_or_else(|| "Missing native Xite publisher keys".into())
+}
+
+/// The account used for traditional child signatures. It can only be
+/// obtained from a native Xite after checking the two-key commitment.
+pub fn classical_owner(root: &Value) -> Result<String, String> {
+    let owner = root["address"].as_str().ok_or("Missing Xite address")?;
+    if epix_crypt::is_pq_xite(owner) {
+        epix_crypt::pubkey_to_address(&native_key(root)?)
+    } else {
+        Ok(owner.to_owned())
     }
-    Ok(Some(key))
+}
+
+/// Use the trusted request address to select the required policy, even if
+/// the manifest omits or changes the address or declares a child path.
+pub(crate) fn check_root(owner: &str, root: &Value) -> Result<(), String> {
+    if epix_crypt::is_pq_xite(owner) {
+        if root["address"] != owner || root["inner_path"] != "content.json" {
+            return Err("Native Xite root address or path mismatch".into());
+        }
+        native_key(root)?;
+    }
+    crate::delegation::check_policy(root)
 }
 
 /// The accepted root pins the public key. Neither a new policy revision nor
 /// a later timestamp authorizes a downgrade or implicit rotation.
 pub fn check_transition(old: &Value, new: &Value) -> Result<(), String> {
+    if let Some(owner) = old["address"].as_str() {
+        check_root(owner, new)?;
+    }
     crate::record::hybrid::check_policy(new)?;
     crate::record::hybrid::check_transition(old, new)?;
+    crate::delegation::check_transition(old, new)?;
     let current = public_key(old)?;
     let next = public_key(new)?;
     if current.is_some() && next != current {
@@ -57,11 +121,24 @@ pub(crate) fn check_manifest(
     ctx: &dyn crate::VerifyContext,
 ) -> Result<(), String> {
     if path == "content.json" {
+        check_root(ctx.xite_address(), content)?;
         crate::record::hybrid::check_policy(content)?;
         return check_includes(content);
     }
+    if epix_crypt::is_pq_xite(ctx.xite_address()) && !crate::verify::is_child_manifest_path(path) {
+        return Err("Invalid native Xite child path".into());
+    }
     let root = ctx.loaded_content("content.json").unwrap_or(Value::Null);
+    crate::delegation::check_child(&root, path, content)?;
     if requires_owner(&root, path) {
+        // The scoped proof is checked separately against the current root
+        // in verify_content_file. It is never a vote for a root or quorum.
+        if root["includes"][path].get(crate::delegation::POLICY).is_some()
+            && crate::delegation::proof(content).is_some()
+            && content.get(POLICY).is_none()
+        {
+            return Ok(());
+        }
         let expected = public_key(&root)?;
         if content["inner_path"] != path || expected.is_none() || public_key(content)? != expected {
             return Err("The include needs the pinned hybrid publisher key".into());
@@ -91,8 +168,7 @@ fn check_includes(content: &Value) -> Result<(), String> {
 fn payload(root: &Value, owner: &str) -> Result<String, String> {
     if root["address"] != owner
         || !root["inner_path"].as_str().is_some_and(|path| {
-            path == "content.json"
-                || (path.ends_with("/content.json") && crate::verify::is_valid_relative_path(path))
+            path == "content.json" || crate::verify::is_child_manifest_path(path)
         })
         || !root["files"].is_object()
         || !root["modified"].is_number()
@@ -125,6 +201,7 @@ pub fn sign_include(
     {
         return Err("The root must authorize this hybrid include".into());
     }
+    crate::delegation::check_child(root, path, child)?;
     let mut candidate = child.clone();
     candidate[POLICY] = root[POLICY].clone();
     candidate["signs"] = json!({});
@@ -139,27 +216,41 @@ fn sign_manifest(
     seed: &[u8; 32],
     domain: &str,
 ) -> Result<String, String> {
-    let owner = epix_crypt::privatekey_to_address(key).map_err(|_| "Invalid owner key")?;
-    let mut candidate = root.clone();
+    let owner = root["address"].as_str().ok_or("Missing Xite address")?;
     let public = hybrid::public_key(seed);
-    match public_key(root)? {
-        Some(existing) if existing != public => {
+    let native = epix_crypt::is_pq_xite(owner);
+    let policy = if native {
+        let secp =
+            epix_crypt::private_to_compressed_pubkey(key).map_err(|_| "Invalid owner key")?;
+        if epix_crypt::pq_xite_address(&secp, &public)? != owner {
+            return Err("This node does not hold both native Xite publisher keys".into());
+        }
+        json!({"v":2, "secp256k1": STANDARD.encode(secp), "ml_dsa_65":public})
+    } else {
+        if epix_crypt::privatekey_to_address(key).map_err(|_| "Invalid owner key")? != owner {
+            return Err("This key does not own the Xite".into());
+        }
+        json!({"v":1, "ml_dsa_65":public})
+    };
+    let mut candidate = root.clone();
+    if let Some(existing) = root.get(POLICY) {
+        if existing != &policy {
             return Err("This node does not hold the pinned hybrid publisher key".into());
         }
-        Some(_) => {}
-        None => {
-            if !candidate.is_object() {
-                return Err("Missing Xite root".into());
-            }
-            candidate[POLICY] = json!({"v":1, "ml_dsa_65":public});
-            candidate["signs"] = json!({});
-        }
+    } else {
+        candidate[POLICY] = policy;
+        candidate["signs"] = json!({});
     }
     if domain == DOMAIN {
         crate::record::hybrid::check_policy(&candidate)?;
         check_includes(&candidate)?;
+        if native {
+            crate::signers::validate_policy(owner, &candidate)?;
+        } else {
+            crate::delegation::check_policy(&candidate)?;
+        }
     }
-    let data = payload(&candidate, &owner)?;
+    let data = payload(&candidate, owner)?;
     let classical = epix_crypt::sign_keccak(&data, key)?;
     let quantum = hybrid::sign_detached(seed, domain, data.as_bytes())?;
     let signature = format!("{PREFIX}{classical}:{quantum}");
@@ -197,6 +288,11 @@ pub(crate) fn verify_approval(
     signature: &str,
 ) -> Option<bool> {
     let hybrid_signature = signature.starts_with(PREFIX);
+    // A stripped native manifest cannot opt the owner into any of the
+    // bare, wallet, or domain-separated classical fallbacks.
+    if xite == signer && !hybrid_signature && epix_crypt::is_pq_xite(xite) {
+        return Some(false);
+    }
     if xite != signer || (!hybrid_signature && !data.contains(POLICY)) {
         return None;
     }
@@ -216,7 +312,7 @@ fn verify_owner(root: &Value, data: &str, owner: &str, signature: &str) -> bool 
     else {
         return false;
     };
-    let Ok(Some(public)) = public_key(root) else {
+    let Ok(Some(keys)) = credential(root) else {
         return false;
     };
     let Ok(payload) = payload(root, owner) else {
@@ -230,6 +326,9 @@ fn verify_owner(root: &Value, data: &str, owner: &str, signature: &str) -> bool 
     payload == crate::domain_signed_data(owner, data)
         && classical.len() == 88
         && epix_crypt::is_canonical_recoverable_signature(classical)
-        && epix_crypt::verify_keccak(&payload, owner, classical)
-        && hybrid::verify_detached(public, domain, payload.as_bytes(), quantum)
+        && match keys.secp {
+            Some(secp) => epix_crypt::verify_keccak_pubkey(&payload, &secp, classical),
+            None => epix_crypt::verify_keccak(&payload, owner, classical),
+        }
+        && hybrid::verify_detached(keys.public, domain, payload.as_bytes(), quantum)
 }

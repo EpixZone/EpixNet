@@ -54,7 +54,7 @@ impl Budget {
 }
 
 fn valid(address: &str) -> bool {
-    address.len() == 43 && address.starts_with("epix1") && epix_crypt::is_valid_address(address)
+    epix_crypt::is_xite_address(address)
 }
 
 async fn preflight(
@@ -69,8 +69,8 @@ async fn preflight(
 }
 
 impl AppState {
-    /// A locally accepted Xite root is the publisher trust anchor. A peer
-    /// with no local copy can still use the classical address for first use.
+    /// Native addresses already bind both keys in the possession proof.
+    /// A locally accepted root also enforces the publisher pin on legacy Xites.
     pub(super) async fn evx_publisher_key(&self, address: &str) -> Result<Option<String>, String> {
         let xites = self.xites.read().await;
         let Some(entry) = self.resolve_xite(&xites, address) else {
@@ -108,8 +108,10 @@ impl AppState {
     pub(super) async fn evx_owner_seed(
         &self,
         address: &str,
+        privatekey: &str,
     ) -> Option<zeroize::Zeroizing<[u8; 32]>> {
-        let seed = self.publisher_seed(address).await;
+        let account = epix_crypt::privatekey_to_address(privatekey).ok()?;
+        let seed = self.publisher_seed(address, &account).await;
         let expected = self.evx_publisher_key(address).await.ok()?;
         if expected.is_some_and(|key| key != epix_crypt::hybrid::public_key(&seed)) {
             return None;
@@ -190,7 +192,7 @@ impl AppState {
                 .await
                 .ok_or("no saved source key")?;
             let seed = self
-                .evx_owner_seed(from)
+                .evx_owner_seed(from, &key)
                 .await
                 .ok_or("EpixNet source unavailable")?;
             if !self.evx_owner_active(from).await || !(responder.allows)(from, to) {
@@ -230,7 +232,7 @@ impl AppState {
                 }
                 responder.incoming.acquire()?;
                 let key = self.xite_privatekey(&target).await?;
-                let seed = self.evx_owner_seed(&target).await?;
+                let seed = self.evx_owner_seed(&target, &key).await?;
                 if !(responder.allows)(&target, "") {
                     return None;
                 }

@@ -2,6 +2,7 @@ package zone.epix.app
 
 private const val NODE = "http://127.0.0.1:42222"
 private const val ADDRESS = "epix1g34lhhtdeh24d622g6m755n0j23ae5n5zugs50"
+private const val NATIVE = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y"
 private var checks = 0
 
 private fun expect(actual: Any?, expected: Any?, context: String) {
@@ -43,6 +44,8 @@ private fun xitePathsAndNodePages() {
         "talk.epix/thread/42?token=hidden" to TabLabel("talk.epix", "talk.epix/thread/42"),
         "http://epix-$ADDRESS.localhost:42222/$ADDRESS/posts/42?wrapper_nonce=hidden" to
             TabLabel(ADDRESS, "$ADDRESS/posts/42"),
+        "http://$NATIVE.localhost:42222/$NATIVE/posts/42?wrapper_nonce=hidden" to
+            TabLabel(NATIVE, "$NATIVE/posts/42"),
         "$NODE/" to TabLabel("Dashboard", "EpixNet"),
         "$NODE/Config?returnTo=hidden" to TabLabel("Settings", "EpixNet/Config"),
         "$NODE/Backup?token=hidden" to TabLabel("Backup and restore", "EpixNet/Backup"),

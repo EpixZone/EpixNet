@@ -71,7 +71,7 @@ impl PeerAction {
 
 // The EDX transport separately verifies the checksum and ownership proof.
 fn peer(s: &str) -> bool {
-    s.len() == 43
+    matches!(s.len(), 43 | 63)
         && s.starts_with("epix1")
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -198,6 +198,12 @@ mod tests {
         assert!(scope(Capability::NetworkUdp, &["*", "example.org:53"]).is_err());
         assert!(scope(Capability::NetworkHttp, &[]).is_err());
         assert!(scope(Capability::EpixConnect, &["example.org:53"]).is_err());
+        for width in [42, 43, 44, 62, 63, 64] {
+            let address = format!("epix1{}", "q".repeat(width - 5));
+            let allowed = matches!(width, 43 | 63);
+            assert_eq!(scope(Capability::EpixConnect, &[&address]).is_ok(), allowed);
+            assert_eq!(scope(Capability::NetworkPing, &[&address]).is_ok(), allowed);
+        }
         assert!(scope(Capability::NetworkPing, &["example.org:53"]).is_err());
     }
 

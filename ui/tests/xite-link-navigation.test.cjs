@@ -43,6 +43,23 @@ test("only valid addresses become dotted origins", () => {
   }
 });
 
+test("native Xite links require a canonical 32-byte Bech32m commitment", () => {
+  const address = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y";
+  const alias = address + ".epix";
+  for (const ref of [address, alias]) {
+    assert.equal(canonical(ref + "/page/", DESKTOP, DESKTOP, ""), "https://" + alias + "/page/");
+    assert.equal(canonical(ref + "/", MOBILE, MOBILE, ""), "http://127.0.0.1:42222/" + alias + "/");
+  }
+  for (const invalid of [
+    address.toUpperCase(), address.slice(0, -1) + "q",
+    "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc03qd7j8k", // nonzero padding
+    "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sg86tlx", // legacy checksum
+    "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnrp0rnq", // 20-byte Bech32m
+  ]) {
+    assert.equal(canonical(invalid + ".epix/", DESKTOP, DESKTOP, ""), null, invalid);
+  }
+});
+
 test("unsupported authority shapes and escaped delimiters remain untouched", () => {
   for (const ref of ["-bad.epix", "bad-.epix", "bad_.epix", "nested.target.epix", "a".repeat(64) + ".epix",
     "target.epix:443", "target.epix@evil.example", "evil.example%23.epix", "evil.example%2fignored.epix",

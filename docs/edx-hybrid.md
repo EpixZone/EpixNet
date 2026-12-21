@@ -20,7 +20,10 @@ retries a classical suite. This changes the connection protocol only. Existing
   carried by EDX. The response includes a target proof after the handshake
   bytes. Only after verification does the initiator send its address, proof
   and at most 2,800 bytes of application data inside the encrypted request.
-  A response carries at most 2,800 encrypted application bytes plus its tag.
+  A legacy source starts with its 43-byte ASCII address. For a native
+  source, byte `0x01` precedes its 63-byte ASCII address inside the encrypted
+  request. A response carries at most 2,800 encrypted application bytes plus
+  its tag. Both nodes need the new reader to exchange native Xite requests.
 - [The adapter](../crates/epix-edx/src/noise_kem.rs) uses snow's HFS state
   machine and RustCrypto ML-KEM-1024. The only KEM dispatch slot provided
   by this version of snow is named Kyber1024. The custom resolver uses
@@ -33,7 +36,7 @@ retries a classical suite. This changes the connection protocol only. Existing
 Each [possession proof](../crates/epix-edx/src/proof.rs) concatenates a
 compact secp256k1 signature, ML-DSA-65 public key and ML-DSA-65 signature,
 all in padded Base64. Their lengths are 88, 2,604 and 4,412 ASCII bytes.
-Both signatures cover the proof context, classical address, ML-DSA key and
+Both signatures cover the proof context, address, ML-DSA key and
 challenge. Hello binds the session transcript, caller or responder role,
 network, capability bits and release version. EVX Connect binds the
 end-to-end transcript and role. EVX Ping binds the target and fresh nonce.
@@ -48,9 +51,14 @@ peer identifier. It does not certify who owns the endpoint.
 EVX Ping and Connect check the ML-DSA key against enrolled Xite roots,
 including registrations under a `.epix` alias. Conflicting pins fail closed.
 A publisher serving an enrolled Xite needs both the owner key and the
-original publisher seed. Without a local enrolled root, including discovery
-by address alone, the classical address still anchors first use. Discovery
-by itself does not enroll a Xite or write a lasting pin.
+original publisher seed. For a native Xite, the verifier recovers the
+compressed secp256k1 key from the Keccak-signed proof, checks that its
+combination with the ML-DSA key gives the requested Xite address and verifies
+the ML-DSA signature. Both keys are authenticated even during discovery
+without a local copy. For legacy Xites with no enrolled root, the classical
+address still anchors first use. Node Hello proofs and legacy Xites keep
+the existing double-SHA-256 signing format. Discovery by itself does not
+enroll a Xite or write a lasting pin.
 Overlay routing, underlying radio protocols and EpixChain ownership have
 separate trust requirements.
 

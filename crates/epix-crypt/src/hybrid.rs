@@ -59,6 +59,22 @@ pub fn verify_detached(public_key: &str, domain: &str, message: &[u8], signature
     })
 }
 
+/// Check the classical half of a dual approval. Native Xites commit to
+/// the exact recovered public key and the ML-DSA key, including on first
+/// contact. The caller also has to verify the ML-DSA signature.
+pub fn verify_xite_keccak(message: &str, address: &str, signature: &str, public: &str) -> bool {
+    if !crate::is_canonical_recoverable_signature(signature) {
+        return false;
+    }
+    if crate::is_pq_xite(address) {
+        crate::recover_compressed_keccak(message, signature)
+            .and_then(|key| crate::pq_xite_address(&key, public))
+            .is_ok_and(|derived| derived == address)
+    } else {
+        crate::verify_keccak(message, address, signature)
+    }
+}
+
 /// A portable application or ownership proof. Verifiers must supply the
 /// expected authority, origin and SHA-256 key fingerprint from trusted state.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -83,12 +99,19 @@ pub fn fingerprint(public: &str) -> Option<String> {
 const MESSAGE_DOMAIN: &str = "EpixNet-Xite-Message-v1";
 
 impl Proof {
+    fn valid_signer(&self) -> bool {
+        if self.role == "publisher" {
+            self.signer == self.xite
+        } else {
+            crate::is_valid_address(&self.signer)
+        }
+    }
+
     fn transcript(&self, message: &str) -> Result<String, String> {
         if self.v != 1
             || !matches!(self.role.as_str(), "identity" | "publisher" | "recipient")
-            || !crate::is_valid_address(&self.xite)
-            || !crate::is_valid_address(&self.signer)
-            || (self.role == "publisher" && self.xite != self.signer)
+            || !crate::is_xite_address(&self.xite)
+            || !self.valid_signer()
             || !(1..=64).contains(&self.purpose.len())
             || !self
                 .purpose
@@ -120,13 +143,22 @@ impl Proof {
         message: &str,
     ) -> Result<Self, String> {
         let signing_key = SigningKey::from_seed(seed);
+        let ml_dsa_65 = signing_key.public_key();
+        let signer = if role == "publisher" {
+            if !crate::xite_key_matches(xite, private, &ml_dsa_65) {
+                return Err("Publisher keys do not match the Xite address".into());
+            }
+            xite.to_owned()
+        } else {
+            crate::privatekey_to_address(private)?
+        };
         let mut proof = Self {
             v: 1,
-            signer: crate::privatekey_to_address(private)?,
+            signer,
             xite: xite.to_owned(),
             role: role.to_owned(),
             purpose: purpose.to_owned(),
-            ml_dsa_65: signing_key.public_key(),
+            ml_dsa_65,
             secp256k1: String::new(),
             signature: String::new(),
         };
@@ -150,12 +182,11 @@ impl Proof {
             || self.role != role
             || self.purpose != purpose
             || fingerprint(&self.ml_dsa_65).as_deref() != Some(pin)
-            || !crate::is_canonical_recoverable_signature(&self.secp256k1)
         {
             return false;
         }
         self.transcript(message).is_ok_and(|data| {
-            crate::verify_keccak(&data, signer, &self.secp256k1)
+            verify_xite_keccak(&data, signer, &self.secp256k1, &self.ml_dsa_65)
                 && verify_detached(
                     &self.ml_dsa_65,
                     MESSAGE_DOMAIN,
@@ -169,6 +200,38 @@ impl Proof {
 #[cfg(test)]
 mod tests {
     use super::{fingerprint, public_key, sign_detached, verify_detached, Proof};
+
+    #[test]
+    fn native_publisher_message_checks_both_keys_even_with_a_matching_pin() {
+        let owner = crate::new_private_key();
+        let public = public_key(&[4; 32]);
+        let address = crate::pq_xite_address(
+            &crate::private_to_compressed_pubkey(&owner).unwrap(),
+            &public,
+        )
+        .unwrap();
+        let sign = |key: &str, seed: &[u8; 32]| {
+            Proof::sign(key, seed, &address, "publisher", "listing", "nonce")
+        };
+        let verify = |proof: &Proof| {
+            let pin = fingerprint(&proof.ml_dsa_65).unwrap();
+            proof.verify(&address, &address, "publisher", "listing", "nonce", &pin)
+        };
+        let mut proof = sign(&owner, &[4; 32]).unwrap();
+        assert!(verify(&proof));
+        assert!(sign(&owner, &[5; 32]).is_err());
+        assert!(sign(&crate::new_private_key(), &[4; 32]).is_err());
+
+        // A correctly dual-signed transcript for an unrelated pair must
+        // fail even if its ML-DSA fingerprint is supplied by the caller.
+        proof.ml_dsa_65 = public_key(&[5; 32]);
+        let body = proof.transcript("nonce").unwrap();
+        proof.secp256k1 = crate::sign_keccak(&body, &owner).unwrap();
+        proof.signature = sign_detached(&[5; 32], super::MESSAGE_DOMAIN, body.as_bytes()).unwrap();
+        assert!(!verify(&proof));
+        proof.role = "identity".into();
+        assert!(proof.transcript("nonce").is_err());
+    }
 
     #[test]
     fn signatures_are_bound_to_roles_origins_messages_and_enrolled_keys() {

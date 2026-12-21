@@ -9,8 +9,12 @@ use serde::{Deserialize, Serialize};
 use snow::{HandshakeState, TransportState};
 
 pub const MAX_DATA: usize = 2800;
-const ADDRESS_LEN: usize = 43;
-const HEADER: usize = ADDRESS_LEN + proof::LEN;
+// A legacy source always begins with ASCII 'e'. A separate marker keeps
+// native senders unambiguous even if their prefix looks like a full address.
+const LEGACY_LEN: usize = 43;
+const NATIVE_SOURCE: u8 = 1;
+const MIN_HEADER: usize = LEGACY_LEN + proof::LEN;
+const MAX_HEADER: usize = 1 + epix_crypt::PQ_XITE_LEN + proof::LEN;
 const TAG: usize = 16;
 const HANDSHAKE: usize = noise_kem::NN_REPLY;
 const PROTOCOL: &str = "Noise_NNhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s";
@@ -23,7 +27,7 @@ pub enum Packet {
 }
 
 fn builder(target: &str) -> Option<snow::Builder<'_>> {
-    if target.len() != ADDRESS_LEN || !epix_crypt::is_valid_address(target) {
+    if !epix_crypt::is_xite_address(target) {
         return None;
     }
     noise_kem::builder("NNhfs", PROTOCOL)
@@ -46,8 +50,13 @@ fn seal(mut channel: TransportState, data: &[u8]) -> Option<(TransportState, Vec
     Some((channel, record))
 }
 
-fn decrypt(channel: &mut TransportState, record: &[u8], header: usize) -> Option<Vec<u8>> {
-    if !(header + TAG..=header + MAX_DATA + TAG).contains(&record.len()) {
+fn decrypt(
+    channel: &mut TransportState,
+    record: &[u8],
+    min_header: usize,
+    max_header: usize,
+) -> Option<Vec<u8>> {
+    if !(min_header + TAG..=max_header + MAX_DATA + TAG).contains(&record.len()) {
         return None;
     }
     let mut plain = vec![0; record.len() - TAG];
@@ -85,7 +94,7 @@ impl Dial {
         let (message, sig) = reply.split_at(HANDSHAKE);
         self.handshake.read_message(message, &mut []).ok()?;
         let id = self.handshake.get_handshake_hash().try_into().ok()?;
-        let public = proof::verify(&binding("target", &id), &self.target, sig, expected)?;
+        let public = proof::verify_xite(&binding("target", &id), &self.target, sig, expected)?;
         Some(Outbound {
             target_key: public.to_owned(),
             id,
@@ -112,11 +121,16 @@ impl Outbound {
         seed: &[u8; 32],
         data: &[u8],
     ) -> Option<(PendingReply, Packet)> {
-        if data.len() > MAX_DATA || source.len() != ADDRESS_LEN {
+        if data.len() > MAX_DATA || !epix_crypt::is_xite_address(source) {
             return None;
         }
-        let signature = proof::sign(&binding("source", &self.id), key, seed).ok()?;
-        let plain = [source.as_bytes(), signature.as_slice(), data].concat();
+        let marker: &[u8] = if epix_crypt::is_pq_xite(source) {
+            &[NATIVE_SOURCE]
+        } else {
+            &[]
+        };
+        let signature = proof::sign_xite(&binding("source", &self.id), source, key, seed).ok()?;
+        let plain = [marker, source.as_bytes(), signature.as_slice(), data].concat();
         let (channel, ciphertext) = seal(self.channel, &plain)?;
         Some((
             PendingReply(channel),
@@ -132,7 +146,7 @@ pub struct PendingReply(TransportState);
 
 impl PendingReply {
     pub fn read(mut self, record: &[u8]) -> Option<Vec<u8>> {
-        decrypt(&mut self.0, record, 0)
+        decrypt(&mut self.0, record, 0, 0)
     }
 }
 
@@ -153,7 +167,7 @@ impl Inbound {
             return None;
         }
         let id = handshake.get_handshake_hash().try_into().ok()?;
-        let signature = proof::sign(&binding("target", &id), key, seed).ok()?;
+        let signature = proof::sign_xite(&binding("target", &id), target, key, seed).ok()?;
         response.extend_from_slice(signature.as_slice());
         Some((
             Self {
@@ -171,21 +185,25 @@ impl Inbound {
     /// Consume the channel even on failure. The owner removes it from
     /// the pending table before inspecting any peer-controlled bytes.
     pub fn read(mut self, record: &[u8]) -> Option<(Reply, String, Vec<u8>)> {
-        let plain = decrypt(&mut self.channel, record, HEADER)?;
-        let source = std::str::from_utf8(&plain[..ADDRESS_LEN]).ok()?;
-        let source_key = proof::verify(
-            &binding("source", &self.id),
-            source,
-            &plain[ADDRESS_LEN..HEADER],
-            None,
-        )?;
+        let plain = decrypt(&mut self.channel, record, MIN_HEADER, MAX_HEADER)?;
+        let (address, rest) = match plain.as_slice() {
+            [NATIVE_SOURCE, body @ ..] => body.split_at_checked(epix_crypt::PQ_XITE_LEN)?,
+            [b'e', ..] => plain.split_at_checked(LEGACY_LEN)?,
+            _ => return None,
+        };
+        let source = std::str::from_utf8(address).ok()?;
+        let (signature, data) = rest.split_at_checked(proof::LEN)?;
+        if data.len() > MAX_DATA {
+            return None;
+        }
+        let source_key = proof::verify_xite(&binding("source", &self.id), source, signature, None)?;
         Some((
             Reply {
                 channel: self.channel,
                 source_key: source_key.to_owned(),
             },
             source.to_string(),
-            plain[HEADER..].to_vec(),
+            data.to_vec(),
         ))
     }
 }
@@ -235,6 +253,33 @@ mod tests {
         let (_, reply) = Inbound::open(&to, &key, &[1; 32], &hello).unwrap();
         let pin = epix_crypt::hybrid::public_key(&[2; 32]);
         assert!(dial.verify(&reply, Some(&pin)).is_none());
+    }
+
+    #[test]
+    fn evx_connect_accepts_native_and_legacy_owners_in_both_directions() {
+        let (legacy, key) = keys();
+        let seed = [9; 32];
+        let native = epix_crypt::pq_xite_address(
+            &epix_crypt::private_to_compressed_pubkey(&key).unwrap(),
+            &epix_crypt::hybrid::public_key(&seed),
+        )
+        .unwrap();
+        for (from, to) in [(&legacy, &native), (&native, &legacy)] {
+            let (dial, Packet::Open { hello, .. }) = Dial::start(to).unwrap() else {
+                unreachable!()
+            };
+            let (listener, proof) = Inbound::open(to, &key, &seed, &hello).unwrap();
+            let caller = dial.verify(&proof, None).unwrap();
+            let (reply, Packet::Request { ciphertext, .. }) =
+                caller.request(from, &key, &seed, &[8; MAX_DATA]).unwrap()
+            else {
+                unreachable!()
+            };
+            let (response, source, request) = listener.read(&ciphertext).unwrap();
+            assert_eq!(&source, from);
+            assert_eq!(request, vec![8; MAX_DATA]);
+            assert_eq!(reply.read(&response.send(b"yes").unwrap()).unwrap(), b"yes");
+        }
     }
 
     #[test]

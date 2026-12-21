@@ -219,7 +219,7 @@ fn pool_folders(xite_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The xite addresses under `data/` (only valid `epix1…` bech32 dirs count -
+/// The xite addresses under `data/` (only valid `epix1…` directories count -
 /// anything else there is not xite content we can safely restore).
 fn xite_addresses(data_root: &Path) -> Vec<String> {
     let mut addrs: Vec<String> = std::fs::read_dir(data_root.join("data"))
@@ -227,7 +227,7 @@ fn xite_addresses(data_root: &Path) -> Vec<String> {
             rd.filter_map(Result::ok)
                 .filter(|e| e.path().is_dir())
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| epix_crypt::is_valid_address(n))
+                .filter(|n| epix_crypt::is_xite_address(n))
                 .collect()
         })
         .unwrap_or_default();
@@ -286,7 +286,7 @@ fn entry_allowed(name: &str, allowed_files: &[String], allowed_xites: &[String])
         return true;
     }
     allowed_xites.iter().any(|addr| {
-        epix_crypt::is_valid_address(addr)
+        epix_crypt::is_xite_address(addr)
             && name.strip_prefix(&format!("data/{addr}/")).is_some_and(|rest| !rest.is_empty())
     })
 }
@@ -808,7 +808,7 @@ pub fn apply_pending_restore(data_root: &Path) {
     for rel in &plan.replace_dirs {
         // Staging only ever plans `data/<address>` trees; anything else in
         // the plan is refused rather than deleted.
-        if !rel.strip_prefix("data/").is_some_and(epix_crypt::is_valid_address) {
+        if !rel.strip_prefix("data/").is_some_and(epix_crypt::is_xite_address) {
             eprintln!("[WARN] Restore skipped an unexpected replace entry {rel:?}");
             continue;
         }
@@ -2512,6 +2512,30 @@ mod tests {
         stage_restore(root, &safety_path, &all_components(), Some("hunter2hunter2"), "0.9").unwrap();
         apply_pending_restore(root);
         assert_eq!(mode(&root.join("private/users.json")), 0o600, "restored seed readable by others");
+    }
+
+    #[test]
+    fn native_xite_directories_are_backed_up_and_accepted_on_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let address =
+            epix_crypt::new_xite_address(&epix_crypt::new_seed(), &epix_crypt::new_seed()).unwrap();
+        let forged = format!("{address}q");
+        let xite = root.join("data").join(&address);
+        std::fs::create_dir_all(&xite).unwrap();
+        std::fs::create_dir_all(root.join("data").join(&forged)).unwrap();
+        std::fs::write(xite.join("content.json"), b"{}").unwrap();
+        assert_eq!(xite_addresses(root).as_slice(), std::slice::from_ref(&address));
+        assert!(!entry_allowed(&format!("data/{forged}/content.json"), &[], &[forged]));
+
+        let parts = ["xites".to_string()];
+        let name = create_backup(root, &parts, None, "0.9", "epix-backup").unwrap();
+        std::fs::write(xite.join("content.json"), b"changed").unwrap();
+        std::fs::write(xite.join("stale.txt"), b"stale").unwrap();
+        stage_restore(root, &root.join("backups").join(name), &parts, None, "0.9").unwrap();
+        apply_pending_restore(root);
+        assert_eq!(std::fs::read(xite.join("content.json")).unwrap(), b"{}");
+        assert!(!xite.join("stale.txt").exists());
     }
 
     #[test]

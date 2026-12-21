@@ -309,12 +309,16 @@ private fun parsedOriginValidation() {
     }
     val old = "http://127.0.0.1:42222"
     val current = "http://127.0.0.1:42225"
-    for (host in listOf("127.0.0.1", "epix-epix1abc123.localhost")) {
+    val nativeHost = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y.localhost"
+    val legacyHost = "epix-epix1g34lhhtdeh24d622g6m755n0j23ae5n5zugs50.localhost"
+    for (host in listOf("127.0.0.1", legacyHost, nativeHost)) {
         val suffix = "/talk.epix/a%2Fb?q=a%2Fb#part%20two"
         check(restoreNodeUrl("http://$host:42222$suffix", old, current) == "http://$host:42225$suffix")
     }
     for (url in listOf("https://example.com/path", "http://127.0.0.1:42223/other",
         "http://127.0.0.1.evil:42222/", "http://user@127.0.0.1:42222/",
+        "http://$nativeHost.evil:42222/", "http://epix1abc.localhost:42222/",
+        "http://epix-$nativeHost:42222/", "http://${legacyHost.removePrefix("epix-")}:42222/",
         "http://epix-epix1abc.localhost.evil:42222/", "http://localhost:42222/")) {
         check(restoreNodeUrl(url, old, current) == url)
     }
