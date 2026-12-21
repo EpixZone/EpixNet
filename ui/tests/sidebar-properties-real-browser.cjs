@@ -71,13 +71,16 @@ async function hybridSigning(page, contentPath) {
   const enrolled = root();
   assert.ok(enrolled.epix_publisher.ml_dsa_65);
   assert.match(enrolled.signs[fixture.address], /^hybrid-v1:/);
-  await wait(page, () => document.querySelector("#checkbox-hybrid")?.disabled);
-  assert.equal(await toggle.isChecked(), true);
+  const status = page.locator(".sidebar .hybrid-status");
+  await status.waitFor();
+  assert.equal(await toggle.isVisible(), false);
+  assert.equal(await status.locator(".hybrid-mode").innerText(), "Enabled");
 
   await open(page);
   await tab(page, "manage");
-  assert.equal(await toggle.isChecked(), true);
-  assert.equal(await toggle.isDisabled(), true, "Enrollment survives a fresh wrapper");
+  await status.waitFor();
+  assert.equal(await toggle.isVisible(), false, "Enrollment survives a fresh wrapper");
+  assert.equal(await status.locator(".hybrid-mode").innerText(), "Enabled");
   fs.appendFileSync(path.join(fixture.xite_dir, "style.css"), "\n/* hybrid update */\n");
   assert.equal(await action(page, "siteSign", sign), "ok");
   const signed = root();
@@ -255,7 +258,7 @@ async function noOverflow(page) {
 
     await clearNotifications(page);
     await hybridSigning(page, contentPath);
-    results.cases.push({items: [7], check: "Owner confirms hybrid signing once. The locked control and signatures persist after reload and re-signing."});
+    results.cases.push({items: [7], check: "Owner confirms hybrid signing once. The read-only status and signatures persist after reload and re-signing."});
 
     await tab(page, "overview"); await clearNotifications(page);
     await action(page, "siteUpdate", () => page.locator("#button-update").click());
@@ -305,9 +308,12 @@ async function noOverflow(page) {
       if (!blacklist) {
         const native = (await call(deleting, "siteInfo")).content.epix_publisher;
         assert.equal(native.v, 2);
-        const locked = deleting.locator("#checkbox-hybrid");
-        assert.equal(await locked.isChecked(), true);
-        assert.equal(await locked.isDisabled(), true, "Hybrid signing is mandatory from creation");
+        const signing = deleting.locator(".sidebar .hybrid-signing");
+        await signing.locator(".hybrid-status").waitFor();
+        assert.equal(await signing.getByRole("switch").count(), 0);
+        assert.equal(await signing.locator(".hybrid-mode").innerText(), "Built in");
+        assert.match(await signing.innerText(), /secp256k1.*ML-DSA-65/);
+        assert.doesNotMatch(await signing.innerText(), /Locked/);
         // Registry compaction can safely defer after a durable deletion intent.
         // Fail the intent write itself to exercise a genuine precommit error.
         await blockFile(path.join(fixture.root, "private/xite-removals.json"), async () => {

@@ -428,13 +428,47 @@ async function testHybridSigning(newPage) {
   assert.equal(publish.params.sign, false);
   assert.equal(publish.params.inner_path, "content.json");
   await waitFor(page, () => document.querySelector(".notifications").textContent.includes("Publishing failed"));
-  assert.equal(await quick.isChecked(), true);
-  assert.equal(await quick.isDisabled(), true);
+  assert.equal(await quick.isVisible(), false);
+  assert.equal(await page.locator(".infopanel .hybrid-mode").innerText(), "Enabled");
   await open(page);
   await tab(page, "manage");
-  assert.equal(await toggle.isChecked(), true);
-  assert.equal(await toggle.isDisabled(), true);
+  assert.equal(await toggle.isVisible(), false);
+  assert.equal(await page.locator(".sidebar .hybrid-mode").innerText(), "Enabled");
   await noOverflow(page);
+  await page.close();
+  reset();
+}
+
+async function testNativeSigning(newPage) {
+  reset();
+  info.settings.own = true;
+  info.privatekey = true;
+  info.content.epix_publisher = {v: 2, secp256k1: "fixture-owner", ml_dsa_65: "fixture-key"};
+  modifiedFiles = ["index.html"];
+  const page = await newPage({viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true});
+  async function checkStatus(panel) {
+    const signing = page.locator(panel + " .hybrid-signing");
+    await signing.locator(".hybrid-status").waitFor();
+    assert.equal(await signing.getByRole("switch").count(), 0);
+    assert.equal(await signing.locator(".hybrid-mode").innerText(), "Built in");
+    assert.match(await signing.innerText(), /This address requires both secp256k1 and post-quantum ML-DSA-65/);
+    assert.doesNotMatch(await signing.innerText(), /Locked/);
+  }
+  await tab(page, "manage");
+  await checkStatus(".sidebar");
+  await refresh(page, "Native publisher");
+  await checkStatus(".sidebar");
+  await page.locator(".sidebar .hybrid-signing").screenshot({path: path.join(output, "native-publisher.png")});
+  await noOverflow(page);
+  await page.locator('.contents-content[data-content-path="data/users/content.json"]').tap();
+  assert.equal(await page.locator(".sidebar .hybrid-status").isVisible(), false);
+  await page.reload();
+  await checkStatus(".infopanel-container.visible");
+  await page.locator(".infopanel").screenshot({path: path.join(output, "native-quick-publish.png")});
+  const start = commands.length;
+  await command(page, "sitePublish", () => page.locator(".infopanel .button-submit").tap());
+  assert.deepEqual(commands.slice(start).map(c => c.cmd).filter(c => ["siteSign", "siteSignHybrid", "sitePublish"].includes(c)),
+    ["siteSign", "sitePublish"], "A native root skips the legacy enrollment flow");
   await page.close();
   reset();
 }
@@ -683,7 +717,8 @@ async function testXiteSigners(newPage) {
     await testXiteSigners(newPage);
     results.cases.push("delegated addresses, stale revisions, direct EVX publishing, wallet confirmation and revocation");
     await testHybridSigning(newPage);
-    results.cases.push("mobile hybrid signing, root-only selection, cancellation, explicit receipt and locked enrollment");
+    await testNativeSigning(newPage);
+    results.cases.push("mobile hybrid enrollment and read-only status on both native publishing panels");
     const page = await newPage();
     assert.equal(await page.locator(".sidebar-donation, .sidebar-donation-note").count(), 0);
     assert.equal(await page.locator('.sidebar a[href="https://fixture.example/support"], .sidebar a[href^="bitcoin:"], .sidebar a[href^="monero:"], .sidebar a[href^="web+cardano:"]').count(), 0,

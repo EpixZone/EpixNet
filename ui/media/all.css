@@ -962,11 +962,29 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 	font-weight: 400;
 	line-height: 1.45;
 }
-.hybrid-signing .hybrid-lock {
-	font-size: 11px;
-	padding: 1px 7px;
-	border: 1px solid var(--properties-border, var(--epix-border));
+.hybrid-signing .hybrid-status:not([hidden]) {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 10px 0 4px;
+	font-weight: 600;
+}
+.hybrid-signing .hybrid-mode {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 8px;
 	border-radius: 12px;
+	font-size: 11px;
+	background: color-mix(in srgb, var(--properties-primary, var(--epix-accent)) 12%, transparent);
+}
+.hybrid-signing .hybrid-mode::before {
+	content: "";
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--properties-primary, var(--epix-accent));
 }
 .notification .hybrid-address {
 	display: block;

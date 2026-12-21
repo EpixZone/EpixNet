@@ -3,7 +3,9 @@
 New Xites and clones use hybrid publishing automatically. Their 63-character
 `epix1…` addresses bind both the secp256k1 and ML-DSA-65 public keys. Every
 root requires both owner signatures, starting with the first `content.json`.
-You can sign updates normally. Hybrid signing stays locked.
+You can sign updates normally. **Hybrid signing** shows **Built in** in
+Content publishing and the modified-files panel. There is no switch to
+turn it off.
 
 Existing Xites keep their addresses, links and aliases. You can enroll a
 43-character Xite in hybrid publishing without moving it. To bind both keys
@@ -44,7 +46,7 @@ seed derivation using the canonical Xite address.
    to also send the update to peers. Check the Xite address and choose
    **Enable and sign**. If prompted, enter the owner's Xite private key.
 
-**Locked** means the root was signed with both keys. Even if no peer
+After enrollment, **Enabled** replaces the switch. Even if no peer
 accepts the publication, enrollment has taken effect locally. To retry,
 choose **Publish** from the menu. Future root updates require both
 signatures. A page inside the Xite cannot request enrollment on its own.

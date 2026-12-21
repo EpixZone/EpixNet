@@ -1094,7 +1094,8 @@ body.theme-dark .sidebar {
 .sidebar .sidebar-properties #checkbox-owned:checked ~ .settings-owned { display: block; }
 .sidebar .sidebar-properties .settings-owned .fields > li + li { border: 0; margin-top: 16px; padding-top: 0; }
 .sidebar .sidebar-properties .hybrid-signing { margin: 4px 0 16px; }
-.sidebar .sidebar-properties .fields .hybrid-signing label { display: flex; margin: 0; }
+.sidebar .sidebar-properties .fields .hybrid-signing label:not([hidden]) { display: flex; margin: 0; }
+.sidebar .sidebar-properties .fields .hybrid-signing label[hidden] { display: none; }
 .sidebar .sidebar-properties .contents { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 8px 0 14px; border: 0; background: transparent; }
 .sidebar .sidebar-properties .contents-content {
     display: inline-flex; align-items: center; min-height: 40px; max-width: 100%; padding: 8px 10px;

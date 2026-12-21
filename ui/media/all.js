@@ -1630,6 +1630,7 @@ if (window.getComputedStyle(document.body).transform) {
     constructor(wrapper) {
       this.wrapper = wrapper;
       this.locked = false;
+      this.native = false;
       this.requested = false;
       this.busy = false;
     }
@@ -1638,7 +1639,11 @@ if (window.getComputedStyle(document.body).transform) {
       const info = this.wrapper.xite_info;
       if (!info) return;
       const root = info.content || {};
-      if (root.epix_publisher && root.epix_publisher.ml_dsa_65) this.locked = true;
+      const publisher = root.epix_publisher;
+      if (publisher && publisher.ml_dsa_65) {
+        this.locked = true;
+        if (publisher.v === 2) this.native = true;
+      }
       const quorum = Number(root.signs_required) > 1;
       if (this.locked || quorum || window.ui_restrict) this.requested = false;
       const path = document.getElementById("input-contents");
@@ -1657,7 +1662,13 @@ if (window.getComputedStyle(document.body).transform) {
         if (!input.disabled) this.requested = input.checked;
         this.refresh();
       };
-      section.querySelector(".hybrid-lock").hidden = !this.locked;
+      // Enrollment is a choice only while the root has no publisher.
+      input.closest("label").hidden = this.locked;
+      const status = section.querySelector(".hybrid-status");
+      status.hidden = !this.locked;
+      const mode = status.querySelector(".hybrid-mode");
+      const text = this.native ? "Built in" : "Enabled";
+      if (mode.textContent !== text) mode.textContent = text;
       section.querySelector(".hybrid-hint").textContent = this.hint(quorum);
     }
 
@@ -1666,7 +1677,8 @@ if (window.getComputedStyle(document.body).transform) {
     }
 
     hint(quorum) {
-      if (this.locked) return "Both signatures are required for every root update.";
+      if (this.native) return "This address requires both secp256k1 and post-quantum ML-DSA-65 signatures on every root update.";
+      if (this.locked) return "Every root update requires both secp256k1 and post-quantum ML-DSA-65 signatures.";
       if (quorum) return "Enrollment requires a single owner approval.";
       return "Adds a post-quantum signature. Permanent after signing.";
     }

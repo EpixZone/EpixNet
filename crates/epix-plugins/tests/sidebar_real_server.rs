@@ -97,7 +97,7 @@ async fn sidebar_actions_use_the_real_server_and_persist() {
     let state = AppState::with_data_dir("sidebar-browser-test", root.path());
     state.set_plugins(vec!["Sidebar".into()]).await;
     // Keep testing explicit enrollment on an older root. The other Xites
-    // in this fixture exercise the new default and its locked toggle.
+    // in this fixture exercise the new default and its read-only status.
     let (address, key) = state.create_legacy_xite().await.unwrap();
     let identity = state.test_support_link_identity("sidebaruser").await;
     state
