@@ -7,7 +7,7 @@
 //! background runtime loops, and - when enabled - in-process Tor).
 
 pub mod mobile_sync;
-mod xid_directory;
+mod user_sync;
 
 use epix_core::{Address, PeerAddr};
 use epix_transport::{TcpTransport, Transport};
@@ -2412,6 +2412,24 @@ async fn log_child_verification_failure(
     }
 }
 
+/// In a normal discovery pass the signed listing already supplied versions.
+/// Selective sites do not request a listing, so they refresh explicit public
+/// includes by exact path and leave user directories to targeted lookups.
+enum ChildScope {
+    All,
+    Public,
+}
+
+impl ChildScope {
+    fn include(&self, path: String) -> Option<(String, f64)> {
+        match self {
+            Self::All => Some((path, 0.0)),
+            Self::Public if path.starts_with(epix_content::user_sync::USERS) => None,
+            Self::Public => Some((path, f64::INFINITY)),
+        }
+    }
+}
+
 async fn sync_child_manifest_levels(
     xite: &mut Xite,
     peers: &[PeerAddr],
@@ -2419,6 +2437,7 @@ async fn sync_child_manifest_levels(
     address: &str,
     ordered: Vec<(String, f64)>,
     t0: std::time::Instant,
+    scope: ChildScope,
 ) -> (Vec<epix_xite::FileEntry>, Vec<String>, usize) {
     use std::collections::{BTreeMap, HashSet};
 
@@ -2484,12 +2503,12 @@ async fn sync_child_manifest_levels(
         let (mut files, includes) =
             verify_current_child_manifests(xite, progress, current, &mut walk).await;
         child_files.append(&mut files);
-        for include in includes {
+        for (include, modified) in includes.into_iter().filter_map(|path| scope.include(path)) {
             if !seen.contains(&include) {
                 pending
                     .entry(include.matches('/').count())
                     .or_default()
-                    .push((include, 0.0));
+                    .push((include, modified));
             }
         }
     }
@@ -2987,7 +3006,9 @@ async fn sync_included_content(
         None => None,
     };
     let (child_files, arrived, deferred) =
-        sync_child_manifest_levels(xite, manifest_peers, progress, address, ordered.clone(), t0).await;
+        sync_child_manifest_levels(
+            xite, manifest_peers, progress, address, ordered.clone(), t0, ChildScope::All,
+        ).await;
     let (mut child_files, arrived, deferred) = if arrived.is_empty()
         && deferred == 0
         && child_files.is_empty()
@@ -2995,7 +3016,7 @@ async fn sync_included_content(
         && swarm.len() > 1
     {
         trace_clone!(t0, "live-peer pass served nothing, retrying over the swarm");
-        sync_child_manifest_levels(xite, &swarm, progress, address, ordered, t0).await
+        sync_child_manifest_levels(xite, &swarm, progress, address, ordered, t0, ChildScope::All).await
     } else {
         (child_files, arrived, deferred)
     };
@@ -3246,7 +3267,7 @@ struct OnDemand {
     /// task that finally dies cannot remove the slot of the clone that took
     /// over from it.
     in_flight_token: std::sync::atomic::AtomicU64,
-    xid_cursors: xid_directory::Cursors,
+    user_cursors: user_sync::Cursors,
     /// Whether Tor is expected to come up (mode != Disable). Gates the
     /// cold-start wait in `await_tor_ready`. Set once, after the Tor mode is
     /// resolved in `serve`.
@@ -3612,8 +3633,8 @@ fn needs_chain_resolve(data_root: &std::path::Path, host: &str) -> bool {
 
 #[async_trait::async_trait]
 impl epix_ui::ContentSyncer for OnDemand {
-    async fn sync_xid_names(&self, address: &str, names: &[String]) -> Result<(), String> {
-        self.pull_xid_names(address, names).await
+    async fn sync_user_directories(&self, address: &str, users: &[String]) -> Result<(), String> {
+        self.pull_users(address, users).await
     }
 
     async fn sync_user_content(&self, address: &str) -> (u64, Vec<String>) {
@@ -3629,10 +3650,17 @@ impl epix_ui::ContentSyncer for OnDemand {
         if !xite.load_content().unwrap_or(false) || xite.includes().is_empty() {
             return (0, Vec::new());
         }
-        if self.state.is_xid_directory(address).await {
-            // The ordinary discovery path enumerates both the remote and
-            // local directory. Branch before even starting a listing probe.
-            self.refresh_xid_directory(&mut xite).await;
+        // Never race a population listing against a selective sync. A root
+        // change can briefly leave the loaded and installed policies out of
+        // step. Wait for the next pass before switching modes in either direction.
+        let opted_in = xite.content.as_ref().is_some_and(epix_content::user_sync::opted_in);
+        if self.state.uses_user_sync(address).await {
+            if opted_in || self.state.is_xid_directory(address).await {
+                self.refresh_users(&mut xite).await;
+            }
+            return (0, Vec::new());
+        }
+        if opted_in {
             return (0, Vec::new());
         }
         let (peers, listing) = user_content_sources(
@@ -5099,7 +5127,7 @@ async fn serve(
         me: me.clone(),
         in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         in_flight_token: std::sync::atomic::AtomicU64::new(0),
-        xid_cursors: Default::default(),
+        user_cursors: Default::default(),
         tor_expected: std::sync::atomic::AtomicBool::new(false),
         tor_always: std::sync::atomic::AtomicBool::new(false),
         resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -6939,7 +6967,7 @@ mod tests {
             network_disabled: false, me: std::sync::Weak::new(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: std::sync::atomic::AtomicU64::new(0),
-            xid_cursors: Default::default(),
+            user_cursors: Default::default(),
             tor_expected: std::sync::atomic::AtomicBool::new(false),
             tor_always: std::sync::atomic::AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -7823,7 +7851,7 @@ mod tests {
             network_disabled: false, me: std::sync::Weak::new(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: AtomicU64::new(0),
-            xid_cursors: Default::default(),
+            user_cursors: Default::default(),
             tor_expected: AtomicBool::new(true),
             tor_always: AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -7868,7 +7896,7 @@ mod tests {
             network_disabled: false, me: me.clone(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: std::sync::atomic::AtomicU64::new(0),
-            xid_cursors: Default::default(),
+            user_cursors: Default::default(),
             tor_expected: std::sync::atomic::AtomicBool::new(false),
             tor_always: std::sync::atomic::AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -7986,7 +8014,7 @@ mod tests {
             me: std::sync::Weak::new(),
             in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             in_flight_token: std::sync::atomic::AtomicU64::new(0),
-            xid_cursors: Default::default(),
+            user_cursors: Default::default(),
             tor_expected: std::sync::atomic::AtomicBool::new(false),
             tor_always: std::sync::atomic::AtomicBool::new(false),
             resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),

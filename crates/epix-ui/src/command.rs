@@ -4,6 +4,7 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod hybrid;
+mod user_sync;
 
 use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
@@ -597,10 +598,10 @@ impl CommandRegistry {
         if restrict && matches!(cmd, "muteAdd" | "muteRemove") {
             return Err(format!("{cmd} is disabled on this gateway"));
         }
-        // optionalHelp / optionalHelpAll start bulk downloads and confirm
-        // with non-ADMIN callers; a gateway's visitors are not its operator.
+        // Gateway visitors cannot start bulk downloads or request targeted
+        // user directories on the operator's behalf.
         if restrict
-            && matches!(cmd, "optionalHelp" | "OptionalHelp" | "optionalHelpAll" | "OptionalHelpAll")
+            && matches!(cmd, user_sync::COMMAND | "optionalHelp" | "OptionalHelp" | "optionalHelpAll" | "OptionalHelpAll")
         {
             return Err(format!("{cmd} is disabled on this gateway"));
         }
@@ -797,6 +798,9 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
+            if inner_cmd == user_sync::COMMAND {
+                return Err("User directories cannot be synced through as".into());
+            }
             if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("Xite signers cannot be accessed through as".into());
             }
@@ -916,6 +920,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(XiteRecoverPrivatekey),
         Arc::new(UserSetXitePrivatekey),
         Arc::new(XiteUpdate),
+        Arc::new(user_sync::UserSync),
         Arc::new(XiteServing { cmd: "sitePause", serving: false }),
         Arc::new(XiteServing { cmd: "siteResume", serving: true }),
         Arc::new(XiteDelete),

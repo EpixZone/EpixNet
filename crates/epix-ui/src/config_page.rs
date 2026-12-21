@@ -269,6 +269,7 @@ fn description(key: &str) -> &'static str {
         "mesh_peers" => "TCP interfaces to join when mesh is enabled. Enter one host:port per line.",
         "mesh_listen" => "Leave blank to refuse incoming mesh links over IP.",
         "optional_files" => "Fetch files as you open them or preload everything. If a publisher blocks preloading, the fallback is on demand or off. Existing xites keep their settings.",
+        "user_sync_mirrors" => "Enter comma-separated Xite addresses (epix1…) to mirror all their signed user directories. Applies to Xites using Selective User Sync. Leave blank for on-demand lookups. xID has a separate setting.",
         "xid_directory_replica" => "Download and serve all public xID key bundles. This can use substantial disk space and bandwidth. Leave off for lookups by name. Keep full copies also enables mirroring.",
         "full_retention" => "Keep all files for every active xite, including existing ones. This overrides publisher defaults. EpixNet asks before exceeding a size limit unless you already approved it.",
         "data_dir" => "On restart, copy identities, settings and xites to this folder. The original data, browser profiles and wallet extension storage stay in the old folder.",

@@ -76,7 +76,8 @@ lookup needs a reachable peer with the signed slot, especially when the
 publisher is offline. Operators can turn off both options to stop mirroring.
 
 Mirrors exchange ordered pages of at most 512 names using the EDX
-`XID_PAGE` capability. A page is a discovery hint. Each manifest and its
+`USER_PAGE` capability. Other Xites can opt into
+[Selective User Sync](edx-user-sync.md) for their own user data. A page is a discovery hint. Each manifest and its
 files must still pass verification. A failed slot is retried without
 blocking later names. Cursors stay in memory and start over after restart.
 Older peers can serve exact paths but cannot supply these pages. A full

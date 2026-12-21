@@ -25,7 +25,10 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::choke::{Choker, Reach, ServeDecision};
 use crate::conn::{Conn, Incoming};
-use crate::msg::{caps, err, Frame, FrameBody, Hello, HelloAck, Req, Resp, NET_ID, XID_PAGE_LIMIT};
+use crate::msg::{
+    caps, err, valid_user_page, Frame, FrameBody, Hello, HelloAck, Req, Resp, NET_ID,
+    USER_CURSOR_BYTES,
+};
 use crate::noise;
 use crate::MAX_FRAME_LEN;
 use std::sync::Mutex;
@@ -126,8 +129,13 @@ pub trait SignedProvider: Send + Sync + 'static {
     async fn get_signed(&self, xite: &str, inner_path: &str) -> Option<Vec<u8>>;
     /// Signed files changed since `since`: (inner_path, modified, size).
     async fn list_signed(&self, xite: &str, since: u64) -> Vec<(String, u64, u64)>;
-    /// Directory replicas return a page after the cursor. An empty page
-    /// completes a sweep. None means this node cannot supply a page.
+    /// Replicas return a page of user manifests after the exclusive cursor.
+    /// An empty page completes a sweep. None means no page is available.
+    async fn list_users(&self, xite: &str, after: &str) -> Option<Vec<(String, u64, u64)>> {
+        self.list_xid(xite, after).await
+    }
+    /// Compatibility hook for providers written before user directory sync.
+    /// New providers implement `list_users`.
     async fn list_xid(&self, _xite: &str, _after: &str) -> Option<Vec<(String, u64, u64)>> {
         None
     }
@@ -772,17 +780,7 @@ async fn handle(
             serve_signed_list(conn, stream, entries).await;
         }
         Req::ListXid { xite, after } => {
-            let page = if caps::supports(ctx.caps & identity.caps, caps::XID_PAGE) {
-                ctx.provider.list_xid(&xite, &after).await
-            } else {
-                None
-            };
-            if let Some(entries) = page.filter(|page| page.len() <= XID_PAGE_LIMIT) {
-                serve_signed_list(conn, stream, entries).await;
-            } else {
-                let resp = Resp::Err { code: err::NOT_FOUND, msg: "no directory page".into() };
-                let _ = conn.respond(stream, resp).await;
-            }
+            serve_user_page(conn, &ctx, identity.caps, stream, &xite, &after).await;
         }
         Req::HasXite { xite } => {
             serve_xite_summary(conn, ctx, stream, xite).await;
@@ -1083,6 +1081,25 @@ async fn serve_signed(conn: Conn, stream: u64, bytes: Vec<u8>) {
             body: FrameBody::Resp { last: true, resp: Resp::Signed { bytes: rest.to_vec() } },
         })
         .await;
+}
+
+async fn serve_user_page(
+    conn: Conn,
+    ctx: &ServeCtx,
+    peer_caps: u32,
+    stream: u64,
+    xite: &str,
+    after: &str,
+) {
+    if caps::supports(ctx.caps & peer_caps, caps::USER_PAGE) && after.len() <= USER_CURSOR_BYTES {
+        let page = ctx.provider.list_users(xite, after).await;
+        if let Some(entries) = page.filter(|entries| valid_user_page(after, entries)) {
+            serve_signed_list(conn, stream, entries).await;
+            return;
+        }
+    }
+    let resp = Resp::Err { code: err::NOT_FOUND, msg: "no directory page".into() };
+    let _ = conn.respond(stream, resp).await;
 }
 
 /// Send `SignedList` across as many frames as it takes. A xite with
@@ -1616,6 +1633,7 @@ mod tests {
     use super::*;
     use crate::choke::{Choker, Reach, FIRST_PAINT_FREE_BYTES};
     use crate::frame;
+    use crate::msg::{USER_PAGE_LIMIT, XID_PAGE_LIMIT};
     use epix_blob::Ns;
 
     const TEST_KEY: &str = "11b913374fe145476b2798a4f6b88753c6228d8ea950f905723bcdbb343df0e7";
@@ -1639,8 +1657,9 @@ mod tests {
         async fn list_signed(&self, _xite: &str, _since: u64) -> Vec<(String, u64, u64)> {
             Vec::new()
         }
+        // Exercise dispatch to a provider using the original method name.
         async fn list_xid(&self, xite: &str, after: &str) -> Option<Vec<(String, u64, u64)>> {
-            if xite != "directory" {
+            if xite != "forum.epix" {
                 return None;
             }
             let start = after
@@ -1776,10 +1795,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xid_replica_pages_past_the_legacy_list_limit_only_after_negotiation() {
+    async fn user_pages_interoperate_with_original_providers_only_after_negotiation() {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = ctx_for(store_in(&dir), Fixture { signed: None, block: false });
-        ctx.caps |= caps::XID_PAGE;
+        ctx.caps |= caps::USER_PAGE;
         let ctx = Arc::new(ctx);
         let cursor = "data/users/user999486.epix/content.json";
         for advertised in [0, caps::XID_PAGE] {
@@ -1790,16 +1809,16 @@ mod tests {
             let task = tokio::spawn(serve_authenticated(
                 server, incoming, ctx.clone(), identity, Reach::Overlay,
             ));
-            let page = crate::fetch::list_xid(&client, "directory", cursor).await;
+            let page = crate::fetch::list_users(&client, "forum.epix", cursor).await;
             if advertised == 0 {
                 assert_eq!(page.unwrap_err().kind(), std::io::ErrorKind::NotFound);
             } else {
                 let page = page.unwrap();
-                assert_eq!(page.len(), XID_PAGE_LIMIT);
+                assert_eq!(page.len(), USER_PAGE_LIMIT);
                 let after = &page.last().unwrap().0;
-                let tail = crate::fetch::list_xid(&client, "directory", after).await.unwrap();
+                let tail = crate::fetch::list_xid(&client, "forum.epix", after).await.unwrap();
                 assert_eq!(tail, vec![("data/users/user999999.epix/content.json".to_string(), 1, 700)]);
-                let end = crate::fetch::list_xid(&client, "directory", &tail[0].0).await.unwrap();
+                let end = crate::fetch::list_users(&client, "forum.epix", &tail[0].0).await.unwrap();
                 assert!(end.is_empty());
             }
             task.abort();

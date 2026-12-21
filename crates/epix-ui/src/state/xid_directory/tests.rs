@@ -1,6 +1,8 @@
-use super::{AppState, XiteStorage, ROOT, RULES, XID_PAGE_LIMIT, XID_XITE_ADDRESS as XID};
+use super::{AppState, XiteStorage, ROOT, XID_XITE_ADDRESS as XID};
 use crate::state::{ContentSyncer, XiteEntry};
+use epix_content::user_sync::RULES;
 use epix_content::xid::{DIRECTORY_BYTES, LOOKUP_LIMIT};
+use epix_edx::msg::USER_PAGE_LIMIT;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -194,14 +196,17 @@ async fn cached_files_must_match_the_accepted_slot_and_remain_unlisted() {
     storage.write(DATA, bytes).unwrap();
     storage.write(extra, b"hello-more").unwrap();
     assert!(state.xid_bundle_files(XID, NAME).await.is_empty());
-    assert!(!state.xid_wants_manifest(XID, TARGET).await);
-    assert!(state.xid_wants_manifest(XID, RULES).await);
-    assert!(state.xid_wants_manifest("ordinary", TARGET).await);
+    assert!(!state.accepts_user_manifest(XID, TARGET).await);
+    assert!(state.accepts_user_manifest(XID, RULES).await);
+    assert!(state.accepts_user_manifest("ordinary", TARGET).await);
     assert!(state
         .edx_read_verified_signed(XID, TARGET, DIRECTORY_BYTES)
         .await
         .is_none());
-    assert!(state.edx_xid_page(XID, "", DIRECTORY_BYTES).await.is_none());
+    assert!(state
+        .edx_user_page(XID, "", DIRECTORY_BYTES)
+        .await
+        .is_none());
     let paths = state.list_modified(XID, 0.0).await;
     assert_eq!(paths.len(), 2);
     assert!(!paths.contains_key(TARGET));
@@ -224,8 +229,8 @@ async fn cached_files_must_match_the_accepted_slot_and_remain_unlisted() {
         .await
         .is_err());
     state.config_set("full_retention", json!(true)).await;
-    assert!(!state.xid_selective(XID).await);
-    assert!(state.xid_wants_manifest(XID, TARGET).await);
+    assert!(!state.selective_user_sync(XID).await);
+    assert!(state.accepts_user_manifest(XID, TARGET).await);
 }
 
 fn slot(i: usize) -> String {
@@ -238,29 +243,32 @@ async fn replica_page_is_lexical_bounded_and_resumes_after_the_cursor() {
     let storage = XiteStorage::new(temp.path());
     let state = directory(&storage).await;
     state.config_set("xid_directory_replica", json!(true)).await;
-    for i in (0..=XID_PAGE_LIMIT).rev() {
+    for i in (0..=USER_PAGE_LIMIT).rev() {
         install(&state, &storage, &slot(i), json!({"modified":10+i}));
     }
     assert!(state
-        .edx_xid_page(XID, "../cursor", DIRECTORY_BYTES)
+        .edx_user_page(XID, "../cursor", DIRECTORY_BYTES)
         .await
         .is_none());
-    let first = state.edx_xid_page(XID, "", DIRECTORY_BYTES).await.unwrap();
-    assert_eq!(first.len(), XID_PAGE_LIMIT);
+    let first = state.edx_user_page(XID, "", DIRECTORY_BYTES).await.unwrap();
+    assert_eq!(first.len(), USER_PAGE_LIMIT);
     assert_eq!(first[0].0, slot(0));
     let last = state
-        .edx_xid_page(XID, &first.last().unwrap().0, DIRECTORY_BYTES)
+        .edx_user_page(XID, &first.last().unwrap().0, DIRECTORY_BYTES)
         .await
         .unwrap();
     assert_eq!(last.len(), 1);
-    assert_eq!(last[0].0, slot(XID_PAGE_LIMIT));
+    assert_eq!(last[0].0, slot(USER_PAGE_LIMIT));
     assert!(state
-        .edx_xid_page(XID, &last[0].0, DIRECTORY_BYTES)
+        .edx_user_page(XID, &last[0].0, DIRECTORY_BYTES)
         .await
         .unwrap()
         .is_empty());
     storage.write(RULES, b"{}").unwrap();
-    assert!(state.edx_xid_page(XID, "", DIRECTORY_BYTES).await.is_none());
+    assert!(state
+        .edx_user_page(XID, "", DIRECTORY_BYTES)
+        .await
+        .is_none());
 }
 
 #[tokio::test]
@@ -301,7 +309,7 @@ async fn million_indexed_paths_support_a_single_bundle_read_and_last_page() {
     );
     state.config_set("xid_directory_replica", json!(true)).await;
     let page = state
-        .edx_xid_page(XID, &slot(999_998), DIRECTORY_BYTES)
+        .edx_user_page(XID, &slot(999_998), DIRECTORY_BYTES)
         .await
         .unwrap();
     assert_eq!(page.len(), 1);

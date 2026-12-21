@@ -20,8 +20,30 @@ use serde::{Deserialize, Serialize};
 /// Network identifier — connections to another net are refused.
 pub const NET_ID: &str = "epixnet-edx-2";
 
-/// Maximum directory manifest hints per ListXid response.
-pub const XID_PAGE_LIMIT: usize = 512;
+/// Maximum signed user manifest hints per directory page.
+pub const USER_PAGE_LIMIT: usize = 512;
+/// Original name used by xID-only clients.
+pub use USER_PAGE_LIMIT as XID_PAGE_LIMIT;
+
+/// Each path is also a possible cursor. This keeps even a full page
+/// within the client's eight-frame budget, including row overhead.
+pub const USER_CURSOR_BYTES: usize = 512;
+
+/// Enforce transport limits in both directions. The Xite's directory
+/// policy decides which paths are valid and who may sign each manifest.
+pub(crate) fn valid_user_page(after: &str, entries: &[(String, u64, u64)]) -> bool {
+    if entries.len() > USER_PAGE_LIMIT {
+        return false;
+    }
+    let mut previous = after;
+    for (path, _, _) in entries {
+        if path.len() > USER_CURSOR_BYTES || path.as_str() <= previous {
+            return false;
+        }
+        previous = path;
+    }
+    true
+}
 
 /// Capability bitflags in `Hello::caps`.
 pub mod caps {
@@ -57,8 +79,10 @@ pub mod caps {
     pub const EVX_PING: u32 = 1 << 6;
     /// Understands one-use EVX request channels. No guest is advertised.
     pub const EVX_CONNECT: u32 = 1 << 7;
-    /// Understands ListXid. Only a replica serves directory pages.
-    pub const XID_PAGE: u32 = 1 << 8;
+    /// Understands user directory pages. Each Xite decides whether to serve them.
+    pub const USER_PAGE: u32 = 1 << 8;
+    /// Original name for the same negotiated bit.
+    pub use USER_PAGE as XID_PAGE;
 
     /// Whether every bit in `required` was advertised by the peer.
     pub const fn supports(advertised: u32, required: u32) -> bool {
@@ -192,10 +216,11 @@ pub enum Req {
     EvxPing { xite: String, nonce: [u8; 32] },
     /// One step of a private EVX exchange, answered by `Resp::Payload`.
     EvxConnect(crate::evx::Packet),
-    /// One page of xID manifest hints in ascending path order. The cursor
+    /// One page of user manifest hints in ascending path order. The cursor
     /// is the last path seen (exclusive), or empty to start. A terminal
     /// empty SignedList ends this sweep. Sizes are unknown (zero) until
-    /// an exact GetSigned. Requires `caps::XID_PAGE`.
+    /// an exact GetSigned. Requires `caps::USER_PAGE`. Keep the original
+    /// wire name and layout for peers that only support the xID directory.
     ListXid { xite: String, after: String },
 }
 
@@ -431,7 +456,7 @@ mod tests {
         let bits = [
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
-            caps::XID_PAGE,
+            caps::USER_PAGE,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -443,6 +468,18 @@ mod tests {
         assert!(caps::supports(combined, caps::INLINE_MERGE));
         assert!(caps::supports(combined, caps::MESH | caps::INLINE_MERGE));
         assert!(!caps::supports(caps::MESH, caps::INLINE_MERGE));
+    }
+
+    #[test]
+    fn user_pages_preserve_the_xid_capability_and_wire_layout() {
+        assert_eq!(caps::USER_PAGE, 1 << 8);
+        assert!(caps::supports(caps::XID_PAGE, caps::USER_PAGE));
+        let request = Req::ListXid {
+            xite: "forum".into(),
+            after: "data/users/ava.epix/content.json".into(),
+        };
+        let expected = b"\x11\x05forum\x20data/users/ava.epix/content.json";
+        assert_eq!(postcard::to_stdvec(&request).unwrap(), expected);
     }
 
     /// Postcard encodes variants by index: this pins the current

@@ -78,7 +78,7 @@ impl epix_ui::state::EdxFetcher for DiscoveryFetcher {
             })
             .collect()
     }
-    async fn list_xid(
+    async fn list_users(
         &self,
         _: PeerAddr,
         _: &str,
@@ -185,7 +185,7 @@ impl epix_ui::state::EdxFetcher for DiscoveryFetcher {
     }
 }
 
-fn resolver(dir: &tempfile::TempDir, state: &Arc<AppState>) -> Arc<OnDemand> {
+pub(super) fn resolver(dir: &tempfile::TempDir, state: &Arc<AppState>) -> Arc<OnDemand> {
     Arc::new_cyclic(|me| OnDemand {
         state: state.clone(),
         data_root: dir.path().to_path_buf(),
@@ -194,7 +194,7 @@ fn resolver(dir: &tempfile::TempDir, state: &Arc<AppState>) -> Arc<OnDemand> {
         me: me.clone(),
         in_flight: tokio::sync::Mutex::new(HashMap::new()),
         in_flight_token: std::sync::atomic::AtomicU64::new(0),
-        xid_cursors: Default::default(),
+        user_cursors: Default::default(),
         tor_expected: std::sync::atomic::AtomicBool::new(false),
         tor_always: std::sync::atomic::AtomicBool::new(false),
         resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -477,7 +477,7 @@ async fn xid_million_name_lookup_requests_only_rules_and_the_selected_name() {
     state.set_content_syncer(resolver(&dir, &state)).await;
     state.add_peers(&address, [fetcher.seed.clone()]).await;
     let directory = &fetcher.directory;
-    assert!(state.xid_selective(&address).await);
+    assert!(state.selective_user_sync(&address).await);
     state.sync_user_content(&address).await;
     assert_eq!(
         *directory.reads.lock().unwrap(),
@@ -513,7 +513,7 @@ async fn xid_million_name_lookup_requests_only_rules_and_the_selected_name() {
     state
         .config_set("xid_directory_replica", serde_json::json!(true))
         .await;
-    assert!(!state.xid_selective(&address).await);
+    assert!(!state.selective_user_sync(&address).await);
     state.sync_user_content(&address).await;
     assert!(storage.exists(first));
     state.sync_user_content(&address).await;

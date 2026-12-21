@@ -1,12 +1,12 @@
-//! An xID directory is addressed by name. A normal client never has to
+//! Selective EDX user directories. A normal client never has to
 //! discover its population, including users already cached on this device.
 
 use super::{
-    stage_child_manifest, sync_declared_child_data, sync_deferred_children, validated_xite_address,
-    verify_current_child_manifests, AppState, OnDemand, PeerAddr, Xite, XiteStorage,
-    CHILD_APPLY_CONCURRENCY,
+    stage_child_manifest, sync_child_manifest_levels, sync_declared_child_data,
+    sync_deferred_children, validated_xite_address, verify_current_child_manifests, AppState,
+    ChildScope, OnDemand, PeerAddr, Xite, XiteStorage, CHILD_APPLY_CONCURRENCY,
 };
-use epix_content::xid::{valid_name, DIRECTORY_BYTES, LOOKUP_LIMIT, RULES, USERS};
+use epix_content::user_sync::{opted_in, valid_user, LOOKUP_LIMIT, MANIFEST_BYTES, RULES, USERS};
 use epix_ui::state::InboundUpdate;
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,46 +17,49 @@ pub(super) use mirror::Cursors;
 const PEER_LIMIT: usize = 6;
 
 impl OnDemand {
-    pub(super) async fn pull_xid_names(
-        &self,
-        address: &str,
-        names: &[String],
-    ) -> Result<(), String> {
-        if names.is_empty() {
+    pub(super) async fn pull_users(&self, address: &str, users: &[String]) -> Result<(), String> {
+        if users.is_empty() {
             return Ok(());
         }
         if self.network_disabled {
-            return Err("xID lookup unavailable while offline".into());
+            return Err("User lookup unavailable while offline".into());
         }
-        if names.len() > LOOKUP_LIMIT || names.iter().any(|name| !valid_name(name)) {
-            return Err("Invalid xID lookup batch".into());
+        let addr = validated_xite_address(address, "user lookup target")?;
+        let xid = self.state.is_xid_directory(address).await;
+        if users.len() > LOOKUP_LIMIT || !users.iter().all(|user| valid_slot(user, xid)) {
+            return Err("Invalid user directory lookup".into());
         }
-        let addr = validated_xite_address(address, "xID lookup target")?;
         let dir = self.data_root.join("data").join(addr.as_str());
         let mut xite = Xite::new(addr, XiteStorage::new(dir));
-        if !xite.load_content().map_err(|e| e.to_string())? {
-            return Err("xID root manifest unavailable".into());
+        if !self.state.uses_user_sync(address).await
+            || !xite.load_content().map_err(|e| e.to_string())?
+            || (!xid && !xite.content.as_ref().is_some_and(opted_in))
+        {
+            return Err("Selective user sync unavailable".into());
         }
-        let peers = self.xid_peers(address).await;
-        pull(&self.state, &mut xite, names, &peers).await
+        let peers = self.user_peers(address).await;
+        pull(&self.state, &mut xite, users, &peers).await
     }
 
-    pub(super) async fn refresh_xid_directory(&self, xite: &mut Xite) {
-        let peers = self.xid_peers(xite.address.as_str()).await;
-        let names: Vec<_> = self
-            .state
-            .identities()
-            .await
-            .iter()
-            .map(|id| id.xid())
-            .collect();
-        let _ = pull(&self.state, xite, &names, &peers).await;
-        if !self.state.xid_selective(xite.address.as_str()).await {
+    pub(super) async fn refresh_users(&self, xite: &mut Xite) {
+        let address = xite.address.as_str().to_owned();
+        let peers = self.user_peers(&address).await;
+        if peers.is_empty() {
+            return;
+        }
+        let users = self.state.local_sync_users(&address).await;
+        let _ = pull(&self.state, xite, &users, &peers).await;
+        if !self.state.is_xid_directory(&address).await {
+            refresh_public_includes(&self.state, xite, &address, &peers).await;
+        }
+        if self.state.uses_user_sync(&address).await
+            && !self.state.selective_user_sync(&address).await
+        {
             mirror::resume(self, xite, &peers).await;
         }
     }
 
-    async fn xid_peers(&self, address: &str) -> Vec<PeerAddr> {
+    async fn user_peers(&self, address: &str) -> Vec<PeerAddr> {
         let mut peers = self.state.fetch_session_peers(address, PEER_LIMIT).await;
         if peers.is_empty() {
             peers = self.discover_content_peers(address).await;
@@ -71,10 +74,53 @@ impl OnDemand {
     }
 }
 
-fn user_paths(names: &[String]) -> Vec<String> {
+/// The ordinary recursive walk still handles every signed non-user include.
+/// Start only at root-declared paths, never ListSigned or a disk-wide scan.
+async fn refresh_public_includes(
+    state: &Arc<AppState>,
+    xite: &mut Xite,
+    address: &str,
+    peers: &[PeerAddr],
+) {
+    let paths: Vec<_> = xite
+        .includes()
+        .into_iter()
+        .filter_map(|path| ChildScope::Public.include(path))
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let _sync = state.begin_child_sync(address).await;
+    let start = Instant::now();
+    let (files, arrived, _) = sync_child_manifest_levels(
+        xite,
+        peers,
+        Some(state),
+        address,
+        paths,
+        start,
+        ChildScope::Public,
+    )
+    .await;
+    let (arrived, ()) = tokio::join!(
+        sync_declared_child_data(xite, Some(state), address, peers, files, arrived),
+        sync_deferred_children(Some(state), address, peers, start),
+    );
+    state.clear_bad_files(address, &arrived).await;
+}
+
+fn valid_slot(user: &str, xid: bool) -> bool {
+    if xid {
+        epix_content::xid::valid_name(user)
+    } else {
+        valid_user(user)
+    }
+}
+
+fn user_paths(names: &[String], xid: bool) -> Vec<String> {
     let mut paths: Vec<_> = names
         .iter()
-        .filter(|name| valid_name(name))
+        .filter(|name| valid_slot(name, xid))
         .map(|name| format!("{USERS}{name}/content.json"))
         .collect();
     paths.sort_unstable();
@@ -91,15 +137,19 @@ pub(super) async fn pull(
     peers: &[PeerAddr],
 ) -> Result<(), String> {
     if peers.is_empty() {
-        return Err("No xID peers available".into());
+        return Err("No user directory peers available".into());
     }
     let address = xite.address.as_str().to_owned();
     let _sync = state.begin_child_sync(&address).await;
     let mut paths = Vec::new();
-    if xite
-        .includes()
-        .iter()
-        .any(|path| path == "data/content.json")
+    let xid = state.is_xid_directory(&address).await;
+    // Only the built-in directory may reach its rules through an ancestor.
+    // An opted-in Xite declares the rules directly in its signed root.
+    if xid
+        && xite
+            .includes()
+            .iter()
+            .any(|path| path == "data/content.json")
     {
         paths.push("data/content.json".to_string());
     }
@@ -110,7 +160,7 @@ pub(super) async fn pull(
     for ancestor in &paths {
         fetch_page(state, &address, &mut live, std::slice::from_ref(ancestor)).await?;
     }
-    let users = user_paths(names);
+    let users = user_paths(names, xid);
     for page in users.chunks(CHILD_APPLY_CONCURRENCY) {
         fetch_page(state, &address, &mut live, page).await?;
     }
@@ -155,7 +205,7 @@ async fn fetch_page(
     }
     peers.retain(|peer| live.contains(peer));
     if peers.is_empty() {
-        return Err("No xID peer answered the lookup".into());
+        return Err("No directory peer answered the lookup".into());
     }
     Ok(())
 }
@@ -191,7 +241,7 @@ async fn fetch_path(
         };
         reachable.push(peer);
         let Some(bytes) = bytes else { continue };
-        if bytes.len() as u64 > DIRECTORY_BYTES {
+        if bytes.len() as u64 > MANIFEST_BYTES {
             continue;
         }
         let Some(modified) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -209,7 +259,7 @@ async fn fetch_path(
             Ok(InboundUpdate::Deferred) => return (reachable, true),
             Ok(InboundUpdate::Applied | InboundUpdate::NotChanged) => break,
             Err(error) => {
-                tracing::debug!(%error, "xID manifest candidate rejected");
+                tracing::debug!(%error, "User manifest candidate rejected");
             }
         }
     }

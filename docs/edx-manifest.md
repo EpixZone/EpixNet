@@ -6,6 +6,9 @@ the signing/verification model is completely unchanged, and pre-EDX
 verifiers simply ignore them (unknown fields are already part of the
 signed payload and accepted).
 
+For on-demand signed user directories, see
+[EDX Selective User Sync](edx-user-sync.md).
+
 ## Per-file fields (inside `files` / `files_optional` entries)
 
 | Field | Meaning |

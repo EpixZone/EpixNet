@@ -420,7 +420,7 @@ async fn xid_refresh_accepts_newer_signed_bundle_from_second_peer_only() {
     assert!(xite.load_content().unwrap());
     tokio::time::timeout(
         Duration::from_secs(30),
-        crate::xid_directory::pull(
+        crate::user_sync::pull(
             &reader.state,
             &mut xite,
             &["alice.epix".into()],
@@ -433,4 +433,130 @@ async fn xid_refresh_accepts_newer_signed_bundle_from_second_peer_only() {
     assert_eq!(storage.read(TARGET).unwrap(), fresh);
     assert_eq!(storage.read(BUNDLE).unwrap(), PAYLOAD);
     assert!(!storage.exists(UNRELATED));
+}
+
+/// The ordinary user_contents verifier admits an address-signed application
+/// file. Only the mirror has the second author's data until this reader also
+/// opts into mirroring. All transfers use the live loopback EDX service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selective_user_sync_keeps_public_includes_and_fetches_one_author() {
+    use epix_content::user_sync::{MANIFEST_BYTES, RULES};
+
+    const NESTED: &str = "section/more/content.json";
+    let reader = Node::new().await;
+    let source = Node::new().await;
+    let owner = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&owner).unwrap();
+    let first = epix_crypt::new_seed();
+    let second = epix_crypt::new_seed();
+    let user = epix_crypt::privatekey_to_address(&first).unwrap();
+    let other = epix_crypt::privatekey_to_address(&second).unwrap();
+    let target = format!("data/users/{user}/content.json");
+    let unrelated = format!("data/users/{other}/content.json");
+    let item = format!("data/users/{user}/catalog.json");
+    let sign = |key: &str, path: &str, mut content: serde_json::Value| {
+        content["address"] = json!(address);
+        content["inner_path"] = json!(path);
+        content["modified"] = json!(10);
+        epix_content::sign(&mut content, key).unwrap();
+        serde_json::to_vec(&content).unwrap()
+    };
+    let root = sign(
+        &owner,
+        "content.json",
+        json!({
+            "user_sync": "selective", "files": {},
+            "includes": { (RULES): {}, (MANIFEST): {} }
+        }),
+    );
+    let rules = sign(
+        &owner,
+        RULES,
+        json!({
+            "files": {},
+            "user_contents": {
+                "permission_rules": { ".*": { "max_size": 100_000 } },
+                "cert_signers": {}, "permissions": {}
+            }
+        }),
+    );
+    let public = sign(
+        &owner,
+        MANIFEST,
+        json!({ "files": {}, "includes": { "more/content.json": {} } }),
+    );
+    let nested = sign(&owner, NESTED, json!({ "files": {} }));
+    let catalog = sign(
+        &first,
+        &target,
+        json!({
+            "files": { "catalog.json": {
+                "size": PAYLOAD.len(), "sha512": XiteStorage::hash_bytes(PAYLOAD),
+                "b3": ObjId::of(PAYLOAD).to_string()
+            }}
+        }),
+    );
+    let sibling = sign(&second, &unrelated, json!({ "files": {} }));
+    source
+        .state
+        .config_set("user_sync_mirrors", json!(address))
+        .await;
+    source
+        .install(
+            &address,
+            &root,
+            &[
+                (RULES, &rules),
+                (MANIFEST, &public),
+                (NESTED, &nested),
+                (&target, &catalog),
+                (&item, PAYLOAD),
+                (&unrelated, &sibling),
+            ],
+        )
+        .await;
+    let storage = reader.install(&address, &root, &[]).await;
+    let state = &reader.state;
+    state.config_set("xid_directory_replica", json!(true)).await;
+    assert!(state.selective_user_sync(&address).await);
+    state
+        .set_content_syncer(crate::clone_discovery_tests::resolver(
+            &reader.profile,
+            state,
+        ))
+        .await;
+    state.add_peers(&address, [source.peer.clone()]).await;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        state.sync_user_content(&address).await;
+        assert_eq!(storage.read(RULES).unwrap(), rules);
+        assert_eq!(storage.read(NESTED).unwrap(), nested);
+        assert!(!storage.exists(&target));
+        assert!(!storage.exists(&unrelated));
+        state
+            .sync_user_directories(&address, &[user])
+            .await
+            .unwrap();
+        assert_eq!(storage.read(&target).unwrap(), catalog);
+        assert_eq!(storage.read(&item).unwrap(), PAYLOAD);
+        assert!(!storage.exists(&unrelated));
+        assert!(state
+            .edx_read_verified_signed(&address, &target, MANIFEST_BYTES)
+            .await
+            .is_none());
+        assert!(state
+            .edx_user_page(&address, "", MANIFEST_BYTES)
+            .await
+            .is_none());
+        state.config_set("user_sync_mirrors", json!(address)).await;
+        state.sync_user_content(&address).await;
+        assert_eq!(storage.read(&unrelated).unwrap(), sibling);
+        let page = state
+            .edx_user_page(&address, "", MANIFEST_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 2);
+    })
+    .await
+    .expect("selective and mirror sync should finish");
 }

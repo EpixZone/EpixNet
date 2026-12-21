@@ -1,9 +1,7 @@
 //! Canonical directory slots. Check names before constructing paths or
 //! making network requests. Ownership still comes from chain verification.
 
-pub const USERS: &str = "data/users/";
-pub const RULES: &str = "data/users/content.json";
-pub const LOOKUP_LIMIT: usize = 64;
+pub use crate::user_sync::{LOOKUP_LIMIT, RULES, USERS};
 pub const DIRECTORY_BYTES: u64 = 512 * 1024;
 
 pub fn valid_name(name: &str) -> bool {

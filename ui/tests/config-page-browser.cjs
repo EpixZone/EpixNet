@@ -158,6 +158,9 @@ async function run() {
     assert.ok(await page.locator("#bottom-restart").isHidden());
     await category("Storage");
     assert.equal(await field("optional_files").inputValue(), "prefetch_only");
+    const mirror = field("user_sync_mirrors");
+    assert.equal(await mirror.inputValue(), "");
+    await mirror.fill("epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g");
     await field("full_retention").check();
     await category("Identities");
     page.once("dialog", dialog => dialog.dismiss());
@@ -167,6 +170,7 @@ async function run() {
     await page.locator("#discard").click();
     assert.ok(await page.locator("#bottom-save").isHidden());
     assert.ok(!await field("full_retention").isChecked());
+    assert.equal(await mirror.inputValue(), "");
 
     for (const width of [390, 320]) {
       await page.setViewportSize({width, height: 844});
@@ -210,10 +214,13 @@ async function run() {
     assert.ok(!await automatic.isChecked(), "manual privacy mode survives a reload");
     await automatic.check();
     await basic.locator("[name=channel_enabled]").check();
+    const forum = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+    await basic.locator("[name=user_sync_mirrors]").fill(forum);
     await basic.locator("[name=startup_browser]").selectOption("none");
     await Promise.all([basic.waitForEvent("load"), basic.getByRole("button", {name: "Save settings", exact: true}).click()]);
     assert.equal(config().channel_enabled, "true");
     assert.equal(config().channel_auto_verify_senders, "true");
+    assert.equal(config().user_sync_mirrors, forum);
     assert.equal(config().browser, "system");
     assert.equal(config().open_browser, "false");
     assert.deepEqual(errors, []);

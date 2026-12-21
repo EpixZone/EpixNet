@@ -2,11 +2,9 @@
 //! enumerate the population or advertise the names it has looked up.
 
 use super::{
-    canonical_address, read_regular_xite_file_bounded, AppState, PeerAddr, XiteStorage,
-    XID_XITE_ADDRESS,
+    canonical_address, read_regular_xite_file_bounded, AppState, XiteStorage, XID_XITE_ADDRESS,
 };
-use epix_content::xid::{self, manifest_name, valid_name, RULES, USERS};
-use epix_edx::msg::XID_PAGE_LIMIT;
+use epix_content::xid::{self, manifest_name, valid_name, USERS};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
@@ -75,30 +73,6 @@ impl AppState {
         self.resolve_xite(&xites, address).is_some_and(|entry| {
             directory_address(&canonical_address(entry.content.as_ref(), address))
         })
-    }
-
-    /// Only explicit retention settings can commit a node to the entire directory.
-    pub async fn xid_selective(&self, address: &str) -> bool {
-        self.is_xid_directory(address).await
-            && !self.config_bool("xid_directory_replica", false).await
-            && !self.config_bool("full_retention", false).await
-    }
-
-    /// Never accept unsolicited contact updates or disclose a reader's lookup
-    /// history via GetSigned. A linked local identity may publish its own slot.
-    pub async fn xid_wants_manifest(&self, address: &str, path: &str) -> bool {
-        if !path.starts_with(USERS) || path == RULES || !self.xid_selective(address).await {
-            return true;
-        }
-        let Some(name) = manifest_name(path) else {
-            return false;
-        };
-        self.user
-            .read()
-            .await
-            .identities()
-            .iter()
-            .any(|identity| identity.xid() == name)
     }
 
     pub async fn sync_xid_names(&self, address: &str, names: &[String]) -> Result<(), String> {
@@ -210,140 +184,6 @@ impl AppState {
             return Vec::new();
         };
         read_bundles(&storage, &prefix, &content)
-    }
-
-    async fn directory_storage(&self, address: &str) -> Option<(String, XiteStorage)> {
-        let xites = self.xites.read().await;
-        let entry = self.resolve_xite(&xites, address)?;
-        Some((
-            canonical_address(entry.content.as_ref(), address),
-            entry.storage.clone(),
-        ))
-    }
-
-    pub async fn edx_list_xid(
-        &self,
-        peer: PeerAddr,
-        address: &str,
-        after: &str,
-    ) -> Option<Result<Option<Vec<(String, u64, u64)>>, String>> {
-        let fetcher = self.edx_fetcher.read().await.clone()?;
-        Some(fetcher.list_xid(peer, address, after).await)
-    }
-
-    /// Ordered range lookup over the installed verified index. The cursor is
-    /// exclusive, so concurrent inserts cannot shift subsequent pages.
-    pub async fn edx_xid_page(
-        &self,
-        address: &str,
-        after: &str,
-        max_bytes: u64,
-    ) -> Option<Vec<(String, u64, u64)>> {
-        if !after.is_empty() && manifest_name(after).is_none() {
-            return None;
-        }
-        let _activation = self.xite_activation_gate.clone().read_owned().await;
-        let (canonical, storage) = self.directory_storage(address).await?;
-        if !directory_address(&canonical) || self.xid_selective(&canonical).await {
-            return None;
-        }
-        let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
-        self.xid_listing_entry(&canonical, &storage, ROOT, max_bytes)?;
-        self.xid_listing_entry(&canonical, &storage, RULES, max_bytes)?;
-        // Hints must advance even over a window of damaged local files.
-        // GetSigned validates current bytes and authority at retrieval.
-        let chains = self
-            .verified_manifest_chains
-            .read()
-            .expect("verified_manifest_chains");
-        let contents = self
-            .verified_manifest_contents
-            .read()
-            .expect("verified_manifest_contents");
-        let contents = contents.get(&canonical)?;
-        Some(
-            chains
-                .get(&canonical)?
-                .range::<str, _>((Excluded(after.max(USERS)), Unbounded))
-                .take_while(|(path, _)| path.starts_with(USERS))
-                .filter(|(path, _)| manifest_name(path).is_some())
-                .take(XID_PAGE_LIMIT)
-                .filter_map(|(path, _)| {
-                    let modified = contents.get(path)?.get("modified")?.as_f64()?;
-                    Some((path.clone(), modified as u64, 0))
-                })
-                .collect(),
-        )
-    }
-
-    fn xid_listing_entry(
-        &self,
-        canonical: &str,
-        storage: &XiteStorage,
-        path: &str,
-        max_bytes: u64,
-    ) -> Option<(f64, u64)> {
-        let content = self.verified_manifest_content_locked(canonical, path)?;
-        let bytes = read_regular_xite_file_bounded(storage, path, max_bytes).ok()?;
-        if serde_json::from_slice::<Value>(&bytes).ok()? != content {
-            return None;
-        }
-        Some((content.get("modified")?.as_f64()?, bytes.len() as u64))
-    }
-
-    /// Legacy discovery stays bounded too. Readers list only public manifests.
-    pub(super) async fn xid_public_listing(
-        &self,
-        address: &str,
-        since: f64,
-        max_bytes: u64,
-    ) -> Vec<(String, u64, u64)> {
-        let mut listing = Vec::new();
-        {
-            let _activation = self.xite_activation_gate.clone().read_owned().await;
-            let Some((canonical, storage)) = self.directory_storage(address).await else {
-                return listing;
-            };
-            let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
-            let mut paths = vec![ROOT];
-            if self
-                .verified_manifest_content_locked(&canonical, "data/content.json")
-                .is_some()
-            {
-                paths.push("data/content.json");
-            }
-            paths.push(RULES);
-            for path in paths {
-                let Some((modified, size)) =
-                    self.xid_listing_entry(&canonical, &storage, path, max_bytes)
-                else {
-                    return listing;
-                };
-                if modified > since {
-                    listing.push((path.to_owned(), modified as u64, size));
-                }
-            }
-        }
-        if let Some(page) = self.edx_xid_page(address, "", max_bytes).await {
-            let _activation = self.xite_activation_gate.clone().read_owned().await;
-            let Some((canonical, storage)) = self.directory_storage(address).await else {
-                return Vec::new();
-            };
-            let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
-            for (path, _, _) in page {
-                if let Some((modified, size)) = self.xid_listing_entry(
-                    &canonical,
-                    &storage,
-                    &path,
-                    max_bytes.min(xid::DIRECTORY_BYTES),
-                ) {
-                    if modified > since {
-                        listing.push((path, modified as u64, size));
-                    }
-                }
-            }
-        }
-        listing
     }
 }
 

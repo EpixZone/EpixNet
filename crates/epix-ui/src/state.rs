@@ -11,6 +11,7 @@ pub(crate) mod xite_signers;
 mod tracker_contribution;
 mod tracker_lists;
 mod user_content_sync;
+mod user_sync;
 pub use tracker_contribution::TrackerContribution;
 mod xite_removal_progress;
 mod xite_removal_transaction;
@@ -197,8 +198,13 @@ pub trait ContentSyncer: Send + Sync {
     async fn sync_user_content(&self, address: &str) -> (u64, Vec<String>);
 
     /// Refresh only these validated directory slots. Never fall back to a census.
-    async fn sync_xid_names(&self, _address: &str, _names: &[String]) -> Result<(), String> {
-        Err("targeted xID sync is unavailable".into())
+    async fn sync_user_directories(&self, _address: &str, _users: &[String]) -> Result<(), String> {
+        Err("selective user sync is unavailable".into())
+    }
+
+    /// Trusted channel callers retain their narrower identity policy.
+    async fn sync_xid_names(&self, address: &str, names: &[String]) -> Result<(), String> {
+        self.sync_user_directories(address, names).await
     }
 }
 
@@ -474,7 +480,7 @@ pub trait EdxFetcher: Send + Sync {
     ) -> Result<Option<Vec<(String, u64, u64)>>, String>;
 
     /// Full mirrors only. Older peers can still answer exact GetSigned requests.
-    async fn list_xid(
+    async fn list_users(
         &self, _peer: PeerAddr, _address: &str, _after: &str,
     ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
         Ok(None)
@@ -4369,6 +4375,7 @@ pub struct AppState {
     /// Included/user-content syncer, installed by the node.
     content_syncer: RwLock<Option<Arc<dyn ContentSyncer>>>,
     xid_requests: xid_directory::Requests,
+    user_requests: user_sync::Requests,
     /// One included-content pull per serving registration, shared by clone and resync.
     user_content_syncs: user_content_sync::Passes,
     /// Content-addressed EDX object store (bao-verified sparse objects +
@@ -6268,6 +6275,7 @@ impl AppState {
             peer_finder: RwLock::new(None),
             content_syncer: RwLock::new(None),
             xid_requests: Default::default(),
+            user_requests: Default::default(),
             user_content_syncs: std::sync::Mutex::new(HashMap::new()),
             edx_store: RwLock::new(None),
             store_mutation_blocked: AtomicBool::new(false),
@@ -9621,7 +9629,7 @@ impl AppState {
         // still arrives from an ephemeral port unless its handshake advertised
         // a fileserver port; trackers cover clearnet self-advertising, so
         // those are not recorded here.
-        if from.is_overlay() && !self.is_xid_directory(xite).await {
+        if from.is_overlay() && !self.uses_user_sync(xite).await {
             got.push(from.clone());
         }
         // Only absorb addresses that round-trip through the packed wire form.
@@ -9638,7 +9646,7 @@ impl AppState {
         self.add_peers(xite, got).await;
 
         let mut reply = self.pex_peers(xite, need, &exclude).await;
-        if self.xid_selective(xite).await {
+        if self.selective_user_sync(xite).await {
             return reply;
         }
 
@@ -9681,8 +9689,8 @@ impl AppState {
     /// include / per-user content.json on disk.
     pub async fn list_modified(&self, address: &str, since: f64) -> serde_json::Map<String, Value> {
         let mut out = serde_json::Map::new();
-        if self.is_xid_directory(address).await {
-            for (path, modified, _) in self.xid_public_listing(address, since, 8 * 1024 * 1024).await {
+        if self.uses_user_sync(address).await {
+            for (path, modified, _) in self.user_public_listing(address, since, 8 * 1024 * 1024).await {
                 out.insert(path, json!(modified));
             }
             return out;
@@ -9737,8 +9745,8 @@ impl AppState {
             let epoch = self.verified_index_epoch(&canonical);
             (canonical, xite.storage.root().to_path_buf(), epoch)
         };
-        if self.is_xid_directory(&canonical).await {
-            return self.xid_public_listing(address, since, max_bytes).await;
+        if self.uses_user_sync(&canonical).await {
+            return self.user_public_listing(address, since, max_bytes).await;
         }
         let slot = {
             let mut memos = self.edx_signed_list_memos.lock().unwrap();
@@ -9913,7 +9921,7 @@ impl AppState {
         inner_path: &str,
         max_bytes: u64,
     ) -> Option<Vec<u8>> {
-        if !self.xid_wants_manifest(address, inner_path).await {
+        if !self.accepts_user_manifest(address, inner_path).await {
             return None;
         }
         let is_manifest = inner_path == "content.json"
@@ -10492,7 +10500,7 @@ impl AppState {
             }
         };
         let mut advert = self.self_advert().await;
-        if !can_advertise || self.xid_selective(&key).await {
+        if !can_advertise || self.selective_user_sync(&key).await {
             // Empty clones still discover peers, but cannot serve even the
             // signed root. Advertising them would crowd actual holders out of
             // the tracker reply. A verified partial copy remains useful: it
@@ -14579,7 +14587,7 @@ impl AppState {
         // A local commit must reach readers even if every outbound link
         // stalls. Always advertise the hint, including when the best-effort
         // push budget is busy. Never queue unbounded payloads on mobile.
-        let relay_slot = self.xid_wants_manifest(canonical, &pending.inner_path).await;
+        let relay_slot = self.accepts_user_manifest(canonical, &pending.inner_path).await;
         if relay_slot {
             self.record_update_hint(canonical, pending.modified as i64).await;
         }
@@ -19261,7 +19269,7 @@ impl AppState {
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
-        let selective = self.xid_selective(address).await;
+        let selective = self.selective_user_sync(address).await;
         for peer in ours.iter().take(max_peers) {
             let have = if selective {
                 ours.iter().filter(|p| !p.is_private()).cloned().collect()
@@ -29134,6 +29142,11 @@ impl AppState {
             if !self.xite_update_is_current(address, generation).await {
                 return;
             }
+            // Visiting a user's page once does not subscribe the reader
+            // to further automatic requests for that user's merge files.
+            if !self.accepts_user_manifest(address, &content_path).await {
+                continue;
+            }
             let (f, u) = self
                 .resync_merge_dir_for_registration(address, generation, &content_path, &content, &peers)
                 .await;
@@ -31898,8 +31911,8 @@ impl AppState {
         sender_peers: Vec<PeerAddr>,
     ) -> Result<InboundUpdate, String> {
         // Only internal, explicitly requested pulls set defer_required_fetch.
-        if !payload.defer_required_fetch && !self.xid_wants_manifest(xite, inner_path).await {
-            return Err("this reader does not mirror the requested xID".into());
+        if !payload.defer_required_fetch && !self.accepts_user_manifest(xite, inner_path).await {
+            return Err("this reader does not mirror the requested user".into());
         }
         // A xite may be served under aliases (raw address + `.epix` name); an
         // update applies to every key sharing the pushed canonical address.
@@ -32765,7 +32778,7 @@ impl AppState {
         can_republish: bool,
     ) {
         if outcome.relay_ready {
-            if !can_republish && self.xid_wants_manifest(canonical, &finish.inner_path).await {
+            if !can_republish && self.accepts_user_manifest(canonical, &finish.inner_path).await {
                 self.record_update_hint(canonical, modified).await;
             }
             return;
@@ -32807,7 +32820,7 @@ impl AppState {
         can_republish: bool,
     ) {
         if !outcome.relay_ready || !can_republish
-            || !self.xid_wants_manifest(&finish.keys[0], &finish.inner_path).await
+            || !self.accepts_user_manifest(&finish.keys[0], &finish.inner_path).await
         {
             return;
         }
@@ -35046,7 +35059,7 @@ impl AppState {
             return Default::default();
         };
         // A publisher's retention policy cannot turn a reader into an xID mirror.
-        if !reader && self.xid_selective(address).await {
+        if !reader && self.selective_user_sync(address).await {
             return Default::default();
         }
         let policy = if reader {

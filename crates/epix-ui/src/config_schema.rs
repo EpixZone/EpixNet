@@ -92,6 +92,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     // applies to existing xites as well, regardless of publisher defaults.
     ("Storage", "download_optional_default", "Download optional files on demand", "true", "bool"),
     ("Storage", "autodownloadoptional_default", "Preload optional files", "false", "bool"),
+    ("Storage", "user_sync_mirrors", "Mirror Xite user directories", "", "text"),
     ("Storage", "xid_directory_replica", "Mirror the xID directory", "false", "bool"),
     ("Storage", "full_retention", "Keep full copies", "false", "bool"),
     // --- Storage. `data_dir` is special: the value is the live data root and
@@ -217,6 +218,12 @@ pub fn mobile_sync_minutes(value: &serde_json::Value) -> Option<u64> {
 }
 
 pub const SYNC_INTERVAL_ERROR: &str = "Enter a whole number from 0 to 10080 minutes. Use 0 to turn off background sync.";
+
+pub(crate) fn mirror_addresses(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+}
 
 #[cfg(test)]
 mod tests {

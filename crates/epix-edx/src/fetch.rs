@@ -16,7 +16,7 @@ use epix_blob::store::Store;
 use epix_blob::{Ns, ObjId};
 
 use crate::conn::Conn;
-use crate::msg::{err, FrameBody, Req, Resp, XID_PAGE_LIMIT};
+use crate::msg::{err, valid_user_page, FrameBody, Req, Resp, USER_CURSOR_BYTES, USER_PAGE_LIMIT};
 
 // Client-side caps on a multi-frame reply. The peer decides when a stream
 // ends (`last: true`), so every drain loop needs its own budget or a peer
@@ -532,26 +532,27 @@ pub async fn list_signed(
     signed_list_reply(conn, request, MAX_LIST_ENTRIES, MAX_REPLY_FRAMES).await
 }
 
-/// Ask a peer advertising `caps::XID_PAGE` for one bounded directory page.
-/// The caller validates xID names and fetches each manifest independently.
-pub async fn list_xid(
+/// Ask a peer advertising `caps::USER_PAGE` for one bounded directory page.
+/// The caller validates each hint against the Xite's signed directory rules
+/// and fetches each manifest independently with `GetSigned`.
+pub async fn list_users(
     conn: &Conn,
     xite: &str,
     after: &str,
 ) -> std::io::Result<Vec<(String, u64, u64)>> {
+    if after.len() > USER_CURSOR_BYTES {
+        return Err(proto_err("oversize user directory cursor"));
+    }
     let request = Req::ListXid { xite: xite.into(), after: after.into() };
-    // Even 512 full-length user directory names fit comfortably in eight
-    // frames. Bound bytes as well as rows before trusting a peer's paths.
-    let entries = signed_list_reply(conn, request, XID_PAGE_LIMIT, 8).await?;
-    let mut previous = after;
-    for (path, _, _) in &entries {
-        if path.as_str() <= previous {
-            return Err(proto_err("non-advancing xID page"));
-        }
-        previous = path;
+    let entries = signed_list_reply(conn, request, USER_PAGE_LIMIT, 8).await?;
+    if !valid_user_page(after, &entries) {
+        return Err(proto_err("invalid user directory page"));
     }
     Ok(entries)
 }
+
+/// Original entry point for clients that only mirror xID.
+pub use list_users as list_xid;
 
 async fn signed_list_reply(
     conn: &Conn,
@@ -1117,23 +1118,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xid_pages_reject_repeated_cursors_reordered_paths_and_excess_rows() {
+    async fn user_pages_reject_long_or_repeated_cursors_reordered_paths_and_excess_rows() {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (client, _incoming) = Conn::start(a, true);
         let (server, mut incoming) = Conn::start(b, false);
         let entry = |i| (format!("data/users/user{i:06}.epix/content.json"), 1, 700);
+        let oversized = "z".repeat(USER_CURSOR_BYTES + 1);
+        tokio::select! {
+            result = list_users(&client, "forum.epix", &oversized) => {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            }
+            _ = incoming.recv() => panic!("oversize cursors must fail before transmission"),
+        }
         for entries in [
             vec![entry(0)],
             vec![entry(2), entry(1)],
             vec![entry(1), entry(1)],
-            (1..=XID_PAGE_LIMIT + 1).map(entry).collect(),
+            vec![(oversized, 1, 700)],
+            (1..=USER_PAGE_LIMIT + 1).map(entry).collect(),
         ] {
             let send = async {
                 let request = incoming.recv().await.unwrap();
                 server.respond(request.stream, Resp::SignedList { entries }).await.unwrap();
             };
             let cursor = entry(0).0;
-            let (result, ()) = tokio::join!(list_xid(&client, "directory", &cursor), send);
+            let (result, ()) = tokio::join!(list_users(&client, "forum.epix", &cursor), send);
             assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         }
     }
