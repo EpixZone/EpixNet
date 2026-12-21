@@ -426,6 +426,8 @@ jobs:
         run: python3 scripts/test-evx-pulley-runtime.py
       - name: Test macOS packaging policy
         run: python3 packaging/macos/test-evx-package.py
+      - name: Test macOS installer detach and conversion retries
+        run: bash packaging/macos/test-finish-dmg.sh
       - name: Test macOS browser branding
         run: python3 packaging/macos/test-firefox-branding.py
       - name: Test signed XPC transport fixtures and lifecycle limits
