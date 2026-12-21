@@ -327,10 +327,7 @@ tell application "Finder"
 end tell
 OSA
   sync
-  hdiutil detach "$DEV" >/dev/null 2>&1 || hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true
-
-  # Convert to a compressed, read-only image for shipping.
-  hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
+  bash "$REPO_ROOT/packaging/macos/finish-dmg.sh" "$DEV" "$MOUNT" "$RW" "$DMG"
   rm -f "$RW"; rm -rf "$STAGE"
 
   if [ -n "${EPIX_SIGN_ID:-}" ]; then
