@@ -188,7 +188,10 @@ async fn independent_profiles_publish_receive_revoke_and_recover() {
         .invoke("sitePublish", json!({"inner_path":CHILD,"sign":false}))
         .await
         .unwrap_err();
-    assert!(retry.contains("unverified content cannot publish"), "{retry}");
+    assert!(
+        retry.contains("unverified content cannot publish"),
+        "{retry}"
+    );
     assert!(super::verify_publication(&developer.json(ROOT), CHILD, &proof).is_err());
     owner.sign("web", &revoked, true).await.unwrap();
     assert!(epix_content::verify_signer(
@@ -322,4 +325,78 @@ async fn ordinary_signing_cannot_adopt_an_edited_grant_or_reverse_a_revocation()
     owner.storage.write(ROOT, &revoked).unwrap();
     owner.state.sign_xite(&owner.address, &key).await.unwrap();
     assert_eq!(owner.json(ROOT)["includes"][CHILD][POLICY], json!({}));
+}
+
+async fn restore_from_seed(site: &Profile, original: &Profile) -> Profile {
+    let restored = Profile::new(Some(site)).await;
+    let seed = zeroize::Zeroizing::new(original.state.master_seed().await);
+    // Reconstruct only the user identity, without copying any Xite settings,
+    // signing keys, grants or private files from the original profile.
+    *restored.state.user.write().await = epix_user::User::from_seed(&seed).unwrap();
+    restored
+}
+
+#[tokio::test]
+async fn restored_developer_seed_recreates_only_the_key_for_the_same_xite() {
+    let owner = Profile::new(None).await;
+    let original = Profile::new(Some(&owner)).await;
+    let key = original.list().await;
+    owner.grant("web", &key["public_key"]).await.unwrap();
+    let wrong = Profile::new(Some(&owner)).await;
+    let unknown = wrong.list().await;
+    assert_ne!(unknown["public_key"], key["public_key"]);
+    assert!(wrong.sign("web", &unknown, false).await.is_err());
+    let other = Profile::new(None).await;
+    let different = restore_from_seed(&other, &original).await;
+    assert_ne!(different.list().await["public_key"], key["public_key"]);
+
+    let restored = restore_from_seed(&owner, &original).await;
+    assert!(restored
+        .state
+        .xite_privatekey(&owner.address)
+        .await
+        .is_none());
+    let active = restored.list().await;
+    assert_eq!(active["public_key"], key["public_key"]);
+    assert_eq!(active["fingerprint"], key["fingerprint"]);
+    assert_eq!(active["directories"][0]["can_sign"], true);
+    restored.storage.write(CHILD, &owner.bytes(CHILD)).unwrap();
+    restored.storage.write(FILE, b"restored developer").unwrap();
+    restored.sign("web", &active, false).await.unwrap();
+    owner.storage.write(FILE, &restored.bytes(FILE)).unwrap();
+    assert_eq!(
+        restored.send_to(&owner, CHILD).await.unwrap(),
+        InboundUpdate::Applied
+    );
+    owner.revoke(&key["fingerprint"]).await;
+    let after = restore_from_seed(&owner, &original).await;
+    let revoked = after.list().await;
+    assert_eq!(revoked["public_key"], key["public_key"]);
+    assert_eq!(revoked["directories"][0]["can_sign"], false);
+    assert!(after.sign("web", &revoked, false).await.is_err());
+}
+
+#[tokio::test]
+async fn restored_owner_seed_recovers_both_keys_for_indexed_native_xites() {
+    let owner = Profile::new(None).await;
+    let original = owner.json(ROOT);
+    let restored = restore_from_seed(&owner, &owner).await;
+    assert_eq!(restored.list().await["can_manage"], false);
+    assert_eq!(
+        restored.state.recover_privatekey(&restored.address).await,
+        "ok"
+    );
+    let recovered = restored.list().await;
+    assert_eq!(recovered["can_manage"], true);
+    assert_ne!(
+        original["epix_publisher"]["ml_dsa_65"],
+        recovered["public_key"]
+    );
+    restored
+        .grant("web", &recovered["public_key"])
+        .await
+        .unwrap();
+    let signed = restored.json(ROOT);
+    assert_eq!(signed["epix_publisher"], original["epix_publisher"]);
+    assert!(epix_content::verify_signer(&signed, &owner.address));
 }

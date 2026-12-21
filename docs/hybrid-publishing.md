@@ -33,6 +33,17 @@ This lets the node reconstruct both public keys before computing the
 63-character Xite address. Enrolled legacy Xites retain their original
 seed derivation using the canonical Xite address.
 
+For a native Xite created by this profile, restoring the master seed and
+the signed root with its original `address_index` lets the node recover
+the owner's account key and derive the same ML-DSA key. Keep a separate
+backup of any imported owner key that was created outside the profile.
+
+Directory publishing uses a different derivation. Restoring a developer's
+profile seed and syncing the same Xite recreates their public key without
+any saved per-Xite key. All aliases for that Xite use the same key. Each
+other Xite gets a different key. The current signed root still decides
+access, so restoring a backup cannot undo a revocation.
+
 ## Enroll an existing 43-character Xite
 
 ### From the signing interface
