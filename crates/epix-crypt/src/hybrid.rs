@@ -177,11 +177,29 @@ impl Proof {
         message: &str,
         pin: &str,
     ) -> bool {
+        fingerprint(&self.ml_dsa_65).as_deref() == Some(pin)
+            && self.verify_scope(xite, signer, role, purpose, message)
+    }
+
+    /// A native address commits to both publisher keys. Unlike an identity
+    /// or a legacy Xite, it needs no separately established fingerprint.
+    pub fn verify_native_publisher(&self, address: &str, purpose: &str, message: &str) -> bool {
+        crate::is_pq_xite(address)
+            && self.verify_scope(address, address, "publisher", purpose, message)
+    }
+
+    fn verify_scope(
+        &self,
+        xite: &str,
+        signer: &str,
+        role: &str,
+        purpose: &str,
+        message: &str,
+    ) -> bool {
         if self.xite != xite
             || self.signer != signer
             || self.role != role
             || self.purpose != purpose
-            || fingerprint(&self.ml_dsa_65).as_deref() != Some(pin)
         {
             return false;
         }
@@ -219,6 +237,7 @@ mod tests {
         };
         let mut proof = sign(&owner, &[4; 32]).unwrap();
         assert!(verify(&proof));
+        assert!(proof.verify_native_publisher(&address, "listing", "nonce"));
         assert!(sign(&owner, &[5; 32]).is_err());
         assert!(sign(&crate::new_private_key(), &[4; 32]).is_err());
 
@@ -229,6 +248,7 @@ mod tests {
         proof.secp256k1 = crate::sign_keccak(&body, &owner).unwrap();
         proof.signature = sign_detached(&[5; 32], super::MESSAGE_DOMAIN, body.as_bytes()).unwrap();
         assert!(!verify(&proof));
+        assert!(!proof.verify_native_publisher(&address, "listing", "nonce"));
         proof.role = "identity".into();
         assert!(proof.transcript("nonce").is_err());
     }

@@ -123,10 +123,7 @@ async fn sign(s: &WsSession, site: &str, p: &Value, role: &str) -> Result<Value,
         return Ok(out);
     }
     let purpose = text(p, "purpose")?;
-    let message = text(p, "message")?;
-    if message.len() > 4096 || message.is_empty() {
-        return Err("Supply a challenge of 1 to 4096 bytes".into());
-    }
+    let message = challenge(p)?;
     let item = Proof::sign(&key, &seed, site, role, purpose, message)?;
     if role == "publisher" {
         let root = s.state.content(s.address()?).await.ok_or("Missing root")?;
@@ -137,6 +134,14 @@ async fn sign(s: &WsSession, site: &str, p: &Value, role: &str) -> Result<Value,
         consent(s, site, &signer, purpose, message).await?;
     }
     Ok(output(item))
+}
+
+fn challenge(p: &Value) -> Result<&str, String> {
+    let message = text(p, "message")?;
+    if message.len() > 4096 || message.is_empty() {
+        return Err("Supply a challenge of 1 to 4096 bytes".into());
+    }
+    Ok(message)
 }
 
 fn encrypt(site: &str, p: &Value) -> Result<Value, String> {
@@ -181,6 +186,15 @@ impl WsCommand for Hybrid {
     }
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let p = p.as_array().and_then(|a| a.first()).unwrap_or(p);
+        // A directory checks a public proof for the listed Xite. No session
+        // rebinding, target lookup, or private credential access is involved.
+        if self.0 == "hybridVerifyPublisher" {
+            return Ok(Value::Bool(proof(p)?.verify_native_publisher(
+                text(p, "address")?,
+                text(p, "purpose")?,
+                challenge(p)?,
+            )));
+        }
         let site = origin(s).await?;
         match self.0 {
             "hybridSign" => sign(s, &site, p, "identity").await,
@@ -382,6 +396,16 @@ mod tests {
                 .unwrap(),
             true
         );
+        // Even an enrolled legacy publisher requires a separately trusted pin.
+        let unpinned = json!({"address":site, "purpose":"listing", "message":"confirm-123",
+            "proof":signed["proof"]});
+        assert_eq!(
+            registry
+                .dispatch(&wrapper, "hybridVerifyPublisher", &unpinned, 5)
+                .await
+                .unwrap(),
+            false
+        );
         state.sign_xite(&site, &key).await.unwrap();
         let next = state.content(&site).await.unwrap();
         assert!(first["epix_publisher"].is_object());
@@ -430,6 +454,61 @@ mod tests {
             pins.push(signed["fingerprint"].clone());
         }
         assert_ne!(pins[0], pins[1]);
+    }
+
+    #[tokio::test]
+    async fn directory_can_verify_a_native_publisher_without_the_listed_xite() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("hybrid", dir.path());
+        let (directory, _) = state.create_legacy_xite().await.unwrap();
+        let page = WsSession::new_wrapper(state.clone(), Some(directory.clone()));
+        let registry = CommandRegistry::with_defaults();
+        let publisher_dir = tempfile::tempdir().unwrap();
+        let publisher = AppState::with_data_dir("hybrid", publisher_dir.path());
+        let (site, _) = publisher.create_xite().await.unwrap();
+        let local = WsSession::new_trusted(publisher, Some(site.clone()));
+        let challenge = json!({"purpose":"listing", "message":"claim:alice"});
+        let packet = registry
+            .dispatch(&local, "siteSignHybridMessage", &challenge, 1)
+            .await
+            .unwrap();
+        let params = json!({"address":site, "purpose":"listing", "message":"claim:alice", "proof":packet["proof"]});
+        let cmd = "hybridVerifyPublisher";
+        assert_eq!(
+            registry.dispatch(&page, cmd, &params, 2).await.unwrap(),
+            true
+        );
+        assert!(state.content(&site).await.is_none());
+
+        // Scope comes from the listing, never from the supplied proof.
+        let (other, _) = state.create_xite().await.unwrap();
+        for (field, changed) in [
+            ("address", other.as_str()),
+            ("address", directory.as_str()),
+            ("purpose", "login"),
+            ("message", "claim:bob"),
+        ] {
+            let mut altered = params.clone();
+            altered[field] = json!(changed);
+            assert_eq!(
+                registry.dispatch(&page, cmd, &altered, 3).await.unwrap(),
+                false
+            );
+        }
+        for field in ["signature", "secp256k1", "role", "signer", "xite"] {
+            let mut altered = params.clone();
+            altered["proof"][field] = json!("invalid");
+            assert_eq!(
+                registry.dispatch(&page, cmd, &altered, 4).await.unwrap(),
+                false
+            );
+        }
+        let mut invalid = params.clone();
+        invalid["message"] = json!("x".repeat(4097));
+        assert!(registry.dispatch(&page, cmd, &invalid, 5).await.is_err());
+        let mut malformed = params;
+        malformed["proof"] = json!(null);
+        assert!(registry.dispatch(&page, cmd, &malformed, 6).await.is_err());
     }
 
     #[tokio::test]
