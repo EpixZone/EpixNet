@@ -17,6 +17,7 @@
 //! (X25519 with ML-KEM-1024) and a Triple Ratchet. There is no other engine.
 
 mod cutover;
+mod directory;
 mod ratchet_control;
 mod rescan;
 mod registry;
@@ -31,6 +32,8 @@ pub(crate) mod unclaimed;
 mod waiting;
 
 use async_trait::async_trait;
+pub(crate) use directory::append_pending_actions;
+use directory::{load_published_bundles, BundleQuery};
 use base64::Engine as _;
 use epix_channel::{ChannelDb, IdentityDb, RevokedDevice};
 use epix_envelope::{Engine, IdentitySecret, PendingOutbound, ProcessOutcome};
@@ -389,9 +392,9 @@ async fn channel_staging_guard(
 
 /// Normalize a recipient id to its user directory name (`name.epix`).
 pub(crate) fn norm_xid(x: &str) -> String {
-    let x = x.trim().trim_end_matches('.');
+    let x = x.trim().trim_end_matches('.').to_ascii_lowercase();
     if x.ends_with(".epix") {
-        x.to_string()
+        x
     } else {
         format!("{x}.epix")
     }
@@ -840,12 +843,6 @@ async fn build_identities(state: &Arc<AppState>, ms: &ChannelState) -> LocalIden
     out
 }
 
-/// Trial-decrypt a batch of pool records into the private index; push a
-/// `channelEvent` per newly-indexed message. Returns whether a NEW session formed
-/// (so the caller can re-scan for out-of-order records). Does not itself re-scan.
-/// Every user's published key bundle on the xite, keyed by normalized xid. The
-/// map is bounded by the number of xite users; used by the first-contact
-/// anti-spoof check (sender_xid → bundle.ik).
 /// The per-device bundle filename for a linked-identity address. `epix1…`
 /// addresses are bech32 (`[0-9a-z]` only), so this is filesystem- and
 /// permission-regex-safe: `data-<auth>.json` matches `data-[0-9a-z]+\.json`.
@@ -859,12 +856,8 @@ pub(crate) fn device_bundle_file(auth: &str) -> String {
 fn bundle_path_parts(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("data/users/")?;
     let (dir, file) = rest.rsplit_once('/')?;
-    if dir.contains('/') {
-        return None; // only the immediate user directory
-    }
-    let is_bundle =
-        file == "data.json" || (file.starts_with("data-") && file.ends_with(".json"));
-    is_bundle.then_some((dir, file))
+    (epix_content::xid::valid_name(dir) && epix_content::xid::bundle_filename(file))
+        .then_some((dir, file))
 }
 
 fn bundle_xid_matches_directory(bundle: &Value, canonical_dir: &str) -> bool {
@@ -881,8 +874,8 @@ fn bundle_filename_matches_auth(file: &str, bundle: &Value) -> bool {
     file == "data.json" || file == device_bundle_file(auth)
 }
 
-/// Every currently-published key bundle, grouped by xID name to the name's active
-/// device bundles. Revocation decisions come from one fresh, finality-bound
+/// Active device bundles for the xID names in this operation.
+/// Revocation decisions come from one fresh, finality-bound
 /// identity snapshot per name. Only an address explicitly marked revoked becomes
 /// a durable tombstone. An address absent from a definite snapshot is blocked for
 /// that refresh, but is not tombstoned, so a newly-linked device can become usable
@@ -968,7 +961,6 @@ impl PublishedBundles {
 }
 
 type PublishedBundleMap = std::collections::HashMap<String, Vec<Value>>;
-type CandidateMap = std::collections::HashMap<String, Vec<signing::Device>>;
 type SessionPeerMap =
     std::collections::HashMap<String, Vec<epix_channel::SessionPeer>>;
 
@@ -978,79 +970,17 @@ struct PublishedBundleSources<'a> {
     sessions_by_name: &'a SessionPeerMap,
 }
 
-/// Published device bundles from the directory, classified against the chain.
-async fn load_published_bundles(
-    state: &Arc<AppState>,
-    ms: &ChannelState,
-) -> Result<PublishedBundles, String> {
-    let db = &ms.db;
-    let engine = ms.engine.as_ref();
-    let mut out = PublishedBundles::default();
-    let mut by_name = read_published_bundle_files(state, ms, &mut out).await;
-    let sessions_by_name = session_peers_by_name(db, &mut by_name)?;
-    include_local_identity_names(db, &mut by_name)?;
-
-    let mut newly_revoked = Vec::<RevokedDevice>::new();
-    let sources = PublishedBundleSources {
-        state,
-        ms,
-        sessions_by_name: &sessions_by_name,
-    };
-    for (name, devs) in by_name {
-        classify_published_name(
-            &sources,
-            name,
-            devs,
-            &mut out,
-            &mut newly_revoked,
-        )
-        .await?;
-    }
-    // Never bind a legacy session to a directory file rejected by pinning.
-    db.backfill_session_peer_auth(&published_auth_bindings(engine, &out.active))
-        .map_err(|error| error.to_string())?;
-    db.remember_revoked_devices(&newly_revoked, now_ms())
-        .map_err(|error| error.to_string())?;
-    if !newly_revoked.is_empty() {
-        registry::share_revocations(state, &newly_revoked)?;
-    }
-    Ok(out)
-}
-
-async fn read_candidate_bundle(
-    state: &AppState,
-    xite: &str,
-    path: &str,
-) -> Option<(String, Value)> {
+/// A file from the selected, signed manifest still has to bind its device
+/// address and name to the exact slot. Never follow a bundle's own xID to
+/// another directory or use it to select a chain query.
+fn candidate_bundle(name: &str, path: &str, bytes: &[u8]) -> Option<Value> {
     let (dir, file) = bundle_path_parts(path)?;
-    let name = norm_xid(dir);
-    let bytes = state.read_xite_file(xite, path).await?;
-    let bundle = serde_json::from_slice(&bytes).ok()?;
-    // The directory supplies the name, and the signed device address must
-    // also match its secondary filename when it uses one.
-    (bundle_xid_matches_directory(&bundle, &name)
-        && bundle_filename_matches_auth(file, &bundle))
-        .then_some((name, bundle))
-}
-
-async fn read_published_bundle_files(
-    state: &AppState,
-    ms: &ChannelState,
-    out: &mut PublishedBundles,
-) -> CandidateMap {
-    let mut by_name = CandidateMap::new();
-    for path in state.list_xite_files(&ms.directory).await {
-        let Some((name, bundle)) = read_candidate_bundle(state, &ms.directory, &path).await else {
-            continue;
-        };
-        // Do not initiate a chain lookup on the strength of a legacy or invalid file.
-        if let Some(device) = signing::Device::verified(ms, &name, bundle) {
-            by_name.entry(name).or_default().push(device);
-        } else {
-            out.untrusted.insert(name);
-        }
+    if dir != name {
+        return None;
     }
-    by_name
+    let bundle = serde_json::from_slice(bytes).ok()?;
+    (bundle_xid_matches_directory(&bundle, name) && bundle_filename_matches_auth(file, &bundle))
+        .then_some(bundle)
 }
 
 fn published_auth_bindings(
@@ -1069,31 +999,6 @@ fn published_auth_bindings(
         }
     }
     bindings
-}
-
-fn session_peers_by_name(
-    db: &ChannelDb,
-    by_name: &mut CandidateMap,
-) -> Result<SessionPeerMap, String> {
-    let mut sessions_by_name = SessionPeerMap::new();
-    for peer in db.session_peers().map_err(|e| e.to_string())? {
-        let name = norm_xid(&peer.xid);
-        sessions_by_name.entry(name.clone()).or_default().push(peer);
-        // Query chain status even when every bundle for this established peer
-        // was removed or has not synced on this node.
-        by_name.entry(name).or_default();
-    }
-    Ok(sessions_by_name)
-}
-
-fn include_local_identity_names(
-    db: &ChannelDb,
-    by_name: &mut CandidateMap,
-) -> Result<(), String> {
-    for identity in db.identities().map_err(|error| error.to_string())? {
-        by_name.entry(norm_xid(&identity.xid)).or_default();
-    }
-    Ok(())
 }
 
 async fn published_identity_snapshot(
@@ -1338,6 +1243,7 @@ struct IndexProgress {
     new_session: bool,
     deferred_sent_copy: bool,
     pending_errors: Vec<String>,
+    unresolved: bool,
 }
 
 impl IndexProgress {
@@ -1405,15 +1311,16 @@ fn process_batch_blocking(
     send_lock: &tokio::sync::Mutex<()>,
     rescans: &rescan::Rescans,
 ) -> Result<(Vec<Value>, IndexProgress), String> {
+    let unresolved = std::cell::Cell::new(false);
     let ctx = epix_envelope::ProcessContext {
         channel,
         now_ms: now,
         resolve_bundle: |xid: &str| -> Vec<Value> {
-            bundles
-                .active
-                .get(&norm_xid(xid))
-                .cloned()
-                .unwrap_or_default()
+            let active = bundles.active.get(&norm_xid(xid));
+            if active.is_none() {
+                unresolved.set(true);
+            }
+            active.cloned().unwrap_or_default()
         },
         peer_active: |xid: &str, peer_ik: &str| -> Option<bool> {
             let xid = norm_xid(xid);
@@ -1445,7 +1352,11 @@ fn process_batch_blocking(
     }
     .map_err(|error| error.to_string())?;
     let mut events: Vec<Value> = Vec::new();
-    let mut progress = IndexProgress { pending_errors, ..Default::default() };
+    let mut progress = IndexProgress {
+        pending_errors,
+        unresolved: unresolved.get(),
+        ..Default::default()
+    };
     for outcome in outcomes {
         if matches!(
             outcome,
@@ -1516,6 +1427,7 @@ pub(crate) async fn channel_readiness(
 async fn index_context(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
+    query: BundleQuery<'_>,
 ) -> Result<Option<Arc<IndexContext>>, String> {
     let Some(channel) = channel_address(state, ms).await else {
         return Ok(None);
@@ -1523,7 +1435,7 @@ async fn index_context(
     // Published bundles, so that the check of a first contact's sender can
     // look a name up inside spawn_blocking.
     let bundles =
-        load_published_bundles(state, ms)
+        load_published_bundles(state, ms, query)
             .await
             .map_err(|e| format!("channel revocation refresh failed closed: {e}"))?;
     Ok(Some(Arc::new(IndexContext { channel, bundles })))
@@ -1535,28 +1447,38 @@ async fn index_batch(
     ms: &Arc<ChannelState>,
     batch: IndexBatch,
 ) -> Result<IndexProgress, String> {
-    let has_work = match &batch {
-        IndexBatch::Records(records) => !records.is_empty(),
-        IndexBatch::PendingOpeners => {
-            let db = ms.db.clone();
-            tokio::task::spawn_blocking(move || db.prune_and_check_pending(now_ms()))
-                .await
-                .map_err(|e| format!("pending mail cleanup task failed: {e}"))?
-                .map_err(|e| e.to_string())?
-        }
-    };
-    if !has_work {
-        return Ok(IndexProgress::default());
+    match &batch {
+        IndexBatch::PendingOpeners => return index_pending(state, ms).await,
+        IndexBatch::Records(records) if records.is_empty() => return Ok(IndexProgress::default()),
+        IndexBatch::Records(_) => {}
     }
     // Read after the records were: see `index_with`.
     let identities = build_identities(state, ms).await;
     if identities.keys.is_empty() {
         return Ok(IndexProgress::default());
     }
-    let Some(context) = index_context(state, ms).await? else {
+    let Some(context) = index_context(state, ms, BundleQuery::Scan).await? else {
         return Ok(IndexProgress::default());
     };
     index_with(state, ms, &context, identities, batch).await
+}
+
+/// Once a first contact opens privately, consult only its claimed name.
+/// This also handles a quarantined record after a restart, or after the
+/// relevant signed bundle arrives independently of the original pool record.
+async fn index_pending(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+) -> Result<IndexProgress, String> {
+    let claims = directory::PendingClaims::for_channel(ms).await?;
+    if claims.is_empty() {
+        return Ok(IndexProgress::default());
+    }
+    let Some(context) = index_context(state, ms, BundleQuery::Pending(&claims)).await? else {
+        return Ok(IndexProgress::default());
+    };
+    let identities = build_identities(state, ms).await;
+    index_pass(state, ms, &context, identities, IndexBatch::PendingOpeners).await
 }
 
 /// Index the whole retained pool, one shard file at a time, so that a pass
@@ -1593,7 +1515,7 @@ async fn index_shards(
             continue;
         }
         if context.is_none() {
-            context = index_context(state, ms).await?;
+            context = index_context(state, ms, BundleQuery::Scan).await?;
         }
         let Some(context) = &context else {
             return Ok(total);
@@ -1624,6 +1546,22 @@ async fn index_scan(
 /// for the generations that existed when the record was on this node: one
 /// made later cannot have sealed it.
 async fn index_with(
+    state: &Arc<AppState>,
+    ms: &Arc<ChannelState>,
+    context: &Arc<IndexContext>,
+    identities: LocalIdentities,
+    batch: IndexBatch,
+) -> Result<IndexProgress, String> {
+    let mut progress = index_pass(state, ms, context, identities, batch).await?;
+    if progress.unresolved {
+        // Check cached keys and, when allowed, fetch the missing sender's
+        // keys now so a first message can arrive on this same scan.
+        progress.add(&index_pending(state, ms).await?);
+    }
+    Ok(progress)
+}
+
+async fn index_pass(
     state: &Arc<AppState>,
     ms: &Arc<ChannelState>,
     context: &Arc<IndexContext>,
@@ -2063,6 +2001,7 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelSessionInfo),
             Arc::new(ChannelKeyBundlePublish),
             Arc::new(ChannelKeyLookup),
+            Arc::new(directory::ChannelVerifySender),
             Arc::new(ChannelContacts),
             Arc::new(ChannelSend),
             Arc::new(waiting::ChannelSendAgain),
@@ -2304,7 +2243,7 @@ async fn run_channel_indexer(
                 }
                 index_records(state, ms, Scan::Batch(IndexBatch::PendingOpeners)).await;
                 if prompted {
-                    // Checking a sender can require a full directory refresh.
+                    // Checking a sender can require a fresh chain snapshot.
                     // Bound that work even during continuous unrelated sync.
                     earliest_bundle_retry = tokio::time::Instant::now()
                         + std::time::Duration::from_secs(15);
@@ -2605,32 +2544,12 @@ pub(crate) async fn own_committed_bundle(
     auth: &str,
     dir: &str,
 ) -> Option<Value> {
-    let content_path = format!("data/users/{dir}/content.json");
-    let bytes = state.read_xite_file(xite, &content_path).await?;
-    let content = serde_json::from_slice::<Value>(&bytes).ok()?;
-    let files = content.get("files").and_then(Value::as_object)?;
     let mut best: Option<(u32, Value)> = None;
-    for (name, entry) in files {
-        if name != "data.json" && *name != device_bundle_file(auth) {
-            continue;
-        }
-        let Some(declared) = entry.get("sha512").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(file_bytes) = state.read_xite_file(xite, &format!("data/users/{dir}/{name}")).await
-        else {
-            continue;
-        };
-        use sha2::Digest as _;
-        let digest = hex::encode(sha2::Sha512::digest(&file_bytes));
-        if declared.len() != 64 || !digest.starts_with(declared) {
-            continue; // on-disk draft differs from the signed declaration
-        }
-        let Ok(bundle) = serde_json::from_slice::<Value>(&file_bytes) else {
+    for (path, bytes) in state.xid_bundle_files(xite, dir).await {
+        let Some(bundle) = candidate_bundle(dir, &path, &bytes) else {
             continue;
         };
         if bundle.get("auth").and_then(Value::as_str) != Some(auth)
-            || !bundle_xid_matches_directory(&bundle, dir)
             || !engine.verify_bundle(&bundle)
         {
             continue;
@@ -2937,12 +2856,11 @@ impl WsCommand for ChannelKeyLookup {
         // One resolve covers every looked-up name: grouped, active-filtered,
         // deduped device bundles (the same view the send fan-out uses). Sends
         // go to the hub, so only hub bundles count as reachable.
+        let names = directory::requested_names(xids)?;
         let published =
-            load_published_bundles(&s.state, &ms).await?;
+            load_published_bundles(&s.state, &ms, BundleQuery::Requested(&names)).await?;
         let mut out = serde_json::Map::new();
-        for x in xids {
-            let Some(xid) = x.as_str() else { continue };
-            let dir = norm_xid(xid);
+        for dir in names {
             // A revoked identity has no usable bundle, even if a stale data.json
             // is still on disk. Offline, only a known signing key is usable.
             let revoked = published.revoked_names.contains(&dir);
@@ -3745,7 +3663,8 @@ fn parse_channel_send_request(p: &Value) -> Result<ChannelSendRequest, String> {
     let recipients = values
         .first()
         .and_then(Value::as_array)
-        .map(|items| normalized_recipients(items))
+        .map(|items| directory::requested_names(items))
+        .transpose()?
         .unwrap_or_default();
     if recipients.is_empty() {
         return Err("channelSend: at least one recipient required".into());
@@ -4225,7 +4144,7 @@ async fn execute_channel_send(s: &WsSession, p: &Value) -> Result<Value, String>
     let members = channel_conversation_members(&request.recipients, &sender.xid);
     // The directory holds device bundles. Only the selected pool receives the record.
     let published =
-        load_published_bundles(&s.state, &ms).await?;
+        load_published_bundles(&s.state, &ms, BundleQuery::Requested(&members)).await?;
     let destinations = resolve_destinations(&ms, &request, &sender, &published).await?;
 
     let _staging_outbox_guard = channel_staging_guard(&ms).await?;
@@ -5524,6 +5443,8 @@ mod default_config_tests {
         };
         let (_, _, _, enabled_default, _) = row("channel_enabled");
         assert_eq!(*enabled_default, "true", "channels are ON by default");
+        let (section, _, _, automatic, kind) = row("channel_auto_verify_senders");
+        assert_eq!((*section, *automatic, *kind), ("Channels", "true", "bool"));
         assert_eq!(super::DIRECTORY_XITE, epix_ui::state::XID_XITE_ADDRESS, "the directory is the xID xite");
         // The two roles are constants, not settings.
         for key in super::REMOVED_CONFIG_KEYS {

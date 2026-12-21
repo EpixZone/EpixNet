@@ -349,7 +349,7 @@ pub(super) async fn send_due(state: &Arc<AppState>, ms: &Arc<ChannelState>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::{mail_xite, test_support::signed_bundle_with_key};
+    use crate::channel::{mail_xite, test_support::{device_seed, signed_bundle_with_key}};
     use epix_chain::{XidFinalityBinding, XidIdentityAuth};
     use epix_channel::{ChannelDb, IdentitySetup};
     use epix_envelope::Engine;
@@ -623,48 +623,30 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_current_and_committed_bundle_for_the_exact_name_can_receive_controls() {
-        use sha2::{Digest, Sha512};
-
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::with_data_dir("control-bundle", dir.path());
-        let ms = ChannelState::for_test(
-            Arc::new(ChannelDb::memory().unwrap()),
-            Arc::new(PairwiseEngine),
-            directory_xite().into(),
-        );
-        let root = dir.path().join("directory");
-        state
-            .add_xite(
-                &ms.directory,
-                epix_ui::state::XiteEntry {
-                    storage: epix_xite::XiteStorage::new(&root),
-                    content: None,
-                },
-            )
-            .await;
-        let (peer, bundle) = device("alice.epix", 1);
-        let declare = |name: &str, hash: &str| {
-            let user = root.join("data/users").join(name);
-            std::fs::create_dir_all(&user).unwrap();
-            std::fs::write(user.join("data.json"), &bundle).unwrap();
-            let content = json!({"files":{"data.json":{"sha512":hash}}});
-            std::fs::write(user.join("content.json"), content.to_string()).unwrap();
-        };
-        let digest = hex::encode(Sha512::digest(&bundle));
-        declare(&peer.name, "");
-        assert!(Device::committed(&state, &ms, &peer.name, &peer.auth)
-            .await
-            .is_none());
-        declare("bob.epix", &digest[..64]);
-        assert!(Device::committed(&state, &ms, "bob.epix", &peer.auth)
-            .await
-            .is_none());
-        declare(&peer.name, &digest[..64]);
-        let found = Device::committed(&state, &ms, &peer.name, &peer.auth).await;
-        assert!(found.as_ref() == Some(&peer));
-        assert!(Device::committed(&state, &ms, &peer.name, "other")
-            .await
-            .is_none());
+        let (state, ms, storage, identity) =
+            crate::channel_setup::publication_tests::publication_fixture(&dir, "controls", 4096).await;
+        let name = identity.xid();
+        let auth = &identity.auth_address;
+        let key = &identity.auth_privatekey;
+        let (bundle, _, _) = signed_bundle_with_key(device_seed(), &name, key, 1);
+        let bytes = serde_json::to_vec(&bundle).unwrap();
+        let path = format!("data/users/{name}/data.json");
+        state.write_identity_file_signed(&ms.directory, &identity, "data.json", &bytes, None)
+            .await.unwrap();
+        let found = Device::committed(&state, &ms, &name, auth).await.unwrap();
+        assert!(found.keys == PairwiseEngine.bundle_info(&bundle).unwrap());
+        assert!(Device::committed(&state, &ms, &name, "other").await.is_none());
+
+        // Both replacements are valid device signatures. Neither matches
+        // this user's current signed declaration.
+        for claimed in ["bob.epix", &name] {
+            let (other, _, _) = signed_bundle_with_key(device_seed(), claimed, key, 1);
+            storage.write(&path, &serde_json::to_vec(&other).unwrap()).unwrap();
+            assert!(Device::committed(&state, &ms, &name, auth).await.is_none());
+        }
+        storage.write(&path, &bytes).unwrap();
+        assert!(Device::committed(&state, &ms, &name, auth).await.is_some());
     }
 
     #[tokio::test]

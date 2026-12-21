@@ -1,15 +1,45 @@
 use super::{race_clone_root, start_clone_discovery, DiscoverySource, OnDemand};
 use epix_core::{Address, PeerAddr};
-use epix_ui::{AppState, XiteEntry};
 use epix_ui::state::{
     EdxBatch, EdxBatchProgress, EdxPushError, EdxPushProgress, EdxSignedProgress, EdxWant,
     UpdatePayload, DASHBOARD_XITE_ADDRESS,
 };
+use epix_ui::{AppState, XiteEntry};
 use epix_xite::{Xite, XiteStorage};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+// Generate just the requested signed rows, as if the seeder had a million
+// of them. A list call is independently counted to catch accidental scans.
+struct VirtualDirectory {
+    key: String,
+    reads: std::sync::Mutex<Vec<String>>,
+    listings: std::sync::atomic::AtomicUsize,
+    cursors: std::sync::Mutex<Vec<String>>,
+}
+
+impl VirtualDirectory {
+    fn lookup(&self, address: &str, path: &str) -> Option<Vec<u8>> {
+        self.reads.lock().unwrap().push(path.to_owned());
+        let index: usize = epix_content::xid::manifest_name(path)?
+            .strip_prefix("user")?
+            .strip_suffix(".epix")?
+            .parse()
+            .ok()?;
+        // One permanently missing row exercises cursor recovery.
+        if index >= 1_000_000 || index == 1 {
+            return None;
+        }
+        let mut child = serde_json::json!({
+            "address": address, "inner_path": path, "modified": 3, "files": {},
+        });
+        epix_content::sign(&mut child, &self.key).unwrap();
+        Some(serde_json::to_vec(&child).unwrap())
+    }
+}
+
 struct DiscoveryFetcher {
+    directory: VirtualDirectory,
     signed: Vec<u8>,
     seed: PeerAddr,
     slow: PeerAddr,
@@ -25,19 +55,52 @@ impl epix_ui::state::EdxFetcher for DiscoveryFetcher {
     async fn fetch_signed(
         &self,
         peer: PeerAddr,
-        _: &str,
-        _: &str,
+        address: &str,
+        path: &str,
     ) -> Result<Option<Vec<u8>>, String> {
+        if path.starts_with("data/users/") {
+            return Ok(self.directory.lookup(address, path));
+        }
         Ok((peer == self.seed).then(|| self.signed.clone()))
     }
     async fn fetch_signed_many(
         &self,
-        _: &str,
-        _: Vec<String>,
+        address: &str,
+        paths: Vec<String>,
         _: Vec<PeerAddr>,
         _: Option<EdxSignedProgress>,
     ) -> HashMap<String, Vec<u8>> {
-        HashMap::new()
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let bytes = self.directory.lookup(address, &path)?;
+                Some((path, bytes))
+            })
+            .collect()
+    }
+    async fn list_users(
+        &self,
+        _: PeerAddr,
+        _: &str,
+        after: &str,
+    ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
+        self.directory
+            .cursors
+            .lock()
+            .unwrap()
+            .push(after.to_owned());
+        // Generate the next page lazily, without a million-element test fixture.
+        let index = epix_content::xid::manifest_name(after)
+            .and_then(|name| name.strip_prefix("user"))
+            .and_then(|name| name.strip_suffix(".epix"))
+            .and_then(|index| index.parse::<usize>().ok())
+            .map_or(0, |index| index + 1);
+        Ok(Some(
+            (index..1_000_000)
+                .take(1)
+                .map(|i| (format!("data/users/user{i:06}.epix/content.json"), 3, 512))
+                .collect(),
+        ))
     }
     async fn fetch_range(
         &self,
@@ -81,6 +144,9 @@ impl epix_ui::state::EdxFetcher for DiscoveryFetcher {
         _: &str,
         _: u64,
     ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
+        self.directory
+            .listings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(None)
     }
     async fn pex(
@@ -119,15 +185,37 @@ impl epix_ui::state::EdxFetcher for DiscoveryFetcher {
     }
 }
 
-async fn fixture() -> (
+pub(super) fn resolver(dir: &tempfile::TempDir, state: &Arc<AppState>) -> Arc<OnDemand> {
+    Arc::new_cyclic(|me| OnDemand {
+        state: state.clone(),
+        data_root: dir.path().to_path_buf(),
+        trackers: vec![],
+        network_disabled: false,
+        me: me.clone(),
+        in_flight: tokio::sync::Mutex::new(HashMap::new()),
+        in_flight_token: std::sync::atomic::AtomicU64::new(0),
+        user_cursors: Default::default(),
+        tor_expected: std::sync::atomic::AtomicBool::new(false),
+        tor_always: std::sync::atomic::AtomicBool::new(false),
+        resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        verifier_wake: tokio::sync::Notify::new(),
+    })
+}
+
+type Fixture = (
     tempfile::TempDir,
     Arc<AppState>,
     String,
     Arc<DiscoveryFetcher>,
-) {
+);
+
+async fn fixture() -> Fixture {
+    fixture_with_key(epix_crypt::new_seed()).await
+}
+
+async fn fixture_with_key(key: String) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::with_data_dir("test", dir.path());
-    let key = epix_crypt::new_seed();
     let mut content = serde_json::json!({"files":{}, "modified":1, "inner_path":"content.json"});
     epix_content::sign(&mut content, &key).unwrap();
     let address = content["signs"]
@@ -151,6 +239,12 @@ async fn fixture() -> (
         )
         .await;
     let fetcher = Arc::new(DiscoveryFetcher {
+        directory: VirtualDirectory {
+            key,
+            reads: Default::default(),
+            listings: Default::default(),
+            cursors: Default::default(),
+        },
         signed: serde_json::to_vec(&content).unwrap(),
         seed: PeerAddr::Ip("203.0.113.41:15441".parse().unwrap()),
         slow: PeerAddr::Ip("203.0.113.43:15441".parse().unwrap()),
@@ -194,19 +288,7 @@ async fn clone_retry_fast_tracker_root_wins_before_slow_tracker_finishes() {
 #[tokio::test]
 async fn clone_retry_late_peer_automatically_finishes_waiting_xite() {
     let (dir, state, address, fetcher) = fixture().await;
-    let resolver = Arc::new_cyclic(|me| OnDemand {
-        state: state.clone(),
-        data_root: dir.path().to_path_buf(),
-        trackers: vec![],
-        network_disabled: false,
-        me: me.clone(),
-        in_flight: tokio::sync::Mutex::new(HashMap::new()),
-        in_flight_token: std::sync::atomic::AtomicU64::new(0),
-        tor_expected: std::sync::atomic::AtomicBool::new(false),
-        tor_always: std::sync::atomic::AtomicBool::new(false),
-        resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        verifier_wake: tokio::sync::Notify::new(),
-    });
+    let resolver = resolver(&dir, &state);
     state.set_on_demand(resolver).await;
     state.begin_clone(&address);
     state.push_clone_event(
@@ -264,19 +346,7 @@ async fn clone_retry_finished_producer_does_not_wait_for_sender_drop_race() {
 #[tokio::test]
 async fn clone_retry_delete_cancels_the_previous_detached_download() {
     let (dir, state, address, _) = fixture().await;
-    let resolver = Arc::new_cyclic(|me| OnDemand {
-        state: state.clone(),
-        data_root: dir.path().to_path_buf(),
-        trackers: vec![],
-        network_disabled: false,
-        me: me.clone(),
-        in_flight: tokio::sync::Mutex::new(HashMap::new()),
-        in_flight_token: std::sync::atomic::AtomicU64::new(0),
-        tor_expected: std::sync::atomic::AtomicBool::new(false),
-        tor_always: std::sync::atomic::AtomicBool::new(false),
-        resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        verifier_wake: tokio::sync::Notify::new(),
-    });
+    let resolver = resolver(&dir, &state);
     state.set_on_demand(resolver.clone()).await;
     let token = resolver.claim_clone_slot(&address, true).await.unwrap();
     let task = tokio::spawn(std::future::pending::<()>());
@@ -362,5 +432,107 @@ async fn clone_retry_late_tracker_answer_cannot_mutate_a_readded_xite() {
         state.peer_counts(&address).await.total,
         0,
         "old tracker results belong to the deleted registration"
+    );
+}
+
+#[tokio::test]
+async fn xid_million_name_lookup_requests_only_rules_and_the_selected_name() {
+    // The lab directory override is process-wide. Keep it away from all
+    // the other node tests and exercise the real content-sync policy hook.
+    const WORKER: &str = "EPIX_NODE_XID_FIXTURE";
+    let Ok(key) = std::env::var(WORKER) else {
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "clone_discovery_tests::xid_million_name_lookup_requests_only_rules_and_the_selected_name"])
+            .env("EPIX_LAB_DIRECTORY_XITE", address)
+            .env(WORKER, key)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let (dir, state, address, fetcher) = fixture_with_key(key).await;
+    let path = "data/users/user999999.epix/content.json";
+    let first = "data/users/user000000.epix/content.json";
+    let third = "data/users/user000002.epix/content.json";
+    let storage = XiteStorage::new(dir.path().join("data").join(&address));
+    // Explicit includes allow the fixture to exercise real signature checks
+    // and the verified update transaction without a live chain dependency.
+    let mut root = serde_json::json!({
+        "address": address, "inner_path": "content.json", "modified": 1, "files": {},
+        "includes": {
+            (path): { "signers": [&address], "signers_required": 1 },
+            (first): { "signers": [&address], "signers_required": 1 },
+            (third): { "signers": [&address], "signers_required": 1 }
+        }
+    });
+    epix_content::sign(&mut root, &fetcher.directory.key).unwrap();
+    storage
+        .write("content.json", &serde_json::to_vec(&root).unwrap())
+        .unwrap();
+    assert!(state.load_content_from_disk(&address).await);
+    assert!(state.mark_downloaded(&address).await);
+    state.set_content_syncer(resolver(&dir, &state)).await;
+    state.add_peers(&address, [fetcher.seed.clone()]).await;
+    let directory = &fetcher.directory;
+    assert!(state.selective_user_sync(&address).await);
+    state.sync_user_content(&address).await;
+    assert_eq!(
+        *directory.reads.lock().unwrap(),
+        ["data/users/content.json"]
+    );
+    directory.reads.lock().unwrap().clear();
+    state
+        .sync_xid_names(
+            &address,
+            &["user999999.epix".into(), "user999999.epix".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *directory.reads.lock().unwrap(),
+        ["data/users/content.json", path]
+    );
+    assert!(storage.exists(path));
+    assert!(!storage.exists(first));
+    directory.reads.lock().unwrap().clear();
+    state.sync_user_content(&address).await;
+    assert_eq!(
+        *directory.reads.lock().unwrap(),
+        ["data/users/content.json"],
+        "a cached lookup must not become a subscription"
+    );
+    assert!(directory.cursors.lock().unwrap().is_empty());
+    assert_eq!(
+        directory.listings.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    state
+        .config_set("xid_directory_replica", serde_json::json!(true))
+        .await;
+    assert!(!state.selective_user_sync(&address).await);
+    state.sync_user_content(&address).await;
+    assert!(storage.exists(first));
+    state.sync_user_content(&address).await;
+    state.sync_user_content(&address).await;
+    assert!(storage.exists(third));
+    let missing = "data/users/user000001.epix/content.json";
+    assert_eq!(*directory.cursors.lock().unwrap(), ["", first, missing]);
+    assert_eq!(
+        directory
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.as_str() == missing)
+            .count(),
+        2
+    );
+    assert_eq!(
+        directory.listings.load(std::sync::atomic::Ordering::SeqCst),
+        0
     );
 }

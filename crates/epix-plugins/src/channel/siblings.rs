@@ -127,28 +127,15 @@ async fn folder_bundle_files(
     directory: &str,
     dir: &str,
 ) -> Vec<(String, Vec<u8>)> {
-    let content_path = format!("data/users/{dir}/content.json");
-    let Some(content) = state
-        .read_xite_file(directory, &content_path)
+    state
+        .xid_bundle_files(directory, dir)
         .await
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-    else {
-        return Vec::new();
-    };
-    let Some(declared) = content.get("files").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    for name in declared.keys() {
-        let path = format!("data/users/{dir}/{name}");
-        if bundle_path_parts(&path).is_none() {
-            continue;
-        }
-        if let Some(bytes) = state.read_xite_file(directory, &path).await {
-            files.push((name.clone(), bytes));
-        }
-    }
-    files
+        .into_iter()
+        .filter_map(|(path, bytes)| {
+            let (name, file) = bundle_path_parts(&path)?;
+            (name == dir).then(|| (file.to_owned(), bytes))
+        })
+        .collect()
 }
 
 /// Whether the device of `identity_id` should sign its name's folder again

@@ -42,6 +42,13 @@ mod evx_ping_tests;
 mod peer_fallback_tests;
 use incoming_session::IncomingSession;
 
+/// Features served in both directions on every runtime EDX connection.
+const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
+    | caps::POOL_OBJECT
+    | caps::EVX_PING
+    | caps::EVX_CONNECT
+    | caps::USER_PAGE;
+
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
 /// `version` and the node key are real over EDX; `rev`, `fileserver_port` and
 /// the crypt list were msgpack handshake fields with no EDX equivalent, and
@@ -79,6 +86,7 @@ fn req_kind(req: &Req) -> &'static str {
         Req::Hello(_) => "Hello",
         Req::GetSigned { .. } => "GetSigned",
         Req::ListSigned { .. } => "ListSigned",
+        Req::ListXid { .. } => "ListXid",
         Req::GetRange { .. } => "GetRange",
         Req::GetMany { .. } => "GetMany",
         Req::GetBitfield { .. } => "GetBitfield",
@@ -102,6 +110,7 @@ fn req_xite(req: &Req) -> Option<&str> {
     match req {
         Req::GetSigned { xite, .. }
         | Req::ListSigned { xite, .. }
+        | Req::ListXid { xite, .. }
         | Req::HasXite { xite }
         | Req::Update { xite, .. }
         | Req::Pex { xite, .. } => Some(xite),
@@ -1018,6 +1027,16 @@ fn now_secs() -> u64 {
 /// size.
 const MAX_SIGNED_BYTES: u64 = epix_edx::fetch::MAX_SIGNED_BYTES as u64;
 
+/// Each lookup can race several independent replies. Limit each directory
+/// slot while it is streamed, before keeping candidates for verification.
+fn signed_limit(is_directory: bool, path: &str) -> u64 {
+    if is_directory && epix_content::user_sync::manifest_user(path).is_some() {
+        epix_content::user_sync::MANIFEST_BYTES
+    } else {
+        MAX_SIGNED_BYTES
+    }
+}
+
 /// Bounds on a peer-supplied inner_path. One frame carries ~64 KB, and a path
 /// that is not a content.json goes on to the merge-file check, which walks the
 /// path one segment at a time doing a filesystem read per segment - quadratic
@@ -1057,9 +1076,10 @@ struct LiveUpdateSource {
 #[async_trait::async_trait]
 impl InboundEdxSource for LiveUpdateSource {
     async fn fetch_signed(&self, xite: &str, inner_path: &str) -> Result<Option<Vec<u8>>, String> {
+        let limit = signed_limit(self.state.uses_user_sync(xite).await, inner_path);
         match tokio::time::timeout(
             EDX_FETCH_TIMEOUT,
-            epix_edx::fetch::fetch_signed(&self.source.conn, xite, inner_path),
+            epix_edx::fetch::fetch_signed_bounded(&self.source.conn, xite, inner_path, limit as usize),
         )
         .await
         {
@@ -1129,6 +1149,11 @@ impl SignedProvider for AppStateProvider {
     }
 
     async fn note_interest(&self, xite: &str, source: UpdateSource) {
+        // Looking up a name does not make the requester a directory replica.
+        // Reverse pulls on a publisher's live Update still use its UpdateSource.
+        if self.state.uses_user_sync(xite).await {
+            return;
+        }
         if let Some(incoming) = &self.incoming {
             incoming.note_interest(xite, source).await;
         }
@@ -1146,8 +1171,9 @@ impl SignedProvider for AppStateProvider {
                 .pool_shard_bytes_for_serve(xite, inner_path)
                 .await;
         }
+        let limit = signed_limit(self.state.uses_user_sync(xite).await, inner_path);
         self.state
-            .edx_read_verified_signed(xite, inner_path, MAX_SIGNED_BYTES)
+            .edx_read_verified_signed(xite, inner_path, limit)
             .await
     }
 
@@ -1157,7 +1183,22 @@ impl SignedProvider for AppStateProvider {
             .await
     }
 
+    async fn list_users(&self, xite: &str, after: &str) -> Option<Vec<(String, u64, u64)>> {
+        if !after.is_empty() && epix_content::user_sync::manifest_user(after).is_none() {
+            return None;
+        }
+        self.state.edx_user_page(xite, after, MAX_SIGNED_BYTES).await
+    }
+
     async fn xite_summary(&self, xite: &str) -> Option<(u64, u64, u64)> {
+        // A directory presence probe covers the common verified root only.
+        // Reading an entire mirror here would make HasXite scale with users.
+        if self.state.uses_user_sync(xite).await {
+            let bytes = self.get_signed(xite, "content.json").await?;
+            let root = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+            let modified = root.get("modified")?.as_f64()? as u64;
+            return Some((1, modified, bytes.len() as u64));
+        }
         let entries = self
             .state
             .edx_verified_signed_list(xite, 0.0, MAX_SIGNED_BYTES)
@@ -1183,6 +1224,11 @@ impl SignedProvider for AppStateProvider {
         sender_peers: &[String],
         source: UpdateSource,
     ) -> Result<bool, String> {
+        // Refuse an unsolicited directory entry before decoding deltas or
+        // pulling dependencies. Even Ok(false) is a durable receipt on EDX.
+        if !self.state.accepts_user_manifest(xite, inner_path).await {
+            return Err("User directory not requested".into());
+        }
         // Anonymous envelope pool shards are not content.json and self-verify
         // per-record (PoW + self-signature); route them to the pool merge path,
         // which unions grow-only and never touches the content.json apply gate.
@@ -1498,7 +1544,7 @@ async fn serve_ctx(
     // This runtime verifies and durably unions bounded merge deltas before it
     // acknowledges an Update. Publishers use the bit to distinguish that
     // guarantee from an older peer that decodes `inline` but ignores it.
-    ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING | caps::EVX_CONNECT;
+    ctx.caps |= RUNTIME_CAPS;
     ctx
 }
 
@@ -2600,7 +2646,7 @@ impl RuntimeEdxFetcher {
         if let Some(choker) = &self.choker {
             ctx = ctx.with_choker(choker.clone());
         }
-        ctx.caps |= caps::INLINE_MERGE | caps::POOL_OBJECT | caps::EVX_PING | caps::EVX_CONNECT;
+        ctx.caps |= RUNTIME_CAPS;
         let ctx = Arc::new(ctx);
         // An overlay dial is a circuit build (and, for an onion peer, a
         // descriptor fetch and a rendezvous), so the number in flight at once
@@ -5241,6 +5287,7 @@ async fn fetch_signed_over_link(
     reg: Option<&ConnHandle>,
     address: &str,
     path: &str,
+    is_directory: bool,
     on_item: Option<&epix_ui::state::EdxSignedProgress>,
 ) -> Option<Vec<u8>> {
     if let Some(reg) = reg {
@@ -5248,7 +5295,9 @@ async fn fetch_signed_over_link(
     }
     let Ok(Ok(bytes)) = tokio::time::timeout(
         EDX_FETCH_TIMEOUT,
-        epix_edx::fetch::fetch_signed(conn, address, path),
+        epix_edx::fetch::fetch_signed_bounded(
+            conn, address, path, signed_limit(is_directory, path) as usize,
+        ),
     )
     .await
     else {
@@ -5268,6 +5317,7 @@ async fn fetch_signed_over_link(
 /// them could not serve (for the sweep over the other links afterwards).
 #[derive(Clone, Default)]
 struct SignedQueue {
+    is_directory: bool,
     paths: Arc<Mutex<Vec<String>>>,
     served: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     unserved: Arc<Mutex<Vec<String>>>,
@@ -5290,6 +5340,7 @@ async fn drain_signed_queue(
             reg.as_deref(),
             &address,
             &path,
+            work.is_directory,
             on_item.as_ref(),
         )
         .await
@@ -5338,14 +5389,16 @@ async fn sweep_signed_over_session(
     address: &str,
     paths: Vec<String>,
     on_item: Option<&epix_ui::state::EdxSignedProgress>,
-    out: &Mutex<HashMap<String, Vec<u8>>>,
+    work: &SignedQueue,
 ) {
     for path in paths {
         for p in session {
             if let Some(bytes) =
-                fetch_signed_over_link(&p.conn, p.reg.as_deref(), address, &path, on_item).await
+                fetch_signed_over_link(
+                    &p.conn, p.reg.as_deref(), address, &path, work.is_directory, on_item,
+                ).await
             {
-                out.lock().unwrap().insert(path, bytes);
+                work.served.lock().unwrap().insert(path, bytes);
                 break;
             }
         }
@@ -5787,9 +5840,10 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // (score FileFail), so the caller tries another peer.
         let (conn, _identity, reg, _activity) = self.link(&peer).await?;
         reg.note_cmd_sent("GetSigned", Some(address));
+        let limit = signed_limit(self.state.uses_user_sync(address).await, inner_path);
         match tokio::time::timeout(
             EDX_FETCH_TIMEOUT,
-            epix_edx::fetch::fetch_signed(&conn, address, inner_path),
+            epix_edx::fetch::fetch_signed_bounded(&conn, address, inner_path, limit as usize),
         )
         .await
         {
@@ -5825,7 +5879,11 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // every link that lands while the queue is still draining, so
         // manifests start arriving immediately and the pass widens instead of
         // waiting to be wide.
-        let work = SignedQueue { paths: Arc::new(Mutex::new(paths)), ..Default::default() };
+        let work = SignedQueue {
+            is_directory: self.state.uses_user_sync(address).await,
+            paths: Arc::new(Mutex::new(paths)),
+            ..Default::default()
+        };
         let mut workers = tokio::task::JoinSet::new();
         let mut staffed = 0usize;
         loop {
@@ -5862,7 +5920,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
             address,
             leftovers,
             on_item.as_ref(),
-            &work.served,
+            &work,
         )
         .await;
         // Bound to a local on purpose: the tail-expression form keeps the
@@ -6217,6 +6275,11 @@ impl EdxFetcher for RuntimeEdxFetcher {
         address: &str,
         since: u64,
     ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
+        // Never ask a directory mirror to enumerate its users on a selective
+        // node. Exact GetSigned requests work even beyond the list size cap.
+        if self.state.selective_user_sync(address).await {
+            return Ok(None);
+        }
         // Same split as fetch_signed: Err = unreachable (score ConnectFail),
         // Ok(None) = alive but served no list, so try another peer.
         let (conn, _identity, reg, _activity) = self.link(&peer).await?;
@@ -6230,6 +6293,35 @@ impl EdxFetcher for RuntimeEdxFetcher {
             Ok(Ok(entries)) => Ok(Some(entries)),
             Ok(Err(_)) | Err(_) => Ok(None),
         }
+    }
+
+    async fn list_users(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        after: &str,
+    ) -> Result<Option<Vec<(String, u64, u64)>>, String> {
+        if !self.state.uses_user_sync(address).await
+            || self.state.selective_user_sync(address).await
+            || (!after.is_empty() && epix_content::user_sync::manifest_user(after).is_none())
+        {
+            return Ok(None);
+        }
+        let (conn, identity, reg, _activity) = self.link(&peer).await?;
+        // A legacy peer cannot decode an appended postcard request.
+        if !caps::supports(identity.caps, caps::USER_PAGE) {
+            return Ok(None);
+        }
+        reg.note_cmd_sent("ListXid", Some(address));
+        let page = epix_edx::fetch::list_users(&conn, address, after);
+        let Ok(Ok(entries)) = tokio::time::timeout(EDX_FETCH_TIMEOUT, page).await else {
+            return Ok(None);
+        };
+        let valid = entries.iter().all(|(path, _, size)| {
+            *size <= epix_content::user_sync::MANIFEST_BYTES
+                && epix_content::user_sync::manifest_user(path).is_some()
+        });
+        Ok(valid.then_some(entries))
     }
 
     async fn pex(
@@ -9374,6 +9466,50 @@ mod tests {
         let (hints, head) = store.lock().await.since(0);
         assert_eq!(head, 0);
         assert!(hints.is_empty(), "a rejected update must not be advertised");
+    }
+
+    #[tokio::test]
+    async fn selective_xid_never_enumerates_or_acks_an_unsolicited_name() {
+        use epix_ui::state::XID_XITE_ADDRESS;
+
+        let state = AppState::new("xid-reader");
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path().join("xid"));
+        state.add_xite(XID_XITE_ADDRESS, XiteEntry {
+            storage: storage.clone(),
+            content: None,
+        }).await;
+        // No transport is installed. A dial would return Err.
+        let fetcher = RuntimeEdxFetcher::new(state.clone(), epix_crypt::new_seed(), None);
+        let peer = PeerAddr::parse("127.0.0.1:48333").unwrap();
+        assert_eq!(fetcher.list_signed(peer.clone(), XID_XITE_ADDRESS, 0).await, Ok(None));
+        assert_eq!(fetcher.list_users(peer, XID_XITE_ADDRESS, "").await, Ok(None));
+
+        let provider = Arc::new(AppStateProvider { state, incoming: None });
+        let store = Arc::new(Store::open(dir.path().join("objects")).unwrap());
+        let mut ctx = ServeCtx::new(store, provider, epix_crypt::new_seed());
+        ctx.caps |= RUNTIME_CAPS;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (client, _client_in) = Conn::start(a, true);
+        let (server, incoming) = Conn::start(b, false);
+        let mut identity = disconnected_update_source().identity;
+        identity.caps |= RUNTIME_CAPS;
+        let task = tokio::spawn(epix_edx::server::serve_authenticated(
+            server, incoming, Arc::new(ctx), identity, Reach::Clearnet,
+        ));
+        let page = epix_edx::fetch::list_users(&client, XID_XITE_ADDRESS, "").await;
+        assert_eq!(page.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let path = "data/users/alice.epix/content.json";
+        let offer = epix_edx::fetch::push_update(
+            &client, XID_XITE_ADDRESS, path, b"{}", 1.0, vec![], vec![], vec![],
+        ).await;
+        assert!(matches!(
+            offer,
+            Err(epix_edx::fetch::PushUpdateError::Refused(error))
+                if error.to_string().contains("User directory not requested")
+        ));
+        assert!(!storage.exists(path));
+        task.abort();
     }
 
     /// Update propagation over EDX: a publisher pushes a new signed child

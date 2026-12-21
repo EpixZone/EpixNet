@@ -141,12 +141,15 @@ fn open_regular_file_beneath(root: &Path, relative: &Path) -> std::io::Result<st
 }
 
 #[cfg(unix)]
-fn list_regular_files_beneath(root: &Path, max_entries: usize) -> std::io::Result<Vec<String>> {
+fn list_regular_files_from(
+    root: std::fs::File,
+    prefix: &str,
+    max_entries: usize,
+) -> std::io::Result<Vec<String>> {
     use rustix::fs::{FileType, Mode, OFlags};
     use std::os::unix::ffi::OsStrExt;
 
-    let root = open_xite_root(root, false)?;
-    let mut stack = vec![(root, PathBuf::new())];
+    let mut stack = vec![(root, PathBuf::from(prefix))];
     let mut files = Vec::new();
     let mut visited = 0usize;
     while let Some((directory, relative)) = stack.pop() {
@@ -779,19 +782,30 @@ impl XiteStorage {
     /// Read one regular file without following links and reject it before
     /// allocation when its recorded size exceeds `max_bytes`.
     pub fn read_bounded(&self, inner_path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        read_open_file_bounded(self.open_regular(inner_path)?, max_bytes).map_err(Error::Io)
+    }
+
+    /// Check a manifest candidate without loading it or following links.
+    /// Only a missing path is absent. Unsafe entries remain hard errors.
+    pub fn regular_file_size(&self, inner_path: &str) -> Result<Option<u64>> {
+        match self.open_regular(inner_path) {
+            Ok(file) => Ok(Some(file.metadata()?.len())),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_regular(&self, inner_path: &str) -> Result<std::fs::File> {
         refuse_vcs_control(inner_path)?;
         let relative = Path::new(inner_path);
         self.path(inner_path)?;
         #[cfg(unix)]
         {
-            let file = open_regular_file_beneath(&self.root, relative).map_err(Error::Io)?;
-            return read_open_file_bounded(file, max_bytes).map_err(Error::Io);
+            open_regular_file_beneath(&self.root, relative).map_err(Error::Io)
         }
         #[cfg(windows)]
         {
-            let file = epix_fs::open_regular_file_beneath(&self.root, relative)
-                .map_err(Error::Io)?;
-            return read_open_file_bounded(file, max_bytes).map_err(Error::Io);
+            epix_fs::open_regular_file_beneath(&self.root, relative).map_err(Error::Io)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -803,8 +817,7 @@ impl XiteStorage {
                     path.display()
                 )));
             }
-            let file = std::fs::File::open(path).map_err(Error::Io)?;
-            read_open_file_bounded(file, max_bytes).map_err(Error::Io)
+            std::fs::File::open(path).map_err(Error::Io)
         }
     }
 
@@ -952,11 +965,61 @@ impl XiteStorage {
             .unwrap_or(false)
     }
 
+    /// The signing unit's files as root-relative paths. A first publication
+    /// can stage a file before the unit exists. Only a missing ancestor of
+    /// the unit counts as empty. Walk failures still abort signing.
+    pub(crate) fn list_unit_files_checked(&self, unit: &str, max_entries: usize) -> Result<Vec<String>> {
+        if unit.is_empty() {
+            return self.list_files_checked(max_entries);
+        }
+        if !epix_content::verify::is_valid_relative_path(unit) {
+            return Err(Error::Other(format!("invalid signing directory: {unit}")));
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut directory = open_xite_root(&self.root, false)?;
+            for name in unit.split('/') {
+                directory = match openat(&directory, name, flags, Mode::empty()) {
+                    Ok(child) => std::fs::File::from(child),
+                    Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+                    Err(error) => return Err(Error::Io(error.into())),
+                };
+            }
+            list_regular_files_from(directory, unit, max_entries).map_err(Error::Io)
+        }
+        #[cfg(windows)]
+        {
+            let mut path = self.root.clone();
+            let mut pins = vec![epix_fs::pin_windows_directory(&path)?];
+            for name in unit.split('/') {
+                path.push(name);
+                match epix_fs::pin_windows_directory(&path) {
+                    Ok(child) => pins.push(child),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(error) => return Err(Error::Io(error)),
+                }
+            }
+            let files = epix_fs::list_regular_files_beneath(&path, max_entries)?;
+            Ok(files.into_iter().map(|name| format!("{unit}/{name}")).collect())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let prefix = format!("{unit}/");
+            let mut files = self.list_files_checked(max_entries)?;
+            files.retain(|file| file.starts_with(&prefix));
+            Ok(files)
+        }
+    }
+
     /// Every file under the root as an `inner_path` (relative, forward slashes).
     pub fn list_files_checked(&self, max_entries: usize) -> Result<Vec<String>> {
         #[cfg(unix)]
         {
-            return list_regular_files_beneath(&self.root, max_entries).map_err(Error::Io);
+            let root = open_xite_root(&self.root, false)?;
+            return list_regular_files_from(root, "", max_entries).map_err(Error::Io);
         }
         #[cfg(windows)]
         {
@@ -1149,8 +1212,23 @@ mod tests {
         let storage = XiteStorage::new(root.path());
 
         assert!(storage.read("leak/secret.txt").is_err());
+        assert!(storage.list_unit_files_checked("leak", 100).is_err());
         assert!(storage.list_files_checked(100).is_err());
         assert_eq!(std::fs::read(outside.path().join("secret.txt")).unwrap(), b"outside");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn signing_one_unit_does_not_enumerate_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(temp.path());
+        storage.write("users/alice/data.json", b"{}").unwrap();
+        storage.write("users/bob/data.json", b"{}").unwrap();
+        assert!(storage.list_files_checked(1).is_err());
+        assert_eq!(storage.list_unit_files_checked("users/alice", 1).unwrap(), ["users/alice/data.json"]);
+        assert!(storage.list_unit_files_checked("users/charlie", 1).unwrap().is_empty());
+        assert!(storage.list_unit_files_checked("users/../alice", 1).is_err());
+        assert!(storage.list_unit_files_checked("users/alice", 0).is_err());
     }
 
     #[cfg(unix)]

@@ -1526,7 +1526,7 @@ impl Xite {
         let mut pruned = std::collections::BTreeMap::new();
         for inner in self
             .storage
-            .list_files_checked(MAX_STORED_MANIFEST_WALK_ENTRIES)?
+            .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?
         {
             if !inner.starts_with(&prefix) || !inner.ends_with("data.json") {
                 continue;
@@ -1697,7 +1697,7 @@ impl Xite {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         let listing = self
             .storage
-            .list_files_checked(MAX_STORED_MANIFEST_WALK_ENTRIES)?;
+            .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?;
         // Directories governed by their own content.json own their subtrees.
         let nested_dirs: Vec<String> = listing
             .iter()

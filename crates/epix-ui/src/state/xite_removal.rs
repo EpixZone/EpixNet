@@ -122,7 +122,7 @@ fn count_xite_directory(path: &Path, on_file: &mut dyn FnMut()) -> Result<(), St
     ) {
         Ok(root) => {
             let mut visited = 1usize;
-            count_xite_directory_contents_at(&std::fs::File::from(root), &mut visited, on_file)
+            count_xite_directory_contents_at(&std::fs::File::from(root), super::xid_inventory::removal_limit(path), &mut visited, on_file)
         }
         Err(open_error) => match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::Directory => {
@@ -139,12 +139,12 @@ fn count_xite_directory(path: &Path, on_file: &mut dyn FnMut()) -> Result<(), St
 #[cfg(unix)]
 fn count_xite_directory_contents_at(
     directory: &std::fs::File,
+    limit: usize,
     visited: &mut usize,
     on_file: &mut dyn FnMut(),
 ) -> Result<(), String> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
-    const MAX_REMOVAL_ENTRIES: usize = 1_000_000;
     let entries = Dir::read_from(directory)
         .map_err(|error| format!("could not open removal directory: {error}"))?;
     for entry in entries {
@@ -154,9 +154,9 @@ fn count_xite_directory_contents_at(
             continue;
         }
         *visited = visited.saturating_add(1);
-        if *visited > MAX_REMOVAL_ENTRIES {
+        if *visited > limit {
             return Err(format!(
-                "refusing to count more than {MAX_REMOVAL_ENTRIES} xite entries"
+                "refusing to count more than {limit} xite entries"
             ));
         }
         match rustix::fs::openat(
@@ -166,7 +166,7 @@ fn count_xite_directory_contents_at(
             Mode::empty(),
         ) {
             Ok(child) => {
-                count_xite_directory_contents_at(&std::fs::File::from(child), visited, on_file)?;
+                count_xite_directory_contents_at(&std::fs::File::from(child), limit, visited, on_file)?;
             }
             Err(open_error) => {
                 // Inspect only the endpoint. An inaccessible directory is
@@ -187,7 +187,7 @@ fn count_xite_directory_contents_at(
 
 #[cfg(not(unix))]
 fn count_xite_directory(path: &Path, on_file: &mut dyn FnMut()) -> Result<(), String> {
-    const MAX_REMOVAL_ENTRIES: usize = 1_000_000;
+    let limit = super::xid_inventory::removal_limit(path);
 
     enum Frame {
         Entry(PathBuf),
@@ -214,9 +214,9 @@ fn count_xite_directory(path: &Path, on_file: &mut dyn FnMut()) -> Result<(), St
             Err(error) => return Err(format!("could not inspect {}: {error}", current.display())),
         };
         visited = visited.saturating_add(1);
-        if visited > MAX_REMOVAL_ENTRIES {
+        if visited > limit {
             return Err(format!(
-                "refusing to count more than {MAX_REMOVAL_ENTRIES} entries below {}",
+                "refusing to count more than {limit} entries below {}",
                 path.display()
             ));
         }

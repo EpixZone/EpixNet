@@ -713,7 +713,9 @@ async fn dht_announce_xite(
     address: String,
 ) -> usize {
     let key = epix_dht::xite_key(&address);
-    if !claims.is_empty() {
+    // Directory readers still discover replicas. Claiming the directory for
+    // every partial cache would crowd real replicas out of the peer set.
+    if !claims.is_empty() && !state.selective_user_sync(&address).await {
         dht.announce_all(key, claims.as_slice(), rpc.as_ref()).await;
     }
     let mut peers = dht.get_peers(key, rpc.as_ref()).await;
@@ -3353,6 +3355,27 @@ mod tests {
         // announced as junk like ".onion:48333".
         let claims = dht_self_claims(48333, true, Some(String::new()), Some(String::new()), None);
         assert_eq!(claims.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn selective_xid_readers_skip_dht_claims_only_for_the_directory() {
+        use std::sync::Arc;
+
+        let state = crate::AppState::new("xid-reader");
+        let dht = Arc::new(epix_dht::Node::new(epix_dht::NodeId::hash(b"xid-reader")));
+        let peer = PeerAddr::parse("0.0.0.0:48333").unwrap();
+        let rpc = Arc::new(epix_dht_net::WireRpcClient::new(
+            epix_dht::Contact::new(dht.id, peer.clone()),
+            Arc::new(crate::edx::EdxKadSender::new(state.clone())),
+        ));
+        let claims = Arc::new(vec![peer]);
+        let announce = |address: &str| super::dht_announce_xite(
+            state.clone(), dht.clone(), rpc.clone(), claims.clone(), address.to_owned(),
+        );
+        announce(epix_ui::state::XID_XITE_ADDRESS).await;
+        assert_eq!(dht.stored_peers(), 0);
+        announce("example.epix").await;
+        assert_eq!(dht.stored_peers(), 1);
     }
 
     #[test]

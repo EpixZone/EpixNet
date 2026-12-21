@@ -44,6 +44,48 @@ Each eligible Xite has its own pool. A node can hold several, including
 Xites with identical conversation IDs. Their messages, sessions, search
 results, retry queues, read state and notifications stay separate.
 
+## Looking up public keys
+
+By default, a node syncs the directory's root, its signed rules and the
+names linked on this device. Sending or checking a recipient asks directory
+peers for that name's signed manifest at
+`data/users/<name>.epix/content.json` and the files it declares. One lookup
+still covers all devices linked to the name. `channelKeyLookup` accepts up to
+64 distinct names. Concurrent requests share a refresh for 15 seconds.
+
+Each name can occupy up to 512 KiB under the current directory rules.
+The node checks the signed declaration, hashes and sizes before using a
+bundle. Chain checks, key pins and revocations still apply to cached files.
+A lookup can use a verified local copy during a peer outage. Previously
+downloaded files stay on disk. Deleting an identity or disabling mirroring
+does not erase those files.
+
+Directory peers can see the names requested over their connections.
+Readers do not list cached contacts, accept pushes for unrelated names or
+advertise themselves as directory mirrors. By default a first message
+that opens on this device can trigger a lookup for its claimed sender.
+See [Receiving a first message](#receiving-a-first-message).
+
+### Running a mirror
+
+Before deploying selective readers, enable **Config → Storage → Mirror the
+xID directory** (`xid_directory_replica`) on independent, reachable nodes.
+**Keep full copies** (`full_retention`) also opts a node into mirroring.
+Check that each node has enough storage, memory and bandwidth. An uncached
+lookup needs a reachable peer with the signed slot, especially when the
+publisher is offline. Operators can turn off both options to stop mirroring.
+
+Mirrors exchange ordered pages of at most 512 names using the EDX
+`USER_PAGE` capability. Other Xites can opt into
+[Selective User Sync](edx-user-sync.md) for their own user data. A page is a discovery hint. Each manifest and its
+files must still pass verification. A failed slot is retried without
+blocking later names. Cursors stay in memory and start over after restart.
+Older peers can serve exact paths but cannot supply these pages. A full
+mirror's disk, memory and startup checks grow with its local inventory.
+The inventory allows up to four million entries under `data/users` and
+eight million object declarations. The limits bound resource use.
+Actual capacity depends on hardware and the number of devices per name.
+
 ## Identities
 
 - **One channel identity per linked xID.** A node may hold several linked
@@ -360,6 +402,24 @@ Nearly every record is ruled out this way, and none of that holds the lock a
 send waits on, so mail can be sent while a long scan runs. Only a record that
 may hold something is opened and stored under that lock.
 
+### Receiving a first message
+
+**Config → Channels → Automatically verify unknown senders** is on by
+default. When this device opens a first message, it can ask directory
+peers for that sender's public keys. The message stays private until the
+handshake matches the signed bundle and the usual chain, key pin and
+revocation checks pass. A recipient list or public pool entry alone cannot
+trigger a lookup. Automatic checks for unknown senders are limited to
+one request per name and 256 names per minute across all channels.
+
+For more privacy, turn the setting off. This stops new automatic directory
+requests for unknown senders. Peers can see the names you request, and
+an existing request may already have reached them. If keys are missing,
+go to **Config → Identities → Channels** and choose **Verify unconfirmed
+sender** beside the name. This approves a lookup. Verification is still
+required. Existing conversations and checks using locally available
+bundles continue. An authorized client can still request keys explicitly.
+
 When a first message opens before the sender's directory bundle arrives,
 the node keeps it and its session private until the bundle confirms the
 sender. It checks when a bundle arrives, at startup and once a minute. This
@@ -502,6 +562,7 @@ device leaves the feed entry and its timestamp unchanged.
 | key | meaning |
 |---|---|
 | `channel_enabled` | enables private channels on this node by default |
+| `channel_auto_verify_senders` | on by default. Turn off to approve directory lookups for unknown senders manually |
 | `channel_feed_per_identity` | one unread badge per identity on the dashboard; off shows one badge for all |
 | `channel_feed_snippets` | include the received message's subject alongside its sender in the feed |
 | `channel_backfill_weeks` | weeks of pool history fetched at start (0 = all). A node that was away longer fetches everything since peers last answered |

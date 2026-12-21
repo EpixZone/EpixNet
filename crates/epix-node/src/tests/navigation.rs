@@ -250,6 +250,7 @@ fn resolver(root: &std::path::Path, offline: bool) -> Arc<OnDemand> {
         me: me.clone(),
         in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         in_flight_token: std::sync::atomic::AtomicU64::new(0),
+        user_cursors: Default::default(),
         tor_expected: AtomicBool::new(false),
         tor_always: AtomicBool::new(false),
         resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),

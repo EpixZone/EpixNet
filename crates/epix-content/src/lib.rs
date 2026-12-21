@@ -11,7 +11,9 @@ pub mod pool;
 pub mod publisher;
 pub mod record;
 pub mod signers;
+pub mod user_sync;
 pub mod verify;
+pub mod xid;
 
 pub use canonical::{dumps_content, dumps_sorted};
 pub use diff::{patch, DiffAction};
