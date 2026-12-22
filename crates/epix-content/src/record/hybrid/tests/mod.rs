@@ -153,6 +153,9 @@ fn linked_signers_retain_independent_pins_and_exact_legacy_history() {
     let mut child = manifest(hub);
     child[user_proof::LEGACY] = json!({"nested/comments.json":[digest]});
     alice.publish(&mut child, hub, 1);
+    let initial = RecordContext::of(hub, FILE, None).with_user_manifest(Some(&child));
+    assert!(bob.verify(&bob.classical(bob.record(4)), &initial).is_err());
+    assert!(bob.verify(&bob.scoped(hub, 4, 2), &initial).is_ok());
     bob.publish(&mut child, hub, 2);
     let context = RecordContext::of(hub, FILE, None).with_user_manifest(Some(&child));
     assert!(context.hybrid_required());
@@ -212,8 +215,11 @@ fn moderation_checks_actual_signer_without_reassigning_victim() {
         Err(RecordError::BadSignature)
     );
     let old = victim.classical(tombstone.clone());
-    assert_eq!(verify_record_in(&old, &signers, 100, &context), Ok(()));
-    assert!(check_local_draft(&make_container(vec![old]), &context, 100).is_ok());
+    assert_eq!(
+        verify_record_in(&old, &signers, 100, &context),
+        Err(RecordError::BadSignature)
+    );
+    assert!(check_local_draft(&make_container(vec![old]), &context, 100).is_err());
     tombstone["ctx"] = json!(context.expected);
     sign(&mut tombstone, &moderator.key, &[4; 32], &context).unwrap();
     assert_eq!(

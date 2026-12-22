@@ -1,7 +1,9 @@
 //! User signatures belong to the authenticated signing account on this hub.
 //! Existing posts keep their original bytes, clocks, and OR-set identities.
-use super::*;
+use super::{AppState, ChildMergeCommit, VerifiedAuthorityContext, MAX_MERGE_DELTA_OBJECT_BYTES};
 use epix_content::user_proof::{LEGACY, PINS, PROOF};
+use epix_xite::{Xite, XiteStorage};
+use serde_json::{json, Value};
 
 pub(super) fn check_manifest_edit(
     storage: &XiteStorage,
@@ -84,6 +86,63 @@ impl AppState {
         }
         if !snapshot.is_empty() {
             extend.insert(LEGACY.to_owned(), Value::Object(snapshot));
+        }
+        Ok(())
+    }
+
+    // A missing declared collection can mean that a replica is still
+    // syncing. A fresh local file would hide that gap when signing.
+    pub(super) fn check_user_collection_write(
+        &self,
+        canonical: &str,
+        governing: &str,
+        full: &str,
+        exists: bool,
+    ) -> Result<(), String> {
+        if exists || governing == "content.json" {
+            return Ok(());
+        }
+        let parent = epix_content::verify::parent_content_path(governing);
+        let user_slot = self
+            .verified_manifest_content_locked(canonical, &parent)
+            .is_some_and(|m| m["user_contents"].is_object() && !m["includes"].is_object());
+        if user_slot
+            && self
+                .accepted_record_manifest(canonical, full)
+                .is_some_and(|m| m.get(PROOF).is_none())
+        {
+            return Err(format!(
+                "Sync {full} before upgrading this user's signing keys"
+            ));
+        }
+        Ok(())
+    }
+
+    // Another replica can have a fuller history than the upgrading writer.
+    // Never install a snapshot that would silently discard authenticated
+    // versions here, even when the incoming manifest has valid signatures.
+    pub(super) fn check_user_snapshot(
+        &self,
+        commit: &ChildMergeCommit<'_>,
+        full: &str,
+        existing: &Value,
+        root: &epix_content::RecordContext,
+        enrolled: &epix_content::RecordContext,
+    ) -> Result<(), String> {
+        if commit.content.get(PROOF).is_none()
+            || self
+                .accepted_record_manifest(commit.canonical, full)
+                .is_none_or(|m| m.get(PROOF).is_some())
+        {
+            return Ok(());
+        }
+        let now = epix_core::now_ms();
+        for record in existing["post"].as_array().into_iter().flatten() {
+            if epix_content::verify_record_in(record, commit.signers, now, root).is_ok()
+                && epix_content::verify_record_in(record, commit.signers, now, enrolled).is_err()
+            {
+                return Err(format!("Hybrid upgrade would discard verified records in {full}. Sync the complete history before signing."));
+            }
         }
         Ok(())
     }

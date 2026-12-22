@@ -1247,6 +1247,19 @@ async fn user_upgrade_freezes_history_and_recovers_from_the_original_profile() {
     let request = json!([body, file]);
     let fresh = commands.dispatch(&page, "recordSign", &request, 2).await.unwrap();
     let append = json!([file, b64(&encode(vec![fresh.clone()]))]);
+    let mut incomplete = old.clone();
+    incomplete["modified"] = json!(2);
+    let seed = f.state.derive_consumer_seed(
+        "epix/record/ml-dsa-65/v1", &format!("{}/{}", f.hub, f.default_id),
+    ).await;
+    epix_content::user_proof::sign(&mut incomplete, &identity.auth_privatekey, &seed, &f.hub, path).unwrap();
+    assert!(f06_push(&f, path, &incomplete).await.is_err());
+    assert_eq!(signed(&f.storage, path), old);
+    assert_eq!(epix_content::records_of(&signed(&f.storage, file)), vec![legacy.clone()]);
+    f.storage.delete(file).unwrap();
+    assert!(commands.dispatch(&page, "fileWrite", &append, 3).await.is_err());
+    assert!(!f.storage.exists(file));
+    f.storage.write(file, &encode(vec![legacy.clone()])).unwrap();
     commands.dispatch(&page, "fileWrite", &append, 3).await.unwrap();
     let sign = json!({"inner_path":path});
     commands.dispatch(&page, "siteSign", &sign, 4).await.unwrap();

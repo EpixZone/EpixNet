@@ -213,10 +213,13 @@ restarts. A reader without that history trusts the first authorized signature
 pair it accepts. EpixChain authorizes the linked account and does not yet
 commit to this per-Xite ML-DSA key. A pin does not grant publication rights.
 
-On the first upgrade, sync the existing merge files. The node commits
+On the first upgrade, sync the existing merge files. If several devices share
+a directory, publish on one and sync its accepted manifest to the others
+before signing there. A replica rejects an incomplete migration that would
+discard its verified history. The node commits
 digests of the verified classical records under `epix_legacy_records`,
 grouped by relative file path. These exact versions remain readable. A
-later edit or deletion by a pinned account needs both signatures, even if
+later edit or deletion in the directory needs both signatures, even if
 it claims an earlier date. Keep the old files and signed manifests backed
 up. A missing file or insufficient quota can block signing. Resolve the
 error and retry before publishing. Plan for approximately 7 KB per proof

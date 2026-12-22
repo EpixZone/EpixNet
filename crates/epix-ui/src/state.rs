@@ -27690,6 +27690,7 @@ impl AppState {
             let _guard = merge_lock.lock().await;
             let (existing_bytes, existing) =
                 Self::read_existing_merge_file(&storage, inner_path)?;
+            self.check_user_collection_write(&canonical, &governing, inner_path, existing_bytes.is_some())?;
             let old_path = format!("{inner_path}-old");
             if !storage.exists(&old_path) {
                 let snapshot = existing_bytes.unwrap_or_else(|| {
@@ -28583,8 +28584,8 @@ impl AppState {
         for relative in declared {
             let delta = payload.merge_deltas.get(&relative);
             let full = Self::child_merge_full_path(commit.inner_path, &relative);
-            let context = self.root_record_context(commit.canonical, &full).await
-                .with_user_manifest(Some(commit.content));
+            let root_context = self.root_record_context(commit.canonical, &full).await;
+            let context = root_context.clone().with_user_manifest(Some(commit.content));
             let verified = match delta {
                 Some(delta) => Self::verify_merge_copy(delta, commit.signers, &context)
                     .map_err(|error| {
@@ -28612,6 +28613,7 @@ impl AppState {
             if existing_bytes.is_none() && delta.is_none() {
                 continue;
             }
+            self.check_user_snapshot(&commit, &full, &existing, &root_context, &context)?;
             let verified_existing = epix_content::merge_orset(
                 &epix_content::make_container(Vec::new()),
                 &existing,

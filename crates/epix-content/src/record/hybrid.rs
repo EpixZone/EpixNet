@@ -132,8 +132,9 @@ fn check_legacy(record: &Value, context: &RecordContext) -> Result<(), RecordErr
     if context.record_keys.is_some() {
         return Err(RecordError::BadSignature);
     }
+    // The signed history is frozen for the directory, including identities
+    // that have not yet made their first hybrid write on this device.
     if !context.user_pins.is_empty()
-        && classical_from(record, |address| context.user_pins.contains_key(address))
         && !context.legacy_records.contains(&legacy_digest(record))
     {
         return Err(RecordError::BadSignature);
