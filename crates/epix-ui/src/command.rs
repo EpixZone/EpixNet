@@ -954,6 +954,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(hybrid::Hybrid("hybridSign")),
         Arc::new(hybrid::Hybrid("siteSignHybridMessage")),
         Arc::new(hybrid::Hybrid("hybridVerify")),
+        Arc::new(hybrid::Hybrid("hybridVerifyPublisher")),
         Arc::new(hybrid::Hybrid("hybridRecipient")),
         Arc::new(hybrid::Hybrid("hybridEncrypt")),
         Arc::new(hybrid::Hybrid("hybridDecrypt")),

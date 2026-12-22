@@ -2499,7 +2499,7 @@ if (window.getComputedStyle(document.body).transform) {
                 return wrapper.ws.cmd("evxResumeTerminal", {recover: true}, function (recovered) {
                   return recovered && recovered.terminal ? sendTerminal(recovered) : answer(recovered);
                 });
-              }, function () { if (!chosen) return answer({running: true}); });
+              });
           });
         };
         return reconnect();

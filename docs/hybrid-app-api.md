@@ -60,6 +60,30 @@ epix-server siteSignHybridMessage "$XITE" listing "$CHALLENGE" > owner.json
 epix-server cryptHybridVerify "$XITE" "$XITE" publisher listing "$CHALLENGE" "$OWNER_PIN" owner.json
 ```
 
+### Checking another native Xite's publisher
+
+A directory can verify an ownership claim without downloading the listed Xite.
+Supply the canonical 63-character address from the listing and reconstruct
+the challenge from the directory, listing and claimant. Only the proof comes
+from the owner's `siteSignHybridMessage` output.
+
+```js
+frame.cmd("hybridVerifyPublisher", {
+  address: listingAddress,
+  purpose: "listing",
+  message: challenge,
+  proof: packet.proof
+}, result => {
+  if (result === true) acceptClaim();
+});
+```
+
+The command checks both signatures and derives the expected address from
+the two publisher keys. The native address itself authenticates the key pair.
+An identity, recipient or 43-character legacy publisher cannot use this
+verification path. Keep using `hybridVerify` with a trusted pin for credentials
+bound to the calling Xite. Reject errors and unsupported commands.
+
 ## Encrypting a message
 
 1. The recipient calls `hybridRecipient` with `{}` and shares the returned
