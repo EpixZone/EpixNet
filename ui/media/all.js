@@ -4573,19 +4573,37 @@ if (window.getComputedStyle(document.body).transform) {
       window.document.title = next + title;
     };
 
+    Wrapper.prototype.setXiteFavicon = function (path) {
+      var root = window.xite_root;
+      var icon;
+      try {
+        icon = new URL(path, window.location.origin + root);
+      } catch (_) {
+        return;
+      }
+      // A manifest names a file relative to this xite, including on deep links.
+      if (icon.origin !== window.location.origin || !icon.pathname.startsWith(root) ||
+          icon.pathname === root || icon.href === this._orig_favicon) return;
+      this._orig_favicon = icon.href;
+      if (!this.notif_count) this.applyFaviconBadge();
+    };
+
     Wrapper.prototype.applyFaviconBadge = function () {
       try {
         var count = this.notif_count || 0;
-        var id = "epix-notif-favicon";
-        // Remember the tab's original icon the first time we touch it, so zero
-        // restores it instead of leaving a stale red badge.
+        // Share one link with the server-rendered icon. A manifest arriving
+        // during a badge changes only the icon to restore when it clears.
+        var link = document.querySelector("link[rel~='icon']");
         if (this._orig_favicon === undefined) {
-          var cur = document.querySelector("link[rel~='icon']:not(#" + id + ")");
-          this._orig_favicon = (cur && cur.href) ? cur.href : "/uimedia/img/favicon.ico";
+          this._orig_favicon = (link && link.href) ? link.href : "/uimedia/img/favicon.ico";
         }
-        var link = document.getElementById(id);
+        if (!link) {
+          link = document.createElement("link");
+          link.rel = "icon";
+          document.head.appendChild(link);
+        }
         if (count <= 0) {
-          if (link) {
+          if (link.href !== this._orig_favicon) {
             link.href = this._orig_favicon;
           }
           return;
@@ -4604,12 +4622,6 @@ if (window.getComputedStyle(document.body).transform) {
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(label, size / 2, size / 2 + 1);
-        if (!link) {
-          link = document.createElement("link");
-          link.id = id;
-          link.rel = "icon";
-          document.head.appendChild(link);
-        }
         link.href = canvas.toDataURL("image/png");
       } catch (e) {
         // Canvas unsupported: the nav-icon and title badges still work.
@@ -4692,12 +4704,15 @@ if (window.getComputedStyle(document.body).transform) {
 
     Wrapper.prototype.setXiteInfo = function (xite_info) {
       var ref, ref1, ref2, ref3;
-      // On a first network visit, the manifest arrives after the wrapper was
-      // rendered. Apply its hint without replacing an explicit xite choice.
-      var viewport = xite_info.content && xite_info.content.viewport;
-      if (xite_info.address === (this.address || window.address) &&
-          !this.is_viewport_changed && typeof viewport === "string" && viewport.trim()) {
-        this.setViewport(viewport);
+      // On a first network visit, the manifest can arrive after the wrapper
+      // was rendered. Apply its hints only for the active xite.
+      if (xite_info.address === (this.address || window.address) && xite_info.content) {
+        var viewport = xite_info.content.viewport;
+        if (!this.is_viewport_changed && typeof viewport === "string" && viewport.trim()) {
+          this.setViewport(viewport);
+        }
+        var favicon = xite_info.content.favicon;
+        if (typeof favicon === "string" && favicon.trim()) this.setXiteFavicon(favicon);
       }
       // Clone progress carries only settings.size, not an authoritative
       // permissions/identity snapshot. Preserve fields from the latest full
