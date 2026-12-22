@@ -189,10 +189,48 @@ owner signatures cover the signer list and its authorization. The owner's
 classical account cannot count again as a delegate. A quorum of delegates
 alone cannot publish a root.
 
+## User posts and identity signatures
+
+EpixNet automatically signs new user directory manifests and attributed
+merge records with secp256k1 and ML-DSA-65. This works on both Xite address
+formats, even if the owner has never enrolled the root. Ordinary contributors
+do not register with the Xite owner, migrate their xID or change addresses.
+The existing certificate, permission, quota and revocation checks still apply.
+
+For a linked xID, the node derives a key from the publishing profile's master
+seed, the canonical destination Xite address and the selected signing account.
+The same account gets a different key on each Xite. Local profiles use their
+own Xite-specific signing identity. Back up the original publishing profile
+and any imported classical keys. Restoring an unrelated seed and importing
+the classical key alone will fail the existing pin check.
+
+The user's signed `content.json` carries `epix_user_proof` and a map of
+signer addresses to ML-DSA public key fingerprints in `epix_user_pins`.
+The node verifies both signatures before accepting a new key. Each updated
+manifest must retain the pins already accepted in that directory, including
+those of other linked devices. The committed manifest keeps these pins across
+restarts. A reader without that history trusts the first authorized signature
+pair it accepts. EpixChain authorizes the linked account and does not yet
+commit to this per-Xite ML-DSA key. A pin does not grant publication rights.
+
+On the first upgrade, sync the existing merge files. The node commits
+digests of the verified classical records under `epix_legacy_records`,
+grouped by relative file path. These exact versions remain readable. A
+later edit or deletion by a pinned account needs both signatures, even if
+it claims an earlier date. Keep the old files and signed manifests backed
+up. A missing file or insufficient quota can block signing. Resolve the
+error and retry before publishing. Plan for approximately 7 KB per proof
+plus the initial history list and future signer fingerprints.
+
+Xite developers should use the [record signing API](record-context.md)
+and preserve the full returned record. Upgrade all writing clients and
+seeders together. Older nodes do not enforce the user proof policy.
+
 ## Protect attributed merge records
 
-On a hybrid hub, the owner can also require dual signatures for every
-attributed merge record. Plan for roughly 7 KB of extra data per record.
+An owner who wants a restricted set of authors and moderators can still
+enroll a mandatory roster on a hybrid hub. This optional policy is stricter
+than automatic user signing. It also requires exact file binding.
 Back up and migrate existing posts first. A strict hub rejects old records
 that lack proofs, including existing posts during the next verified merge.
 

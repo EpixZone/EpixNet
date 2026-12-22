@@ -68,6 +68,10 @@ async fn assert_over_limit(
     assert!(row.bundle_json.is_none());
 }
 
+// The signed user manifest now includes a public ML-DSA-65 key, signature,
+// pinned fingerprint and file entries in addition to the device bundle.
+pub(crate) const SIGNED_USER_HEADROOM: usize = 12 * 1024;
+
 pub(crate) async fn publication_fixture(
     home: &tempfile::TempDir,
     name: &str,
@@ -137,9 +141,17 @@ async fn oversized_publications_preserve_the_signed_directory() {
 }
 
 #[tokio::test]
+async fn insufficient_space_never_downgrades_a_directory_signature() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, ms, storage, identity) = publication_fixture(&home, "shortmanifest", 4096).await;
+    assert_over_limit(&state, &ms, &identity).await;
+    assert!(!storage.exists(&format!("data/users/{}/content.json", identity.xid())));
+}
+
+#[tokio::test]
 async fn publication_waits_for_missing_or_stale_sibling_files() {
     let home = tempfile::tempdir().unwrap();
-    let (state, ms, storage, identity) = publication_fixture(&home, "bundlesiblings", 4096).await;
+    let (state, ms, storage, identity) = publication_fixture(&home, "bundlesiblings", SIGNED_USER_HEADROOM).await;
     let dir = format!("data/users/{}", identity.xid());
     let manifest = format!("{dir}/content.json");
     let our_file = format!("{dir}/{}", device_bundle_file(&identity.auth_address));
@@ -182,6 +194,10 @@ async fn publication_waits_for_missing_or_stale_sibling_files() {
         .await
         .is_ok());
     assert!(storage.exists(&our_file));
+    let published: Value = serde_json::from_slice(&storage.read(&manifest).unwrap()).unwrap();
+    let (signer, _) = epix_content::user_proof::pin(&published).unwrap();
+    assert_eq!(signer, identity.auth_address);
+    assert!(epix_content::verify_signer(&published, signer));
     for (filename, bytes) in siblings {
         assert_eq!(storage.read(&format!("{dir}/{filename}")).unwrap(), bytes);
     }

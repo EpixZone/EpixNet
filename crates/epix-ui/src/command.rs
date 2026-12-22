@@ -3240,6 +3240,9 @@ const RECORD_REFUSED_FIELDS: &[&str] = &[
     "ctx",
     epix_content::record::hybrid::PROOF,
     epix_content::record::hybrid::KEYS,
+    epix_content::user_proof::PROOF,
+    epix_content::user_proof::PINS,
+    epix_content::user_proof::LEGACY,
     epix_content::publisher::POLICY,
     "files_merged",
     "files_optional",
@@ -3306,18 +3309,19 @@ impl WsCommand for RecordSign {
         // a merger, the merged hub) the record is for. The node then signs a
         // `ctx` naming exactly that file, so the record verifies nowhere else:
         // not in another user's folder, not on another hub.
-        // A page may name only a hub it may write to. Without
-        // `inner_path` the record is context-free, as before; a hub that
-        // requires `ctx` refuses such records.
+        // Without a path the proof still binds this page's own hub.
+        // A strict hub continues to require an explicit merge file.
         let Some(inner_path) = arg_str(p, "inner_path", 1) else {
             return s.state.sign_record(&address, record).await;
         };
         let target = arg_str(p, "address", 2).unwrap_or(&address);
         let (canonical, root) = record_hub(s, target).await?;
-        let context = epix_content::RecordContext::of(&canonical, inner_path, Some(&root));
-        if context.hybrid_required() && !epix_content::verify::is_valid_relative_path(inner_path) {
+        if !epix_content::verify::is_valid_relative_path(inner_path) {
             return Err("recordSign requires a canonical merge file path".into());
         }
+        let user = s.state.accepted_record_manifest(&canonical, inner_path);
+        let context = epix_content::RecordContext::of(&canonical, inner_path, Some(&root))
+            .with_user_manifest(user.as_ref());
         let Value::Object(fields) = &mut record else {
             return Err("recordSign: record must be an object".into());
         };

@@ -144,7 +144,9 @@ impl AppState {
             authorized()
         };
         check()?;
-        epix_content::sign(&mut child, &identity.auth_privatekey).map_err(|e| e.to_string())?;
+        let seed = self.record_seed(xite, auth).await;
+        epix_content::user_proof::sign(&mut child, &identity.auth_privatekey, &seed, xite, &manifest_path)
+            .map_err(|e| e.to_string())?;
         let signed = epix_content::dumps_content(&child).into_bytes();
         let transaction =
             Self::bind_manifest_transaction(&storage, xite, &manifest_path, &signed, guard)?;

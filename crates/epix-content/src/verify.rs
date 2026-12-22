@@ -754,6 +754,10 @@ fn verify_content_rules(
     raw_len: i64,
     ctx: &dyn VerifyContext,
 ) -> Result<(), VerifyError> {
+    if content.get(crate::record::hybrid::PROOF).is_some() {
+        return err("A merge record cannot authorize a content manifest");
+    }
+    crate::user_proof::check_manifest(inner_path, content, ctx).map_err(VerifyError)?;
     crate::publisher::check_manifest(inner_path, content, ctx).map_err(VerifyError)?;
     // Address must match the xite.
     if let Some(addr) = content.get("address").and_then(|v| v.as_str()) {
@@ -1502,6 +1506,7 @@ fn regex_prefix_match(pattern: &str, text: &str) -> bool {
 /// `signers` list is present.
 pub fn is_single_owner_signed(content: &Value, xite_address: &str) -> bool {
     crate::signers::required(content) == Ok(1)
+        && !crate::user_proof::has_policy(content)
         && crate::publisher::check_root(xite_address, content).is_ok()
         && (content.get(crate::publisher::POLICY).is_none() || content["inner_path"] == "content.json")
         && content.get("signers").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty())
