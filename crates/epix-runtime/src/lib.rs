@@ -1120,6 +1120,7 @@ async fn wakeup_loop(state: Arc<AppState>, tor_always: bool, shutdown: Arc<Notif
                 .await;
             // Kick the announce loop (it selects on this) and refresh peers.
             state.trackers_changed().notify_one();
+            state.live_network_wake().notify_one();
             state.request_all_xite_updates().await;
             // manage_connections dials peers; in Always mode wait for Tor first
             // so a resume during the Tor bootstrap window can't dial clearnet
@@ -1171,6 +1172,22 @@ impl PendingUpdates {
         } else {
             self.order.push_front(address);
         }
+    }
+
+    /// Reserve up to half the workers for open views, including a recovery
+    /// request queued while a stale pass was still active. Remaining workers
+    /// follow the normal order so repeated wakes cannot starve other xites.
+    fn next_for_views(
+        &mut self, active: &HashSet<String>, open: &HashSet<String>,
+    ) -> Option<(String, PendingUpdate)> {
+        if active.intersection(open).count() < UPDATE_CONCURRENCY / 2 {
+            if let Some(i) = self.order.iter().position(|k| open.contains(k) && !active.contains(k)) {
+                let address = self.order.remove(i)?;
+                let request = self.requests.remove(&address)?;
+                return Some((address, request));
+            }
+        }
+        self.next(active)
     }
 
     fn next(&mut self, active: &HashSet<String>) -> Option<(String, PendingUpdate)> {
@@ -1340,10 +1357,15 @@ async fn resync_loop(
             pending.add(address, generation, false, &active);
         }
         if state.edx_fetcher_ready().await {
+            let open = if jobs.len() < UPDATE_CONCURRENCY && pending.order.len() > 1 {
+                state.live_view_keys().await
+            } else {
+                HashSet::new()
+            };
             while jobs.len() < UPDATE_CONCURRENCY {
                 let mobile = sweep.as_mut().and_then(|pass| pass.next(&active));
                 let owned = mobile.is_some();
-                let Some((address, request)) = mobile.or_else(|| pending.next(&active)) else { break };
+                let Some((address, request)) = mobile.or_else(|| pending.next_for_views(&active, &open)) else { break };
                 if !state.xite_update_is_current(&address, request.generation).await {
                     if let Some(pass) = sweep.as_ref().filter(|_| owned) {
                         pass.skipped(&address);
@@ -1463,6 +1485,30 @@ mod update_tests {
         let (_, request) = queue.next(&HashSet::new()).unwrap();
         assert_eq!(request.generation, 4);
         assert!(!request.periodic, "a new registration must not inherit old periodic work");
+    }
+
+    #[test]
+    fn a_live_retry_can_pass_the_startup_queue_after_an_active_pass() {
+        let mut pending = PendingUpdates::default();
+        let mut active = HashSet::from(["forum".to_string()]);
+        let open = HashSet::from(["forum".to_string(), "feed".into(), "hub".into()]);
+        for n in 0..10 {
+            pending.add(format!("background-{n}"), 1, false, &active);
+        }
+        for _ in 0..3 {
+            pending.add("forum".into(), 1, false, &active);
+        }
+        let take = |pending: &mut PendingUpdates, active: &HashSet<_>| {
+            pending.next_for_views(active, &open).unwrap().0
+        };
+        assert_eq!(take(&mut pending, &active), "background-9");
+        active.clear();
+        assert_eq!(take(&mut pending, &active), "forum");
+        assert!(!pending.requests.contains_key("forum"));
+        active = open.clone();
+        pending.add("hub".into(), 1, false, &active);
+        active.remove("hub");
+        assert_eq!(take(&mut pending, &active), "background-8");
     }
 
     #[test]
@@ -1765,6 +1811,11 @@ async fn live_view_loop(
     shutdown: Arc<Notify>,
 ) {
     let opened = state.live_view_opened();
+    let wake = state.live_network_wake();
+    let mut checks = tokio::task::JoinSet::new();
+    let mut checking = HashMap::new();
+    let mut recovery_round = 0usize;
+    let mut next_check = tokio::time::Instant::now();
     let mut tick = interval(Duration::from_secs(45));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     tick.tick().await; // The first bind or transport-ready wake is retained.
@@ -1774,6 +1825,45 @@ async fn live_view_loop(
     loop {
         tokio::select! {
             _ = shutdown.notified() => return,
+            // A lost route may have stalled all eight regular jobs.
+            // Give wake checks their own bounded slots, one per peer, and
+            // coalesce repeated availability / foreground notifications.
+            _ = async {
+                tokio::time::sleep_until(next_check).await;
+                wake.notified().await
+            }, if checks.len() < 8 => {
+                if !await_tor_routed(&state, tor_always, &shutdown).await {
+                    return;
+                }
+                next_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                let peers = state.live_recovery_peers(recovery_round).await;
+                recovery_round = recovery_round.wrapping_add(1);
+                for (peer, addresses) in peers {
+                    if checks.len() >= 8 || checking.values().any(|p| p == &peer) {
+                        continue;
+                    }
+                    let state = state.clone();
+                    let key = peer.clone();
+                    let task = checks.spawn(async move {
+                        if state.recover_live_link(&peer).await {
+                            for address in addresses {
+                                state.request_xite_update(&address).await;
+                            }
+                            state.live_view_opened().notify_one();
+                        }
+                    });
+                    checking.insert(task.id(), key);
+                }
+                continue;
+            },
+            Some(done) = checks.join_next_with_id(), if !checks.is_empty() => {
+                let id = match done {
+                    Ok((id, ())) => id,
+                    Err(error) => error.id(),
+                };
+                checking.remove(&id);
+                continue;
+            },
             _ = tick.tick(), if jobs.len() < 8 => {},
             _ = async {
                 tokio::time::sleep_until(next_open).await;

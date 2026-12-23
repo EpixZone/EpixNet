@@ -79,12 +79,14 @@
         clearTimeout(this.reconnect_timer);
         this.reconnect_timer = null;
       }
-      this.ws = new WebSocket(this.url);
+      var socket = this.ws = new WebSocket(this.url);
       // Refresh liveness on ANY inbound frame, before dispatching it. The
       // dispatcher is replaceable (the wrapper installs its own onMessage), so
       // the refresh has to live out here or it silently stops happening and
       // only ping replies count as signs of life.
       this.ws.onmessage = function (e) {
+        if (_this.ws !== socket) return;
+        _this.visibility_probe = null;
         _this.last_pong_time = Date.now();
         return _this.onMessage(e);
       };
@@ -179,9 +181,13 @@
       }
       this.last_pong_time = Date.now();
       this.last_tick_time = Date.now();
+      // Any frame on this socket clears the probe, even a pong received
+      // in the same millisecond. A later foreground check supersedes it.
+      var probe = this.visibility_probe = { socket: this.ws };
       this.ping();
       return setTimeout(function () {
-        if (_this.connected && Date.now() - _this.last_pong_time > 9000) {
+        if (_this.visibility_probe === probe && _this.ws === probe.socket &&
+            _this.connected && !document.hidden) {
           _this.log("No pong after returning to the tab: connection is dead, closing it");
           _this.forceClose();
         }

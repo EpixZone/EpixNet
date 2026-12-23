@@ -93,6 +93,27 @@ impl AppState {
         self.live_view_opened.clone()
     }
 
+    /// Separate from an ordinary page bind. A wake can invalidate an
+    /// apparently open socket even while every PEX slot is occupied.
+    pub fn live_network_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.live_network_wake.clone()
+    }
+
+    pub async fn recover_live_link(&self, peer: &PeerAddr) -> bool {
+        let Some(fetcher) = self.edx_fetcher.read().await.clone() else {
+            return false;
+        };
+        fetcher.recover_live_link(peer).await
+    }
+
+    pub async fn live_view_keys(&self) -> HashSet<String> {
+        let xites = self.xites.read().await;
+        self.live_views(&xites)
+            .into_iter()
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// A merger page reads its hubs, so include them even when the page
     /// itself has no peers in common with the hubs.
     fn live_views<'a>(
@@ -138,6 +159,27 @@ impl AppState {
     }
 
     pub async fn live_view_peers(&self, limit: usize, round: usize) -> Vec<(String, PeerAddr)> {
+        self.select_live_peers(limit, round, false).await
+    }
+
+    /// Several open pages can share a relay. Check each socket once and
+    /// wake every page using it, even when they outnumber the probe slots.
+    pub async fn live_recovery_peers(&self, round: usize) -> HashMap<PeerAddr, Vec<String>> {
+        let mut peers: HashMap<PeerAddr, Vec<String>> = HashMap::new();
+        for (address, peer) in self.select_live_peers(usize::MAX, round, true).await {
+            if peers.len() < 8 || peers.contains_key(&peer) {
+                peers.entry(peer).or_default().push(address);
+            }
+        }
+        peers
+    }
+
+    async fn select_live_peers(
+        &self,
+        limit: usize,
+        round: usize,
+        recovering: bool,
+    ) -> Vec<(String, PeerAddr)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -148,7 +190,11 @@ impl AppState {
         if sites.is_empty() {
             return Vec::new();
         }
-        let offset = round.wrapping_mul(limit) % sites.len();
+        let offset = if recovering {
+            round
+        } else {
+            round.wrapping_mul(limit)
+        } % sites.len();
         sites.rotate_left(offset);
         let mut out = Vec::new();
         let mut backups = Vec::new();
@@ -157,9 +203,11 @@ impl AppState {
             if epix_crypt::is_xite_address(key) && canonical != *key {
                 continue;
             }
-            // Respect backoff even if the registry offered a last-resort dial.
+            // Only a network wake may inspect the registry's last-resort
+            // peer. This neither resets its reputation nor opens a socket.
             let mut peers = xite.peers.outbound(2, nets, now).into_iter().filter(|p| {
-                nets.can_dial(p) && xite.peers.get(p).is_some_and(|p| p.retry_after <= now)
+                nets.can_dial(p)
+                    && (recovering || xite.peers.get(p).is_some_and(|p| p.retry_after <= now))
             });
             if let Some(first) = peers.next() {
                 out.push((canonical.clone(), first));
@@ -215,13 +263,53 @@ mod tests {
         state.add_permission(&page, "Merger:EpixPost").await;
         assert!(state.live_user_view(&hub).await);
         assert!(!state.live_user_view(&other).await);
-        assert_eq!(state.live_view_peers(8, 0).await, vec![(hub.clone(), peer)]);
+        assert_eq!(
+            state.live_view_keys().await,
+            HashSet::from([page.clone(), hub.clone()])
+        );
+        assert_eq!(
+            state.live_view_peers(8, 0).await,
+            vec![(hub.clone(), peer.clone())]
+        );
+        assert_eq!(
+            state.live_recovery_peers(0).await,
+            HashMap::from([(peer, vec![hub.clone()])])
+        );
         assert!(state.set_serving(&hub, false).await);
         assert!(state.live_view_peers(8, 1).await.is_empty());
+        assert!(state.live_recovery_peers(1).await.is_empty());
         assert!(state.set_serving(&hub, true).await);
         state.unregister_bound_conn(&page, 1);
         assert!(!state.live_user_view(&hub).await);
         assert!(state.live_view_peers(8, 2).await.is_empty());
+        assert!(state.live_recovery_peers(2).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_relay_costs_one_wake_check_for_many_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("reader");
+        let shared = PeerAddr::parse("127.0.0.1:26552").unwrap();
+        let separate = PeerAddr::parse("127.0.0.1:26553").unwrap();
+        for i in 0..11 {
+            let key = address();
+            state
+                .add_xite(
+                    &key,
+                    XiteEntry {
+                        storage: XiteStorage::new(dir.path().join(&key)),
+                        content: Some(json!({"address": key, "files": {}})),
+                    },
+                )
+                .await;
+            let peer = if i == 10 { &separate } else { &shared };
+            state.add_peers(&key, [peer.clone()]).await;
+            state.register_bound_conn(&key, i);
+        }
+        let checks = state.live_recovery_peers(0).await;
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[&shared].len(), 10);
+        assert_eq!(checks[&separate].len(), 1);
     }
 
     #[tokio::test]

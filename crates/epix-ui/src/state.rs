@@ -315,6 +315,12 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Check the existing control route after a network or foreground wake.
+    /// Return true if the ordinary update loop should retry this peer's xites.
+    async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
     /// Exchange a channel packet over a peer that negotiated EVX_CONNECT.
     async fn evx_exchange(&self, _peer: PeerAddr, _packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         None
@@ -4931,6 +4937,7 @@ pub struct AppState {
     xite_update_requests: std::sync::Mutex<HashMap<String, u64>>,
     update_requests_changed: Arc<tokio::sync::Notify>,
     live_view_opened: Arc<tokio::sync::Notify>,
+    live_network_wake: Arc<tokio::sync::Notify>,
     /// Fired when the Tor bridges setting (`tor_use_bridges`) changes, so the
     /// Tor loop can re-bootstrap through (or away from) Snowflake without a
     /// node restart.
@@ -6469,6 +6476,7 @@ impl AppState {
             xite_update_requests: std::sync::Mutex::new(HashMap::new()),
             update_requests_changed: Arc::new(tokio::sync::Notify::new()),
             live_view_opened: Arc::new(tokio::sync::Notify::new()),
+            live_network_wake: Arc::new(tokio::sync::Notify::new()),
             tor_config_changed: Arc::new(tokio::sync::Notify::new()),
             plugin_changes: tokio::sync::watch::channel(()).0,
             #[cfg(feature = "multiuser")]
@@ -12731,6 +12739,7 @@ impl AppState {
         self.listener_wake.send_replace(());
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
+        self.live_network_wake.notify_one();
         self.wake_requested_downloads().await;
         self.request_all_xite_updates().await;
         if let Some(hook) = self.on_demand.read().await.clone() {

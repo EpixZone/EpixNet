@@ -60,12 +60,16 @@ for marker, body in replacements.items():
 network = r'''
 package android.net
 class Network
-class NetworkCapabilities(val online: Boolean) {
-    fun hasCapability(capability: Int): Boolean {
-        check(capability == NET_CAPABILITY_INTERNET)
-        return online
+class NetworkCapabilities(val online: Boolean, val validated: Boolean = online) {
+    fun hasCapability(capability: Int): Boolean = when (capability) {
+        NET_CAPABILITY_INTERNET -> online
+        NET_CAPABILITY_VALIDATED -> validated
+        else -> error("unexpected capability")
     }
-    companion object { const val NET_CAPABILITY_INTERNET = 12 }
+    companion object {
+        const val NET_CAPABILITY_INTERNET = 12
+        const val NET_CAPABILITY_VALIDATED = 16
+    }
 }
 class ConnectivityManager {
     open class NetworkCallback {
@@ -73,7 +77,7 @@ class ConnectivityManager {
         open fun onLost(network: Network) {}
         open fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {}
     }
-    val activeNetwork = Network()
+    var activeNetwork = Network()
     var online = true
     var failRegistration = false
     val callbacks = mutableSetOf<NetworkCallback>()
