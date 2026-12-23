@@ -1168,6 +1168,11 @@ if (window.getComputedStyle(document.body).transform) {
       $(".loading-retry-status").attr("data-state", status.state);
       $(".loading-auto-label").text("Automatic retries are on");
       $(".loading-auto-help").text("EpixNet keeps trying until this xite is ready or you remove it.");
+      // The last worker snapshot can disappear at commit. Only the node's
+      // verified completion lets us finish a previously measured file count.
+      if (status.state === "complete" && this.files_total > 0 && this.files_done < this.files_total) {
+        this.setTransfer(this.files_total, this.files_total, 0);
+      }
       if (status.state !== "downloading") {
         $(".transfer-peers").text(status.state === "complete" ? "Ready to open" : "Downloaded files are kept");
       }
