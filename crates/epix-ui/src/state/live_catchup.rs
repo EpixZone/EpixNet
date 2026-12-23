@@ -180,7 +180,9 @@ impl AppState {
                     let Some(local) = storage.path(&path).ok() else {
                         return;
                     };
-                    if std::fs::metadata(local).is_ok_and(|m| m.len() > MAX_BYTES as u64)
+                    if tokio::fs::metadata(local)
+                        .await
+                        .is_ok_and(|m| m.len() > MAX_BYTES as u64)
                         || self.uses_user_sync(key).await
                         || !self.recovery_view_open(key, generation, canonical).await
                     {

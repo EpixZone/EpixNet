@@ -1179,6 +1179,21 @@ impl PendingUpdates {
         }
     }
 
+    fn collect_requests(&mut self, state: &AppState, periodic: bool, active: &HashSet<String>) {
+        for (address, generation) in state.take_xite_update_requests() {
+            self.add(address, generation, periodic, active);
+        }
+    }
+
+    /// Only snapshot open pages when a free worker has a choice of Xites.
+    async fn priority_views(&self, state: &AppState, running: usize) -> HashSet<String> {
+        if running < UPDATE_CONCURRENCY && self.order.len() > 1 {
+            state.live_view_keys().await
+        } else {
+            HashSet::new()
+        }
+    }
+
     /// Reserve up to half the workers for open views, including a recovery
     /// request queued while a stale pass was still active. Remaining workers
     /// follow the normal order so repeated wakes cannot starve other xites.
@@ -1358,15 +1373,9 @@ async fn resync_loop(
         if sweep.as_ref().is_some_and(mobile_sweep::Sweep::complete) {
             sweep = None;
         }
-        for (address, generation) in state.take_xite_update_requests() {
-            pending.add(address, generation, false, &active);
-        }
+        pending.collect_requests(&state, false, &active);
         if state.edx_fetcher_ready().await {
-            let open = if jobs.len() < UPDATE_CONCURRENCY && pending.order.len() > 1 {
-                state.live_view_keys().await
-            } else {
-                HashSet::new()
-            };
+            let open = pending.priority_views(&state, jobs.len()).await;
             while jobs.len() < UPDATE_CONCURRENCY {
                 let mobile = sweep.as_mut().and_then(|pass| pass.next(&active));
                 let owned = mobile.is_some();
@@ -1402,9 +1411,7 @@ async fn resync_loop(
             _ = mobile_sweep::cancelled(&sweep) => sweep = None,
             _ = tick.tick() => {
                 state.request_all_xite_updates().await;
-                for (address, generation) in state.take_xite_update_requests() {
-                    pending.add(address, generation, true, &active);
-                }
+                pending.collect_requests(&state, true, &active);
                 maintenance_due = true;
             },
             joined = jobs.join_next_with_id(), if !jobs.is_empty() => {
