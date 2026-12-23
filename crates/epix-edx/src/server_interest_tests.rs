@@ -101,9 +101,13 @@ async fn valid_hello_binds_interest_to_the_same_channel_and_identity() {
         client.request(request()).await.unwrap(),
         Resp::Err { .. }
     ));
+    // A caught-up reader can list files without needing a GetSigned.
+    crate::fetch::list_signed(&client, "listed-xite", 42).await.unwrap();
     {
         let seen = interests.0.lock().unwrap();
-        assert_eq!(seen.len(), 1);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].0, "listed-xite");
+        assert!(seen[1].1.conn.same_connection(&server));
         assert_eq!(seen[0].0, "requested-xite");
         assert!(seen[0].1.conn.same_connection(&server));
         assert_eq!(

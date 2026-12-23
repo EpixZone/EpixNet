@@ -34,6 +34,8 @@ use epix_ui::state::{
 use epix_ui::AppState;
 
 mod incoming_session;
+mod onion_reconnect;
+mod recovery;
 #[cfg(test)]
 mod evx_connect_tests;
 #[cfg(test)]
@@ -47,7 +49,8 @@ const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
     | caps::POOL_OBJECT
     | caps::EVX_PING
     | caps::EVX_CONNECT
-    | caps::USER_PAGE;
+    | caps::USER_PAGE
+    | caps::BINARY_HELLO;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
 /// `version` and the node key are real over EDX; `rev`, `fileserver_port` and
@@ -1172,9 +1175,21 @@ impl SignedProvider for AppStateProvider {
                 .await;
         }
         let limit = signed_limit(self.state.uses_user_sync(xite).await, inner_path);
-        self.state
-            .edx_read_verified_signed(xite, inner_path, limit)
-            .await
+        // ListSigned uses the signed address. A relay can store that Xite
+        // only under a local name, while the authority checks for GetSigned
+        // require its exact registration key. Keep both policy checks and
+        // discard a read if the name was redirected while we waited.
+        if self.state.has_xite(xite).await {
+            return self.state.edx_read_verified_signed(xite, inner_path, limit).await;
+        }
+        let registration = self.state.live_registration(xite).await?;
+        if !self.state.accepts_user_manifest(xite, inner_path).await {
+            return None;
+        }
+        let bytes = self.state
+            .edx_read_verified_signed(&registration.0, inner_path, limit)
+            .await?;
+        (self.state.live_registration(xite).await == Some(registration)).then_some(bytes)
     }
 
     async fn list_signed(&self, xite: &str, since: u64) -> Vec<(String, u64, u64)> {
@@ -1871,6 +1886,7 @@ type DialGateTestPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot
 
 #[derive(Default)]
 struct LinkPool {
+    onion_reconnects: onion_reconnect::OnionReconnects,
     conns: Mutex<HashMap<LinkKey, PooledLink>>,
     /// Recent dial FAILURES, so back-to-back passes (a clone's merge sweep,
     /// the union fetch per merge file) do not re-dial the same dead peer and
@@ -1901,6 +1917,12 @@ struct PooledLink {
     /// task's otherwise intentional `Conn` holder.
     reverse_serve: Option<tokio::task::AbortHandle>,
     activity: LinkActivity,
+}
+
+impl From<OpenedLink> for PooledLink {
+    fn from((conn, identity, reg, reverse_serve, activity): OpenedLink) -> Self {
+        Self { conn, identity, reg, reverse_serve, activity }
+    }
 }
 
 impl Drop for PooledLink {
@@ -1980,22 +2002,18 @@ impl LinkPool {
     }
 
     fn store(&self, peer: PeerAddr, lane: u8, opened: OpenedLink) {
-        let (conn, identity, reg, reverse_serve, activity) = opened;
-        self.conns.lock().expect("link pool").insert(
-            (peer, lane),
-            PooledLink {
-                conn,
-                identity,
-                reg,
-                reverse_serve,
-                activity,
-            },
-        );
+        self.conns.lock().expect("link pool").insert((peer, lane), opened.into());
     }
 
-    /// Drop a peer's cached links (an op errored on it, so a possibly dead
-    /// link is not handed to the next caller). Every lane goes: they share the
-    /// peer, and the failure being scored is the peer's.
+    /// A late error from a retired socket must never evict a replacement
+    /// dialed during recovery, or a working transfer on a different lane.
+    fn evict_connection(&self, peer: &PeerAddr, conn: &Conn) {
+        self.conns.lock().expect("link pool").retain(|(p, _), link| {
+            p != peer || !link.conn.same_connection(conn)
+        });
+    }
+
+    // Incoming sessions own a unique, non-reusable peer key.
     fn evict(&self, peer: &PeerAddr) {
         self.conns.lock().expect("link pool").retain(|(p, _), _| p != peer);
     }
@@ -2110,6 +2128,8 @@ struct RuntimeEdxFetcher {
     /// same cache. Built once via [`RuntimeEdxFetcher::new`] so no construction
     /// xite (there are many, including tests) can forget to initialize it.
     link_pool: Arc<LinkPool>,
+    /// Limit early foreground redials independently of the ordinary circuit budget.
+    recovery_slots: Arc<tokio::sync::Semaphore>,
     /// Streaming read-ahead bookkeeping, Arc-shared like the fetcher so every
     /// clone sees the same in-flight/anchor/warmed state.
     streaming: Arc<Mutex<Streaming>>,
@@ -2418,6 +2438,7 @@ impl RuntimeEdxFetcher {
             privatekey,
             choker,
             link_pool: Arc::default(),
+            recovery_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             streaming: Arc::default(),
             peer_cache: Arc::default(),
             peer_search: Arc::default(),
@@ -2679,17 +2700,29 @@ impl RuntimeEdxFetcher {
             let stream = transport.dial_lane(peer, lane).await.map_err(|e| e.to_string())?;
             let (reg, stream) =
                 ConnHandle::new(Direction::Out, peer.clone()).attach(stream);
-            // Both paths bind the connection. Preserve overlay reach policy.
-            let (conn, incoming, hh, reach) = if matches!(peer, PeerAddr::Ip(_)) {
-                let l = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
-                (l.conn, l.incoming, Some(l.handshake_hash), Reach::Clearnet)
-            } else {
-                let (conn, incoming) =
-                    epix_edx::link::dial_overlay(stream).await.map_err(|e| e.to_string())?;
-                (conn, incoming, None, Reach::Overlay)
-            };
-            let identity =
-                client_hello(&conn, &ctx, listen, hh).await.map_err(|e| e.to_string())?;
+            // Every route verifies a fresh Hello before activation.
+            let (conn, incoming, identity, reach) =
+                if self.link_pool.onion_reconnects.take(peer, lane) {
+                    // Only the replacement of a still-pooled link has a
+                    // current capability advertisement. A cold dial (including
+                    // after a failed replacement) always uses the text proof.
+                    let caps = self.link_pool.live(peer, lane).map_or(0, |link| link.1.caps);
+                    let (conn, incoming, identity) =
+                        epix_edx::link::redial_onion_authenticated(stream, &ctx, listen, caps)
+                            .await.map_err(|e| e.to_string())?;
+                    (conn, incoming, identity, Reach::Overlay)
+                } else {
+                    let link = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
+                    let reach = if matches!(peer, PeerAddr::Ip(_)) {
+                        Reach::Clearnet
+                    } else {
+                        Reach::Overlay
+                    };
+                    let identity = client_hello(&link.conn, &ctx, listen, Some(link.handshake_hash))
+                        .await.map_err(|e| e.to_string())?;
+                    (link.conn, link.incoming, identity, reach)
+                };
+            self.link_pool.onion_reconnects.authenticated(peer, lane);
             // List it only once the peer proved it speaks EDX, so a port scan
             // or a half-open TCP connect never shows up on the Stats page.
             reg.activate();
@@ -2755,6 +2788,18 @@ impl RuntimeEdxFetcher {
             return self.link_pool.live(peer, 0)
                 .ok_or_else(|| AttemptError::Failed("authenticated session is closed".into()));
         }
+        // An onion-only Xite can supply last-resort candidates while Arti
+        // is starting. The temporary TCP transport cannot handle them.
+        // Keep that local decision out of the pool's 45-second failure
+        // cache so the Tor-ready wake can dial immediately. Disabled mode
+        // may use an externally supplied transport.
+        if matches!(peer, PeerAddr::Onion { .. }) {
+            let (ready, phase) = self.state.tor_status().await;
+            if !ready && matches!(phase.as_str(), "Bootstrapping" | "Recovering" | "Failed") {
+                return self.link_pool.live(peer, lane)
+                    .ok_or(AttemptError::Deferred(DeferredAttempt::TorNotReady));
+            }
+        }
         self.link_pool
             .get_or_dial(peer, lane, || async {
                 let transport = self.state.transport().await.ok_or("no transport")?;
@@ -2789,16 +2834,21 @@ impl RuntimeEdxFetcher {
         F: FnOnce(Conn) -> Fut,
         Fut: std::future::Future<Output = std::io::Result<T>>,
     {
-        let (conn, _identity, reg, _activity) = self.link_lane_attempt(peer, 0).await?;
+        let (conn, identity, reg, _activity) = self.link_lane_attempt(peer, 0).await?;
+        // A phone can accept Update over its outbound link without offering
+        // the control plane. An UNSUPPORTED reply would evict its only route.
+        if !caps::supports(identity.caps, caps::CONTROL) {
+            return Err(AttemptError::Failed("peer does not serve EDX control requests".into()));
+        }
         reg.note_cmd_sent(label, None);
-        match tokio::time::timeout(EDX_FETCH_TIMEOUT, f(conn)).await {
+        match tokio::time::timeout(EDX_FETCH_TIMEOUT, f(conn.clone())).await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => {
-                self.link_pool.evict(peer);
+                self.link_pool.evict_connection(peer, &conn);
                 Err(AttemptError::Failed(e.to_string()))
             }
             Err(_) => {
-                self.link_pool.evict(peer);
+                self.link_pool.evict_connection(peer, &conn);
                 Err(AttemptError::Failed("EDX control request timed out".into()))
             }
         }
@@ -3376,7 +3426,7 @@ impl RuntimeEdxFetcher {
             // session.
             Err(_) => {
                 self.xfer.note_error(id, &address, now_secs(), &format!("{peer}: bitfield request timed out"));
-                self.link_pool.evict(&peer);
+                self.link_pool.evict_connection(&peer, &conn);
                 lanes.abort_all();
                 let _ = tx.send((peer.clone(), None, true));
                 return (peer, false);
@@ -5682,6 +5732,26 @@ async fn send_update_request(
 
 #[async_trait::async_trait]
 impl EdxFetcher for RuntimeEdxFetcher {
+    fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn epix_ui::state::LiveRecordSource>> {
+        Some(Arc::new(recovery::RecoveredSource(self.link_pool.live(peer, 0)?)))
+    }
+
+    async fn recover_live_link(&self, peer: &PeerAddr) -> bool {
+        self.link_pool.recover_with(peer, || async {
+            let _slot = self.recovery_slots.try_acquire().map_err(|_| "recovery busy")?;
+            // A wake can probe a socket in backoff. A new connection still
+            // requires an open view and a peer eligible for ordinary dials.
+            if self.link_pool.recent_failure(peer, 0)
+                || (epix_core::route_all_via_overlay() && !self.state.tor_status().await.0)
+                || !self.state.live_view_peers(usize::MAX, 0).await.iter().any(|(_, p)| p == peer)
+            {
+                return Err("route unavailable".into());
+            }
+            let transport = self.state.transport().await.ok_or("no transport")?;
+            self.dial(&transport, peer, 0).await
+        }).await
+    }
+
     async fn evx_exchange(&self, peer: PeerAddr, packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         let (conn, identity, reg, _activity) = self.link(&peer).await.ok()?;
         if !caps::supports(identity.caps, caps::EVX_CONNECT) {
@@ -6921,6 +6991,21 @@ mod tests {
         // Really on disk, so refusing it can only come from the segment-form
         // check - not from an ENOENT that would refuse it either way.
         storage.write("evilcontent.json", b"leak").unwrap();
+
+        // A cold reader uses the wire address even when the relay only
+        // has a name. Listing and reading must agree, including merge files.
+        let named = AppState::new("named");
+        named.add_xite("forum.epix", XiteEntry {
+            storage: storage.clone(), content: Some(root.clone()),
+        }).await;
+        let named = AppStateProvider { state: named, incoming: None };
+        assert!(named.list_signed(&address, 0).await.iter().any(|(p, _, _)| p == child_path));
+        assert_eq!(named.get_signed(&address, "content.json").await.as_ref(), Some(&content));
+        assert_eq!(named.get_signed(&address, child_path).await.as_ref(), Some(&child_bytes));
+        assert_eq!(named.get_signed(&address, "data/posts.json").await.as_ref(), Some(&posts));
+        assert!(named.get_signed(&address, "evilcontent.json").await.is_none());
+        named.state.set_serving("forum.epix", false).await;
+        assert!(named.get_signed(&address, child_path).await.is_none());
 
         let state = AppState::new("provider");
         state
@@ -9670,6 +9755,18 @@ mod tests {
     /// so no pull or later anti-entropy pass can make this assertion pass.
     #[tokio::test]
     async fn portless_publisher_delivers_small_inline_post_before_update_ack() {
+        deliver_small_inline_post(false).await;
+    }
+
+    /// The publisher and phone have no listening socket and have never met.
+    /// A relay must keep the phone reachable after normal control traffic,
+    /// even when its other publish candidates cannot complete a handshake.
+    #[tokio::test]
+    async fn live_post_reaches_a_portless_reader_through_a_relay() {
+        deliver_small_inline_post(true).await;
+    }
+
+    async fn deliver_small_inline_post(through_relay: bool) {
         let xite_key = epix_crypt::new_seed();
         let xite_addr = epix_crypt::privatekey_to_address(&xite_key).unwrap();
         let author_key = epix_crypt::new_seed();
@@ -9765,19 +9862,71 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let receiver_addr = listener.local_addr().unwrap();
-        let server = epix_protocol::PeerServer::new(edx_hook(
-            receiver,
+        let relay_key = epix_crypt::new_seed();
+        let relay = Arc::new(RuntimeEdxFetcher::new(receiver.clone(), relay_key.clone(), None));
+        let server = epix_protocol::PeerServer::new(edx_hook_with_sessions(
+            receiver.clone(),
             receiver_store.clone(),
-            epix_crypt::new_seed(),
+            relay_key,
             None,
             ControlHandles::detached(),
             false,
             None,
+            through_relay.then_some(relay.clone()),
         ));
         let server_task = tokio::spawn(async move {
             let _ = server.serve(listener).await;
         });
 
+        let reader_dir = tempfile::tempdir().unwrap();
+        let reader_store_dir = tempfile::tempdir().unwrap();
+        let reader_storage = XiteStorage::new(reader_dir.path());
+        let reader = AppState::new("phone");
+        let mut events = reader.subscribe_events();
+        let mut stalled = Vec::new();
+        if through_relay {
+            receiver.set_transport(Arc::new(TcpTransport)).await;
+            receiver.set_edx_fetcher(relay.clone()).await;
+            for path in ["content.json", "data/users/content.json", &child_path, &posts_path] {
+                reader_storage.write(path, &receiver_storage.read(path).unwrap()).unwrap();
+            }
+            reader.add_xite(&xite_addr, XiteEntry {
+                storage: reader_storage.clone(),
+                content: Some(root.clone()),
+            }).await;
+            reader.set_edx_store(Arc::new(test_store(
+                reader_store_dir.path(), reader_dir.path(),
+            ))).await.unwrap();
+            reader.set_transport(Arc::new(TcpTransport)).await;
+            let phone = Arc::new(RuntimeEdxFetcher::new(reader.clone(), epix_crypt::new_seed(), None));
+            reader.set_edx_fetcher(phone).await;
+            assert!(reader.own_dialable_addresses().await.is_empty());
+            reader.add_peers(&xite_addr, [PeerAddr::Ip(receiver_addr)]).await;
+            reader.register_bound_conn(&xite_addr, 1);
+            let watcher = tokio::spawn(crate::live_view_loop(
+                reader.clone(), false, Arc::new(tokio::sync::Notify::new()),
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while receiver.peer_counts(&xite_addr).await.total == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("opening a page did not establish the return path");
+            watcher.abort();
+            let sessions = receiver.connectable_peers(&xite_addr, 10).await;
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].is_session());
+            receiver.run_pex(&xite_addr, 3, 5).await;
+            // Control requests can also originate outside run_pex.
+            let _ = relay.updates_since(sessions[0].clone(), 0).await;
+            assert!(relay.link(&sessions[0]).await.is_ok(), "control traffic evicted the reader");
+            for _ in 0..4 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let peer = PeerAddr::Ip(listener.local_addr().unwrap());
+                receiver.add_peers(&xite_addr, [peer.clone()]).await;
+                receiver.note_edx_dials(&xite_addr, vec![(peer, true)]).await;
+                stalled.push(listener);
+            }
+        }
         let publisher_dir = tempfile::tempdir().unwrap();
         let publisher_storage = XiteStorage::new(publisher_dir.path());
         publisher_storage.write("content.json", &root_bytes).unwrap();
@@ -9845,6 +9994,22 @@ mod tests {
             !receiver_store.contains(ObjId::of(&delta)).unwrap(),
             "a small delta rode inline rather than the immutable-object fallback"
         );
+        if through_relay {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                    if event.target.as_ref() == Some(&xite_addr)
+                        && msg["params"]["event"] == serde_json::json!(["file_done", posts_path])
+                    {
+                        let posts = reader_storage.read(&posts_path).unwrap();
+                        let value = serde_json::from_slice(&posts).unwrap();
+                        assert_eq!(epix_content::records_of(&value)[0]["sign"], record_sign);
+                        break;
+                    }
+                }
+            }).await.expect("no live post notification over the phone's outbound connection");
+        }
         server_task.abort();
     }
 
@@ -10501,6 +10666,7 @@ mod tests {
 
         // The version a peer must see, from the same advert the retired
         // msgpack handshake read.
+        let _advert = crate::TEST_ADVERT.lock().await;
         epix_protocol::set_self_advert(epix_protocol::SelfAdvert {
             version: "9.9.9".into(),
             ..Default::default()
@@ -10611,11 +10777,65 @@ mod tests {
         assert_eq!(updates, vec![("1HintedXite".to_string(), 4242)]);
     }
 
+    /// A useful hint should reach the coordinator while another peer is
+    /// still handshaking. The wire key can name an alias-only registration.
+    #[tokio::test]
+    async fn slow_peer_does_not_hold_up_propagation_hints() {
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let node = AppState::new("relay");
+        let store = Arc::new(test_store(&dir.path().join("store"), dir.path()));
+        node.set_edx_store(store.clone()).await.unwrap();
+        let control = ControlHandles::detached();
+        control.prop.lock().await.record(&address, 4242);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = PeerAddr::Ip(listener.local_addr().unwrap());
+        let server = epix_protocol::PeerServer::new(edx_hook(
+            node, store, epix_crypt::new_seed(), None, control, false, None,
+        ));
+        let server_task = tokio::spawn(async move { let _ = server.serve(listener).await; });
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad = PeerAddr::Ip(stalled.local_addr().unwrap());
+
+        let reader = AppState::new("reader");
+        let alias = "forum.epix";
+        reader.add_xite(alias, XiteEntry {
+            storage: XiteStorage::new(dir.path().join("forum")),
+            content: Some(serde_json::json!({"address":address, "modified":1, "files":{}})),
+        }).await;
+        reader.set_edx_store(Arc::new(Store::open(dir.path().join("reader")).unwrap())).await.unwrap();
+        reader.set_transport(Arc::new(TcpTransport)).await;
+        reader.set_edx_fetcher(Arc::new(RuntimeEdxFetcher::new(
+            reader.clone(), epix_crypt::new_seed(), None,
+        ))).await;
+        reader.add_peers(alias, [good.clone(), bad.clone()]).await;
+        reader.note_edx_dials(alias, vec![(bad.clone(), true)]).await;
+        assert_eq!(reader.propagation_peers(8).await.len(), 2);
+        reader.take_xite_update_requests();
+        let mut cursors = std::collections::HashMap::new();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::select! {
+                _ = crate::poll_propagation_peers(&reader, &mut cursors, 0) =>
+                    panic!("stalled handshake finished unexpectedly"),
+                _ = async {
+                    let changed = reader.update_requests_changed();
+                    while !reader.take_xite_update_requests().contains_key(alias) {
+                        changed.notified().await;
+                    }
+                } => {},
+            }
+        }).await.expect("a stalled peer delayed a healthy relay's hint");
+        assert_eq!(cursors.get(&good), Some(&(1, 0)));
+        assert!(!cursors.contains_key(&bad));
+        server_task.abort();
+    }
+
     /// The warm pool's link: an EDX connection that answers a frame-level Ping
     /// and reports the peer's version, and shows up on the diagnostics Stats
     /// page (version/ping/bytes) the way the retired msgpack pool did.
     #[tokio::test]
     async fn warm_link_pings_and_lands_on_the_stats_page() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         epix_protocol::set_self_advert(epix_protocol::SelfAdvert {
             version: "3.2.1".into(),
             ..Default::default()
@@ -10740,6 +10960,7 @@ mod tests {
     /// how the node learns its fileserver port is open from the internet.
     #[tokio::test]
     async fn an_inbound_edx_peer_is_listed_and_confirms_the_port() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         epix_protocol::set_self_advert(epix_protocol::SelfAdvert {
             version: "4.5.6".into(),
             ..Default::default()
@@ -11049,6 +11270,259 @@ mod tests {
             source.is_closed(),
             "holds cannot release while a cancelled receiver can still pull"
         );
+    }
+
+    fn wake_test_link(peer: &PeerAddr) -> (OpenedLink, tokio::io::DuplexStream) {
+        let (a, b) = tokio::io::duplex(4096);
+        let (reg, stream) = ConnHandle::new(Direction::Out, peer.clone()).attach(Box::pin(a));
+        let (conn, _incoming) = Conn::start(stream, true);
+        ((conn, test_identity(), reg, None, test_link_activity()), b)
+    }
+
+    fn wake_test_socket(
+        pool: &LinkPool,
+        peer: &PeerAddr,
+        lane: u8,
+    ) -> (Conn, tokio::io::DuplexStream) {
+        let (link, b) = wake_test_link(peer);
+        let conn = link.0.clone();
+        pool.store(peer.clone(), lane, link);
+        (conn, b)
+    }
+
+    #[tokio::test]
+    async fn an_onion_probe_during_bootstrap_cannot_block_the_ready_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("bootstrap", dir.path());
+        let store = Arc::new(Store::open(dir.path().join("objects")).unwrap());
+        state.set_edx_store(store).await.unwrap();
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let fetcher = RuntimeEdxFetcher::new(state.clone(), epix_crypt::new_seed(), None);
+        let peer = PeerAddr::parse(
+            "23ln3zocykjirek4fzujxrroxh2w5yrouobioeuxyjwbo2izsaduzxad.onion:26552"
+        ).unwrap();
+        state.set_tor_status(false, "Bootstrapping").await;
+        assert!(fetcher.kad(peer.clone(), Vec::new()).await.is_err());
+        assert!(!fetcher.link_pool.recent_failure(&peer, 0), "local bootstrap poisoned dial cache");
+        for phase in ["Bootstrapping", "Recovering", "Failed"] {
+            state.set_tor_status(false, phase).await;
+            let attempt = fetcher.link_lane_attempt(&peer, 0).await;
+            assert!(matches!(attempt, Err(AttemptError::Deferred(DeferredAttempt::TorNotReady))));
+        }
+        let (existing, _remote) = wake_test_socket(&fetcher.link_pool, &peer, 1);
+        let cached = fetcher.link_lane_attempt(&peer, 1).await.unwrap();
+        assert!(cached.0.same_connection(&existing));
+        state.set_tor_status(true, "OK").await;
+        // With no actual onion transport in this fixture a real dial must
+        // fail immediately, never be deferred by the bootstrap attempt.
+        let real = fetcher.link_lane_attempt(&peer, 0).await;
+        assert!(matches!(real, Err(AttemptError::Failed(_))));
+        assert!(fetcher.link_pool.recent_failure(&peer, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_replaces_silent_onion_before_the_full_deadline() {
+        use std::time::Duration;
+        let peer = PeerAddr::parse(
+            "23ln3zocykjirek4fzujxrroxh2w5yrouobioeuxyjwbo2izsaduzxad.onion:26552"
+        ).unwrap();
+        let pool = LinkPool::default();
+        let (old, _silent) = wake_test_socket(&pool, &peer, 0);
+        pool.live(&peer, 0).unwrap().2.set_ping_ms(900);
+        let mut waiting = Box::pin(old.ping());
+        assert!(poll_once_pending(waiting.as_mut()).await);
+        let (next, _remote) = wake_test_link(&peer);
+        let fresh = next.0.clone();
+        let start = tokio::time::Instant::now();
+        assert!(pool.recover_with(&peer, || async {
+            assert!(start.elapsed() >= Duration::from_millis(1800));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(!old.is_closed());
+            Ok(next)
+        }).await);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(old.is_closed());
+        assert!(waiting.await.is_err());
+        pool.evict_connection(&peer, &old);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&fresh));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_late_pong_cancels_the_pending_replacement() {
+        use std::time::Duration;
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (old, remote) = wake_test_socket(&pool, &peer, 0);
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let check = pool.recover_with(&peer, || async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        let answer = async {
+            wait.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Conn::start(remote, false)
+        };
+        let (retry, _server) = tokio::join!(check, answer);
+        assert!(!retry);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&old));
+        assert!(!pool.recent_failure(&peer, 0));
+        assert!(pool.dial_gate(&peer, 0).try_lock().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_dead_replacement_cannot_displace_a_slow_healthy_link() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (old, remote) = wake_test_socket(&pool, &peer, 0);
+        let (dead, _unused) = wake_test_link(&peer);
+        dead.0.shutdown();
+        let check = pool.recover_with(&peer, || async { Ok(dead) });
+        let answer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            assert!(pool.dial_gate(&peer, 0).try_lock().is_ok());
+            Conn::start(remote, false)
+        };
+        let (retry, _server) = tokio::join!(check, answer);
+        assert!(!retry);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&old));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_slow_redial_is_shared_across_the_probe_deadline() {
+        use std::time::Duration;
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (old, _silent) = wake_test_socket(&pool, &peer, 0);
+        let (next, _remote) = wake_test_link(&peer);
+        let fresh = next.0.clone();
+        let check = pool.recover_with(&peer, || async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(next)
+        });
+        let user = async {
+            tokio::time::sleep(Duration::from_millis(2300)).await;
+            assert!(old.is_closed());
+            pool.get_or_dial(&peer, 0, || async { panic!("duplicate dial") }).await
+        };
+        let (retry, acquired) = tokio::join!(check, user);
+        assert!(retry);
+        assert!(acquired.unwrap().0.same_connection(&fresh));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_keeps_healthy_connections_and_other_active_lanes() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (conn, b) = wake_test_socket(&pool, &peer, 0);
+        let (_server, _rx) = Conn::start(b, false);
+        let (bulk, _other) = wake_test_socket(&pool, &peer, 1);
+        assert!(!pool.recover_with(&peer, || async { panic!("healthy redial") }).await);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&conn));
+        pool.evict_connection(&peer, &conn);
+        assert!(pool.live(&peer, 0).is_none());
+        assert!(pool.live(&peer, 1).unwrap().0.same_connection(&bulk));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_retires_a_silent_link_and_releases_existing_waiters() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (old, _silent) = wake_test_socket(&pool, &peer, 0);
+        let mut waiting = Box::pin(old.ping());
+        assert!(poll_once_pending(waiting.as_mut()).await);
+        let start = tokio::time::Instant::now();
+        assert!(pool.recover_live_link(&peer).await);
+        assert!(start.elapsed() < EDX_FETCH_TIMEOUT);
+        assert!(old.is_closed());
+        assert!(pool.live(&peer, 0).is_none());
+        let (fresh, _remote) = wake_test_socket(&pool, &peer, 0);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await.unwrap().is_err());
+        pool.evict_connection(&peer, &old);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&fresh));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_slow_pong_with_inbound_progress_keeps_the_link() {
+        use tokio::io::AsyncWriteExt;
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (conn, mut remote) = wake_test_socket(&pool, &peer, 0);
+        let mut check = Box::pin(pool.recover_live_link(&peer));
+        assert!(poll_once_pending(check.as_mut()).await);
+        // Only the first byte of a frame has arrived when the check expires.
+        remote.write_all(&[0]).await.unwrap();
+        assert!(!check.await);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&conn));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_partial_frame_then_disconnect_still_requests_catchup() {
+        use tokio::io::AsyncWriteExt;
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (old, mut remote) = wake_test_socket(&pool, &peer, 0);
+        let check = pool.recover_with(&peer, || async { panic!("busy connection") });
+        let sender = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            remote.write_all(&[0]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            drop(remote);
+        };
+        let (retry, ()) = tokio::join!(check, sender);
+        assert!(retry);
+        assert!(old.is_closed());
+        assert!(pool.live(&peer, 0).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_retry_only_releases_the_selected_control_failure() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let other = PeerAddr::parse("198.51.100.13:26552").unwrap();
+        let pool = LinkPool::default();
+        let mut check = Box::pin(pool.recover_live_link(&peer));
+        assert!(poll_once_pending(check.as_mut()).await);
+        for (p, lane) in [(&peer, 0), (&peer, 1), (&other, 0)] {
+            let failed = pool.get_or_dial(p, lane, || async { Err("route lost".into()) }).await;
+            assert!(matches!(failed, Err(AttemptError::Failed(_))));
+        }
+        assert!(check.await);
+        assert!(!pool.recent_failure(&peer, 0));
+        assert!(pool.recent_failure(&peer, 1));
+        assert!(pool.recent_failure(&other, 0));
+        assert!(!pool.recover_live_link(&peer).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_catches_up_on_a_successful_regular_dial_after_socket_loss() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (opened, _remote) = wake_test_link(&peer);
+        let conn = opened.0.clone();
+        let regular = pool.get_or_dial(&peer, 0, || async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            Ok(opened)
+        });
+        let check = pool.recover_with(&peer, || async { panic!("duplicate dial") });
+        let (dial, catchup) = tokio::join!(regular, check);
+        assert!(dial.unwrap().0.same_connection(&conn));
+        assert!(catchup);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&conn));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_observes_an_older_dial_that_fails_after_the_wake() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let old_route = pool.get_or_dial(&peer, 0, || async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            Err("old route failed".into())
+        });
+        let (failed, retry) = tokio::join!(old_route, pool.recover_live_link(&peer));
+        assert!(matches!(failed, Err(AttemptError::Failed(_))));
+        assert!(retry);
+        assert!(!pool.recent_failure(&peer, 0));
     }
 
     /// A pooled control link that nobody uses must be dropped, not held for the
@@ -11650,7 +12124,7 @@ mod tests {
         }
         assert!(pool.live(&peer, 3).is_none(), "an undialed lane is not somebody else's link");
 
-        // A failure is the PEER's, so eviction takes every lane with it.
+        // Explicitly clearing the whole peer removes every lane.
         pool.evict(&peer);
         assert!(pool.conns.lock().expect("link pool").is_empty());
     }

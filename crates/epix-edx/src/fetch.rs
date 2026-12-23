@@ -532,6 +532,17 @@ pub async fn list_signed(
     signed_list_reply(conn, request, MAX_LIST_ENTRIES, MAX_REPLY_FRAMES).await
 }
 
+/// A foreground hint lookup shares the ordinary signed-list protocol but
+/// keeps at most two frames. A larger reply belongs to the regular sync.
+pub async fn recent_signed(
+    conn: &Conn,
+    xite: &str,
+    since: u64,
+) -> std::io::Result<Vec<(String, u64, u64)>> {
+    let request = Req::ListSigned { xite: xite.into(), since };
+    signed_list_reply(conn, request, 512, 2).await
+}
+
 /// Ask a peer advertising `caps::USER_PAGE` for one bounded directory page.
 /// The caller validates each hint against the Xite's signed directory rules
 /// and fetches each manifest independently with `GetSigned`.
@@ -1083,6 +1094,34 @@ mod tests {
         assert!(store.contains(want_id).unwrap(), "the requested blob landed");
         assert!(!store.contains(junk_id).unwrap(), "an unrequested blob must never be stored");
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn recent_signed_limits_entries_and_frames_independently() {
+        for (frames, per_frame) in [(1, 513), (3, 1), (2, 256)] {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let (client, _incoming) = Conn::start(a, true);
+            let (server, mut incoming) = Conn::start(b, false);
+            let respond = async {
+                let inc = incoming.recv().await.unwrap();
+                for n in 1..=frames {
+                    let entries = vec![("content.json".to_owned(), 42, 100); per_frame];
+                    server.send(Frame {
+                        stream: inc.stream,
+                        body: FrameBody::Resp {
+                            last: n == frames,
+                            resp: Resp::SignedList { entries },
+                        },
+                    }).await.unwrap();
+                }
+            };
+            let (answer, ()) = tokio::join!(recent_signed(&client, "1Abc", 41), respond);
+            if frames == 2 {
+                assert_eq!(answer.unwrap().len(), 512);
+            } else {
+                assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            }
+        }
     }
 
     /// The peer decides when a streamed list ends, so a peer that never

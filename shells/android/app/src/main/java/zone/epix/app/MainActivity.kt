@@ -1730,27 +1730,45 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             ?: return
         fun hasInternet(caps: android.net.NetworkCapabilities?): Boolean =
             caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        fun apply(online: Boolean) = runOnUiThread {
-            if (disposed) return@runOnUiThread
-            val cameBack = online && !networkOnline
+        fun validated(caps: android.net.NetworkCapabilities?): Boolean =
+            caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+        var current: android.net.Network? = cm.activeNetwork
+        val initial = cm.getNetworkCapabilities(current)
+        networkOnline = hasInternet(initial)
+        var onlineNetwork = current.takeIf { networkOnline }
+        var wasValidated = validated(initial)
+        refreshOfflineBanner()
+
+        // Wait for the capabilities of the new default network. A Wi-Fi or
+        // cellular handoff can replace the route without ever going offline.
+        // Validation can also recover later on the same network.
+        fun update(caps: android.net.NetworkCapabilities?) {
+            val online = hasInternet(caps)
+            val wake = online && (current != onlineNetwork || (validated(caps) && !wasValidated))
+            onlineNetwork = current.takeIf { online }
+            wasValidated = validated(caps)
             networkOnline = online
             refreshOfflineBanner()
-            // The node retries everything parked on the network right away
-            // (name registry check, a homepage waiting to resolve) instead of
-            // waiting out its backoff timers.
-            if (cameBack) {
+            if (wake) {
                 scope.launch(Dispatchers.IO) { runCatching { node?.networkChanged() } }
             }
         }
-        apply(hasInternet(cm.getNetworkCapabilities(cm.activeNetwork)))
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) = apply(true)
-                override fun onLost(network: android.net.Network) =
-                    apply(hasInternet(cm.getNetworkCapabilities(cm.activeNetwork)))
-                override fun onCapabilitiesChanged(
-                    network: android.net.Network,
-                    caps: android.net.NetworkCapabilities,
-                ) = apply(hasInternet(caps))
+            override fun onAvailable(network: android.net.Network) = runOnUiThread {
+                if (!disposed) current = network
+            }
+            override fun onLost(network: android.net.Network) = runOnUiThread {
+                if (disposed || network != current) return@runOnUiThread
+                current = null
+                update(null)
+            }
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                caps: android.net.NetworkCapabilities,
+            ) = runOnUiThread {
+                if (!disposed && network == current) update(caps)
+            }
         }
         runCatching {
             cm.registerDefaultNetworkCallback(callback)

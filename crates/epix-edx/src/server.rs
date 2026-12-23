@@ -30,6 +30,7 @@ use crate::msg::{
     USER_CURSOR_BYTES,
 };
 use crate::noise;
+use crate::proof::binary_hello;
 use crate::MAX_FRAME_LEN;
 use std::sync::Mutex;
 
@@ -406,27 +407,46 @@ pub async fn client_hello(
     listen: Vec<epix_core::PeerAddr>,
     handshake_hash: Option<[u8; 32]>,
 ) -> std::io::Result<PeerIdentity> {
+    client_hello_inner(conn, ctx, listen, handshake_hash, false).await
+}
+
+pub(crate) async fn client_hello_inner(
+    conn: &Conn,
+    ctx: &ServeCtx,
+    listen: Vec<epix_core::PeerAddr>,
+    handshake_hash: Option<[u8; 32]>,
+    binary: bool,
+) -> std::io::Result<PeerIdentity> {
     let handshake_hash = conn.binding.or(handshake_hash);
+    let proof = binding_sig(ctx, handshake_hash.as_ref(), noise::Role::Initiator)?;
     let hello = Hello {
         net: NET_ID.into(),
         node_pk: epix_crypt::private_to_compressed_pubkey(&ctx.privatekey)
             .map_err(std::io::Error::other)?,
-        binding_sig: binding_sig(ctx, handshake_hash.as_ref(), noise::Role::Initiator)?,
+        binding_sig: if binary { binary_hello::pack(&proof)? } else { proof },
         caps: ctx.caps,
         listen: listen.into_iter().filter(|peer| !peer.is_session()).collect(),
         version: ctx.version.clone(),
     };
     match conn.request(Req::Hello(hello)).await? {
-        Resp::HelloAck(ack) => check_identity(
-            &ack.net,
-            &ack.node_pk,
-            &ack.binding_sig,
-            ack.caps,
-            ack.version,
-            handshake_hash.as_ref(),
-            noise::Role::Responder,
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)),
+        Resp::HelloAck(mut ack) => {
+            if binary {
+                if !caps::supports(ack.caps & ctx.caps, caps::BINARY_HELLO) {
+                    return Err(std::io::Error::other("missing binary Hello capability"));
+                }
+                ack.binding_sig = binary_hello::unpack(&ack.binding_sig)?;
+            }
+            check_identity(
+                &ack.net,
+                &ack.node_pk,
+                &ack.binding_sig,
+                ack.caps,
+                ack.version,
+                handshake_hash.as_ref(),
+                noise::Role::Responder,
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+        }
         Resp::Err { code, msg } => Err(std::io::Error::other(format!("hello refused {code}: {msg}"))),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -452,12 +472,21 @@ async fn hello_gate(
     // the un-moved `_budget` would live as long as the caller does and never
     // refund the Hello's share of the connection's inbound byte budget.
     let Incoming { stream: hello_stream, req: hello_req, _budget: hello_budget } = first;
-    let Req::Hello(hello) = hello_req else {
+    let Req::Hello(mut hello) = hello_req else {
         let _ = conn
             .respond(hello_stream, Resp::Err { code: err::BAD_REQUEST, msg: "hello first".into() })
             .await;
         return None;
     };
+    // Only the fixed binary length selects this encoding. Both peers sign
+    // the capability, and we answer in kind only after verifying the caller.
+    let binary = hello.binding_sig.len() == binary_hello::WIRE_LEN;
+    if binary {
+        if handshake_hash.is_none() || !caps::supports(hello.caps & ctx.caps, caps::BINARY_HELLO) {
+            return None;
+        }
+        hello.binding_sig = binary_hello::unpack(&hello.binding_sig).ok()?;
+    }
     let checked = check_identity(
         &hello.net,
         &hello.node_pk,
@@ -475,10 +504,11 @@ async fn hello_gate(
             return None;
         }
     };
+    let proof = binding_sig(ctx, handshake_hash, noise::Role::Responder).ok()?;
     let ack = HelloAck {
         net: NET_ID.into(),
         node_pk: epix_crypt::private_to_compressed_pubkey(&ctx.privatekey).ok()?,
-        binding_sig: binding_sig(ctx, handshake_hash, noise::Role::Responder).ok()?,
+        binding_sig: if binary { binary_hello::pack(&proof).ok()? } else { proof },
         caps: ctx.caps,
         observed: None,
         version: ctx.version.clone(),
@@ -752,7 +782,7 @@ async fn handle(
     inc: Incoming,
 ) {
     let stream = inc.stream;
-    if let Req::GetSigned { xite, .. } | Req::Pex { xite, .. } = &inc.req {
+    if let Req::GetSigned { xite, .. } | Req::ListSigned { xite, .. } | Req::Pex { xite, .. } = &inc.req {
         ctx.provider.note_interest(xite, UpdateSource {
             conn: conn.clone(), identity: (*identity).clone(), reach,
         }).await;

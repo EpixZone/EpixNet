@@ -39,6 +39,11 @@ mod portcheck;
 #[cfg(all(test, feature = "inbound-seeding", target_os = "linux"))]
 mod upnp_lab;
 
+// Hello reads the process-wide advert when each connection is accepted.
+// Keep version-setting fixtures isolated until their assertions finish.
+#[cfg(test)]
+static TEST_ADVERT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Re-export of the Tor routing mode so callers configure it without a direct
 /// `epix-tor` dependency. Only present with the `tor` feature.
 #[cfg(feature = "tor")]
@@ -298,6 +303,11 @@ impl NodeRuntime {
             tor_always,
             self.shutdown.clone(),
             self.config.propagation_interval,
+        )));
+        self.handles.push(spawn_after_startup_hold(&self.shutdown, live_view_loop(
+            self.state.clone(),
+            tor_always,
+            self.shutdown.clone(),
         )));
         self.handles.push(spawn_after_startup_hold(&self.shutdown, connection_loop(
             self.state.clone(),
@@ -1115,6 +1125,7 @@ async fn wakeup_loop(state: Arc<AppState>, tor_always: bool, shutdown: Arc<Notif
                 .await;
             // Kick the announce loop (it selects on this) and refresh peers.
             state.trackers_changed().notify_one();
+            state.live_network_wake().notify_one();
             state.request_all_xite_updates().await;
             // manage_connections dials peers; in Always mode wait for Tor first
             // so a resume during the Tor bootstrap window can't dial clearnet
@@ -1166,6 +1177,37 @@ impl PendingUpdates {
         } else {
             self.order.push_front(address);
         }
+    }
+
+    fn collect_requests(&mut self, state: &AppState, periodic: bool, active: &HashSet<String>) {
+        for (address, generation) in state.take_xite_update_requests() {
+            self.add(address, generation, periodic, active);
+        }
+    }
+
+    /// Only snapshot open pages when a free worker has a choice of Xites.
+    async fn priority_views(&self, state: &AppState, running: usize) -> HashSet<String> {
+        if running < UPDATE_CONCURRENCY && self.order.len() > 1 {
+            state.live_view_keys().await
+        } else {
+            HashSet::new()
+        }
+    }
+
+    /// Reserve up to half the workers for open views, including a recovery
+    /// request queued while a stale pass was still active. Remaining workers
+    /// follow the normal order so repeated wakes cannot starve other xites.
+    fn next_for_views(
+        &mut self, active: &HashSet<String>, open: &HashSet<String>,
+    ) -> Option<(String, PendingUpdate)> {
+        if active.intersection(open).count() < UPDATE_CONCURRENCY / 2 {
+            if let Some(i) = self.order.iter().position(|k| open.contains(k) && !active.contains(k)) {
+                let address = self.order.remove(i)?;
+                let request = self.requests.remove(&address)?;
+                return Some((address, request));
+            }
+        }
+        self.next(active)
     }
 
     fn next(&mut self, active: &HashSet<String>) -> Option<(String, PendingUpdate)> {
@@ -1242,7 +1284,10 @@ async fn update_xite(
     let phase = UpdatePhase::begin(state.clone(), address.clone());
     state.push_xite_info_event(&address, UPDATE_PHASE_CHECKING).await;
     let mut user_bytes = 0;
-    if nearby_profile {
+    // Open forums and feed hubs should not wait for the last root probe
+    // before fetching new posts. Recheck children if the root changes.
+    let users_first = nearby_profile || state.live_user_view(&address).await;
+    if users_first {
         user_bytes = state.sync_user_content_for_registration(&address, request.generation).await;
         if !state.xite_update_is_current(&address, request.generation).await {
             return None;
@@ -1252,7 +1297,7 @@ async fn update_xite(
     if !state.xite_update_is_current(&address, request.generation).await {
         return None;
     }
-    if !nearby_profile || matches!(applied, Ok(true)) {
+    if !users_first || matches!(applied, Ok(true)) {
         user_bytes += state.sync_user_content_for_registration(&address, request.generation).await;
     }
     if !state.xite_update_is_current(&address, request.generation).await {
@@ -1328,14 +1373,13 @@ async fn resync_loop(
         if sweep.as_ref().is_some_and(mobile_sweep::Sweep::complete) {
             sweep = None;
         }
-        for (address, generation) in state.take_xite_update_requests() {
-            pending.add(address, generation, false, &active);
-        }
+        pending.collect_requests(&state, false, &active);
         if state.edx_fetcher_ready().await {
+            let open = pending.priority_views(&state, jobs.len()).await;
             while jobs.len() < UPDATE_CONCURRENCY {
                 let mobile = sweep.as_mut().and_then(|pass| pass.next(&active));
                 let owned = mobile.is_some();
-                let Some((address, request)) = mobile.or_else(|| pending.next(&active)) else { break };
+                let Some((address, request)) = mobile.or_else(|| pending.next_for_views(&active, &open)) else { break };
                 if !state.xite_update_is_current(&address, request.generation).await {
                     if let Some(pass) = sweep.as_ref().filter(|_| owned) {
                         pass.skipped(&address);
@@ -1367,9 +1411,7 @@ async fn resync_loop(
             _ = mobile_sweep::cancelled(&sweep) => sweep = None,
             _ = tick.tick() => {
                 state.request_all_xite_updates().await;
-                for (address, generation) in state.take_xite_update_requests() {
-                    pending.add(address, generation, true, &active);
-                }
+                pending.collect_requests(&state, true, &active);
                 maintenance_due = true;
             },
             joined = jobs.join_next_with_id(), if !jobs.is_empty() => {
@@ -1455,6 +1497,30 @@ mod update_tests {
         let (_, request) = queue.next(&HashSet::new()).unwrap();
         assert_eq!(request.generation, 4);
         assert!(!request.periodic, "a new registration must not inherit old periodic work");
+    }
+
+    #[test]
+    fn a_live_retry_can_pass_the_startup_queue_after_an_active_pass() {
+        let mut pending = PendingUpdates::default();
+        let mut active = HashSet::from(["forum".to_string()]);
+        let open = HashSet::from(["forum".to_string(), "feed".into(), "hub".into()]);
+        for n in 0..10 {
+            pending.add(format!("background-{n}"), 1, false, &active);
+        }
+        for _ in 0..3 {
+            pending.add("forum".into(), 1, false, &active);
+        }
+        let take = |pending: &mut PendingUpdates, active: &HashSet<_>| {
+            pending.next_for_views(active, &open).unwrap().0
+        };
+        assert_eq!(take(&mut pending, &active), "background-9");
+        active.clear();
+        assert_eq!(take(&mut pending, &active), "forum");
+        assert!(!pending.requests.contains_key("forum"));
+        active = open.clone();
+        pending.add("hub".into(), 1, false, &active);
+        active.remove("hub");
+        assert_eq!(take(&mut pending, &active), "background-8");
     }
 
     #[test]
@@ -1562,6 +1628,45 @@ mod update_tests {
         }).await;
         state.add_peers(&address, [peer]).await;
         address
+    }
+
+    #[tokio::test]
+    async fn open_forum_checks_posts_before_root_probes() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("reader");
+        let transport = Arc::new(CountingTransport::default());
+        state.set_transport(transport.clone()).await;
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        state.add_xite(&address, epix_ui::XiteEntry {
+            storage: epix_xite::XiteStorage::new(data.path().join("data").join(&address)),
+            content: Some(serde_json::json!({
+                "address": address, "files": {}, "includes": {"data/users/content.json": {}}
+            })),
+        }).await;
+        state.add_peers(&address, [PeerAddr::parse("127.0.0.1:26552").unwrap()]).await;
+        state.register_bound_conn(&address, 1);
+        assert!(crate::edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+        let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+        let syncer = Arc::new(BlockingContent {
+            entered,
+            release: tokio::sync::Semaphore::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: AtomicUsize::new(0),
+            panic_next: std::sync::Mutex::new(None),
+        });
+        state.set_content_syncer(syncer.clone()).await;
+        let generation = state.xite_membership_generation(&address).await.unwrap();
+        let pass = tokio::spawn(update_xite(
+            state, address.clone(), PendingUpdate { generation, periodic: false },
+            false, false, Arc::new(Notify::new()),
+        ));
+        let _abort = AbortTask(pass.abort_handle());
+        let limit = Duration::from_secs(3);
+        assert_eq!(tokio::time::timeout(limit, entries.recv()).await.unwrap(), Some(address));
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+        syncer.release.add_permits(1);
+        tokio::time::timeout(limit, pass).await.unwrap().unwrap();
+        assert!(transport.calls.load(Ordering::SeqCst) > 0, "still check for site updates");
     }
 
     #[tokio::test]
@@ -1709,87 +1814,179 @@ mod update_tests {
     }
 }
 
-/// Client half of the store-and-forward propagation layer: poll peers for
-/// update hints and resync the hinted xites immediately, instead of waiting for
-/// the next full `resync_loop` tick.
-///
-/// A peer records a small `(xite, modified)` notification after an EDX update
-/// is verified and its required files have landed, so the hint spreads with
-/// the publish flood without advertising content the relay cannot serve. This
-/// loop pulls those notifications
-/// from a spread of connectable peers, keeps a per-peer cursor so each is seen
-/// once, and - for any hint naming a xite we host at an older version
-/// (`needs_sync`) - triggers a targeted resync of that one xite. The relay is
-/// untrusted: it only hints that an update exists; the resync re-verifies
-/// content.json signatures, so a bad hint can at worst cost a wasted resync.
-///
-/// The 5-minute `resync_loop` stays as the safety net for hints we never hear
-/// (every peer holding them was unreachable at poll time).
+/// A small PEX with no offered addresses registers interest on the exact
+/// pooled link that can receive Update in reverse. Keep it warm only for
+/// pages with viewers, independently of the slower node-wide PEX walk.
+async fn live_view_loop(
+    state: Arc<AppState>,
+    tor_always: bool,
+    shutdown: Arc<Notify>,
+) {
+    let opened = state.live_view_opened();
+    let wake = state.live_network_wake();
+    let mut checks = tokio::task::JoinSet::new();
+    let mut reads = tokio::task::JoinSet::new();
+    let mut checking = HashMap::new();
+    let mut recovery_round = 0usize;
+    let mut next_check = tokio::time::Instant::now();
+    let mut tick = interval(Duration::from_secs(45));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick.tick().await; // The first bind or transport-ready wake is retained.
+    let mut round = 0usize;
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut next_open = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            // A lost route may have stalled all eight regular jobs.
+            // Give wake checks their own bounded slots, one per peer, and
+            // coalesce repeated availability / foreground notifications.
+            _ = async {
+                tokio::time::sleep_until(next_check).await;
+                wake.notified().await
+            }, if checks.len() < 8 => {
+                if !await_tor_routed(&state, tor_always, &shutdown).await {
+                    return;
+                }
+                next_check = tokio::time::Instant::now() + Duration::from_secs(2);
+                let peers = state.live_recovery_peers(recovery_round).await;
+                recovery_round = recovery_round.wrapping_add(1);
+                let catchup = Arc::new(epix_ui::state::LiveCatchup::default());
+                for (peer, addresses) in peers {
+                    if checks.len() >= 8 || checking.values().any(|p| p == &peer) {
+                        continue;
+                    }
+                    let state = state.clone();
+                    let key = peer.clone();
+                    let catchup = catchup.clone();
+                    let task = checks.spawn(async move {
+                        if !state.recover_live_link(&peer).await {
+                            return None;
+                        }
+                        for address in &addresses {
+                            state.request_xite_update(address).await;
+                        }
+                        state.live_view_opened().notify_one();
+                        Some((addresses, catchup))
+                    });
+                    checking.insert(task.id(), key);
+                }
+                continue;
+            },
+            Some(done) = checks.join_next_with_id(), if !checks.is_empty() => {
+                let (id, recovered) = match done {
+                    Ok(done) => done,
+                    Err(error) => (error.id(), None),
+                };
+                // Release the probe slot before any file IO. Another handoff
+                // must still be able to replace a stalled replacement.
+                if let (Some(peer), Some((addresses, catchup))) = (checking.remove(&id), recovered) {
+                    if reads.len() < 8 {
+                        let state = state.clone();
+                        reads.spawn(async move {
+                            state.catch_up_live_records(&peer, &addresses, &catchup).await;
+                        });
+                    }
+                }
+                continue;
+            },
+            Some(_) = reads.join_next(), if !reads.is_empty() => continue,
+            _ = tick.tick(), if jobs.len() < 8 => {},
+            _ = async {
+                tokio::time::sleep_until(next_open).await;
+                opened.notified().await
+            }, if jobs.len() < 8 => {},
+            Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+        }
+        if !await_tor_routed(&state, tor_always, &shutdown).await {
+            return;
+        }
+        next_open = tokio::time::Instant::now() + Duration::from_secs(2);
+        if !state.edx_fetcher_ready().await {
+            continue;
+        }
+        for (address, peer) in state.live_view_peers(8 - jobs.len(), round).await {
+            let state = state.clone();
+            jobs.spawn(async move {
+                if !state.uses_user_sync(&address).await {
+                    let _ = state.edx_pex(peer, &address, 0, Vec::new()).await;
+                }
+            });
+        }
+        round = round.wrapping_add(1);
+    }
+}
+
+/// Poll up to eight independent peers concurrently. Hand a useful reply to
+/// the update coordinator immediately, even while other dials are pending.
+/// A peer hint never authorizes content. The ordinary sync verifies it.
 async fn propagation_loop(
     state: Arc<AppState>,
     tor_always: bool,
     shutdown: Arc<Notify>,
     period: Duration,
 ) {
-    // Polling dials peers; in Tor-Always mode hold until Tor routes our traffic
-    // so we never dial over clearnet during the bootstrap window.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
-        return;
-    }
-    // One cursor per propagation peer (keyed by its address), so each peer's
-    // notifications are pulled exactly once. Reset on restart, which is the
-    // correct "catch up on what I missed while offline" behavior - a re-pull
-    // from cursor 0 is filtered by `needs_sync` and stays cheap.
-    let mut cursors: HashMap<String, u64> = HashMap::new();
+    let mut cursors = HashMap::new();
+    let mut round = 0usize;
     let mut tick = interval(period);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
         tokio::select! {
-            _ = shutdown.notified() => break,
-            _ = tick.tick() => {
-                let local = state.local_xite_versions().await;
-                if local.is_empty() {
-                    continue;
-                }
-                let peers = state.propagation_peers(8).await;
-                if peers.is_empty() {
-                    continue;
-                }
-                let polled_keys: HashSet<String> = peers.iter().map(|p| p.to_string()).collect();
-                let mut stale: HashSet<String> = HashSet::new();
-                for peer in peers {
-                    let key = peer.to_string();
-                    let after = cursors.get(&key).copied().unwrap_or(0);
-                    // The EDX control request carries its own dial + request
-                    // bounds. Only a completed reply advances the cursor, so a
-                    // dead peer re-asks from the same point next pass.
-                    let Some(Ok((updates, head))) =
-                        state.edx_updates_since(peer, after).await
-                    else {
-                        continue;
-                    };
-                    cursors.insert(key, head);
-                    let notifs: Vec<epix_propagation::Notification> = updates
-                        .into_iter()
-                        .map(|(xite, modified)| epix_propagation::Notification { xite, modified })
-                        .collect();
-                    for n in epix_propagation::needs_sync(&notifs, &local) {
-                        stale.insert(n.xite);
-                    }
-                }
-                // Drop cursors for peers we no longer poll, so the map can't grow
-                // without bound as peer sets churn.
-                cursors.retain(|k, _| polled_keys.contains(k));
-                for address in stale {
-                    if !state.is_serving(&address).await {
-                        continue;
-                    }
-                    state.log("INFO", format!("Propagation hint: resyncing {address}")).await;
-                    // All automatic refreshes share the same bounded worker,
-                    // including hints that arrive while a pass is still active.
-                    state.request_xite_update(&address).await;
-                }
+            _ = shutdown.notified() => return,
+            _ = tick.tick() => {},
+        }
+        if !await_tor_routed(&state, tor_always, &shutdown).await {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = poll_propagation_peers(&state, &mut cursors, round) => {
+                round = round.wrapping_add(1);
+            },
+        }
+    }
+}
+
+async fn poll_propagation_peers(
+    state: &Arc<AppState>,
+    cursors: &mut HashMap<PeerAddr, (u64, usize)>,
+    round: usize,
+) {
+    let local = state.local_xite_versions().await;
+    if local.is_empty() {
+        return;
+    }
+    // Keep a short history across rotations, at most 8 peers x 8 rounds.
+    cursors.retain(|_, (_, seen)| round.wrapping_sub(*seen) < 8);
+    let peers = state.propagation_peers_for_round(8, round).await;
+    let mut jobs = tokio::task::JoinSet::new();
+    for peer in peers {
+        let after = cursors.get(&peer).map_or(0, |(head, _)| *head);
+        let state = state.clone();
+        jobs.spawn(async move {
+            let reply = state.edx_updates_since(peer.clone(), after).await;
+            (peer, reply)
+        });
+    }
+    let mut requested = HashMap::new();
+    while let Some(result) = jobs.join_next().await {
+        let Ok((peer, Some(Ok((updates, head))))) = result else { continue };
+        cursors.insert(peer, (head, round));
+        let hints: Vec<_> = updates.into_iter()
+            .map(|(xite, modified)| epix_propagation::Notification { xite, modified })
+            .collect();
+        let mut latest = HashMap::new();
+        for hint in epix_propagation::needs_sync(&hints, &local) {
+            let value = latest.entry(hint.xite).or_insert(hint.modified);
+            *value = (*value).max(hint.modified);
+        }
+        for (address, modified) in latest {
+            if !requested.get(&address).is_some_and(|seen| *seen >= modified) {
+                // This resolves aliases and checks the serving flag under
+                // the same registry lock as the registration generation.
+                state.request_xite_update(&address).await;
+                requested.insert(address, modified);
             }
         }
     }
@@ -2135,6 +2332,7 @@ mod seed_binding_tests {
 
     #[tokio::test]
     async fn startup_publishes_the_bound_port_before_returning() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         let mut reserved = reserve_consecutive_ports(2, true).await;
         let occupied_port = reserved[0].local_addr().unwrap().port();
         let mut next_port = reserved.pop();

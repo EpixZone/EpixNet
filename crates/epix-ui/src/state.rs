@@ -2,6 +2,9 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod child_promotion;
+mod live_updates;
+mod live_catchup;
+pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
 mod evx_ping;
 mod evx_connect;
@@ -314,6 +317,17 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Check the existing control route after a network or foreground wake.
+    /// Return true if the ordinary update loop should retry this peer's xites.
+    async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
+    /// Pin an existing authenticated control link. This must never dial.
+    fn live_record_source(&self, _peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+        None
+    }
+
     /// Exchange a channel packet over a peer that negotiated EVX_CONNECT.
     async fn evx_exchange(&self, _peer: PeerAddr, _packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         None
@@ -4755,6 +4769,8 @@ pub struct AppState {
     active_child_syncs: std::sync::Mutex<HashMap<String, usize>>,
     /// Bound the extra peer pushes triggered by verified local completions.
     child_announcements: Arc<tokio::sync::Semaphore>,
+    // Keep capacity for fresh pushes while a clone promotes a backlog.
+    live_announcements: Arc<tokio::sync::Semaphore>,
     /// Xite addresses with an update pass (periodic resync or `siteUpdate`)
     /// currently running, mapped to the phase it is in
     /// ([`UPDATE_PHASE_CHECKING`] -> [`UPDATE_PHASE_UPDATING`]), bracketed by
@@ -4927,6 +4943,8 @@ pub struct AppState {
     /// re-add cannot turn an old wake into work for the replacement xite.
     xite_update_requests: std::sync::Mutex<HashMap<String, u64>>,
     update_requests_changed: Arc<tokio::sync::Notify>,
+    live_view_opened: Arc<tokio::sync::Notify>,
+    live_network_wake: Arc<tokio::sync::Notify>,
     /// Fired when the Tor bridges setting (`tor_use_bridges`) changes, so the
     /// Tor loop can re-bootstrap through (or away from) Snowflake without a
     /// node restart.
@@ -5678,6 +5696,7 @@ pub(crate) struct PublishOptions {
 #[derive(Clone)]
 struct PublishJob {
     address: String,
+    wire_address: String,
     inner_path: String,
     body: Arc<Vec<u8>>,
     modified: f64,
@@ -5915,7 +5934,7 @@ async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
             .edx
                 .push_update(
                     peer.clone(),
-                    &job.address,
+                    &job.wire_address,
                     &job.inner_path,
                 job.body,
                 job.modified,
@@ -6418,6 +6437,7 @@ impl AppState {
             boot_restore_pending: std::sync::atomic::AtomicBool::new(false),
             active_child_syncs: std::sync::Mutex::new(HashMap::new()),
             child_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
+            live_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             xite_updates_in_flight: std::sync::Mutex::new(HashMap::new()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
@@ -6462,6 +6482,8 @@ impl AppState {
             listener_wake: tokio::sync::watch::channel(()).0,
             xite_update_requests: std::sync::Mutex::new(HashMap::new()),
             update_requests_changed: Arc::new(tokio::sync::Notify::new()),
+            live_view_opened: Arc::new(tokio::sync::Notify::new()),
+            live_network_wake: Arc::new(tokio::sync::Notify::new()),
             tor_config_changed: Arc::new(tokio::sync::Notify::new()),
             plugin_changes: tokio::sync::watch::channel(()).0,
             #[cfg(feature = "multiuser")]
@@ -6972,6 +6994,7 @@ impl AppState {
 
     /// Startup, foreground, and transport readiness refresh all serving xites.
     pub async fn request_all_xite_updates(&self) {
+        self.live_view_opened.notify_one();
         let requested = {
             let xites = self.xites.read().await;
             let mut pending = self.xite_update_requests.lock().unwrap();
@@ -9529,6 +9552,9 @@ impl AppState {
                 Some(x) => {
                     let before = x.peers.len();
                     x.peers.add_many(filtered, now_secs());
+                    if before == 0 && !x.peers.is_empty() {
+                        self.live_view_opened.notify_one();
+                    }
                     x.settings.peers = x.peers.len() as i64;
                     x.peers.len() > before
                 }
@@ -12720,6 +12746,7 @@ impl AppState {
         self.listener_wake.send_replace(());
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
+        self.live_network_wake.notify_one();
         self.wake_requested_downloads().await;
         self.request_all_xite_updates().await;
         if let Some(hook) = self.on_demand.read().await.clone() {
@@ -14632,37 +14659,69 @@ impl AppState {
         }
     }
 
+    /// The Update receipt covers this node's verified, durable commit.
+    /// Waiting for another hop's receipt here can chain every downstream
+    /// timeout back to the author. Leave a hint even when all relay slots
+    /// are busy, without queuing unbounded payloads on mobile.
+    async fn announce_child(
+        self: &Arc<Self>,
+        key: &str,
+        lease: &ManifestLease,
+        relay: &UpdatePayload,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) {
+        if !self.accepts_user_manifest(&lease.canonical, &lease.governing).await {
+            return;
+        }
+        let modified = lease.modified;
+        self.record_update_hint(&lease.canonical, modified as i64).await;
+        if self.transport.read().await.is_none() {
+            return;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else { return };
+        // Use the exact signed manifest from this commit. Reading the path
+        // later can pick up the next post and silently drop this one's delta.
+        let generation = {
+            let xites = self.xites.read().await;
+            let Some(xite) = xites.get(key) else { return };
+            if !xite.settings.serving || xite.storage.root() != lease.storage_root
+                || canonical_address(xite.content.as_ref(), key) != lease.canonical
+            {
+                return;
+            }
+            if let Some(root) = &xite.content {
+                if directory_delegates::verify_publication(root, &lease.governing, &lease.signed).is_err() {
+                    return;
+                }
+            }
+            xite.membership_generation
+        };
+        let state = self.clone();
+        let key = key.to_owned();
+        let path = lease.governing.clone();
+        let signed = lease.signed.clone();
+        let payload = relay.relay_form();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if !state.xite_update_is_current(&key, generation).await {
+                return;
+            }
+            let _ = state.publish_body_to(&key, &path, Arc::unwrap_or_clone(signed), payload, PublishOptions {
+                limit: 3,
+                exhaustive: false,
+                expected_modified: Some(modified),
+                progress: None,
+            }).await;
+        });
+    }
+
     async fn announce_promoted_child(
         self: &Arc<Self>,
-        canonical: &str,
+        lease: &ManifestLease,
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        // A local commit must reach readers even if every outbound link
-        // stalls. Always advertise the hint, including when the best-effort
-        // push budget is busy. Never queue unbounded payloads on mobile.
-        let relay_slot = self.accepts_user_manifest(canonical, &pending.inner_path).await;
-        if relay_slot {
-            self.record_update_hint(canonical, pending.modified as i64).await;
-        }
-        if relay_slot && self.transport.read().await.is_some() {
-            if let Ok(slot) = self.child_announcements.clone().try_acquire_owned() {
-                let state = self.clone();
-                let key = pending.keys[0].clone();
-                let path = pending.inner_path.clone();
-                let modified = pending.modified;
-                let payload = relay.relay_form();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = state.publish_to(&key, &path, payload, PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    }).await;
-                });
-            }
-        }
+        self.announce_child(&pending.keys[0], lease, &relay, &self.child_announcements).await;
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
         for key in &pending.keys {
@@ -14763,7 +14822,7 @@ impl AppState {
             return false;
         };
         self.clear_pending_child_state(pending_key, &pending).await;
-        self.announce_promoted_child(&canonical, &pending, relay_payload).await;
+        self.announce_promoted_child(&transaction.lease, &pending, relay_payload).await;
         true
     }
 
@@ -15003,14 +15062,22 @@ impl AppState {
         // that even when serving under a `.epix` alias.
         let canonical = canonical_address(view.content.as_ref(), address);
 
-        // The check is a sequential walk over the candidates, each probe
-        // bounded by that peer's dial timeout - which is the whole reason it
-        // can sit there for a minute. Report position in the list so the row
-        // can show how far through it is instead of an opaque wait.
+        // A single unreachable candidate should not block a healthy one.
+        // Keep the per-peer deadlines and limit simultaneous dials per site.
+        use futures_util::stream::{FuturesUnordered, StreamExt};
         self.set_check_progress(address, 0, peers.len()).await;
-        for (probed, peer) in peers.iter().enumerate() {
-            let result = self.resync_probe_peer(address, &canonical, peer).await;
-            self.set_check_progress(address, probed + 1, peers.len()).await;
+        let mut remaining = peers.iter();
+        let mut probes = FuturesUnordered::new();
+        for peer in remaining.by_ref().take(4) {
+            probes.push(self.resync_probe_peer(address, &canonical, peer));
+        }
+        let mut probed = 0;
+        while let Some(result) = probes.next().await {
+            probed += 1;
+            self.set_check_progress(address, probed, peers.len()).await;
+            if let Some(peer) = remaining.next() {
+                probes.push(self.resync_probe_peer(address, &canonical, peer));
+            }
             let Some((new, bytes)) = result else {
                 continue;
             };
@@ -15023,8 +15090,9 @@ impl AppState {
                 // version) hid an update that a later peer was ready to give.
                 continue;
             }
+            drop(probes);
             return self
-                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers.clone())
+                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
                 .await;
         }
         if !answered {
@@ -15500,13 +15568,38 @@ impl AppState {
     /// log is global (not per-xite), so one poll per peer covers every xite we
     /// host - we just need a spread of reachable peers to ask. Capped at `limit`.
     pub async fn propagation_peers(&self, limit: usize) -> Vec<PeerAddr> {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut out: Vec<PeerAddr> = Vec::new();
-        for address in self.xite_addresses().await {
-            for p in self.connectable_peers(&address, 8).await {
-                if seen.insert(p.to_string()) {
-                    out.push(p);
-                    if out.len() >= limit {
+        self.propagation_peers_for_round(limit, 0).await
+    }
+
+    pub async fn propagation_peers_for_round(&self, limit: usize, round: usize) -> Vec<PeerAddr> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let nets = self.dialable_networks().await;
+        let now = now_secs();
+        let xites = self.xites.read().await;
+        let mut candidates: Vec<_> = xites.values()
+            .filter(|x| x.settings.serving && x.settings.downloaded.is_some())
+            .map(|x| x.peers.outbound(limit, nets, now).into_iter())
+            .collect();
+        // Reserve half the poll for open pages and their hubs. Rotate
+        // through the rest so a large registry cannot starve later sites.
+        if candidates.len() > limit / 2 {
+            let offset = round.wrapping_mul(limit - limit / 2) % candidates.len();
+            candidates.rotate_left(offset);
+        }
+        drop(xites);
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<_> = self.live_view_peers(limit / 2, round).await.into_iter()
+            .map(|(_, peer)| peer)
+            .filter(|peer| seen.insert(peer.clone()))
+            .collect();
+        // Take one per Xite before a second from any one registry.
+        for _ in 0..limit {
+            for peers in &mut candidates {
+                if let Some(peer) = peers.find(|p| nets.can_dial(p) && seen.insert(p.clone())) {
+                    out.push(peer);
+                    if out.len() == limit {
                         return out;
                     }
                 }
@@ -15643,9 +15736,12 @@ impl AppState {
             && left.merger == right.merger
     }
 
-    /// Bounded wait for an in-progress clone or db rebuild on `address` to
-    /// finish before querying (see `db_query`).
-    async fn await_db_quiet(&self, address: &str) {
+    /// Wait only until a current database is available. A clone can keep
+    /// fetching unrelated files long after it installed a usable database.
+    async fn await_db_ready(&self, address: &str) -> Option<DbQueryReceipt> {
+        if let Some(receipt) = self.current_receipt_for(address).await {
+            return Some(receipt);
+        }
         let canonical = self.canonical_key(address).await;
         let waited = std::time::Instant::now();
         while waited.elapsed() < std::time::Duration::from_secs(45) {
@@ -15656,7 +15752,11 @@ impl AppState {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(receipt) = self.current_receipt_for(address).await {
+                return Some(receipt);
+            }
         }
+        None
     }
 
     /// A xite that has a database can still be between receipts: right after
@@ -15813,7 +15913,7 @@ impl AppState {
     }
 
     /// A clone or db rebuild is redoing `address`'s schema right now (the
-    /// same busy signal `await_db_quiet` polls).
+    /// same busy signal `await_db_ready` polls).
     async fn db_rebuild_or_clone_in_flight(&self, address: &str) -> bool {
         let canonical = self.canonical_key(address).await;
         self.is_cloning(&canonical)
@@ -15906,12 +16006,9 @@ impl AppState {
 
     pub async fn db_query(&self, address: &str, query: &str, params: &Value,
     ) -> Result<Vec<Value>, String> {
-        // A query racing a clone or db rebuild answered with transient errors
-        // ("database is locked", missing tables), and app boot chains that
-        // expected rows died on them - the frozen loading overlay. Wait out
-        // an in-progress rebuild/clone (bounded) before running.
-        self.await_db_quiet(address).await;
-        let mut receipt = self.current_receipt_for(address).await;
+        // The query still rechecks its receipt under the tree lock before
+        // returning any rows, even when the database is ready mid-clone.
+        let mut receipt = self.await_db_ready(address).await;
         if receipt.is_none() {
             receipt = self.lazy_build_db_receipt(address).await;
         }
@@ -19085,6 +19182,7 @@ impl AppState {
             self.request_xite_update(address).await;
         }
         if permission.starts_with("Merger:") {
+            self.live_view_opened.notify_one();
             self.rebuild_merger_dbs().await;
         }
         Ok(())
@@ -19319,7 +19417,7 @@ impl AppState {
             canonical_address(x.content.as_ref(), address)
         };
         // The peers we offer them, and the set we already know.
-        let ours = self.connectable_peers(address, 10).await;
+        let ours = self.outbound_peers(address, 10).await;
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
@@ -20027,20 +20125,32 @@ impl AppState {
         exclude: Option<u64>,
         only: Option<u64>,
     ) {
+        self.send_event(self.routed_event(cmd, params, channel, target, exclude, only));
+    }
+
+    fn routed_event(
+        &self,
+        cmd: &str,
+        params: Value,
+        channel: Option<&str>,
+        target: Option<String>,
+        exclude: Option<u64>,
+        only: Option<u64>,
+    ) -> UiEvent {
         // Every pushed command carries a unique id, like EpixNet's
         // UiWebsocket.cmd - the wrapper keys notification toasts on it
         // (`notification-ws-<id>`), so without one every toast shares a key
         // and replaces the previous.
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let payload = json!({ "cmd": cmd, "params": params, "id": id }).to_string();
-        self.send_event(UiEvent {
+        UiEvent {
             channel: channel.map(str::to_string),
             target,
             target_only: cmd == "channelEvent",
             payload,
             exclude,
             only,
-        });
+        }
     }
 
     /// Send a pushed event. One for a single connection (`only`) goes where
@@ -20113,17 +20223,22 @@ impl AppState {
         inner_path: &str,
         exclude: Option<u64>,
     ) {
-        let mut info = self.xite_info(address).await;
-        if let Value::Object(m) = &mut info {
-            m.insert("event".to_string(), json!(["file_done", inner_path]));
-            self.push_event_routed(
-                "setSiteInfo",
-                info,
-                Some("siteChanged"),
-                Some(address.to_string()),
-                exclude,
-                None,
-            );
+        let mut targets = vec![address.to_owned()];
+        if inner_path.ends_with(".json") {
+            targets.extend(self.open_aliases(address).await);
+        }
+        for key in targets {
+            let mut info = self.xite_info(&key).await;
+            if let Value::Object(m) = &mut info {
+                m.insert("event".to_string(), json!(["file_done", inner_path]));
+                let alias = key != address;
+                let mut event = self.routed_event(
+                    "setSiteInfo", info, Some("siteChanged"), Some(key), exclude, None,
+                );
+                // Merger and all-site sockets already saw the original.
+                event.target_only = alias;
+                self.send_event(event);
+            }
         }
     }
 
@@ -21418,6 +21533,9 @@ impl AppState {
             let viewers = bound.entry(address.to_string()).or_default();
             viewers.insert(conn_id) && viewers.len() == 1
         };
+        if first_viewer {
+            self.live_view_opened.notify_one();
+        }
         // A viewer just arrived: let the retry loop re-examine this xite on
         // its next tick instead of waiting out the backoff. The retention
         // prompt only fires with a viewer bound, so without this a xite
@@ -27497,6 +27615,7 @@ impl AppState {
             changed
         };
         if changed {
+            self.live_view_opened.notify_one();
             self.persist_xites().await;
         }
         changed
@@ -28441,9 +28560,9 @@ impl AppState {
         stage: &ChildMergeStage<'_>,
         full: &str,
         signers: &[String],
-    ) -> Option<Vec<u8>> {
+    ) -> (Option<Vec<u8>>, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
         if self.transport.read().await.is_none() {
-            return None;
+            return (None, Vec::new());
         }
         let mut peers = Vec::new();
         if let Some(peer) = stage.sender {
@@ -28464,13 +28583,8 @@ impl AppState {
                 epix_content::make_container(Vec::new()),
             )
             .await;
-        if !outcomes.is_empty() {
-            self.apply_peer_outcomes(stage.address, outcomes).await;
-        }
-        if served == 0 {
-            return None;
-        }
-        serde_json::to_vec(&fetched).ok()
+        let bytes = if served == 0 { None } else { serde_json::to_vec(&fetched).ok() };
+        (bytes, outcomes)
     }
 
     async fn take_staged_merge_candidate(
@@ -28494,9 +28608,9 @@ impl AppState {
                 return Ok(Some(bytes));
             }
         }
-        Ok(self
-            .fetch_staged_merge_fallback(stage, full, signers)
-            .await)
+        let (bytes, outcomes) = self.fetch_staged_merge_fallback(stage, full, signers).await;
+        self.apply_peer_outcomes(stage.address, outcomes).await;
+        Ok(bytes)
     }
 
     /// Resolve all merge work named by a newly verified child while keeping it
@@ -28511,28 +28625,54 @@ impl AppState {
         stage: ChildMergeStage<'_>,
         payload: &mut UpdatePayload,
     ) -> Result<(), String> {
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+
         let merge_paths = epix_content::declared_merge_files(stage.content);
         payload.validate_against_declared(&merge_paths)?;
 
         let require_delivery = payload.require_merge_delivery;
+        // A local manifest pull has no inline records or live sender. Fetch
+        // two independent files (e.g. comments and topics) over the same
+        // session, retaining declaration order for accounting and staging.
+        let local_pull = payload.defer_required_fetch
+            && !require_delivery
+            && payload.merge_deltas.is_empty()
+            && payload.merge_objects.is_empty()
+            && stage.sender.is_none()
+            && stage.source.is_none();
+        let stage = &stage;
+        let mut paths = merge_paths.into_iter();
+        let mut reads = FuturesOrdered::new();
         let mut staged_deltas = HashMap::new();
-        for rel in merge_paths {
-            let explicit = payload.merge_deltas.contains_key(&rel)
-                || payload.merge_objects.contains_key(&rel);
-            if require_delivery && !explicit {
-                continue;
-            }
-            let full = Self::child_merge_full_path(stage.inner_path, &rel);
+        loop {
+            let (rel, full, candidate) = if local_pull {
+                while reads.len() < 2 {
+                    let Some(rel) = paths.next() else { break };
+                    reads.push_back(async move {
+                        let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                        let (bytes, outcomes) = self
+                            .fetch_staged_merge_fallback(stage, &full, stage.signers)
+                            .await;
+                        (rel, full, bytes, outcomes)
+                    });
+                }
+                let Some((rel, full, bytes, outcomes)) = reads.next().await else { break };
+                self.apply_peer_outcomes(stage.address, outcomes).await;
+                (rel, full, bytes)
+            } else {
+                let Some(rel) = paths.next() else { break };
+                let explicit = payload.merge_deltas.contains_key(&rel)
+                    || payload.merge_objects.contains_key(&rel);
+                if require_delivery && !explicit {
+                    continue;
+                }
+                let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                let candidate = self
+                    .take_staged_merge_candidate(stage, payload, &rel, &full, stage.signers)
+                    .await?;
+                (rel, full, candidate)
+            };
             let max_size = stage.merge_limits.get(&rel).copied().flatten();
-            let candidate = self
-                .take_staged_merge_candidate(
-                    &stage,
-                    payload,
-                    &rel,
-                    &full,
-                    stage.signers,
-                )
-                .await?;
             let verified = match candidate {
                 Some(bytes) => {
                     self
@@ -28658,20 +28798,6 @@ impl AppState {
         Ok(())
     }
 
-    /// The fetch half of [`Self::fetch_and_merge_records`]: dial `peers` in
-    /// order, union each served copy into `merged`, and stop once `union_from`
-    /// copies landed or candidates ran out. Per-peer outcomes are returned so
-    /// the caller can feed the registry: a peer that can't be dialed backs off
-    /// (stops wasting a slot every pass), one that serves the file is rewarded
-    /// and rises in selection. Without this the merge fetch was outcome-blind,
-    /// so dead peers kept their slots and a good seed never gained the
-    /// reputation to be picked. `EPIX_MERGE_TRACE=1` logs every answer.
-    /// Parse and verify one serialized merge container against `signers`;
-    /// the returned container holds only authorized records. Err when nothing
-    /// verifies AND the container is not the canonical empty form (the valid
-    /// "nothing here yet" answer). THE single definition of the signed-CRDT
-    /// envelope rule: staging, inline apply, and the anti-entropy copies all
-    /// pass through here.
     /// The record context of merge file `inner_path` of hub `canonical`:
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
@@ -28681,6 +28807,8 @@ impl AppState {
         epix_content::RecordContext::of(canonical, inner_path, root)
     }
 
+    /// Keep only authorized records. A canonical empty container also
+    /// counts as a valid answer for staging, inline apply and merge sweeps.
     fn verify_merge_copy(
         bytes: &[u8],
         signers: &[String],
@@ -28738,6 +28866,9 @@ impl AppState {
         }
     }
 
+    /// Overlap the two copies a sweep already needs. Reserve a slot for each
+    /// outstanding request so a live update still tries its sender alone first.
+    /// A failed request frees its slot even if the other peer is slow.
     async fn union_merge_copies(
         &self,
         canonical: &str,
@@ -28747,17 +28878,31 @@ impl AppState {
         union_from: usize,
         mut merged: Value,
     ) -> (Value, usize, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
         let context = self.record_context(canonical, inner_path).await;
         let union_from = union_from.max(1);
         let trace = std::env::var("EPIX_MERGE_TRACE").map_or(false, |v| !v.is_empty() && v != "0");
         let mut served = 0usize;
-        let mut outcomes: Vec<(PeerAddr, epix_worker::PeerOutcome)> = Vec::new();
-        for p in peers {
-            if served >= union_from {
-                break;
+        let mut candidates = peers.iter().enumerate();
+        let mut pending = FuturesUnordered::new();
+        let mut replies = Vec::new();
+        loop {
+            while pending.len() < 2 && served + pending.len() < union_from {
+                let Some((index, peer)) = candidates.next() else { break };
+                let fetch = self.fetch_one_merge_copy(peer, canonical, inner_path, signers);
+                pending.push(async move { (index, fetch.await) });
             }
-            let (outcome, answer, verified) =
-                self.fetch_one_merge_copy(p, canonical, inner_path, signers).await;
+            let Some((index, (outcome, answer, verified))) = pending.next().await else { break };
+            served += usize::from(verified.is_some());
+            replies.push((index, outcome, answer, verified));
+        }
+
+        // Preserve the serial fold, peer accounting and trace order.
+        replies.sort_unstable_by_key(|reply| reply.0);
+        let mut outcomes = Vec::with_capacity(replies.len());
+        for (index, outcome, answer, verified) in replies {
+            let p = &peers[index];
             outcomes.push((p.clone(), outcome));
             if let Some(verified) = verified {
                 merged = epix_content::merge_orset(
@@ -28765,7 +28910,6 @@ impl AppState {
                     &verified,
                     signers,
                     epix_core::now_ms(), &context);
-                served += 1;
             }
             if trace {
                 self.log("INFO", format!("[merge-trace] {inner_path} <- {p}: {answer}"),
@@ -29008,7 +29152,6 @@ impl AppState {
                     && authority.storage.root() == storage.root() => authority,
             _ => return MergeFetchOutcome::default(),
         };
-        let context = authority.record_context(inner_path);
         // Try the sender first (it just announced this), then its self-declared
         // addresses. Callers that want a broader sweep (the resync anti-entropy
         // net) pass connectable peers in `sender_peers`.
@@ -29038,11 +29181,31 @@ impl AppState {
         if !outcomes.is_empty() {
             self.apply_peer_outcomes(address, outcomes).await;
         }
-        let mut outcome = MergeFetchOutcome { tried, served, changed: false,
-        };
+        let outcome = MergeFetchOutcome { tried, served, changed: false };
         if served == 0 {
             return outcome;
         }
+        self.commit_fetched_records(
+            address, generation, inner_path, transaction, authority, fetched, outcome,
+        ).await
+    }
+
+    // Full sweeps and recovered-link reads must both recheck the registration,
+    // manifest chain, signatures and size limit under the same commit locks.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_fetched_records(
+        &self,
+        address: &str,
+        generation: u64,
+        inner_path: &str,
+        transaction: Option<&ManifestTransaction>,
+        authority: VerifiedMergeAuthority,
+        fetched: Value,
+        mut outcome: MergeFetchOutcome,
+    ) -> MergeFetchOutcome {
+        let canonical = authority.canonical.clone();
+        let storage = authority.storage.clone();
+        let context = authority.record_context(inner_path);
         let mut activation = None;
         let mut manifest = None;
         if let Some(transaction) = transaction {
@@ -31219,16 +31382,21 @@ impl AppState {
             .await
             .clone()
             .ok_or("publishing requires EDX (it is disabled)")?;
-        let pool = self
-            .connectable_peers(
-                address,
-                if options.exhaustive {
-                    MAX_PUBLISH_DIALS
-                } else {
-                    options.limit
-                },
-            )
-            .await;
+        let mut options = options;
+        let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
+        let pool = if inner_path.ends_with("/content.json") {
+            // Reach interested readers in the first batch without consuming
+            // the three onward dials that spread a relay to other nodes.
+            let mut readers = self.live_readers(address, modified).await;
+            if !options.exhaustive {
+                options.limit += readers.len();
+            }
+            readers.extend(self.outbound_peers(address, limit).await);
+            readers.truncate(MAX_PUBLISH_DIALS);
+            readers
+        } else {
+            self.connectable_peers(address, limit).await
+        };
         let total = pool.len();
         self.log_publish_pool(address, &pool, &options).await;
         let requires_payload_ack = payload.requires_payload_ack();
@@ -31256,6 +31424,7 @@ impl AppState {
         };
         let job = PublishJob {
             address: address.to_string(),
+            wire_address: if address.ends_with(".epix") { hint_key } else { address.to_string() },
             inner_path: inner_path.to_string(),
             body,
             modified,
@@ -31837,40 +32006,21 @@ impl AppState {
         }
     }
 
-    fn relay_completed_current_merge(
+    async fn relay_completed_current_merge(
         self: &Arc<Self>,
         key: &str,
-        inner_path: &str,
-        modified: f64,
+        lease: &ManifestLease,
         pending: Option<PendingChildRelay>,
         progress: CurrentMergeProgress,
     ) -> InboundUpdate {
         if !progress.changed && pending.is_none() {
             return InboundUpdate::NotChanged;
         }
-        let state = self.clone();
-        let key = key.to_string();
-        let inner_path = inner_path.to_string();
-        let mut relay =
-            pending.map(|relay| relay.payload.relay_form()).unwrap_or_default();
+        let mut relay = pending.map(|relay| relay.payload).unwrap_or_default();
         if !progress.relay_deltas.is_empty() {
             relay.merge_deltas = progress.relay_deltas;
         }
-        tokio::spawn(async move {
-            let _ = state
-                .publish_to(
-                    &key,
-                    &inner_path,
-                    relay,
-                    PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    },
-                )
-                .await;
-        });
+        self.announce_child(key, lease, &relay, &self.live_announcements).await;
         InboundUpdate::Applied
     }
 
@@ -31987,11 +32137,8 @@ impl AppState {
             self.clear_completed_child_bad_files(completed).await;
         }
         Ok(self.relay_completed_current_merge(
-            key,
-            inner_path,
-            modified,
-            pending,
-            progress))
+            key, &transaction.lease, pending, progress,
+        ).await)
     }
 
     /// What a pushed manifest is measured against: whether the xite was
@@ -33042,16 +33189,18 @@ impl AppState {
             merge_failed,
             missing_child,
         };
-        let modified = Self::inbound_modified(&finish);
-        let can_republish = self.transport.read().await.is_some();
-        self.retain_finished_update(
-            &finish,
-            &outcome,
-            &canonical,
-            modified,
-            can_republish)
-        .await;
-        self.republish_finished_update(&finish, &outcome, can_republish).await;
+        if outcome.relay_ready && finish.child_files.is_some() {
+            self.announce_child(
+                &key, &finish.transaction.lease, &finish.payload, &self.live_announcements,
+            ).await;
+        } else {
+            let modified = Self::inbound_modified(&finish);
+            let can_republish = self.transport.read().await.is_some();
+            self.retain_finished_update(
+                &finish, &outcome, &canonical, modified, can_republish,
+            ).await;
+            self.republish_finished_update(&finish, &outcome, can_republish).await;
+        }
         self.updates_in_flight.lock().unwrap().remove(&finish.uri);
         self.emit_finished_update(&finish, outcome.committed).await;
         outcome.relay_ready
@@ -38771,14 +38920,7 @@ mod tests {
 
         // A direct clone can bypass all_trackers. Its real Epix failure must
         // still count, while the two unsupported entries get no verdict.
-        state
-            .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Default::default(),
-                stall: Default::default(),
-                release: Default::default(),
-                pex_reply: Vec::new(),
-            }))
-            .await;
+        state.set_edx_fetcher(Arc::new(HardeningFetcher::default())).await;
         state.announce_to_trackers("epix1xyz", &[tcp.clone(), udp, community]).await;
         let stats = state.announcer_stats_planned().await;
         assert_eq!(stats.as_object().unwrap().len(), 1);
@@ -42327,11 +42469,17 @@ mod tests {
                 },
             ).await;
 
-        let rows = state
-            .db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null,
-            )
-            .await
-            .unwrap();
+        // A live page can query an already installed, current database
+        // while the clone continues fetching unrelated files.
+        state.begin_clone(&addr);
+        let rows = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null),
+        )
+        .await
+        .expect("current rows were blocked by the clone")
+        .unwrap();
+        state.end_clone(&addr);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["title"], "Hello");
         assert_eq!(rows[1]["post_id"], 2);
@@ -42900,6 +43048,7 @@ mod tests {
             push_update_to_peer(PushAttempt {
                 job: PublishJob {
                     address: "1Site".into(),
+                    wire_address: "1Site".into(),
                     inner_path: "content.json".into(),
                     body: Arc::new(vec![1, 2, 3]),
                     modified: 1.0,
@@ -42936,6 +43085,7 @@ mod tests {
         let cancelled = tokio::spawn(push_update_to_peer(PushAttempt {
             job: PublishJob {
                 address: "1Site".into(),
+                wire_address: "1Site".into(),
                 inner_path: "content.json".into(),
                 body: Arc::new(vec![1, 2, 3]),
                 modified: 1.0,
@@ -43151,24 +43301,37 @@ mod tests {
         assert_eq!(state.content(&address).await.unwrap()["modified"].as_i64(), Some(2000));
     }
 
+    type SignedRequest = (PeerAddr, String, tokio::sync::oneshot::Sender<Result<Option<Vec<u8>>, String>>);
+
     /// Fetcher stand-in for the tests below: records every
     /// address `fetch_signed` is asked to dial (optionally parking there like
     /// a peer that handshakes and then never answers), and answers `pex` with
     /// a canned reply.
+    #[derive(Default)]
     struct HardeningFetcher {
         tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
         stall: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<tokio::sync::Notify>,
         pex_reply: Vec<PeerAddr>,
+        signed_requests: Option<tokio::sync::mpsc::UnboundedSender<SignedRequest>>,
     }
     #[async_trait::async_trait]
     impl EdxFetcher for HardeningFetcher {
+        fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+            Some(Arc::new(TestRecordSource(peer.clone(), self.signed_requests.clone()?)))
+        }
+
         async fn fetch_signed(
             &self,
             peer: PeerAddr,
             _: &str,
-            _: &str,
+            path: &str,
         ) -> Result<Option<Vec<u8>>, String> {
+            if let Some(requests) = &self.signed_requests {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                requests.send((peer, path.to_string(), send)).unwrap();
+                return receive.await.unwrap();
+            }
             self.tried.lock().unwrap().push(peer);
             while self.stall.load(std::sync::atomic::Ordering::SeqCst) {
                 let released = self.release.notified();
@@ -43310,7 +43473,7 @@ mod tests {
                 tried: tried.clone(),
                 stall: stall.clone(),
                 release: release.clone(),
-                pex_reply: Vec::new(),
+                ..Default::default()
             }))
             .await;
         let mut failures: Vec<String> = Vec::new();
@@ -43607,10 +43770,8 @@ mod tests {
         }));
         state
             .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Arc::new(std::sync::Mutex::new(Vec::new())),
-                stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                release: Arc::new(tokio::sync::Notify::new()),
                 pex_reply: reply,
+                ..Default::default()
             }))
             .await;
 
@@ -52617,6 +52778,220 @@ mod tests {
         serde_json::to_vec(&epix_content::make_container(vec![record])).unwrap()
     }
 
+    async fn merge_requests(
+        state: &AppState,
+    ) -> (Vec<PeerAddr>, tokio::sync::mpsc::UnboundedReceiver<SignedRequest>) {
+        let peers = (1..=5)
+            .map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap())
+            .collect();
+        let (send, requests) = tokio::sync::mpsc::unbounded_channel();
+        state.set_edx_fetcher(Arc::new(HardeningFetcher {
+            signed_requests: Some(send),
+            ..Default::default()
+        })).await;
+        (peers, requests)
+    }
+
+    #[tokio::test]
+    async fn merge_copies_overlap_and_replace_only_failed_reads() {
+        use epix_worker::PeerOutcome::{ConnectFail, FileOk};
+        use futures_util::FutureExt;
+
+        let (_dir, state, xite, _, _, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        let signers = [epix_crypt::privatekey_to_address(&key).unwrap()];
+        let first = signed_merge_record(&key, "slow peer");
+        let last = signed_merge_record(&key, "fast peer");
+        let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+        let mut fetch = Box::pin(state.union_merge_copies(
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION,
+            epix_content::make_container(Vec::new()),
+        ));
+
+        // Hold the first reply through both fallback attempts. A serial
+        // implementation never issues the second request at this point.
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        let (peer, _, slow) = requests.try_recv().unwrap();
+        assert_eq!(peer, peers[0]);
+        for (peer, answer) in peers[1..4].iter().zip([
+            Ok(Some(record_delta(forged))),
+            Err("unreachable".into()),
+            Ok(Some(record_delta(last.clone()))),
+        ]) {
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty(), "at most two requests in flight");
+            reply.send(answer).unwrap();
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+        }
+        assert!(requests.is_empty(), "one valid copy and one reserved slot");
+        slow.send(Ok(Some(record_delta(first.clone())))).unwrap();
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(served, 2);
+        let records = epix_content::records_of(&merged);
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(&first) && records.contains(&last));
+        // An answer containing no authorized records is still a completed
+        // transfer for reputation purposes, but cannot satisfy the union.
+        assert_eq!(outcomes, vec![
+            (peers[0].clone(), FileOk),
+            (peers[1].clone(), FileOk),
+            (peers[2].clone(), ConnectFail),
+            (peers[3].clone(), FileOk),
+        ]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_try_live_sender_alone_and_count_a_valid_empty_fallback() {
+        use epix_worker::PeerOutcome::{FileFail, FileOk};
+        use futures_util::FutureExt;
+
+        let state = AppState::new("test");
+        let (peers, mut requests) = merge_requests(&state).await;
+        let empty = epix_content::make_container(Vec::new());
+        let mut fetch = Box::pin(state.union_merge_copies(
+            "test", "posts.json", &[], &peers, 1, empty.clone(),
+        ));
+        for (peer, answer) in peers.iter().zip([None, Some(serde_json::to_vec(&empty).unwrap())]) {
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty());
+            reply.send(Ok(answer)).unwrap();
+        }
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(merged, empty);
+        assert_eq!(served, 1);
+        assert_eq!(outcomes, vec![(peers[0].clone(), FileFail), (peers[1].clone(), FileOk)]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_recheck_authority_before_committing_both_answers() {
+        let (_dir, state, xite, storage, child, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let original = storage.read(&posts).unwrap();
+        let fetch = state.fetch_and_merge_records(MergeFetchRequest {
+            address: &xite,
+            inner_path: &posts,
+            signers: &[],
+            max_size: None,
+            sender: None,
+            sender_peers: &peers,
+            union_from: MERGE_SWEEP_UNION,
+            transaction: None,
+        });
+        let answer = async {
+            let (_, _, first) = requests.recv().await.unwrap();
+            let (_, _, second) = requests.recv().await.unwrap();
+            first.send(Ok(Some(record_delta(signed_merge_record(&key, "early"))))).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(storage.read(&posts).unwrap(), original);
+            // The accepted declaration no longer matches the stored child.
+            storage.write(&child, b"{}").unwrap();
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "late"))))).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("both authorized requests must start together");
+        assert_eq!(outcome.tried, 2);
+        assert_eq!(outcome.served, 0);
+        assert!(!outcome.changed);
+        assert_eq!(storage.read(&posts).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_overlaps_two_paths_and_commits_them_together() {
+        check_local_child_pull(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_cancels_the_second_read_on_quota_failure() {
+        check_local_child_pull(true).await;
+    }
+
+    async fn check_local_child_pull(reject_first: bool) {
+        let (_dir, state, xite, storage, child, posts, key, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        let parent_path = "data/users/content.json";
+        let mut parent: Value = serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        let rules = &mut parent["user_contents"]["permission_rules"][".*"]["merge_files"];
+        let limit = if reject_first { 64 } else { 100_000 };
+        rules["comments.json"] = json!({"class":"epix-orset-1", "max_size":limit});
+        rules["topics.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        epix_content::sign(&mut parent, &owner).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let root = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state.add_xite(&xite, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+
+        let original = storage.read(&child).unwrap();
+        let original_posts = storage.read(&posts).unwrap();
+        let mut next = json!({
+            "address": xite, "inner_path": child, "modified": 43.0, "files": {},
+            "files_merged": {
+                "comments.json": {"class":"epix-orset-1"},
+                "posts.json": {"class":"epix-orset-1"},
+                "topics.json": {"class":"epix-orset-1"}
+            }
+        });
+        epix_content::sign(&mut next, &key).unwrap();
+        let next = serde_json::to_vec(&next).unwrap();
+        let comments = AppState::child_merge_full_path(&child, "comments.json");
+        let topics = AppState::child_merge_full_path(&child, "topics.json");
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let fetch = state.apply_inbound_update(
+            &xite, &child, Some(next.clone()), Some(43.0), None, None,
+            UpdatePayload { defer_required_fetch: true, ..Default::default() },
+            vec![peers[0].clone()],
+        );
+        let answer = async {
+            let (peer, path, first) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, comments);
+            let (peer, path, mut second) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, posts);
+            assert!(requests.is_empty(), "only two paths may be outstanding");
+            let comment = record_delta(signed_merge_record(&key, "comment"));
+            if reject_first {
+                first.send(Ok(Some(comment))).unwrap();
+                second.closed().await;
+                return;
+            }
+            // Even a complete second copy must remain private until commit.
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "post"))))).unwrap();
+            first.send(Ok(Some(comment))).unwrap();
+            let (_, path, third) = requests.recv().await.unwrap();
+            assert_eq!(path, topics);
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+            let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+            third.send(Ok(Some(record_delta(forged)))).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("one peer should serve two merge paths concurrently");
+        assert!(requests.is_empty());
+        assert!(!storage.exists(&topics));
+        if reject_first {
+            assert!(result.is_err());
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+        } else {
+            assert_eq!(result.unwrap(), InboundUpdate::Applied);
+            assert_eq!(storage.read(&child).unwrap(), next);
+            for (path, body) in [(comments, "comment"), (posts, "post")] {
+                let merged: Value = serde_json::from_slice(&storage.read(&path).unwrap()).unwrap();
+                assert_eq!(epix_content::records_of(&merged)[0]["body"], body);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn edx_signed_reads_and_listing_exclude_a_revoked_stale_child() {
         let (_dir, state, xite, storage, child, posts, _author_key) =
@@ -58664,4 +59039,6 @@ mod tests {
         assert!(after.starts_with(">2</span>"), "nothing follows the title attribute: {after}");
         assert!(!value.contains(['\'', '"', '<', '>']), "{value}");
     }
+
+    include!("state/live_catchup_tests.rs");
 }
