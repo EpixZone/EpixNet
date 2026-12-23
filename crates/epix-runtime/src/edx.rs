@@ -34,6 +34,7 @@ use epix_ui::state::{
 use epix_ui::AppState;
 
 mod incoming_session;
+mod onion_reconnect;
 mod recovery;
 #[cfg(test)]
 mod evx_connect_tests;
@@ -1884,6 +1885,7 @@ type DialGateTestPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot
 
 #[derive(Default)]
 struct LinkPool {
+    onion_reconnects: onion_reconnect::OnionReconnects,
     conns: Mutex<HashMap<LinkKey, PooledLink>>,
     /// Recent dial FAILURES, so back-to-back passes (a clone's merge sweep,
     /// the union fetch per merge file) do not re-dial the same dead peer and
@@ -2702,12 +2704,17 @@ impl RuntimeEdxFetcher {
                 let l = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
                 (l.conn, l.incoming, Some(l.handshake_hash), Reach::Clearnet)
             } else {
-                let (conn, incoming) =
-                    epix_edx::link::dial_overlay(stream).await.map_err(|e| e.to_string())?;
+                let link = if self.link_pool.onion_reconnects.take(peer, lane) {
+                    epix_edx::link::redial_onion(stream).await
+                } else {
+                    epix_edx::link::dial_overlay(stream).await
+                };
+                let (conn, incoming) = link.map_err(|e| e.to_string())?;
                 (conn, incoming, None, Reach::Overlay)
             };
             let identity =
                 client_hello(&conn, &ctx, listen, hh).await.map_err(|e| e.to_string())?;
+            self.link_pool.onion_reconnects.authenticated(peer, lane);
             // List it only once the peer proved it speaks EDX, so a port scan
             // or a half-open TCP connect never shows up on the Stats page.
             reg.activate();
@@ -10651,6 +10658,7 @@ mod tests {
 
         // The version a peer must see, from the same advert the retired
         // msgpack handshake read.
+        let _advert = crate::TEST_ADVERT.lock().await;
         epix_protocol::set_self_advert(epix_protocol::SelfAdvert {
             version: "9.9.9".into(),
             ..Default::default()
@@ -10819,6 +10827,7 @@ mod tests {
     /// page (version/ping/bytes) the way the retired msgpack pool did.
     #[tokio::test]
     async fn warm_link_pings_and_lands_on_the_stats_page() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         epix_protocol::set_self_advert(epix_protocol::SelfAdvert {
             version: "3.2.1".into(),
             ..Default::default()
@@ -10943,6 +10952,7 @@ mod tests {
     /// how the node learns its fileserver port is open from the internet.
     #[tokio::test]
     async fn an_inbound_edx_peer_is_listed_and_confirms_the_port() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         epix_protocol::set_self_advert(epix_protocol::SelfAdvert {
             version: "4.5.6".into(),
             ..Default::default()

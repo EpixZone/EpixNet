@@ -113,6 +113,15 @@ async fn assembled_link_streams_a_verified_range_over_tcp() {
 
 #[tokio::test]
 async fn overlay_link_hybrid_noise_streams_a_verified_range() {
+    check_overlay_range(false).await;
+}
+
+#[tokio::test]
+async fn onion_redial_authenticates_and_streams_against_the_same_acceptor() {
+    check_overlay_range(true).await;
+}
+
+async fn check_overlay_range(reconnect: bool) {
     // An ordinary stream exercises the same hybrid handshake as Tor, I2P or mesh.
     let (server_store, _sg) = temp_store();
     let data = test_data(500_000);
@@ -138,7 +147,11 @@ async fn overlay_link_hybrid_noise_streams_a_verified_range() {
     });
 
     let stream = TcpTransport.dial(&PeerAddr::Ip(addr)).await.unwrap();
-    let (conn, _in) = link::dial_overlay(stream).await.unwrap();
+    let (conn, _in) = if reconnect {
+        link::redial_onion(stream).await.unwrap()
+    } else {
+        link::dial_overlay(stream).await.unwrap()
+    };
     let (client_store, _cg) = temp_store();
     let cctx = ServeCtx {
         caps: caps::MESH,
@@ -155,4 +168,117 @@ async fn overlay_link_hybrid_noise_streams_a_verified_range() {
         .await
         .unwrap();
     assert!(got > 0, "the hybrid overlay link fetched and verified a range");
+}
+
+#[tokio::test]
+async fn redial_flushes_only_the_public_opener_before_validating_the_marker() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+    use tokio::time::{timeout, Duration};
+
+    let (local, mut remote) = tokio::io::duplex(4096);
+    // Buffer until an explicit flush, as on an Arti stream. Withhold the
+    // responder marker until the entire opening message has arrived.
+    let attempt = link::redial_onion(Box::pin(BufWriter::new(local)));
+    let inspect = async {
+        let mut first = [0; 4 + 2 + 1600];
+        remote.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first[..4], &epix_edx::MAGIC);
+        assert_eq!(&first[4..6], &1600u16.to_le_bytes());
+        remote.write_all(b"EDX1").await.unwrap();
+        let mut rest = Vec::new();
+        remote.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async { tokio::join!(attempt, inspect) })
+        .await.expect("the opener waited for the echo");
+    assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn first_contact_still_sends_only_the_marker_to_a_non_edx_service() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (local, mut remote) = tokio::io::duplex(4096);
+    let inspect = async {
+        epix_edx::frame::read_magic(&mut remote).await.unwrap();
+        remote.write_all(b"NOPE").await.unwrap();
+        let mut rest = Vec::new();
+        remote.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+    };
+    let (result, ()) = tokio::join!(link::dial_overlay(Box::pin(local)), inspect);
+    assert_eq!(result.err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn redial_handles_smaller_than_marker_buffers_in_both_directions() {
+    use tokio::time::{timeout, Duration};
+
+    let (client, server) = tokio::io::duplex(2);
+    let (client, server) = timeout(Duration::from_secs(5), async {
+        tokio::join!(link::redial_onion(Box::pin(client)), link::accept_overlay(Box::pin(server)))
+    }).await.expect("the acceptor must be able to return its marker while the dialer writes");
+    let (_client, _server) = (client.unwrap(), server.unwrap());
+}
+
+/// Give every byte the same transit time without charging a separate delay
+/// for each write. Only a wait for a reply can add a round trip.
+#[tokio::test(start_paused = true)]
+async fn redial_saves_one_round_trip_through_verified_hello() {
+    use tokio::io::{duplex, split, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+    use tokio::time::{sleep_until, Duration, Instant};
+
+    const TRANSIT: Duration = Duration::from_millis(300);
+
+    fn forward(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(16);
+        tokio::spawn(async move {
+            let mut buf = [0; 8192];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                let bytes = (Instant::now() + TRANSIT, buf[..n].to_vec());
+                if tx.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((due, bytes)) = rx.recv().await {
+                sleep_until(due).await;
+                if to.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let (store, _dir) = temp_store();
+    let server = Arc::new(ServeCtx::new(store.clone(), Arc::new(FixtureProvider), SERVER_KEY.into()));
+    let client = ServeCtx::new(store, Arc::new(FixtureProvider), CLIENT_KEY.into());
+    let mut times = Vec::new();
+    for reconnect in [false, true] {
+        let (dialer, left) = duplex(65536);
+        let (right, acceptor) = duplex(65536);
+        let (a, b) = split(left);
+        let (c, d) = split(right);
+        forward(a, d);
+        forward(c, b);
+        let ctx = server.clone();
+        let serve_task = tokio::spawn(async move {
+            let (conn, incoming) = link::accept_overlay(Box::pin(acceptor)).await.unwrap();
+            serve(conn, incoming, ctx, None).await;
+        });
+        let start = Instant::now();
+        let (conn, _incoming) = if reconnect {
+            link::redial_onion(Box::pin(dialer)).await.unwrap()
+        } else {
+            link::dial_overlay(Box::pin(dialer)).await.unwrap()
+        };
+        let peer = epix_edx::server::client_hello(&conn, &client, vec![], None).await.unwrap();
+        assert_eq!(peer.address, epix_crypt::privatekey_to_address(SERVER_KEY).unwrap());
+        assert_eq!(peer.node_pk.len(), 33 + 32);
+        times.push(start.elapsed());
+        conn.shutdown();
+        serve_task.abort();
+    }
+    assert_eq!(times[0], times[1] + TRANSIT * 2, "{times:?}");
 }

@@ -14,6 +14,13 @@ retries a classical suite. This changes the connection protocol only. Existing
   64 bytes. Each has a two-byte little-endian length prefix, checked before
   the body is read. The encrypted stream carries the existing multiplexed
   frames. This also runs inside Tor, I2P and Reticulum streams.
+  On first contact the dialer waits for the EDX2 echo before sending the
+  opener. When reconnecting on the control lane to a recently authenticated
+  onion address and port, it can flush the marker and public opener together.
+  It checks the echo before reading the reply. The acceptor still echoes
+  immediately. Both paths require a fresh session and verified Hello before
+  any Xite request. The hint is local to the link pool, expires after ten
+  minutes, and carries no keys, credentials or session state.
 - **EVX Connect** uses a separate end-to-end
   `Noise_NNhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s` session. The target address
   is the prologue. The 1,600-byte preflight and 1,632-byte response are

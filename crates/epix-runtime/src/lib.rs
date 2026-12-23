@@ -39,6 +39,11 @@ mod portcheck;
 #[cfg(all(test, feature = "inbound-seeding", target_os = "linux"))]
 mod upnp_lab;
 
+// Hello reads the process-wide advert when each connection is accepted.
+// Keep version-setting fixtures isolated until their assertions finish.
+#[cfg(test)]
+static TEST_ADVERT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Re-export of the Tor routing mode so callers configure it without a direct
 /// `epix-tor` dependency. Only present with the `tor` feature.
 #[cfg(feature = "tor")]
@@ -2320,6 +2325,7 @@ mod seed_binding_tests {
 
     #[tokio::test]
     async fn startup_publishes_the_bound_port_before_returning() {
+        let _advert = crate::TEST_ADVERT.lock().await;
         let mut reserved = reserve_consecutive_ports(2, true).await;
         let occupied_port = reserved[0].local_addr().unwrap().port();
         let mut next_port = reserved.pop();
