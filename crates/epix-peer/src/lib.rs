@@ -564,7 +564,7 @@ impl Peers {
     /// path anyway: the background prober re-checks benched peers on their own
     /// cooldown and lifts the backoff the moment one answers.
     pub fn connectable_dialable(&self, limit: usize, nets: DialableNets, now: i64) -> Vec<PeerAddr> {
-        self.select_dialable(limit, nets, now, false)
+        self.select_dialable(limit, nets, now, false, true)
     }
 
     /// [`Self::connectable_dialable`] for DATA-fetch session slots: peers
@@ -577,7 +577,14 @@ impl Peers {
     /// history keep their normal ranking and the explore rotation still
     /// samples them, so a fresh replica gets its first chance to serve.
     pub fn connectable_for_data(&self, limit: usize, nets: DialableNets, now: i64) -> Vec<PeerAddr> {
-        self.select_dialable(limit, nets, now, true)
+        self.select_dialable(limit, nets, now, true, true)
+    }
+
+    /// Outbound addresses for control requests and the ordinary relay
+    /// fanout. A reverse session can serve files and take updates, but the
+    /// dialer does not install a control provider on its end of the link.
+    pub fn outbound(&self, limit: usize, nets: DialableNets, now: i64) -> Vec<PeerAddr> {
+        self.select_dialable(limit, nets, now, false, false)
     }
 
     fn select_dialable(
@@ -586,9 +593,11 @@ impl Peers {
         nets: DialableNets,
         now: i64,
         prefer_data: bool,
+        include_sessions: bool,
     ) -> Vec<PeerAddr> {
-        let connectable: Vec<&Peer> =
-            self.map.values().filter(|p| p.is_connectable()).collect();
+        let connectable: Vec<&Peer> = self.map.values()
+            .filter(|p| (include_sessions || !p.addr.is_session()) && p.is_connectable())
+            .collect();
         let mut peers: Vec<&Peer> = connectable
             .iter()
             .copied()

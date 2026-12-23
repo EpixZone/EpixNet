@@ -1172,9 +1172,21 @@ impl SignedProvider for AppStateProvider {
                 .await;
         }
         let limit = signed_limit(self.state.uses_user_sync(xite).await, inner_path);
-        self.state
-            .edx_read_verified_signed(xite, inner_path, limit)
-            .await
+        // ListSigned uses the signed address. A relay can store that Xite
+        // only under a local name, while the authority checks for GetSigned
+        // require its exact registration key. Keep both policy checks and
+        // discard a read if the name was redirected while we waited.
+        if self.state.has_xite(xite).await {
+            return self.state.edx_read_verified_signed(xite, inner_path, limit).await;
+        }
+        let registration = self.state.live_registration(xite).await?;
+        if !self.state.accepts_user_manifest(xite, inner_path).await {
+            return None;
+        }
+        let bytes = self.state
+            .edx_read_verified_signed(&registration.0, inner_path, limit)
+            .await?;
+        (self.state.live_registration(xite).await == Some(registration)).then_some(bytes)
     }
 
     async fn list_signed(&self, xite: &str, since: u64) -> Vec<(String, u64, u64)> {
@@ -2789,7 +2801,12 @@ impl RuntimeEdxFetcher {
         F: FnOnce(Conn) -> Fut,
         Fut: std::future::Future<Output = std::io::Result<T>>,
     {
-        let (conn, _identity, reg, _activity) = self.link_lane_attempt(peer, 0).await?;
+        let (conn, identity, reg, _activity) = self.link_lane_attempt(peer, 0).await?;
+        // A phone can accept Update over its outbound link without offering
+        // the control plane. An UNSUPPORTED reply would evict its only route.
+        if !caps::supports(identity.caps, caps::CONTROL) {
+            return Err(AttemptError::Failed("peer does not serve EDX control requests".into()));
+        }
         reg.note_cmd_sent(label, None);
         match tokio::time::timeout(EDX_FETCH_TIMEOUT, f(conn)).await {
             Ok(Ok(v)) => Ok(v),
@@ -6922,6 +6939,21 @@ mod tests {
         // check - not from an ENOENT that would refuse it either way.
         storage.write("evilcontent.json", b"leak").unwrap();
 
+        // A cold reader uses the wire address even when the relay only
+        // has a name. Listing and reading must agree, including merge files.
+        let named = AppState::new("named");
+        named.add_xite("forum.epix", XiteEntry {
+            storage: storage.clone(), content: Some(root.clone()),
+        }).await;
+        let named = AppStateProvider { state: named, incoming: None };
+        assert!(named.list_signed(&address, 0).await.iter().any(|(p, _, _)| p == child_path));
+        assert_eq!(named.get_signed(&address, "content.json").await.as_ref(), Some(&content));
+        assert_eq!(named.get_signed(&address, child_path).await.as_ref(), Some(&child_bytes));
+        assert_eq!(named.get_signed(&address, "data/posts.json").await.as_ref(), Some(&posts));
+        assert!(named.get_signed(&address, "evilcontent.json").await.is_none());
+        named.state.set_serving("forum.epix", false).await;
+        assert!(named.get_signed(&address, child_path).await.is_none());
+
         let state = AppState::new("provider");
         state
             .add_xite(
@@ -9670,6 +9702,18 @@ mod tests {
     /// so no pull or later anti-entropy pass can make this assertion pass.
     #[tokio::test]
     async fn portless_publisher_delivers_small_inline_post_before_update_ack() {
+        deliver_small_inline_post(false).await;
+    }
+
+    /// The publisher and phone have no listening socket and have never met.
+    /// A relay must keep the phone reachable after normal control traffic,
+    /// even when its other publish candidates cannot complete a handshake.
+    #[tokio::test]
+    async fn live_post_reaches_a_portless_reader_through_a_relay() {
+        deliver_small_inline_post(true).await;
+    }
+
+    async fn deliver_small_inline_post(through_relay: bool) {
         let xite_key = epix_crypt::new_seed();
         let xite_addr = epix_crypt::privatekey_to_address(&xite_key).unwrap();
         let author_key = epix_crypt::new_seed();
@@ -9765,19 +9809,71 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let receiver_addr = listener.local_addr().unwrap();
-        let server = epix_protocol::PeerServer::new(edx_hook(
-            receiver,
+        let relay_key = epix_crypt::new_seed();
+        let relay = Arc::new(RuntimeEdxFetcher::new(receiver.clone(), relay_key.clone(), None));
+        let server = epix_protocol::PeerServer::new(edx_hook_with_sessions(
+            receiver.clone(),
             receiver_store.clone(),
-            epix_crypt::new_seed(),
+            relay_key,
             None,
             ControlHandles::detached(),
             false,
             None,
+            through_relay.then_some(relay.clone()),
         ));
         let server_task = tokio::spawn(async move {
             let _ = server.serve(listener).await;
         });
 
+        let reader_dir = tempfile::tempdir().unwrap();
+        let reader_store_dir = tempfile::tempdir().unwrap();
+        let reader_storage = XiteStorage::new(reader_dir.path());
+        let reader = AppState::new("phone");
+        let mut events = reader.subscribe_events();
+        let mut stalled = Vec::new();
+        if through_relay {
+            receiver.set_transport(Arc::new(TcpTransport)).await;
+            receiver.set_edx_fetcher(relay.clone()).await;
+            for path in ["content.json", "data/users/content.json", &child_path, &posts_path] {
+                reader_storage.write(path, &receiver_storage.read(path).unwrap()).unwrap();
+            }
+            reader.add_xite(&xite_addr, XiteEntry {
+                storage: reader_storage.clone(),
+                content: Some(root.clone()),
+            }).await;
+            reader.set_edx_store(Arc::new(test_store(
+                reader_store_dir.path(), reader_dir.path(),
+            ))).await.unwrap();
+            reader.set_transport(Arc::new(TcpTransport)).await;
+            let phone = Arc::new(RuntimeEdxFetcher::new(reader.clone(), epix_crypt::new_seed(), None));
+            reader.set_edx_fetcher(phone).await;
+            assert!(reader.own_dialable_addresses().await.is_empty());
+            reader.add_peers(&xite_addr, [PeerAddr::Ip(receiver_addr)]).await;
+            reader.register_bound_conn(&xite_addr, 1);
+            let watcher = tokio::spawn(crate::live_view_loop(
+                reader.clone(), false, Arc::new(tokio::sync::Notify::new()),
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while receiver.peer_counts(&xite_addr).await.total == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("opening a page did not establish the return path");
+            watcher.abort();
+            let sessions = receiver.connectable_peers(&xite_addr, 10).await;
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].is_session());
+            receiver.run_pex(&xite_addr, 3, 5).await;
+            // Control requests can also originate outside run_pex.
+            let _ = relay.updates_since(sessions[0].clone(), 0).await;
+            assert!(relay.link(&sessions[0]).await.is_ok(), "control traffic evicted the reader");
+            for _ in 0..4 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let peer = PeerAddr::Ip(listener.local_addr().unwrap());
+                receiver.add_peers(&xite_addr, [peer.clone()]).await;
+                receiver.note_edx_dials(&xite_addr, vec![(peer, true)]).await;
+                stalled.push(listener);
+            }
+        }
         let publisher_dir = tempfile::tempdir().unwrap();
         let publisher_storage = XiteStorage::new(publisher_dir.path());
         publisher_storage.write("content.json", &root_bytes).unwrap();
@@ -9845,6 +9941,22 @@ mod tests {
             !receiver_store.contains(ObjId::of(&delta)).unwrap(),
             "a small delta rode inline rather than the immutable-object fallback"
         );
+        if through_relay {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                    if event.target.as_ref() == Some(&xite_addr)
+                        && msg["params"]["event"] == serde_json::json!(["file_done", posts_path])
+                    {
+                        let posts = reader_storage.read(&posts_path).unwrap();
+                        let value = serde_json::from_slice(&posts).unwrap();
+                        assert_eq!(epix_content::records_of(&value)[0]["sign"], record_sign);
+                        break;
+                    }
+                }
+            }).await.expect("no live post notification over the phone's outbound connection");
+        }
         server_task.abort();
     }
 
@@ -10609,6 +10721,59 @@ mod tests {
         let (updates, head) = fetcher.updates_since(peer.clone(), 0).await.unwrap();
         assert_eq!(head, 1);
         assert_eq!(updates, vec![("1HintedXite".to_string(), 4242)]);
+    }
+
+    /// A useful hint should reach the coordinator while another peer is
+    /// still handshaking. The wire key can name an alias-only registration.
+    #[tokio::test]
+    async fn slow_peer_does_not_hold_up_propagation_hints() {
+        let address = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let node = AppState::new("relay");
+        let store = Arc::new(test_store(&dir.path().join("store"), dir.path()));
+        node.set_edx_store(store.clone()).await.unwrap();
+        let control = ControlHandles::detached();
+        control.prop.lock().await.record(&address, 4242);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = PeerAddr::Ip(listener.local_addr().unwrap());
+        let server = epix_protocol::PeerServer::new(edx_hook(
+            node, store, epix_crypt::new_seed(), None, control, false, None,
+        ));
+        let server_task = tokio::spawn(async move { let _ = server.serve(listener).await; });
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad = PeerAddr::Ip(stalled.local_addr().unwrap());
+
+        let reader = AppState::new("reader");
+        let alias = "forum.epix";
+        reader.add_xite(alias, XiteEntry {
+            storage: XiteStorage::new(dir.path().join("forum")),
+            content: Some(serde_json::json!({"address":address, "modified":1, "files":{}})),
+        }).await;
+        reader.set_edx_store(Arc::new(Store::open(dir.path().join("reader")).unwrap())).await.unwrap();
+        reader.set_transport(Arc::new(TcpTransport)).await;
+        reader.set_edx_fetcher(Arc::new(RuntimeEdxFetcher::new(
+            reader.clone(), epix_crypt::new_seed(), None,
+        ))).await;
+        reader.add_peers(alias, [good.clone(), bad.clone()]).await;
+        reader.note_edx_dials(alias, vec![(bad.clone(), true)]).await;
+        assert_eq!(reader.propagation_peers(8).await.len(), 2);
+        reader.take_xite_update_requests();
+        let mut cursors = std::collections::HashMap::new();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::select! {
+                _ = crate::poll_propagation_peers(&reader, &mut cursors, 0) =>
+                    panic!("stalled handshake finished unexpectedly"),
+                _ = async {
+                    let changed = reader.update_requests_changed();
+                    while !reader.take_xite_update_requests().contains_key(alias) {
+                        changed.notified().await;
+                    }
+                } => {},
+            }
+        }).await.expect("a stalled peer delayed a healthy relay's hint");
+        assert_eq!(cursors.get(&good), Some(&(1, 0)));
+        assert!(!cursors.contains_key(&bad));
+        server_task.abort();
     }
 
     /// The warm pool's link: an EDX connection that answers a frame-level Ping

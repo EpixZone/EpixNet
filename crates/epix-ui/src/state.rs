@@ -2,6 +2,7 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod child_promotion;
+mod live_updates;
 mod directory_delegates;
 mod evx_ping;
 mod evx_connect;
@@ -4755,6 +4756,8 @@ pub struct AppState {
     active_child_syncs: std::sync::Mutex<HashMap<String, usize>>,
     /// Bound the extra peer pushes triggered by verified local completions.
     child_announcements: Arc<tokio::sync::Semaphore>,
+    // Keep capacity for fresh pushes while a clone promotes a backlog.
+    live_announcements: Arc<tokio::sync::Semaphore>,
     /// Xite addresses with an update pass (periodic resync or `siteUpdate`)
     /// currently running, mapped to the phase it is in
     /// ([`UPDATE_PHASE_CHECKING`] -> [`UPDATE_PHASE_UPDATING`]), bracketed by
@@ -4927,6 +4930,7 @@ pub struct AppState {
     /// re-add cannot turn an old wake into work for the replacement xite.
     xite_update_requests: std::sync::Mutex<HashMap<String, u64>>,
     update_requests_changed: Arc<tokio::sync::Notify>,
+    live_view_opened: Arc<tokio::sync::Notify>,
     /// Fired when the Tor bridges setting (`tor_use_bridges`) changes, so the
     /// Tor loop can re-bootstrap through (or away from) Snowflake without a
     /// node restart.
@@ -5678,6 +5682,7 @@ pub(crate) struct PublishOptions {
 #[derive(Clone)]
 struct PublishJob {
     address: String,
+    wire_address: String,
     inner_path: String,
     body: Arc<Vec<u8>>,
     modified: f64,
@@ -5915,7 +5920,7 @@ async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
             .edx
                 .push_update(
                     peer.clone(),
-                    &job.address,
+                    &job.wire_address,
                     &job.inner_path,
                 job.body,
                 job.modified,
@@ -6418,6 +6423,7 @@ impl AppState {
             boot_restore_pending: std::sync::atomic::AtomicBool::new(false),
             active_child_syncs: std::sync::Mutex::new(HashMap::new()),
             child_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
+            live_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             xite_updates_in_flight: std::sync::Mutex::new(HashMap::new()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
@@ -6462,6 +6468,7 @@ impl AppState {
             listener_wake: tokio::sync::watch::channel(()).0,
             xite_update_requests: std::sync::Mutex::new(HashMap::new()),
             update_requests_changed: Arc::new(tokio::sync::Notify::new()),
+            live_view_opened: Arc::new(tokio::sync::Notify::new()),
             tor_config_changed: Arc::new(tokio::sync::Notify::new()),
             plugin_changes: tokio::sync::watch::channel(()).0,
             #[cfg(feature = "multiuser")]
@@ -6972,6 +6979,7 @@ impl AppState {
 
     /// Startup, foreground, and transport readiness refresh all serving xites.
     pub async fn request_all_xite_updates(&self) {
+        self.live_view_opened.notify_one();
         let requested = {
             let xites = self.xites.read().await;
             let mut pending = self.xite_update_requests.lock().unwrap();
@@ -9529,6 +9537,9 @@ impl AppState {
                 Some(x) => {
                     let before = x.peers.len();
                     x.peers.add_many(filtered, now_secs());
+                    if before == 0 && !x.peers.is_empty() {
+                        self.live_view_opened.notify_one();
+                    }
                     x.settings.peers = x.peers.len() as i64;
                     x.peers.len() > before
                 }
@@ -14632,37 +14643,69 @@ impl AppState {
         }
     }
 
+    /// The Update receipt covers this node's verified, durable commit.
+    /// Waiting for another hop's receipt here can chain every downstream
+    /// timeout back to the author. Leave a hint even when all relay slots
+    /// are busy, without queuing unbounded payloads on mobile.
+    async fn announce_child(
+        self: &Arc<Self>,
+        key: &str,
+        lease: &ManifestLease,
+        relay: &UpdatePayload,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) {
+        if !self.accepts_user_manifest(&lease.canonical, &lease.governing).await {
+            return;
+        }
+        let modified = lease.modified;
+        self.record_update_hint(&lease.canonical, modified as i64).await;
+        if self.transport.read().await.is_none() {
+            return;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else { return };
+        // Use the exact signed manifest from this commit. Reading the path
+        // later can pick up the next post and silently drop this one's delta.
+        let generation = {
+            let xites = self.xites.read().await;
+            let Some(xite) = xites.get(key) else { return };
+            if !xite.settings.serving || xite.storage.root() != lease.storage_root
+                || canonical_address(xite.content.as_ref(), key) != lease.canonical
+            {
+                return;
+            }
+            if let Some(root) = &xite.content {
+                if directory_delegates::verify_publication(root, &lease.governing, &lease.signed).is_err() {
+                    return;
+                }
+            }
+            xite.membership_generation
+        };
+        let state = self.clone();
+        let key = key.to_owned();
+        let path = lease.governing.clone();
+        let signed = lease.signed.clone();
+        let payload = relay.relay_form();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if !state.xite_update_is_current(&key, generation).await {
+                return;
+            }
+            let _ = state.publish_body_to(&key, &path, Arc::unwrap_or_clone(signed), payload, PublishOptions {
+                limit: 3,
+                exhaustive: false,
+                expected_modified: Some(modified),
+                progress: None,
+            }).await;
+        });
+    }
+
     async fn announce_promoted_child(
         self: &Arc<Self>,
-        canonical: &str,
+        lease: &ManifestLease,
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        // A local commit must reach readers even if every outbound link
-        // stalls. Always advertise the hint, including when the best-effort
-        // push budget is busy. Never queue unbounded payloads on mobile.
-        let relay_slot = self.accepts_user_manifest(canonical, &pending.inner_path).await;
-        if relay_slot {
-            self.record_update_hint(canonical, pending.modified as i64).await;
-        }
-        if relay_slot && self.transport.read().await.is_some() {
-            if let Ok(slot) = self.child_announcements.clone().try_acquire_owned() {
-                let state = self.clone();
-                let key = pending.keys[0].clone();
-                let path = pending.inner_path.clone();
-                let modified = pending.modified;
-                let payload = relay.relay_form();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = state.publish_to(&key, &path, payload, PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    }).await;
-                });
-            }
-        }
+        self.announce_child(&pending.keys[0], lease, &relay, &self.child_announcements).await;
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
         for key in &pending.keys {
@@ -14763,7 +14806,7 @@ impl AppState {
             return false;
         };
         self.clear_pending_child_state(pending_key, &pending).await;
-        self.announce_promoted_child(&canonical, &pending, relay_payload).await;
+        self.announce_promoted_child(&transaction.lease, &pending, relay_payload).await;
         true
     }
 
@@ -15003,14 +15046,22 @@ impl AppState {
         // that even when serving under a `.epix` alias.
         let canonical = canonical_address(view.content.as_ref(), address);
 
-        // The check is a sequential walk over the candidates, each probe
-        // bounded by that peer's dial timeout - which is the whole reason it
-        // can sit there for a minute. Report position in the list so the row
-        // can show how far through it is instead of an opaque wait.
+        // A single unreachable candidate should not block a healthy one.
+        // Keep the per-peer deadlines and limit simultaneous dials per site.
+        use futures_util::stream::{FuturesUnordered, StreamExt};
         self.set_check_progress(address, 0, peers.len()).await;
-        for (probed, peer) in peers.iter().enumerate() {
-            let result = self.resync_probe_peer(address, &canonical, peer).await;
-            self.set_check_progress(address, probed + 1, peers.len()).await;
+        let mut remaining = peers.iter();
+        let mut probes = FuturesUnordered::new();
+        for peer in remaining.by_ref().take(4) {
+            probes.push(self.resync_probe_peer(address, &canonical, peer));
+        }
+        let mut probed = 0;
+        while let Some(result) = probes.next().await {
+            probed += 1;
+            self.set_check_progress(address, probed, peers.len()).await;
+            if let Some(peer) = remaining.next() {
+                probes.push(self.resync_probe_peer(address, &canonical, peer));
+            }
             let Some((new, bytes)) = result else {
                 continue;
             };
@@ -15023,8 +15074,9 @@ impl AppState {
                 // version) hid an update that a later peer was ready to give.
                 continue;
             }
+            drop(probes);
             return self
-                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers.clone())
+                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
                 .await;
         }
         if !answered {
@@ -15500,13 +15552,38 @@ impl AppState {
     /// log is global (not per-xite), so one poll per peer covers every xite we
     /// host - we just need a spread of reachable peers to ask. Capped at `limit`.
     pub async fn propagation_peers(&self, limit: usize) -> Vec<PeerAddr> {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut out: Vec<PeerAddr> = Vec::new();
-        for address in self.xite_addresses().await {
-            for p in self.connectable_peers(&address, 8).await {
-                if seen.insert(p.to_string()) {
-                    out.push(p);
-                    if out.len() >= limit {
+        self.propagation_peers_for_round(limit, 0).await
+    }
+
+    pub async fn propagation_peers_for_round(&self, limit: usize, round: usize) -> Vec<PeerAddr> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let nets = self.dialable_networks().await;
+        let now = now_secs();
+        let xites = self.xites.read().await;
+        let mut candidates: Vec<_> = xites.values()
+            .filter(|x| x.settings.serving && x.settings.downloaded.is_some())
+            .map(|x| x.peers.outbound(limit, nets, now).into_iter())
+            .collect();
+        // Reserve half the poll for open pages and their hubs. Rotate
+        // through the rest so a large registry cannot starve later sites.
+        if candidates.len() > limit / 2 {
+            let offset = round.wrapping_mul(limit - limit / 2) % candidates.len();
+            candidates.rotate_left(offset);
+        }
+        drop(xites);
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<_> = self.live_view_peers(limit / 2, round).await.into_iter()
+            .map(|(_, peer)| peer)
+            .filter(|peer| seen.insert(peer.clone()))
+            .collect();
+        // Take one per Xite before a second from any one registry.
+        for _ in 0..limit {
+            for peers in &mut candidates {
+                if let Some(peer) = peers.find(|p| nets.can_dial(p) && seen.insert(p.clone())) {
+                    out.push(peer);
+                    if out.len() == limit {
                         return out;
                     }
                 }
@@ -15643,9 +15720,12 @@ impl AppState {
             && left.merger == right.merger
     }
 
-    /// Bounded wait for an in-progress clone or db rebuild on `address` to
-    /// finish before querying (see `db_query`).
-    async fn await_db_quiet(&self, address: &str) {
+    /// Wait only until a current database is available. A clone can keep
+    /// fetching unrelated files long after it installed a usable database.
+    async fn await_db_ready(&self, address: &str) -> Option<DbQueryReceipt> {
+        if let Some(receipt) = self.current_receipt_for(address).await {
+            return Some(receipt);
+        }
         let canonical = self.canonical_key(address).await;
         let waited = std::time::Instant::now();
         while waited.elapsed() < std::time::Duration::from_secs(45) {
@@ -15656,7 +15736,11 @@ impl AppState {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(receipt) = self.current_receipt_for(address).await {
+                return Some(receipt);
+            }
         }
+        None
     }
 
     /// A xite that has a database can still be between receipts: right after
@@ -15813,7 +15897,7 @@ impl AppState {
     }
 
     /// A clone or db rebuild is redoing `address`'s schema right now (the
-    /// same busy signal `await_db_quiet` polls).
+    /// same busy signal `await_db_ready` polls).
     async fn db_rebuild_or_clone_in_flight(&self, address: &str) -> bool {
         let canonical = self.canonical_key(address).await;
         self.is_cloning(&canonical)
@@ -15906,12 +15990,9 @@ impl AppState {
 
     pub async fn db_query(&self, address: &str, query: &str, params: &Value,
     ) -> Result<Vec<Value>, String> {
-        // A query racing a clone or db rebuild answered with transient errors
-        // ("database is locked", missing tables), and app boot chains that
-        // expected rows died on them - the frozen loading overlay. Wait out
-        // an in-progress rebuild/clone (bounded) before running.
-        self.await_db_quiet(address).await;
-        let mut receipt = self.current_receipt_for(address).await;
+        // The query still rechecks its receipt under the tree lock before
+        // returning any rows, even when the database is ready mid-clone.
+        let mut receipt = self.await_db_ready(address).await;
         if receipt.is_none() {
             receipt = self.lazy_build_db_receipt(address).await;
         }
@@ -19085,6 +19166,7 @@ impl AppState {
             self.request_xite_update(address).await;
         }
         if permission.starts_with("Merger:") {
+            self.live_view_opened.notify_one();
             self.rebuild_merger_dbs().await;
         }
         Ok(())
@@ -19319,7 +19401,7 @@ impl AppState {
             canonical_address(x.content.as_ref(), address)
         };
         // The peers we offer them, and the set we already know.
-        let ours = self.connectable_peers(address, 10).await;
+        let ours = self.outbound_peers(address, 10).await;
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
@@ -20027,20 +20109,32 @@ impl AppState {
         exclude: Option<u64>,
         only: Option<u64>,
     ) {
+        self.send_event(self.routed_event(cmd, params, channel, target, exclude, only));
+    }
+
+    fn routed_event(
+        &self,
+        cmd: &str,
+        params: Value,
+        channel: Option<&str>,
+        target: Option<String>,
+        exclude: Option<u64>,
+        only: Option<u64>,
+    ) -> UiEvent {
         // Every pushed command carries a unique id, like EpixNet's
         // UiWebsocket.cmd - the wrapper keys notification toasts on it
         // (`notification-ws-<id>`), so without one every toast shares a key
         // and replaces the previous.
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let payload = json!({ "cmd": cmd, "params": params, "id": id }).to_string();
-        self.send_event(UiEvent {
+        UiEvent {
             channel: channel.map(str::to_string),
             target,
             target_only: cmd == "channelEvent",
             payload,
             exclude,
             only,
-        });
+        }
     }
 
     /// Send a pushed event. One for a single connection (`only`) goes where
@@ -20113,17 +20207,22 @@ impl AppState {
         inner_path: &str,
         exclude: Option<u64>,
     ) {
-        let mut info = self.xite_info(address).await;
-        if let Value::Object(m) = &mut info {
-            m.insert("event".to_string(), json!(["file_done", inner_path]));
-            self.push_event_routed(
-                "setSiteInfo",
-                info,
-                Some("siteChanged"),
-                Some(address.to_string()),
-                exclude,
-                None,
-            );
+        let mut targets = vec![address.to_owned()];
+        if inner_path.ends_with(".json") {
+            targets.extend(self.open_aliases(address).await);
+        }
+        for key in targets {
+            let mut info = self.xite_info(&key).await;
+            if let Value::Object(m) = &mut info {
+                m.insert("event".to_string(), json!(["file_done", inner_path]));
+                let alias = key != address;
+                let mut event = self.routed_event(
+                    "setSiteInfo", info, Some("siteChanged"), Some(key), exclude, None,
+                );
+                // Merger and all-site sockets already saw the original.
+                event.target_only = alias;
+                self.send_event(event);
+            }
         }
     }
 
@@ -21418,6 +21517,9 @@ impl AppState {
             let viewers = bound.entry(address.to_string()).or_default();
             viewers.insert(conn_id) && viewers.len() == 1
         };
+        if first_viewer {
+            self.live_view_opened.notify_one();
+        }
         // A viewer just arrived: let the retry loop re-examine this xite on
         // its next tick instead of waiting out the backoff. The retention
         // prompt only fires with a viewer bound, so without this a xite
@@ -27497,6 +27599,7 @@ impl AppState {
             changed
         };
         if changed {
+            self.live_view_opened.notify_one();
             self.persist_xites().await;
         }
         changed
@@ -31219,16 +31322,21 @@ impl AppState {
             .await
             .clone()
             .ok_or("publishing requires EDX (it is disabled)")?;
-        let pool = self
-            .connectable_peers(
-                address,
-                if options.exhaustive {
-                    MAX_PUBLISH_DIALS
-                } else {
-                    options.limit
-                },
-            )
-            .await;
+        let mut options = options;
+        let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
+        let pool = if inner_path.ends_with("/content.json") {
+            // Reach interested readers in the first batch without consuming
+            // the three onward dials that spread a relay to other nodes.
+            let mut readers = self.live_readers(address, modified).await;
+            if !options.exhaustive {
+                options.limit += readers.len();
+            }
+            readers.extend(self.outbound_peers(address, limit).await);
+            readers.truncate(MAX_PUBLISH_DIALS);
+            readers
+        } else {
+            self.connectable_peers(address, limit).await
+        };
         let total = pool.len();
         self.log_publish_pool(address, &pool, &options).await;
         let requires_payload_ack = payload.requires_payload_ack();
@@ -31256,6 +31364,7 @@ impl AppState {
         };
         let job = PublishJob {
             address: address.to_string(),
+            wire_address: if address.ends_with(".epix") { hint_key } else { address.to_string() },
             inner_path: inner_path.to_string(),
             body,
             modified,
@@ -31837,40 +31946,21 @@ impl AppState {
         }
     }
 
-    fn relay_completed_current_merge(
+    async fn relay_completed_current_merge(
         self: &Arc<Self>,
         key: &str,
-        inner_path: &str,
-        modified: f64,
+        lease: &ManifestLease,
         pending: Option<PendingChildRelay>,
         progress: CurrentMergeProgress,
     ) -> InboundUpdate {
         if !progress.changed && pending.is_none() {
             return InboundUpdate::NotChanged;
         }
-        let state = self.clone();
-        let key = key.to_string();
-        let inner_path = inner_path.to_string();
-        let mut relay =
-            pending.map(|relay| relay.payload.relay_form()).unwrap_or_default();
+        let mut relay = pending.map(|relay| relay.payload).unwrap_or_default();
         if !progress.relay_deltas.is_empty() {
             relay.merge_deltas = progress.relay_deltas;
         }
-        tokio::spawn(async move {
-            let _ = state
-                .publish_to(
-                    &key,
-                    &inner_path,
-                    relay,
-                    PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    },
-                )
-                .await;
-        });
+        self.announce_child(key, lease, &relay, &self.live_announcements).await;
         InboundUpdate::Applied
     }
 
@@ -31987,11 +32077,8 @@ impl AppState {
             self.clear_completed_child_bad_files(completed).await;
         }
         Ok(self.relay_completed_current_merge(
-            key,
-            inner_path,
-            modified,
-            pending,
-            progress))
+            key, &transaction.lease, pending, progress,
+        ).await)
     }
 
     /// What a pushed manifest is measured against: whether the xite was
@@ -33042,16 +33129,18 @@ impl AppState {
             merge_failed,
             missing_child,
         };
-        let modified = Self::inbound_modified(&finish);
-        let can_republish = self.transport.read().await.is_some();
-        self.retain_finished_update(
-            &finish,
-            &outcome,
-            &canonical,
-            modified,
-            can_republish)
-        .await;
-        self.republish_finished_update(&finish, &outcome, can_republish).await;
+        if outcome.relay_ready && finish.child_files.is_some() {
+            self.announce_child(
+                &key, &finish.transaction.lease, &finish.payload, &self.live_announcements,
+            ).await;
+        } else {
+            let modified = Self::inbound_modified(&finish);
+            let can_republish = self.transport.read().await.is_some();
+            self.retain_finished_update(
+                &finish, &outcome, &canonical, modified, can_republish,
+            ).await;
+            self.republish_finished_update(&finish, &outcome, can_republish).await;
+        }
         self.updates_in_flight.lock().unwrap().remove(&finish.uri);
         self.emit_finished_update(&finish, outcome.committed).await;
         outcome.relay_ready
@@ -42327,11 +42416,17 @@ mod tests {
                 },
             ).await;
 
-        let rows = state
-            .db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null,
-            )
-            .await
-            .unwrap();
+        // A live page can query an already installed, current database
+        // while the clone continues fetching unrelated files.
+        state.begin_clone(&addr);
+        let rows = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null),
+        )
+        .await
+        .expect("current rows were blocked by the clone")
+        .unwrap();
+        state.end_clone(&addr);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["title"], "Hello");
         assert_eq!(rows[1]["post_id"], 2);
@@ -42900,6 +42995,7 @@ mod tests {
             push_update_to_peer(PushAttempt {
                 job: PublishJob {
                     address: "1Site".into(),
+                    wire_address: "1Site".into(),
                     inner_path: "content.json".into(),
                     body: Arc::new(vec![1, 2, 3]),
                     modified: 1.0,
@@ -42936,6 +43032,7 @@ mod tests {
         let cancelled = tokio::spawn(push_update_to_peer(PushAttempt {
             job: PublishJob {
                 address: "1Site".into(),
+                wire_address: "1Site".into(),
                 inner_path: "content.json".into(),
                 body: Arc::new(vec![1, 2, 3]),
                 modified: 1.0,

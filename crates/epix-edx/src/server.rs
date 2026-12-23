@@ -752,7 +752,7 @@ async fn handle(
     inc: Incoming,
 ) {
     let stream = inc.stream;
-    if let Req::GetSigned { xite, .. } | Req::Pex { xite, .. } = &inc.req {
+    if let Req::GetSigned { xite, .. } | Req::ListSigned { xite, .. } | Req::Pex { xite, .. } = &inc.req {
         ctx.provider.note_interest(xite, UpdateSource {
             conn: conn.clone(), identity: (*identity).clone(), reach,
         }).await;
