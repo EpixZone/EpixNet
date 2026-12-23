@@ -32,7 +32,12 @@ if ownership is None:
 kotlin = r'''
 package zone.epix.app
 class GeckoSession
+class Tab {
+    var hasNonBlankLocation = false
+    var restoring = true
+}
 internal class Shell {
+    val tab = Tab()
     var disposed = false
     val ownedSessions = mutableSetOf<GeckoSession>()
     var nodeLoadRetries = 2
@@ -48,6 +53,7 @@ internal class Shell {
 '''
 kotlin += ownership[0].replace("private fun", "fun", 1) + "\n"
 kotlin += callback("onPageStart") + "\n" + callback("onPageStop")
+kotlin += "\n" + callback("onFirstContentfulPaint")
 kotlin += r'''
 }
 fun main() {
@@ -85,6 +91,26 @@ fun main() {
     verify(!started.startupPageStarted, "page-start ownership also excludes other sessions")
     started.onPageStart(requested, started.startupPageUrl!!)
     verify(started.startupPageStarted, "the requested document starts its own completion gate")
+    started.onFirstContentfulPaint(requested)
+    verify(!started.hidden && started.tab.restoring, "blank paint cannot reveal the startup tab")
+    started.tab.hasNonBlankLocation = true
+    started.onFirstContentfulPaint(background)
+    verify(!started.hidden, "a background tab cannot dismiss the startup splash")
+    started.onFirstContentfulPaint(requested)
+    verify(started.hidden && !started.tab.restoring, "show wrapper progress before the iframe finishes")
+    verify(started.startupSession === requested && started.startupPageStarted &&
+        started.nodeLoadRetries == 2 && started.startupPresentation.stage != SplashStage.READY,
+        "first paint preserves load tracking and retry budget")
+    started.onPageStop(requested, true)
+    verify(started.startupSession == null && started.nodeLoadRetries == 0 &&
+        started.startupPresentation.stage == SplashStage.READY, "successful stop still completes startup")
+    val stale = fixture().apply { tab.hasNonBlankLocation = true }
+    stale.onFirstContentfulPaint(requested)
+    verify(!stale.hidden, "a previous page cannot dismiss the splash before startup navigation")
+    stale.startupPageStarted = true
+    stale.ownedSessions.remove(requested)
+    stale.onFirstContentfulPaint(requested)
+    verify(!stale.hidden, "closed sessions cannot dismiss the splash")
     val disposed = fixture().apply { disposed = true }
     disposed.onPageStart(requested, disposed.startupPageUrl!!)
     disposed.onPageStop(requested, true)
@@ -101,6 +127,9 @@ fun main() {
         startupPageUrl = "data:text/html;base64,recovery"
     }
     recovery.onPageStart(requested, recovery.startupPageUrl!!)
+    recovery.tab.hasNonBlankLocation = true
+    recovery.onFirstContentfulPaint(requested)
+    verify(!recovery.hidden, "keep the failure visible until the recovery page loads")
     recovery.onPageStop(requested, true)
     verify(recovery.hidden, "the loaded recovery page replaces the failed splash")
     verify(recovery.startupPresentation.completed < recovery.startupPresentation.total,
