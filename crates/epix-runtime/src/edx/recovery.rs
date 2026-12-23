@@ -26,6 +26,12 @@ impl LinkPool {
             let Ok(_held) = tokio::time::timeout(peer.connect_timeout(), gate.lock()).await else {
                 return false;
             };
+            // Android may close the old socket before it reports the wake.
+            // A regular foreground request can then win the dial gate. Give
+            // that replacement the same early reads as a probe-led dial.
+            if self.live(peer, 0).is_some() {
+                return true;
+            }
             return self
                 .failed
                 .lock()
@@ -142,5 +148,28 @@ impl LinkPool {
     pub(super) async fn recover_live_link(&self, peer: &PeerAddr) -> bool {
         self.recover_with(peer, || async { Err("no replacement".into()) })
             .await
+    }
+}
+
+/// Holds the link's activity lease for the burst. A failed speculative read
+/// must not trigger a dial, evict the session, or penalize the serving peer.
+pub(super) struct RecoveredSource(pub(super) super::Link);
+
+#[async_trait::async_trait]
+impl epix_ui::state::LiveRecordSource for RecoveredSource {
+    async fn listing(&self, xite: &str, since: u64) -> Vec<(String, u64, u64)> {
+        let (conn, _, reg, _) = &self.0;
+        reg.note_cmd_sent("ListSigned", Some(xite));
+        epix_edx::fetch::recent_signed(conn, xite, since)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn read(&self, xite: &str, path: &str, limit: usize) -> Option<Vec<u8>> {
+        let (conn, _, reg, _) = &self.0;
+        reg.note_cmd_sent("GetSigned", Some(xite));
+        epix_edx::fetch::fetch_signed_bounded(conn, xite, path, limit)
+            .await
+            .ok()
     }
 }

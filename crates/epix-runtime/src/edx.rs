@@ -5717,6 +5717,10 @@ async fn send_update_request(
 
 #[async_trait::async_trait]
 impl EdxFetcher for RuntimeEdxFetcher {
+    fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn epix_ui::state::LiveRecordSource>> {
+        Some(Arc::new(recovery::RecoveredSource(self.link_pool.live(peer, 0)?)))
+    }
+
     async fn recover_live_link(&self, peer: &PeerAddr) -> bool {
         self.link_pool.recover_with(peer, || async {
             let _slot = self.recovery_slots.try_acquire().map_err(|_| "recovery busy")?;
@@ -11470,6 +11474,23 @@ mod tests {
         assert!(pool.recent_failure(&peer, 1));
         assert!(pool.recent_failure(&other, 0));
         assert!(!pool.recover_live_link(&peer).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_catches_up_on_a_successful_regular_dial_after_socket_loss() {
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let (opened, _remote) = wake_test_link(&peer);
+        let conn = opened.0.clone();
+        let regular = pool.get_or_dial(&peer, 0, || async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            Ok(opened)
+        });
+        let check = pool.recover_with(&peer, || async { panic!("duplicate dial") });
+        let (dial, catchup) = tokio::join!(regular, check);
+        assert!(dial.unwrap().0.same_connection(&conn));
+        assert!(catchup);
+        assert!(pool.live(&peer, 0).unwrap().0.same_connection(&conn));
     }
 
     #[tokio::test(start_paused = true)]

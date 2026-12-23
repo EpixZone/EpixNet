@@ -3,6 +3,8 @@
 
 mod child_promotion;
 mod live_updates;
+mod live_catchup;
+pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
 mod evx_ping;
 mod evx_connect;
@@ -319,6 +321,11 @@ pub trait EdxFetcher: Send + Sync {
     /// Return true if the ordinary update loop should retry this peer's xites.
     async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
         false
+    }
+
+    /// Pin an existing authenticated control link. This must never dial.
+    fn live_record_source(&self, _peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+        None
     }
 
     /// Exchange a channel packet over a peer that negotiated EVX_CONNECT.
@@ -29145,7 +29152,6 @@ impl AppState {
                     && authority.storage.root() == storage.root() => authority,
             _ => return MergeFetchOutcome::default(),
         };
-        let context = authority.record_context(inner_path);
         // Try the sender first (it just announced this), then its self-declared
         // addresses. Callers that want a broader sweep (the resync anti-entropy
         // net) pass connectable peers in `sender_peers`.
@@ -29175,11 +29181,31 @@ impl AppState {
         if !outcomes.is_empty() {
             self.apply_peer_outcomes(address, outcomes).await;
         }
-        let mut outcome = MergeFetchOutcome { tried, served, changed: false,
-        };
+        let outcome = MergeFetchOutcome { tried, served, changed: false };
         if served == 0 {
             return outcome;
         }
+        self.commit_fetched_records(
+            address, generation, inner_path, transaction, authority, fetched, outcome,
+        ).await
+    }
+
+    // Full sweeps and recovered-link reads must both recheck the registration,
+    // manifest chain, signatures and size limit under the same commit locks.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_fetched_records(
+        &self,
+        address: &str,
+        generation: u64,
+        inner_path: &str,
+        transaction: Option<&ManifestTransaction>,
+        authority: VerifiedMergeAuthority,
+        fetched: Value,
+        mut outcome: MergeFetchOutcome,
+    ) -> MergeFetchOutcome {
+        let canonical = authority.canonical.clone();
+        let storage = authority.storage.clone();
+        let context = authority.record_context(inner_path);
         let mut activation = None;
         let mut manifest = None;
         if let Some(transaction) = transaction {
@@ -43291,6 +43317,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl EdxFetcher for HardeningFetcher {
+        fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+            Some(Arc::new(TestRecordSource(peer.clone(), self.signed_requests.clone()?)))
+        }
+
         async fn fetch_signed(
             &self,
             peer: PeerAddr,
@@ -59009,4 +59039,6 @@ mod tests {
         assert!(after.starts_with(">2</span>"), "nothing follows the title attribute: {after}");
         assert!(!value.contains(['\'', '"', '<', '>']), "{value}");
     }
+
+    include!("state/live_catchup_tests.rs");
 }

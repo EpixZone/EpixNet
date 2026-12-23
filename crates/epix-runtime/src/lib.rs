@@ -1813,6 +1813,7 @@ async fn live_view_loop(
     let opened = state.live_view_opened();
     let wake = state.live_network_wake();
     let mut checks = tokio::task::JoinSet::new();
+    let mut reads = tokio::task::JoinSet::new();
     let mut checking = HashMap::new();
     let mut recovery_round = 0usize;
     let mut next_check = tokio::time::Instant::now();
@@ -1838,32 +1839,46 @@ async fn live_view_loop(
                 next_check = tokio::time::Instant::now() + Duration::from_secs(2);
                 let peers = state.live_recovery_peers(recovery_round).await;
                 recovery_round = recovery_round.wrapping_add(1);
+                let catchup = Arc::new(epix_ui::state::LiveCatchup::default());
                 for (peer, addresses) in peers {
                     if checks.len() >= 8 || checking.values().any(|p| p == &peer) {
                         continue;
                     }
                     let state = state.clone();
                     let key = peer.clone();
+                    let catchup = catchup.clone();
                     let task = checks.spawn(async move {
-                        if state.recover_live_link(&peer).await {
-                            for address in addresses {
-                                state.request_xite_update(&address).await;
-                            }
-                            state.live_view_opened().notify_one();
+                        if !state.recover_live_link(&peer).await {
+                            return None;
                         }
+                        for address in &addresses {
+                            state.request_xite_update(address).await;
+                        }
+                        state.live_view_opened().notify_one();
+                        Some((addresses, catchup))
                     });
                     checking.insert(task.id(), key);
                 }
                 continue;
             },
             Some(done) = checks.join_next_with_id(), if !checks.is_empty() => {
-                let id = match done {
-                    Ok((id, ())) => id,
-                    Err(error) => error.id(),
+                let (id, recovered) = match done {
+                    Ok(done) => done,
+                    Err(error) => (error.id(), None),
                 };
-                checking.remove(&id);
+                // Release the probe slot before any file IO. Another handoff
+                // must still be able to replace a stalled replacement.
+                if let (Some(peer), Some((addresses, catchup))) = (checking.remove(&id), recovered) {
+                    if reads.len() < 8 {
+                        let state = state.clone();
+                        reads.spawn(async move {
+                            state.catch_up_live_records(&peer, &addresses, &catchup).await;
+                        });
+                    }
+                }
                 continue;
             },
+            Some(_) = reads.join_next(), if !reads.is_empty() => continue,
             _ = tick.tick(), if jobs.len() < 8 => {},
             _ = async {
                 tokio::time::sleep_until(next_open).await;
