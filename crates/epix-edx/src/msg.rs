@@ -81,6 +81,9 @@ pub mod caps {
     pub const EVX_CONNECT: u32 = 1 << 7;
     /// Understands user directory pages. Each Xite decides whether to serve them.
     pub const USER_PAGE: u32 = 1 << 8;
+    /// Can exchange the same complete Hello proofs as fixed-width bytes.
+    /// A binary Hello requests a binary HelloAck. Ordinary Hello stays text.
+    pub const BINARY_HELLO: u32 = 1 << 9;
     /// Original name for the same negotiated bit.
     pub use USER_PAGE as XID_PAGE;
 
@@ -456,7 +459,7 @@ mod tests {
         let bits = [
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
-            caps::USER_PAGE,
+            caps::USER_PAGE, caps::BINARY_HELLO,
         ];
         let mut combined = 0;
         for bit in bits {

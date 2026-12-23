@@ -20,7 +20,9 @@ retries a classical suite. This changes the connection protocol only. Existing
   It checks the echo before reading the reply. The acceptor still echoes
   immediately. Both paths require a fresh session and verified Hello before
   any Xite request. The hint is local to the link pool, expires after ten
-  minutes, and carries no keys, credentials or session state.
+  minutes, and carries only the endpoint and time.
+  On a combined redial the 66-byte finish can share a transport flush
+  with the encrypted Hello. Standalone handshakes flush immediately.
 - **EVX Connect** uses a separate end-to-end
   `Noise_NNhfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s` session. The target address
   is the prologue. The 1,600-byte preflight and 1,632-byte response are
@@ -47,6 +49,20 @@ Both signatures cover the proof context, address, ML-DSA key and
 challenge. Hello binds the session transcript, caller or responder role,
 network, capability bits and release version. EVX Connect binds the
 end-to-end transcript and role. EVX Ping binds the target and fresh nonce.
+
+First contact uses the original 7,104-byte text proof. A verified peer
+can advertise `BINARY_HELLO` (bit 9). If both peers support it, the
+replacement of a still-pooled onion control link can send the same three fields in
+[binary](../crates/epix-edx/src/proof/binary_hello.rs). Their fixed lengths
+are 65, 1,952 and 3,309 bytes in the same order. A 5,326-byte Hello
+proof requests that exact encoding for HelloAck. A text Hello always
+gets a text response. No other EDX messages or EVX proofs change.
+
+Both sides restore the three padded Base64 fields before the existing
+identity checks. Both still sign their capabilities and fresh transcript.
+Missing support or a malformed binary exchange fails the connection.
+Opening the replacement stream consumes the hint, so a subsequent dial
+after a failed exchange starts with the original format.
 
 The node derives an independent ML-DSA signing seed from its master secret
 for each routing identity. Overlay and direct handshakes use different

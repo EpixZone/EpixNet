@@ -83,3 +83,32 @@ pub async fn redial_onion(stream: PeerStream) -> io::Result<(Conn, mpsc::Receive
     let link = start_dialer(noise::secure_initiator_with_magic(stream).await?);
     Ok((link.conn, link.incoming))
 }
+
+/// Reconnect and authenticate in one call so a buffered Tor stream can
+/// flush the finish with Hello. Earlier signed capabilities select only
+/// the proof encoding. No caller gets the link until HelloAck verifies.
+pub async fn redial_onion_authenticated(
+    stream: PeerStream,
+    ctx: &crate::server::ServeCtx,
+    listen: Vec<epix_core::PeerAddr>,
+    previous_caps: u32,
+) -> io::Result<(Conn, mpsc::Receiver<Incoming>, crate::server::PeerIdentity)> {
+    use crate::msg::caps;
+    let binary = caps::supports(ctx.caps & previous_caps, caps::BINARY_HELLO);
+    let link = start_dialer(noise::redial_with_hello(stream).await?);
+    // A winning ping on the old link can cancel this future mid-flush.
+    // Abort both pumps on cancellation as well as on an invalid reply.
+    struct Pending<'a>(Option<&'a Conn>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(conn) = self.0 {
+                conn.shutdown();
+            }
+        }
+    }
+    let mut pending = Pending(Some(&link.conn));
+    let identity = crate::server::client_hello_inner(&link.conn, ctx, listen, None, binary).await?;
+    pending.0 = None;
+    drop(pending);
+    Ok((link.conn, link.incoming, identity))
+}

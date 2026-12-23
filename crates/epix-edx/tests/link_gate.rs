@@ -282,3 +282,152 @@ async fn redial_saves_one_round_trip_through_verified_hello() {
     }
     assert_eq!(times[0], times[1] + TRANSIT * 2, "{times:?}");
 }
+
+#[tokio::test]
+async fn combined_redial_preserves_identity_with_binary_and_text_peers() {
+    use tokio::io::{duplex, BufWriter};
+    use tokio::time::{timeout, Duration};
+    let (store, _dir) = temp_store();
+    let mut client = ServeCtx::new(store.clone(), Arc::new(FixtureProvider), CLIENT_KEY.into());
+    client.caps |= caps::BINARY_HELLO;
+    let mut previous = 0;
+    let mut verified_key = None;
+    for supports_binary in [false, true, true, false] {
+        let mut server = ServeCtx::new(store.clone(), Arc::new(FixtureProvider), SERVER_KEY.into())
+            .with_binding_seed([7; 32]);
+        if supports_binary {
+            server.caps |= caps::BINARY_HELLO;
+        }
+        // Even a two-byte transport must make progress when the finish
+        // sits in the dialer's output buffer until the encrypted Hello.
+        let (local, remote) = duplex(2);
+        let acceptor = tokio::spawn(async move {
+            let (conn, incoming) = link::accept_overlay(Box::pin(remote)).await.unwrap();
+            serve(conn, incoming, Arc::new(server), None).await
+        });
+        let result = timeout(
+            Duration::from_secs(5),
+            link::redial_onion_authenticated(
+                Box::pin(BufWriter::new(local)),
+                &client,
+                vec![],
+                previous,
+            ),
+        )
+        .await
+        .unwrap();
+        if previous & caps::BINARY_HELLO != 0 && !supports_binary {
+            // A stale hint cannot turn a refusal into an authenticated link.
+            assert!(result.is_err());
+            assert!(acceptor.await.unwrap().is_none());
+            continue;
+        }
+        let (conn, _incoming, peer) = result.unwrap();
+        assert_eq!(
+            peer.address,
+            epix_crypt::privatekey_to_address(SERVER_KEY).unwrap()
+        );
+        assert_eq!(
+            verified_key.get_or_insert(peer.node_pk.clone()),
+            &peer.node_pk
+        );
+        previous = peer.caps;
+        assert_eq!(previous & caps::BINARY_HELLO != 0, supports_binary);
+        conn.shutdown();
+        let caller = timeout(Duration::from_secs(5), acceptor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            caller.address,
+            epix_crypt::privatekey_to_address(CLIENT_KEY).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_redial_releases_the_stream_even_if_hello_flush_is_blocked() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::sync::oneshot;
+    use tokio::time::{timeout, Duration};
+
+    struct BlockHello {
+        stream: DuplexStream,
+        written: usize,
+        blocked: Option<oneshot::Sender<usize>>,
+        _dropped: oneshot::Sender<()>,
+    }
+    impl AsyncRead for BlockHello {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for BlockHello {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = result {
+                self.written += n;
+            }
+            result
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.written > 1606 {
+                if let Some(tx) = self.blocked.take() {
+                    let _ = tx.send(self.written);
+                }
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    let (store, _dir) = temp_store();
+    let mut client = ServeCtx::new(store, Arc::new(FixtureProvider), CLIENT_KEY.into());
+    client.caps |= caps::BINARY_HELLO;
+    for advertised in [0, caps::BINARY_HELLO] {
+        let (stream, remote) = tokio::io::duplex(16384);
+        let (tx, rx) = oneshot::channel();
+        let (dropped, gone) = oneshot::channel();
+        let tracked = BlockHello {
+            stream,
+            written: 0,
+            blocked: Some(tx),
+            _dropped: dropped,
+        };
+        let attempt =
+            link::redial_onion_authenticated(Box::pin(tracked), &client, vec![], advertised);
+        let peer = tokio::spawn(link::accept_overlay(Box::pin(remote)));
+        let blocked_at = tokio::select! {
+            _ = attempt => panic!("no HelloAck"),
+            n = timeout(Duration::from_secs(5), rx) => n.unwrap().unwrap(),
+        };
+        // The finish and the entire Hello reached the same flush.
+        let proof = if advertised == 0 { 7104 } else { 5326 };
+        let overhead = blocked_at - (1606 + 66 + proof);
+        assert!((70..120).contains(&overhead));
+        // Dropping the attempt should abort the stuck pump without relying
+        // on peer shutdown or the idle deadline. Sender drop closes gone.
+        assert!(timeout(Duration::from_secs(1), gone)
+            .await
+            .unwrap()
+            .is_err());
+        peer.abort();
+    }
+}

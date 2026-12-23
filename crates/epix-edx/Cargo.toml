@@ -5,6 +5,7 @@ edition = "2021"
 description = "EDX wire protocol: postcard framing over multiplexed PeerStreams, hybrid Noise encryption with node-key channel binding, the EDX message set, and the deadline/rarest-first swarm scheduler with reciprocity choking."
 
 [dependencies]
+base64 = "0.23"
 epix-core = { path = "../epix-core" }
 epix-blob = { path = "../epix-blob" }
 epix-crypt = { path = "../epix-crypt" }

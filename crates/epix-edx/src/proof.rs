@@ -4,6 +4,8 @@
 
 use epix_crypt::hybrid;
 
+pub(crate) mod binary_hello;
+
 const CLASSICAL: usize = 88;
 const PUBLIC: usize = 2604;
 pub const LEN: usize = CLASSICAL + PUBLIC + 4412;

@@ -49,7 +49,8 @@ const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
     | caps::POOL_OBJECT
     | caps::EVX_PING
     | caps::EVX_CONNECT
-    | caps::USER_PAGE;
+    | caps::USER_PAGE
+    | caps::BINARY_HELLO;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
 /// `version` and the node key are real over EDX; `rev`, `fileserver_port` and
@@ -2699,21 +2700,28 @@ impl RuntimeEdxFetcher {
             let stream = transport.dial_lane(peer, lane).await.map_err(|e| e.to_string())?;
             let (reg, stream) =
                 ConnHandle::new(Direction::Out, peer.clone()).attach(stream);
-            // Both paths bind the connection. Preserve overlay reach policy.
-            let (conn, incoming, hh, reach) = if matches!(peer, PeerAddr::Ip(_)) {
-                let l = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
-                (l.conn, l.incoming, Some(l.handshake_hash), Reach::Clearnet)
-            } else {
-                let link = if self.link_pool.onion_reconnects.take(peer, lane) {
-                    epix_edx::link::redial_onion(stream).await
+            // Every route verifies a fresh Hello before activation.
+            let (conn, incoming, identity, reach) =
+                if self.link_pool.onion_reconnects.take(peer, lane) {
+                    // Only the replacement of a still-pooled link has a
+                    // current capability advertisement. A cold dial (including
+                    // after a failed replacement) always uses the text proof.
+                    let caps = self.link_pool.live(peer, lane).map_or(0, |link| link.1.caps);
+                    let (conn, incoming, identity) =
+                        epix_edx::link::redial_onion_authenticated(stream, &ctx, listen, caps)
+                            .await.map_err(|e| e.to_string())?;
+                    (conn, incoming, identity, Reach::Overlay)
                 } else {
-                    epix_edx::link::dial_overlay(stream).await
+                    let link = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
+                    let reach = if matches!(peer, PeerAddr::Ip(_)) {
+                        Reach::Clearnet
+                    } else {
+                        Reach::Overlay
+                    };
+                    let identity = client_hello(&link.conn, &ctx, listen, Some(link.handshake_hash))
+                        .await.map_err(|e| e.to_string())?;
+                    (link.conn, link.incoming, identity, reach)
                 };
-                let (conn, incoming) = link.map_err(|e| e.to_string())?;
-                (conn, incoming, None, Reach::Overlay)
-            };
-            let identity =
-                client_hello(&conn, &ctx, listen, hh).await.map_err(|e| e.to_string())?;
             self.link_pool.onion_reconnects.authenticated(peer, lane);
             // List it only once the peer proved it speaks EDX, so a port scan
             // or a half-open TCP connect never shows up on the Stats page.
