@@ -28553,9 +28553,9 @@ impl AppState {
         stage: &ChildMergeStage<'_>,
         full: &str,
         signers: &[String],
-    ) -> Option<Vec<u8>> {
+    ) -> (Option<Vec<u8>>, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
         if self.transport.read().await.is_none() {
-            return None;
+            return (None, Vec::new());
         }
         let mut peers = Vec::new();
         if let Some(peer) = stage.sender {
@@ -28576,13 +28576,8 @@ impl AppState {
                 epix_content::make_container(Vec::new()),
             )
             .await;
-        if !outcomes.is_empty() {
-            self.apply_peer_outcomes(stage.address, outcomes).await;
-        }
-        if served == 0 {
-            return None;
-        }
-        serde_json::to_vec(&fetched).ok()
+        let bytes = if served == 0 { None } else { serde_json::to_vec(&fetched).ok() };
+        (bytes, outcomes)
     }
 
     async fn take_staged_merge_candidate(
@@ -28606,9 +28601,9 @@ impl AppState {
                 return Ok(Some(bytes));
             }
         }
-        Ok(self
-            .fetch_staged_merge_fallback(stage, full, signers)
-            .await)
+        let (bytes, outcomes) = self.fetch_staged_merge_fallback(stage, full, signers).await;
+        self.apply_peer_outcomes(stage.address, outcomes).await;
+        Ok(bytes)
     }
 
     /// Resolve all merge work named by a newly verified child while keeping it
@@ -28623,28 +28618,54 @@ impl AppState {
         stage: ChildMergeStage<'_>,
         payload: &mut UpdatePayload,
     ) -> Result<(), String> {
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+
         let merge_paths = epix_content::declared_merge_files(stage.content);
         payload.validate_against_declared(&merge_paths)?;
 
         let require_delivery = payload.require_merge_delivery;
+        // A local manifest pull has no inline records or live sender. Fetch
+        // two independent files (e.g. comments and topics) over the same
+        // session, retaining declaration order for accounting and staging.
+        let local_pull = payload.defer_required_fetch
+            && !require_delivery
+            && payload.merge_deltas.is_empty()
+            && payload.merge_objects.is_empty()
+            && stage.sender.is_none()
+            && stage.source.is_none();
+        let stage = &stage;
+        let mut paths = merge_paths.into_iter();
+        let mut reads = FuturesOrdered::new();
         let mut staged_deltas = HashMap::new();
-        for rel in merge_paths {
-            let explicit = payload.merge_deltas.contains_key(&rel)
-                || payload.merge_objects.contains_key(&rel);
-            if require_delivery && !explicit {
-                continue;
-            }
-            let full = Self::child_merge_full_path(stage.inner_path, &rel);
+        loop {
+            let (rel, full, candidate) = if local_pull {
+                while reads.len() < 2 {
+                    let Some(rel) = paths.next() else { break };
+                    reads.push_back(async move {
+                        let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                        let (bytes, outcomes) = self
+                            .fetch_staged_merge_fallback(stage, &full, stage.signers)
+                            .await;
+                        (rel, full, bytes, outcomes)
+                    });
+                }
+                let Some((rel, full, bytes, outcomes)) = reads.next().await else { break };
+                self.apply_peer_outcomes(stage.address, outcomes).await;
+                (rel, full, bytes)
+            } else {
+                let Some(rel) = paths.next() else { break };
+                let explicit = payload.merge_deltas.contains_key(&rel)
+                    || payload.merge_objects.contains_key(&rel);
+                if require_delivery && !explicit {
+                    continue;
+                }
+                let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                let candidate = self
+                    .take_staged_merge_candidate(stage, payload, &rel, &full, stage.signers)
+                    .await?;
+                (rel, full, candidate)
+            };
             let max_size = stage.merge_limits.get(&rel).copied().flatten();
-            let candidate = self
-                .take_staged_merge_candidate(
-                    &stage,
-                    payload,
-                    &rel,
-                    &full,
-                    stage.signers,
-                )
-                .await?;
             let verified = match candidate {
                 Some(bytes) => {
                     self
@@ -28770,20 +28791,6 @@ impl AppState {
         Ok(())
     }
 
-    /// The fetch half of [`Self::fetch_and_merge_records`]: dial `peers` in
-    /// order, union each served copy into `merged`, and stop once `union_from`
-    /// copies landed or candidates ran out. Per-peer outcomes are returned so
-    /// the caller can feed the registry: a peer that can't be dialed backs off
-    /// (stops wasting a slot every pass), one that serves the file is rewarded
-    /// and rises in selection. Without this the merge fetch was outcome-blind,
-    /// so dead peers kept their slots and a good seed never gained the
-    /// reputation to be picked. `EPIX_MERGE_TRACE=1` logs every answer.
-    /// Parse and verify one serialized merge container against `signers`;
-    /// the returned container holds only authorized records. Err when nothing
-    /// verifies AND the container is not the canonical empty form (the valid
-    /// "nothing here yet" answer). THE single definition of the signed-CRDT
-    /// envelope rule: staging, inline apply, and the anti-entropy copies all
-    /// pass through here.
     /// The record context of merge file `inner_path` of hub `canonical`:
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
@@ -28793,6 +28800,8 @@ impl AppState {
         epix_content::RecordContext::of(canonical, inner_path, root)
     }
 
+    /// Keep only authorized records. A canonical empty container also
+    /// counts as a valid answer for staging, inline apply and merge sweeps.
     fn verify_merge_copy(
         bytes: &[u8],
         signers: &[String],
@@ -28850,6 +28859,9 @@ impl AppState {
         }
     }
 
+    /// Overlap the two copies a sweep already needs. Reserve a slot for each
+    /// outstanding request so a live update still tries its sender alone first.
+    /// A failed request frees its slot even if the other peer is slow.
     async fn union_merge_copies(
         &self,
         canonical: &str,
@@ -28859,17 +28871,31 @@ impl AppState {
         union_from: usize,
         mut merged: Value,
     ) -> (Value, usize, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
         let context = self.record_context(canonical, inner_path).await;
         let union_from = union_from.max(1);
         let trace = std::env::var("EPIX_MERGE_TRACE").map_or(false, |v| !v.is_empty() && v != "0");
         let mut served = 0usize;
-        let mut outcomes: Vec<(PeerAddr, epix_worker::PeerOutcome)> = Vec::new();
-        for p in peers {
-            if served >= union_from {
-                break;
+        let mut candidates = peers.iter().enumerate();
+        let mut pending = FuturesUnordered::new();
+        let mut replies = Vec::new();
+        loop {
+            while pending.len() < 2 && served + pending.len() < union_from {
+                let Some((index, peer)) = candidates.next() else { break };
+                let fetch = self.fetch_one_merge_copy(peer, canonical, inner_path, signers);
+                pending.push(async move { (index, fetch.await) });
             }
-            let (outcome, answer, verified) =
-                self.fetch_one_merge_copy(p, canonical, inner_path, signers).await;
+            let Some((index, (outcome, answer, verified))) = pending.next().await else { break };
+            served += usize::from(verified.is_some());
+            replies.push((index, outcome, answer, verified));
+        }
+
+        // Preserve the serial fold, peer accounting and trace order.
+        replies.sort_unstable_by_key(|reply| reply.0);
+        let mut outcomes = Vec::with_capacity(replies.len());
+        for (index, outcome, answer, verified) in replies {
+            let p = &peers[index];
             outcomes.push((p.clone(), outcome));
             if let Some(verified) = verified {
                 merged = epix_content::merge_orset(
@@ -28877,7 +28903,6 @@ impl AppState {
                     &verified,
                     signers,
                     epix_core::now_ms(), &context);
-                served += 1;
             }
             if trace {
                 self.log("INFO", format!("[merge-trace] {inner_path} <- {p}: {answer}"),
@@ -38869,14 +38894,7 @@ mod tests {
 
         // A direct clone can bypass all_trackers. Its real Epix failure must
         // still count, while the two unsupported entries get no verdict.
-        state
-            .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Default::default(),
-                stall: Default::default(),
-                release: Default::default(),
-                pex_reply: Vec::new(),
-            }))
-            .await;
+        state.set_edx_fetcher(Arc::new(HardeningFetcher::default())).await;
         state.announce_to_trackers("epix1xyz", &[tcp.clone(), udp, community]).await;
         let stats = state.announcer_stats_planned().await;
         assert_eq!(stats.as_object().unwrap().len(), 1);
@@ -43257,15 +43275,19 @@ mod tests {
         assert_eq!(state.content(&address).await.unwrap()["modified"].as_i64(), Some(2000));
     }
 
+    type SignedRequest = (PeerAddr, String, tokio::sync::oneshot::Sender<Result<Option<Vec<u8>>, String>>);
+
     /// Fetcher stand-in for the tests below: records every
     /// address `fetch_signed` is asked to dial (optionally parking there like
     /// a peer that handshakes and then never answers), and answers `pex` with
     /// a canned reply.
+    #[derive(Default)]
     struct HardeningFetcher {
         tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
         stall: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<tokio::sync::Notify>,
         pex_reply: Vec<PeerAddr>,
+        signed_requests: Option<tokio::sync::mpsc::UnboundedSender<SignedRequest>>,
     }
     #[async_trait::async_trait]
     impl EdxFetcher for HardeningFetcher {
@@ -43273,8 +43295,13 @@ mod tests {
             &self,
             peer: PeerAddr,
             _: &str,
-            _: &str,
+            path: &str,
         ) -> Result<Option<Vec<u8>>, String> {
+            if let Some(requests) = &self.signed_requests {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                requests.send((peer, path.to_string(), send)).unwrap();
+                return receive.await.unwrap();
+            }
             self.tried.lock().unwrap().push(peer);
             while self.stall.load(std::sync::atomic::Ordering::SeqCst) {
                 let released = self.release.notified();
@@ -43416,7 +43443,7 @@ mod tests {
                 tried: tried.clone(),
                 stall: stall.clone(),
                 release: release.clone(),
-                pex_reply: Vec::new(),
+                ..Default::default()
             }))
             .await;
         let mut failures: Vec<String> = Vec::new();
@@ -43713,10 +43740,8 @@ mod tests {
         }));
         state
             .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Arc::new(std::sync::Mutex::new(Vec::new())),
-                stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                release: Arc::new(tokio::sync::Notify::new()),
                 pex_reply: reply,
+                ..Default::default()
             }))
             .await;
 
@@ -52721,6 +52746,220 @@ mod tests {
 
     fn record_delta(record: Value) -> Vec<u8> {
         serde_json::to_vec(&epix_content::make_container(vec![record])).unwrap()
+    }
+
+    async fn merge_requests(
+        state: &AppState,
+    ) -> (Vec<PeerAddr>, tokio::sync::mpsc::UnboundedReceiver<SignedRequest>) {
+        let peers = (1..=5)
+            .map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap())
+            .collect();
+        let (send, requests) = tokio::sync::mpsc::unbounded_channel();
+        state.set_edx_fetcher(Arc::new(HardeningFetcher {
+            signed_requests: Some(send),
+            ..Default::default()
+        })).await;
+        (peers, requests)
+    }
+
+    #[tokio::test]
+    async fn merge_copies_overlap_and_replace_only_failed_reads() {
+        use epix_worker::PeerOutcome::{ConnectFail, FileOk};
+        use futures_util::FutureExt;
+
+        let (_dir, state, xite, _, _, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        let signers = [epix_crypt::privatekey_to_address(&key).unwrap()];
+        let first = signed_merge_record(&key, "slow peer");
+        let last = signed_merge_record(&key, "fast peer");
+        let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+        let mut fetch = Box::pin(state.union_merge_copies(
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION,
+            epix_content::make_container(Vec::new()),
+        ));
+
+        // Hold the first reply through both fallback attempts. A serial
+        // implementation never issues the second request at this point.
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        let (peer, _, slow) = requests.try_recv().unwrap();
+        assert_eq!(peer, peers[0]);
+        for (peer, answer) in peers[1..4].iter().zip([
+            Ok(Some(record_delta(forged))),
+            Err("unreachable".into()),
+            Ok(Some(record_delta(last.clone()))),
+        ]) {
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty(), "at most two requests in flight");
+            reply.send(answer).unwrap();
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+        }
+        assert!(requests.is_empty(), "one valid copy and one reserved slot");
+        slow.send(Ok(Some(record_delta(first.clone())))).unwrap();
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(served, 2);
+        let records = epix_content::records_of(&merged);
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(&first) && records.contains(&last));
+        // An answer containing no authorized records is still a completed
+        // transfer for reputation purposes, but cannot satisfy the union.
+        assert_eq!(outcomes, vec![
+            (peers[0].clone(), FileOk),
+            (peers[1].clone(), FileOk),
+            (peers[2].clone(), ConnectFail),
+            (peers[3].clone(), FileOk),
+        ]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_try_live_sender_alone_and_count_a_valid_empty_fallback() {
+        use epix_worker::PeerOutcome::{FileFail, FileOk};
+        use futures_util::FutureExt;
+
+        let state = AppState::new("test");
+        let (peers, mut requests) = merge_requests(&state).await;
+        let empty = epix_content::make_container(Vec::new());
+        let mut fetch = Box::pin(state.union_merge_copies(
+            "test", "posts.json", &[], &peers, 1, empty.clone(),
+        ));
+        for (peer, answer) in peers.iter().zip([None, Some(serde_json::to_vec(&empty).unwrap())]) {
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty());
+            reply.send(Ok(answer)).unwrap();
+        }
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(merged, empty);
+        assert_eq!(served, 1);
+        assert_eq!(outcomes, vec![(peers[0].clone(), FileFail), (peers[1].clone(), FileOk)]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_recheck_authority_before_committing_both_answers() {
+        let (_dir, state, xite, storage, child, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let original = storage.read(&posts).unwrap();
+        let fetch = state.fetch_and_merge_records(MergeFetchRequest {
+            address: &xite,
+            inner_path: &posts,
+            signers: &[],
+            max_size: None,
+            sender: None,
+            sender_peers: &peers,
+            union_from: MERGE_SWEEP_UNION,
+            transaction: None,
+        });
+        let answer = async {
+            let (_, _, first) = requests.recv().await.unwrap();
+            let (_, _, second) = requests.recv().await.unwrap();
+            first.send(Ok(Some(record_delta(signed_merge_record(&key, "early"))))).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(storage.read(&posts).unwrap(), original);
+            // The accepted declaration no longer matches the stored child.
+            storage.write(&child, b"{}").unwrap();
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "late"))))).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("both authorized requests must start together");
+        assert_eq!(outcome.tried, 2);
+        assert_eq!(outcome.served, 0);
+        assert!(!outcome.changed);
+        assert_eq!(storage.read(&posts).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_overlaps_two_paths_and_commits_them_together() {
+        check_local_child_pull(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_cancels_the_second_read_on_quota_failure() {
+        check_local_child_pull(true).await;
+    }
+
+    async fn check_local_child_pull(reject_first: bool) {
+        let (_dir, state, xite, storage, child, posts, key, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        let parent_path = "data/users/content.json";
+        let mut parent: Value = serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        let rules = &mut parent["user_contents"]["permission_rules"][".*"]["merge_files"];
+        let limit = if reject_first { 64 } else { 100_000 };
+        rules["comments.json"] = json!({"class":"epix-orset-1", "max_size":limit});
+        rules["topics.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        epix_content::sign(&mut parent, &owner).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let root = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state.add_xite(&xite, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+
+        let original = storage.read(&child).unwrap();
+        let original_posts = storage.read(&posts).unwrap();
+        let mut next = json!({
+            "address": xite, "inner_path": child, "modified": 43.0, "files": {},
+            "files_merged": {
+                "comments.json": {"class":"epix-orset-1"},
+                "posts.json": {"class":"epix-orset-1"},
+                "topics.json": {"class":"epix-orset-1"}
+            }
+        });
+        epix_content::sign(&mut next, &key).unwrap();
+        let next = serde_json::to_vec(&next).unwrap();
+        let comments = AppState::child_merge_full_path(&child, "comments.json");
+        let topics = AppState::child_merge_full_path(&child, "topics.json");
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let fetch = state.apply_inbound_update(
+            &xite, &child, Some(next.clone()), Some(43.0), None, None,
+            UpdatePayload { defer_required_fetch: true, ..Default::default() },
+            vec![peers[0].clone()],
+        );
+        let answer = async {
+            let (peer, path, first) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, comments);
+            let (peer, path, mut second) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, posts);
+            assert!(requests.is_empty(), "only two paths may be outstanding");
+            let comment = record_delta(signed_merge_record(&key, "comment"));
+            if reject_first {
+                first.send(Ok(Some(comment))).unwrap();
+                second.closed().await;
+                return;
+            }
+            // Even a complete second copy must remain private until commit.
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "post"))))).unwrap();
+            first.send(Ok(Some(comment))).unwrap();
+            let (_, path, third) = requests.recv().await.unwrap();
+            assert_eq!(path, topics);
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+            let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+            third.send(Ok(Some(record_delta(forged)))).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("one peer should serve two merge paths concurrently");
+        assert!(requests.is_empty());
+        assert!(!storage.exists(&topics));
+        if reject_first {
+            assert!(result.is_err());
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+        } else {
+            assert_eq!(result.unwrap(), InboundUpdate::Applied);
+            assert_eq!(storage.read(&child).unwrap(), next);
+            for (path, body) in [(comments, "comment"), (posts, "post")] {
+                let merged: Value = serde_json::from_slice(&storage.read(&path).unwrap()).unwrap();
+                assert_eq!(epix_content::records_of(&merged)[0]["body"], body);
+            }
+        }
     }
 
     #[tokio::test]

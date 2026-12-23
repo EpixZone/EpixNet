@@ -219,6 +219,11 @@ impl ConnHandle {
         self.entry.bytes_recv.load(Ordering::Relaxed)
     }
 
+    /// Most recent round-trip measurement on this exact socket, if any.
+    pub fn last_ping_ms(&self) -> Option<u64> {
+        self.entry.ping_ms.load(Ordering::Relaxed).try_into().ok()
+    }
+
     /// Record a measured ping round-trip on this connection.
     pub fn set_ping_ms(&self, ms: i64) {
         self.entry.ping_ms.store(ms, Ordering::Relaxed);
