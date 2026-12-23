@@ -94,6 +94,10 @@ const server = http.createServer((req, res) => {
     }
     return;
   }
+  if (pathname === `/${address}/img/icon.png`) {
+    res.writeHead(200, { "Content-Type": "image/png" }).end(source("img/fixbutton-right-down.png"));
+    return;
+  }
   if (pathname === `/${address}/index.html`) {
     fileRequests++;
     if (ready) {
@@ -133,6 +137,7 @@ const server = http.createServer((req, res) => {
       is_homepage: "false",
       ui_restrict: "false",
       site_file_server: "",
+      xite_root: `/${address}/`,
       file_url: `/${address}/index.html`,
       query_string: "?wrapper_nonce=waiting",
       address,
@@ -340,6 +345,7 @@ wss.on("connection", (ws) => {
     ready = true;
     publish({
       event: ["file_done", "style.css"],
+      content: { title: "Rare xite", favicon: "img/icon.png" },
       tasks: 0,
       bad_files: 0,
       clone_status: {
@@ -358,6 +364,9 @@ wss.on("connection", (ws) => {
       .textContent({ timeout: 5000 })
       .catch(() => null);
     results.completed = await shot("completed");
+    results.icons = await page.locator('head link[rel="icon"]').evaluateAll(
+      links => links.map(link => new URL(link.href).pathname)
+    );
     results.overlayDismissed =
       (await page.locator(".loadingscreen").count()) === 0;
     results.retryCommands = commands.filter((c) => c.cmd === "networkRetry");
@@ -386,6 +395,8 @@ wss.on("connection", (ws) => {
       assert.equal(results.reducedMotion.length, 0);
       assert.ok(results.completedFrame);
       assert.equal(results.overlayDismissed, true);
+      assert.equal(results.wrapperRequests, 1);
+      assert.deepEqual(results.icons, [`/${address}/img/icon.png`]);
       assert.deepEqual(errors, []);
     }
   } finally {

@@ -2038,6 +2038,9 @@ async fn render_wrapper(
     let ui_restrict = ctx.state.ui_restrict().await;
     let themeclass = ctx.state.theme_class().await;
     let lang = ctx.state.ui_language().await;
+    // The wrapper also needs this root when content.json arrives over the
+    // WebSocket. The iframe may be served from a separate content host.
+    let xite_root = if proxy_mode { "/".to_string() } else { format!("/{requested}/") };
     // Wrapper page hints from the root content.json (UiRequest parity):
     // `background-color` (with a per-theme variant) styles the page behind
     // the iframe, `viewport` and `favicon` become head tags.
@@ -2062,9 +2065,9 @@ async fn render_wrapper(
                 ));
             }
             if let Some(favicon) = hint("favicon") {
-                let root = if proxy_mode { "/".to_string() } else { format!("/{requested}/") };
                 meta.push_str(&format!(
-                    "<link rel=\"icon\" href=\"{root}{}\">",
+                    "<link rel=\"icon\" href=\"{}{}\">",
+                    html_escape(&xite_root),
                     html_escape(favicon)
                 ));
             }
@@ -2080,6 +2083,7 @@ async fn render_wrapper(
         ("script_nonce", script_nonce.clone()),
         ("evx_compiler", evx_compiler_hash().into()),
         ("homepage", html_escape(&homepage)),
+        ("xite_root", script_string(&xite_root)),
         ("site_file_server", script_string(&site_file_server)),
         ("file_url", script_string(&file_url)),
         ("file_inner_path", script_string(&inner_path)),

@@ -81,6 +81,67 @@ function info(event, extra = {}) {
     event, ...extra };
 }
 
+function faviconFixture(origin, root, initial) {
+  const { context, wrapper } = fixture();
+  Object.assign(context.window, { address: 'test.epix', xite_root: root, location: new URL(origin + root + 'docs/start.html') });
+  context.URL = URL;
+  const links = [], writes = [];
+  function icon(href) {
+    return { rel: 'icon', get href() { return href; }, set href(value) { writes.push(value); href = value; } };
+  }
+  if (initial) links.push(icon(initial));
+  context.document = {
+    head: { appendChild(link) { links.push(link); } },
+    querySelector: () => links[0],
+    createElement: tag => tag === 'link' ? icon() : {
+      getContext: () => ({ beginPath() {}, arc() {}, fill() {}, fillText() {} }),
+      toDataURL: () => 'data:image/png,badge',
+    },
+  };
+  vm.runInContext(['setXiteFavicon', 'applyFaviconBadge'].map(method).join('\n'), context);
+  function publish(favicon, address = 'test.epix') {
+    wrapper.handleMessageWebsocket({ cmd: 'setSiteInfo', params: info(null, { address, content: { favicon } }) });
+  }
+  return { links, writes, publish, wrapper };
+}
+
+test('late favicon uses the wrapper root once, including on deep links', () => {
+  for (const [origin, root] of [['https://test.epix', '/'], ['http://127.0.0.1:42222', '/test.epix/']]) {
+    const f = faviconFixture(origin, root);
+    f.publish();
+    assert.equal(f.links.length, 0);
+    f.publish('img/FLAC.png');
+    f.publish('img/FLAC.png');
+    f.publish('ignored.png', 'other.epix');
+    f.publish();
+    assert.deepEqual(f.writes, [origin + root + 'img/FLAC.png']);
+    assert.equal(f.links.length, 1);
+  }
+});
+
+test('cached icons survive repeated, invalid and out-of-scope hints', () => {
+  const f = faviconFixture('http://localhost', '/test.epix/', 'http://localhost/test.epix/icon.png');
+  for (const hint of ['icon.png', null, '  ', {}, ['x'], '//other.epix/i', 'https://example.org/icon.png',
+    '../other.epix/icon.png', '%2e%2e/Config', '..\\Config']) f.publish(hint);
+  f.wrapper.setXiteInfo(info(null, { address: 'other.epix', content: { favicon: 'other.png' } }));
+  assert.deepEqual(f.writes, []);
+  f.wrapper.setXiteInfo(info(null, { content: { favicon: 'updated.png' } }));
+  assert.deepEqual(f.writes, ['http://localhost/test.epix/updated.png']);
+  assert.equal(f.links.length, 1);
+});
+
+test('clearing an unread badge restores a favicon received while the badge was visible', () => {
+  const f = faviconFixture('https://test.epix', '/');
+  f.wrapper.notif_count = 3;
+  f.wrapper.applyFaviconBadge();
+  f.publish('img/FLAC.png');
+  assert.deepEqual(f.writes, ['data:image/png,badge']);
+  f.wrapper.notif_count = 0;
+  f.wrapper.applyFaviconBadge();
+  assert.equal(f.links.length, 1);
+  assert.equal(f.links[0].href, 'https://test.epix/img/FLAC.png');
+});
+
 test('background post sync reaches the open page without a download notification', () => {
   const f = fixture();
   f.context.window.address = 'test.epix';
