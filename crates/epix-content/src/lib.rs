@@ -13,6 +13,7 @@ pub mod pool;
 pub mod publisher;
 pub mod record;
 pub mod signers;
+pub mod user_proof;
 pub mod user_sync;
 pub mod verify;
 pub mod xid;
@@ -84,6 +85,7 @@ pub fn wallet_root_message(payload: &str, signer: &str) -> Option<String> {
     let root: Value = serde_json::from_str(data).ok()?;
     publisher::check_root(owner, &root).ok()?;
     if root["address"] != owner
+        || user_proof::has_policy(&root)
         || root["inner_path"] != "content.json"
         || !root["files"].is_object()
         || !root["modified"].is_number()
@@ -142,6 +144,9 @@ pub fn verify_root_message(payload: &str, signer: &str, sig: &str) -> bool {
 /// Verify legacy bare and domain-separated signatures with either historic
 /// hash scheme. EIP-191 requires the complete domain and canonical root.
 pub fn verify_content_signature(data: &str, xite_address: &str, address: &str, sig: &str) -> bool {
+    if let Some(valid) = user_proof::verify_approval(data, xite_address, address, sig) {
+        return valid;
+    }
     if let Some(valid) = publisher::verify_approval(data, xite_address, address, sig) {
         return valid;
     }

@@ -173,6 +173,7 @@ pub fn verifies_publisher(owner: &str, root: &Value, active: Option<&Value>) -> 
         return false;
     };
     if root["address"] != owner
+        || crate::user_proof::has_policy(root)
         || (root.get(crate::publisher::POLICY).is_some() && root["inner_path"] != "content.json")
         || active.is_some_and(|current| {
             current != root && [current, root].iter().any(|r| r.get(crate::publisher::POLICY).is_some())

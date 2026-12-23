@@ -12,6 +12,7 @@ pub(crate) mod xite_signers;
 mod tracker_contribution;
 mod tracker_lists;
 mod user_content_sync;
+mod user_signing;
 mod user_sync;
 pub use tracker_contribution::TrackerContribution;
 mod xite_removal_progress;
@@ -1028,7 +1029,7 @@ impl VerifiedMergeAuthority {
     fn record_context(&self, path: &str) -> epix_content::RecordContext {
         epix_content::RecordContext::of(
             &self.canonical, path, self.accepted_contents.get("content.json"),
-        )
+        ).with_user_manifest(self.accepted_contents.get(&self.governing))
     }
 }
 
@@ -14405,6 +14406,9 @@ impl AppState {
                 )
                 .map_err(|error| error.to_string())?;
             let content: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+            // The committed manifest stores the pins across restarts. Check
+            // the accepted copy too if a local draft has replaced the file.
+            self.check_user_transition(&lease.canonical, inner_path, &content)?;
             let (archive_targets, archive_prune_dirs) = self.child_archive_plan(
                 &lease.canonical, &xite.storage, inner_path, &content,
             )?;
@@ -20957,6 +20961,7 @@ impl AppState {
             .unwrap_or_else(|| DEFAULT_CHAIN_EXPLORER_URL.to_string());
         json!({
             "version": self.version,
+            "hybrid_record_signing": true,
             "rev": rev,
             "platform": std::env::consts::OS,
             "dist_type": "standalone",
@@ -25195,7 +25200,8 @@ impl AppState {
         let raw = serde_json::from_slice::<Value>(&bytes)
             .map_err(|error| format!("merge database input is not JSON ({full}): {error}"))?;
         let empty = epix_content::make_container(Vec::new());
-        let context = epix_content::RecordContext::of(canonical, full, contents.get("content.json"));
+        let context = epix_content::RecordContext::of(canonical, full, contents.get("content.json"))
+            .with_user_manifest(exact_contents.get(&declaration.governing));
         Ok(epix_content::merge_orset(&empty, &raw, &signers, now, &context))
     }
 
@@ -27580,7 +27586,7 @@ impl AppState {
         replacement: Option<&[u8]>,
     ) -> Result<(), String> {
         if !Self::names_root_manifest(inner_path) {
-            return Ok(());
+            return user_signing::check_manifest_edit(storage, inner_path, replacement);
         }
         if inner_path != "content.json" {
             return Err("Use the exact name content.json for the Xite root".into());
@@ -27684,6 +27690,7 @@ impl AppState {
             let _guard = merge_lock.lock().await;
             let (existing_bytes, existing) =
                 Self::read_existing_merge_file(&storage, inner_path)?;
+            self.check_user_collection_write(&canonical, &governing, inner_path, existing_bytes.is_some())?;
             let old_path = format!("{inner_path}-old");
             if !storage.exists(&old_path) {
                 let snapshot = existing_bytes.unwrap_or_else(|| {
@@ -28577,7 +28584,8 @@ impl AppState {
         for relative in declared {
             let delta = payload.merge_deltas.get(&relative);
             let full = Self::child_merge_full_path(commit.inner_path, &relative);
-            let context = self.record_context(commit.canonical, &full).await;
+            let root_context = self.root_record_context(commit.canonical, &full).await;
+            let context = root_context.clone().with_user_manifest(Some(commit.content));
             let verified = match delta {
                 Some(delta) => Self::verify_merge_copy(delta, commit.signers, &context)
                     .map_err(|error| {
@@ -28605,6 +28613,7 @@ impl AppState {
             if existing_bytes.is_none() && delta.is_none() {
                 continue;
             }
+            self.check_user_snapshot(&commit, &full, &existing, &root_context, &context)?;
             let verified_existing = epix_content::merge_orset(
                 &epix_content::make_container(Vec::new()),
                 &existing,
@@ -28676,6 +28685,16 @@ impl AppState {
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
     async fn record_context(&self, canonical: &str, inner_path: &str) -> epix_content::RecordContext {
+        self.root_record_context(canonical, inner_path).await
+            .with_user_manifest(self.accepted_record_manifest(canonical, inner_path).as_ref())
+    }
+
+    pub(crate) fn accepted_record_manifest(&self, canonical: &str, path: &str) -> Option<Value> {
+        let file = self.verified_file_declaration(canonical, path, VerifiedDeclarationSection::Merged)?;
+        self.verified_manifest_content_locked(canonical, &file.governing)
+    }
+
+    async fn root_record_context(&self, canonical: &str, inner_path: &str) -> epix_content::RecordContext {
         let xites = self.xites.read().await;
         let root = self.resolve_xite(&xites, canonical).and_then(|x| x.content.as_ref());
         epix_content::RecordContext::of(canonical, inner_path, root)
@@ -30142,25 +30161,23 @@ impl AppState {
         }
     }
 
-    /// Sign a non-root content.json as the current user (EpixNet's
-    /// `actionSiteSign` for user content): attach the selected cert's fields,
-    /// sign with the cert identity's key (or the xite's derived auth key, or
-    /// an explicit `privatekey`), verify against the parent's rules, store,
-    /// and ingest into the xite's database so the change shows immediately.
-    /// Sign one post record with the user's CERT-AWARE auth key for `address`
-    /// (the same key [`sign_user_content`](Self::sign_user_content) uses, NOT
-    /// the raw xite key `user_auth_privatekey` returns), over the canonical
-    /// record payload (`record` minus `sign`). Returns the record with `sign`
-    /// embedded. Backs the `recordSign` WS command so record canonicalization
-    /// only ever runs in Rust - no JS/Rust byte-parity surface for signing.
+    /// A legacy caller that omits the merge file still gets both signatures
+    /// scoped to this Xite. Strict hubs require a full path at signing time.
     pub async fn sign_record(&self, address: &str, record: Value) -> Result<Value, String> {
-        let context = self.record_context(address, "").await;
-        if context.hybrid_required() {
+        let hub = {
+            let xites = self.xites.read().await;
+            let root = self.resolve_xite(&xites, address).and_then(|x| x.content.as_ref());
+            canonical_address(root, address)
+        };
+        let context = self.root_record_context(&hub, "").await;
+        if context.required {
             return Err("This hub requires a merge file path for recordSign".into());
         }
-        self.sign_record_in(address, record, address, &context).await
+        self.sign_record_in(address, record, &hub, &context).await
     }
 
+    // The manifest and its records share one identity key per hub, with
+    // distinct signature domains. Keep the existing enrollment derivation.
     async fn record_seed(&self, hub: &str, signer: &str) -> zeroize::Zeroizing<[u8; 32]> {
         zeroize::Zeroizing::new(self.derive_consumer_seed(
             "epix/record/ml-dsa-65/v1", &format!("{hub}/{signer}"),
@@ -30213,14 +30230,8 @@ impl AppState {
                 obj.insert("post_id".into(), Value::from(pid));
             }
         }
-        if context.hybrid_required() {
-            let seed = self.record_seed(hub, &author).await;
-            epix_content::record::hybrid::sign(&mut record, &key, &seed, context)?;
-            return Ok(record);
-        }
-        let payload = epix_content::record_signed_data(&record);
-        let sig = epix_crypt::sign(&payload, &key).map_err(|e| e.to_string())?;
-        record.as_object_mut().unwrap().insert("sign".into(), Value::String(sig));
+        let seed = self.record_seed(hub, &author).await;
+        epix_content::record::hybrid::sign(&mut record, &key, &seed, context)?;
         Ok(record)
     }
 
@@ -30548,11 +30559,19 @@ impl AppState {
         } else {
             None
         };
+        let user_seed = if epix_content::user_proof::is_user_manifest(path, rules, &context) {
+            let account = epix_crypt::privatekey_to_address(&key)?;
+            self.prepare_user_history(path, xite, &context, &mut extend)?;
+            Some(self.record_seed(canonical, &account).await)
+        } else {
+            None
+        };
         xite.prepare_child_sign_with_staged_files(
             path,
             epix_xite::xite::ChildSigner {
                 private_key: &key,
                 publisher_seed: publisher_seed.as_deref(),
+                user_seed: user_seed.as_deref(),
             },
             modified,
             &extend,

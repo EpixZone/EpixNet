@@ -167,6 +167,13 @@ async fn a_merger_page_signs_merged_content_as_the_xid_it_switched_to() {
     );
     assert!(content["signs"].get(&f.default_id).is_none());
 
+    let proof = &content["epix_user_proof"];
+    assert_eq!(proof["signer"], f.picked_id);
+    let key = registry.dispatch(&page, "recordSigningKey", &json!([f.hub]), 6).await.unwrap();
+    assert_eq!(proof["ml_dsa_65"], key["ml_dsa_65"]);
+    assert_eq!(content["epix_user_pins"][&f.picked_id], key["fingerprint"]);
+    assert!(epix_content::verify_signer(&content, &f.picked_id));
+
     // A signed replacement from the merger page signs the same way.
     let next =
         br#"{"pull_requests":[{"title":"Greet the caller","id":1},{"title":"Second","id":2}]}"#;
@@ -985,14 +992,23 @@ async fn ecdsa_sign_is_not_a_manifest_oracle_for_other_xites() {
          victim manifest now: {still}"
     );
 
-    // Control: the same push signed with the victim's real key is accepted,
-    // so the refusal above is the missing signature, not the harness.
+    // Even the genuine classical key alone cannot undo enrollment.
+    // Both valid signatures still authorize the same update.
     let key = f.state.user_cert_auth_privatekey(&f.hub).await.unwrap();
     let mut genuine = legit.clone();
     genuine.as_object_mut().unwrap().remove("signs");
     genuine["modified"] = json!(legit["modified"].as_f64().unwrap() + 2.0);
     genuine["files"] = json!({});
-    epix_content::sign(&mut genuine, &key).unwrap();
+    let mut downgraded = genuine.clone();
+    for field in ["epix_user_proof", "epix_user_pins"] {
+        downgraded.as_object_mut().unwrap().remove(field);
+    }
+    epix_content::sign(&mut downgraded, &key).unwrap();
+    assert!(f06_push(&f, path, &downgraded).await.is_err());
+    let seed = f.state.derive_consumer_seed(
+        "epix/record/ml-dsa-65/v1", &format!("{}/{}", f.hub, f.default_id),
+    ).await;
+    epix_content::user_proof::sign(&mut genuine, &key, &seed, &f.hub, path).unwrap();
     assert!(f06_push(&f, path, &genuine).await.is_ok(), "control push refused");
     assert!(signed(&f.storage, path)["files"].get("data.json").is_none());
 }
@@ -1066,7 +1082,7 @@ async fn record_sign_is_not_a_manifest_oracle() {
     // Without the cert fields a user folder needs, the signed "record" is no
     // manifest this hub accepts.
     let mut bare = forged.clone();
-    for field in ["cert_auth_type", "cert_sign", "cert_user_id", "inner_path"] {
+    for field in ["cert_auth_type", "cert_sign", "cert_user_id", "inner_path", "epix_user_proof", "epix_user_pins"] {
         bare.as_object_mut().unwrap().remove(field);
     }
     let mut manifest = registry.dispatch(&page, "recordSign", &json!([bare]), 3).await.unwrap();
@@ -1093,9 +1109,8 @@ async fn record_sign_is_not_a_manifest_oracle() {
 /// A record `recordSign`
 /// returns to an unrelated xite's page is bound to that xite's file (`ctx`),
 /// so it does not verify for the hub. The page cannot sign for the hub's file
-/// (it may not write there), nor smuggle its own `ctx`. A context-free record
-/// (an old client) still verifies until the hub requires `ctx`, which then
-/// refuses it.
+/// (it may not write there), nor smuggle its own `ctx`. Even a pathless
+/// request from an older client binds the proof to the originating hub.
 #[tokio::test]
 async fn record_sign_output_is_bound_to_its_file() {
     let f = fixture("f06dvictim", "f06dother").await;
@@ -1135,10 +1150,16 @@ async fn record_sign_output_is_bound_to_its_file() {
         .unwrap();
     assert_eq!(epix_content::verify_record_in(&bound, &signers, 1_000, &hub_context), Ok(()));
 
-    // A context-free record from an old client: accepted until the hub
-    // requires ctx, then refused.
+    // Pathless callers get both signatures, but can no longer reuse
+    // them on an unrelated hub, even if it accepts legacy records.
     let legacy = registry.dispatch(&page, "recordSign", &json!([body]), 5).await.unwrap();
-    assert_eq!(epix_content::verify_record_in(&legacy, &signers, 1_000, &hub_context), Ok(()));
+    let source = epix_content::RecordContext::of(page.address().unwrap(), hub_file, None);
+    assert_eq!(legacy["epix_record_proof"]["v"], 2);
+    assert_eq!(epix_content::verify_record_in(&legacy, &signers, 1_000, &source), Ok(()));
+    assert_eq!(
+        epix_content::verify_record_in(&legacy, &signers, 1_000, &hub_context),
+        Err(epix_content::RecordError::WrongContext),
+    );
     let required = epix_content::RecordContext::of(&f.hub, hub_file, Some(&json!({ "record_context": "required" })));
     assert_eq!(
         epix_content::verify_record_in(&legacy, &signers, 1_000, &required),
@@ -1185,4 +1206,84 @@ async fn hybrid_record_signing_uses_the_selected_identity_and_hub() {
     assert!(registry.dispatch(&hub, "recordSign", &json!([body]), 4).await.is_err());
     let forged = json!([{"key":"note", "epix_record_proof": {}}, path]);
     assert!(registry.dispatch(&hub, "recordSign", &forged, 5).await.is_err());
+}
+
+/// Upgrade a real chain-certified legacy directory without re-signing its
+/// history. All new records use the key from the per-user manifest and only
+/// the exact pre-upgrade classical versions are retained.
+#[tokio::test]
+async fn user_upgrade_freezes_history_and_recovers_from_the_original_profile() {
+    let f = fixture_with("migrateid", "secondid", json!({
+        "permission_rules": {".": {"merge_files": {
+            "comments.json": {"class":"epix-orset-1","max_size":3000000}
+        }}}
+    })).await;
+    let identity = f.state.identity_for(&f.hub).await.unwrap();
+    let path = "data/users/migrateid.epix/content.json";
+    let file = "data/users/migrateid.epix/comments.json";
+    let mut old = json!({"address": f.hub, "inner_path":path, "modified":1,
+        "cert_sign":identity.cert_sign, "cert_user_id":identity.cert_user_id(),
+        "cert_auth_type":identity.cert_auth_type(), "files":{},
+        "files_merged":{"comments.json":{"class":"epix-orset-1"}}});
+    epix_content::sign(&mut old, &identity.auth_privatekey).unwrap();
+    let classical = |text: &str| {
+        let mut record = json!({"author":f.default_id, "post_id":12, "key":"first",
+            "date_added":1,"clock":1, "body":text});
+        let payload = epix_content::record_signed_data(&record);
+        record["sign"] = json!(epix_crypt::sign(&payload, &identity.auth_privatekey).unwrap());
+        record
+    };
+    let legacy = classical("original comment");
+    let encode = |records| serde_json::to_vec(&epix_content::make_container(records)).unwrap();
+    f.storage.write(file, &encode(vec![legacy.clone()])).unwrap();
+    f06_push(&f, path, &old).await.unwrap();
+    let commands = CommandRegistry::with_defaults();
+    let page = WsSession::new(f.state.clone(), Some(f.hub.clone()));
+    let info = commands.dispatch(&page, "serverInfo", &json!([]), 1).await.unwrap();
+    assert_eq!(info["hybrid_record_signing"], true);
+    let profile = f._directory.path().join("private/users.json");
+    let backup = std::fs::read(&profile).unwrap();
+    let body = json!({"key":"second", "date_added":2,"clock":2,"body":"new comment"});
+    let request = json!([body, file]);
+    let fresh = commands.dispatch(&page, "recordSign", &request, 2).await.unwrap();
+    let append = json!([file, b64(&encode(vec![fresh.clone()]))]);
+    let mut incomplete = old.clone();
+    incomplete["modified"] = json!(2);
+    let seed = f.state.derive_consumer_seed(
+        "epix/record/ml-dsa-65/v1", &format!("{}/{}", f.hub, f.default_id),
+    ).await;
+    epix_content::user_proof::sign(&mut incomplete, &identity.auth_privatekey, &seed, &f.hub, path).unwrap();
+    assert!(f06_push(&f, path, &incomplete).await.is_err());
+    assert_eq!(signed(&f.storage, path), old);
+    assert_eq!(epix_content::records_of(&signed(&f.storage, file)), vec![legacy.clone()]);
+    f.storage.delete(file).unwrap();
+    assert!(commands.dispatch(&page, "fileWrite", &append, 3).await.is_err());
+    assert!(!f.storage.exists(file));
+    f.storage.write(file, &encode(vec![legacy.clone()])).unwrap();
+    commands.dispatch(&page, "fileWrite", &append, 3).await.unwrap();
+    let sign = json!({"inner_path":path});
+    commands.dispatch(&page, "siteSign", &sign, 4).await.unwrap();
+    let enrolled = signed(&f.storage, path);
+    assert_eq!(enrolled["epix_user_proof"]["signer"], f.default_id);
+    assert_eq!(enrolled["epix_user_proof"]["ml_dsa_65"], fresh["epix_record_proof"]["ml_dsa_65"]);
+    assert_eq!(enrolled["epix_legacy_records"]["comments.json"], json!([
+        epix_content::record::hybrid::legacy_digest(&legacy)
+    ]));
+    let records = epix_content::records_of(&signed(&f.storage, file));
+    assert!(records.contains(&legacy) && records.contains(&fresh));
+    let forged = json!([file, b64(&encode(vec![classical("backdated change")]))]);
+    assert!(commands.dispatch(&page, "fileWrite", &forged, 5).await.is_err());
+    let stripped = json!([path, b64(&serde_json::to_vec(&old).unwrap())]);
+    assert!(commands.dispatch(&page, "fileWrite", &stripped, 6).await.is_err());
+    assert_eq!(enrolled, signed(&f.storage, path));
+    // Restore the profile as it was before the first hybrid signature.
+    let recovery = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(recovery.path().join("private")).unwrap();
+    std::fs::write(recovery.path().join("private/users.json"), backup).unwrap();
+    let recovered = AppState::with_data_dir("test", recovery.path());
+    let restored = recovered.sign_record(&f.hub, body.clone()).await.unwrap();
+    assert_eq!(restored["author"], f.default_id);
+    assert_eq!(restored["epix_record_proof"]["ml_dsa_65"], fresh["epix_record_proof"]["ml_dsa_65"]);
+    let another = f.state.sign_record(&f.merger, body).await.unwrap();
+    assert_ne!(another["epix_record_proof"]["ml_dsa_65"], fresh["epix_record_proof"]["ml_dsa_65"]);
 }

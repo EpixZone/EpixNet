@@ -72,8 +72,8 @@ impl Keys {
     }
 
     pub fn manifest_sign(&self, value: &mut Value) -> Result<(), String> {
-        epix_content::sign(value, &self.sign)
-            .map(|_| ())
+        let path = format!("data/users/{}/content.json", self.author);
+        epix_content::user_proof::sign(value, &self.sign, &self.signing_seed, &self.xite, &path)
             .map_err(|error| error.to_string())
     }
 

@@ -31,6 +31,7 @@ const MAX_SPOOL_BYTES: u64 = MAX_TOTAL_BYTES + 64 * 1024 * 1024;
 const MAX_SHARDS: usize = (MAX_ENTRY_BYTES / epix_selfenc::CHUNK_SIZE as u64) as usize + 1;
 
 pub(crate) struct MergeRule {
+    pub governing: String,
     pub signers: Arc<Vec<String>>,
     pub max_size: u64,
 }
@@ -931,7 +932,10 @@ pub(crate) fn build(input: ExportInput, cancelled: Arc<AtomicBool>) -> Result<Fi
                 let manifest = input.manifests.iter().find(|(path, _)| path == "content.json")
                     .map(|(_, root)| root).ok_or_else(|| unavailable("missing Xite root"))?;
                 let canonical = manifest["address"].as_str().unwrap_or_default();
-                let context = epix_content::RecordContext::of(canonical, &entry.path, Some(manifest));
+                let governing = input.manifests.iter().find(|(path, _)| path == &rule.governing)
+                    .map(|(_, user)| user).ok_or_else(|| unavailable("missing merge authority"))?;
+                let context = epix_content::RecordContext::of(canonical, &entry.path, Some(manifest))
+                    .with_user_manifest(Some(governing));
                 let now = epix_core::now_ms();
                 for record in records {
                     check_cancelled(&cancelled).map_err(unavailable)?;

@@ -15,7 +15,7 @@
 //! `watermark` compaction is deferred (see the plan §0): all versions are
 //! retained, so a losing concurrent version simply stays on disk (recoverable).
 
-use crate::record::{derive_post_id, derive_post_id_keyed, verify_record_in, RecordContext};
+use crate::record::{derive_post_id, derive_post_id_keyed, hybrid, verify_record_in, RecordContext};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -190,6 +190,26 @@ fn frontier<'a>(versions: &[&'a Value]) -> Vec<&'a Value> {
         .collect()
 }
 
+/// A shared directory may have no user manifest to pin a particular
+/// signer. For a given post, keep the full history on disk but never let
+/// classical records displace that signer's hybrid updates. Without a pin,
+/// conflicting hybrid keys are ambiguous regardless of arrival order.
+fn protected_versions(mut records: Vec<&Value>) -> Option<Vec<&Value>> {
+    let mut keys = BTreeMap::new();
+    for proof in records.iter().copied().filter_map(|record| record.get(hybrid::PROOF)) {
+        let signer = proof["signer"].as_str()?;
+        let key = proof["ml_dsa_65"].as_str()?;
+        if keys.insert(signer, key).is_some_and(|old| old != key) {
+            return None;
+        }
+    }
+    if !keys.is_empty() {
+        records.retain(|r| r.get(hybrid::PROOF).is_some()
+            || !hybrid::classical_from(r, |signer| keys.contains_key(signer)));
+    }
+    Some(records)
+}
+
 /// The single deterministic display winner among a `post_id`'s versions.
 /// Only tombstones (from any authorized signer, e.g. a moderator) and the
 /// creator's own content versions ([`content_author`]) take part, so another
@@ -216,6 +236,7 @@ pub fn display_winner<'a>(versions: &[&'a Value]) -> Option<&'a Value> {
             }
         })
         .collect();
+    let accepted = protected_versions(accepted)?;
     frontier(&accepted).into_iter().max_by(|a, b| {
         is_deleted(a)
             .cmp(&is_deleted(b))

@@ -8,8 +8,9 @@ that survives the loss of a classical public-key algorithm.
 **Status.** EpixNet now implements hybrid channel credentials, EDX2,
 EVX connections and Xite activation checks, local profiles and reusable
 Xite commands. New Xites and clones require hybrid publisher signatures
-by default. Existing Xites retain their addresses and aliases. Legacy
-publisher enrollment, attributed record policies and release signing
+by default. User manifests and attributed records use dual signatures on
+new writes. Existing Xites retain their addresses and aliases. Legacy
+publisher enrollment, restricted author rosters and release signing
 require operator action. HTTPS negotiates hybrid key exchange when supported
 by the server. EpixChain still controls name ownership and xID enrollment.
 These changes do not establish system-wide post-quantum authentication or
@@ -27,7 +28,8 @@ FIPS validation.
    enrolling existing Xites. Verify the new root offline, check quotas,
    then publish. Share the full address through a trusted channel.
    Confirm fingerprints independently.
-   Enroll record signers before requiring hybrid records. Keep a complete
+   Use scoped record signing on merger Xites. Enroll record signers before
+   enabling a restricted owner-managed roster. Keep a complete
    pre-upgrade copy of local profiles and refresh old xID links.
 4. Configure both release identities and distribute their public pins
    independently before relying on release signatures. Complete the
@@ -136,8 +138,10 @@ not establish peer identity.
   both signatures with `hybrid_owner`. Wallet votes and xID user
   certificates remain classical. Plan authenticated key rotation and
   recovery before relying on a long-lived pin.
-- [Attributed records](hybrid-publishing.md) can require enrolled keys for
-  contributions and moderation. A revocation invalidates historical records
+- [User signatures](hybrid-publishing.md#user-posts-and-identity-signatures)
+  automatically pin signing keys in each verified user directory. An optional
+  owner roster can restrict contributions and moderation. Revocation from
+  this roster invalidates historical records
   on reverification. Check historical data, storage and replication overhead
   before activating the roster. Anonymous records remain unlinkable by
   these keys. Tracker lists and other standalone signed feeds need separate

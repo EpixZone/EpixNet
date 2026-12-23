@@ -1,34 +1,30 @@
 # Record and manifest signature binding
 
-This describes what a signature binds
-to, and how hubs and xites move to the bound forms.
+## Signing posts, comments, votes and tombstones
 
-## Merge records: `ctx`
+The node reports `hybrid_record_signing: true` in `serverInfo`. Ask the
+node to sign a new record using the selected identity. A page writing its
+own hub passes `[record, inner_path]` to `recordSign`. A merger passes
+`[record, inner_path, hubAddress]` after receiving permission for that hub.
+Use the hub-relative path, such as `data/users/alice.epix/comments.json`.
+Keep the `merged-…` prefix only for file operations.
 
-A merge-file record (post, comment, vote, tombstone) may carry a signed field
+The result carries `ctx` equal to `<canonical hub address>/<inner_path>`,
+a version 1 `epix_record_proof` and the classical `sign`. Keep all fields
+unchanged in the merge file. Only pass application fields and the stable
+record identifiers to the node on edits. Do not supply your own context,
+proof or user-manifest credentials. Never retry a refused request with a
+weaker scope.
 
-    "ctx": "<canonical hub address>/<merge file inner_path>"
+For compatibility with existing single-Xite callers, `recordSign(record)`
+returns both signatures in a hub-bound format. Its version 2 proof includes
+the hub instead of a file path and uses a separate signature domain. It
+cannot be moved between Xites or used on a hub that requires file binding.
 
-- `recordSign(record, inner_path, address?)` sets it. The page names the merge
-  file it will write the record to, and for a merger, the merged hub. The node
-  refuses a hub the page may not write to, and refuses a record that already
-  carries a `ctx`.
-- Every inbound and on-disk merge (`epix_content::merge_orset`) drops a record
-  whose `ctx` names another file. Such a record was signed for another place
-  and replayed.
-- A record without `ctx` (an old client) is still accepted, unless the hub's
-  owner-signed root `content.json` says `"record_context": "required"`. Then it
-  is dropped.
-
-Rollout:
-
-1. Nodes of this release verify `ctx` (nothing breaks: no record has one yet).
-2. Xites pass `inner_path` to `recordSign` (EpixPost, Talk, Git Epix, and any
-   other xite that writes merge files).
-3. Once a hub's active clients write `ctx`, its owner adds
-   `"record_context": "required"` and re-signs the root. Older records without
-   `ctx` then stop showing on upgraded nodes, so a hub should migrate (have its
-   users re-sign) before it opts in.
+When the root has `"record_context": "required"` or an owner-managed
+`epix_record_keys` roster, every record needs `ctx`. Migrate previous records
+before enabling either restriction. The default [user signature policy](hybrid-publishing.md#user-posts-and-identity-signatures)
+retains the original signed history without either setting.
 
 ## Moderation tombstones: `target_author`
 

@@ -200,6 +200,7 @@ impl AppState {
                     .insert(
                         path.clone(),
                         MergeRule {
+                            governing: governing.clone(),
                             signers: signers.clone(),
                             max_size,
                         },

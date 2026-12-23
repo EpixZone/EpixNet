@@ -551,6 +551,8 @@ pub struct Xite {
 pub struct ChildSigner<'a> {
     pub private_key: &'a str,
     pub publisher_seed: Option<&'a [u8; 32]>,
+    /// Present only for an identity signing a user_contents directory.
+    pub user_seed: Option<&'a [u8; 32]>,
 }
 
 impl Xite {
@@ -804,6 +806,9 @@ impl Xite {
             .map_err(|error| Error::Crypt(error.to_string()))?;
         let files = Self::child_file_entries(inner_path, &content);
         let old = self.stored_json(inner_path);
+        if let Some(previous) = old.as_ref() {
+            epix_content::user_proof::check_transition(previous, &content).map_err(Error::Crypt)?;
+        }
         let (archive_targets, archive_prune_dirs) =
             self.archive_targets_between(inner_path, old.as_ref(), &content)?;
         Ok(PreparedArchiveUpdate {
@@ -2777,7 +2782,7 @@ impl Xite {
         }
         self.prepare_child_sign_with_staged_files(
             inner_path,
-            ChildSigner { private_key: privatekey, publisher_seed: None },
+            ChildSigner { private_key: privatekey, publisher_seed: None, user_seed: None },
             modified, extend, context, replacements,
         )
     }
@@ -2802,6 +2807,10 @@ impl Xite {
                         .ok_or_else(|| Error::Crypt("Missing hybrid publisher root".into()))?;
                     epix_content::publisher::sign_include(&root, content, signer.private_key, seed)
                         .map_err(Error::Crypt)?;
+                } else if let Some(seed) = signer.user_seed {
+                    epix_content::user_proof::sign(
+                        content, signer.private_key, seed, self.address.as_str(), inner_path,
+                    )?;
                 } else {
                     epix_content::sign(content, signer.private_key)?;
                 }
