@@ -1595,12 +1595,16 @@ fn clone_file_progress(
             let completed = done.fetch_add(1, Ordering::SeqCst) + 1;
             let left = clone_total.saturating_sub(completed);
             from_peers.fetch_max(serving, Ordering::SeqCst);
-            if inner == "index.html" && left > 0 {
-                return;
-            }
+            // The page can arrive well before its assets. Report the verified
+            // file count without announcing that the page is ready to open.
+            let event = if inner == "index.html" && left > 0 {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(["file_done", inner])
+            };
             state.push_clone_event(
                 &address,
-                serde_json::json!(["file_done", inner]),
+                event,
                 serde_json::json!({
                     "peers": peers,
                     "peers_serving": from_peers.load(Ordering::SeqCst),
@@ -7967,6 +7971,35 @@ mod tests {
         race.peer_count = 1;
         let error = race.into_result().unwrap_err();
         assert!(!error.contains("verif"), "no reply says nothing about signature validity: {error}");
+    }
+
+    #[tokio::test]
+    async fn clone_counts_an_early_index_without_announcing_page_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = DASHBOARD_XITE_ADDRESS;
+        let mut xite = Xite::new(
+            validated_xite_address(address, "test").unwrap(),
+            XiteStorage::new(dir.path()),
+        );
+        xite.content = Some(serde_json::json!({"files": {
+            "index.html": {"size": 4, "sha512": XiteStorage::hash_bytes(b"page")},
+            "style.css": {"size": 3, "sha512": XiteStorage::hash_bytes(b"css")},
+        }}));
+        let mut events = state.subscribe_events();
+        let emit = clone_file_progress(&xite, Some(&state), address, 2).unwrap();
+        emit("index.html", 1);
+        let early: serde_json::Value = serde_json::from_str(&events.try_recv().unwrap().payload).unwrap();
+        assert_eq!(early["cmd"], "setSiteInfo");
+        assert!(early["params"]["event"].is_null());
+        assert_eq!(early["params"]["started_task_num"], 2);
+        assert_eq!(early["params"]["tasks"], 1);
+        assert_eq!(early["params"]["bad_files"], 1);
+        assert_eq!(early["params"]["peers_serving"], 1);
+        emit("style.css", 2);
+        let last: serde_json::Value = serde_json::from_str(&events.try_recv().unwrap().payload).unwrap();
+        assert_eq!(last["params"]["event"], serde_json::json!(["file_done", "style.css"]));
+        assert_eq!(last["params"]["tasks"], 0);
     }
 
     #[tokio::test]

@@ -4940,8 +4940,17 @@ if (window.getComputedStyle(document.body).transform) {
       // Reconnects and newly opened tabs receive snapshots rather than the
       // earlier file_done stream. Restore their actual saved progress too.
       if (this.loading.screen_visible && xite_info.started_task_num > 0) {
-        this.loading.setTransfer(xite_info.started_task_num - Math.max(xite_info.tasks || 0, xite_info.bad_files || 0),
-          xite_info.started_task_num, xite_info.peers_serving || 0);
+        var total = xite_info.started_task_num;
+        var done = total - Math.max(xite_info.tasks || 0, xite_info.bad_files || 0);
+        // The startup updater can fetch this manifest while the clone waits
+        // for it. The retained clone counters then stay at zero until commit.
+        // Only use a matching file batch. A checking pass counts peers.
+        var batch = xite_info.progress;
+        if (xite_info.update_phase === "updating" && batch && batch.total === total &&
+            Number.isInteger(batch.done) && batch.done >= 0 && batch.done <= total) {
+          done = Math.max(done, batch.done);
+        }
+        this.loading.setTransfer(done, total, xite_info.peers_serving || 0);
       }
       if (xite_info.clone_status) {
         this.loading.showCloneStatus(xite_info.clone_status);

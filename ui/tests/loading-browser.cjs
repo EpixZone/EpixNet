@@ -286,8 +286,8 @@ wss.on("connection", (ws) => {
       event: ["file_added", "index.html"],
       settings: { size: 9000, permissions: [], own: false },
       content: { title: "Rare xite" },
-      tasks: 4,
-      bad_files: 4,
+      tasks: 6,
+      bad_files: 6,
       started_task_num: 6,
       peers: 2,
       peers_serving: 1,
@@ -299,8 +299,26 @@ wss.on("connection", (ws) => {
       },
     });
     await page.waitForTimeout(250);
+    // The index arrived first. The node reports its count without sending
+    // file_done for the page while required assets are still missing.
+    publish({ event: null, tasks: 5, bad_files: 5 });
+    await waitFor(page, () => document.querySelector(".transfer-count")?.textContent === "1 of 6 files");
+    assert.equal(await page.locator(".loadingscreen").isVisible(), true);
+    assert.equal(fileRequests, 1);
+    // A concurrent update has the live file count. Ignore peer counts,
+    // unrelated totals and late snapshots with a lower count.
+    publish({ update_phase: "checking", progress: { done: 5, total: 6 } });
+    publish({ update_phase: "updating", progress: { done: 4, total: 5 } });
+    publish({ update_phase: "updating", progress: { done: 2, total: 6 } });
+    await waitFor(page, () => document.querySelector(".transfer-count")?.textContent === "2 of 6 files");
+    publish({ update_phase: "updating", progress: { done: 1, total: 6 } });
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator(".transfer-count").innerText(), "2 of 6 files");
+    assert.equal(fileRequests, 1);
     publish({
       event: ["file_done", "index.html"],
+      update_phase: null,
+      progress: null,
       tasks: 3,
       bad_files: 3,
       clone_status: {
