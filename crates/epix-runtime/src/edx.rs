@@ -6543,6 +6543,29 @@ impl PeerLink for WarmLink {
 
 #[async_trait::async_trait]
 impl LinkOpener for RuntimeEdxFetcher {
+    fn control_dial_deferred(&self, peer: &PeerAddr) -> bool {
+        self.link_pool.failed.lock().expect("link pool")
+            .get(&(peer.clone(), 0))
+            .is_some_and(|when| when.elapsed() < LINK_NEGATIVE_TTL)
+    }
+
+    async fn retry_missed_link(&self, peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
+        let key = (peer.clone(), 0);
+        let original = self.link_pool.failed.lock().expect("link pool")
+            .remove(&key)
+            .filter(|when| when.elapsed() < LINK_NEGATIVE_TTL)
+            .ok_or("No recent control dial failure")?;
+        // The same gate, routing checks and handshake apply to this attempt.
+        // Retrying early must not postpone the regular probe if it fails.
+        let link = self.open_link(peer).await;
+        if link.is_err() {
+            if let Some(stamp) = self.link_pool.failed.lock().expect("link pool").get_mut(&key) {
+                *stamp = original;
+            }
+        }
+        link
+    }
+
     async fn open_link(&self, peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
         // Shares the pool: a peer the warm pool holds open is the same link a
         // fetch or a control RPC uses, instead of a second one beside it.

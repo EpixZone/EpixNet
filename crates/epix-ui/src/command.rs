@@ -2596,72 +2596,27 @@ impl WsCommand for XiteUpdate {
             value.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
                 .map(str::to_string).ok_or("update_request_id must be a nonempty string of at most 128 bytes")
         }).transpose()?;
-        // Run in the background (like EpixNet's updateThread) so this returns
-        // immediately. Progress shows inline on the dashboard's xite row via
-        // setSiteInfo events (`updating` -> spinner, `updated` -> done), not a
-        // popup notification.
+        if s.state.queue_manual_update(&address, update_request_id.as_deref()).await? {
+            // Compatibility acknowledgement. Only the correlated event
+            // reports the outcome of the pass.
+            return Ok(Value::from("Updated"));
+        }
+        // Standalone UI hosts without the runtime still service the command.
         let state = s.state.clone();
+        let generation = state.xite_membership_generation(&address).await.ok_or("Unknown xite")?;
         tokio::spawn(async move {
-            // Phase first, then the event carrying it: the row opens on the
-            // quiet "Checking..." pill and only escalates to "Updating..." if a
-            // peer actually has something newer.
             state.begin_xite_update(&address);
             state.push_xite_info_event(&address, crate::state::UPDATE_PHASE_CHECKING).await;
-            // Own task so a panic mid-sync still reaches the outcome push
-            // below - without it the row's "Updating..." pill never clears.
             let joined = tokio::spawn({
                 let state = state.clone();
                 let address = address.clone();
-                async move {
-                    // Report the real outcome. `is_ok()` alone was true even
-                    // when the pass reached no peer at all, so the row showed
-                    // a successful update for a resync that fetched nothing -
-                    // the "I clicked Update and it says it worked but the xite
-                    // is still stale" complaint. resync_xite now errors when
-                    // nobody answered, which surfaces here as a failed update.
-                    let applied = match state.resync_xite(&address).await {
-                        Ok(applied) => Some(applied),
-                        Err(e) => {
-                            state
-                                .log("INFO", format!("Update of {address} failed: {e}"))
-                                .await;
-                            None
-                        }
-                    };
-                    // Root files alone miss a user_contents xite's actual data
-                    // (topics and posts live in per-user files) - sync those
-                    // too, like the periodic resync cycle does. Bytes pulled
-                    // here count as an update: the user clicked Update and new
-                    // posts arrived, even if the root content.json was current.
-                    let user_bytes = state.sync_user_content(&address).await;
-                    // Posts/comments/upvotes are CRDT merge records that bypass
-                    // hash sync. The syncs above only fetch merge files for dirs
-                    // whose content.json changed in the pass; when we already
-                    // hold the author's current content.json (the common case -
-                    // it arrived on the live push, which is why the timestamp
-                    // shows at once), nothing is "changed" and a new upvote stays
-                    // invisible until the 5-min sweep. Pull them unconditionally
-                    // so a user who clicks Update sees them now.
-                    state.resync_merge_files_for(&address).await;
-                    match applied {
-                        Some(true) => crate::state::UpdateOutcome::Applied,
-                        Some(false) if user_bytes > 0 => crate::state::UpdateOutcome::Applied,
-                        Some(false) => crate::state::UpdateOutcome::NoChange,
-                        None => crate::state::UpdateOutcome::Failed,
-                    }
-                }
-            })
-            .await;
+                async move { state.run_update_pass(&address, generation, false).await }
+            }).await;
             state.end_xite_update(&address);
-            // A panicked task lost its outcome; report the failure rather than
-            // leaving the pill up forever.
-            state
-                .push_update_result_for_request(
-                    &address,
-                    joined.unwrap_or(crate::state::UpdateOutcome::Failed),
-                    update_request_id.as_deref(),
-                )
-                .await;
+            if state.xite_update_is_current(&address, generation).await {
+                let outcome = joined.ok().flatten().unwrap_or(crate::state::UpdateOutcome::Failed);
+                state.complete_pass(&address, generation, outcome, Some(Arc::new(update_request_id))).await;
+            }
         });
         Ok(Value::from("Updated"))
     }

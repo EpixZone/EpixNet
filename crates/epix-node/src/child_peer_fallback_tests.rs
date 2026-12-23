@@ -1,6 +1,6 @@
 use crate::{
-    merge_child_manifest_listing, sync_included_content, user_content_sources, ChildListProbes,
-    CHILD_LIST_PROBES,
+    child_manifest_listing, merge_child_manifest_listing, sync_included_content,
+    user_content_sources, ChildListProbes, CHILD_LIST_PROBES,
 };
 use epix_blob::{Ns, ObjId};
 use epix_core::{Address, PeerAddr};
@@ -117,6 +117,46 @@ async fn ordinary_child_discovery_keeps_its_existing_single_race() {
     assert!(listing.is_none());
 }
 
+#[tokio::test]
+async fn ordinary_listing_collects_disjoint_children_after_a_root_only_answer() {
+    let mut probes = ChildListProbes::new();
+    probes.spawn(async {
+        (
+            PeerAddr::Rns([1; 16]),
+            Some(vec![("content.json".into(), 1.0)]),
+        )
+    });
+    for (id, entries) in [
+        (
+            2,
+            vec![(MANIFEST.into(), 2.0), ("rules/content.json".into(), 1.0)],
+        ),
+        (
+            3,
+            vec![(MANIFEST.into(), 3.0), (COMPLETE_SIBLING.into(), 4.0)],
+        ),
+    ] {
+        probes.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            (PeerAddr::Rns([id; 16]), Some(entries))
+        });
+    }
+    probes.spawn(std::future::pending());
+    let (single, entries) =
+        tokio::time::timeout(Duration::from_secs(2), child_manifest_listing(probes))
+            .await
+            .expect("a stalled peer must not consume the 20s dial budget");
+    assert!(
+        single.is_none(),
+        "neither responder can supply all the children"
+    );
+    assert_eq!(entries.len(), 3);
+    let entries: std::collections::HashMap<_, _> = entries.into_iter().collect();
+    assert_eq!(entries[MANIFEST], 3.0);
+    assert_eq!(entries[COMPLETE_SIBLING], 4.0);
+    assert_eq!(entries["rules/content.json"], 1.0);
+}
+
 struct Node {
     profile: tempfile::TempDir,
     state: Arc<AppState>,
@@ -176,6 +216,130 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.listener.abort();
+    }
+}
+
+#[tokio::test]
+async fn ordinary_sync_fetches_newest_signed_child_from_a_tracker_seed() {
+    let reader = Node::new().await;
+    let stale = Node::new().await;
+    let current = Node::new().await;
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let sign = |mut content| {
+        epix_content::sign(&mut content, &key).unwrap();
+        serde_json::to_vec(&content).unwrap()
+    };
+    let root = sign(json!({
+        "address": address, "inner_path": "content.json", "modified": 1, "files": {},
+        "includes": { (MANIFEST): { "signers": [address], "signers_required": 1 } }
+    }));
+    let child = |modified| {
+        sign(json!({
+            "address": address, "inner_path": MANIFEST, "modified": modified, "files": {}
+        }))
+    };
+    let old = child(2);
+    let fresh = child(3);
+    let storage = reader.install(&address, &root, &[(MANIFEST, &old)]).await;
+    stale.install(&address, &root, &[(MANIFEST, &old)]).await;
+    current
+        .install(&address, &root, &[(MANIFEST, &fresh)])
+        .await;
+    reader.state.add_peers(&address, [stale.peer.clone()]).await;
+    reader
+        .state
+        .set_extra_trackers(vec![epix_xite::Tracker::Epix(current.peer.clone())])
+        .await;
+    let peers = reader.state.update_candidate_peers(&address, 20).await;
+    assert_eq!(peers, vec![stale.peer.clone(), current.peer.clone()]);
+    // Collect real signed listings, returning the stale one first.
+    let mut probes = ChildListProbes::new();
+    for peer in peers.iter().cloned() {
+        let list = crate::fetch_list_modified(&reader.state, &peer, &address).await;
+        assert!(list
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == MANIFEST));
+        probes.spawn(async move { (peer, list) });
+    }
+    let listing = child_manifest_listing(probes).await;
+    assert_eq!(listing.0.as_ref(), Some(&current.peer));
+    let mut xite = Xite::new(Address::parse(address.clone()).unwrap(), storage.clone());
+    assert!(xite.load_content().unwrap());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sync_included_content(
+            &mut xite,
+            &peers,
+            Some(&reader.state),
+            &address,
+            Instant::now(),
+            Some(listing),
+        ),
+    )
+    .await
+    .expect("one sync pass must fetch the signed child");
+    assert_eq!(storage.read(MANIFEST).unwrap(), fresh);
+}
+
+#[tokio::test]
+async fn deferred_child_promotion_reports_an_update_only_once() {
+    let reader = Node::new().await;
+    let source = Node::new().await;
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let sign = |mut content| {
+        epix_content::sign(&mut content, &key).unwrap();
+        serde_json::to_vec(&content).unwrap()
+    };
+    let root = sign(json!({
+        "address": address, "inner_path": "content.json", "modified": 1, "files": {},
+        "includes": { (MANIFEST): { "signers": [address], "signers_required": 1 } }
+    }));
+    // The root is already current. The only child needs a separate payload
+    // transfer, so its manifest cannot commit during the initial walk.
+    let child = sign(json!({
+        "address": address, "inner_path": MANIFEST, "modified": 2,
+        "files": { "data.json": {
+            "size": PAYLOAD.len(), "sha512": XiteStorage::hash_bytes(PAYLOAD),
+            "b3": ObjId::of(PAYLOAD).to_string()
+        }}
+    }));
+    let storage = reader.install(&address, &root, &[]).await;
+    source
+        .install(&address, &root, &[(MANIFEST, &child), (FILE, PAYLOAD)])
+        .await;
+    reader
+        .state
+        .add_peers(&address, [source.peer.clone()])
+        .await;
+    reader
+        .state
+        .set_content_syncer(crate::clone_discovery_tests::resolver(
+            &reader.profile,
+            &reader.state,
+        ))
+        .await;
+    let generation = reader
+        .state
+        .xite_membership_generation(&address)
+        .await
+        .unwrap();
+    for outcome in [
+        epix_ui::UpdateOutcome::Applied,
+        epix_ui::UpdateOutcome::NoChange,
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            reader.state.run_update_pass(&address, generation, false),
+        )
+        .await
+        .expect("the signed child update should finish");
+        assert_eq!(result, Some(outcome));
+        assert_eq!(storage.read(MANIFEST).unwrap(), child);
+        assert_eq!(storage.read(FILE).unwrap(), PAYLOAD);
     }
 }
 

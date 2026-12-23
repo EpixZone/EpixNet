@@ -2721,23 +2721,59 @@ fn start_child_list_probes(
     probes
 }
 
-async fn first_child_manifest_listing(mut probes: ChildListProbes) -> ChildListing {
-    let mut live_peer = None;
-    while let Some(result) = probes.join_next().await {
+/// A fast peer may have just the root, the directory rules, or yesterday's
+/// posts. Briefly collect the other in-flight listings before choosing a
+/// source. The timestamps only guide fetching. The normal manifest walk
+/// still verifies every child against its parent.
+async fn child_manifest_listing(mut probes: ChildListProbes) -> ChildListing {
+    use std::collections::HashMap;
+    use tokio::time::{timeout_at, Duration, Instant};
+
+    let mut deadline = Instant::now() + Duration::from_secs(20);
+    let mut sources = Vec::new();
+    // One bit for each of the eight probes that advertised the newest
+    // version of a path. Duplicate paths do not eat the aggregate budget.
+    const _: () = assert!(CHILD_LIST_PROBES <= u8::BITS as usize);
+    let mut latest: HashMap<String, (f64, u8)> = HashMap::new();
+    while let Ok(Some(result)) = timeout_at(deadline, probes.join_next()).await {
         let Ok((peer, Some(list))) = result else {
             continue;
         };
-        if live_peer.is_none() {
-            live_peer = Some(peer.clone());
-        }
         if list.is_empty() {
             continue;
         }
-        probes.abort_all();
-        return (Some(peer), list);
+        let source = 1u8 << sources.len();
+        sources.push(peer);
+        let mut wait = Duration::from_secs(2);
+        for (path, modified) in list {
+            if !path.ends_with("/content.json") {
+                continue;
+            }
+            if path != "data/users/content.json" {
+                wait = Duration::from_millis(500);
+            }
+            if latest.len() == CHILD_MANIFEST_LIMIT && !latest.contains_key(&path) {
+                continue;
+            }
+            let (newest, holders) = latest.entry(path).or_default();
+            if modified > *newest {
+                *newest = modified;
+                *holders = source;
+            } else if modified == *newest {
+                *holders |= source;
+            }
+        }
+        deadline = deadline.min(Instant::now() + wait);
     }
-    probes.abort_all();
-    (live_peer, Vec::new())
+    // Keep the warm single-link optimization only if one responder listed
+    // every latest child. Disjoint replies need the whole swarm.
+    let holders = latest.values().fold(u8::MAX, |common, (_, peers)| common & peers);
+    let single = if latest.is_empty() {
+        None
+    } else {
+        sources.get(holders.trailing_zeros() as usize).cloned()
+    };
+    (single, latest.into_iter().map(|(path, (modified, _))| (path, modified)).collect())
 }
 
 /// A peer with just the root and user-content rules must not win the race
@@ -2784,11 +2820,12 @@ async fn user_content_sources(
     fallback: impl std::future::Future<Output = Vec<PeerAddr>>,
 ) -> (Vec<PeerAddr>, Option<ChildListing>) {
     if nearby.is_empty() {
-        let peers = if registered.is_empty() {
+        let mut peers = if registered.is_empty() {
             fallback.await
         } else {
             registered
         };
+        peers.truncate(20);
         return (peers, None);
     }
     let has_registry = !registered.is_empty();
@@ -2810,7 +2847,7 @@ async fn user_content_sources(
     peers.truncate(20usize.saturating_sub(nearby.len()));
     let remaining = CHILD_LIST_PROBES.saturating_sub(nearby.len());
     let probes = probe(&peers[..remaining.min(peers.len())]);
-    (peers, Some(first_child_manifest_listing(probes).await))
+    (peers, Some(child_manifest_listing(probes).await))
 }
 
 fn merge_child_manifest_listing(
@@ -2847,7 +2884,7 @@ async fn discover_child_manifest_paths(
     let (live_peer, list) = match listing {
         Some(list) => list,
         None => {
-            first_child_manifest_listing(start_child_list_probes(peers, progress, address)).await
+            child_manifest_listing(start_child_list_probes(peers, progress, address)).await
         }
     };
     merge_child_manifest_listing(&mut paths, list);
@@ -3663,9 +3700,18 @@ impl epix_ui::ContentSyncer for OnDemand {
         if opted_in {
             return (0, Vec::new());
         }
+        let nearby = self.state.nearby_profile_candidates(address).await;
+        let mut candidates = self.state.update_candidate_peers(address, 20).await;
+        if !nearby.is_empty() {
+            // Keep local chat discovery scoped to nearby and registered
+            // peers. An unconfirmed mesh address or tracker seed must not
+            // count as a registered source and suppress discovery fallback.
+            let registered = self.state.connectable_peers(address, 20).await;
+            candidates.retain(|peer| registered.contains(peer));
+        }
         let (peers, listing) = user_content_sources(
-            self.state.nearby_profile_candidates(address).await,
-            self.state.connectable_peers(address, 20).await,
+            nearby,
+            candidates,
             |peers| start_child_list_probes(peers, Some(&self.state), address),
             self.discover_content_peers(address),
         )

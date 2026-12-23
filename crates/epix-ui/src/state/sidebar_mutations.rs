@@ -159,7 +159,11 @@ impl AppState {
         self.optional_requests.changed.send_replace(());
         if serving {
             self.wake_selected_for(address);
+            self.request_xite_update(address).await;
         } else {
+            if let Some(x) = self.xites.write().await.get_mut(address) {
+                x.sync = Default::default();
+            }
             self.optional_one_shots.lock().unwrap().remove(address);
         }
         self.push_xite_info(address).await;
