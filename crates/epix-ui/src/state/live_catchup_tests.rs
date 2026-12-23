@@ -140,8 +140,13 @@ async fn recovered_view_reads_once_without_waiting_for_an_old_pass() {
     let (_, _, old_reply) = requests.try_recv().unwrap();
 
     let mut recovered = Box::pin(state.catch_up_live_records(&peers[0], &views, &wake));
-    assert!(recovered.as_mut().now_or_never().is_none());
-    let (peer, path, reply) = requests.try_recv().unwrap();
+    // The async file-size check can yield before the request is issued.
+    // Drive recovery up to that request while the old read remains stalled.
+    let (peer, path, reply) = tokio::select! {
+        _ = recovered.as_mut() => panic!("recovery completed without fetching the open view"),
+        request = requests.recv() => request.expect("recovery request"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("recovery stalled"),
+    };
     assert_eq!((peer, path), (peers[0].clone(), posts.clone()));
     state.catch_up_live_records(&peers[1], &views, &wake).await;
     assert!(requests.try_recv().is_err(), "duplicate recovery");
