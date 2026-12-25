@@ -4143,6 +4143,17 @@ if (window.getComputedStyle(document.body).transform) {
       var tor = server.tor_status, percent = server.tor_bootstrap_percent;
       var booting = tor === "Bootstrapping";
       var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
+      var needsTor = booting || tor === "Failed" || tor === "Recovering";
+      var offline = server.offline || (this.ws && !this.ws.connected);
+      // Tor can be optional. A different route may still have live peers.
+      if (offline || (needsTor && !Number.isInteger(server.connected_peers))) {
+        this.connection_probe = null;
+        this.peer_connected = false;
+      }
+      // Only finish a dialog that was already showing progress. Remember a
+      // warm connection even if serverInfo arrives before the Xite snapshot.
+      var connected = this.peer_connected;
+      if (connected && panel.hidden) this.sync_complete = true;
       if (this.loading.screen_visible) {
         // A first visit already has a full-screen download indicator.
         panel.hidden = true;
@@ -4166,15 +4177,7 @@ if (window.getComputedStyle(document.body).transform) {
         return;
       }
       var step = info.sync_step;
-      var needsTor = booting || tor === "Failed" || tor === "Recovering";
       var withTor = needsTor || tor === "Always";
-      var offline = server.offline || (this.ws && !this.ws.connected);
-      // Tor can be optional. A different route may still have live peers.
-      if (offline || (needsTor && !Number.isInteger(server.connected_peers))) {
-        this.connection_probe = null;
-        this.peer_connected = false;
-      }
-      var connected = this.peer_connected;
       if (badge) {
         var trying = booting || tor === "Recovering" || step === "connecting" || step === "verifying" ||
           (info.initial_sync && info.sync_status === "waiting" && !this.sync_complete);

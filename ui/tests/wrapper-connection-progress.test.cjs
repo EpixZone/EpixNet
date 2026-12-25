@@ -258,14 +258,50 @@ test("a node with peers stays online on a dashboard with no confirmed hosts", ()
   assertSignal(badge, "offline");
 });
 
+test("opening a new page on an authenticated node never flashes Connected", () => {
+  for (const siteFirst of [true, false]) {
+    const {wrapper, info, panel, server, badge, step, timers} = fixture();
+    wrapper.xite_info = siteFirst ? info : null;
+    wrapper.renderSyncStatus();
+    server("Always", {connected_peers: 2});
+    assert.ok(panel.hidden);
+    // A late initial_sync flag describes the Xite, not a new connection.
+    wrapper.xite_info = {...info, initial_sync: true, sync_step: "connecting", connected_peers: 0};
+    wrapper.renderSyncStatus();
+    assertSignal(badge, "connected");
+    step("checking");
+    assert.ok(panel.hidden);
+    assert.equal(panel.dataset.step, undefined);
+    assert.equal(timers.length, 0);
+  }
+});
+
+test("a warm node stays quiet across a disconnect before the first Xite snapshot", () => {
+  const {wrapper, info, panel, server, badge, timers} = fixture();
+  wrapper.xite_info = null;
+  server("Always", {connected_peers: 3});
+  server("Always", {connected_peers: 0});
+  wrapper.xite_info = {...info, sync_step: "checking"};
+  wrapper.renderSyncStatus();
+  assertSignal(badge, "offline");
+  assert.ok(panel.hidden);
+  server("Always", {connected_peers: 1});
+  assertSignal(badge, "connected");
+  assert.ok(panel.hidden);
+  assert.equal(timers.length, 0);
+});
+
 test("the first authenticated network peer finishes the dialog without a reply for this Xite", () => {
   const {panel, fields, server, badge, timers, info} = fixture();
   info.connected_peers = 0;
   server("Always", {connected_peers: 0});
   assertSignal(badge, "connecting");
+  assert.equal(panel.hidden, false);
   server("Always", {connected_peers: 1});
   assertSignal(badge, "connected");
+  assert.equal(panel.hidden, false);
   assert.equal(fields[".sync-count"].textContent, "100%");
+  assert.equal(timers.length, 1);
   timers.shift()();
   server("Always", {connected_peers: 0});
   assertSignal(badge, "offline");
