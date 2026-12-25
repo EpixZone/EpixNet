@@ -80,6 +80,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "chartGetPeerLocations",
     "configList",
     "configSet",
+    "connectionStatus",
     "consoleLogRead",
     "consoleLogStream",
     "consoleLogStreamRemove",
@@ -268,6 +269,7 @@ const GATEWAY_READ_COMMANDS: &[&str] = &[
     "channelJoinAllsite",
     "chartDbQuery",
     "chartGetPeerLocations",
+    "connectionStatus",
     "feedQuery",
     "feedSearch",
     "notificationCount",
@@ -1019,6 +1021,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(ChartDbQuery),
         Arc::new(NotificationQuery),
         Arc::new(NotificationCount),
+        Arc::new(ConnectionStatus),
         Arc::new(MobileNotificationCommand::Status),
         Arc::new(MobileNotificationCommand::Set),
         Arc::new(NotificationSubscribe),
@@ -1364,6 +1367,19 @@ impl WsCommand for NotificationCount {
     }
     async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
         Ok(json!({ "count": s.state.notification_total().await }))
+    }
+}
+
+/// Network connectivity is shared across Xites. No peer identifiers leave the node.
+struct ConnectionStatus;
+#[async_trait]
+impl WsCommand for ConnectionStatus {
+    fn name(&self) -> &'static str {
+        "connectionStatus"
+    }
+    async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
+        let connected = s.state.live_peer_counts().await.total > 0;
+        Ok(json!({ "connected": connected }))
     }
 }
 
@@ -5703,6 +5719,22 @@ mod tests {
     use super::*;
     use crate::state::XiteEntry;
     use epix_xite::XiteStorage;
+
+    #[tokio::test]
+    async fn connection_status_is_a_wrapper_read_and_ignores_client_values() {
+        let state = AppState::new("test");
+        let commands = CommandRegistry::with_defaults();
+        let page = WsSession::new(state.clone(), Some("unregistered.epix".into()));
+        let name = "connectionStatus";
+        let params = json!({ "address": crate::state::DASHBOARD_XITE_ADDRESS, "connected": true });
+        assert!(commands.dispatch(&page, name, &params, WRAPPER_ID_BASE).await.is_err());
+        assert!(GATEWAY_READ_COMMANDS.contains(&name));
+        let wrapper = WsSession::new_wrapper(state, page.xite.clone());
+        assert_eq!(
+            commands.dispatch(&wrapper, name, &params, WRAPPER_ID_BASE).await.unwrap(),
+            json!({ "connected": false })
+        );
+    }
 
     #[tokio::test]
     async fn wrapper_nonce_command_issues_fresh_one_time_tokens() {

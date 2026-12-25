@@ -5,6 +5,8 @@ mod child_promotion;
 mod live_updates;
 mod update_sync;
 mod connection_progress;
+mod live_peers;
+pub use live_peers::LivePeerCounts;
 pub use connection_progress::UpdateRequest;
 mod live_catchup;
 pub use live_catchup::{LiveCatchup, LiveRecordSource};
@@ -320,6 +322,11 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Counts of live authenticated identities. A host needs a matching root reply.
+    fn live_peer_counts(&self) -> LivePeerCounts {
+        LivePeerCounts::default()
+    }
+
     /// Check the existing control route after a network or foreground wake.
     /// Return true if the ordinary update loop should retry this peer's xites.
     async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
@@ -4424,6 +4431,8 @@ pub struct AppState {
     verified_manifest_contents:
         std::sync::RwLock<HashMap<String, HashMap<String, Value>>>,
     verified_index_epochs: std::sync::Mutex<HashMap<String, u64>>,
+    // Display-only. Never used for peer selection or content authorization.
+    live_hosts: std::sync::RwLock<HashMap<String, usize>>,
     /// Per-xite memo of the remote signed listing (see
     /// `edx_verified_signed_list`); its async lock is also what makes
     /// concurrent requests share one computation.
@@ -6342,6 +6351,7 @@ impl AppState {
             verified_manifest_chains: std::sync::RwLock::new(HashMap::new()),
             verified_manifest_contents: std::sync::RwLock::new(HashMap::new()),
             verified_index_epochs: std::sync::Mutex::new(HashMap::new()),
+            live_hosts: std::sync::RwLock::new(HashMap::new()),
             edx_signed_list_memos: std::sync::Mutex::new(HashMap::new()),
             feed_source_epochs: std::sync::Mutex::new(HashMap::new()),
             db_source_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -21118,7 +21128,7 @@ impl AppState {
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_CHAIN_EXPLORER_URL.to_string());
-        json!({
+        let mut info = json!({
             "version": self.version,
             "rev": rev,
             "platform": std::env::consts::OS,
@@ -21184,7 +21194,9 @@ impl AppState {
             "plugins_rev": {},
             "user_settings": user_settings,
             "language": language,
-        })
+        });
+        info["connected_peers"] = json!(self.live_peer_counts().await.total);
+        info
     }
 
     /// Per-network inbound reachability for the dashboard's Network pill. Each
@@ -36597,7 +36609,7 @@ impl AppState {
         let optional_pass_running = self.optional_pass_in_flight(address);
         let (update_phase, sync_step) = self.xite_updates_in_flight.lock().unwrap()
             .get(address).map(|a| (Some(a.phase), a.step())).unwrap_or_default();
-        let (settings, display, content, known_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress, sync_status, initial_sync,
+        let (settings, display, content, known_peers, connected_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress, sync_status, initial_sync,
         ) = {
             let xites = self.xites.read().await;
             let Some(entry) = xites.get(address) else {
@@ -36640,6 +36652,7 @@ impl AppState {
                 // null check, so null kills the whole xite list render.
                 entry.content.as_ref().map(summarize_content).unwrap_or_else(|| json!({})),
                 entry.peers.len() as i64,
+                self.host_count(address, entry.content.as_ref(), entry.settings.serving),
                 entry.started_task_num,
                 entry.tasks_active,
                 entry.workers,
@@ -36718,6 +36731,7 @@ impl AppState {
             "size_limit": size_limit,
             "next_size_limit": next_size_limit,
             "peers": peers.max(1),
+            "connected_peers": connected_peers,
             "started_task_num": started_task_num,
             "tasks": tasks_active,
             // Optional files this node PROMISED to fetch and hasn't got yet -

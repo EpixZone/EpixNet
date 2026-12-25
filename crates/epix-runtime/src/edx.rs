@@ -29,7 +29,7 @@ use epix_ui::conn_pool::{LinkOpener, PeerLink};
 use epix_ui::state::{
     EdxBatch, EdxBatchProgress, EdxFetcher, EdxMaterializeAuthority, EdxObjectRef,
     EdxPushError, EdxWant, InboundEdxSource, InboundUpdate, UpdatePayload,
-    MAX_MERGE_DELTA_OBJECT_BYTES,
+    LivePeerCounts, MAX_MERGE_DELTA_OBJECT_BYTES,
 };
 use epix_ui::AppState;
 
@@ -1849,6 +1849,8 @@ type LinkKey = (PeerAddr, u8);
 struct LinkActivityState {
     last: Mutex<tokio::time::Instant>,
     events: tokio::sync::watch::Sender<u64>,
+    // Responses to our own bounded GetSigned requests, never incoming names.
+    roots: Mutex<HashMap<String, (ObjId, tokio::time::Instant)>>,
 }
 
 type LinkActivity = Arc<LinkActivityState>;
@@ -1859,11 +1861,29 @@ impl LinkActivityState {
         Arc::new(Self {
             last: Mutex::new(tokio::time::Instant::now()),
             events,
+            roots: Mutex::new(HashMap::new()),
         })
     }
 
     fn touch(&self) {
         *self.last.lock().expect("link activity") = tokio::time::Instant::now();
+    }
+
+    // Allow one missed five-minute check. A negative response clears the
+    // observation immediately, even if other traffic keeps this link open.
+    const ROOT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+    fn note_root(&self, canonical: &str, bytes: Option<&[u8]>) {
+        let digest = bytes.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            .filter(|v| v.get("address").and_then(|a| a.as_str()) == Some(canonical))
+            .and_then(|v| LivePeerCounts::fingerprint(&v));
+        let mut roots = self.roots.lock().expect("link roots");
+        if let Some(id) = digest {
+            roots.retain(|_, (_, at)| at.elapsed() < Self::ROOT_TTL);
+            roots.insert(canonical.to_owned(), (id, tokio::time::Instant::now()));
+        } else {
+            roots.remove(canonical);
+        }
     }
 
     fn note_reverse_request(&self) {
@@ -1919,6 +1939,16 @@ struct PooledLink {
     activity: LinkActivity,
 }
 
+impl PooledLink {
+    fn reusable(&self, now: tokio::time::Instant) -> bool {
+        let pool_holders = 1 + usize::from(self.reverse_serve.is_some());
+        !self.conn.is_closed()
+            && self.reverse_serve.as_ref().is_none_or(|task| !task.is_finished())
+            && (self.conn.holders() > pool_holders
+                || now.saturating_duration_since(self.activity.last()) < LINK_POOL_IDLE)
+    }
+}
+
 impl From<OpenedLink> for PooledLink {
     fn from((conn, identity, reg, reverse_serve, activity): OpenedLink) -> Self {
         Self { conn, identity, reg, reverse_serve, activity }
@@ -1968,6 +1998,29 @@ const LINK_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 const LINK_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
 
 impl LinkPool {
+    // Entries reach this pool only after authentication. Deduplicate the same
+    // identity across lanes, endpoints and reverse sessions. No lease renewal.
+    fn live_peer_counts(&self) -> LivePeerCounts {
+        let now = tokio::time::Instant::now();
+        let links = self.conns.lock().expect("link pool");
+        let mut peers = HashSet::new();
+        let mut sources = HashSet::new();
+        let mut counts = LivePeerCounts::default();
+        for link in links.values().filter(|link| link.reusable(now)) {
+            let identity = link.identity.node_pk.as_slice();
+            peers.insert(identity);
+            for (address, &(id, seen)) in link.activity.roots.lock().expect("link roots").iter() {
+                if now.saturating_duration_since(seen) < LinkActivityState::ROOT_TTL
+                    && sources.insert((identity, address.clone(), id))
+                {
+                    *counts.roots.entry(address.clone()).or_default().entry(id).or_default() += 1;
+                }
+            }
+        }
+        counts.total = peers.len();
+        counts
+    }
+
     /// A live pooled link for `peer`, or None. A closed one is dropped so the
     /// caller redials (reuse-if-not-closed-else-redial, like `epix_edx::Pool`).
     /// Every call also sweeps links that have gone idle, which is what keeps the
@@ -1981,16 +2034,7 @@ impl LinkPool {
     fn live(&self, peer: &PeerAddr, lane: u8) -> Option<Link> {
         let mut map = self.conns.lock().expect("link pool");
         let now = tokio::time::Instant::now();
-        map.retain(|_, l| {
-            let reverse_live =
-                l.reverse_serve.as_ref().map_or(true, |task| !task.is_finished());
-            let pool_holders = 1 + usize::from(l.reverse_serve.is_some());
-            let last_activity = l.activity.last();
-            !l.conn.is_closed()
-                && reverse_live
-                && (l.conn.holders() > pool_holders
-                    || now.saturating_duration_since(last_activity) < LINK_POOL_IDLE)
-        });
+        map.retain(|_, link| link.reusable(now));
         let link = map.get_mut(&(peer.clone(), lane))?;
         link.activity.touch();
         Some((
@@ -5735,6 +5779,10 @@ async fn send_update_request(
 
 #[async_trait::async_trait]
 impl EdxFetcher for RuntimeEdxFetcher {
+    fn live_peer_counts(&self) -> LivePeerCounts {
+        self.link_pool.live_peer_counts()
+    }
+
     fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn epix_ui::state::LiveRecordSource>> {
         Some(Arc::new(recovery::RecoveredSource(self.link_pool.live(peer, 0)?)))
     }
@@ -5912,7 +5960,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // not serve this content answers with an error we map to Ok(None)
         // (score FileFail), so the caller tries another peer.
         let progress = if inner_path == "content.json" { self.state.watch_update_request(address, &peer) } else { None };
-        let (conn, _identity, reg, _activity) = self.link(&peer).await?;
+        let (conn, _identity, reg, activity) = self.link(&peer).await?;
         if let Some(request) = &progress { request.authenticated(); }
         reg.note_cmd_sent("GetSigned", Some(address));
         let limit = signed_limit(self.state.uses_user_sync(address).await, inner_path);
@@ -5924,10 +5972,18 @@ impl EdxFetcher for RuntimeEdxFetcher {
         {
             Ok(Ok(bytes)) => {
                 if let Some(request) = &progress { request.received(); }
+                if inner_path == "content.json" {
+                    activity.note_root(address, Some(&bytes));
+                }
                 Ok(Some(bytes))
             }
             // Alive but no content, or the request stalled: try another peer.
-            Ok(Err(_)) | Err(_) => Ok(None),
+            Ok(Err(_)) | Err(_) => {
+                if inner_path == "content.json" {
+                    activity.note_root(address, None);
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -11571,6 +11627,8 @@ mod tests {
         let peer = PeerAddr::parse("198.51.100.11:26552").unwrap();
         let (a, _b) = tokio::io::duplex(4096);
         let (reg, stream) = ConnHandle::new(Direction::Out, peer.clone()).attach(Box::pin(a));
+        reg.activate();
+        reg.note_cmd_sent("ListSigned", Some("active"));
         let (conn, _incoming) = epix_edx::conn::Conn::start(stream, true);
 
         let pool = LinkPool::default();
@@ -11586,13 +11644,60 @@ mod tests {
         assert!(pool.live(&peer, 0).is_some(), "a link used within the window survives");
 
         // `live` above refreshed activity, so the window restarts from there.
-        tokio::time::advance(LINK_POOL_IDLE + std::time::Duration::from_secs(1)).await;
+        tokio::time::advance(LINK_POOL_IDLE / 2).await;
+        assert_eq!(pool.live_peer_counts().total, 1);
+        assert!(pool.live_peer_counts().roots.is_empty(), "a sent command proves no hosting");
+        tokio::time::advance(LINK_POOL_IDLE / 2 + std::time::Duration::from_secs(1)).await;
+        assert_eq!(pool.live_peer_counts().total, 0, "checking status cannot extend a lease");
+        assert_eq!(pool.conns.lock().unwrap().len(), 1, "status cannot sweep the pool");
         assert!(pool.live(&peer, 0).is_none(), "an idle pooled link is swept");
         assert!(
             pool.conns.lock().expect("link pool").is_empty(),
             "the sweep must DROP the entry, not just decline to hand it out: the Conn and the \
              Arc<ConnHandle> it holds are what keep the socket and the Stats row alive"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_peers_count_identities_and_only_successful_root_replies() {
+        let pool = LinkPool::default();
+        let first = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let other = PeerAddr::parse("198.51.100.13:26552").unwrap();
+        let (control, _a) = wake_test_link(&first);
+        let (lane, _b) = wake_test_link(&first);
+        let (mut second, _c) = wake_test_link(&other);
+        second.1.node_pk = vec![9; 32];
+        let a = control.4.clone();
+        let b = lane.4.clone();
+        let c = second.4.clone();
+        control.2.note_cmd_sent("Pex", None);
+        second.2.note_cmd_sent("GetSigned", Some("dash"));
+        pool.store(first.clone(), 0, control);
+        pool.store(first.clone(), 1, lane);
+        pool.store(other.clone(), 0, second);
+        let counts = pool.live_peer_counts();
+        assert_eq!(counts.total, 2);
+        assert!(counts.roots.is_empty());
+        let raw = br#"{"address":"dash", "modified":12}"#;
+        let id = LivePeerCounts::fingerprint(&serde_json::from_slice(raw).unwrap()).unwrap();
+        a.note_root("dash", Some(raw));
+        b.note_root("dash", Some(raw));
+        c.note_root("other", Some(raw));
+        assert_eq!(pool.live_peer_counts().roots["dash"][&id], 1);
+        assert!(!pool.live_peer_counts().roots.contains_key("other"));
+        c.note_root("dash", Some(raw));
+        assert_eq!(pool.live_peer_counts().roots["dash"][&id], 2);
+        c.note_root("dash", None);
+        assert_eq!(pool.live_peer_counts().roots["dash"][&id], 1);
+        a.note_root("dash", Some(b"malformed"));
+        pool.evict(&first);
+        assert!(pool.live_peer_counts().roots.is_empty());
+        c.note_root("dash", Some(raw));
+        let _held = pool.live(&other, 0).unwrap();
+        tokio::time::advance(LinkActivityState::ROOT_TTL).await;
+        let counts = pool.live_peer_counts();
+        assert_eq!(counts.total, 1);
+        assert!(counts.roots.is_empty(), "unrelated traffic cannot refresh old evidence");
     }
 
     /// A portless publisher can spend minutes answering reverse range requests

@@ -1780,6 +1780,10 @@ if (window.getComputedStyle(document.body).transform) {
       this.log("Created!");
       this.loading = new Loading(this);
       this.sync_panel = document.getElementById("sync-status");
+      this.sync_badge = document.querySelector(".fixbutton-signal");
+      if (this.sync_badge) {
+        document.addEventListener("visibilitychange", () => this.pollConnectionStatus());
+      }
       if (this.sync_panel) {
         if (window.ResizeObserver) {
           new ResizeObserver(function (entries) {
@@ -1791,6 +1795,7 @@ if (window.getComputedStyle(document.body).transform) {
           return function () {
             _this.sync_dismissed = true;
             _this.sync_panel.hidden = true;
+            _this.renderSyncStatus();
           };
         })(this));
       }
@@ -1933,8 +1938,13 @@ if (window.getComputedStyle(document.body).transform) {
         return;
       } else if (cmd === "setSyncStep") {
         if (this.sync_info && message.params.address === (this.address || window.address) &&
-            this.sync_info.address === message.params.address && this.sync_info.initial_sync) {
+            this.sync_info.address === message.params.address) {
           this.sync_info.sync_step = message.params.step;
+          // The node enters checking after authenticating this Xite's peer.
+          if (message.params.step === "checking" || message.params.step === "receiving") {
+            this.connection_probe = null;
+            this.peer_connected = true;
+          }
           this.renderSyncStatus();
         }
         return;
@@ -4084,9 +4094,11 @@ if (window.getComputedStyle(document.body).transform) {
       // Nav-icon / tab notification badge: fetch the current unread total now
       // and keep it fresh on a light timer (the count is cheap on the node).
       this.pollNotificationCount();
+      if (this.sync_badge) this.pollConnectionStatus();
       if (!this.notif_poll_timer) {
         this.notif_poll_timer = setInterval(((function (_this) {
           return function () {
+            if (_this.sync_badge) _this.pollConnectionStatus();
             return _this.pollNotificationCount();
           };
         })(this)), 5000);
@@ -4100,22 +4112,41 @@ if (window.getComputedStyle(document.body).transform) {
       })(this)), 2000);
     };
 
-    // A saved page can be usable long before a peer checks it. Only show
-    // this for the first check, never for each five-minute background pass.
+    // Recheck the node's authenticated connections after a foreground wake
+    // or a missed serverChanged event, independently of this Xite's hosts.
+    Wrapper.prototype.pollConnectionStatus = function () {
+      if (document.hidden || window.resolving_host || !this.ws || !this.ws.connected ||
+          !this.ws.ws || this.ws.ws.readyState !== 1) return;
+      var probe = this.connection_probe = {};
+      this.ws.cmd("connectionStatus", [], (result) => {
+        if (this.connection_probe !== probe || !result || typeof result.connected !== "boolean") return;
+        this.peer_connected = result.connected;
+        this.renderSyncStatus();
+      });
+    };
+
     Wrapper.prototype.renderSyncStatus = function () {
-      // Per-file events replace xite_info with a partial snapshot. Keep the
-      // last full sync state until another full snapshot or a step arrives.
-      if (this.xite_info && typeof this.xite_info.initial_sync === "boolean") {
-        this.sync_info = this.xite_info;
+      // Per-file events contain only a partial snapshot.
+      var snapshot = this.xite_info;
+      if (snapshot && typeof snapshot.initial_sync === "boolean" && snapshot !== this.sync_info) {
+        this.sync_info = snapshot;
+        if (snapshot.address === (this.address || window.address) && !this.sync_complete &&
+            !(this.server_info && Number.isInteger(this.server_info.connected_peers)) &&
+            (snapshot.sync_step === "checking" || snapshot.sync_step === "receiving")) {
+          this.connection_probe = null;
+          this.peer_connected = true;
+        }
       }
       var panel = this.sync_panel, info = this.sync_info, server = this.server_info;
-      if (!panel || this.sync_dismissed || !server) return;
+      var badge = this.sync_badge;
+      if (!panel || !server) return;
       var tor = server.tor_status, percent = server.tor_bootstrap_percent;
       var booting = tor === "Bootstrapping";
       var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
       if (this.loading.screen_visible) {
         // A first visit already has a full-screen download indicator.
         panel.hidden = true;
+        if (badge) badge.hidden = true;
         var meter = document.querySelector(".loading-tor");
         if (meter) {
           meter.hidden = !booting || !this.loading.tor_waiting;
@@ -4131,31 +4162,52 @@ if (window.getComputedStyle(document.body).transform) {
       if (!info || info.address !== (this.address || window.address) || window.resolving_host ||
           !info.settings || !info.settings.serving || info.update_phase === "deleting") {
         panel.hidden = true;
+        if (badge) badge.hidden = true;
         return;
       }
       var step = info.sync_step;
       var needsTor = booting || tor === "Failed" || tor === "Recovering";
       var withTor = needsTor || tor === "Always";
-      var title, detail, index, count;
-      if (this.sync_complete) return;
-      if (!info.initial_sync) {
-        if (panel.hidden) return;
-        if (info.sync_status !== "checked") {
-          panel.hidden = true;
-          return;
+      var offline = server.offline || (this.ws && !this.ws.connected);
+      // Tor can be optional. A different route may still have live peers.
+      if (offline || (needsTor && !Number.isInteger(server.connected_peers))) {
+        this.connection_probe = null;
+        this.peer_connected = false;
+      }
+      var connected = this.peer_connected;
+      if (badge) {
+        var trying = booting || tor === "Recovering" || step === "connecting" || step === "verifying" ||
+          (info.initial_sync && info.sync_status === "waiting" && !this.sync_complete);
+        var state = connected ? "connected" : !offline && tor !== "Failed" && trying ? "connecting" : "offline";
+        badge.hidden = !!connected;
+        if (badge.dataset.state !== state) {
+          badge.dataset.state = state;
+          var label = state === "connecting" ? "Connecting to the network" : "No peers connected";
+          if (!connected) badge.setAttribute("aria-label", label);
+          badge.parentElement.title = connected ? "" : label;
         }
+      }
+      // Once connected, or manually collapsed, keep subsequent background
+      // checks and reconnects in the signal alone. Never wait for files.
+      if (this.sync_complete || this.sync_dismissed || (!info.initial_sync && panel.hidden)) {
+        if (!connected || this.sync_dismissed) panel.hidden = true;
+        return;
+      }
+      var title, detail, index, count;
+      if (connected) {
         step = "complete";
-        title = "Update check complete";
-        detail = info.update_applied ? "New content received." : "This Xite has been checked.";
-        index = 5;
+        title = "Connected";
+        detail = "Peer verified.";
+        count = "100%";
+        index = 3;
         this.sync_complete = true;
-        setTimeout(function () { panel.hidden = true; }, 1800);
-      } else if (server.offline) {
+        setTimeout(function () { panel.hidden = true; }, 1000);
+      } else if (offline) {
         step = "offline";
         title = "Offline mode";
-        detail = "Showing saved content. Updates are paused.";
+        detail = "Showing saved content.";
         index = 0;
-      } else if (needsTor && !step) {
+      } else if (needsTor) {
         step = booting ? "tor" : "retry";
         title = booting ? "Connecting to Tor" : "Reconnecting to Tor";
         detail = "Showing saved content until a peer responds.";
@@ -4164,24 +4216,11 @@ if (window.getComputedStyle(document.body).transform) {
       } else if (!step && info.sync_status === "failed") {
         step = "retry";
         title = "Waiting to retry";
-        detail = "Update check failed. Showing saved content.";
+        detail = "No peer responded. Showing saved content.";
         index = 1;
-      } else if (step === "receiving" || info.sync_status === "updating") {
-        step = "receiving";
-        title = "Checking Xite files";
-        detail = "Updates appear as files are verified.";
-        var progress = info.progress;
-        if (info.tasks > 0 && progress && progress.total > 0) {
-          detail = progress.done + " of " + progress.total + " files processed";
-        }
-        index = 4;
-      } else if (step === "checking") {
-        title = "Checking for updates";
-        detail = "Peer verified. Requesting Xite information.";
-        index = 3;
       } else if (step === "verifying") {
         title = "Verifying a peer";
-        detail = "Checking the peer’s identity before syncing.";
+        detail = "Checking the peer’s identity.";
         index = 2;
       } else if (step === "connecting" || (withTor && info.sync_status === "waiting")) {
         step = "connecting";
@@ -4192,13 +4231,12 @@ if (window.getComputedStyle(document.body).transform) {
         panel.hidden = true;
         return;
       }
-      // Segments denote milestones, never a time or download estimate.
       var first = withTor || index === 0 ? 0 : 1;
       var heading = panel.querySelector("strong");
       if (heading.textContent !== title) heading.textContent = title;
       panel.querySelector(".sync-detail").textContent = detail;
       panel.querySelector(".sync-count").textContent = count ||
-        (index === 5 || step === "retry" || step === "offline" ? "" : "Step " + (index + 1 - first) + " of " + (5 - first));
+        (step === "retry" || step === "offline" ? "" : "Step " + (index + 1 - first) + " of " + (3 - first));
       panel.querySelectorAll("i").forEach(function (bar, i) {
         bar.hidden = i < first;
         bar.className = i < index ? "done" : i === index ? "active" : "";
@@ -4212,6 +4250,11 @@ if (window.getComputedStyle(document.body).transform) {
         return;
       }
       this.server_info = server_info;
+      // A busy dashboard and a Xite with no hosts share the same node.
+      if (Number.isInteger(server_info.connected_peers) && server_info.connected_peers >= 0) {
+        this.connection_probe = null;
+        this.peer_connected = server_info.connected_peers > 0;
+      }
       if (this.sync_panel) this.renderSyncStatus();
       return this.updateTheme();
     };
@@ -4241,7 +4284,10 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      this.connection_probe = null;
+      this.peer_connected = false;
       if (this.sync_panel) this.sync_panel.hidden = true;
+      if (this.sync_badge) this.renderSyncStatus();
       this.wrapperWsInited = false;
       this.clearIframeReload();
       this.iframe_recovery_pending = false;

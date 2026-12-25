@@ -38,6 +38,7 @@ const errors = [],
 let wrapperRequests = 0,
   fileRequests = 0,
   ready = false,
+  connected = false,
   nonce = 1;
 const serverInfo = {
   tor_status: "Bootstrapping",
@@ -151,7 +152,7 @@ const server = http.createServer((req, res) => {
       postmessage_nonce_security: "false",
       file_inner_path: "index.html",
       permissions: "[]",
-      show_loadingscreen: "true",
+      show_loadingscreen: String(!ready),
       server_url: `http://127.0.0.1:${server.address().port}`,
       script_nonce: "reviewnonce",
       sandbox_permissions: "",
@@ -188,7 +189,8 @@ wss.on("connection", (ws) => {
     if (msg.cmd === "announcerInfo")
       result = { address, stats: { tracker: { status: "announced" } } };
     if (msg.cmd === "serverInfo") result = serverInfo;
-    if (msg.cmd === "notificationCount") result = { count: 0 };
+    if (msg.cmd === "notificationCount") result = { count: info.initial_sync ? 3 : 0 };
+    if (msg.cmd === "connectionStatus") result = { connected };
     if (msg.cmd === "serverGetWrapperNonce") result = "review" + nonce++;
     if (msg.cmd === "ping") result = "pong";
     if (msg.id !== undefined)
@@ -434,6 +436,53 @@ wss.on("connection", (ws) => {
       assert.equal(results.overlayDismissed, true);
       assert.deepEqual(errors, []);
     }
+
+    // Reopen the saved page. Leave file work outstanding through the entire
+    // connection sequence to ensure it cannot hold the dialog open.
+    info = {
+      ...info, event: null, clone_status: null, initial_sync: true, next_size_limit: info.size_limit,
+      settings: { ...info.settings, serving: true },
+      sync_step: "connecting", sync_status: "waiting", tasks: 6,
+    };
+    await page.goto(`http://127.0.0.1:${server.address().port}/${address}/`);
+    const panel = page.locator("#sync-status");
+    const signal = page.locator(".fixbutton-signal");
+    const frame = page.locator("#inner-iframe");
+    await panel.waitFor({ state: "visible" });
+    const waitingHeight = (await frame.boundingBox()).height;
+    push("setSyncStep", { address, step: "verifying" });
+    await page.locator('#sync-status[data-step="verifying"]').waitFor();
+    await signal.waitFor({ state: "visible" });
+    assert.equal(await signal.getAttribute("data-state"), "connecting");
+    assert.equal(await signal.evaluate(el => getComputedStyle(el).pointerEvents), "none");
+    const unread = page.locator(".fixbutton-badge");
+    assert.equal(await unread.innerText(), "3");
+    const countBox = await unread.boundingBox();
+    assert.ok(countBox.y + countBox.height <= (await signal.boundingBox()).y);
+    await shot("connecting-phone");
+    connected = true;
+    push("setSyncStep", { address, step: "checking" });
+    await page.locator('#sync-status[data-step="complete"]').waitFor();
+    assert.equal(await panel.locator(".sync-count").innerText(), "100%");
+    assert.equal(await panel.locator("i.done").count(), 3);
+    assert.equal(await signal.isVisible(), false);
+    await shot("connected");
+    publish({ sync_step: "receiving", sync_status: "updating", tasks: 5 });
+    await panel.waitFor({ state: "hidden", timeout: 3000 });
+    assert.equal(await signal.isVisible(), false);
+    assert.ok((await frame.boundingBox()).height > waitingHeight);
+    assert.equal(await unread.innerText(), "3");
+    await shot("connected-phone");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    connected = false;
+    await signal.waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await signal.getAttribute("data-state"), "offline");
+    assert.equal(await panel.isVisible(), false);
+    await shot("disconnected-desktop");
+    connected = true;
+    await signal.waitFor({ state: "hidden", timeout: 10000 });
+    assert.equal(await panel.isVisible(), false);
+    assert.deepEqual(errors, []);
   } finally {
     if (browser) await browser.close();
     for (const ws of clients) ws.terminate();

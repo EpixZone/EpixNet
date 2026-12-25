@@ -311,6 +311,9 @@ impl NodeRuntime {
             tor_always,
             self.shutdown.clone(),
         )));
+        self.handles.push(spawn_after_startup_hold(
+            &self.shutdown, self.state.clone().monitor_live_peers(self.shutdown.clone()),
+        ));
         self.handles.push(spawn_after_startup_hold(&self.shutdown, connection_loop(
             self.state.clone(),
             tor_always,

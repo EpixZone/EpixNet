@@ -5,7 +5,9 @@ const path = require("node:path");
 const fs = require("node:fs");
 
 const source = fs.readFileSync(path.join(__dirname, "../media/all.js"), "utf8");
-const methods = ["renderSyncStatus", "handleMessageWebsocket", "setServerInfo"].map(name => {
+const methods = [
+  "renderSyncStatus", "handleMessageWebsocket", "setServerInfo", "pollConnectionStatus", "onCloseWebsocket",
+].map(name => {
   const start = source.indexOf("Wrapper.prototype." + name + " = function");
   const end = source.indexOf("\n    };", start);
   assert.ok(start > 0 && end > start);
@@ -13,8 +15,12 @@ const methods = ["renderSyncStatus", "handleMessageWebsocket", "setServerInfo"].
 }).join("\n");
 
 function fixture() {
-  const bars = Array.from({length: 5}, () => ({}));
+  const bars = Array.from({length: 3}, () => ({}));
   const fields = {strong: {}, ".sync-count": {}, ".sync-detail": {}};
+  const badge = {
+    hidden: true, dataset: {}, parentElement: {},
+    setAttribute(key, value) { this[key] = value; },
+  };
   const panel = {
     hidden: true, dataset: {},
     querySelector: key => fields[key],
@@ -31,18 +37,42 @@ function fixture() {
   vm.runInContext("var Wrapper = function () {};\n" + methods, context);
   const info = {address: "test.epix", settings: {serving: true}, initial_sync: true, sync_status: "waiting"};
   const wrapper = Object.assign(new context.Wrapper(), {
-    sync_panel: panel, loading: {}, xite_info: info, updateTheme() {},
+    sync_panel: panel, sync_badge: badge, loading: {}, xite_info: info, updateTheme() {},
+    ws: {connected: true, ws: {readyState: 1}}, clearIframeReload() {},
     sendInner() { assert.fail("wrapper progress was forwarded to the iframe"); },
   });
+  const poll = () => {
+    let reply;
+    wrapper.ws.cmd = (cmd, params, callback) => {
+      assert.equal(cmd, "connectionStatus");
+      assert.equal(params.length, 0);
+      reply = callback;
+    };
+    wrapper.pollConnectionStatus();
+    return reply;
+  };
   const emit = (cmd, params) => wrapper.handleMessageWebsocket({cmd, params});
   const step = (name, address = info.address) => emit("setSyncStep", {address, step: name});
   const server = (tor_status, extra) => wrapper.setServerInfo({tor_status, ...extra});
-  return {wrapper, fields, panel, info, server, timers, bars, emit, step, meter, meterFields};
+  return {wrapper, fields, panel, badge, info, server, timers, bars, emit, step, poll, meter, meterFields};
 }
 
-test("Tor's estimate ends at route readiness, then only this Xite advances the steps", () => {
-  const {panel, fields, server, emit, bars, step} = fixture();
+function assertSignal(badge, state) {
+  assert.equal(badge.dataset.state, state);
+  assert.equal(badge.hidden, state === "connected");
+  if (state === "connected") {
+    assert.equal(badge.parentElement.title, "");
+  } else {
+    const label = state === "connecting" ? "Connecting to the network" : "No peers connected";
+    assert.equal(badge["aria-label"], label);
+    assert.equal(badge.parentElement.title, label);
+  }
+}
+
+test("Tor readiness starts the peer steps and only this Xite's verified peer finishes them", () => {
+  const {panel, fields, server, emit, bars, step, poll, timers, badge} = fixture();
   server("Bootstrapping", {tor_bootstrap_percent: 15});
+  assertSignal(badge, "connecting");
   assert.equal(fields[".sync-count"].textContent, "Tor 15%");
   emit("setTorProgress", 99);
   assert.equal(fields[".sync-count"].textContent, "Tor 99%");
@@ -50,45 +80,104 @@ test("Tor's estimate ends at route readiness, then only this Xite advances the s
   server("Always");
   emit("setTorProgress", 43);
   assert.equal(panel.dataset.step, "connecting");
-  assert.equal(fields[".sync-count"].textContent, "Step 2 of 5");
-  step("receiving", "other.epix");
+  assert.equal(fields[".sync-count"].textContent, "Step 2 of 3");
+  step("checking", "other.epix");
   assert.equal(panel.dataset.step, "connecting");
-  for (const name of ["verifying", "connecting", "verifying", "checking", "receiving"]) {
+  assertSignal(badge, "connecting");
+  for (const name of ["verifying", "connecting", "verifying"]) {
     step(name);
     assert.equal(panel.dataset.step, name);
+    assertSignal(badge, "connecting");
   }
-  assert.equal(bars[4].className, "active");
+  assert.equal(fields[".sync-count"].textContent, "Step 3 of 3");
+  assert.equal(bars[2].className, "active");
+  assert.equal(timers.length, 0);
+  const stale = poll();
+  step("checking");
+  assertSignal(badge, "connected");
+  stale({connected: false});
   assert.equal(panel.hidden, false);
+  assert.equal(panel.dataset.step, "complete");
+  assert.equal(fields.strong.textContent, "Connected");
+  assert.equal(fields[".sync-count"].textContent, "100%");
+  assert.ok(bars.every(bar => bar.className === "done"));
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  assert.ok(panel.hidden);
+  assertSignal(badge, "connected");
 });
 
-test("an offline, retrying or waiting page never signals a successful check", () => {
-  const {panel, info, wrapper, server, timers, bars} = fixture();
+test("an offline, retrying or waiting page never signals a verified peer", () => {
+  const {panel, info, server, timers, badge} = fixture();
+  info.peers = 12;
   server("Always", {offline: true});
   assert.equal(panel.dataset.step, "offline");
+  assertSignal(badge, "offline");
   server("Failed");
   assert.equal(panel.dataset.step, "retry");
+  assertSignal(badge, "offline");
   info.sync_status = "failed";
   server("Always");
   assert.equal(panel.dataset.step, "retry");
+  assertSignal(badge, "offline");
   assert.equal(timers.length, 0);
+});
+
+test("late pages use live status even when the previous update succeeded", () => {
+  const {panel, info, poll, server, timers, badge} = fixture();
   info.initial_sync = false;
   info.sync_status = "checked";
-  wrapper.renderSyncStatus();
-  assert.equal(panel.dataset.step, "complete");
-  assert.ok(bars.every(bar => bar.className === "done"));
-  timers.shift()();
+  info.peers = 12;
+  server("Always");
   assert.ok(panel.hidden);
-  info.sync_status = "updating";
+  assertSignal(badge, "offline");
+  poll()({connected: true});
+  assertSignal(badge, "connected");
+  assert.ok(panel.hidden);
+  for (const status of ["offline", "Failed", "Recovering"]) {
+    const previousRoute = poll();
+    if (status === "offline") server("Always", {offline: true});
+    else server(status);
+    assertSignal(badge, status === "Recovering" ? "connecting" : "offline");
+    server("Always");
+    previousRoute({connected: true});
+    assertSignal(badge, "offline");
+    poll()({connected: true});
+    assertSignal(badge, "connected");
+  }
+  assert.ok(panel.hidden);
+  assert.equal(timers.length, 0);
+});
+
+test("stale probes cannot hide the signal after a disconnect or newer probe", () => {
+  const {wrapper, panel, badge, server, poll, timers, step} = fixture();
+  server("Always");
+  step("checking");
+  timers.shift()();
+  const previousSocket = poll();
+  wrapper.ws.ws.readyState = 2;
+  assert.equal(poll(), undefined);
+  wrapper.ws.connected = false;
+  wrapper.onCloseWebsocket({});
+  assertSignal(badge, "offline");
+  assert.equal(poll(), undefined);
+  wrapper.ws.ws = {readyState: 1};
+  wrapper.ws.connected = true;
+  previousSocket({connected: true});
   wrapper.renderSyncStatus();
+  assertSignal(badge, "offline");
+  const stale = poll();
+  poll()({connected: false});
+  stale({connected: true});
+  assertSignal(badge, "offline");
+  assert.ok(panel.hidden);
+  poll()({connected: true});
+  assertSignal(badge, "connected");
   assert.ok(panel.hidden);
 });
 
-test("late and paused pages stay quiet, direct routes have no Tor step", () => {
-  const {info, panel, bars, server, wrapper, step} = fixture();
-  info.initial_sync = false;
-  server("Always");
-  assert.ok(panel.hidden);
-  info.initial_sync = true;
+test("a paused page stays quiet and dismissing a direct connection keeps its badge live", () => {
+  const {info, panel, bars, server, wrapper, step, badge} = fixture();
   info.settings.serving = false;
   server("Bootstrapping");
   assert.ok(panel.hidden);
@@ -96,15 +185,18 @@ test("late and paused pages stay quiet, direct routes have no Tor step", () => {
   server("Disabled");
   step("connecting");
   assert.ok(bars[0].hidden);
-  assert.equal(panel.querySelector(".sync-count").textContent, "Step 1 of 4");
+  assert.equal(panel.querySelector(".sync-count").textContent, "Step 1 of 2");
   wrapper.sync_dismissed = true;
   panel.hidden = true;
+  step("verifying");
+  assertSignal(badge, "connecting");
   step("checking");
   assert.ok(panel.hidden);
+  assertSignal(badge, "connected");
 });
 
 test("first visit uses the clone meter only while it is waiting for Tor", () => {
-  const {wrapper, panel, meter, meterFields, server, emit} = fixture();
+  const {wrapper, panel, badge, meter, meterFields, server, emit} = fixture();
   wrapper.loading = {screen_visible: true, tor_waiting: true};
   server("Bootstrapping");
   assert.ok(panel.hidden);
@@ -115,19 +207,67 @@ test("first visit uses the clone meter only while it is waiting for Tor", () => 
   server("Always");
   assert.ok(meter.hidden);
   assert.ok(panel.hidden);
+  assert.ok(badge.hidden);
 });
 
-test("per-file events keep the current step and cannot hide a saved Xite's progress", () => {
-  const {wrapper, info, panel, server, step} = fixture();
+test("file events preserve the current step and never extend the completion timer", () => {
+  const {wrapper, info, panel, fields, server, step, timers, badge} = fixture();
   server("Always");
-  step("checking");
+  step("verifying");
   wrapper.xite_info = {address: info.address, event: ["file_done", "content.json"]};
   wrapper.renderSyncStatus();
   assert.equal(panel.hidden, false);
-  assert.equal(panel.dataset.step, "checking");
+  assert.equal(panel.dataset.step, "verifying");
   step("receiving");
-  assert.equal(panel.dataset.step, "receiving");
+  assertSignal(badge, "connected");
+  assert.equal(panel.dataset.step, "complete");
+  assert.equal(fields[".sync-count"].textContent, "100%");
+  wrapper.xite_info = {...info, sync_status: "updating", progress: {done: 1, total: 50}, tasks: 49};
+  wrapper.renderSyncStatus();
+  assert.equal(fields[".sync-count"].textContent, "100%");
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  assert.ok(panel.hidden);
+  assertSignal(badge, "connected");
   wrapper.xite_info = {...info, initial_sync: false, sync_status: "checked"};
   wrapper.renderSyncStatus();
-  assert.equal(panel.dataset.step, "complete");
+  assert.ok(panel.hidden);
+  assertSignal(badge, "connected");
+  assert.equal(timers.length, 0);
+});
+
+test("a node with peers stays online on a dashboard with no confirmed hosts", () => {
+  const {panel, info, server, badge, poll} = fixture();
+  info.initial_sync = false;
+  info.connected_peers = 0;
+  info.peers = 101;
+  const stale = poll();
+  server("Always", {connected_peers: 2, network_status: {reachable: false}});
+  assertSignal(badge, "connected");
+  stale({connected: false});
+  assertSignal(badge, "connected");
+  assert.ok(panel.hidden);
+  server("Recovering", {connected_peers: 1});
+  assertSignal(badge, "connected");
+  server("Always", {connected_peers: 0, connections: 4});
+  assertSignal(badge, "offline");
+  assert.ok(panel.hidden);
+  server("Always", {connected_peers: 2});
+  assertSignal(badge, "connected");
+  server("Always", {offline: true, connected_peers: 2});
+  assertSignal(badge, "offline");
+});
+
+test("the first authenticated network peer finishes the dialog without a reply for this Xite", () => {
+  const {panel, fields, server, badge, timers, info} = fixture();
+  info.connected_peers = 0;
+  server("Always", {connected_peers: 0});
+  assertSignal(badge, "connecting");
+  server("Always", {connected_peers: 1});
+  assertSignal(badge, "connected");
+  assert.equal(fields[".sync-count"].textContent, "100%");
+  timers.shift()();
+  server("Always", {connected_peers: 0});
+  assertSignal(badge, "offline");
+  assert.ok(panel.hidden);
 });

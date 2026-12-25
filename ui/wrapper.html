@@ -46,7 +46,15 @@ else if (window.opener && window.opener.location.toString()) {
  <div class='fixbutton-text' style='font-size:150%'>&#x2190;</div>
  <div class='fixbutton-burger'>&#x2261;</div>
  -->
- <a class='fixbutton-bg' href="{homepage}/"></a>
+ <a class='fixbutton-bg' href="{homepage}/" aria-label="Home"></a>
+ <span class="fixbutton-signal" role="img" hidden>
+  <svg width="14" height="10" viewBox="0 0 14 10" fill="currentColor" aria-hidden="true">
+   <rect y="6" width="2.5" height="4" rx="1"/>
+   <rect x="3.8" y="4" width="2.5" height="6" rx="1"/>
+   <rect x="7.6" y="2" width="2.5" height="8" rx="1"/>
+   <rect x="11.4" width="2.5" height="10" rx="1"/>
+  </svg>
+ </span>
 </div>
 </div>
 
@@ -56,7 +64,7 @@ else if (window.opener && window.opener.location.toString()) {
   <strong role="status" aria-live="polite" aria-atomic="true"></strong>
   <span class="sync-count"></span>
  </div>
- <div class="sync-track" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+ <div class="sync-track" aria-hidden="true"><i></i><i></i><i></i></div>
  <div class="sync-detail"></div>
  <button type="button" aria-label="Dismiss connection status">&times;</button>
 </aside>

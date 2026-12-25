@@ -351,6 +351,36 @@ a {
 }
 
 
+/* The signal follows the draggable home icon. Leave the unread count and
+   the original circular tap target alone. */
+.fixbutton-signal {
+	position: absolute;
+	right: -7px;
+	bottom: -6px;
+	z-index: 1000;
+	pointer-events: none;
+	width: 24px;
+	height: 17px;
+	box-sizing: border-box;
+	border-radius: 99px;
+	box-shadow: 0 0 0 1.5px var(--epix-surface), 0 1px 4px #0003;
+	color: #fff;
+	background: #68707d;
+}
+.fixbutton-signal:not([hidden]) { display: grid; place-items: center; }
+.fixbutton-signal[data-state="connecting"] { background: #975a08; }
+.fixbutton-signal[data-state="connecting"] rect:nth-child(n+3),
+.fixbutton-signal[data-state="offline"] rect { opacity: .34; }
+.fixbutton-signal[data-state="offline"]::after {
+	content: "";
+	position: absolute;
+	width: 16px;
+	height: 2px;
+	border-radius: 2px;
+	background: currentColor;
+	transform: rotate(-32deg);
+}
+
 /* Progress bar: slim flat accent line */
 
 .progressbar {
@@ -1808,6 +1838,21 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 }
 .sync-track i.done { background: var(--epix-teal); }
 .sync-track i.active { background: var(--epix-accent); }
+#sync-status[data-step="complete"] .sync-count { font-weight: 700; }
+#sync-status[data-step="complete"] .sync-track i { background: #098554; }
+@media (prefers-reduced-motion: no-preference) {
+	#sync-status[data-step="complete"] {
+		transform-origin: right center;
+		animation: sync-collapse 180ms ease-in 820ms forwards;
+	}
+	.fixbutton-signal:not([hidden]) { animation: signal-appear 160ms ease-out; }
+	@keyframes sync-collapse {
+		to { opacity: 0; transform: translateX(12px) scale(.82); }
+	}
+	@keyframes signal-appear {
+		from { opacity: 0; transform: scale(.65); }
+	}
+}
 #sync-status[data-step="offline"] .active,
 #sync-status[data-step="retry"] .active { background: var(--epix-warning); }
 #sync-status button {
