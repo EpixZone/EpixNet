@@ -1774,6 +1774,21 @@ if (window.getComputedStyle(document.body).transform) {
       this.verifyEvent = bind(this.verifyEvent, this);
       this.log("Created!");
       this.loading = new Loading(this);
+      this.sync_panel = document.getElementById("sync-status");
+      if (this.sync_panel) {
+        if (window.ResizeObserver) {
+          new ResizeObserver(function (entries) {
+            var height = entries[0].target.offsetHeight;
+            if (height > 0) document.body.style.setProperty("--sync-height", height + "px");
+          }).observe(this.sync_panel);
+        }
+        this.sync_panel.querySelector("button").addEventListener("click", (function (_this) {
+          return function () {
+            _this.sync_dismissed = true;
+            _this.sync_panel.hidden = true;
+          };
+        })(this));
+      }
       this.notifications = new Notifications($(".notifications"));
       this.infopanel = new Infopanel($(".infopanel"));
       this.hybridSigning = new HybridSigning(this);
@@ -1905,6 +1920,19 @@ if (window.getComputedStyle(document.body).transform) {
         return this.displayConfirm(message.params[0], message.params[1], answer, void 0, function () {
           return answer(false);
         });
+      } else if (cmd === "setTorProgress") {
+        if (this.server_info && this.server_info.tor_status === "Bootstrapping") {
+          this.server_info.tor_bootstrap_percent = message.params;
+          this.renderSyncStatus();
+        }
+        return;
+      } else if (cmd === "setSyncStep") {
+        if (this.sync_info && message.params.address === (this.address || window.address) &&
+            this.sync_info.address === message.params.address && this.sync_info.initial_sync) {
+          this.sync_info.sync_step = message.params.step;
+          this.renderSyncStatus();
+        }
+        return;
       } else if (cmd === "setSiteInfo") {
         this.sendInner(message);
         if (message.params.address === (this.address || window.address)) {
@@ -4067,11 +4095,119 @@ if (window.getComputedStyle(document.body).transform) {
       })(this)), 2000);
     };
 
+    // A saved page can be usable long before a peer checks it. Only show
+    // this for the first check, never for each five-minute background pass.
+    Wrapper.prototype.renderSyncStatus = function () {
+      // Per-file events replace xite_info with a partial snapshot. Keep the
+      // last full sync state until another full snapshot or a step arrives.
+      if (this.xite_info && typeof this.xite_info.initial_sync === "boolean") {
+        this.sync_info = this.xite_info;
+      }
+      var panel = this.sync_panel, info = this.sync_info, server = this.server_info;
+      if (!panel || this.sync_dismissed || !server) return;
+      var tor = server.tor_status, percent = server.tor_bootstrap_percent;
+      var booting = tor === "Bootstrapping";
+      var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
+      if (this.loading.screen_visible) {
+        // A first visit already has a full-screen download indicator.
+        panel.hidden = true;
+        var meter = document.querySelector(".loading-tor");
+        if (meter) {
+          meter.hidden = !booting || !this.loading.tor_waiting;
+          if (!meter.hidden) {
+            meter.querySelector("span").textContent = measured ? percent + "%" : "";
+            var bar = meter.querySelector("progress");
+            if (measured) bar.value = percent;
+            else bar.removeAttribute("value");
+          }
+        }
+        return;
+      }
+      if (!info || info.address !== (this.address || window.address) || window.resolving_host ||
+          !info.settings || !info.settings.serving || info.update_phase === "deleting") {
+        panel.hidden = true;
+        return;
+      }
+      var step = info.sync_step;
+      var needsTor = booting || tor === "Failed" || tor === "Recovering";
+      var withTor = needsTor || tor === "Always";
+      var title, detail, index, count;
+      if (this.sync_complete) return;
+      if (!info.initial_sync) {
+        if (panel.hidden) return;
+        if (info.sync_status !== "checked") {
+          panel.hidden = true;
+          return;
+        }
+        step = "complete";
+        title = "Update check complete";
+        detail = info.update_applied ? "New content received." : "This Xite has been checked.";
+        index = 5;
+        this.sync_complete = true;
+        setTimeout(function () { panel.hidden = true; }, 1800);
+      } else if (server.offline) {
+        step = "offline";
+        title = "Offline mode";
+        detail = "Showing saved content. Updates are paused.";
+        index = 0;
+      } else if (needsTor && !step) {
+        step = booting ? "tor" : "retry";
+        title = booting ? "Connecting to Tor" : "Reconnecting to Tor";
+        detail = "Showing saved content until a peer responds.";
+        if (measured) count = "Tor " + percent + "%";
+        index = 0;
+      } else if (!step && info.sync_status === "failed") {
+        step = "retry";
+        title = "Waiting to retry";
+        detail = "Update check failed. Showing saved content.";
+        index = 1;
+      } else if (step === "receiving" || info.sync_status === "updating") {
+        step = "receiving";
+        title = "Checking Xite files";
+        detail = "Updates appear as files are verified.";
+        var progress = info.progress;
+        if (info.tasks > 0 && progress && progress.total > 0) {
+          detail = progress.done + " of " + progress.total + " files processed";
+        }
+        index = 4;
+      } else if (step === "checking") {
+        title = "Checking for updates";
+        detail = "Peer verified. Requesting Xite information.";
+        index = 3;
+      } else if (step === "verifying") {
+        title = "Verifying a peer";
+        detail = "Checking the peer’s identity before syncing.";
+        index = 2;
+      } else if (step === "connecting" || (withTor && info.sync_status === "waiting")) {
+        step = "connecting";
+        title = "Connecting to peers";
+        detail = withTor ? "Tor is connected. Waiting for a peer." : "Showing saved content while peers respond.";
+        index = 1;
+      } else {
+        panel.hidden = true;
+        return;
+      }
+      // Segments denote milestones, never a time or download estimate.
+      var first = withTor || index === 0 ? 0 : 1;
+      var heading = panel.querySelector("strong");
+      if (heading.textContent !== title) heading.textContent = title;
+      panel.querySelector(".sync-detail").textContent = detail;
+      panel.querySelector(".sync-count").textContent = count ||
+        (index === 5 || step === "retry" || step === "offline" ? "" : "Step " + (index + 1 - first) + " of " + (5 - first));
+      panel.querySelectorAll("i").forEach(function (bar, i) {
+        bar.hidden = i < first;
+        bar.className = i < index ? "done" : i === index ? "active" : "";
+      });
+      panel.dataset.step = step;
+      panel.hidden = false;
+    };
+
     Wrapper.prototype.setServerInfo = function (server_info) {
       if (!server_info || typeof server_info !== "object" || Array.isArray(server_info) || server_info.error) {
         return;
       }
       this.server_info = server_info;
+      if (this.sync_panel) this.renderSyncStatus();
       return this.updateTheme();
     };
 
@@ -4100,6 +4236,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      if (this.sync_panel) this.sync_panel.hidden = true;
       this.wrapperWsInited = false;
       this.clearIframeReload();
       this.iframe_recovery_pending = false;
@@ -4857,6 +4994,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       if (xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
       this.xite_info = xite_info;
+      if (this.sync_panel) this.renderSyncStatus();
       if (this.hybridSigning) this.hybridSigning.refresh();
       // Progress can arrive before the first siteInfo response. Permission
       // requests and identity storage must wait for actual settings.

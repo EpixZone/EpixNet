@@ -2881,7 +2881,9 @@ async fn bootstrap_tor_attempt(
     attempt_timeout_secs: u64,
 ) -> BootstrapAttempt {
     const HEARTBEAT_SECS: u64 = 15;
-    let boot = epix_tor::Tor::bootstrap(data_dir, opts);
+    let boot = epix_tor::Tor::bootstrap_with_progress(data_dir, opts, |percent| {
+        state.set_tor_bootstrap_percent(percent);
+    });
     tokio::pin!(boot);
     let mut elapsed = 0u64;
     let mut ticker = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));

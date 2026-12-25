@@ -39,6 +39,12 @@ let wrapperRequests = 0,
   fileRequests = 0,
   ready = false,
   nonce = 1;
+const serverInfo = {
+  tor_status: "Bootstrapping",
+  tor_bootstrap_percent: 0,
+  ip_external: false,
+  i2p_status: "Ready",
+};
 let info = {
   address,
   peers: 0,
@@ -51,9 +57,9 @@ let info = {
   started_task_num: 0,
   peers_serving: 0,
   clone_status: {
-    state: "discovering",
+    state: "waiting",
     attempt: 1,
-    reason: null,
+    reason: "tor_bootstrapping",
     next_retry_at: null,
   },
 };
@@ -62,11 +68,14 @@ function source(name) {
     path.join(repo, "ui", name === "wrapper.html" ? name : "media/" + name)
   );
 }
-function publish(delta) {
-  info = { ...info, ...delta };
+function push(cmd, params) {
   for (const ws of clients)
     if (ws.readyState === 1)
-      ws.send(JSON.stringify({ cmd: "setSiteInfo", params: info }));
+      ws.send(JSON.stringify({ cmd, params }));
+}
+function publish(delta) {
+  info = { ...info, ...delta };
+  push("setSiteInfo", info);
 }
 const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
@@ -178,12 +187,7 @@ wss.on("connection", (ws) => {
     if (msg.cmd === "siteInfo") result = info;
     if (msg.cmd === "announcerInfo")
       result = { address, stats: { tracker: { status: "announced" } } };
-    if (msg.cmd === "serverInfo")
-      result = {
-        tor_status: "Disabled",
-        ip_external: false,
-        i2p_status: "Ready",
-      };
+    if (msg.cmd === "serverInfo") result = serverInfo;
     if (msg.cmd === "notificationCount") result = { count: 0 };
     if (msg.cmd === "serverGetWrapperNonce") result = "review" + nonce++;
     if (msg.cmd === "ping") result = "pong";
@@ -203,13 +207,18 @@ wss.on("connection", (ws) => {
       viewport: { width: 1280, height: 900 },
     });
     page.on("pageerror", (e) => errors.push(e.message));
+    // A fast waiting document can announce itself before the wrapper script
+    // has arrived. Its one message must survive until the real page is ready.
+    await page.route("**/uimedia/all.js?*", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await route.continue();
+    });
     // Wait on the document's own ready state: the driver's load tracking can
     // miss the event while the waiting frame answers 503.
     await page.goto(`http://127.0.0.1:${server.address().port}/${address}/`, {
       waitUntil: "domcontentloaded",
     });
     await waitFor(page, () => document.readyState === "complete", null, { polling: 250 });
-    await page.waitForTimeout(400);
     async function shot(stage) {
       await page.screenshot({
         path: path.join(out, `${label}-${stage}.png`),
@@ -217,7 +226,26 @@ wss.on("connection", (ws) => {
       });
       return page.locator("body").innerText();
     }
-    const results = { label, initial: await shot("searching") };
+    const tor = page.locator(".loading-tor");
+    const progress = tor.getByRole("progressbar", { name: "Connecting to Tor" });
+    await progress.waitFor({ state: "visible" });
+    assert.equal(await progress.getAttribute("value"), null);
+    assert.equal(await page.locator("#sync-status").isVisible(), false);
+    serverInfo.tor_bootstrap_percent = 67;
+    push("setTorProgress", 67);
+    await waitFor(page, () => document.querySelector(".loading-tor progress")?.value === 67);
+    assert.equal(await tor.locator("span").innerText(), "67%");
+    const results = { label, bootstrap: await shot("bootstrapping") };
+    serverInfo.tor_status = "Always";
+    serverInfo.tor_bootstrap_percent = null;
+    push("setServerInfo", serverInfo);
+    await tor.waitFor({ state: "hidden" });
+    publish({
+      event: ["clone_status", "discovering"],
+      clone_status: { state: "discovering", attempt: 1, reason: null, next_retry_at: null },
+    });
+    await waitFor(page, () => document.querySelector(".loading-retry-status")?.dataset.state === "discovering");
+    results.initial = await shot("searching");
     const wrapperCountBeforeRetry = wrapperRequests;
     const documentBeforeRetry = await page.evaluate(() => {
       window.automaticRetryDocument = "same-wrapper";

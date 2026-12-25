@@ -50,6 +50,17 @@ else if (window.opener && window.opener.location.toString()) {
 </div>
 </div>
 
+<!-- Cached pages remain usable during the first network check. -->
+<aside id="sync-status" aria-label="Xite connection" hidden>
+ <div class="sync-heading">
+  <strong role="status" aria-live="polite" aria-atomic="true"></strong>
+  <span class="sync-count"></span>
+ </div>
+ <div class="sync-track" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+ <div class="sync-detail"></div>
+ <button type="button" aria-label="Dismiss connection status">&times;</button>
+</aside>
+
 <!-- Notifications -->
 <div class='notifications'>
  <div class='notification template'><span class='notification-icon'>!</span> <span class='body'>Test notification</span><a class="close" href="#Close">&times;</a><div style="clear: both"></div></div>
@@ -89,6 +100,10 @@ else if (window.opener && window.opener.location.toString()) {
    <li class="loading-step-2"><span></span>Download</li>
    <li class="loading-step-3"><span></span>Open</li>
   </ol>
+  <div class="loading-tor" hidden>
+   <label>Tor connection <span></span></label>
+   <progress aria-label="Connecting to Tor" max="100"></progress>
+  </div>
   <div class="loading-transfer" hidden>
    <div class="transfer-labels"><span class="transfer-count"></span><span class="transfer-peers"></span></div>
    <div class="transfer-track" role="progressbar" aria-label="Files downloaded" aria-valuemin="0"><div class="transfer-fill"></div></div>
@@ -118,14 +133,18 @@ resolving_host = "{resolving_host}"
 is_homepage = {is_homepage}
 ui_restrict = {ui_restrict}
 iframe_src = "{site_file_server}{file_url}{query_string}"
+function startInnerFrame() {
+	var frame = document.getElementById("inner-iframe")
+	frame.src = frame.src  // Workaround for Firefox back button bug
+	frame.src = iframe_src
+}
+show_loadingscreen = {show_loadingscreen}
 if (resolving_host) {
 	// Resolving mode: there is no address yet, so the iframe stays blank until
 	// the name resolves and the page reloads itself.
 	console.log("Resolving " + resolving_host + ", leaving the iframe blank")
-} else {
-	console.log("Changing url from " + document.getElementById("inner-iframe").src + " to " + iframe_src)
-	document.getElementById("inner-iframe").src = document.getElementById("inner-iframe").src  // Workaround for Firefox back button bug
-	document.getElementById("inner-iframe").src = iframe_src
+} else if (!show_loadingscreen) {
+	startInnerFrame()
 }
 address = "{address}"
 is_xid_xite = address === "{xid_xite_address}"
@@ -135,7 +154,6 @@ ajax_key = "{ajax_key}"
 postmessage_nonce_security = {postmessage_nonce_security}
 file_inner_path = "{file_inner_path}"
 permissions = {permissions}
-show_loadingscreen = {show_loadingscreen}
 server_url = '{server_url}'
 script_nonce = '{script_nonce}'
 
@@ -148,6 +166,11 @@ if (typeof WebSocket === "undefined") {
 <script src="/uimedia/evx-source.js?rev={rev}" data-compiler="{evx_compiler}" nonce="{script_nonce}"></script>
 <script src="/uimedia/evx-console.js?rev={rev}" nonce="{script_nonce}"></script>
 <script type="text/javascript" src="/uimedia/all.js?rev={rev}&lang={lang}" nonce="{script_nonce}"></script>
-<script nonce="{script_nonce}">setTimeout(window.wrapper.onWrapperLoad, 1)</script>
+<script nonce="{script_nonce}">
+// The temporary waiting page posts its state only once. On a first visit,
+// install the wrapper's message listener before starting that navigation.
+if (show_loadingscreen && !resolving_host) startInnerFrame()
+setTimeout(window.wrapper.onWrapperLoad, 1)
+</script>
 </body>
 </html>

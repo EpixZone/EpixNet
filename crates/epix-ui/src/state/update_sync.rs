@@ -7,6 +7,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct SyncProgress {
     last: Option<UpdateOutcome>,
+    pub(super) checked_once: bool,
     // A successful Epix announce proves that this exact endpoint answers,
     // even if the returned list of *other* peers was empty. Never gossip
     // or persist a tracker as a Xite peer merely because it answered.
@@ -226,6 +227,7 @@ impl AppState {
                 return;
             };
             x.sync.last = Some(outcome);
+            x.sync.checked_once |= outcome != UpdateOutcome::Failed;
             match standalone {
                 Some(id) => vec![id],
                 None => std::mem::take(&mut x.sync.running),
@@ -410,6 +412,15 @@ impl AppState {
     ) -> Option<UpdateOutcome> {
         if !self.xite_update_is_current(address, generation).await {
             return None;
+        }
+        // Aliases request files under the signed address on the wire.
+        if !epix_crypt::is_xite_address(address) {
+            let xites = self.xites.read().await;
+            if let Some(x) = xites.get(address).filter(|x| x.membership_generation == generation) {
+                if let Some(a) = self.xite_updates_in_flight.lock().unwrap().get_mut(address) {
+                    a.wire = Some(super::canonical_address(x.content.as_ref(), address));
+                }
+            }
         }
         let mut changed = false;
         if users_first {

@@ -4,6 +4,8 @@
 mod child_promotion;
 mod live_updates;
 mod update_sync;
+mod connection_progress;
+pub use connection_progress::UpdateRequest;
 mod live_catchup;
 pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
@@ -4602,6 +4604,7 @@ pub struct AppState {
     /// reader and the writer took them in opposite orders, and an overlapping
     /// read and write deadlocked every later reader, `serverInfo` included.
     tor_state: RwLock<(bool, String)>,
+    tor_bootstrap_percent: std::sync::atomic::AtomicU8,
     /// Our onion address and the local SOCKS port, once the runtime has them.
     tor_socks_port: RwLock<Option<u16>>,
     /// A Tor transport that routes clearnet peers through an exit, for the
@@ -4785,7 +4788,7 @@ pub struct AppState {
     /// phase as `update_phase`, so a dashboard that loads (or reloads)
     /// mid-pass renders the row's pill from the xite list instead of waiting
     /// for an event it already missed.
-    xite_updates_in_flight: std::sync::Mutex<HashMap<String, &'static str>>,
+    xite_updates_in_flight: std::sync::Mutex<HashMap<String, connection_progress::Activity>>,
     /// Xite addresses with an on-demand clone currently downloading files,
     /// bracketed by [`Self::begin_clone`] / [`Self::end_clone`]. The html
     /// serving gate reads this: while a clone runs, the page document waits
@@ -6391,6 +6394,7 @@ impl AppState {
             clearnet_listener: RwLock::new(None),
             port_reachability: RwLock::new((false, None)),
             tor_state: RwLock::new((false, "Disabled".to_string())),
+            tor_bootstrap_percent: std::sync::atomic::AtomicU8::new(0),
             tor_socks_port: RwLock::new(None),
             tor_exit_transport: RwLock::new(None),
             onion_address: RwLock::new(None),
@@ -11201,12 +11205,27 @@ impl AppState {
         self.port_reachability.read().await.clone()
     }
 
+    /// Arti's estimate is for bootstrap only. A ready route is a separate event.
+    pub fn set_tor_bootstrap_percent(&self, percent: u8) {
+        // The synchronous observer must never block a Tor state transition.
+        let Ok(tor) = self.tor_state.try_read() else { return };
+        let percent = percent.min(99);
+        if tor.1 == "Bootstrapping"
+            && self.tor_bootstrap_percent.swap(percent, Ordering::Relaxed) != percent
+        {
+            self.push_event("setTorProgress", json!(percent), Some("serverChanged"), None);
+        }
+    }
+
     /// Record the in-process Tor client's state, for `serverInfo`. `status` is
     /// the human string EpixNet shows (`OK`/`Always`/`Disabled`).
     pub async fn set_tor_status(&self, enabled: bool, status: &str) {
         let changed = {
             let mut cur = self.tor_state.write().await;
             let was = std::mem::replace(&mut *cur, (enabled, status.to_string()));
+            if was.1 != status {
+                self.tor_bootstrap_percent.store(0, Ordering::Relaxed);
+            }
             was.1 != status
         };
         // The dashboard shows the Tor state live (serverChanged).
@@ -20325,7 +20344,7 @@ impl AppState {
         self.xite_updates_in_flight
             .lock()
             .unwrap()
-            .insert(address.to_string(), UPDATE_PHASE_CHECKING);
+            .insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_CHECKING));
     }
 
     /// A peer answered with a NEWER content.json: the pass moves from checking
@@ -20337,7 +20356,7 @@ impl AppState {
         let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
         match in_flight.get_mut(address) {
             Some(phase) => {
-                *phase = UPDATE_PHASE_UPDATING;
+                phase.phase = UPDATE_PHASE_UPDATING;
                 true
             }
             None => false,
@@ -20353,7 +20372,7 @@ impl AppState {
     /// The phase of the update pass running for this xite, if any - what
     /// `xite_info` reports as `update_phase`.
     pub fn xite_update_phase(&self, address: &str) -> Option<&'static str> {
-        self.xite_updates_in_flight.lock().unwrap().get(address).copied()
+        self.xite_updates_in_flight.lock().unwrap().get(address).map(|a| a.phase)
     }
 
     /// Mark an on-demand clone as downloading a xite's files. Pair with
@@ -21110,6 +21129,8 @@ impl AppState {
             "fileserver_port": fileserver_port,
             "tor_enabled": tor_enabled,
             "tor_status": tor_status,
+            "tor_bootstrap_percent": (tor_status == "Bootstrapping")
+                .then(|| self.tor_bootstrap_percent.load(Ordering::Relaxed)),
             "tor_has_meek_bridges": false,
             "tor_use_bridges": tor_use_bridges,
             "network_status": self.network_status().await,
@@ -36301,7 +36322,7 @@ impl AppState {
         self.xite_updates_in_flight
             .lock()
             .unwrap()
-            .insert(address.to_string(), UPDATE_PHASE_DELETING);
+            .insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_DELETING));
         // Invalidate before asynchronous removal starts: deletion can finish
         // between watcher ticks, and a later re-add needs its own lookup.
         self.xite_domain_lookups.lock().unwrap().remove(address);
@@ -36574,8 +36595,9 @@ impl AppState {
         // masked the owed count for exactly the xites that most need to show
         // one.
         let optional_pass_running = self.optional_pass_in_flight(address);
-        let update_phase = self.xite_update_phase(address);
-        let (settings, display, content, known_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress, sync_status,
+        let (update_phase, sync_step) = self.xite_updates_in_flight.lock().unwrap()
+            .get(address).map(|a| (Some(a.phase), a.step())).unwrap_or_default();
+        let (settings, display, content, known_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress, sync_status, initial_sync,
         ) = {
             let xites = self.xites.read().await;
             let Some(entry) = xites.get(address) else {
@@ -36625,6 +36647,7 @@ impl AppState {
                 optional_left,
                 progress,
                 entry.sync.status(update_phase),
+                !entry.sync.checked_once,
             )
         };
 
@@ -36680,6 +36703,8 @@ impl AppState {
             // reach pages that were already open.
             "update_phase": update_phase,
             "sync_status": sync_status,
+            "initial_sync": initial_sync,
+            "sync_step": sync_step,
             "clone_status": self.clone_status(address),
             // How far the current phase has got, for the row's progress bar:
             // `{done, total}`, or null when the phase has nothing countable

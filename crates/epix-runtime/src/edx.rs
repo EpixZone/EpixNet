@@ -2698,6 +2698,9 @@ impl RuntimeEdxFetcher {
                 false => None,
             };
             let stream = transport.dial_lane(peer, lane).await.map_err(|e| e.to_string())?;
+            if matches!(peer, PeerAddr::Onion { .. }) {
+                self.state.update_stream_opened(peer);
+            }
             let (reg, stream) =
                 ConnHandle::new(Direction::Out, peer.clone()).attach(stream);
             // Every route verifies a fresh Hello before activation.
@@ -5908,7 +5911,9 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // (peer unreachable - score ConnectFail); a live peer that simply does
         // not serve this content answers with an error we map to Ok(None)
         // (score FileFail), so the caller tries another peer.
+        let progress = if inner_path == "content.json" { self.state.watch_update_request(address, &peer) } else { None };
         let (conn, _identity, reg, _activity) = self.link(&peer).await?;
+        if let Some(request) = &progress { request.authenticated(); }
         reg.note_cmd_sent("GetSigned", Some(address));
         let limit = signed_limit(self.state.uses_user_sync(address).await, inner_path);
         match tokio::time::timeout(
@@ -5917,7 +5922,10 @@ impl EdxFetcher for RuntimeEdxFetcher {
         )
         .await
         {
-            Ok(Ok(bytes)) => Ok(Some(bytes)),
+            Ok(Ok(bytes)) => {
+                if let Some(request) = &progress { request.received(); }
+                Ok(Some(bytes))
+            }
             // Alive but no content, or the request stalled: try another peer.
             Ok(Err(_)) | Err(_) => Ok(None),
         }
@@ -6352,7 +6360,9 @@ impl EdxFetcher for RuntimeEdxFetcher {
         }
         // Same split as fetch_signed: Err = unreachable (score ConnectFail),
         // Ok(None) = alive but served no list, so try another peer.
+        let progress = self.state.watch_update_request(address, &peer);
         let (conn, _identity, reg, _activity) = self.link(&peer).await?;
+        if let Some(request) = &progress { request.authenticated(); }
         reg.note_cmd_sent("ListSigned", Some(address));
         match tokio::time::timeout(
             EDX_FETCH_TIMEOUT,
@@ -6360,7 +6370,10 @@ impl EdxFetcher for RuntimeEdxFetcher {
         )
         .await
         {
-            Ok(Ok(entries)) => Ok(Some(entries)),
+            Ok(Ok(entries)) => {
+                if let Some(request) = &progress { request.received(); }
+                Ok(Some(entries))
+            }
             Ok(Err(_)) | Err(_) => Ok(None),
         }
     }
