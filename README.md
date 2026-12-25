@@ -9,7 +9,7 @@ EpixNet supports **Tor** and **I2P** in builds that include those features. Rout
 ## What you get
 
 - **Peer-hosted websites.** Sites (EpixNet calls them *xites*) use signed content and peer replication. A copy must remain available locally or from a reachable peer to load it. A valid signature does not establish that content is safe or lawful.
-- **Routing choices.** Supported builds include embedded Tor and I2P. The default Tor `enable` mode supports onion peers while allowing other peer connections to go directly. Browser traffic has separate routing controls. Check your platform's settings before relying on a route.
+- **Routing choices.** Desktop and mobile nodes default to **Always private (Tor/I2P)** with the embedded I2P router on. IP peers use Tor exits. While Tor starts or recovers, the node waits for a route and keeps direct peer connections, LAN discovery and mesh off. Change these defaults in **Config > Tor & I2P**. Explicit choices survive upgrades. Offline mode stops both routers. Browser and wallet traffic have separate controls.
 - **You help hold it up.** Your node shares the xites you have visited and helps other people find each other, like a tiny piece of the network living on your machine.
 - **A dashboard.** See the xites you keep, live network activity, and a world map of the people you are connected to.
 - **Network applications.** Discover a chat board, mail, and a newsfeed. Identity or wallet requirements depend on the application and the action you take.
@@ -239,7 +239,7 @@ Set these before you start EpixNet to change how it runs:
 | `EPIX_HEADLESS=1` | Serve the network but never open a browser (for servers). | off |
 | `EPIX_BROWSER=epix` or `system` | Choose the standalone node's browser when automatic opening is enabled. The `--browser` flag takes precedence. | saved choice, otherwise `epix` |
 | `EPIX_UI_ADDR` | The address the dashboard listens on. | `127.0.0.1:42222` |
-| `EPIX_TOR` | Node Tor mode: `enable`, `disable`, or `always`. `always` requires Tor for node peer traffic; browser and wallet routing have separate controls. | `enable` |
+| `EPIX_TOR` | Overrides the saved node setting. `always` requires a private route. `enable` and `disable` allow direct IP connections. | `always` |
 | `EPIX_DATA_DIR` | Where EpixNet keeps its data (xites, keys, settings). The `--data-dir` option does the same and wins. | see below |
 
 If dashboard port `42222` is already taken, EpixNet tries each next port in order until one is available. The selected dashboard port is saved in `ui_port` inside your data folder. For simultaneous standalone nodes, use `EPIX_HEADLESS=1` or `--browser system` and a separate `EPIX_DATA_DIR` per instance. The managed EpixNet Browser retains its single active profile policy.

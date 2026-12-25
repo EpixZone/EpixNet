@@ -90,7 +90,7 @@ async function run() {
     await page.evaluate(() => { document.body.className = "theme-dark"; });
     await snapshot(page, "dark");
     await page.evaluate(() => { document.body.className = "theme-light"; });
-    assert.equal(await field("tor").inputValue(), "enable");
+    assert.equal(await field("tor").inputValue(), "always");
     await page.keyboard.press("/");
     assert.ok(await search.evaluate(input => input === document.activeElement));
     await search.fill("port");

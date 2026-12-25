@@ -100,6 +100,8 @@ async fn runtime_resyncs_a_published_update() {
             // An ephemeral fileserver port so the runtime stands up the EDX
             // stack (store + fetcher); resync then fetches over it.
             fileserver_port: Some(0),
+            #[cfg(feature = "tor")]
+            tor_mode: epix_runtime::TorMode::Disable,
             offline: false,
             ..Default::default()
         },

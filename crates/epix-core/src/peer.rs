@@ -38,8 +38,7 @@ impl IpType {
 
 /// Whether ALL peer traffic rides an overlay (Tor-always mode): Ip peers are
 /// then dialed through exit circuits and need overlay-sized timeouts, not
-/// clearnet ones. Set once at node boot when the Tor mode resolves; false is
-/// the clearnet default.
+/// clearnet ones. The node sets this at boot before restoring any Xites.
 static ROUTE_ALL_VIA_OVERLAY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

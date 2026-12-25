@@ -167,3 +167,38 @@ async fn cold_start_probe_bootstraps_and_finds_a_xite_with_no_tracker() {
     let found = b.node.get_peers(key, &b.client).await;
     assert!(found.contains(&host), "cold-start lookup returned {found:?}");
 }
+
+#[tokio::test]
+async fn outbound_only_lookup_learns_hosts_without_registering_a_listener() {
+    let net = Arc::new(Net::default());
+    let seed = spawn_node(100, &net);
+    let key = xite_key("epix1rare");
+    let host = PeerAddr::parse("expyuzz4wqqyqhjn.onion:48333").unwrap();
+    seed.node.announce(key, host.clone(), &seed.client).await;
+    let reader = Node::new(NodeId::hash(b"phone"));
+    // Over an exit, the receiver sees an IP, but it is not a listener.
+    let sender = Arc::new(NetSender {
+        net: net.clone(),
+        from: PeerAddr::parse("203.0.113.123:54444").unwrap(),
+    });
+    let lookup = WireRpcClient::with_addresses(reader.id, vec![], sender.clone());
+    let (contact, shared) = lookup.probe(&seed.contact.addr, reader.id).await.unwrap();
+    assert!(shared.is_empty());
+    reader.add_contact(contact);
+    assert_eq!(reader.get_peers(key, &lookup).await, vec![host]);
+    assert_eq!(seed.node.routing_len(), 0);
+    assert_eq!(seed.node.stored_peers(), 1);
+
+    // When the service comes up the same ID can be learned on onion
+    // links, without exposing the onion to a different overlay.
+    let onion = PeerAddr::parse("abcdefghijklmnop.onion:26552").unwrap();
+    let served = WireRpcClient::with_addresses(reader.id, vec![onion.clone()], sender);
+    let i2p = PeerAddr::parse("example.b32.i2p:26552").unwrap();
+    let relay = PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap();
+    for addr in [&i2p, &relay] {
+        net.register(addr, Arc::new(DhtService::new(seed.node.clone())));
+    }
+    assert!(served.probe(&i2p, reader.id).await.unwrap().1.is_empty());
+    let (_, shared) = served.probe(&relay, reader.id).await.unwrap();
+    assert_eq!(shared, vec![Contact::new(reader.id, onion)]);
+}

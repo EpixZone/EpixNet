@@ -15,6 +15,9 @@ import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / "app/src/main/java/zone/epix/app/MainActivity.kt").read_text()
+host = (root / "app/src/main/java/zone/epix/app/EmbeddedNodeHost.kt").read_text()
+if re.findall(r'\btorMode\s*=\s*([^,]+),', host) != ['""']:
+    raise SystemExit("The Android node must use saved routing or the private default")
 
 
 def callback(name):

@@ -200,7 +200,7 @@ async fn run(args: Vec<std::ffi::OsString>) {
     let root = data_lease.root().to_path_buf();
 
     // EPIX_TOR is an explicit override; empty defers to the Config page's
-    // persisted choice (the node resolves it at boot, default enable).
+    // persisted choice (the node resolves it at boot, default always).
     let tor_mode = std::env::var("EPIX_TOR")
         .ok()
         .filter(|s| !s.is_empty())

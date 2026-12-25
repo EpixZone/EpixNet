@@ -22,13 +22,27 @@ pub trait KadSender: Send + Sync {
 /// Sends DHT RPCs over real peer links. This is what makes the DHT
 /// functional: as a lookup learns closer nodes it reaches them here.
 pub struct WireRpcClient {
-    me: Contact,
+    id: NodeId,
+    addresses: Vec<PeerAddr>,
     sender: Arc<dyn KadSender>,
 }
 
 impl WireRpcClient {
     pub fn new(me: Contact, sender: Arc<dyn KadSender>) -> Self {
-        Self { me, sender }
+        Self::with_addresses(me.id, vec![me.addr], sender)
+    }
+
+    /// An empty address list supports outbound queries without a listener.
+    pub fn with_addresses(
+        id: NodeId,
+        addresses: Vec<PeerAddr>,
+        sender: Arc<dyn KadSender>,
+    ) -> Self {
+        Self {
+            id,
+            addresses,
+            sender,
+        }
     }
 
     /// Bootstrap probe: send `FindNode(target)` to a peer we only know by
@@ -40,15 +54,21 @@ impl WireRpcClient {
         addr: &PeerAddr,
         target: NodeId,
     ) -> Result<(Contact, Vec<Contact>), String> {
-        let payload = self.encode(&Request::FindNode(target));
+        let payload = self.encode(addr, &Request::FindNode(target));
         let reply = self.sender.send(addr, payload).await?;
         Self::probe_reply(addr, &reply)
     }
 
-    /// Encode one RPC as the `Kad` payload (the caller's contact rides along,
-    /// so the receiver learns us).
-    fn encode(&self, req: &Request) -> Vec<u8> {
-        pc::encode_request(&self.me, req)
+    /// The caller contact follows the same network separation as Announce.
+    /// With no suitable listener, use the existing portless wire convention.
+    fn encode(&self, to: &PeerAddr, req: &Request) -> Vec<u8> {
+        let addr = self
+            .addresses
+            .iter()
+            .find(|addr| epix_core::self_addr_fits_link(addr, to))
+            .cloned()
+            .unwrap_or_else(|| PeerAddr::Ip(([0; 4], 0).into()));
+        pc::encode_request(&Contact::new(self.id, addr), req)
     }
 
     /// Decode a `send` reply. The responder id is dropped: `send` already
@@ -77,7 +97,7 @@ impl WireRpcClient {
 #[async_trait]
 impl RpcClient for WireRpcClient {
     async fn send(&self, to: &Contact, req: Request) -> Result<Response, String> {
-        let payload = self.encode(&req);
+        let payload = self.encode(&to.addr, &req);
         let reply = self.sender.send(&to.addr, payload).await?;
         Self::response(&reply)
     }

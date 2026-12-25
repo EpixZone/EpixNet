@@ -49,6 +49,13 @@ static TEST_ADVERT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(feature = "tor")]
 pub use epix_tor::TorMode;
 
+/// The private route before Arti is ready. Use this for any work scheduled
+/// before runtime startup as well as for standalone runtime callers.
+#[cfg(feature = "tor")]
+pub fn pending_tor_transport() -> Arc<dyn epix_transport::Transport> {
+    Arc::new(epix_tor::MixedTransport::new(None, TorMode::Always))
+}
+
 /// How often the loops run.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -225,23 +232,25 @@ impl NodeRuntime {
             self.shutdown.clone(),
             self.config.chart_interval,
         )));
-        self.state.configure_native_mesh(cfg!(feature = "mesh"), self.config.offline, {
+        #[cfg(feature = "tor")]
+        let tor_always = self.config.tor_mode == TorMode::Always;
+        #[cfg(not(feature = "tor"))]
+        let tor_always = false;
+        // A stored mesh preference must not open a TCP hub or listener in
+        // private mode, including through the live mobile radio controls.
+        self.state.configure_native_mesh(cfg!(feature = "mesh"), self.config.offline || tor_always, {
             #[cfg(feature = "mesh")] { self.config.mesh_enabled }
             #[cfg(not(feature = "mesh"))] { false }
         });
         if self.config.offline {
             return Ok(());
         }
-        // Tor-Always mode closes clearnet: every outbound dial must go through
-        // Tor. But the node installs a plain TCP transport at startup and
-        // tor_loop only swaps in the Tor-routed transport once Arti finishes
-        // bootstrapping (~10-40s). Each peer-dialing loop below waits for that
-        // (await_tor_routed) in Always mode, so none of them dials over clearnet
-        // during the bootstrap window and leaks the real IP. A no-op otherwise.
+        // The loops wait for the routed transport. Reject early manual and
+        // on-demand dials too, even if an embedder supplied a TCP transport.
         #[cfg(feature = "tor")]
-        let tor_always = self.config.tor_mode == epix_tor::TorMode::Always;
-        #[cfg(not(feature = "tor"))]
-        let tor_always = false;
+        if tor_always {
+            self.state.set_transport(pending_tor_transport()).await;
+        }
         // Bind before starting port consumers so every advertisement, onion
         // service and router mapping uses the same port, including port 0.
         #[cfg(feature = "inbound-seeding")]
@@ -333,11 +342,9 @@ impl NodeRuntime {
         // (works for rare xites and if the trackers go down). Also installs the
         // PeerFinder hook so on-demand clones can query the DHT.
         //
-        // In Tor-Always mode the DHT runs OVER Tor: it waits for the onion
-        // service, dials every contact through the Tor transport, and claims
-        // only its onion address - so it never leaves from (or claims) the real
-        // IP. Outside Always mode the DHT runs over clearnet as before. See
-        // dht_loop. (`tor_always` is computed above, shared with the peer loops.)
+        // In Always mode the DHT waits for routed outbound Tor. A phone
+        // without an inbound service can still find peers without advertising
+        // itself as a listener.
         self.handles.push(spawn_after_startup_hold(&self.shutdown, dht_loop(
             self.state.clone(),
             self.dht.clone(),
@@ -476,7 +483,7 @@ impl NodeRuntime {
         // quiet - answering a stranger's discovery request would disclose which
         // xites we serve.
         #[cfg(feature = "local-discovery")]
-        if self.config.local_discovery {
+        if self.config.local_discovery && !tor_always {
             self.handles.push(spawn_after_startup_hold(&self.shutdown, local::local_discovery_loop(
                 self.state.clone(),
                 tcp_port.unwrap_or(0),
@@ -532,25 +539,16 @@ where
     })
 }
 
-/// Re-announce every xite to the trackers (recording per-tracker stats).
-/// Announces once immediately (so peers populate right after startup without
-/// blocking the server bind), then every `period`.
-/// In Tor-Always mode, park until the Tor-routed transport is live before a
-/// peer-dialing loop does any outbound dial. `tor_status().0` flips true only
-/// AFTER tor_loop swaps in the Tor transport (set_transport precedes
-/// set_tor_status), so it is an exact "Tor routing is live" signal - waiting on
-/// it keeps a loop off the plain clearnet transport installed at startup, which
-/// would otherwise leak the real IP during the ~10-40s Tor bootstrap window.
-/// A no-op in every other mode. Returns false if shutdown fired while waiting
-/// (the caller should stop). It never falls through to clearnet: if Tor never
-/// comes up the caller simply never dials - the correct consequence of Always
-/// mode closing clearnet.
+/// Wait for the routed transport before probing peers in private mode.
+/// Charging failed attempts against saved peers during bootstrap would
+/// delay the first real check. Stop waiting if the runtime shuts down.
 async fn await_tor_routed(state: &AppState, tor_always: bool, shutdown: &Notify) -> bool {
     if !tor_always {
         return true;
     }
     loop {
-        if state.tor_status().await.0 {
+        let (ready, mode) = state.tor_status().await;
+        if ready && mode == "Always" {
             return true;
         }
         tokio::select! {
@@ -661,7 +659,54 @@ impl epix_ui::PeerFinder for DhtPeerFinder {
 /// this raw claim really is present in responses, so this filter stays load
 /// bearing.
 fn dialable_dht_peer(p: &PeerAddr) -> bool {
-    !matches!(p, PeerAddr::Ip(s) if s.ip().is_unspecified())
+    if !p.is_wellformed() || p.is_private() {
+        return false;
+    }
+    if let PeerAddr::Ip(s) = p {
+        let ip = s.ip().to_canonical();
+        return s.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast() || v4.octets()[0] == 0)
+            && !PeerAddr::Ip(std::net::SocketAddr::new(ip, s.port())).is_private();
+    }
+    true
+}
+
+/// Probe at most eight distinct public peers. Take one per Xite before
+/// filling spare slots, and sample a different window on the next pass.
+async fn dht_probe_targets(state: &AppState, addresses: &[String], pass: usize) -> Vec<PeerAddr> {
+    const SLOTS: usize = 8;
+    let nets = state.dialable_networks().await;
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    let mut backups = Vec::new();
+    for address in addresses {
+        let mut peers = state.connectable_peers(address, 2 * SLOTS).await;
+        peers.retain(|peer| nets.can_dial(peer) && dialable_dht_peer(peer));
+        if peers.is_empty() {
+            continue;
+        }
+        // Alternate halves and advance within them, even when many Xites
+        // share the budget and only one candidate per registry gets a slot.
+        let offset = if peers.len() > SLOTS {
+            pass / 2 + (pass % 2) * SLOTS
+        } else {
+            pass
+        } % peers.len();
+        peers.rotate_left(offset);
+        let mut peers = peers.into_iter();
+        if let Some(peer) = peers.find(|peer| seen.insert(peer.clone())) {
+            targets.push(peer);
+            if targets.len() == SLOTS {
+                return targets;
+            }
+            backups.extend(peers);
+        }
+    }
+    let spare = SLOTS - targets.len();
+    targets.extend(backups.into_iter().filter(|p| seen.insert(p.clone())).take(spare));
+    targets
 }
 
 /// The addresses this node claims to host xites at when announcing to the
@@ -756,87 +801,54 @@ async fn dht_loop(
 ) {
     let port = fileserver_port.unwrap_or(0);
 
-    // Wait for the transport the DHT's EDX links ride, and resolve the address
-    // we claim as our own contact.
-    let me_addr = if tor_always {
-        // Tor-Always: the DHT must ride Tor, and we claim only our onion. Wait
-        // for the onion service - its address appears strictly AFTER tor_loop
-        // installs the MixedTransport (set_transport precedes set_onion_address),
-        // so its presence is both the readiness gate and the self-claim source.
-        // With no fileserver port there is no onion virtual port to claim, so
-        // there is nothing to announce.
-        if port == 0 {
-            state.log("INFO", "DHT: idle in Tor-Always mode (no fileserver port)").await;
-            return;
+    // The outbound transport is installed before the inbound onion service.
+    // A portless client may never get a service. In either case require the
+    // real Tor route before installing even the on-demand lookup hook.
+    if !await_tor_routed(&state, tor_always, &shutdown).await {
+        return;
+    }
+    while state.transport().await.is_none() {
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
-        let onion = loop {
-            if let Some(o) = state.onion_address().await {
-                break o;
-            }
-            tokio::select! {
-                _ = shutdown.notified() => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
-        };
-        if state.transport().await.is_none() {
-            return;
-        }
-        let Ok(me_addr) = PeerAddr::parse(&format!("{onion}.onion:{port}")) else { return };
-        state.log("INFO", "DHT: running over Tor (Always mode)").await;
-        me_addr
-    } else {
-        // Wait for the transport (set by the node just before the runtime
-        // starts). A NAT'd node doesn't know its public IP; it claims 0.0.0.0
-        // and the serving side substitutes the connection's source IP (see
-        // DhtService). Without a TCP listener, port 0 makes this contact
-        // non-dialable while overlay self-claims keep their virtual port.
-        loop {
-            if state.transport().await.is_some() {
-                break;
-            }
-            tokio::select! {
-                _ = shutdown.notified() => return,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            }
-        }
-        let tcp_port = if tcp_listening { port } else { 0 };
-        PeerAddr::parse(&format!("0.0.0.0:{tcp_port}")).expect("addr")
+    }
+    let sender = Arc::new(edx::EdxKadSender::with_tor_mode(&state, tor_always));
+    let install = async || {
+        let claims = dht_self_claims(
+            port,
+            !tor_always && tcp_listening,
+            state.onion_address().await,
+            state.i2p_address().await,
+            state.rns_address().await,
+        );
+        let rpc = Arc::new(epix_dht_net::WireRpcClient::with_addresses(
+            dht.id, claims.clone(), sender.clone(),
+        ));
+        state
+            .set_peer_finder(Arc::new(DhtPeerFinder { dht: dht.clone(), rpc: rpc.clone() }))
+            .await;
+        (rpc, Arc::new(claims))
     };
 
-    let me = epix_dht::Contact::new(dht.id, me_addr);
-    // Kad RPCs ride EDX links the state's fetcher opens.
-    let rpc = Arc::new(epix_dht_net::WireRpcClient::new(
-        me,
-        Arc::new(edx::EdxKadSender::new(state.clone())),
-    ));
-
-    // Expose DHT lookups to the on-demand clone path.
-    state
-        .set_peer_finder(Arc::new(DhtPeerFinder { dht: dht.clone(), rpc: rpc.clone() }))
-        .await;
-
-    let round = || async {
-        // 1. Probe a handful of known peers: send FindNode(self) so they learn
-        //    our contact and we learn real contacts from their tables. The
-        //    probed peer itself is NOT inserted (we don't know its node id; only
-        //    contacts carried in responses have authentic ids). Probes run
-        //    CONCURRENTLY: over Tor a dial takes tens of seconds and dead peers
-        //    hit the full 45s bound, so a serial probe phase (up to 8 x 45s)
-        //    would blow the 120s per-pass budget and starve the announce phase
-        //    below - the actual point of the pass.
-        let addresses = state.xite_addresses().await;
-        let mut targets = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        'gather: for address in &addresses {
-            for peer in state.connectable_peers(address, 3).await {
-                if seen.insert(peer.clone()) {
-                    targets.push(peer);
-                    if targets.len() >= 8 {
-                        break 'gather;
-                    }
-                }
+    let round = async |pass: usize| {
+        let (rpc, _) = install().await;
+        let mut addresses = Vec::new();
+        for address in state.xite_addresses().await {
+            if state.is_serving(&address).await {
+                addresses.push(address);
             }
         }
+        // The pass budget may expire on slow networks. Vary which Xites
+        // supply the first probes and which are looked up first.
+        if !addresses.is_empty() {
+            addresses.sort_unstable();
+            let offset = pass.wrapping_mul(8) % addresses.len();
+            addresses.rotate_left(offset);
+        }
+        // Probe concurrently. The stamped FindNode reply gives us the
+        // responder's ID as well as contacts it learned from other swarms.
+        let targets = dht_probe_targets(&state, &addresses, pass).await;
         let probed = targets.len();
         let mut probe_set = tokio::task::JoinSet::new();
         for peer in targets {
@@ -857,20 +869,21 @@ async fn dht_loop(
                 }
             });
         }
-        while probe_set.join_next().await.is_some() {}
-        // 2. Announce every served xite and fold in any peers the DHT knows.
-        // Self-claims are rebuilt every round: the onion service, I2P session,
-        // and mesh come up minutes after start, and this is where they become
-        // discoverable (Phase 4 - a Tor/I2P-only publisher is invisible to
-        // clearnet-NAT'd nodes otherwise). Clearnet requires a TCP listener
-        // and is excluded in Tor-Always mode (see dht_self_claims).
-        let claims = Arc::new(dht_self_claims(
-            port,
-            !tor_always && tcp_listening,
-            state.onion_address().await,
-            state.i2p_address().await,
-            state.rns_address().await,
-        ));
+        // A single successful probe is enough to start lookup. Leave the
+        // remaining probes running so one dead onion cannot hold up every
+        // Xite for a full dial timeout.
+        while dht.routing_len() == 0 && probe_set.join_next().await.is_some() {}
+        // A listener may have come up during the probes. Refresh both the
+        // advertised addresses and the contact used by on-demand queries.
+        let (rpc, claims) = install().await;
+        let downloaded = state.local_xite_versions().await;
+        let lookup_only = Arc::new(Vec::new());
+        let query = |address: String| {
+            // A registration waiting for its initial download needs hosts
+            // but cannot yet offer the Xite to others.
+            let offer = if downloaded.contains_key(&address) { &claims } else { &lookup_only };
+            dht_announce_xite(state.clone(), dht.clone(), rpc.clone(), offer.clone(), address)
+        };
         // Announce + look up each xite concurrently, bounded. A lookup is
         // several sequential round trips; over Tor each is far slower than
         // clearnet, so a serial pass across ~dozens of xites would not fit the
@@ -881,26 +894,15 @@ async fn dht_loop(
         let mut set = tokio::task::JoinSet::new();
         let mut pending = addresses.iter().cloned();
         for address in pending.by_ref().take(XITE_CONCURRENCY) {
-            set.spawn(dht_announce_xite(
-                state.clone(),
-                dht.clone(),
-                rpc.clone(),
-                claims.clone(),
-                address,
-            ));
+            set.spawn(query(address));
         }
         while let Some(res) = set.join_next().await {
             found_total += res.unwrap_or(0);
             if let Some(address) = pending.next() {
-                set.spawn(dht_announce_xite(
-                    state.clone(),
-                    dht.clone(),
-                    rpc.clone(),
-                    claims.clone(),
-                    address,
-                ));
+                set.spawn(query(address));
             }
         }
+        while probe_set.join_next().await.is_some() {}
         let routing = dht.routing_len();
         if probed > 0 || routing > 0 || found_total > 0 {
             state
@@ -915,20 +917,32 @@ async fn dht_loop(
         }
     };
 
-    // First round shortly after start (peers arrive from the first announce),
-    // then on the announce cadence.
-    tokio::select! {
-        _ = shutdown.notified() => return,
-        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+    // Use restored peers as soon as Tor routes. If no probe succeeded,
+    // retry once after the startup announce has had time to populate peers.
+    // Keep the usual delayed first pass outside Always mode.
+    let startup = period.min(Duration::from_secs(30));
+    let awaiting_onion = tor_always && port != 0 && state.onion_address().await.is_none();
+    if !tor_always {
+        install().await;
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(startup) => {}
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(120), round()).await;
-    let mut tick = interval(period);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    tick.tick().await;
+    let mut pass = 0usize;
     loop {
         tokio::select! {
-            _ = shutdown.notified() => break,
-            _ = tick.tick() => { let _ = tokio::time::timeout(Duration::from_secs(120), round()).await; },
+            _ = shutdown.notified() => return,
+            _ = tokio::time::timeout(Duration::from_secs(120), round(pass)) => {}
+        }
+        let retry = tor_always && pass == 0 && (dht.routing_len() == 0 || awaiting_onion);
+        pass = pass.wrapping_add(1);
+        tokio::select! {
+            _ = shutdown.notified() => return,
+            _ = tokio::time::sleep(if retry { startup } else { period }) => {}
+        }
+        if !await_tor_routed(&state, tor_always, &shutdown).await {
+            return;
         }
     }
 }
@@ -1962,6 +1976,102 @@ mod update_tests {
         shutdown.notify_waiters();
         tokio::time::timeout(Duration::from_secs(2), &mut coordinator).await.unwrap().unwrap();
         assert_eq!(state.xite_update_phase(&address), None);
+    }
+
+    #[cfg(feature = "tor")]
+    #[tokio::test(start_paused = true)]
+    async fn private_runtime_replaces_plain_transport_before_any_bootstrap_dial() {
+        let _advert = crate::TEST_ADVERT.lock().await;
+        // No data directory, so the runtime cannot start a live Tor router.
+        let state = AppState::new("private-start");
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let peer = PeerAddr::Ip(tcp.local_addr().unwrap());
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let mut runtime = NodeRuntime::new(state.clone(), vec![]);
+        assert_eq!(runtime.config.tor_mode, TorMode::Always);
+        runtime.start().await.unwrap();
+        let guarded = state.transport().await.unwrap();
+        assert!(guarded.dial(&peer).await.is_err());
+        assert!(guarded.dial_lane(&peer, 1).await.is_err());
+        assert_eq!(tcp.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        tokio::task::yield_now().await;
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dht_bootstrap_samples_beyond_the_first_eight_peers() {
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("dht-rotation");
+        state.set_transport(Arc::new(CountingTransport::default())).await;
+        state.set_tor_status(true, "Always").await;
+        let peers: Vec<_> = (1..=16)
+            .map(|n| PeerAddr::parse(&format!("203.0.113.{n}:26552")).unwrap())
+            .collect();
+        let address = registered_update_target(&state, data.path(), peers[0].clone()).await;
+        state.add_peers(&address, peers.clone()).await;
+        let sites = [address];
+        let first = dht_probe_targets(&state, &sites, 0).await;
+        let second = dht_probe_targets(&state, &sites, 1).await;
+        assert_eq!(first.len(), 8);
+        assert_eq!(second.len(), 8);
+        assert!(peers.iter().all(|p| first.contains(p) != second.contains(p)));
+    }
+
+    #[test]
+    fn dht_rejects_private_and_portless_referrals() {
+        for addr in [
+            "10.1.2.3:26552", "127.0.0.1:26552", "[::ffff:127.0.0.1]:26552",
+            "0.0.0.0:26552", "203.0.113.9:0", "[::]:26552",
+        ] {
+            assert!(!dialable_dht_peer(&PeerAddr::parse(addr).unwrap()), "{addr}");
+        }
+        assert!(dialable_dht_peer(&PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dht_waits_for_routed_tor_but_does_not_need_an_inbound_onion() {
+        for port in [None, Some(26552)] {
+            let data = tempfile::tempdir().unwrap();
+            let state = AppState::new("dht-reader");
+            let plain = Arc::new(CountingTransport::default());
+            let routed = Arc::new(CountingTransport::default());
+            state.set_transport(plain.clone()).await;
+            state.set_tor_status(false, "Bootstrapping").await;
+            let peer = PeerAddr::parse("203.0.113.9:26552").unwrap();
+            let address = registered_update_target(&state, data.path(), peer).await;
+            assert!(edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+            state.update_content(&address, Some(serde_json::json!({"address": address}))).await;
+            state.mark_downloaded(&address).await;
+            assert!(state.local_xite_versions().await.contains_key(&address));
+            let shutdown = Arc::new(Notify::new());
+            let dht = Arc::new(epix_dht::Node::new(epix_dht::NodeId::hash(b"phone")));
+            let task = tokio::spawn(dht_loop(
+                state.clone(), dht.clone(), port, false, true, shutdown.clone(),
+                Duration::from_secs(3600),
+            ));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(!task.is_finished());
+            assert_eq!(plain.calls.load(Ordering::SeqCst), 0);
+            state.set_transport(routed.clone()).await;
+            state.set_tor_status(true, "Always").await;
+            tokio::time::timeout(Duration::from_secs(3), routed.dialed.notified())
+                .await.expect("routed Tor must allow DHT probes before onion publication");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(dht.stored_peers(), 0, "no listener to advertise");
+            // A previously installed on-demand finder must stay quiet during
+            // recovery, even if an embedder has swapped the transport.
+            state.set_tor_status(false, "Recovering").await;
+            state.set_transport(plain.clone()).await;
+            dht.add_contact(epix_dht::Contact::new(
+                epix_dht::NodeId::hash(b"other"),
+                PeerAddr::parse("198.51.100.2:26552").unwrap(),
+            ));
+            assert!(state.find_peers_dht(&address).await.is_empty());
+            assert_eq!(plain.calls.load(Ordering::SeqCst), 0);
+            shutdown.notify_one();
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

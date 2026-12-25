@@ -64,6 +64,13 @@ impl Contact {
     pub fn new(id: NodeId, addr: PeerAddr) -> Self {
         Self { id, addr }
     }
+
+    /// A caller without a listener can still issue queries. Its zero port
+    /// remains non-routable even after the receiver fills in the source IP.
+    pub fn has_route(&self) -> bool {
+        !self.addr.is_session()
+            && !matches!(&self.addr, PeerAddr::Ip(s) if s.port() == 0 || s.ip().is_unspecified())
+    }
 }
 
 #[cfg(test)]

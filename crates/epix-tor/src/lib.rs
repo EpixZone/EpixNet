@@ -53,20 +53,20 @@ pub enum TorMode {
     /// Tor off: `.onion` peers are unreachable.
     Disable,
     /// Dial `.onion` peers via Tor, everything else direct. Host an onion
-    /// service so Tor-only peers can reach us. The default.
-    #[default]
+    /// service so Tor-only peers can reach us.
     Enable,
     /// Route ALL peer traffic through Tor (EpixNet `--tor always`).
+    #[default]
     Always,
 }
 
 impl TorMode {
     /// Parse the EpixNet config value (`disable` / `enable` / `always`).
     pub fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "disable" | "disabled" | "false" | "off" => TorMode::Disable,
-            "always" => TorMode::Always,
-            _ => TorMode::Enable,
+            "enable" | "enabled" | "true" | "on" => TorMode::Enable,
+            _ => TorMode::Always,
         }
     }
 }
@@ -846,7 +846,10 @@ mod tests {
         assert_eq!(TorMode::parse("off"), TorMode::Disable);
         assert_eq!(TorMode::parse("enable"), TorMode::Enable);
         assert_eq!(TorMode::parse("Always"), TorMode::Always);
-        assert_eq!(TorMode::parse(""), TorMode::Enable);
+        assert_eq!(TorMode::parse(" ENABLED "), TorMode::Enable);
+        assert_eq!(TorMode::default(), TorMode::Always);
+        assert_eq!(TorMode::parse(""), TorMode::Always);
+        assert_eq!(TorMode::parse("invalid"), TorMode::Always);
     }
 
     /// Build an `openssh-key-v1` envelope holding an expanded ed25519 key the

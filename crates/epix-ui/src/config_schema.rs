@@ -55,7 +55,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         // from the real IP, which the trackers also see. Say so in the option
         // itself: by the time someone reads a tooltip they have already chosen.
         "Tor routing",
-        "enable",
+        "always",
         "select:Disable=disable|Enable (IP visible on clearnet)=enable|\
          Always private (Tor/I2P)=always",
     ),
@@ -67,7 +67,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "Tor & I2P",
         "i2p",
         "I2P router",
-        "disable",
+        if cfg!(feature = "i2p-autostart") { "embedded" } else { "disable" },
         "select:Disable=disable|Embedded router=embedded|External router=external",
     ),
     ("Tor & I2P", "i2p_sam_port", "External SAM port", "7656", "text"),

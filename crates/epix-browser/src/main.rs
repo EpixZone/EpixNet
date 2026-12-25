@@ -424,7 +424,7 @@ async fn boot(
     // Boot the node and serve the plain UI on loopback.
     println!("· starting the Epix node …");
     // Tor mode: EPIX_TOR is an explicit override; empty defers to the Config
-    // page's persisted choice (the node resolves it at boot, default enable).
+    // page's persisted choice (the node resolves it at boot, default always).
     let tor_mode = std::env::var("EPIX_TOR").ok().filter(|s| !s.is_empty()).unwrap_or_default();
     let opts = epix_node::NodeOptions {
         data_root: data_root.clone(),
@@ -483,22 +483,25 @@ async fn boot(
         .ok_or_else(|| "The local node did not reserve its Tor proxy.".to_string())?;
     let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
     // The effective Tor mode the node booted with: the EPIX_TOR override when
-    // set, else the Config page's persisted choice (default enable). Must match
+    // set, else the Config page's persisted choice (default always). Must match
     // the node's resolution so disabling Tor keeps explicit direct browsing.
-    let tor_mode = if tor_mode.is_empty() {
+    let tor_mode = if tor_mode.trim().is_empty() {
         running
             .state
             .config_get("tor")
             .await
             .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "enable".to_string())
+            .unwrap_or_else(|| "always".to_string())
     } else {
         tor_mode
     };
     // Route clearnet through Tor by default (opt-out), but only when Tor is on -
     // The owned SOCKS listener refuses traffic when Tor is off. An explicit
     // saved setting overrides the clearnet preference default.
-    let tor_on = tor_mode != "disable";
+    let tor_on = !matches!(
+        tor_mode.trim().to_ascii_lowercase().as_str(),
+        "disable" | "disabled" | "off" | "false"
+    );
     let tor_clearnet = tor_on && tor_clearnet_setting(&data_root).unwrap_or(true);
     if tor_clearnet {
         println!("· routing clearnet through Tor (clearnet is slower, and needs ~40s until Tor is up)");

@@ -256,7 +256,7 @@ fn description(key: &str) -> &'static str {
         "offline" => "Stop network connections, including local discovery and mesh.",
         "fileserver_port" => "Use 0 to turn off seeding.",
         "ip_external" => "Leave blank for automatic port checks and UPnP. A manual address assumes an open port without testing it. EpixNet manages Tor and I2P addresses automatically.",
-        "tor" => "Enable reveals your IP to clearnet peers and trackers. Always private routes node traffic over Tor and I2P only.",
+        "tor" => "Always private uses Tor and I2P for peer connections and stops LAN discovery and mesh. Enable allows direct connections that reveal your IP to peers and trackers.",
         "tor_use_bridges" => "Snowflake also starts automatically if Tor is blocked.",
         "i2p" => "Reach and host peers over I2P. The embedded router starts in the background.",
         "i2p_sam_port" => "Used only with an external I2P router.",

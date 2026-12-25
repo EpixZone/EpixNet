@@ -10532,7 +10532,7 @@ impl AppState {
         let nets = self.dialable_networks().await;
         let (tor_on, tor_status) = self.tor_status().await;
         let listener = *self.clearnet_listener.read().await;
-        let direct = !(tor_on && tor_status == "Always");
+        let direct = !epix_core::route_all_via_overlay() && !(tor_on && tor_status == "Always");
         epix_xite::SelfAdvert {
             port: self.fileserver_port().await,
             advertise_ipv4: direct && listener.is_some_and(|a| a.is_ipv4()),
@@ -15685,7 +15685,10 @@ impl AppState {
         let has_i2p = self.i2p_transport.read().await.is_some();
         let i2p = i2p_ready && has_i2p;
         let rns = self.rns_transport.read().await.is_some();
-        let clearnet = self.base_transport.read().await.is_some() || !(has_i2p || rns);
+        // An IP peer can use a Tor exit in private mode, but has no usable
+        // route before bootstrap or while Arti is recovering.
+        let ip_ready = !epix_core::route_all_via_overlay() || (tor_enabled && tor_status == "Always");
+        let clearnet = ip_ready && (self.base_transport.read().await.is_some() || !(has_i2p || rns));
         DialableNets { clearnet, onion, i2p, rns,
         }
     }
@@ -21083,7 +21086,12 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|x| !x.is_empty());
-        let ip_external = if let Some(ip) = configured_ip {
+        let (tor_enabled, tor_status) = self.tor_status().await;
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let port_opened = port_opened && !private;
+        let ip_external = if private {
+            json!(false)
+        } else if let Some(ip) = configured_ip {
             json!(ip)
         } else if let (true, Some(ip)) = (port_opened, detected_ip) {
             json!(ip)
@@ -21091,7 +21099,6 @@ impl AppState {
             json!(false)
         };
         let fileserver_port = self.fileserver_port().await;
-        let (tor_enabled, tor_status) = self.tor_status().await;
         // Whether the BitTorrent swarm (mainline DHT peer discovery + peer wire)
         // can run. It needs UDP, which Tor can't carry, so it is off in
         // Tor-always mode. A xite uses this to explain to the reader that a
@@ -21101,11 +21108,9 @@ impl AppState {
         let bt_swarm = epix_bt::http::swarm_allowed();
         #[cfg(not(feature = "bittorrent"))]
         let bt_swarm = false;
-        // The dashboard reads `fileserver_ip == "127.0.0.1"` as "route all via
-        // Tor" (the fileserver is loopback-only). Only report that in Tor-always
-        // mode; otherwise "*" (all interfaces), matching EpixNet's default - so
-        // the dashboard doesn't wrongly warn "your browser is not safe".
-        let fileserver_ip = if tor_status == "Always" { "127.0.0.1" } else { "*" };
+        // The dashboard uses the loopback bind to flag browser routing that
+        // differs from the node's private route, including during recovery.
+        let fileserver_ip = if private { "127.0.0.1" } else { "*" };
         let rev = self.rev().await;
         let ui_port = self.ui_port().await;
         let (epix_browser, browser_tor_clearnet) = self.browser_settings().await;
@@ -21212,12 +21217,13 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|x| !x.is_empty());
-        // Seeding disabled (port 0) means no clearnet inbound at all.
-        let clearnet_enabled = fileserver_port != 0;
-        let clearnet_reachable = clearnet_enabled && port_opened;
-        let clearnet_ip = configured_ip.or(detected_ip);
-
+        // A private listener is loopback only, even while Tor is starting.
         let (tor_up, tor_status) = self.tor_status().await;
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let clearnet_enabled = fileserver_port != 0 && !private;
+        let clearnet_reachable = clearnet_enabled && port_opened;
+        let clearnet_ip = if private { None } else { configured_ip.or(detected_ip) };
+
         let onion = self.onion_address().await;
         let tor_ok = matches!(tor_status.as_str(), "OK" | "Always");
         // `enabled` means configured on, not connected: while Arti bootstraps
@@ -21254,7 +21260,7 @@ impl AppState {
                 "enabled": tor_enabled,
                 "reachable": tor_reachable,
                 "status": tor_status,
-                "always": tor_ok && tor_status == "Always",
+                "always": private,
                 "address": onion.map(|o| format!("{o}.onion")),
             },
             "i2p": {

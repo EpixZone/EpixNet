@@ -40,7 +40,8 @@ pub struct NodeConfig {
     /// UI bind. Loopback on desktop; the shells request `127.0.0.1:42222`
     /// and point their web view at it.
     pub ui_addr: String,
-    /// Tor mode: `disable` / `enable` / `always`.
+    /// Leave empty for the saved mode or the private default. An explicit
+    /// `disable`, `enable` or `always` overrides the saved choice.
     pub tor_mode: String,
     /// App version string reported in `serverInfo`.
     pub version: String,

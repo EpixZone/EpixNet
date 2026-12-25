@@ -61,11 +61,9 @@ tor = ["dep:epix-tor"]
 # tor; forwards to epix-tor's bridges feature (which links IPtProxy).
 bridges = ["tor", "epix-tor/bridges", "dep:reqwest", "dep:epix-tls"]
 # I2P support (External router mode): dial + host .b32.i2p peers via a running
-# router's SAM bridge. Light - no embedded router, no reseeder. Mobile uses
-# this.
+# router's SAM bridge. This feature alone omits the embedded router.
 i2p = ["dep:epix-i2p"]
-# Adds the embedded pure-Rust I2P router (emissary) for the no-sidecar default.
-# Pulls a reseeder (reqwest/openssl), so it's desktop-only for now. Off mobile.
+# Add the embedded router used by default on desktop and mobile.
 i2p-embedded = ["i2p", "epix-i2p/embedded"]
 # Reticulum mesh: dial, serve and relay over TCP or bounded native radio
 # streams. Android supplies BLE and Wi-Fi Aware sockets.

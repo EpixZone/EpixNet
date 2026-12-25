@@ -50,11 +50,17 @@ impl Transport for OfflineTransport {
     }
 }
 
-fn transport_for_network_policy(offline: bool, online: Arc<dyn Transport>) -> Arc<dyn Transport> {
-    if offline {
-        Arc::new(OfflineTransport)
-    } else {
-        online
+fn transport_for_network_policy(
+    policy: StartupNetworkPolicy,
+    direct: Arc<dyn Transport>,
+) -> Arc<dyn Transport> {
+    match policy {
+        StartupNetworkPolicy::Offline => Arc::new(OfflineTransport),
+        #[cfg(feature = "tor")]
+        StartupNetworkPolicy::TorAlways => epix_runtime::pending_tor_transport(),
+        #[cfg(not(feature = "tor"))]
+        StartupNetworkPolicy::TorAlways => Arc::new(OfflineTransport),
+        StartupNetworkPolicy::TorDisabled | StartupNetworkPolicy::TorEnabled => direct,
     }
 }
 /// Wall-clock trace of a clone's phase boundaries, on when `EPIX_TRACE_CLONE`
@@ -100,7 +106,7 @@ pub struct NodeOptions {
     pub ui_addr: String,
     /// Tor routing mode: `disable` / `enable` / `always`. Empty means "no
     /// explicit choice": boot uses the Config page's persisted `tor` value,
-    /// defaulting to `enable`.
+    /// defaulting to `always` (private routing).
     pub tor_mode: String,
     /// Open the served xite in the OS browser once serving (desktop only;
     /// shells that own their own webview pass `false`).
@@ -661,6 +667,10 @@ pub async fn boot_with_data_lease(
     // and a name whose copy is on disk serves at once, verified later.
     let (launch, startup_network_policy) =
         prepare_startup_launch_with(&opts, arm_startup_network_policy)?;
+    #[cfg(not(feature = "tor"))]
+    if startup_network_policy == StartupNetworkPolicy::TorAlways {
+        return Err("Private routing requires a build with Tor support".into());
+    }
 
     serve(opts, lease, launch, xid_finality, startup_network_policy, &report).await
 }
@@ -865,7 +875,8 @@ fn legacy_ui_addr(conf: &std::collections::BTreeMap<String, String>) -> Option<S
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartupNetworkPolicy {
-    Direct,
+    TorDisabled,
+    TorEnabled,
     TorAlways,
     Offline,
 }
@@ -873,6 +884,15 @@ enum StartupNetworkPolicy {
 impl StartupNetworkPolicy {
     fn defers_chain_resolution(self) -> bool {
         matches!(self, Self::TorAlways | Self::Offline)
+    }
+
+    #[cfg(feature = "tor")]
+    fn tor_mode(self) -> epix_runtime::TorMode {
+        match self {
+            Self::Offline | Self::TorDisabled => epix_runtime::TorMode::Disable,
+            Self::TorEnabled => epix_runtime::TorMode::Enable,
+            Self::TorAlways => epix_runtime::TorMode::Always,
+        }
     }
 }
 
@@ -941,21 +961,23 @@ fn startup_network_policy(
     } else {
         Ok(explicit_tor
             .or(configured_tor)
-            .unwrap_or(StartupNetworkPolicy::Direct))
+            .unwrap_or(StartupNetworkPolicy::TorAlways))
     }
 }
 
 fn parse_startup_tor_policy(value: &str, source: &str) -> Result<StartupNetworkPolicy, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "always" => Ok(StartupNetworkPolicy::TorAlways),
-        "disable" | "disabled" | "false" | "off" | "enable" | "enabled" | "true" | "on" => {
-            Ok(StartupNetworkPolicy::Direct)
-        }
+        "disable" | "disabled" | "false" | "off" => Ok(StartupNetworkPolicy::TorDisabled),
+        "enable" | "enabled" | "true" | "on" => Ok(StartupNetworkPolicy::TorEnabled),
         _ => Err(format!("invalid Tor mode `{value}` in {source}")),
     }
 }
 
 fn arm_startup_network_policy(policy: StartupNetworkPolicy) {
+    // Tracker and dial paths can run before the Tor worker starts. Gate
+    // direct routes for the entire launch, including bootstrap and recovery.
+    epix_core::set_route_all_via_overlay(policy == StartupNetworkPolicy::TorAlways);
     epix_chain::set_chain_route(None, policy.defers_chain_resolution());
     #[cfg(feature = "bittorrent")]
     {
@@ -3790,8 +3812,7 @@ impl OnDemand {
     }
 
     /// Block (bounded) until the in-process Tor transport is installed, so a
-    /// cold-start clone of an onion-seeded xite dials through Tor instead of
-    /// the plain TCP transport the node holds until Arti finishes bootstrapping.
+    /// cold-start clone of an onion-seeded xite waits for an onion route.
     ///
     /// Fresh installs hit this hard, Windows worst of all: opening the
     /// dashboard right after setup fired the clone while Tor was still
@@ -4917,6 +4938,23 @@ fn light_client_clock_skew_hint(error: &str) -> Option<String> {
     ))
 }
 
+/// Only an absent setting opts into the first-run default. Offline launches
+/// leave the saved preference untouched, even on a new installation.
+#[cfg(feature = "i2p")]
+async fn i2p_boot_mode(state: &AppState) -> String {
+    if state.offline_by_policy() {
+        return "disable".into();
+    }
+    match state.config_get("i2p").await {
+        Some(serde_json::Value::String(mode)) => mode,
+        None if cfg!(feature = "i2p-autostart") => {
+            state.config_set("i2p", serde_json::json!("embedded")).await;
+            "embedded".into()
+        }
+        _ => "disable".into(),
+    }
+}
+
 /// Wire up the [`AppState`], plugins, background runtime, and UI server for a
 /// launch target. Returns the server future + handle.
 async fn serve(
@@ -5135,8 +5173,12 @@ async fn serve(
     state.spawn_db_warmup();
 
     let offline = startup_network_policy == StartupNetworkPolicy::Offline;
-    let transport = transport_for_network_policy(offline, Arc::new(TcpTransport));
-    state.set_transport(transport.clone()).await;
+    // Use the same validated decision for the first dial and the runtime.
+    // Re-reading config here could silently drop the startup route.
+    #[cfg(feature = "tor")]
+    let tor_mode = startup_network_policy.tor_mode();
+    let transport = transport_for_network_policy(startup_network_policy, Arc::new(TcpTransport));
+    state.set_transport(transport).await;
 
     // Trackers: configured list, else the built-in defaults. Either way this
     // is only the bootstrap set - the Beacon plugin folds in everything it
@@ -5178,8 +5220,12 @@ async fn serve(
         in_flight: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         in_flight_token: std::sync::atomic::AtomicU64::new(0),
         user_cursors: Default::default(),
-        tor_expected: std::sync::atomic::AtomicBool::new(false),
-        tor_always: std::sync::atomic::AtomicBool::new(false),
+        tor_expected: std::sync::atomic::AtomicBool::new(cfg!(feature = "tor") && matches!(
+            startup_network_policy, StartupNetworkPolicy::TorEnabled | StartupNetworkPolicy::TorAlways
+        )),
+        tor_always: std::sync::atomic::AtomicBool::new(
+            startup_network_policy == StartupNetworkPolicy::TorAlways,
+        ),
         resolving: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         verifier_wake: tokio::sync::Notify::new(),
     });
@@ -5213,76 +5259,10 @@ async fn serve(
         None => Some(DEFAULT_FILESERVER_PORT),
     };
 
-    // Tor mode: an explicit option (EPIX_TOR / a shell's own setting) wins;
-    // otherwise the Config page's persisted choice; otherwise enable. Without
-    // the config fallback the Config page's Tor select would be dead UI - the
-    // desktop launcher always passes a value, so the stored choice was ignored.
-    #[cfg(feature = "tor")]
-    let tor_mode = if offline {
-        epix_runtime::TorMode::Disable
-    } else if !opts.tor_mode.is_empty() {
-        epix_runtime::TorMode::parse(&opts.tor_mode)
-    } else {
-        let configured = state
-            .config_get("tor")
-            .await
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "enable".to_string());
-        epix_runtime::TorMode::parse(&configured)
-    };
-
-    // Let the on-demand resolver know Tor is coming, so a cold-start clone
-    // waits for the onion-capable transport instead of failing every onion
-    // dial on the plain TCP transport the node holds until Arti bootstraps.
-    // In Always mode it must also never fall through to a clearnet clone.
-    #[cfg(feature = "tor")]
-    {
-        on_demand.tor_expected.store(
-            tor_mode != epix_runtime::TorMode::Disable,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        on_demand.tor_always.store(
-            tor_mode == epix_runtime::TorMode::Always,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        // In Always mode, block chain RPC from egressing over clearnet until the
-        // SOCKS proxy is wired (below), so name resolution never leaks the real
-        // IP or the queried name to api.epix.zone during the Tor bootstrap
-        // window. Set before the runtime starts, so its first resolves are gated.
-        epix_chain::set_chain_route(None, offline || tor_mode == epix_runtime::TorMode::Always);
-        #[cfg(feature = "bittorrent")]
-        {
-            epix_bt::http::set_socks(None);
-            epix_bt::http::set_require_tor(offline || tor_mode == epix_runtime::TorMode::Always);
-        }
-        // Ip peers are dialed through exit circuits in Always mode, so every
-        // dial/transfer deadline must use the overlay budget - the clearnet
-        // 15s cuts off exit-circuit dials mid-build and discovery goes dark.
-        epix_core::set_route_all_via_overlay(tor_mode == epix_runtime::TorMode::Always);
-    }
-
-    // Privacy by default: turn the embedded I2P router on the first time a node
-    // runs with no explicit `i2p` choice (persisted so the Config page shows it
-    // selected, and an explicit Disable is never overridden). On both desktop
-    // and mobile - the router is a no-transit leaf, so its cost is Tor-like.
-    // Gated on `i2p-autostart`; offline mode stays off.
-    #[cfg(feature = "i2p-autostart")]
-    if !offline && state.config_get("i2p").await.is_none() {
-        state.config_set("i2p", serde_json::json!("embedded")).await;
-    }
-
     // I2P config from the node config (Config page): mode + external SAM port.
     #[cfg(feature = "i2p")]
     let (i2p_mode, i2p_sam_port) = {
-        let mode = if offline {
-            "disable".to_string()
-        } else {
-            state
-                .config_get("i2p")
-                .await
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_else(|| "disable".to_string())
-        };
+        let mode = i2p_boot_mode(&state).await;
         let port = state
             .config_get("i2p_sam_port")
             .await
@@ -6156,6 +6136,29 @@ mod standalone_launch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "i2p")]
+    #[tokio::test]
+    async fn i2p_first_online_boot_matches_config_and_honors_saved_choices() {
+        let state = AppState::new("test");
+        state.set_offline_by_policy(true);
+        assert_eq!(i2p_boot_mode(&state).await, "disable");
+        assert_eq!(state.config_get("i2p").await, None);
+
+        state.set_offline_by_policy(false);
+        let default = if cfg!(feature = "i2p-autostart") { "embedded" } else { "disable" };
+        assert_eq!(state.config_list().await["i2p"]["default"], default);
+        assert_eq!(i2p_boot_mode(&state).await, default);
+        for mode in ["disable", "external", "embedded"] {
+            state.config_set("i2p", serde_json::json!(mode)).await;
+            state.set_offline_by_policy(true);
+            assert_eq!(i2p_boot_mode(&state).await, "disable");
+            state.set_offline_by_policy(false);
+            assert_eq!(i2p_boot_mode(&state).await, mode);
+        }
+        state.config_set("i2p", serde_json::json!(false)).await;
+        assert_eq!(i2p_boot_mode(&state).await, "disable");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -7708,20 +7711,27 @@ mod tests {
                 .unwrap();
         };
 
-        // No config, no option -> defaults to enable (not Always).
+        // Unconfigured nodes, including empty mobile shell overrides, stay private.
         assert_eq!(
             startup_network_policy(root, &opts("")).unwrap(),
-            StartupNetworkPolicy::Direct
+            StartupNetworkPolicy::TorAlways
         );
+        assert_eq!(startup_network_policy(root, &opts("  ")).unwrap(), StartupNetworkPolicy::TorAlways);
+
+        write_config(serde_json::json!({ "tor": "enable" }));
+        assert_eq!(startup_network_policy(root, &opts("")).unwrap(), StartupNetworkPolicy::TorEnabled);
+        write_config(serde_json::json!({ "tor": "off" }));
+        assert_eq!(startup_network_policy(root, &opts("")).unwrap(), StartupNetworkPolicy::TorDisabled);
 
         // An explicit option wins over config.
         assert_eq!(
-            startup_network_policy(root, &opts("always")).unwrap(),
+            startup_network_policy(root, &opts(" ALWAYS ")).unwrap(),
             StartupNetworkPolicy::TorAlways
         );
 
         // Config chooses Always when no option is given.
         write_config(serde_json::json!({ "tor": "always" }));
+        assert_eq!(startup_network_policy(root, &opts("on")).unwrap(), StartupNetworkPolicy::TorEnabled);
         assert_eq!(
             startup_network_policy(root, &opts("")).unwrap(),
             StartupNetworkPolicy::TorAlways
@@ -7785,9 +7795,11 @@ mod tests {
         let root = dir.path();
         let opts = NodeOptions::new(root, "talk.epix");
 
-        let (launch, policy) = prepare_startup_launch_with(&opts, |_policy| {}).unwrap();
+        let (launch, policy) = prepare_startup_launch_with(&opts, |policy| {
+            assert!(policy.defers_chain_resolution());
+        }).unwrap();
 
-        assert_eq!(policy, StartupNetworkPolicy::Direct);
+        assert_eq!(policy, StartupNetworkPolicy::TorAlways);
         let LaunchTarget::Deferred { display } = launch else {
             panic!("an uncached launch name must be deferred");
         };
@@ -8131,7 +8143,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_transport_blocks_restored_peer_before_any_network_dial() {
+    async fn offline_and_private_boot_block_restored_peers_before_any_direct_dial() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingTransport(Arc<AtomicUsize>);
@@ -8169,16 +8181,19 @@ mod tests {
         state.add_peers(DASH, [peer.clone()]).await;
 
         let dials = Arc::new(AtomicUsize::new(0));
-        let selected =
-            transport_for_network_policy(true, Arc::new(CountingTransport(dials.clone())));
-        state.set_transport(selected).await;
-
-        let result = state.edx_get_trackers(peer).await;
-        assert!(!matches!(result, Some(Ok(_))));
+        for policy in [StartupNetworkPolicy::Offline, StartupNetworkPolicy::TorAlways] {
+            let direct = Arc::new(CountingTransport(dials.clone()));
+            state.set_transport(transport_for_network_policy(policy, direct)).await;
+            let transport = state.transport().await.unwrap();
+            assert!(transport.dial(&peer).await.is_err());
+            assert!(transport.dial_lane(&peer, 1).await.is_err());
+            let result = state.edx_get_trackers(peer.clone()).await;
+            assert!(!matches!(result, Some(Ok(_))));
+        }
         assert_eq!(
             dials.load(Ordering::SeqCst),
             0,
-            "offline policy must reject before the configured network transport"
+            "private and offline startup must reject before the direct transport"
         );
     }
 
