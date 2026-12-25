@@ -4051,6 +4051,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onOpenWebsocket = function (e) {
+      this.pending_socket_close = null;
       if (this.ws_lost_timer) {
         clearTimeout(this.ws_lost_timer);
         this.ws_lost_timer = null;
@@ -4144,7 +4145,7 @@ if (window.getComputedStyle(document.body).transform) {
       var booting = tor === "Bootstrapping";
       var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
       var needsTor = booting || tor === "Failed" || tor === "Recovering";
-      var offline = server.offline || (this.ws && !this.ws.connected);
+      var offline = server.offline || (this.ws && !this.ws.connected && !this.pending_socket_close);
       // Tor can be optional. A different route may still have live peers.
       if (offline || (needsTor && !Number.isInteger(server.connected_peers))) {
         this.connection_probe = null;
@@ -4287,10 +4288,9 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      var pending = this.pending_socket_close = {};
       this.connection_probe = null;
-      this.peer_connected = false;
       if (this.sync_panel) this.sync_panel.hidden = true;
-      if (this.sync_badge) this.renderSyncStatus();
       this.wrapperWsInited = false;
       this.clearIframeReload();
       this.iframe_recovery_pending = false;
@@ -4302,9 +4302,15 @@ if (window.getComputedStyle(document.body).transform) {
           // has no timeout), and it makes the following open report a recovery
           // from an outage the user never saw. Reconnected means nothing to
           // report.
-          if (_this.ws.connected) {
+          if (_this.ws.connected || _this.pending_socket_close !== pending) {
             return;
           }
+          _this.pending_socket_close = null;
+          _this.peer_connected = false;
+          // A departing page closes its local socket while the node stays
+          // connected. Show loss only if this page outlives the socket grace
+          // period. Explicit peer losses still render on the first update.
+          if (_this.sync_badge) _this.renderSyncStatus();
           _this.sendInner({
             "cmd": "wrapperClosedWebsocket"
           });

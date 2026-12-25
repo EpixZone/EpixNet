@@ -149,6 +149,30 @@ test("late pages use live status even when the previous update succeeded", () =>
   assert.equal(timers.length, 0);
 });
 
+test("a departing page or brief websocket interruption never flashes a crossed signal", () => {
+  const {wrapper, panel, badge, server, timers} = fixture();
+  server("Always", {connected_peers: 3});
+  wrapper.ws.connected = false;
+  wrapper.onCloseWebsocket({});
+  wrapper.renderSyncStatus();
+  assert.ok(badge.hidden);
+  assert.ok(panel.hidden);
+  wrapper.ws.connected = true;
+  wrapper.renderSyncStatus();
+  assert.ok(badge.hidden);
+  wrapper.ws.connected = false;
+  wrapper.onCloseWebsocket({});
+  timers.shift()();
+  assert.ok(badge.hidden);
+  wrapper.ws.connected = true;
+  server("Always", {connected_peers: 3});
+  timers.shift()();
+  assert.ok(badge.hidden);
+  assert.ok(panel.hidden);
+  server("Always", {connected_peers: 0});
+  assertSignal(badge, "offline");
+});
+
 test("stale probes cannot hide the signal after a disconnect or newer probe", () => {
   const {wrapper, panel, badge, server, poll, timers, step} = fixture();
   server("Always");
@@ -158,9 +182,14 @@ test("stale probes cannot hide the signal after a disconnect or newer probe", ()
   wrapper.ws.ws.readyState = 2;
   assert.equal(poll(), undefined);
   wrapper.ws.connected = false;
-  wrapper.onCloseWebsocket({});
-  assertSignal(badge, "offline");
+  let closed = false;
+  wrapper.sendInner = message => { closed = message.cmd === "wrapperClosedWebsocket"; };
+  wrapper.onCloseWebsocket({code: 1001, wasClean: true});
+  assert.ok(badge.hidden);
   assert.equal(poll(), undefined);
+  timers.shift()();
+  assert.ok(closed);
+  assertSignal(badge, "offline");
   wrapper.ws.ws = {readyState: 1};
   wrapper.ws.connected = true;
   previousSocket({connected: true});
