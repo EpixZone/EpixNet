@@ -27,14 +27,13 @@ fn signed_content(priv_hex: &str, address: &str, modified: f64, files: Value) ->
 
 /// Stand up an EDX seeder serving `content.json` (+ the files it declares) for
 /// `address`, from `src` storage. Returns its listening address.
-async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> std::net::SocketAddr {
+async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> (std::net::SocketAddr, tempfile::TempDir) {
     let state = AppState::new("source");
     let store_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(store_dir.path()).unwrap());
     state.set_edx_store(store.clone()).await.unwrap();
     state.add_xite(address, XiteEntry { storage: src, content: None }).await;
     assert!(state.load_content_from_disk(address).await, "load registers files into the EDX store");
-    std::mem::forget(store_dir);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -48,7 +47,7 @@ async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> std::net::SocketAd
         None,
     ));
     tokio::spawn(server.serve(listener));
-    addr
+    (addr, store_dir)
 }
 
 #[tokio::test]
@@ -72,7 +71,7 @@ async fn runtime_resyncs_a_published_update() {
         } }),
     );
     src.write("content.json", &new_content).unwrap();
-    let peer_addr = spawn_edx_seeder(&address, src).await;
+    let (peer_addr, _seeder_store) = spawn_edx_seeder(&address, src).await;
     std::mem::forget(src_dir);
 
     // --- Client: older content.json (modified 100), file not present. A real
@@ -212,6 +211,13 @@ async fn new_peer_resyncs_after_startup_without_waiting_for_the_periodic_tick() 
     prompt_resync("new-peer").await;
 }
 
+/// A reader, eight authenticated old replicas and one independent source.
+/// Only the outsider has the signed update. No manual sync or periodic tick.
+#[tokio::test]
+async fn eight_live_hosts_do_not_lock_out_a_new_source() {
+    prompt_resync("full").await;
+}
+
 #[tokio::test]
 async fn foreground_resyncs_a_completed_xite_on_the_same_network() {
     prompt_resync("foreground").await;
@@ -260,7 +266,17 @@ async fn prompt_resync(trigger: &str) {
         content: Some(serde_json::from_slice(&old_bytes).unwrap()),
     }).await;
     destination.set_transport(Arc::new(TcpTransport)).await;
-    if trigger != "new-peer" {
+    let mut incumbents = Vec::new();
+    if trigger == "full" {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = XiteStorage::new(dir.path());
+            storage.write("content.json", &old_bytes).unwrap();
+            let (addr, store) = spawn_edx_seeder(&address, storage).await;
+            incumbents.push((PeerAddr::Ip(addr), dir, store));
+        }
+        destination.add_peers(&address, incumbents.iter().map(|s| s.0.clone())).await;
+    } else if trigger != "new-peer" {
         destination.add_peers(&address, [peer.clone()]).await;
     }
     let mut events = destination.subscribe_events();
@@ -299,6 +315,19 @@ async fn prompt_resync(trigger: &str) {
         }).await;
         source.edx_register_xite(&address).await.unwrap();
         destination.network_changed().await;
+    } else if trigger == "full" {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let info = destination.xite_info(&address).await;
+                if info["connected_peers"] == 8 && info["sync_status"] == "checked" {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("all eight old replicas must first verify and fill the budget");
+        assert_eq!(destination_storage.read("content.json").unwrap(), old_bytes);
+        // Same delivery path as an independent tracker or DHT reply.
+        destination.add_peers(&address, [peer]).await;
     } else if trigger == "new-peer" {
         // Startup has no peers and must leave the signed local copy alone.
         sleep(Duration::from_millis(200)).await;
@@ -307,6 +336,10 @@ async fn prompt_resync(trigger: &str) {
     }
     let updated = timeout(Duration::from_secs(10), async {
         loop {
+            if trigger == "full" {
+                let info = destination.xite_info(&address).await;
+                assert!(info["connected_peers"].as_u64().unwrap() <= 8);
+            }
             if destination.xite_info(&address).await["content_updated"] == json!(200.0)
                 && destination_storage.read("post.txt").ok().as_deref() == Some(post.as_slice())
             {

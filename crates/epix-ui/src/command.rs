@@ -130,6 +130,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "siteSetDownloadoptional",
     "siteSetLimit",
     "siteSetOwned",
+    "siteSetPeerLimit",
     "siteSetSettingsValue",
     "siteUnfavourite",
     "siteblockAdd",
@@ -1525,6 +1526,11 @@ impl WsCommand for ConfigSet {
         let key = key.ok_or("configSet: key required")?;
         // Keep form and WebSocket values in the same canonical string representation.
         let value = match key {
+            "peer_limit" if !value.is_null() => {
+                let limit = crate::config_schema::peer_limit(&value)
+                    .ok_or(crate::config_schema::PEER_LIMIT_ERROR)?;
+                Value::from(limit.to_string())
+            }
             "mobile_sync_interval_minutes" if !value.is_null() => {
                 let minutes = crate::config_schema::mobile_sync_minutes(&value)
                     .ok_or(crate::config_schema::SYNC_INTERVAL_ERROR)?;
@@ -6202,6 +6208,22 @@ mod tests {
         state.config_set("ui_restrict", json!("true")).await;
         let info = ServerInfo.handle(&session, &Value::Null).await.unwrap();
         assert_eq!(info["ui_restrict"], true);
+    }
+
+    #[tokio::test]
+    async fn config_set_validates_peer_limits_and_can_restore_the_default() {
+        let state = AppState::new("test");
+        let session = WsSession::new(state.clone(), Some("1site".into()));
+        for value in [json!(0), json!(-1), json!(1.5), json!("129"), json!(""), json!(false)] {
+            assert!(ConfigSet.handle(&session, &json!(["peer_limit", value])).await.is_err());
+            assert_eq!(state.config_get("peer_limit").await, None);
+        }
+        for (input, stored) in [(json!(1), "1"), (json!(" 128 "), "128")] {
+            ConfigSet.handle(&session, &json!(["peer_limit", input])).await.unwrap();
+            assert_eq!(state.config_get("peer_limit").await, Some(json!(stored)));
+        }
+        ConfigSet.handle(&session, &json!(["peer_limit", null])).await.unwrap();
+        assert_eq!(state.config_get("peer_limit").await, None);
     }
 
     #[tokio::test]

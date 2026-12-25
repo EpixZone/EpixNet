@@ -6,7 +6,8 @@ mod live_updates;
 mod update_sync;
 mod connection_progress;
 mod live_peers;
-pub use live_peers::LivePeerCounts;
+mod peer_limit;
+pub use live_peers::{LiveHosts, LivePeerCounts};
 pub use connection_progress::UpdateRequest;
 mod live_catchup;
 pub use live_catchup::{LiveCatchup, LiveRecordSource};
@@ -327,6 +328,9 @@ pub trait EdxFetcher: Send + Sync {
         LivePeerCounts::default()
     }
 
+    /// Trim idle associations immediately when the user lowers a live limit.
+    fn set_xite_peer_limit(&self, _canonical: &str, _limit: usize) {}
+
     /// Check the existing control route after a network or foreground wake.
     /// Return true if the ordinary update loop should retry this peer's xites.
     async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
@@ -416,6 +420,16 @@ pub trait EdxFetcher: Send + Sync {
         address: &str,
         inner_path: &str,
     ) -> Result<Option<Vec<u8>>, String>;
+
+    /// A local capacity decision must not damage the peer's reputation.
+    async fn fetch_signed_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        inner_path: &str,
+    ) -> Result<Option<Vec<u8>>, AttemptError<String>> {
+        self.fetch_signed(peer, address, inner_path).await.map_err(AttemptError::Failed)
+    }
 
     /// Fetch many signed inner_paths (the child/user content.json files a
     /// user_contents xite declares) in ONE session: dial `peers` once and
@@ -4432,7 +4446,7 @@ pub struct AppState {
         std::sync::RwLock<HashMap<String, HashMap<String, Value>>>,
     verified_index_epochs: std::sync::Mutex<HashMap<String, u64>>,
     // Display-only. Never used for peer selection or content authorization.
-    live_hosts: std::sync::RwLock<HashMap<String, usize>>,
+    live_hosts: std::sync::RwLock<HashMap<String, LiveHosts>>,
     /// Per-xite memo of the remote signed listing (see
     /// `edx_verified_signed_list`); its async lock is also what makes
     /// concurrent requests share one computation.
@@ -7617,6 +7631,9 @@ impl AppState {
                 let _ = std::fs::write(path, bytes);
             }
         }
+        if key == "peer_limit" {
+            self.apply_default_peer_limit().await;
+        }
         // Snowflake bridges apply live: wake the Tor loop to re-bootstrap through
         // (or away from) the bridge instead of waiting for a node restart.
         if key == "tor_use_bridges" {
@@ -7880,6 +7897,7 @@ impl AppState {
                 settings.own = prev.own;
                 settings.serving = prev.serving;
                 settings.size_limit = prev.size_limit;
+                settings.peer_limit = prev.peer_limit;
                 settings.pool_retention_weeks = prev.pool_retention_weeks;
                 settings.download_optional = prev.download_optional;
                 settings.autodownloadoptional = prev.autodownloadoptional && prev.download_optional;
@@ -9418,6 +9436,7 @@ impl AppState {
             self.private_channel_changes.send_replace(());
         }
         x.settings.size_limit = saved.size_limit;
+        x.settings.peer_limit = saved.peer_limit;
         x.settings.pool_retention_weeks = saved.pool_retention_weeks;
         x.settings.autodownloadoptional = saved.autodownloadoptional && saved.download_optional;
         x.settings.autodownload_bigfile_size_limit = saved.autodownload_bigfile_size_limit;
@@ -15078,7 +15097,8 @@ impl AppState {
         // spent its whole candidate list on nodes that answered "no such
         // content.json" and never reached the actual seeder, so an updated
         // xite kept serving the stale copy while reporting "Updated".
-        let peers = self.update_candidate_peers(address, 10).await;
+        let (_, peer_limit) = self.xite_peer_limit(address).await;
+        let peers = self.update_candidate_peers(address, peer_limit.max(10)).await;
         if peers.is_empty() {
             return Err("no known peers to ask".into());
         }
@@ -15123,7 +15143,7 @@ impl AppState {
         self.set_check_progress(address, 0, peers.len()).await;
         let mut remaining = peers.iter();
         let mut probes = FuturesUnordered::new();
-        for peer in remaining.by_ref().take(4) {
+        for peer in remaining.by_ref().take(peer_limit.min(4)) {
             probes.push(self.resync_probe_peer(address, &canonical, peer));
         }
         let mut probed = 0;
@@ -15133,7 +15153,7 @@ impl AppState {
             if let Some(peer) = remaining.next() {
                 probes.push(self.resync_probe_peer(address, &canonical, peer));
             }
-            let Some((new, bytes)) = result else {
+            let Some((new, bytes, source)) = result else {
                 continue;
             };
             answered = true;
@@ -15146,6 +15166,12 @@ impl AppState {
                 continue;
             }
             drop(probes);
+            // The only peer with the new files may have been an exploratory
+            // contact outside the first download batch. Keep it in that batch.
+            let mut peers = peers;
+            if let Some(index) = peers.iter().position(|p| *p == source) {
+                peers[..=index].rotate_right(1);
+            }
             return self
                 .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
                 .await;
@@ -15164,58 +15190,29 @@ impl AppState {
     /// Bound each peer attempt so a slow/unresponsive peer doesn't stall the
     /// whole update; overlay peers get the longer dial deadline (a flat
     /// clearnet bound meant resync could never fetch content.json from an
-    /// onion/i2p peer). The nested Option separates "dial/handshake failed"
-    /// (outer None) from "connected but the fetch failed" (inner None), and
-    /// `progressed` marks a handshake that succeeded before the deadline
-    /// expired - so each case feeds the registry its own outcome. Without
-    /// this, probe failures taught selection nothing and dead candidates were
-    /// redialed every pass. A reachable-but-unserving peer gets a FileFail
-    /// ONLY (reputation dock): ConnectOk would reset its error count and
-    /// freshen its response time, promoting a useless peer above never-tried
-    /// candidates in the selection tiebreak.
+    /// onion/i2p peer). A local deferral means no attempt was made. A
+    /// reachable peer without the manifest gets only a file failure.
     async fn resync_probe_peer(
         self: &Arc<Self>,
         address: &str,
         canonical: &str,
         peer: &PeerAddr,
-    ) -> Option<(Value, Vec<u8>)> {
+    ) -> Option<(Value, Vec<u8>, PeerAddr)> {
         let score = |outcome| self.apply_peer_outcomes(address, vec![(peer.clone(), outcome)]);
-        let progressed = AtomicBool::new(false);
-        let fetched = tokio::time::timeout(peer.connect_timeout(), async {
-            // EDX manifest channel: GetSigned over an EDX link works for any
-            // xite. A live link marks `progressed` so a post-handshake
-            // failure scores the peer as alive-but-unserving, not dead.
-            match self.edx_fetch_signed(peer.clone(), canonical, "content.json").await {
-                // Dialed and served the bytes.
-                Some(Ok(Some(bytes))) => {
-                    progressed.store(true, Ordering::Relaxed);
-                    Some(Some(bytes))
-                }
-                // Dialed but no content (alive, unserving).
-                Some(Ok(None)) => {
-                    progressed.store(true, Ordering::Relaxed);
-                    Some(None)
-                }
-                // Dial/link failed, or no fetcher: unreachable.
-                Some(Err(_)) | None => None,
-            }
-        })
+        let fetched = tokio::time::timeout(
+            peer.connect_timeout(),
+            self.edx_fetch_signed(peer.clone(), canonical, "content.json"),
+        )
         .await;
         let bytes = match fetched {
-            Ok(Some(Some(bytes))) => bytes,
-            // Alive but couldn't serve the file (or stalled mid-fetch):
-            // dialable, deprioritized.
-            Ok(Some(None)) => {
-                self.log("DEBUG", format!("resync {address}: {peer} had no content.json"),
-                ).await;
+            Ok(Some(Ok(Some(bytes)))) => bytes,
+            Ok(Some(Err(AttemptError::Deferred(_)))) => return None,
+            Ok(Some(Ok(None))) => {
+                self.log("DEBUG", format!("resync {address}: {peer} had no content.json")).await;
                 score(epix_worker::PeerOutcome::FileFail).await;
                 return None;
             }
-            Err(_) if progressed.load(Ordering::Relaxed) => {
-                score(epix_worker::PeerOutcome::FileFail).await;
-                return None;
-            }
-            Ok(None) | Err(_) => {
+            Ok(Some(Err(AttemptError::Failed(_)))) | Ok(None) | Err(_) => {
                 self.log("DEBUG", format!("resync {address}: {peer} unreachable")).await;
                 score(epix_worker::PeerOutcome::ConnectFail).await;
                 return None;
@@ -15228,7 +15225,7 @@ impl AppState {
         };
         // Served a valid content.json: the genuine positive signal.
         score(epix_worker::PeerOutcome::ConnectOk).await;
-        Some((new, bytes))
+        Some((new, bytes, peer.clone()))
     }
 
     /// A peer served a NEWER content.json: verify it (full signer/rules
@@ -19835,7 +19832,7 @@ impl AppState {
         }
 
         // Xites.
-        h.push_str("<h2>Xites</h2><table><tr><th>address</th><th>peers (conn/able/total)</th><th>onion</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
+        h.push_str("<h2>Xites</h2><table><tr><th>address</th><th>peers (conn/able/total)</th><th>onion</th><th>I2P</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
         for address in self.xite_addresses().await {
             // One row per xite (skip the display-name alias key, if any).
             if address.contains('.') {
@@ -19851,12 +19848,13 @@ impl AppState {
             };
             let _ = write!(
                 h,
-                "<tr class='{cls}'><td>{label}</td><td>{c}/{able}/{total}</td><td>{onion}</td>                 <td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
+                "<tr class='{cls}'><td>{label}</td><td>{c}/{able}/{total}</td><td>{onion}</td><td>{i2p}</td><td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
                 cls = if serving { "" } else { "muted" },
                 c = pc.connected,
                 able = pc.connectable,
                 total = pc.total,
                 onion = pc.onion,
+                i2p = pc.i2p,
                 local = pc.local,
                 out = sent as f64 / 1024.0,
                 in_ = recv as f64 / 1024.0,
@@ -22683,9 +22681,9 @@ impl AppState {
         peer: PeerAddr,
         address: &str,
         inner_path: &str,
-    ) -> Option<Result<Option<Vec<u8>>, String>> {
+    ) -> Option<Result<Option<Vec<u8>>, AttemptError<String>>> {
         let fetcher = self.edx_fetcher.read().await.clone()?;
-        Some(fetcher.fetch_signed(peer, address, inner_path).await)
+        Some(fetcher.fetch_signed_attempt(peer, address, inner_path).await)
     }
 
     /// Batch EDX signed-content fetch via the installed fetcher (dial `peers`
@@ -28916,9 +28914,10 @@ impl AppState {
         canonical: &str,
         inner_path: &str,
         signers: &[String],
-    ) -> (epix_worker::PeerOutcome, String, Option<Value>) {
+    ) -> Option<(epix_worker::PeerOutcome, String, Option<Value>)> {
         let context = self.record_context(canonical, inner_path).await;
-        match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
+        Some(match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
+            Some(Err(AttemptError::Deferred(_))) => return None,
             Some(Ok(Some(bytes))) => match Self::verify_merge_copy(&bytes, signers, &context) {
                 Ok((verified, count)) => (
                     epix_worker::PeerOutcome::FileOk,
@@ -28937,7 +28936,7 @@ impl AppState {
                 "dial failed".to_string(),
                 None,
             ),
-        }
+        })
     }
 
     /// Overlap the two copies a sweep already needs. Reserve a slot for each
@@ -28967,7 +28966,8 @@ impl AppState {
                 let fetch = self.fetch_one_merge_copy(peer, canonical, inner_path, signers);
                 pending.push(async move { (index, fetch.await) });
             }
-            let Some((index, (outcome, answer, verified))) = pending.next().await else { break };
+            let Some((index, result)) = pending.next().await else { break };
+            let Some((outcome, answer, verified)) = result else { continue };
             served += usize::from(verified.is_some());
             replies.push((index, outcome, answer, verified));
         }
@@ -36658,7 +36658,7 @@ impl AppState {
                 // null check, so null kills the whole xite list render.
                 entry.content.as_ref().map(summarize_content).unwrap_or_else(|| json!({})),
                 entry.peers.len() as i64,
-                self.host_count(address, entry.content.as_ref(), entry.settings.serving),
+                self.hosts_for(address, entry.content.as_ref(), entry.settings.serving).total,
                 entry.started_task_num,
                 entry.tasks_active,
                 entry.workers,
@@ -36736,6 +36736,7 @@ impl AppState {
             "settings": public_settings(&settings),
             "size_limit": size_limit,
             "next_size_limit": next_size_limit,
+            "default_peer_limit": self.default_peer_limit().await,
             "peers": peers.max(1),
             "connected_peers": connected_peers,
             "started_task_num": started_task_num,
@@ -59090,6 +59091,25 @@ mod tests {
         for f in ["f0.bin", "f1.bin", "f2.bin"] {
             assert!(net.remove(f).unwrap().send(()).is_err(), "{f}'s fetch was cancelled");
         }
+    }
+
+    #[tokio::test]
+    async fn stats_page_lists_known_i2p_endpoints_per_xite() {
+        let state = AppState::new("test");
+        let dir = tempfile::tempdir().unwrap();
+        state.add_xite("1Stats", XiteEntry {
+            storage: epix_xite::XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.add_peers("1Stats", [
+            PeerAddr::parse("first.b32.i2p:26552").unwrap(),
+            PeerAddr::parse("second.b32.i2p:26552").unwrap(),
+            PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap(),
+        ]).await;
+        let html = state.stats_html().await;
+        let (_, table) = html.split_once("<h2>Xites</h2>").unwrap();
+        assert!(table.contains("<th>onion</th><th>I2P</th><th>local</th>"));
+        assert!(table.contains("<td>0/3/3</td><td>1</td><td>2</td><td>0</td>"));
     }
 
     /// The "xites" cell of the Stats connection table puts

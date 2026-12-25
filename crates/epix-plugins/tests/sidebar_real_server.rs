@@ -10,6 +10,51 @@ use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[tokio::test]
+async fn peer_limit_is_scoped_to_the_bound_xite_and_can_inherit_again() {
+    use epix_ui::{command::WRAPPER_ID_BASE, WsSession};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("sidebar-test", root.path());
+    let address = state.create_xite().await.unwrap().0;
+    let other = state.create_xite().await.unwrap().0;
+    state.set_plugins(vec!["Sidebar".into()]).await;
+    let mut plugins = PluginRegistry::new();
+    plugins.register(Arc::new(SidebarPlugin));
+    let commands = plugins.command_registry();
+    let wrapper = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    let page = WsSession::new(state.clone(), Some(address.clone()));
+    let id = WRAPPER_ID_BASE;
+    let cmd = "siteSetPeerLimit";
+    let panel = "sidebarGetHtmlTag";
+    let params = json!({"peer_limit": 12, "address": other});
+    assert!(commands.dispatch(&page, cmd, &params, id).await.is_err());
+    assert!(commands.dispatch(&wrapper, cmd, &params, 1).await.is_err());
+    state.config_set("ui_restrict", json!(true)).await;
+    assert!(commands.dispatch(&wrapper, cmd, &params, id).await.is_err());
+    let html = commands.dispatch(&wrapper, panel, &json!({}), id).await.unwrap();
+    assert!(!html.as_str().unwrap().contains("input-peer-limit"));
+    state.config_set("ui_restrict", json!(false)).await;
+    assert_eq!(commands.dispatch(&wrapper, cmd, &params, id).await.unwrap(), "ok");
+    assert!(state.xite_info(&other).await["settings"]["peer_limit"].is_null());
+    for invalid in [
+        json!({}),
+        json!({"peer_limit": 0}),
+        json!({"peer_limit": 129}),
+        json!({"peer_limit": ""}),
+    ] {
+        assert!(commands.dispatch(&wrapper, cmd, &invalid, id).await.is_err());
+    }
+    state.config_set("peer_limit", json!("6")).await;
+    let html = commands.dispatch(&wrapper, panel, &json!({}), id).await.unwrap();
+    assert!(html.as_str().unwrap().contains("value='12' placeholder='6'"));
+    let reset = json!({"peer_limit": null});
+    assert_eq!(commands.dispatch(&wrapper, cmd, &reset, id).await.unwrap(), "ok");
+    let html = commands.dispatch(&wrapper, panel, &json!({}), id).await.unwrap();
+    assert!(html.as_str().unwrap().contains("value='' placeholder='6'"));
+    assert!(state.xite_info(&address).await["settings"]["peer_limit"].is_null());
+}
+
+#[tokio::test]
 async fn only_the_local_sidebar_can_see_and_cancel_a_persisted_download() {
     use epix_ui::{command::WRAPPER_ID_BASE, WsSession};
 

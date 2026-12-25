@@ -42,6 +42,7 @@ impl Plugin for SidebarPlugin {
             Arc::new(SidebarGetPeers),
             Arc::new(SidebarCancelOptionalDownload),
             Arc::new(XiteSetSizeLimit),
+            Arc::new(XiteSetPeerLimit),
         ]
     }
 
@@ -78,9 +79,13 @@ impl WsCommand for SidebarGetHtmlTag {
         let address = s.address()?.to_string();
         let mut info = s.state.xite_info(&address).await;
         info["sidebar_details"] = s.state.sidebar_details(&address).await;
+        let restricted = s.state.ui_restrict().await;
+        if s.trusted || !restricted {
+            info["sidebar_details"]["max_peer_limit"] = json!(epix_ui::config_schema::MAX_PEER_LIMIT);
+        }
         // A gateway serves a read-only sidebar too. Keep the user's selected
         // files out of gateway responses, page sessions and shared siteInfo.
-        if s.trusted || (s.wrapper && !s.state.ui_restrict().await) {
+        if s.trusted || (s.wrapper && !restricted) {
             info["sidebar_details"]["pending_downloads"] =
                 json!(s.state.pending_optional_downloads(&address).await);
         }
@@ -88,7 +93,7 @@ impl WsCommand for SidebarGetHtmlTag {
         let granted = info["settings"]["permissions"].as_array().is_some_and(|permissions| {
             permissions.iter().any(|p| p == epix_ui::state::PRIVATE_CHANNELS)
         });
-        info["sidebar_details"]["can_revoke_channel"] = json!(granted && !s.state.ui_restrict().await);
+        info["sidebar_details"]["can_revoke_channel"] = json!(granted && !restricted);
         info["sidebar_language"] = json!(s.state.ui_language().await);
         let counts = s.state.peer_counts(&address).await;
         let (recv, sent) = s.state.transfer(&address).await;
@@ -169,6 +174,27 @@ impl WsCommand for XiteSetSizeLimit {
             .ok_or("size_limit must be a number")?;
         s.state.set_size_limit_checked(&address, limit).await?;
         Ok(Value::String("ok".into()))
+    }
+}
+
+/// An explicit null clears the override. Missing or invalid input must not
+/// silently restore a larger default or affect another Xite.
+struct XiteSetPeerLimit;
+
+#[async_trait]
+impl WsCommand for XiteSetPeerLimit {
+    fn name(&self) -> &'static str {
+        "siteSetPeerLimit"
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        use epix_ui::config_schema::{peer_limit, PEER_LIMIT_ERROR};
+        let limit = match p.get("peer_limit").ok_or("peer_limit required")? {
+            Value::Null => None,
+            value => Some(peer_limit(value).ok_or(PEER_LIMIT_ERROR)?),
+        };
+        s.state.set_peer_limit_checked(s.address()?, limit).await?;
+        Ok(json!("ok"))
     }
 }
 
@@ -453,6 +479,9 @@ fn render_sidebar(
     let label_connected_peers = esc(i18n::translate(language, "connected peers"));
     let label_connectable = esc(i18n::translate(language, "Connectable"));
     let label_total_peers = esc(i18n::translate(language, "Total peers"));
+    let label_network = esc(i18n::translate(language, "Network"));
+    let label_known = esc(i18n::translate(language, "Known"));
+    let label_connected = esc(i18n::translate(language, "Connected"));
     let label_onion = esc(i18n::translate(language, "Onion"));
     let label_local = esc(i18n::translate(language, "Local"));
     let label_peer_address = esc(i18n::translate(language, "Peer address"));
@@ -567,7 +596,44 @@ fn render_sidebar(
          </div>\
          <section class='sidebar-panel' id='sidebar-panel-overview' data-panel='overview' role='tabpanel' aria-labelledby='sidebar-tab-overview'><ul class='fields'>"));
 
-    // Peer categories overlap, so show independent counts instead of a stack.
+    let peer_limit = match (detail["max_peer_limit"].as_u64(), info["default_peer_limit"].as_u64()) {
+        (Some(maximum), Some(default)) => format!(
+            "<form id='form-peer-limit'>\
+              <label for='input-peer-limit'>{label}</label>\
+              <div class='sidebar-form-row'>\
+               <input id='input-peer-limit' class='text' type='number' inputmode='numeric' min='1' max='{maximum}' step='1' value='{value}' placeholder='{default}' aria-describedby='peer-limit-help'/>\
+               <button type='submit' class='button' id='button-peer-limit'>{label_save_limit}</button></div>\
+              <p id='peer-limit-help' class='sidebar-help'>{hint} ({default}).</p>\
+             </form>",
+            value = info["settings"]["peer_limit"].as_u64()
+                .filter(|n| (1..=maximum).contains(n))
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            label = esc(i18n::translate(language, "Maximum peers for this Xite")),
+            hint = esc(i18n::translate(language, "Leave blank to use the default")),
+        ),
+        _ => String::new(),
+    };
+
+    // The registry counts endpoints. Only verified hosts belong in Connected.
+    let live = &detail["connected_by_network"];
+    let mut network_rows = String::new();
+    for (network, label, known) in [
+        ("onion", format!("Tor ({label_onion})"), Some(counts.onion)),
+        ("i2p", "I2P".into(), Some(counts.i2p)),
+        ("local", label_local, Some(counts.local)),
+        ("ip", "IP".into(), None),
+        ("rns", "RNS".into(), None),
+    ] {
+        let connected = live[network].as_u64().unwrap_or_default();
+        if known.is_none() && connected == 0 {
+            continue;
+        }
+        let known = known.map(|n| n.to_string()).unwrap_or_else(|| "&ndash;".into());
+        network_rows.push_str(&format!(
+            "<tr><th scope='row'>{label}</th><td>{known}</td><td>{connected}</td></tr>"
+        ));
+    }
     b.push_str(&format!(
         "<li class='sidebar-section'><div class='sidebar-section-heading'><h2>{label_peers}</h2>\
           <a href='{peer_share_url}' id='link-copypeers' class='link-right'>{label_copy_to_clipboard}</a></div>\
@@ -575,10 +641,12 @@ fn render_sidebar(
          <ul class='graph-legend sidebar-peer-counts'>\
           <li><span>{label_connectable}</span><b>{connectable}</b></li>\
           <li><span>{label_total_peers}</span><b>{total_n}</b></li>\
-          <li><span>{label_onion}</span><b>{onion}</b></li>\
-          <li><span>{label_local}</span><b>{local}</b></li>\
          </ul>\
-         <form id='form-addpeer'>\
+         <table class='sidebar-peer-networks'>\
+          <thead><tr><th scope='col'>{label_network}</th><th scope='col'>{label_known}</th><th scope='col'>{label_connected}</th></tr></thead>\
+          <tbody>{network_rows}</tbody>\
+         </table>\
+         {peer_limit}<form id='form-addpeer'>\
           <label for='peer-endpoint'>{label_peer_address}</label>\
           <div class='sidebar-form-row'><input id='peer-endpoint' class='text' type='text' maxlength='128' autocomplete='off' autocapitalize='none' spellcheck='false' \
             placeholder='IP:port or rns:destination' aria-describedby='peer-address-formats peer-add-status'>\
@@ -587,10 +655,9 @@ fn render_sidebar(
            <p class='sidebar-help' id='peer-address-formats'>{label_ipv4_port_ipv6_port_host_onion_port_an_i2p_host_with_optional_port_or_rns_destination}</p></details>\
           <p id='peer-add-status' class='sidebar-help' role='status' aria-live='polite'></p>\
          </form></li>",
-        connected = counts.connected,
+        // Use the same snapshot as the rows. A host on two networks counts once.
+        connected = live["total"].as_u64().or_else(|| info["connected_peers"].as_u64()).unwrap_or_default(),
         connectable = counts.connectable,
-        onion = counts.onion,
-        local = counts.local,
         total_n = counts.total,
         peer_share_url = esc(detail["peer_share_url"].as_str().unwrap_or("#Copy")),
     ));
@@ -926,10 +993,28 @@ mod tests {
     }
 
     #[test]
+    fn network_counts_show_idle_overlays_and_deduplicate_the_total() {
+        let info = json!({
+            "connected_peers": 4,
+            "sidebar_details": {"connected_by_network":{"total":1,"ip":1,"rns":1}},
+        });
+        let html = render_sidebar("example", &info, PeerCounts::default(), 0, 0, &[], true);
+        assert!(html.contains("class='sidebar-peer-total'><b>1</b>"));
+        for label in ["Tor (Onion)", "I2P", "Local"] {
+            assert!(html.contains(&format!("<th scope='row'>{label}</th><td>0</td><td>0</td>")));
+        }
+        for label in ["IP", "RNS"] {
+            assert!(html.contains(&format!("<th scope='row'>{label}</th><td>&ndash;</td><td>1</td>")));
+        }
+    }
+
+    #[test]
     fn renders_real_values_into_the_panel() {
         let info = json!({
             "auth_address": "epix1abcauthaddress",
             "cert_user_id": Value::Null,
+            "connected_peers": 2,
+            "sidebar_details": { "connected_by_network": { "onion": 1, "i2p": 1, "local": 0 } },
             "size_limit": 10,
             "settings": {
                 "size": 2_097_152, "own": true, // 2 MB, owned
@@ -939,7 +1024,7 @@ mod tests {
             },
             "content": { "title": "My Xite", "description": "desc", "files": 7 },
         });
-        let counts = PeerCounts { total: 5, connected: 2, connectable: 4, onion: 1, local: 1 };
+        let counts = PeerCounts { total: 5, connected: 3, connectable: 4, onion: 1, i2p: 2, local: 1 };
         let includes = vec!["data/users/content.json".to_string()];
         let html = render_sidebar("1abc.epix", &info, counts, 1_048_576, 524_288, &includes, true);
 
@@ -958,7 +1043,10 @@ mod tests {
         assert!(html.contains("class='button hidden' id='button-resume'"));
         assert!(html.contains("class='button hidden' id='button-unfavourite'"));
         assert!(html.contains("class='button ' id='button-favourite'"));
-        assert!(html.contains("<b>2</b>"), "connected count"); // connected=2
+        assert!(html.contains("class='sidebar-peer-total'><b>2</b>"), "live host count");
+        assert!(html.contains("<th scope='row'>Tor (Onion)</th><td>1</td><td>1</td>"));
+        assert!(html.contains("<th scope='row'>I2P</th><td>2</td><td>1</td>"));
+        assert!(html.contains("<th scope='row'>Local</th><td>1</td><td>0</td>"));
         assert!(html.contains("<b>7</b>"), "files count");
         assert!(html.contains("2.00MB"), "total size in MB");
         assert!(html.contains("1.00MB"), "received MB");
@@ -1029,7 +1117,7 @@ mod tests {
                 "cache": { "bad_files": {} } },
             "content": { "title": "X", "files": 0 },
         });
-        let counts = PeerCounts { total: 1, connected: 1, connectable: 1, onion: 0, local: 0 };
+        let counts = PeerCounts { total: 1, connected: 1, connectable: 1, ..Default::default() };
         let html = render_sidebar("1abc", &idle, counts, 0, 0, &[], true);
         // No identity on this xite: the panel says so and offers to select one.
         assert!(html.contains("No identity selected"), "{html}");

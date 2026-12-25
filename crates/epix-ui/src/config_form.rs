@@ -70,6 +70,11 @@ fn text_value(key: &str, text: &str) -> String {
 // unrelated to those settings must not turn them into the schema defaults.
 fn field_value(key: &str, kind: &str, entry: &Value) -> String {
     let value = &entry["value"];
+    if key == "peer_limit" {
+        return crate::config_schema::peer_limit(value)
+            .unwrap_or(crate::config_schema::DEFAULT_PEER_LIMIT)
+            .to_string();
+    }
     if kind == "bool" || kind == "soon:bool" {
         return checked(key, entry).to_string();
     }
@@ -144,6 +149,12 @@ pub(super) async fn rows(state: &AppState) -> Vec<Row> {
 }
 
 pub(super) fn validate(params: &HashMap<String, String>) -> Result<(), &'static str> {
+    if params
+        .get("peer_limit")
+        .is_some_and(|value| crate::config_schema::peer_limit(&Value::from(value.as_str())).is_none())
+    {
+        return Err(crate::config_schema::PEER_LIMIT_ERROR);
+    }
     if params
         .get("ui_port")
         .is_some_and(|port| crate::config_schema::ui_port(&Value::from(port.as_str())).is_none())
@@ -273,6 +284,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_limits_are_editable_and_invalid_stored_values_use_the_default() {
+        let state = AppState::new("test");
+        let key = "peer_limit";
+        let default = crate::config_schema::DEFAULT_PEER_LIMIT.to_string();
+        assert_eq!(state.config_list().await[key]["default"], default);
+        state.config_set(key, json!(0)).await;
+        assert_eq!(value(&state, key).await, default);
+        for invalid in ["", "0", "-1", "1.1", "129"] {
+            assert!(validate(&HashMap::from([(key.into(), invalid.into())])).is_err());
+        }
+        for valid in ["1", "12", "128"] {
+            let params = HashMap::from([(key.into(), valid.into())]);
+            validate(&params).unwrap();
+            apply(&state, &params).await;
+            assert_eq!(value(&state, key).await, valid);
+        }
+    }
+
+    #[tokio::test]
     async fn startup_can_be_disabled_without_forgetting_the_browser() {
         let state = AppState::new("test");
         state.config_set(BROWSER, json!("system")).await;
@@ -380,7 +410,7 @@ mod tests {
 
     #[test]
     fn reject_invalid_choices_and_sync_intervals() {
-        for key in [STARTUP, OPTIONAL, "mobile_sync_interval_minutes", "ui_port"] {
+        for key in [STARTUP, OPTIONAL, "mobile_sync_interval_minutes", "ui_port", "peer_limit"] {
             assert!(validate(&HashMap::from([(key.into(), "invalid".into())])).is_err());
         }
     }

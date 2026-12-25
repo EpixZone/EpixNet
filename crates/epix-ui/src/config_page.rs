@@ -203,6 +203,10 @@ fn widget(row: &Row, kind: &str, disabled: bool) -> String {
         _ if key == "ui_port" => format!(
             "<input class='input-text' type='number' min='1' max='65535' required inputmode='numeric' {attrs} value='{value}'>"
         ),
+        _ if key == "peer_limit" => format!(
+            "<input class='input-text' type='number' min='1' max='{}' step='1' required inputmode='numeric' {attrs} value='{value}'>",
+            crate::config_schema::MAX_PEER_LIMIT
+        ),
         "minutes" => format!(
             "<input class='input-text' type='number' min='0' max='10080' step='1' required inputmode='numeric' {attrs} value='{value}'>"
         ),
@@ -254,6 +258,7 @@ fn description(key: &str) -> &'static str {
         "log_level" => "Choose which events to write to the log.",
         "mobile_sync_interval_minutes" => "Sync all active xites every 1 to 10080 minutes. Use 0 to turn sync off. Your phone schedules checks. Frequent checks can use more battery and data. Paused xites stay paused.",
         "offline" => "Stop network connections, including local discovery and mesh.",
+        "peer_limit" => "Limits outgoing peer connections for each Xite. Set a different limit in Xite properties.",
         "fileserver_port" => "Use 0 to turn off seeding.",
         "ip_external" => "Leave blank for automatic port checks and UPnP. A manual address assumes an open port without testing it. EpixNet manages Tor and I2P addresses automatically.",
         "tor" => "Always private uses Tor and I2P for peer connections and stops LAN discovery and mesh. Enable allows direct connections that reveal your IP to peers and trackers.",

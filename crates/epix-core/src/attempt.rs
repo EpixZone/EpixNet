@@ -8,6 +8,7 @@ pub enum DeferredAttempt {
     NegativeDialCache,
     FailedDialFollower,
     TorNotReady,
+    XitePeerLimit,
 }
 
 impl fmt::Display for DeferredAttempt {
@@ -16,6 +17,7 @@ impl fmt::Display for DeferredAttempt {
             Self::NegativeDialCache => "recent dial failure (negative cache)",
             Self::FailedDialFollower => "dial in flight failed",
             Self::TorNotReady => "Tor transport is not ready",
+            Self::XitePeerLimit => "Xite peer limit reached",
         })
     }
 }

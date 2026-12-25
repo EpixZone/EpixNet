@@ -78,6 +78,12 @@ async function run() {
     assert.ok(await field("ui_port").isVisible(), "reveal a hidden invalid input before focusing it");
     await page.locator(".undo:visible").click();
     await category("Network");
+    assert.equal(await field("peer_limit").inputValue(), "8");
+    for (const invalid of ["0", "1.5", "129"]) {
+      await field("peer_limit").fill(invalid);
+      assert.equal(await field("peer_limit").evaluate(el => el.checkValidity()), false);
+    }
+    await page.locator(".undo:visible").click();
     await field("ip_external").fill("192.0.2.1");
     await page.locator("#review").click();
     await field("ip_external").fill("");
@@ -201,7 +207,10 @@ async function run() {
 
     await page.locator("#category").selectOption("general");
     await field("ui_port").fill("4.3e4");
+    await page.locator("#category").selectOption("network");
+    await field("peer_limit").fill("12");
     await save();
+    assert.equal(config().peer_limit, "12");
     assert.equal(config().ui_port, "43000", "submit the integer accepted by native validation");
     if (coverageDir) await reportCoverage([...scripts, ...await page.coverage.stopJSCoverage()]);
 

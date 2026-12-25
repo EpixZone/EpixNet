@@ -273,6 +273,23 @@ impl AppState {
             return Vec::new();
         };
         let now = super::now_secs();
+        // A full table of high-ranked incumbents can otherwise spend the
+        // rotation on another old contact. Give one newly discovered route
+        // a chance even if it missed the ranked sample. Preserve the first
+        // proven peer and the announcing seed, and apply the same gates.
+        if peers.len() >= limit && limit >= 3 {
+            if let Some(newcomer) = xite.peers.peers()
+                .filter(|p| p.time_response == 0 && p.connection_errors == 0
+                    && !p.addr.is_session() && p.is_connectable() && nets.can_dial(&p.addr)
+                    && p.retry_after <= now && now.saturating_sub(p.time_found) <= 300)
+                .max_by_key(|p| p.time_found)
+            {
+                if !peers[..2].contains(&newcomer.addr) {
+                    peers.retain(|p| *p != newcomer.addr);
+                    peers.insert(2, newcomer.addr.clone());
+                }
+            }
+        }
         peers.retain(|peer| {
             nets.can_dial(peer)
                 && !opener

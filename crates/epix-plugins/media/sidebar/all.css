@@ -1002,6 +1002,16 @@ body.theme-dark .sidebar {
 .sidebar .sidebar-peer-total { display: flex; align-items: baseline; gap: 8px; margin-bottom: 14px; }
 .sidebar .sidebar-peer-total b { font-size: 32px; font-weight: 500; line-height: 1; letter-spacing: -.5px; font-variant-numeric: tabular-nums; }
 .sidebar .sidebar-peer-total span { color: var(--properties-muted); }
+.sidebar .sidebar-peer-networks {
+    width: 100%; margin-top: 12px; border-collapse: collapse;
+    font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.sidebar .sidebar-peer-networks th,
+.sidebar .sidebar-peer-networks td { padding: 4px 0; text-align: end; font-weight: 500; }
+.sidebar .sidebar-peer-networks th { color: var(--properties-muted); font-weight: 400; overflow-wrap: anywhere; }
+.sidebar .sidebar-peer-networks th:first-child { text-align: start; }
+.sidebar .sidebar-peer-networks thead { border-bottom: 1px solid var(--properties-border); }
+.sidebar .sidebar-peer-networks thead th + th { padding-inline-start: 8px; }
 .sidebar .sidebar-properties .graph-legend {
     grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px;
     margin: 12px 0 0; font-family: inherit; font-size: 12px; text-transform: none;
@@ -1016,7 +1026,8 @@ body.theme-dark .sidebar {
 .sidebar .sidebar-properties .graph { height: 4px; border-radius: 4px; background: var(--properties-border); }
 .sidebar .sidebar-properties .graph-stacked li { height: 4px; }
 .sidebar .sidebar-file-actions { margin-top: 14px; }
-.sidebar .sidebar-properties #form-addpeer { margin-top: 18px; }
+.sidebar .sidebar-properties #form-addpeer,
+.sidebar .sidebar-properties #form-peer-limit { margin-top: 18px; }
 .sidebar .sidebar-form-row { display: flex; align-items: stretch; gap: 8px; min-width: 0; }
 .sidebar .sidebar-form-row .button { flex: none; }
 .sidebar .sidebar-properties .fields .text,

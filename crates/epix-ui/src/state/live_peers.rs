@@ -10,7 +10,19 @@ use tokio::sync::Notify;
 pub struct LivePeerCounts {
     pub total: usize,
     /// Canonical Xite -> fingerprint of a returned root -> distinct identities.
-    pub roots: HashMap<String, HashMap<ObjId, usize>>,
+    pub roots: HashMap<String, HashMap<ObjId, LiveHosts>>,
+}
+
+/// The same host may serve over two networks. Count it once in the total
+/// and once on each network, regardless of how many transfer lanes it uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LiveHosts {
+    pub total: usize,
+    pub onion: usize,
+    pub i2p: usize,
+    pub local: usize,
+    pub ip: usize,
+    pub rns: usize,
 }
 
 impl LivePeerCounts {
@@ -94,25 +106,25 @@ impl AppState {
         fetcher.map_or_else(LivePeerCounts::default, |f| f.live_peer_counts())
     }
 
-    pub(super) fn host_count(
+    pub(super) fn hosts_for(
         &self,
         address: &str,
         content: Option<&Value>,
         serving: bool,
-    ) -> usize {
+    ) -> LiveHosts {
         if !serving || self.offline_by_policy() {
-            return 0;
+            return LiveHosts::default();
         }
         let canonical = canonical_address(content, address);
         if epix_crypt::is_xite_address(address) && canonical != address {
-            return 0;
+            return LiveHosts::default();
         }
         self.live_hosts
             .read()
             .expect("live hosts")
             .get(&canonical)
             .copied()
-            .unwrap_or(0)
+            .unwrap_or_default()
     }
 
     /// One sampler per node. Read local link state only. A disconnect, idle
@@ -159,10 +171,22 @@ mod tests {
             roots: HashMap::from([(
                 ADDRESS.to_owned(),
                 HashMap::from([
-                    (LivePeerCounts::fingerprint(&root).unwrap(), 2),
+                    (
+                        LivePeerCounts::fingerprint(&root).unwrap(),
+                        LiveHosts {
+                            total: 2,
+                            onion: 1,
+                            i2p: 1,
+                            ..Default::default()
+                        },
+                    ),
                     (
                         LivePeerCounts::fingerprint(&json!({"address":ADDRESS})).unwrap(),
-                        3,
+                        LiveHosts {
+                            total: 3,
+                            i2p: 3,
+                            ..Default::default()
+                        },
                     ),
                 ]),
             )]),
@@ -180,8 +204,15 @@ mod tests {
         monitor.publish(&state, counts()).await;
         for name in [ADDRESS, alias] {
             assert_eq!(state.xite_info(name).await["connected_peers"], 2);
+            assert_eq!(
+                state.sidebar_details(name).await["connected_by_network"]["i2p"],
+                1
+            );
         }
-        assert_eq!(state.host_count(alias, Some(&root), false), 0);
+        assert_eq!(
+            state.hosts_for(alias, Some(&root), false),
+            LiveHosts::default()
+        );
         assert_eq!(events.len(), 2);
         for _ in 0..2 {
             let event = events.try_recv().unwrap();
@@ -192,6 +223,10 @@ mod tests {
         assert!(events.try_recv().is_err(), "unchanged counts stay quiet");
         state.set_offline_by_policy(true);
         assert_eq!(state.xite_info(alias).await["connected_peers"], 0);
+        assert_eq!(
+            state.sidebar_details(alias).await["connected_by_network"]["i2p"],
+            0
+        );
         state.set_offline_by_policy(false);
         monitor.publish(&state, LivePeerCounts::default()).await;
         let mut losses = 0;

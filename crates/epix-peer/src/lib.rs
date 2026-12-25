@@ -3,7 +3,7 @@
 //! A xite knows a set of peers, discovered from trackers / PEX / the DHT /
 //! Reticulum announces. Each [`Peer`] carries its address, a live connection
 //! flag, a reputation, and byte counters. [`Peers`] aggregates them into the
-//! counts the UI reports (connected / connectable / onion / local / total) and
+//! counts the UI reports (connected / connectable / onion / I2P / local / total) and
 //! hands the worker a list of addresses to pull from.
 //!
 //! "Connectable" mirrors EpixNet: a peer we learned about only because it dialed
@@ -22,7 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 /// onion service can still dial onion peers if its Tor client is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DialableNets {
-    /// Direct TCP (the base transport) - true on every real node.
+    /// IP peers are reachable directly or through a ready Tor exit route.
     pub clearnet: bool,
     /// Tor onion dialing (the Tor client is up).
     pub onion: bool,
@@ -322,9 +322,13 @@ impl Peer {
         self.reputation -= 1;
     }
 
-    /// A Tor onion peer.
+    /// Count reverse sessions on the network that accepted them.
     pub fn is_onion(&self) -> bool {
-        matches!(self.addr, PeerAddr::Onion { .. })
+        self.addr.ip_type() == epix_core::IpType::Onion
+    }
+
+    pub fn is_i2p(&self) -> bool {
+        self.addr.ip_type() == epix_core::IpType::I2p
     }
 
     /// Can we dial it? IP peers with a real listen port, plus all onion/RNS
@@ -354,13 +358,14 @@ impl Peer {
     }
 }
 
-/// Aggregate peer counts, as the sidebar's peer graph renders them.
+/// Network counts cover all known endpoints, including disconnected ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerCounts {
     pub total: usize,
     pub connected: usize,
     pub connectable: usize,
     pub onion: usize,
+    pub i2p: usize,
     pub local: usize,
 }
 
@@ -713,6 +718,9 @@ impl Peers {
             if peer.is_onion() {
                 c.onion += 1;
             }
+            if peer.is_i2p() {
+                c.i2p += 1;
+            }
             if peer.is_local() {
                 c.local += 1;
             }
@@ -771,6 +779,30 @@ mod tests {
 
         let onion = Peer::new(ip("expyuzz4wqqyqhjn.onion:15441"), 0);
         assert!(onion.is_onion() && onion.is_connectable() && !onion.is_local());
+    }
+
+    #[test]
+    fn network_counts_include_saved_endpoints_and_reverse_sessions() {
+        use epix_core::IpType;
+
+        let mut peers = Peers::new();
+        let i2p = ip("example.b32.i2p:26552");
+        let incoming = PeerAddr::Session { id: [1; 32], network: IpType::I2p };
+        peers.add_many([
+            i2p.clone(),
+            i2p,
+            incoming.clone(),
+            ip("expyuzz4wqqyqhjn.onion:26552"),
+            PeerAddr::Session { id: [2; 32], network: IpType::Onion },
+            ip("192.168.1.1:26552"),
+        ], 100);
+        peers.set_connected(&incoming, true, 200);
+        let counts = peers.counts();
+        assert_eq!(counts.total, 5);
+        assert_eq!(counts.connected, 1);
+        assert_eq!(counts.i2p, 2);
+        assert_eq!(counts.onion, 2);
+        assert_eq!(counts.local, 1);
     }
 
     #[test]

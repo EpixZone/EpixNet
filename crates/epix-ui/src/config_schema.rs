@@ -13,6 +13,10 @@
 
 use crate::state::{DEFAULT_CHAIN_EVM_RPC_URL, DEFAULT_CHAIN_EXPLORER_URL, DEFAULT_VOLUNTEER_QUOTA};
 
+pub const DEFAULT_PEER_LIMIT: usize = 8;
+pub const MAX_PEER_LIMIT: usize = 128;
+pub const PEER_LIMIT_ERROR: &str = "Enter a whole number from 1 to 128 peers.";
+
 /// Editable node config keys shown on the Config page:
 /// `(section, key, label, default, kind)`. Keep each section contiguous.
 /// The form combines related keys without changing the command API.
@@ -37,6 +41,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ("Background sync", "mobile_sync_interval_minutes", "Sync interval (minutes)", "0", "minutes"),
     // --- Network
     ("Network", "offline", "Offline mode", "false", "bool"),
+    ("Network", "peer_limit", "Default maximum peers per Xite", "8", "text"),
     (
         "Network",
         "fileserver_ip_type",
@@ -209,6 +214,17 @@ pub fn ui_port(value: &serde_json::Value) -> Option<u16> {
         _ => value.as_u64().and_then(|port| u16::try_from(port).ok()),
     }?;
     (port != 0).then_some(port)
+}
+
+/// Shared by the Config form, WebSocket commands and persisted preferences.
+pub fn peer_limit(value: &serde_json::Value) -> Option<usize> {
+    let limit = match value {
+        serde_json::Value::String(text) if text.trim().bytes().all(|byte| byte.is_ascii_digit()) => {
+            text.trim().parse().ok()?
+        }
+        _ => usize::try_from(value.as_u64()?).ok()?,
+    };
+    (1..=MAX_PEER_LIMIT).contains(&limit).then_some(limit)
 }
 
 /// Zero is the explicit off switch. Invalid persisted values also fail closed.
