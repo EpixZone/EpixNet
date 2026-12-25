@@ -253,13 +253,20 @@ async function noOverflow(page) {
     assert.equal((await call(page, "siteInfo")).size_limit, 275);
     results.cases.push({items: [9], check: "Negative storage limit rejects visibly; valid limit changes actual backend state"});
 
+    // Each save also refreshes the panel. Wait for the acknowledged HTML
+    // before touching the next switch so an older reply cannot reset it
+    // between the click and Playwright's checked-state assertion.
+    await refresh(page);
     if (await page.locator("#checkbox-downloadoptional").isChecked()) {
       assert.equal(await action(page, "siteSetDownloadoptional", () => page.locator("#checkbox-downloadoptional").uncheck()), "ok");
+      await refresh(page);
     }
     assert.equal(await action(page, "siteSetAutodownloadoptional", () => page.locator("#checkbox-autodownloadoptional").check()), "ok");
     let info = await call(page, "siteInfo");
     assert.equal(info.settings.download_optional, true); assert.equal(info.settings.autodownloadoptional, true);
     await refresh(page);
+    assert.equal(await page.locator("#checkbox-autodownloadoptional").isChecked(), true);
+    assert.equal(await page.locator("#checkbox-downloadoptional").isChecked(), true);
     assert.equal(await action(page, "siteSetDownloadoptional", () => page.locator("#checkbox-downloadoptional").uncheck()), "ok");
     info = await call(page, "siteInfo");
     assert.equal(info.settings.download_optional, false); assert.equal(info.settings.autodownloadoptional, false);
