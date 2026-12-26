@@ -326,9 +326,13 @@ impl AppState {
         let peers = {
             let xites = self.xites.read().await;
             let Some(xite) = xites.get(address) else { return Vec::new() };
-            xite.peers.connectable_for_updates(per_network, nets, super::now_secs(), |peer| {
-                !opener.as_ref().is_some_and(|o| o.control_dial_deferred(peer))
-            })
+            xite.peers.connectable_for_updates_with_live(
+                per_network,
+                nets,
+                super::now_secs(),
+                |peer| !opener.as_ref().is_some_and(|o| o.control_dial_deferred(peer)),
+                |peer| opener.as_ref().is_some_and(|o| o.control_link_reusable(peer)),
+            )
         };
         let peers = self.append_fetch_seeds(address, peers).await;
         let mut peers = self.finish_update_candidates(address, peers, None).await;
@@ -647,6 +651,44 @@ mod tests {
         assert_eq!(peers.len(), 7);
         assert!(!peers.contains(&i2p(0)));
         assert!(peers.iter().all(|p| p.peer_network() == PeerNetwork::I2p));
+    }
+
+    #[tokio::test]
+    async fn root_checks_reuse_filtered_links_without_displacing_the_announce_seed() {
+        struct Links {
+            live: PeerAddr,
+            deferred: PeerAddr,
+        }
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Links {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                *peer == self.live || *peer == self.deferred
+            }
+            fn control_dial_deferred(&self, peer: &PeerAddr) -> bool {
+                *peer == self.deferred
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("ordering candidates must never open a link")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = reader(&dir).await;
+        let peers = (41920..41925).map(|port| PeerAddr::parse(&format!("127.0.0.1:{port}")).unwrap());
+        state.add_peers(ADDRESS, peers).await;
+        let ranked = state.root_update_candidate_peers(ADDRESS, 10).await;
+        assert_eq!(ranked.len(), 5);
+        let seed = ranked[2].clone();
+        let live = ranked[4].clone();
+        state.xites.write().await.get_mut(ADDRESS).unwrap().sync.seed = Some(seed.clone());
+        state.set_link_opener(Arc::new(Links {
+            live: live.clone(), deferred: ranked[3].clone(),
+        })).await;
+        assert_eq!(
+            state.root_update_candidate_peers(ADDRESS, 10).await,
+            [live, seed, ranked[0].clone(), ranked[1].clone()]
+        );
     }
 
     #[test]

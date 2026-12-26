@@ -30,6 +30,12 @@ pub trait PeerLink: Send + Sync {
 /// client and the transports); without it the pool simply stays empty.
 #[async_trait]
 pub trait LinkOpener: Send + Sync {
+    /// A scheduling hint only. Inspect the authenticated control lane
+    /// without dialing, borrowing it or extending its idle lifetime.
+    fn control_link_reusable(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
     /// A cached failure is not a new network attempt.
     fn control_dial_deferred(&self, _peer: &PeerAddr) -> bool {
         false

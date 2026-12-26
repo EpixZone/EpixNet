@@ -339,7 +339,7 @@ impl PeerBudget {
                 {
                     // A stale or unverified reply cannot replace the only
                     // host that matched a locally verified manifest.
-                    if root.matched {
+                    if root.matched_idle.is_some() {
                         if confirmed.insert(xite) {
                             sources.remove(xite.as_str());
                         }
@@ -954,7 +954,11 @@ mod tests {
             signed(&pool, "post", &p, 8);
             if i == 0 {
                 let link = pool.live(&p, 0).unwrap();
-                link.3.note_root_digest("post", Some(epix_blob::ObjId::of(b"current")), true);
+                link.3.note_root_digest(
+                    "post",
+                    Some(epix_blob::ObjId::of(b"current")),
+                    Some(epix_edx::server::MATCHED_ROOT_IDLE),
+                );
             }
             tokio::time::advance(Duration::from_secs(1)).await;
         }
@@ -964,6 +968,24 @@ mod tests {
         tokio::time::advance(LINK_POOL_IDLE).await;
         assert_eq!(pool.live_peer_counts().total, 1);
         assert!(pool.conns.lock().unwrap().contains_key(&(peer(0), 0)));
+        tokio::time::advance(epix_edx::server::IDLE_TIMEOUT - LINK_POOL_IDLE).await;
+        assert_eq!(pool.live_peer_counts().total, 1, "the next scheduled check can reuse the match");
+        tokio::time::advance(epix_edx::server::MATCHED_ROOT_IDLE - epix_edx::server::IDLE_TIMEOUT).await;
+        assert_eq!(pool.live_peer_counts().total, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matching_get_signed_keeps_the_ordinary_remote_deadline() {
+        let pool = Arc::new(LinkPool::default());
+        let p = peer(1);
+        let _remote = connect(&pool, &p, 0);
+        signed(&pool, "post", &p, 8);
+        let activity = pool.live(&p, 0).unwrap().3;
+        let digest = activity.roots.lock().unwrap()["post"].id;
+        let file = br#"{"address":"post","modified":1}"#;
+        activity.note_checked_root("post", Some(file), Some(digest));
+        tokio::time::advance(LINK_POOL_IDLE).await;
+        assert_eq!(pool.live_peer_counts().total, 1);
         tokio::time::advance(epix_edx::server::IDLE_TIMEOUT - LINK_POOL_IDLE).await;
         assert_eq!(pool.live_peer_counts().total, 0);
     }

@@ -615,6 +615,20 @@ impl Peers {
         now: i64,
         eligible: impl Fn(&PeerAddr) -> bool,
     ) -> Vec<PeerAddr> {
+        self.connectable_for_updates_with_live(limit, nets, now, eligible, |_| false)
+    }
+
+    /// Check already open links before a fresh dial can evict them. Apply
+    /// this preference within each sample so it cannot change which peers
+    /// are checked, suppress exploration or crowd out another network.
+    pub fn connectable_for_updates_with_live(
+        &self,
+        limit: usize,
+        nets: DialableNets,
+        now: i64,
+        eligible: impl Fn(&PeerAddr) -> bool,
+        reusable: impl Fn(&PeerAddr) -> bool,
+    ) -> Vec<PeerAddr> {
         let ranked = self.ranked_dialable(nets, now, false, true);
         let ready = ranked.into_iter().filter(|p| {
             nets.can_dial(&p.addr) && (p.connected || p.retry_after <= now) && eligible(&p.addr)
@@ -623,6 +637,9 @@ impl Peers {
         let mut out = Vec::new();
         for peers in groups {
             let mut sample = Self::sample(&peers, limit, now, 1);
+            // Snapshot liveness once per selected peer, before reserving
+            // the newcomer slot. Preserve rankings within each tier.
+            sample.sort_by_cached_key(|peer| !reusable(peer));
             // Give a new source a chance against a full set of old hosts.
             // Keep room at the front for the best peer and an announcing seed.
             if limit >= 3 && peers.len() >= limit {
@@ -883,6 +900,15 @@ mod tests {
             assert!(selected[..2].contains(&addr(0)));
             assert!(selected[..6].contains(&addr(64)));
         }
+        let mut live_first = peers.connectable_for_updates_with_live(
+            10, DialableNets::all(), now, |_| true, |p| *p == tor(3) || *p == i2p(4),
+        );
+        assert!(live_first[..2].contains(&tor(3)) && live_first[..2].contains(&i2p(4)));
+        assert_eq!(live_first[4..6], selected[4..6]);
+        assert_eq!(selected.len(), live_first.len());
+        assert!(selected.iter().all(|peer| live_first.contains(peer)));
+        live_first.retain(|p| *p != tor(3) && *p != i2p(4) && *p != tor(64) && *p != i2p(64));
+        assert_eq!(live_first[..4], selected[..4]);
     }
 
     #[test]

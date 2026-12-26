@@ -82,10 +82,14 @@ pub mod caps {
     /// Understands user directory pages. Each Xite decides whether to serve them.
     pub const USER_PAGE: u32 = 1 << 8;
     /// Can exchange the same complete Hello proofs as fixed-width bytes.
-    /// A binary Hello requests a binary HelloAck. Ordinary Hello stays text.
+    /// A binary Hello requests a binary HelloAck.
     pub const BINARY_HELLO: u32 = 1 << 9;
     /// Supports a conditional check of an already verified root manifest.
     pub const CONDITIONAL_ROOT: u32 = 1 << 10;
+    /// With BINARY_HELLO, accepts a binary HelloAck even on first contact.
+    /// A tagged binary Hello can also request omission of the responder's
+    /// public ML-DSA key when the dialer has the same key on hand.
+    pub const COMPACT_HELLO: u32 = 1 << 11;
     /// Original name for the same negotiated bit.
     pub use USER_PAGE as XID_PAGE;
 
@@ -497,7 +501,7 @@ mod tests {
         let bits = [
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
-            caps::USER_PAGE, caps::BINARY_HELLO, caps::CONDITIONAL_ROOT,
+            caps::USER_PAGE, caps::BINARY_HELLO, caps::CONDITIONAL_ROOT, caps::COMPACT_HELLO,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -508,6 +512,7 @@ mod tests {
 
         assert!(caps::supports(combined, caps::INLINE_MERGE));
         assert_eq!(caps::CONDITIONAL_ROOT, 1 << 10);
+        assert_eq!(caps::COMPACT_HELLO, 1 << 11);
         assert!(caps::supports(combined, caps::MESH | caps::INLINE_MERGE));
         assert!(!caps::supports(caps::MESH, caps::INLINE_MERGE));
     }

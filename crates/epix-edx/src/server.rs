@@ -81,6 +81,9 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an established connection may sit idle (no request) before it
 /// is dropped and its inbound slot released.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Leave room for the next five-minute check, only on links where the
+/// reader and host just confirmed the same root. No periodic keepalive.
+pub const MATCHED_ROOT_IDLE: Duration = Duration::from_secs(360);
 /// A GetRange for an OBJECT no larger than this is treated as first-paint
 /// (index.html, bundles, small assets), exempt from choking up to the
 /// per-peer free budget. Keyed on the object's total size, not the request
@@ -400,6 +403,22 @@ fn check_identity(
     Ok(PeerIdentity { node_pk, address, caps: peer_caps, version })
 }
 
+/// An endpoint-local encoding hint from a verified HelloAck. Every
+/// connection still authenticates both keys against its own Noise binding.
+#[derive(Default)]
+pub struct HelloHint {
+    caps: u32,
+    public: Option<Box<binary_hello::ResponderKey>>,
+}
+
+impl HelloHint {
+    pub(crate) fn from_caps(caps: u32) -> Self {
+        Self { caps, public: None }
+    }
+}
+
+const COMPACT_CAPS: u32 = caps::BINARY_HELLO | caps::COMPACT_HELLO;
+
 /// Client side of the handshake: send Hello, await + verify HelloAck.
 pub async fn client_hello(
     conn: &Conn,
@@ -407,7 +426,8 @@ pub async fn client_hello(
     listen: Vec<epix_core::PeerAddr>,
     handshake_hash: Option<[u8; 32]>,
 ) -> std::io::Result<PeerIdentity> {
-    client_hello_inner(conn, ctx, listen, handshake_hash, false).await
+    let (identity, _) = client_hello_inner(conn, ctx, listen, handshake_hash, None).await?;
+    Ok(identity)
 }
 
 pub(crate) async fn client_hello_inner(
@@ -415,28 +435,46 @@ pub(crate) async fn client_hello_inner(
     ctx: &ServeCtx,
     listen: Vec<epix_core::PeerAddr>,
     handshake_hash: Option<[u8; 32]>,
-    binary: bool,
-) -> std::io::Result<PeerIdentity> {
+    previous: Option<&HelloHint>,
+) -> std::io::Result<(PeerIdentity, HelloHint)> {
     let handshake_hash = conn.binding.or(handshake_hash);
     let proof = binding_sig(ctx, handshake_hash.as_ref(), noise::Role::Initiator)?;
+    let prior = previous.map_or(0, |hint| hint.caps & ctx.caps);
+    let binary = conn.binding.is_some() && caps::supports(prior, caps::BINARY_HELLO);
+    let requested = previous
+        .filter(|_| caps::supports(prior, COMPACT_CAPS))
+        .and_then(|hint| hint.public.as_deref())
+        .zip(conn.binding.as_ref());
+    let mut binding_sig = if binary { binary_hello::pack(&proof)? } else { proof };
+    if let Some((key, hash)) = requested {
+        binding_sig.extend_from_slice(&binary_hello::key_tag(hash, key));
+    }
     let hello = Hello {
         net: NET_ID.into(),
         node_pk: epix_crypt::private_to_compressed_pubkey(&ctx.privatekey)
             .map_err(std::io::Error::other)?,
-        binding_sig: if binary { binary_hello::pack(&proof)? } else { proof },
+        binding_sig,
         caps: ctx.caps,
         listen: listen.into_iter().filter(|peer| !peer.is_session()).collect(),
         version: ctx.version.clone(),
     };
     match conn.request(Req::Hello(hello)).await? {
         Resp::HelloAck(mut ack) => {
-            if binary {
+            let mut hint = HelloHint::default();
+            if conn.binding.is_some() && caps::supports(ack.caps & ctx.caps, COMPACT_CAPS) {
+                let (proof, public) = binary_hello::unpack_ack(
+                    &ack.binding_sig,
+                    requested.map(|(key, _)| key),
+                )?;
+                ack.binding_sig = proof;
+                hint.public = Some(public);
+            } else if binary {
                 if !caps::supports(ack.caps & ctx.caps, caps::BINARY_HELLO) {
                     return Err(std::io::Error::other("missing binary Hello capability"));
                 }
                 ack.binding_sig = binary_hello::unpack(&ack.binding_sig)?;
             }
-            check_identity(
+            let identity = check_identity(
                 &ack.net,
                 &ack.node_pk,
                 &ack.binding_sig,
@@ -445,7 +483,11 @@ pub(crate) async fn client_hello_inner(
                 handshake_hash.as_ref(),
                 noise::Role::Responder,
             )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            if conn.binding.is_some() {
+                hint.caps = identity.caps;
+            }
+            Ok((identity, hint))
         }
         Resp::Err { code, msg } => Err(std::io::Error::other(format!("hello refused {code}: {msg}"))),
         other => Err(std::io::Error::new(
@@ -478,15 +520,23 @@ async fn hello_gate(
             .await;
         return None;
     };
-    // Only the fixed binary length selects this encoding. Both peers sign
-    // the capability, and we answer in kind only after verifying the caller.
-    let binary = hello.binding_sig.len() == binary_hello::WIRE_LEN;
-    if binary {
+    // Only fixed lengths select the binary encodings. The optional tag
+    // influences the reply only after verifying the caller's signed caps.
+    let compact = conn.binding.is_some() && caps::supports(hello.caps & ctx.caps, COMPACT_CAPS);
+    let binary = matches!(
+        hello.binding_sig.len(),
+        binary_hello::WIRE_LEN | binary_hello::TAGGED_LEN
+    );
+    let tag = if binary {
         if handshake_hash.is_none() || !caps::supports(hello.caps & ctx.caps, caps::BINARY_HELLO) {
             return None;
         }
-        hello.binding_sig = binary_hello::unpack(&hello.binding_sig).ok()?;
-    }
+        let (proof, tag) = binary_hello::unpack_hello(&hello.binding_sig, compact).ok()?;
+        hello.binding_sig = proof;
+        tag
+    } else {
+        None
+    };
     let checked = check_identity(
         &hello.net,
         &hello.node_pk,
@@ -508,7 +558,11 @@ async fn hello_gate(
     let ack = HelloAck {
         net: NET_ID.into(),
         node_pk: epix_crypt::private_to_compressed_pubkey(&ctx.privatekey).ok()?,
-        binding_sig: if binary { binary_hello::pack(&proof).ok()? } else { proof },
+        binding_sig: if binary || compact {
+            binary_hello::pack_ack(&proof, conn.binding.as_ref().zip(tag)).ok()?
+        } else {
+            proof
+        },
         caps: ctx.caps,
         observed: None,
         version: ctx.version.clone(),
@@ -656,12 +710,18 @@ enum RequestAdmission {
 async fn next_request(
     incoming: &mut mpsc::Receiver<Incoming>,
     reap_idle: bool,
+    matched_until: &Mutex<Option<tokio::time::Instant>>,
 ) -> Option<Incoming> {
-    if reap_idle {
-        tokio::time::timeout(IDLE_TIMEOUT, incoming.recv()).await.ok().flatten()
-    } else {
-        incoming.recv().await
+    if !reap_idle {
+        return incoming.recv().await;
     }
+    // The handler can finish while this receive is already waiting.
+    // Only a successful RootMatch grants grace, measured from admission.
+    if let Ok(request) = tokio::time::timeout(IDLE_TIMEOUT, incoming.recv()).await {
+        return request;
+    }
+    let deadline = (*matched_until.lock().expect("matched root deadline"))?;
+    tokio::time::timeout_at(deadline, incoming.recv()).await.ok().flatten()
 }
 
 /// Assign Updates and dependency serves to their independent bounded lanes.
@@ -730,8 +790,9 @@ async fn serve_requests(
     // keeps reverse serving until the incoming channel closes.
     let serves = Arc::new(Semaphore::new(MAX_CONCURRENT_SERVES));
     let updates = Arc::new(Semaphore::new(MAX_CONCURRENT_UPDATES));
+    let matched_until = Arc::new(Mutex::new(None));
     loop {
-        let Some(inc) = next_request(&mut incoming, reap_idle).await else {
+        let Some(inc) = next_request(&mut incoming, reap_idle, &matched_until).await else {
             break;
         };
         if let Some(on_request) = &hooks.on_request {
@@ -760,8 +821,15 @@ async fn serve_requests(
         let ctx = ctx.clone();
         let identity = identity.clone();
         let on_complete = hooks.on_complete.clone();
+        let grace = (reap_idle && matches!(inc.req, Req::CheckRoot { .. }))
+            .then(|| (matched_until.clone(), tokio::time::Instant::now() + MATCHED_ROOT_IDLE));
         tokio::spawn(async move {
-            handle(conn, ctx, identity, reach, inc).await;
+            if handle(conn, ctx, identity, reach, inc).await {
+                if let Some((until, deadline)) = grace {
+                    let mut current = until.lock().expect("matched root deadline");
+                    *current = (*current).max(Some(deadline));
+                }
+            }
             if let Some(on_complete) = on_complete {
                 on_complete();
             }
@@ -774,13 +842,14 @@ async fn serve_requests(
     (*identity).clone()
 }
 
+/// True only after answering an exact conditional root match.
 async fn handle(
     conn: Conn,
     ctx: Arc<ServeCtx>,
     identity: Arc<PeerIdentity>,
     reach: Reach,
     inc: Incoming,
-) {
+) -> bool {
     let stream = inc.stream;
     if matches!(&inc.req, Req::CheckRoot { .. })
         && !caps::supports(ctx.caps & identity.caps, caps::CONDITIONAL_ROOT)
@@ -788,7 +857,7 @@ async fn handle(
         let _ = conn.respond(stream, Resp::Err {
             code: err::UNSUPPORTED, msg: "conditional root check not negotiated".into(),
         }).await;
-        return;
+        return false;
     }
     if let Req::GetSigned { xite, .. }
         | Req::CheckRoot { xite, .. }
@@ -818,7 +887,7 @@ async fn handle(
             serve_get_signed(conn, ctx, stream, xite, inner_path, None).await;
         }
         Req::CheckRoot { xite, nonce, check } => {
-            serve_get_signed(conn, ctx, stream, xite, "content.json".into(), Some((nonce, check))).await;
+            return serve_get_signed(conn, ctx, stream, xite, "content.json".into(), Some((nonce, check))).await;
         }
         Req::ListSigned { xite, since } => {
             let entries = ctx.provider.list_signed(&xite, since).await;
@@ -897,6 +966,7 @@ async fn handle(
             serve_announce(conn, ctx, identity, stream, payload).await;
         }
     }
+    false
 }
 
 /// The reply for a control request on a node that doesn't serve control.
@@ -960,14 +1030,13 @@ async fn serve_get_signed(
     xite: String,
     inner_path: String,
     condition: Option<([u8; 32], [u8; 32])>,
-) {
+) -> bool {
     match ctx.provider.get_signed(&xite, &inner_path).await {
         Some(bytes) => {
             if let Some((nonce, check)) = condition {
                 let (digest, proof) = crate::msg::root_challenge(&xite, &nonce, &bytes);
                 if digest == check {
-                    let _ = conn.respond(stream, Resp::RootMatch { proof: proof.into() }).await;
-                    return;
+                    return conn.respond(stream, Resp::RootMatch { proof: proof.into() }).await.is_ok();
                 }
             }
             serve_signed(conn, stream, bytes).await;
@@ -981,6 +1050,7 @@ async fn serve_get_signed(
                 .await;
         }
     }
+    false
 }
 
 /// Answer `HasXite` with the provider's summary, or NOT_FOUND.

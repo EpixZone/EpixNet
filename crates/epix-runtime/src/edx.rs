@@ -17,7 +17,7 @@ use epix_edx::conn::{Conn, Incoming};
 use epix_edx::msg::{caps, Hello, Req};
 use epix_edx::sched::{needed_groups, Deadline, PeerHandle, Swarm};
 use epix_edx::server::{
-    client_hello, serve, serve_authenticated_observed, ControlProvider, PeerIdentity, ServeCtx,
+    serve, serve_authenticated_observed, ControlProvider, PeerIdentity, ServeCtx,
     SignedProvider, UpdateSource,
 };
 use epix_edx::sim::Class;
@@ -34,8 +34,8 @@ use epix_ui::state::{
 use epix_ui::AppState;
 
 mod incoming_session;
-mod onion_reconnect;
 mod peer_budget;
+mod reconnect;
 mod recovery;
 #[cfg(test)]
 mod evx_connect_tests;
@@ -52,6 +52,7 @@ const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
     | caps::EVX_CONNECT
     | caps::USER_PAGE
     | caps::BINARY_HELLO
+    | caps::COMPACT_HELLO
     | caps::CONDITIONAL_ROOT;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
@@ -1868,7 +1869,9 @@ struct LinkActivityState {
 struct RootObservation {
     id: ObjId,
     seen: tokio::time::Instant,
-    matched: bool,
+    // A matching full file proves hosting too. Only a RootMatch reply
+    // grants the host's extra minute for the next scheduled check.
+    matched_idle: Option<std::time::Duration>,
 }
 
 type LinkActivity = Arc<LinkActivityState>;
@@ -1900,15 +1903,21 @@ impl LinkActivityState {
         let digest = bytes.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
             .filter(|v| v.get("address").and_then(|a| a.as_str()) == Some(canonical))
             .and_then(|v| LivePeerCounts::fingerprint(&v));
-        self.note_root_digest(canonical, digest, digest.is_some() && digest == expected);
+        let matched = (digest.is_some() && digest == expected).then_some(epix_edx::server::IDLE_TIMEOUT);
+        self.note_root_digest(canonical, digest, matched);
     }
 
-    fn note_root_digest(&self, canonical: &str, digest: Option<ObjId>, matched: bool) {
+    fn note_root_digest(
+        &self,
+        canonical: &str,
+        digest: Option<ObjId>,
+        matched_idle: Option<std::time::Duration>,
+    ) {
         let mut roots = self.roots.lock().expect("link roots");
         if let Some(id) = digest {
             roots.retain(|_, root| root.seen.elapsed() < Self::ROOT_TTL);
             roots.insert(canonical.to_owned(), RootObservation {
-                id, seen: tokio::time::Instant::now(), matched,
+                id, seen: tokio::time::Instant::now(), matched_idle,
             });
         } else {
             roots.remove(canonical);
@@ -1936,7 +1945,7 @@ type DialGateTestPause = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot
 #[derive(Default)]
 struct LinkPool {
     peer_budget: Mutex<peer_budget::PeerBudget>,
-    onion_reconnects: onion_reconnect::OnionReconnects,
+    reconnects: reconnect::Reconnects,
     conns: Mutex<HashMap<LinkKey, PooledLink>>,
     /// Recent dial FAILURES, so back-to-back passes (a clone's merge sweep,
     /// the union fetch per merge file) do not re-dial the same dead peer and
@@ -1989,9 +1998,9 @@ impl PooledLink {
             && (self.borrowed()
                 || now.saturating_duration_since(self.activity.last()) < LINK_POOL_IDLE
                 // Keep a proven reverse-push path available between five-minute
-                // checks. Never extend the remote server's idle deadline.
+                // checks, including a short window for scheduling jitter.
                 || self.activity.roots.lock().expect("link roots").values().any(|root| {
-                    root.matched && now.saturating_duration_since(root.seen) < epix_edx::server::IDLE_TIMEOUT
+                    root.matched_idle.is_some_and(|idle| now.saturating_duration_since(root.seen) < idle)
                 }))
     }
 }
@@ -2811,29 +2820,24 @@ impl RuntimeEdxFetcher {
             }
             let (reg, stream) =
                 ConnHandle::new(Direction::Out, peer.clone()).attach(stream);
-            // Every route verifies a fresh Hello before activation.
-            let (conn, incoming, identity, reach) =
-                if self.link_pool.onion_reconnects.take(peer, lane) {
-                    // Only the replacement of a still-pooled link has a
-                    // current capability advertisement. A cold dial (including
-                    // after a failed replacement) always uses the text proof.
-                    let caps = self.link_pool.live(peer, lane).map_or(0, |link| link.1.caps);
-                    let (conn, incoming, identity) =
-                        epix_edx::link::redial_onion_authenticated(stream, &ctx, listen, caps)
-                            .await.map_err(|e| e.to_string())?;
-                    (conn, incoming, identity, Reach::Overlay)
-                } else {
-                    let link = epix_edx::link::dial(stream).await.map_err(|e| e.to_string())?;
-                    let reach = if matches!(peer, PeerAddr::Ip(_)) {
-                        Reach::Clearnet
-                    } else {
-                        Reach::Overlay
-                    };
-                    let identity = client_hello(&link.conn, &ctx, listen, Some(link.handshake_hash))
-                        .await.map_err(|e| e.to_string())?;
-                    (link.conn, link.incoming, identity, reach)
-                };
-            self.link_pool.onion_reconnects.authenticated(peer, lane);
+            // Keep wire hints independent of socket eviction. Every route
+            // verifies a fresh Hello before remembering or activating it.
+            use epix_edx::link::DialMode;
+            let previous = self.link_pool.reconnects.take(peer, lane);
+            let mode = match (peer, previous.as_ref()) {
+                (PeerAddr::Onion { .. }, Some(hint)) => DialMode::ReturningOnion(hint),
+                (_, Some(hint)) => DialMode::Returning(hint),
+                (_, None) => DialMode::First,
+            };
+            let (conn, incoming, identity, hint) =
+                epix_edx::link::dial_authenticated(stream, &ctx, listen, mode)
+                    .await.map_err(|e| e.to_string())?;
+            self.link_pool.reconnects.authenticated(peer, lane, hint);
+            let reach = if matches!(peer, PeerAddr::Ip(_)) {
+                Reach::Clearnet
+            } else {
+                Reach::Overlay
+            };
             // List it only once the peer proved it speaks EDX, so a port scan
             // or a half-open TCP connect never shows up on the Stats page.
             reg.activate();
@@ -2914,7 +2918,9 @@ impl RuntimeEdxFetcher {
                 // Only a valid reply to this attempt's challenge gets here.
                 // Use the fingerprint we verified locally, never a peer claim.
                 let verified = conditional.expect("conditional request requires a verified root");
-                activity.note_root_digest(address, Some(verified.fingerprint()), true);
+                activity.note_root_digest(
+                    address, Some(verified.fingerprint()), Some(epix_edx::server::MATCHED_ROOT_IDLE),
+                );
                 SignedReply::Unchanged
             }
             Ok(Err(_)) | Err(_) => {
@@ -6826,6 +6832,13 @@ impl PeerLink for WarmLink {
 
 #[async_trait::async_trait]
 impl LinkOpener for RuntimeEdxFetcher {
+    fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+        // live() would renew the idle lease just for appearing in a list.
+        self.link_pool.conns.lock().expect("link pool")
+            .get(&(peer.clone(), 0))
+            .is_some_and(|link| link.reusable(tokio::time::Instant::now()))
+    }
+
     fn control_dial_deferred(&self, peer: &PeerAddr) -> bool {
         self.link_pool.failed.lock().expect("link pool")
             .get(&(peer.clone(), 0))
@@ -10244,7 +10257,10 @@ mod tests {
                 // No live-view watcher, polling loop or listener on the phone.
                 assert!(!reader.resync_xite(&xite_addr).await.unwrap());
                 let link = phone.link_pool.live(&PeerAddr::Ip(receiver_addr), 0).unwrap();
-                assert!(link.3.roots.lock().unwrap()[&xite_addr].matched);
+                assert_eq!(
+                    link.3.roots.lock().unwrap()[&xite_addr].matched_idle,
+                    Some(epix_edx::server::MATCHED_ROOT_IDLE),
+                );
                 assert!(epix_protocol::registry::snapshot().iter().any(|row| {
                     row.direction == Direction::Out && row.addr == PeerAddr::Ip(receiver_addr)
                         && row.last_cmd_sent == "CheckRoot"
