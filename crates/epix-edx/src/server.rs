@@ -1935,7 +1935,8 @@ mod tests {
             let task = tokio::spawn(serve_authenticated(
                 server, incoming, Arc::new(ctx), identity, Reach::Overlay,
             ));
-            let nonce = [1; 32];
+            let mut nonce = [0; 32];
+            getrandom::fill(&mut nonce).expect("generate a fresh root challenge nonce");
             let (check, _) = crate::msg::root_challenge("forum", &nonce, b"root");
             let req = Req::CheckRoot { xite: "forum".into(), nonce, check: check.into() };
             let reply = client.request(req).await.unwrap();
