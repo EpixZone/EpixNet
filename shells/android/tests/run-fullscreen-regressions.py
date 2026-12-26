@@ -153,6 +153,8 @@ class Shell : Activity() {
     var startupPageUrl: String? = null
     var startupPageStarted = false
     var splashOverlay: Any? = null
+    private val startupPresentation = StartupPresentation()
+    private fun hideSplash() { splashOverlay = null }
     var lastTouchY = 0f
     var touchAccum = 0f
     val DISABLED_ALPHA = .3f
@@ -321,12 +323,22 @@ fun main() {
     val starting = Shell()
     val startup = starting.add()
     starting.showTab(0)
+    starting.splashOverlay = Any()
     starting.loadStartupPage(startup, url)
     starting.onPageStart(startup, url)
     startup.isOpen = false
     starting.onKill(startup)
     verify(startup.loads == listOf(url, url) && !starting.startupPageStarted && starting.startupSession === startup,
         "a lost initial page waits for the new navigation before completing startup")
+    val startupCallbacks = starting.Callbacks(starting.currentTab)
+    startupCallbacks.onFirstContentfulPaint(startup)
+    verify(starting.splashOverlay != null && starting.currentTab.restoring,
+        "a blank paint after renderer loss keeps the splash and recovery guard")
+    starting.onPageStart(startup, url)
+    starting.currentTab.hasNonBlankLocation = true
+    startupCallbacks.onFirstContentfulPaint(startup)
+    verify(starting.splashOverlay == null && !starting.currentTab.restoring && starting.startupSession === startup,
+        "the restored page's first paint hides the splash while startup waits for page stop")
 
     val root=Shell();root.isTaskRoot=true;val rootPage=root.add();root.showTab(0)
     verify(root.browserBackCallback.isEnabled && root.backButton.alpha==root.DISABLED_ALPHA,"root system Back is handled while the toolbar still reflects page history")
@@ -359,5 +371,6 @@ with tempfile.TemporaryDirectory(prefix="epix-fullscreen-") as directory:
     path=Path(directory);(path/'Fullscreen.kt').write_text(kotlin);(path/'MotionEvent.kt').write_text(motion)
     subprocess.run([os.environ['KOTLINC'],str(path/'Fullscreen.kt'),str(path/'MotionEvent.kt'),
                     str(root/'app/src/main/java/zone/epix/app/PendingOperations.kt'),
+                    str(root/'app/src/main/java/zone/epix/app/StartupPresentation.kt'),
                     '-no-reflect','-include-runtime','-d',str(path/'tests.jar')],check=True)
     subprocess.run([str(Path(os.environ['JAVA_HOME'])/'bin/java'),'-jar',str(path/'tests.jar')],check=True)
