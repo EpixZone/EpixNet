@@ -261,7 +261,7 @@ fn description(key: &str) -> &'static str {
         "peer_limit" => "Limits outgoing peer connections for each Xite. Set a different limit in Xite properties.",
         "fileserver_port" => "Use 0 to turn off seeding.",
         "ip_external" => "Leave blank for automatic port checks and UPnP. A manual address assumes an open port without testing it. EpixNet manages Tor and I2P addresses automatically.",
-        "tor" => "Always private uses Tor and I2P for peer connections and stops LAN discovery and mesh. Enable allows direct connections that reveal your IP to peers and trackers.",
+        "tor" => "Private only uses Tor or I2P as soon as either is ready. IP destinations require a Tor exit. Direct connections, LAN discovery and mesh stay off. Allowing direct IP exposes your address to peers and trackers.",
         "tor_use_bridges" => "Snowflake also starts automatically if Tor is blocked.",
         "i2p" => "Reach and host peers over I2P. The embedded router starts in the background.",
         "i2p_sam_port" => "Used only with an external I2P router.",

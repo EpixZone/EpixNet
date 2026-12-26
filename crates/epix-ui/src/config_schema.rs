@@ -55,14 +55,12 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "Tor & I2P",
         "tor",
-        // "Enable" is easy to read as "I am anonymous now" - it is not. It
-        // routes .onion peers over Tor and dials every clearnet peer directly,
-        // from the real IP, which the trackers also see. Say so in the option
-        // itself: by the time someone reads a tooltip they have already chosen.
-        "Tor routing",
+        // Keep the existing saved values. The choice controls whether IP
+        // peers can be dialed directly, independently of the I2P router.
+        "Peer routing",
         "always",
-        "select:Disable=disable|Enable (IP visible on clearnet)=enable|\
-         Always private (Tor/I2P)=always",
+        "select:Private only (Tor and I2P)=always|\
+         Allow direct IP and Tor=enable|Allow direct IP without Tor=disable",
     ),
     #[cfg(feature = "bridges")]
     ("Tor & I2P", "tor_use_bridges", "Use Tor bridges", "false", "bool"),

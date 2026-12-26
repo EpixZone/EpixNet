@@ -9,7 +9,7 @@ EpixNet supports **Tor** and **I2P** in builds that include those features. Rout
 ## What you get
 
 - **Peer-hosted websites.** Sites (EpixNet calls them *xites*) use signed content and peer replication. A copy must remain available locally or from a reachable peer to load it. A valid signature does not establish that content is safe or lawful.
-- **Routing choices.** Desktop and mobile nodes default to **Always private (Tor/I2P)** with the embedded I2P router on. IP peers use Tor exits. While Tor starts or recovers, the node waits for a route and keeps direct peer connections, LAN discovery and mesh off. Change these defaults in **Config > Tor & I2P**. Explicit choices survive upgrades. Offline mode stops both routers. Browser and wallet traffic have separate controls.
+- **Routing choices.** Desktop and mobile nodes default to **Private only (Tor and I2P)**. Either network can start finding peers, syncing Xites and fetching signed Xite addresses while the other starts or recovers. IP destinations and chain lookups require a Tor exit. Direct IP connections to peers, LAN discovery and mesh stay off. The embedded I2P router starts by default. Review saved choices in **Config > Tor & I2P**. Offline mode stops both routers. Browser and wallet traffic have separate controls.
 - **You help hold it up.** Your node shares the xites you have visited and helps other people find each other, like a tiny piece of the network living on your machine.
 - **A dashboard.** See the xites you keep, live network activity, and a world map of the people you are connected to.
 - **Network applications.** Discover a chat board, mail, and a newsfeed. Identity or wallet requirements depend on the application and the action you take.

@@ -4404,6 +4404,7 @@ pub struct AppState {
     native_radio: native_radio::NativeRadioControl,
     /// Latest I2P status snapshot for the Stats page (JSON; `{}` when off).
     i2p_status: RwLock<Value>,
+    peer_routes_changed: tokio::sync::Notify,
     /// On-demand resolver: resolve + clone a `.epix` host not yet served (set by
     /// the node, which has the chain + worker). Lets the browser open any
     /// `talk.epix` by typing it, cloning it live.
@@ -6061,34 +6062,22 @@ fn tracker_supported(tracker: &epix_xite::Tracker) -> bool {
     }
 }
 
-/// Whether the overlay state makes `tracker` unusable this pass. Tor Always
-/// routes every peer dial through Tor - but BitTorrent announces do their own
-/// networking (UDP cannot ride Tor at all, and a direct HTTP announce would
-/// leak the real IP), so they are skipped outright in that mode; Epix
-/// announcers keep working over the (Tor-routed) transport. Symmetrically,
-/// onion announcers are unreachable without Tor and i2p announcers without a
-/// ready I2P transport, so they are skipped while their overlay is off rather
-/// than piling up failures (an i2p bootstrap entry used to be dialed - and
-/// scored dead - even on nodes with I2P disabled).
+/// Defer trackers without a usable route before charging a failed attempt.
+/// BitTorrent trackers do their own networking outside the peer transport.
 fn tracker_gated(
     tracker: &epix_xite::Tracker,
     tor_on: bool,
     tor_status: &str,
     i2p_on: bool,
 ) -> bool {
+    let routed = tor_on && tor_status == "Always";
+    let private = epix_core::route_all_via_overlay() || routed;
     match tracker {
-        // The configured route policy, not only the live status: in Tor
-        // Always mode the status moves to Bootstrapping, Recovering or Failed
-        // when Tor degrades, and a direct announce then would leak the real IP.
-        epix_xite::Tracker::Bt(_) => {
-            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
-        }
-        epix_xite::Tracker::CommunityBt(_) => {
-            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
-        }
-        epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on,
+        epix_xite::Tracker::Bt(_) | epix_xite::Tracker::CommunityBt(_) => private,
+        epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on || (private && !routed),
         epix_xite::Tracker::Epix(PeerAddr::I2p { .. }) => !i2p_on,
-        epix_xite::Tracker::Epix(_) => false,
+        epix_xite::Tracker::Epix(PeerAddr::Ip(_)) => private && !routed,
+        epix_xite::Tracker::Epix(_) => private,
     }
 }
 
@@ -6352,6 +6341,7 @@ impl AppState {
             rns_transport: RwLock::new(None),
             native_radio: native_radio::NativeRadioControl::default(),
             i2p_status: RwLock::new(json!({})),
+            peer_routes_changed: tokio::sync::Notify::new(),
             on_demand: RwLock::new(None),
             xite_domain_lookups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             peer_finder: RwLock::new(None),
@@ -11255,10 +11245,11 @@ impl AppState {
             if was.1 != status {
                 self.tor_bootstrap_percent.store(0, Ordering::Relaxed);
             }
-            was.1 != status
+            was.1 != status || was.0 != enabled
         };
         // The dashboard shows the Tor state live (serverChanged).
         if changed {
+            self.peer_routes_changed.notify_waiters();
             self.push_server_info().await;
             // A Tor state move changes which trackers are dialable. Wake the
             // announce loop so onion trackers gated during boot get tried
@@ -15662,6 +15653,22 @@ impl AppState {
         out
     }
 
+    /// Register the wait before sampling the current routes. Each startup
+    /// worker must wake independently when either private transport is ready.
+    pub fn peer_routes_changed(&self) -> &tokio::sync::Notify {
+        &self.peer_routes_changed
+    }
+
+    /// Private mode routes public IP destinations through Tor exits. I2P
+    /// has its own transport and works during a Tor outage or cold start.
+    pub async fn private_peer_routes(&self) -> DialableNets {
+        let (up, phase) = self.tor_status().await;
+        let tor = up && phase == "Always";
+        let i2p = self.i2p_transport.read().await.is_some()
+            && self.i2p_status.read().await["phase"] == "Ready";
+        DialableNets { clearnet: tor, onion: tor, i2p, rns: false }
+    }
+
     /// Which peer networks this node can DIAL right now. Clearnet uses the
     /// base transport; an overlay-only embedder has no IP route. Before any
     /// transport is installed, preserve the ordinary TCP bootstrap default.
@@ -15670,24 +15677,16 @@ impl AppState {
     /// transport is composed in and the session reports Ready; rns when the
     /// mesh transport is up.
     pub async fn dialable_networks(&self) -> DialableNets {
+        if epix_core::route_all_via_overlay() {
+            return self.private_peer_routes().await;
+        }
         let (tor_enabled, tor_status) = self.tor_status().await;
         let onion = tor_enabled && matches!(tor_status.as_str(), "OK" | "Always");
-        let i2p_ready = self
-            .i2p_status()
-            .await
-            .get("phase")
-            .and_then(|v| v.as_str())
-            .map(|p| p == "Ready")
-            .unwrap_or(false);
         let has_i2p = self.i2p_transport.read().await.is_some();
-        let i2p = i2p_ready && has_i2p;
+        let i2p = has_i2p && self.i2p_status.read().await["phase"] == "Ready";
         let rns = self.rns_transport.read().await.is_some();
-        // An IP peer can use a Tor exit in private mode, but has no usable
-        // route before bootstrap or while Arti is recovering.
-        let ip_ready = !epix_core::route_all_via_overlay() || (tor_enabled && tor_status == "Always");
-        let clearnet = ip_ready && (self.base_transport.read().await.is_some() || !(has_i2p || rns));
-        DialableNets { clearnet, onion, i2p, rns,
-        }
+        let clearnet = self.base_transport.read().await.is_some() || !(has_i2p || rns);
+        DialableNets { clearnet, onion, i2p, rns }
     }
 
     /// Apply per-peer fetch outcomes to a xite's peer registry: a
@@ -19652,7 +19651,15 @@ impl AppState {
         // operator disabled - the confusion in EpixNet#239. Only a truly
         // "Disabled" status reads as off.
         let (_tor_enabled, tor_status) = self.tor_status().await;
-        let tor_display = if tor_status == "Disabled" { "off" } else { tor_status.as_str() };
+        let tor_display = match tor_status.as_str() {
+            "Disabled" => "off",
+            // A cached consensus can finish bootstrap before any peer
+            // responds. The live connection table reports actual sessions.
+            "Always" | "OK" => "Ready",
+            phase => phase,
+        };
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let ip_type = if private { "IP via Tor" } else { "clearnet" };
         let (port_opened, ip_ext) = self.port_status().await;
         let stats = self.connection_stats().await;
         let mut h = String::new();
@@ -19675,7 +19682,7 @@ impl AppState {
         let totals = epix_protocol::registry::totals();
         let _ = write!(
             h,
-            "<h2>Connections ({} live, in: {}, out: {}, total made: {} -             clearnet: {}, tor: {}, i2p: {}, mesh: {})</h2>             <table><tr><th>id</th><th>dir</th><th>peer</th><th>type</th>             <th>client</th><th>ping</th><th>open</th><th>idle</th><th>out</th>             <th>in</th><th>last sent</th><th>last recv</th><th>xites</th></tr>",
+            "<h2>Connections ({} live, in: {}, out: {}, total made: {} -             {ip_type}: {}, tor: {}, i2p: {}, mesh: {})</h2>             <table><tr><th>id</th><th>dir</th><th>peer</th><th>type</th>             <th>client</th><th>ping</th><th>open</th><th>idle</th><th>out</th>             <th>in</th><th>last sent</th><th>last recv</th><th>xites</th></tr>",
             stats.total,
             stats.incoming,
             stats.total - stats.incoming,
@@ -19704,6 +19711,7 @@ impl AppState {
                 PeerAddr::Onion { .. } => "onion",
                 PeerAddr::I2p { .. } => "i2p",
                 PeerAddr::Rns(_) => "mesh",
+                PeerAddr::Ip(_) if private => "IP via Tor",
                 PeerAddr::Ip(_) => "ip",
                 PeerAddr::Session { .. } => "session",
             };
@@ -19792,7 +19800,7 @@ impl AppState {
         let _ = write!(
             h,
             "<div class='stat-row'>status: <b>{}</b></div>",
-            if tor_status == "Disabled" { "disabled".into() } else { esc(&tor_status) }
+            if tor_status == "Disabled" { "disabled".into() } else { esc(tor_display) }
         );
         if let Some(onion) = self.onion_address().await {
             let _ = write!(h, "<div class='stat-row'>onion: {}.onion</div>", esc(&onion));
@@ -21247,6 +21255,7 @@ impl AppState {
         let reachable = clearnet_reachable || tor_reachable || i2p_reachable;
 
         json!({
+            "private_mode": private,
             "reachable": reachable,
             "clearnet": {
                 "enabled": clearnet_enabled,
@@ -21937,6 +21946,7 @@ impl AppState {
     pub async fn set_i2p_transport(&self, transport: Arc<dyn Transport>) {
         *self.i2p_transport.write().await = Some(transport);
         self.recompose_transport().await;
+        self.peer_routes_changed.notify_waiters();
     }
 
     /// Set the Reticulum mesh transport (dials `rns:` dest hashes). Layered
@@ -21949,6 +21959,9 @@ impl AppState {
 
     /// Rebuild the composed transport from the base + the overlay layers.
     async fn recompose_transport(&self) {
+        // Serialize the snapshot with its publication. Concurrent Tor and
+        // I2P startups must not overwrite a newer composition with an old one.
+        let mut current = self.transport.write().await;
         let base = self.base_transport.read().await.clone();
         let i2p = self.i2p_transport.read().await.clone();
         let rns = self.rns_transport.read().await.clone();
@@ -21957,7 +21970,7 @@ impl AppState {
             (None, None, None) => None,
             (base, i2p, rns) => Some(Arc::new(OverlayTransport { base, i2p, rns })),
         };
-        *self.transport.write().await = composed;
+        *current = composed;
     }
 
     /// The (composed) transport set by the node, once available.
@@ -21984,6 +21997,7 @@ impl AppState {
             was != reachability(&cur)
         };
         if changed {
+            self.peer_routes_changed.notify_waiters();
             self.push_server_info().await;
             // Same rule as set_tor_status: an I2P reachability move regates
             // i2p trackers, so the announce loop should run early.

@@ -87,7 +87,7 @@ fn print_help() {
     println!("  EPIX_DATA_DIR   Data folder, the same as --data-dir.");
     println!("  EPIX_UI_ADDR    Dashboard address. Default 127.0.0.1:42222.");
     println!("  EPIX_HEADLESS   1 serves the network without opening a browser.");
-    println!("  EPIX_TOR        Node Tor mode: enable, disable or always.");
+    println!("  EPIX_TOR        Peer routing: always (private via Tor or I2P), enable or disable (direct IP allowed).");
     println!("  EPIX_BROWSER    epix or system, like --browser.");
     println!("A saved open_browser=false setting also stops automatic opening.");
 }

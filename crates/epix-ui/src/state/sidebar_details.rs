@@ -43,6 +43,7 @@ impl AppState {
         };
         json!({
             "storage": storage_summary,
+            "private_mode": epix_core::route_all_via_overlay() || self.tor_status().await.1 == "Always",
             "connected_by_network": hosts,
             "free_bytes": disk_free_bytes(storage.root()),
             "database": database,

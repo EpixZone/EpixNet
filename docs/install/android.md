@@ -90,5 +90,5 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## Notes
 
-- The node defaults to **Always private (Tor/I2P)** and starts its embedded I2P router in the background. Both foreground and background launches use your choices in **Config > Tor & I2P**. Select **Enable** or **Disable** only if you want to allow direct IP connections to peers. Restart the node after changing routing.
+- The node defaults to **Private only (Tor and I2P)**. The first available router can connect to Xite peers. IP destinations still need Tor. Direct IP options expose your address to peers and trackers. Both foreground and background launches use your choices in **Config > Tor & I2P**. Restart the node after changing routing.
 - Full contributor notes for the shell live in [`shells/README.md`](../../shells/README.md).

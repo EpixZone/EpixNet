@@ -107,6 +107,31 @@ test("Tor readiness starts the peer steps and only this Xite's verified peer fin
   assertSignal(badge, "connected");
 });
 
+test("Private mode uses ready I2P peers while Tor starts or recovers", () => {
+  const {panel, fields, server, badge, timers} = fixture();
+  const status = (tor, phase, count = 0) => server(tor, {
+    connected_peers: count,
+    network_status: {private_mode: true, i2p: {enabled: true, reachable: false, phase}},
+  });
+  status("Failed", "Starting…");
+  assertSignal(badge, "connecting");
+  assert.equal(fields.strong.textContent, "Connecting privately");
+  for (const tor of ["Bootstrapping", "Failed", "Recovering"]) {
+    status(tor, "Ready");
+    assertSignal(badge, "connecting");
+    assert.equal(panel.dataset.step, "connecting");
+    assert.match(fields[".sync-detail"].textContent, /I2P is ready/);
+  }
+  status("Failed", "Ready", 1);
+  assertSignal(badge, "connected");
+  assert.equal(panel.dataset.step, "complete");
+  timers.shift()();
+  status("Always", "Ready", 1);
+  assert.ok(panel.hidden);
+  status("Failed", "Failed: reseed", 0);
+  assertSignal(badge, "offline");
+});
+
 test("an offline, retrying or waiting page never signals a verified peer", () => {
   const {panel, info, server, timers, badge} = fixture();
   info.peers = 12;

@@ -617,12 +617,13 @@ fn render_sidebar(
 
     // The registry counts endpoints. Only verified hosts belong in Connected.
     let live = &detail["connected_by_network"];
+    let ip_label = if detail["private_mode"] == true { "IP via Tor" } else { "IP" };
     let mut network_rows = String::new();
     for (network, label, known) in [
         ("onion", format!("Tor ({label_onion})"), Some(counts.onion)),
         ("i2p", "I2P".into(), Some(counts.i2p)),
         ("local", label_local, Some(counts.local)),
-        ("ip", "IP".into(), None),
+        ("ip", esc(i18n::translate(language, ip_label)), None),
         ("rns", "RNS".into(), None),
     ] {
         let connected = live[network].as_u64().unwrap_or_default();
@@ -1006,6 +1007,10 @@ mod tests {
         for label in ["IP", "RNS"] {
             assert!(html.contains(&format!("<th scope='row'>{label}</th><td>&ndash;</td><td>1</td>")));
         }
+        let mut private = info;
+        private["sidebar_details"]["private_mode"] = json!(true);
+        let html = render_sidebar("example", &private, PeerCounts::default(), 0, 0, &[], true);
+        assert!(html.contains("<th scope='row'>IP via Tor</th><td>&ndash;</td><td>1</td>"));
     }
 
     #[test]

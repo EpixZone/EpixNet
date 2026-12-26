@@ -14,6 +14,43 @@ use epix_ui::AppState;
 use epix_xite::Tracker;
 
 #[tokio::test]
+async fn private_trackers_follow_their_own_route_during_startup_and_recovery() {
+    use epix_core::PeerAddr;
+    use std::sync::Arc;
+
+    epix_core::set_route_all_via_overlay(true);
+    let state = AppState::new("private");
+    // Track eligibility without actually dialing any address.
+    state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+    state.set_i2p_transport(Arc::new(epix_transport::TcpTransport)).await;
+    let ip = Tracker::Epix(PeerAddr::parse("203.0.113.20:26552").unwrap());
+    let i2p = Tracker::Epix(PeerAddr::parse(
+        "shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p:26552",
+    ).unwrap());
+    let trackers = [ip.clone(), i2p.clone()];
+    state.set_i2p_status(serde_json::json!({"mode":"embedded","phase":"Ready"})).await;
+    for phase in ["Bootstrapping", "Recovering", "Failed"] {
+        state.set_tor_status(false, phase).await;
+        assert_eq!(state.all_trackers(&trackers).await, vec![i2p.clone()]);
+        assert!(state.self_advert().await.want_i2p);
+        assert!(!state.self_advert().await.want_clearnet);
+        let status = state.network_status().await;
+        assert_eq!(status["private_mode"], true);
+        assert_eq!(status["clearnet"]["enabled"], false);
+        assert!(state.stats_html().await.contains("IP via Tor"));
+    }
+    state.set_tor_status(true, "Always").await;
+    assert_eq!(state.all_trackers(&trackers).await, trackers);
+    let stats = state.stats_html().await;
+    assert!(stats.contains("Tor: Ready"));
+    assert!(stats.contains("status: <b>Ready</b>"));
+    state.set_i2p_status(serde_json::json!({"mode":"embedded","phase":"Failed"})).await;
+    assert_eq!(state.all_trackers(&trackers).await, vec![ip]);
+    state.set_tor_status(false, "Failed").await;
+    assert!(state.all_trackers(&trackers).await.is_empty());
+}
+
+#[tokio::test]
 async fn bt_trackers_stay_gated_while_tor_always_is_degraded() {
     epix_core::set_route_all_via_overlay(true);
     let state = AppState::new("hardening");

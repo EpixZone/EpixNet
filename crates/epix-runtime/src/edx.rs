@@ -2890,17 +2890,22 @@ impl RuntimeEdxFetcher {
     ) -> Result<Link, AttemptError<String>> {
         if peer.is_session() {
             if !incoming_session::routing_allows(peer, epix_core::route_all_via_overlay()) {
-                return Err(AttemptError::Failed("direct session forbidden by Tor policy".into()));
+                return Err(AttemptError::Failed("direct session forbidden in Private mode".into()));
             }
             return self.link_pool.live(peer, 0)
                 .ok_or_else(|| AttemptError::Failed("authenticated session is closed".into()));
         }
-        // An onion-only Xite can supply last-resort candidates while Arti
-        // is starting. The temporary TCP transport cannot handle them.
-        // Keep that local decision out of the pool's 45-second failure
-        // cache so the Tor-ready wake can dial immediately. Disabled mode
-        // may use an externally supplied transport.
-        if matches!(peer, PeerAddr::Onion { .. }) {
+        // A ready I2P route does not make IP or onion destinations dialable.
+        // A ready Tor route cannot reach a starting I2P destination either.
+        // Keep either local deferral out of the peer's failure history.
+        if epix_core::route_all_via_overlay() {
+            if !self.state.private_peer_routes().await.can_dial(peer) {
+                return self.link_pool.live(peer, lane)
+                    .ok_or(AttemptError::Deferred(DeferredAttempt::PrivateRouteNotReady));
+            }
+        } else if matches!(peer, PeerAddr::Onion { .. }) {
+            // In direct mode, a disabled built-in router can still have an
+            // externally supplied transport. Defer only transient failures.
             let (ready, phase) = self.state.tor_status().await;
             if !ready && matches!(phase.as_str(), "Bootstrapping" | "Recovering" | "Failed") {
                 return self.link_pool.live(peer, lane)
@@ -5893,7 +5898,8 @@ impl EdxFetcher for RuntimeEdxFetcher {
             // A wake can probe a socket in backoff. A new connection still
             // requires an open view and a peer eligible for ordinary dials.
             if self.link_pool.recent_failure(peer, 0)
-                || (epix_core::route_all_via_overlay() && !self.state.tor_status().await.0)
+                || (epix_core::route_all_via_overlay()
+                    && !self.state.private_peer_routes().await.can_dial(peer))
                 || !self.state.live_view_peers(usize::MAX, 0).await.iter().any(|(_, p)| p == peer)
             {
                 return Err("route unavailable".into());
@@ -6798,13 +6804,12 @@ impl epix_dht_net::KadSender for EdxKadSender {
         // Apply the outbound gate to those hops and on-demand lookups too,
         // including while the Tor transport is recovering.
         let state = self.state.upgrade().ok_or("DHT stopped")?;
-        if self.tor_always {
-            let (ready, mode) = state.tor_status().await;
-            if !ready || mode != "Always" {
-                return Err("Tor is not routed".into());
-            }
-        }
-        if !crate::dialable_dht_peer(to) || !state.dialable_networks().await.can_dial(to) {
+        let routes = if self.tor_always {
+            state.private_peer_routes().await
+        } else {
+            state.dialable_networks().await
+        };
+        if !crate::dialable_dht_peer(to) || !routes.can_dial(to) {
             return Err("no public DHT route".into());
         }
         state.edx_kad(to.clone(), payload).await.unwrap_or_else(|| Err("no EDX fetcher".into()))

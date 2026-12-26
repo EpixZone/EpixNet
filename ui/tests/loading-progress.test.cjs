@@ -136,6 +136,17 @@ test('verified completion closes the counter if the last worker snapshot was mis
   assert.equal(f.stages.at(-1).label, 'Opening your xite');
 });
 
+test('a private clone can wait for either route and resume on I2P', () => {
+  const f = fixture();
+  f.load.showCloneStatus({ state: 'waiting', reason: 'private_bootstrapping', attempt: 1 });
+  assert.equal(f.stages.at(-1).label, 'Connecting privately');
+  f.load.showCloneStatus({ state: 'discovering', attempt: 1 });
+  assert.equal(f.load.tor_waiting, false);
+  f.load.showCloneStatus({ state: 'waiting', reason: 'private_unavailable', attempt: 1 });
+  assert.match(f.stages.at(-1).detail, /private route/);
+  assert.equal(f.load.tor_waiting, false);
+});
+
 test('a Tor bootstrap snapshot keeps the connection stage during a partial transfer', () => {
   const f = fixture();
   f.load.setTransfer(2, 84, 0);

@@ -97,6 +97,7 @@ async function run() {
     await snapshot(page, "dark");
     await page.evaluate(() => { document.body.className = "theme-light"; });
     assert.equal(await field("tor").inputValue(), "always");
+    assert.equal(await field("tor").locator("option:checked").textContent(), "Private only (Tor and I2P)");
     await page.keyboard.press("/");
     assert.ok(await search.evaluate(input => input === document.activeElement));
     await search.fill("port");

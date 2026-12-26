@@ -342,7 +342,7 @@ impl NodeRuntime {
         // (works for rare xites and if the trackers go down). Also installs the
         // PeerFinder hook so on-demand clones can query the DHT.
         //
-        // In Always mode the DHT waits for routed outbound Tor. A phone
+        // The DHT can start on either private network. A phone
         // without an inbound service can still find peers without advertising
         // itself as a listener.
         self.handles.push(spawn_after_startup_hold(&self.shutdown, dht_loop(
@@ -413,6 +413,12 @@ impl NodeRuntime {
         #[cfg(feature = "i2p")]
         if epix_i2p::I2pMode::parse(&self.config.i2p_mode) != epix_i2p::I2pMode::Disable {
             if let Some(dir) = self.data_dir.clone() {
+                // A concurrent clone can now distinguish a pending I2P router
+                // from a disabled one even if Tor fails immediately.
+                self.state.set_i2p_status(serde_json::json!({
+                    "mode": self.config.i2p_mode,
+                    "phase": epix_i2p::I2pPhase::Starting.label(),
+                })).await;
                 self.handles.push(spawn_after_startup_hold(&self.shutdown, i2p_loop(
                     self.state.clone(),
                     dir.join("i2p"),
@@ -441,7 +447,7 @@ impl NodeRuntime {
             )));
         }
         // In-process Tor: bootstrap Arti, set the peer transport (onion dials,
-        // or all traffic in Always mode), host an onion service that feeds the
+        // plus IP destinations in Private mode), host an onion service that feeds the
         // same inbound handler, and run the SOCKS listener for the browser
         // shells. All best-effort and off the startup path.
         #[cfg(feature = "tor")]
@@ -542,18 +548,23 @@ where
 /// Wait for the routed transport before probing peers in private mode.
 /// Charging failed attempts against saved peers during bootstrap would
 /// delay the first real check. Stop waiting if the runtime shuts down.
-async fn await_tor_routed(state: &AppState, tor_always: bool, shutdown: &Notify) -> bool {
-    if !tor_always {
+async fn await_peer_route(state: &AppState, private: bool, shutdown: &Notify) -> bool {
+    if !private {
         return true;
     }
+    let stopped = shutdown.notified();
+    tokio::pin!(stopped);
     loop {
-        let (ready, mode) = state.tor_status().await;
-        if ready && mode == "Always" {
+        // Subscribe before sampling. A ready route wakes all the workers
+        // without making the first one consume the signal for the rest.
+        let changed = state.peer_routes_changed().notified();
+        let routes = state.private_peer_routes().await;
+        if routes.onion || routes.i2p {
             return true;
         }
         tokio::select! {
-            _ = shutdown.notified() => return false,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = &mut stopped => return false,
+            _ = changed => {}
         }
     }
 }
@@ -595,12 +606,14 @@ async fn announce_loop(
         // AnnounceBitTorrent: also announce to any configured HTTP(S) BT
         // trackers and fold their peers in.
         #[cfg(feature = "bittorrent")]
-        if let Some(bt) = state.config_get("bt_trackers").await.and_then(|v| v.as_array().cloned()) {
-            for url in bt.iter().filter_map(|v| v.as_str()) {
-                for address in state.xite_addresses().await {
-                    if let Ok(peers) = epix_discovery::announce_bittorrent(url, &address, 0).await {
-                        if !peers.is_empty() {
-                            state.add_peers(&address, peers).await;
+        if !tor_always {
+            if let Some(bt) = state.config_get("bt_trackers").await.and_then(|v| v.as_array().cloned()) {
+                for url in bt.iter().filter_map(|v| v.as_str()) {
+                    for address in state.xite_addresses().await {
+                        if let Ok(peers) = epix_discovery::announce_bittorrent(url, &address, 0).await {
+                            if !peers.is_empty() {
+                                state.add_peers(&address, peers).await;
+                            }
                         }
                     }
                 }
@@ -613,9 +626,8 @@ async fn announce_loop(
         // Drop tracker peers other nodes announced that have gone stale.
         state.tracker_expire().await;
     };
-    // In Always mode, don't announce (which dials trackers) until Tor routes
-    // our traffic - otherwise the immediate boot announce leaks our real IP.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Each tracker is also checked against its own route before the dial.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     announce().await;
@@ -749,10 +761,7 @@ fn dht_self_claims(
     claims
 }
 
-/// Dial deadline for a DHT contact. In Tor-Always mode every dial rides Tor -
-/// even a clearnet peer - so it gets the overlay bound, since a cold Tor
-/// circuit build can exceed the 15s clearnet timeout and cut off a reachable
-/// peer mid-handshake. Otherwise the peer's own per-network bound applies.
+/// Allow time for an overlay handshake even for IP peers using a Tor exit.
 fn dht_dial_timeout(peer: &PeerAddr, tor_always: bool) -> Duration {
     if tor_always {
         Duration::from_secs(45)
@@ -801,10 +810,8 @@ async fn dht_loop(
 ) {
     let port = fileserver_port.unwrap_or(0);
 
-    // The outbound transport is installed before the inbound onion service.
-    // A portless client may never get a service. In either case require the
-    // real Tor route before installing even the on-demand lookup hook.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Lookup needs an outbound route, even on a node with no inbound service.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     while state.transport().await.is_none() {
@@ -917,7 +924,7 @@ async fn dht_loop(
         }
     };
 
-    // Use restored peers as soon as Tor routes. If no probe succeeded,
+    // Use restored peers on the first available route. If no probe succeeded,
     // retry once after the startup announce has had time to populate peers.
     // Keep the usual delayed first pass outside Always mode.
     let startup = period.min(Duration::from_secs(30));
@@ -941,7 +948,7 @@ async fn dht_loop(
             _ = shutdown.notified() => return,
             _ = tokio::time::sleep(if retry { startup } else { period }) => {}
         }
-        if !await_tor_routed(&state, tor_always, &shutdown).await {
+        if !await_peer_route(&state, tor_always, &shutdown).await {
             return;
         }
     }
@@ -956,9 +963,8 @@ async fn connection_loop(
     shutdown: Arc<Notify>,
     period: Duration,
 ) {
-    // In Always mode, don't warm peer connections until Tor routes our traffic;
-    // manage_connections dials candidate peers, which over clearnet leaks our IP.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Warm only peers reachable on the currently available routes.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     // Retry every few seconds until the pool has a connection, so the count
@@ -1019,8 +1025,8 @@ const PROBE_CONCURRENCY: usize = 2;
 /// never serve. Silence advances the exponential cooldown (~30s doubling to a
 /// ~10min cap + jitter, see epix_peer::probe_cooldown_secs).
 async fn peer_probe_loop(state: Arc<AppState>, tor_always: bool, shutdown: Arc<Notify>) {
-    // Probes are outbound dials: in Always mode, none before Tor routes us.
-    if !await_tor_routed(&state, tor_always, &shutdown).await {
+    // Wait for a route before probing saved peers.
+    if !await_peer_route(&state, tor_always, &shutdown).await {
         return;
     }
     let mut tick = interval(PROBE_TICK);
@@ -1207,10 +1213,8 @@ async fn wakeup_loop(state: Arc<AppState>, tor_always: bool, shutdown: Arc<Notif
             state.trackers_changed().notify_one();
             state.live_network_wake().notify_one();
             state.request_all_xite_updates().await;
-            // manage_connections dials peers; in Always mode wait for Tor first
-            // so a resume during the Tor bootstrap window can't dial clearnet
-            // and leak our IP.
-            if !await_tor_routed(&state, tor_always, &shutdown).await {
+            // Both private routes may still be recovering after a wake.
+            if !await_peer_route(&state, tor_always, &shutdown).await {
                 break;
             }
             state.manage_connections().await;
@@ -1348,7 +1352,7 @@ async fn update_xite(
     // Re-check routing for every dispatched pass, including recovery after an
     // earlier successful Tor bootstrap. No eager path may use startup TCP in
     // Always mode. The installed transport also fails closed during recovery.
-    if !await_tor_routed(&state, tor_always, &shutdown).await
+    if !await_peer_route(&state, tor_always, &shutdown).await
         || !state.xite_update_is_current(&address, request.generation).await
     {
         return None;
@@ -1388,7 +1392,7 @@ async fn resync_maintenance(
     shutdown: Arc<Notify>,
     mut backoff: HashMap<(String, String), edx::VolunteerBackoff>,
 ) -> HashMap<(String, String), edx::VolunteerBackoff> {
-    if await_tor_routed(&state, tor_always, &shutdown).await {
+    if await_peer_route(&state, tor_always, &shutdown).await {
         state.retry_pending_updates().await;
         state.reverify_incomplete_indexes().await;
         let freed = state.enforce_optional_limit().await;
@@ -1978,6 +1982,48 @@ mod update_tests {
         assert_eq!(state.xite_update_phase(&address), None);
     }
 
+    #[tokio::test]
+    async fn private_sync_and_dht_use_i2p_while_tor_is_down() {
+        use epix_dht_net::KadSender;
+
+        let data = tempfile::tempdir().unwrap();
+        let state = AppState::new("private-i2p-first");
+        let base = Arc::new(CountingTransport::default());
+        let overlay = Arc::new(CountingTransport::default());
+        state.set_transport(base.clone()).await;
+        state.set_tor_status(false, "Bootstrapping").await;
+        state.set_i2p_transport(overlay.clone()).await;
+        state.set_i2p_status(serde_json::json!({"phase":"Starting…"})).await;
+        let peer = PeerAddr::parse("shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p:26552").unwrap();
+        let address = registered_update_target(&state, data.path(), peer.clone()).await;
+        assert!(edx::enable_serving(&state, data.path(), epix_crypt::new_seed(), None).await.is_some());
+        let shutdown = Arc::new(Notify::new());
+        let coordinator = tokio::spawn(resync_loop(
+            state.clone(), true, shutdown.clone(), Duration::from_secs(3600),
+        ));
+        let _abort = AbortTask(coordinator.abort_handle());
+        let sender = edx::EdxKadSender::with_tor_mode(&state, true);
+        assert_eq!(sender.send(&peer, vec![]).await.unwrap_err(), "no public DHT route");
+        assert!(tokio::time::timeout(Duration::from_millis(100), overlay.dialed.notified()).await.is_err());
+        state.set_tor_status(false, "Failed").await;
+        state.set_i2p_status(serde_json::json!({"phase":"Ready"})).await;
+        tokio::time::timeout(Duration::from_secs(2), overlay.dialed.notified())
+            .await.expect("ready I2P must wake the pending Xite independently of Tor");
+        assert_eq!(state.tor_status().await.1, "Failed");
+        assert!(dht_probe_targets(&state, &[address], 0).await.contains(&peer));
+        let ip = PeerAddr::parse("203.0.113.9:26552").unwrap();
+        assert_eq!(sender.send(&ip, vec![]).await.unwrap_err(), "no public DHT route");
+        // A different destination bypasses the failed test dial's cache.
+        let mut other = peer;
+        if let PeerAddr::I2p { port, .. } = &mut other { *port = 26553; }
+        let before = overlay.calls.load(Ordering::SeqCst);
+        let _ = sender.send(&other, vec![]).await;
+        assert!(overlay.calls.load(Ordering::SeqCst) > before);
+        assert_eq!(base.calls.load(Ordering::SeqCst), 0);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), coordinator).await.unwrap().unwrap();
+    }
+
     #[cfg(feature = "tor")]
     #[tokio::test(start_paused = true)]
     async fn private_runtime_replaces_plain_transport_before_any_bootstrap_dial() {
@@ -2222,7 +2268,7 @@ async fn live_view_loop(
                 tokio::time::sleep_until(next_check).await;
                 wake.notified().await
             }, if checks.len() < 8 => {
-                if !await_tor_routed(&state, tor_always, &shutdown).await {
+                if !await_peer_route(&state, tor_always, &shutdown).await {
                     return;
                 }
                 next_check = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2275,7 +2321,7 @@ async fn live_view_loop(
             }, if jobs.len() < 8 => {},
             Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
         }
-        if !await_tor_routed(&state, tor_always, &shutdown).await {
+        if !await_peer_route(&state, tor_always, &shutdown).await {
             return;
         }
         next_open = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2317,7 +2363,7 @@ async fn propagation_loop(
             _ = shutdown.notified() => return,
             _ = tick.tick() => {},
         }
-        if !await_tor_routed(&state, tor_always, &shutdown).await {
+        if !await_peer_route(&state, tor_always, &shutdown).await {
             return;
         }
         tokio::select! {
@@ -3145,8 +3191,7 @@ async fn await_onion_failure(
 }
 
 /// Bootstrap in-process Tor and run its three surfaces until shutdown: the peer
-/// transport (set on the app state so onion peers are dialable, or all traffic
-/// is Tor-routed in Always mode), an onion service whose inbound streams feed
+/// transport for onion peers and optionally IP peers, an onion service whose inbound streams feed
 /// the same node handler as the TCP seed loop, and a local SOCKS listener for
 /// the browser shells.
 ///
@@ -3272,9 +3317,8 @@ async fn run_tor_generation(
         }
     }
 
-    // Route peer dials through Tor: onion peers always, everything in Always
-    // mode. Wrap the existing transport type so the worker/connection code is
-    // unchanged.
+    // Tor carries onions and, in Private mode, IP peers. The composed
+    // transport keeps I2P destinations on their own router.
     let route_all = mode == epix_tor::TorMode::Always;
     let transport: Arc<dyn epix_transport::Transport> =
         Arc::new(epix_tor::MixedTransport::new(Some(tor.transport(route_all)), mode));
@@ -3578,9 +3622,16 @@ async fn i2p_loop(
                 "inbound_tunnels_missing_secs": missing_tunnels.map(|m| m.for_secs),
             }))
             .await;
+        // Surface the first usable route quickly, then sample the running
+        // router at the normal cadence for diagnostics.
+        let poll = if s.phase == epix_i2p::I2pPhase::Starting {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
         tokio::select! {
             _ = shutdown.notified() => break,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = tokio::time::sleep(poll) => {}
         }
     }
 }
@@ -3967,31 +4018,31 @@ mod tests {
         // onion peer the 45s overlay bound.
         assert_eq!(dht_dial_timeout(&clearnet, false), std::time::Duration::from_secs(15));
         assert_eq!(dht_dial_timeout(&onion, false), std::time::Duration::from_secs(45));
-        // Tor-Always: every dial rides Tor, so a clearnet peer also gets 45s.
+        // An IP destination using a Tor exit also gets the overlay budget.
         assert_eq!(dht_dial_timeout(&clearnet, true), std::time::Duration::from_secs(45));
         assert_eq!(dht_dial_timeout(&onion, true), std::time::Duration::from_secs(45));
     }
 
     #[tokio::test]
-    async fn await_tor_routed_is_noop_outside_always_mode() {
+    async fn await_peer_route_is_noop_outside_always_mode() {
         let state = crate::AppState::new("test");
         let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
         // Not Always mode: proceed immediately even though Tor is not up (an
         // Enable/Disable node may dial clearnet).
-        assert!(super::await_tor_routed(&state, false, &shutdown).await);
+        assert!(super::await_peer_route(&state, false, &shutdown).await);
     }
 
     #[tokio::test]
-    async fn await_tor_routed_proceeds_once_tor_is_up() {
+    async fn await_peer_route_proceeds_once_tor_is_up() {
         let state = crate::AppState::new("test");
         state.set_tor_status(true, "Always").await;
         let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
         // Always mode with Tor up: the Tor-routed transport is live, so proceed.
-        assert!(super::await_tor_routed(&state, true, &shutdown).await);
+        assert!(super::await_peer_route(&state, true, &shutdown).await);
     }
 
     #[tokio::test]
-    async fn await_tor_routed_returns_false_on_shutdown_in_always_mode() {
+    async fn await_peer_route_returns_false_on_shutdown_in_always_mode() {
         let state = crate::AppState::new("test");
         // Tor never comes up. The gate blocks (never dials clearnet); a shutdown
         // releases it with false so the loop stops instead of leaking.
@@ -4001,7 +4052,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             sd.notify_waiters();
         });
-        assert!(!super::await_tor_routed(&state, true, &shutdown).await);
+        assert!(!super::await_peer_route(&state, true, &shutdown).await);
     }
 
     #[test]

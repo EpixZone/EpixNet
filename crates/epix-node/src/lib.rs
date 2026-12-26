@@ -3331,13 +3331,9 @@ struct OnDemand {
     /// over from it.
     in_flight_token: std::sync::atomic::AtomicU64,
     user_cursors: user_sync::Cursors,
-    /// Whether Tor is expected to come up (mode != Disable). Gates the
-    /// cold-start wait in `await_tor_ready`. Set once, after the Tor mode is
-    /// resolved in `serve`.
+    /// Whether to wait for Tor at startup on an optional, direct-capable node.
     tor_expected: std::sync::atomic::AtomicBool,
-    /// Whether Tor-Always mode is active (clearnet is closed). When Tor is not
-    /// up, `await_tor_ready` refuses to fall through to a clearnet clone in this
-    /// mode, so a cold-start or Tor-down clone never leaks the real IP.
+    /// Private routing. Clones can use Tor or I2P. Chain RPC needs Tor.
     tor_always: std::sync::atomic::AtomicBool,
     /// Hosts whose name is being resolved right now (before an address is
     /// known, so `in_flight` cannot key them). The wrapper, its inner-file
@@ -3361,15 +3357,6 @@ impl Drop for ResolveSlot {
             set.remove(&self.host);
         }
     }
-}
-
-/// How a wait for Tor ended (see [`OnDemand::poll_tor_bootstrap`]); the
-/// string is the last Tor status seen.
-enum TorWait {
-    Up,
-    CoreReady,
-    Failed(String),
-    TimedOut(String),
 }
 
 /// How long an on-demand resolve keeps trying before its caller gives up.
@@ -3811,100 +3798,79 @@ impl OnDemand {
         Some(token)
     }
 
-    /// Block (bounded) until the in-process Tor transport is installed, so a
-    /// cold-start clone of an onion-seeded xite waits for an onion route.
-    ///
-    /// Fresh installs hit this hard, Windows worst of all: opening the
-    /// dashboard right after setup fired the clone while Tor was still
-    /// bootstrapping, every onion peer dial failed on the TCP-only transport,
-    /// and the loading screen dead-ended at "index.html download failed"
-    /// ("Peers found: 4" but none reachable). Once Tor is up (the steady
-    /// state) this returns at once, so only the first cold-start open waits.
-    ///
-    /// Returns whether it is safe to proceed to dial. Non-Always modes get the
-    /// old behaviour (true): a dual-homed Enable node may dial clearnet peers
-    /// directly, and a Disable node has no Tor to wait for. In Tor-Always mode
-    /// clearnet is closed, so this returns true ONLY once Tor actually comes up;
-    /// if Tor fails or drags past the cap it returns false and the caller aborts
-    /// the clone instead of dialing over clearnet and leaking the real IP.
-    /// "Disabled" is not treated as terminal here - on a cold start the Tor loop
-    /// may not have flipped the status to "Bootstrapping" yet, and `tor_expected`
-    /// already told us it is coming.
-    /// `address` is the xite whose loading screen should hear about the wait
-    /// (`waiting_tor` / `tor_skipped` events); `None` when there is none yet.
-    async fn await_tor_ready(&self, address: Option<&str>) -> bool {
+    /// Wait up to two minutes for a usable route. A clone has a signed
+    /// address and can use either private network. A chain lookup (None)
+    /// needs the Tor exit route even when I2P peers are already reachable.
+    async fn wait_for_route(&self, clone: Option<&str>) -> bool {
         use std::sync::atomic::Ordering;
-        if !self.tor_expected.load(Ordering::Relaxed) || self.state.tor_status().await.0 {
-            return true; // no Tor coming, or already up: no wait
+        if self.network_disabled {
+            return false;
         }
-        let always = self.tor_always.load(Ordering::Relaxed);
-        self.state
-            .log(
-                "INFO",
-                "Waiting for Tor to bootstrap before cloning (onion-seeded \
-                 sites are unreachable until it is up)"
-                    .to_string(),
-            )
-            .await;
-        let status = match self.poll_tor_bootstrap(address).await {
-            TorWait::Up | TorWait::CoreReady => return true,
-            TorWait::Failed(status) | TorWait::TimedOut(status) => status,
-        };
-        // Tor failed or dragged past the cap: proceed over clearnet only when
-        // Always mode isn't forcing Tor. In Always mode, refuse rather than
-        // leak.
-        if !always {
-            self.tell_tor(address, "tor_skipped", &status);
+        let private = self.tor_always.load(Ordering::Relaxed);
+        if !private && !self.tor_expected.load(Ordering::Relaxed) {
+            return true;
         }
-        !always
+        let mut last_status = String::new();
+        for tick in 0..240 {
+            let (up, status) = self.state.tor_status().await;
+            if up && (!private || status == "Always") {
+                return true;
+            }
+            if private {
+                if let Some(address) = clone {
+                    // The runtime publishes Starting before launching the
+                    // router. A Tor failure must not cut that startup short.
+                    let starting = status == "Failed"
+                        && self.state.i2p_status().await["phase"]
+                            .as_str()
+                            .is_some_and(|phase| phase.starts_with("Starting"));
+                    if self.state.dialable_networks().await.i2p {
+                        return true;
+                    }
+                    if status == "Failed" && !starting {
+                        return false;
+                    }
+                    if tick == 0 {
+                        self.state.set_clone_status(
+                            address, "waiting", Some("private_bootstrapping"), None,
+                        );
+                    }
+                } else if status == "Failed" {
+                    return false;
+                }
+            } else if let Some(address) = clone {
+                // Direct-capable nodes can finish a clone from the LAN
+                // while waiting for onion peers on a cold start.
+                if self.state.xite_file_exists(address, "content.json").await
+                    && self.state.xite_core_complete(address).await
+                {
+                    return true;
+                }
+                if status != last_status || tick % 10 == 0 {
+                    self.tell_tor(address, "waiting_tor", &status);
+                }
+                last_status = status;
+                if last_status == "Failed" {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        if !private {
+            if let Some(address) = clone {
+                self.tell_tor(address, "tor_skipped", &last_status);
+            }
+        }
+        !private
     }
 
-    /// Tell a xite's loading screen about the Tor wait (`waiting_tor` /
-    /// `tor_skipped`), when there is a xite to tell.
-    fn tell_tor(&self, address: Option<&str>, event: &str, status: &str) {
-        let Some(address) = address else { return };
+    /// Preserve the optional Tor progress events on direct-capable nodes.
+    fn tell_tor(&self, address: &str, event: &str, status: &str) {
         self.state.push_clone_event(
             address,
             serde_json::json!([event, status]),
             serde_json::json!({ "tor_status": status }),
         );
-    }
-
-    /// Poll Tor for up to ~2 minutes. Arti's cold bootstrap is ~10-40s, but a
-    /// slow link (or a Windows machine fetching a fresh consensus) can take
-    /// longer. The screen would otherwise sit on "Searching for peers" for the
-    /// whole bootstrap with nothing to show for it, so the wait is announced
-    /// every few seconds, not only on a status change: the first push usually
-    /// goes out before the page's socket has even opened, and a wrapper that
-    /// joins mid-wait must still hear about it.
-    async fn poll_tor_bootstrap(&self, address: Option<&str>) -> TorWait {
-        let mut last_status = String::new();
-        let local = address.filter(|_| !self.tor_always.load(std::sync::atomic::Ordering::Relaxed));
-        for tick in 0..240 {
-            let (up, status) = self.state.tor_status().await;
-            if up {
-                return TorWait::Up;
-            }
-            // A concurrent sync can finish the whole core over a local
-            // link while Tor is still starting. Let the normal clone path
-            // verify and finalize it. Always mode still requires Tor.
-            if let Some(key) = local {
-                if self.state.xite_file_exists(key, "content.json").await
-                    && self.state.xite_core_complete(key).await
-                {
-                    return TorWait::CoreReady;
-                }
-            }
-            if status != last_status || tick % 10 == 0 {
-                self.tell_tor(address, "waiting_tor", &status);
-                last_status = status.clone();
-            }
-            if status == "Failed" {
-                return TorWait::Failed(status);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        TorWait::TimedOut(last_status)
     }
 
     /// Wait for the clone another caller is already running for `address` to
@@ -4032,23 +3998,18 @@ impl OnDemand {
         Some(Resolved { address, verified: false })
     }
 
-    /// In Always mode the chain query must ride Tor: wait for it, and never
-    /// fall back to clearnet - this is the path a deferred launch name takes
-    /// on first open.
+    /// The chain RPC for a deferred name needs a Tor exit in Private mode.
     async fn await_tor_for_resolve(&self, host: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
-        if !self.tor_always.load(Ordering::Relaxed) || self.state.tor_status().await.0 {
+        let (up, mode) = self.state.tor_status().await;
+        if !self.tor_always.load(Ordering::Relaxed) || (up && mode == "Always") {
             return Ok(());
         }
         self.state
             .resolve_status_set(host, "failed", Some("tor_required"), None)
             .await;
-        if !self.await_tor_ready(None).await {
-            return Err(
-                "Tor is not available and Always mode forbids clearnet, so this site \
-                 cannot be resolved right now"
-                    .to_string(),
-            );
+        if !self.wait_for_route(None).await {
+            return Err("Private mode needs Tor to look up this name. Tor is unavailable.".into());
         }
         self.state.resolve_status_set(host, "resolving", None, None).await;
         Ok(())
@@ -4213,7 +4174,7 @@ impl OnDemand {
     }
 
     /// Run the actual download for [`Self::do_ensure`]: register the entry,
-    /// wait for Tor, clone with retries, and settle the db/user-content state.
+    /// wait for a peer route, clone with retries, and settle the db/user-content state.
     async fn clone_or_resume(
         &self,
         host: &str,
@@ -4242,28 +4203,20 @@ impl OnDemand {
         // document request attached to this clone during transport startup
         // too, or it can receive a 503 and wait 30s to reload.
         self.state.begin_clone(address);
-        // Onion-seeded xites are only reachable once Tor is up. On a cold
-        // start the plain TCP transport is still installed, so wait for the
-        // onion-capable transport before dialing - otherwise a fresh
-        // install's first open fails every peer and shows "index.html
-        // download failed". No-op once Tor is up (the steady state). In
-        // Always mode, if Tor never comes up, abort rather than clone over
-        // clearnet and leak the real IP.
-        if !self.await_tor_ready(Some(address)).await {
+        if !self.wait_for_route(Some(address)).await {
             self.state.end_clone(address);
-            let (_, tor_status) = self.state.tor_status().await;
             self.state.push_clone_event(
                 address,
                 serde_json::json!(["file_failed", "index.html"]),
-                serde_json::json!({ "reason": "tor_unavailable", "tor_status": tor_status, "peers": 0 }),
+                serde_json::json!({ "reason": "private_unavailable", "peers": 0 }),
             );
-            return Err(
-                "Tor is not available and Always mode forbids clearnet, so this site \
-                 cannot be fetched right now"
-                    .to_string(),
-            );
+            return Err("Private mode needs a working Tor or I2P connection to fetch this Xite.".into());
         }
-        self.state.set_clone_status(address, "discovering", None, None);
+        // begin_clone already announced discovery unless a route wait
+        // replaced it. Resume the same attempt without restarting progress.
+        if self.state.clone_status(address)["state"] == "waiting" {
+            self.state.set_clone_status(address, "discovering", None, None);
+        }
         let cloned = self.clone_with_retries(address, data_dir).await;
         self.state.end_clone(address);
         let (content, bytes, user_files) = match cloned {
@@ -5367,8 +5320,7 @@ async fn serve(
 
     // Tor-always: once Arti can route SOCKS traffic (tor_status == "Always"),
     // route all chain RPC through it, so name resolution never exposes the
-    // node's IP or which `.epix` names it looks up. Peer/tracker traffic already
-    // rides Tor via the always-mode transport.
+    // node's IP or which `.epix` names it looks up. Peer routes are independent.
     //
     // Startup policy blocks chain requests until this proxy is installed.
     // The endpoint stays owned during recovery and rejects requests until
@@ -7895,6 +7847,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_clone_waits_for_a_ready_i2p_transport_when_tor_fails() {
+        use std::sync::atomic::Ordering;
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let resolver = clone_discovery_tests::resolver(&dir, &state);
+        resolver.tor_expected.store(true, Ordering::Relaxed);
+        resolver.tor_always.store(true, Ordering::Relaxed);
+        let address = DASHBOARD_XITE_ADDRESS;
+        state.set_tor_status(false, "Failed").await;
+        state.set_i2p_status(serde_json::json!({"phase":"Starting…"})).await;
+        state.begin_clone(address);
+        let waiting = resolver.wait_for_route(Some(address));
+        tokio::pin!(waiting);
+        assert!(timeout(Duration::from_millis(100), &mut waiting).await.is_err());
+        let status = state.clone_status(address);
+        assert_eq!(status["reason"], "private_bootstrapping");
+        assert_eq!(status["attempt"], 1);
+        assert!(status["next_retry_at"].is_null());
+
+        // A download-only I2P session has no published inbound address.
+        state.set_i2p_transport(Arc::new(OfflineTransport)).await;
+        state.set_i2p_status(serde_json::json!({"phase":"Ready"})).await;
+        assert!(timeout(Duration::from_secs(3), &mut waiting).await.unwrap());
+        state.end_clone(address);
+
+        // I2P cannot carry a chain RPC. Only a working Tor exit can
+        // release the name lookup, even with an I2P peer route.
+        assert!(resolver.await_tor_for_resolve("dashboard.epix").await.is_err());
+        for phase in ["Bootstrapping", "Recovering"] {
+            state.set_tor_status(false, phase).await;
+            assert!(timeout(Duration::from_secs(1), resolver.wait_for_route(Some(address)))
+                .await.unwrap());
+            assert!(timeout(Duration::from_millis(50), resolver.wait_for_route(None)).await.is_err());
+        }
+        state.set_i2p_status(serde_json::json!({"phase":"Failed: router stopped"})).await;
+        state.set_tor_status(true, "Always").await;
+        assert!(resolver.wait_for_route(Some(address)).await);
+        assert!(resolver.await_tor_for_resolve("dashboard.epix").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn private_clone_rejects_direct_routes_and_stale_i2p_status() {
+        use std::sync::atomic::Ordering;
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("test", dir.path());
+        let resolver = clone_discovery_tests::resolver(&dir, &state);
+        resolver.tor_expected.store(true, Ordering::Relaxed);
+        resolver.tor_always.store(true, Ordering::Relaxed);
+        state.set_transport(Arc::new(TcpTransport)).await;
+        state.set_tor_status(false, "Failed").await;
+        // A stale status without a matching I2P transport cannot open the gate.
+        for phase in ["Off", "Failed: reseed failed", "Ready"] {
+            state.set_i2p_status(serde_json::json!({"phase":phase})).await;
+            let wait = resolver.wait_for_route(Some(DASHBOARD_XITE_ADDRESS));
+            assert!(!timeout(Duration::from_secs(1), wait).await.unwrap(), "{phase}");
+        }
+    }
+
+    #[tokio::test]
     async fn clone_retry_local_core_finishes_during_tor_startup_unless_always_required() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use tokio::time::{timeout, Duration};
@@ -7938,7 +7953,8 @@ mod tests {
         resolver.tor_always.store(true, Ordering::Relaxed);
         state.set_tor_status(false, "Failed").await;
         let result = resolver.clone_or_resume(&address, &address, &path, true, true).await;
-        assert!(result.unwrap_err().contains("Always mode"));
+        assert!(result.unwrap_err().contains("Private mode"));
+        assert_eq!(state.clone_status(&address)["reason"], "private_unavailable");
         assert!(!state.is_cloning(&address), "failed transport startup must release the attempt");
     }
 

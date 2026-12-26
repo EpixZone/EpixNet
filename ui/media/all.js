@@ -1129,8 +1129,8 @@ if (window.getComputedStyle(document.body).transform) {
           text += " Tor is reconnecting. EpixNet will keep looking for an available route.";
         }
         return text;
-      } else if (reason === "tor_unavailable") {
-        return "Tor isn't available and Always-Tor mode never uses the regular internet.";
+      } else if (reason === "private_unavailable" || reason === "tor_unavailable") {
+        return "Waiting for a private route. Direct peer connections are disabled.";
       } else if (reason === "offline" || reason === "offline_policy") {
         return "EpixNet is in offline mode.";
       } else if (reason === "files_unavailable") {
@@ -1182,7 +1182,8 @@ if (window.getComputedStyle(document.body).transform) {
       // The final file can arrive before the node finishes registering
       // the xite. Keep real failures and scheduled retries visible.
       var filesReceived = this.files_total > 0 && this.files_done === this.files_total;
-      var routeWait = status.reason === "tor_bootstrapping";
+      var privateWait = status.reason === "private_bootstrapping";
+      var routeWait = privateWait || status.reason === "tor_bootstrapping";
       if (filesReceived && (status.state === "downloading" ||
           (status.state === "waiting" && !status.next_retry_at && (!status.reason || routeWait)))) {
         this.clearWatchdog();
@@ -1192,11 +1193,16 @@ if (window.getComputedStyle(document.body).transform) {
         $(".loading-auto-label").text("Preparing the page");
         $(".loading-auto-help").text("The page will open automatically.");
         this.renderStage("Finishing the download", "EpixNet is preparing the downloaded files.", "", false, "");
+      } else if (status.state === "waiting" && privateWait) {
+        this.tor_waiting = true;
+        this.clearWatchdog();
+        this.setPreStage("Connecting privately", "This xite will use the first available private route.");
       } else if (status.state === "waiting" && routeWait) {
         this.setTorWait("Bootstrapping");
       } else if (status.state === "waiting") {
         this.clearWatchdog();
         this.pre_stage = null;
+        this.tor_waiting = false;
         this.renderStage("Waiting for a peer", this.failureText(status.reason) ||
           "This xite is taking a little longer to reach. Files already downloaded are kept.", "", false, "");
         this.renderRetryCountdown();
@@ -4142,12 +4148,17 @@ if (window.getComputedStyle(document.body).transform) {
       var badge = this.sync_badge;
       if (!panel || !server) return;
       var tor = server.tor_status, percent = server.tor_bootstrap_percent;
-      var booting = tor === "Bootstrapping";
+      var network = server.network_status || {}, i2p = network.i2p || {};
+      var i2pReady = i2p.enabled && i2p.phase === "Ready";
+      var i2pStarting = i2p.enabled && /^Starting/.test(i2p.phase);
+      var torReady = tor === "Always" || tor === "OK";
+      var booting = !i2pReady && tor === "Bootstrapping";
       var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
-      var needsTor = booting || tor === "Failed" || tor === "Recovering";
+      var waitingI2p = !torReady && i2pStarting;
+      var needsRoute = !i2pReady && (booting || waitingI2p || tor === "Failed" || tor === "Recovering");
       var offline = server.offline || (this.ws && !this.ws.connected && !this.pending_socket_close);
       // Tor can be optional. A different route may still have live peers.
-      if (offline || (needsTor && !Number.isInteger(server.connected_peers))) {
+      if (offline || (needsRoute && !Number.isInteger(server.connected_peers))) {
         this.connection_probe = null;
         this.peer_connected = false;
       }
@@ -4178,11 +4189,12 @@ if (window.getComputedStyle(document.body).transform) {
         return;
       }
       var step = info.sync_step;
-      var withTor = needsTor || tor === "Always";
+      var withRoute = needsRoute || tor === "Always" || i2pReady;
       if (badge) {
-        var trying = booting || tor === "Recovering" || step === "connecting" || step === "verifying" ||
+        var trying = booting || waitingI2p || tor === "Recovering" || step === "connecting" || step === "verifying" ||
           (info.initial_sync && info.sync_status === "waiting" && !this.sync_complete);
-        var state = connected ? "connected" : !offline && tor !== "Failed" && trying ? "connecting" : "offline";
+        var failed = tor === "Failed" && !i2pReady && !waitingI2p;
+        var state = connected ? "connected" : !offline && !failed && trying ? "connecting" : "offline";
         badge.hidden = !!connected;
         if (badge.dataset.state !== state) {
           badge.dataset.state = state;
@@ -4211,9 +4223,9 @@ if (window.getComputedStyle(document.body).transform) {
         title = "Offline mode";
         detail = "Showing saved content.";
         index = 0;
-      } else if (needsTor) {
-        step = booting ? "tor" : "retry";
-        title = booting ? "Connecting to Tor" : "Reconnecting to Tor";
+      } else if (needsRoute) {
+        step = booting ? "tor" : waitingI2p ? "private" : "retry";
+        title = waitingI2p ? "Connecting privately" : booting ? "Connecting to Tor" : "Reconnecting to Tor";
         detail = "Showing saved content until a peer responds.";
         if (measured) count = "Tor " + percent + "%";
         index = 0;
@@ -4226,16 +4238,17 @@ if (window.getComputedStyle(document.body).transform) {
         title = "Verifying a peer";
         detail = "Checking the peer’s identity.";
         index = 2;
-      } else if (step === "connecting" || (withTor && info.sync_status === "waiting")) {
+      } else if (step === "connecting" || (withRoute && info.sync_status === "waiting")) {
         step = "connecting";
         title = "Connecting to peers";
-        detail = withTor ? "Tor is connected. Waiting for a peer." : "Showing saved content while peers respond.";
+        detail = i2pReady && !torReady ? "I2P is ready. Waiting for a peer." :
+          tor === "Always" ? "Tor is ready. Waiting for a peer." : "Showing saved content while peers respond.";
         index = 1;
       } else {
         panel.hidden = true;
         return;
       }
-      var first = withTor || index === 0 ? 0 : 1;
+      var first = withRoute || index === 0 ? 0 : 1;
       var heading = panel.querySelector("strong");
       if (heading.textContent !== title) heading.textContent = title;
       panel.querySelector(".sync-detail").textContent = detail;
