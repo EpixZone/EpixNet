@@ -254,7 +254,7 @@ class Shell : Activity() {
     var nativeSocksPort: Int? = null
     var restoredNodeBase = "http://127.0.0.1:42222"
     var proxyUpdates = 0
-    fun applyClearnetRouting() { proxyUpdates++ }
+    fun applyClearnetRouting(): Boolean { proxyUpdates++; return true }
     fun restoreNodeUrl(url: String, old: String, new: String) = url
     var bootJob: Job? = null
     var restoredUrls: List<String>? = null
