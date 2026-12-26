@@ -27,7 +27,8 @@ final class NodeLifecycle {
                 dataDir: dataDir,
                 target: target.components(separatedBy: "/")[0],
                 uiAddr: uiAddr,
-                torMode: "enable",
+                // Let the node use the saved mode or its private default.
+                torMode: "",
                 version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
             )
         }

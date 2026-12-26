@@ -213,3 +213,5 @@ jobs:
         run: |
           npm ci --prefix packaging/firefox-wallet --ignore-scripts --no-fund --no-audit
           npm audit --prefix packaging/firefox-wallet --audit-level=low
+      - name: Verify the wallet linter can select HTML elements
+        run: node packaging/firefox-wallet/test-selectors.cjs

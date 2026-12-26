@@ -96,6 +96,9 @@ fn contacts_in(nodes: Vec<PcContact>) -> Vec<Contact> {
         .into_iter()
         .filter(|c| usable_addr(&c.addr))
         .map(PcContact::into_contact)
+        // Older nodes may return lookup-only callers. These contacts also
+        // feed the iterative shortlist directly, before routing-table insert.
+        .filter(Contact::has_route)
         .collect()
 }
 
@@ -254,7 +257,9 @@ mod tests {
             NodeId::hash(b"huge"),
             PeerAddr::Onion { host: "a".repeat(MAX_HOST_LEN + 1), port: 26552 },
         );
-        let nodes = vec![huge, good.clone()];
+        let portless = Contact::new(NodeId::hash(b"portless"), addr("198.51.100.4:0"));
+        let unspecified = Contact::new(NodeId::hash(b"unknown"), addr("0.0.0.0:26552"));
+        let nodes = vec![huge, portless, unspecified, good.clone()];
 
         match round_trip_resp(Response::Nodes(nodes.clone())).1 {
             Response::Nodes(nodes) => assert_eq!(nodes, vec![good.clone()]),

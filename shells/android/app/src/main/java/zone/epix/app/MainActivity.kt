@@ -36,6 +36,8 @@ import java.lang.ref.WeakReference
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.gecko.util.GeckoBundle
@@ -58,10 +60,8 @@ import uniffi.epix_ffi.TorStatus
  *
  * The Rust core runs in-process (loaded as a cdylib via the generated UniFFI
  * bindings). We boot the node on a background coroutine, then point GeckoView at
- * the local node URL. `.epix` navigation and the EpixNet #15 CSP/clearnet policy
- * are enforced by the engine (server-side CSP) plus a bundled WebExtension
- * (installBuiltIn + webRequest) - the GeckoView way, since it has no
- * shouldInterceptRequest. That extension is a follow-up.
+ * the local node URL. The shell rewrites Xite navigation to loopback and
+ * configures the engine's public route before opening tabs.
  *
  * The surface looks like a browser: an address bar (type `talk.epix`, an
  * `epix1…` address, or any URL) and, Brave-style, the Epix icon next to it.
@@ -169,6 +169,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
     /// Route clearnet browsing through the node's Tor SOCKS listener. Default
     /// on (opt-out), like the desktop extension. Persisted across launches.
     private var torClearnet = true
+    private var routingVerified = false
+    private val routingChanges = Mutex()
     private var hideFixbuttonOnScroll = false
     private val fixbuttonScroll = FixbuttonScrollBridge()
     /// The embedded Epix Wallet (the desktop browser's extension, installed
@@ -226,7 +228,6 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         torClearnet = getPreferences(Context.MODE_PRIVATE).getBoolean(PREF_TOR_CLEARNET, true)
         hideFixbuttonOnScroll = getPreferences(Context.MODE_PRIVATE).getBoolean(PREF_HIDE_FIXBUTTON_ON_SCROLL, false)
         fixbuttonScroll.setEnabled(hideFixbuttonOnScroll)
-        EmbeddedNodeHost.updateBrowserSettings(filesDir.absolutePath, torClearnet)
         browserControlsPosition = BrowserControlsPosition.fromStored(
             getPreferences(Context.MODE_PRIVATE).getString(PREF_BROWSER_CONTROLS_POSITION, null),
         )
@@ -266,11 +267,21 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                     "browser.download.open_pdf_attachments_inline", false,
                     GeckoPreferenceController.PREF_BRANCH_USER,
                 )
-                applyClearnetRouting()
-                VerifiedAddonManager.initialize(runtime, profile)
+                check(verifyBrowserRouting(torClearnet)) { "Browser routing could not be verified." }
+                if (disposed) return@launch
+                val replacingProxy = VerifiedAddonManager.initialize(runtime, profile)
+                if (disposed) return@launch
                 addonAttachment = VerifiedAddonManager.attach(this@MainActivity)
                 browserAttachment = EmbeddedBrowserHost.attach(this@MainActivity)
                 installWallet()
+                // An older built-in can override SOCKS despite correct Gecko preferences.
+                // On upgrade, wait for its replacement before opening any browser tabs.
+                if (replacingProxy) {
+                    EmbeddedNodeHost.updateBrowserSettings(filesDir.absolutePath, false)
+                    EmbeddedBrowserHost.awaitWalletInstallation()
+                    VerifiedAddonManager.checkProxyMigration()
+                    if (disposed) return@launch
+                }
                 fixbuttonScroll.install(runtime)
                 if (disposed) return@launch
                 newTab(GeckoSession().apply { open(runtime) })
@@ -677,7 +688,14 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             }
 
             override fun onFirstContentfulPaint(session: GeckoSession) {
-                if (ownsSession(session) && tab.hasNonBlankLocation) tab.restoring = false
+                if (!ownsSession(session) || !tab.hasNonBlankLocation) return
+                tab.restoring = false
+                // The wrapper can paint its live progress while the inner Xite
+                // is still downloading. Keep the startup session and retry
+                // budget until onPageStop confirms a successful load.
+                if (session === startupSession && startupPageStarted && !startupPresentation.failed) {
+                    hideSplash()
+                }
             }
 
             override fun onCrash(session: GeckoSession) {
@@ -1730,27 +1748,45 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             ?: return
         fun hasInternet(caps: android.net.NetworkCapabilities?): Boolean =
             caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        fun apply(online: Boolean) = runOnUiThread {
-            if (disposed) return@runOnUiThread
-            val cameBack = online && !networkOnline
+        fun validated(caps: android.net.NetworkCapabilities?): Boolean =
+            caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+        var current: android.net.Network? = cm.activeNetwork
+        val initial = cm.getNetworkCapabilities(current)
+        networkOnline = hasInternet(initial)
+        var onlineNetwork = current.takeIf { networkOnline }
+        var wasValidated = validated(initial)
+        refreshOfflineBanner()
+
+        // Wait for the capabilities of the new default network. A Wi-Fi or
+        // cellular handoff can replace the route without ever going offline.
+        // Validation can also recover later on the same network.
+        fun update(caps: android.net.NetworkCapabilities?) {
+            val online = hasInternet(caps)
+            val wake = online && (current != onlineNetwork || (validated(caps) && !wasValidated))
+            onlineNetwork = current.takeIf { online }
+            wasValidated = validated(caps)
             networkOnline = online
             refreshOfflineBanner()
-            // The node retries everything parked on the network right away
-            // (name registry check, a homepage waiting to resolve) instead of
-            // waiting out its backoff timers.
-            if (cameBack) {
+            if (wake) {
                 scope.launch(Dispatchers.IO) { runCatching { node?.networkChanged() } }
             }
         }
-        apply(hasInternet(cm.getNetworkCapabilities(cm.activeNetwork)))
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) = apply(true)
-                override fun onLost(network: android.net.Network) =
-                    apply(hasInternet(cm.getNetworkCapabilities(cm.activeNetwork)))
-                override fun onCapabilitiesChanged(
-                    network: android.net.Network,
-                    caps: android.net.NetworkCapabilities,
-                ) = apply(hasInternet(caps))
+            override fun onAvailable(network: android.net.Network) = runOnUiThread {
+                if (!disposed) current = network
+            }
+            override fun onLost(network: android.net.Network) = runOnUiThread {
+                if (disposed || network != current) return@runOnUiThread
+                current = null
+                update(null)
+            }
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                caps: android.net.NetworkCapabilities,
+            ) = runOnUiThread {
+                if (!disposed && network == current) update(caps)
+            }
         }
         runCatching {
             cm.registerDefaultNetworkCallback(callback)
@@ -1935,7 +1971,11 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             fixbuttonScroll.setNodeBase(nodeBase)
             nativeSocksPort = withContext(Dispatchers.IO) { node?.torSocksPort()?.toInt()?.takeIf { it in 1..65535 } }
             if (disposed || generation != startupGeneration) return@launch
-            applyClearnetRouting()
+            if (!applyClearnetRouting()) {
+                showStartupError("Browser routing could not be verified.")
+                return@launch
+            }
+            if (disposed || generation != startupGeneration) return@launch
             VerifiedAddonManager.refresh()
             acquireMulticastLockIfDiscovering()
             wakeNodeForForeground()
@@ -2031,7 +2071,13 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
      * clearnet goes direct, amber connecting, gray off.
      */
     private fun colorFor(st: TorStatus): Int = when {
-        st.enabled -> if (torClearnet) COLOR_ROUTED else COLOR_READY
+        !routingVerified -> COLOR_OFF
+        st.enabled && torClearnet -> COLOR_ROUTED
+        else -> nodeTorColor(st)
+    }
+
+    private fun nodeTorColor(st: TorStatus): Int = when {
+        st.enabled -> COLOR_READY
         st.status == "Bootstrapping" -> COLOR_BOOT
         // A Tor that could not connect is a different thing from Tor being
         // off: it is the usual reason a xite finds no peers.
@@ -2051,13 +2097,13 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             }
             if (disposed) return@launch
             val torLine = when {
-                st == null -> "Tor: unknown"
-                st.enabled && torClearnet -> "Tor: on - clearnet routed through Tor"
-                st.enabled -> "Tor: ready - onion peers reachable"
-                st.status == "Bootstrapping" -> "Tor: connecting…"
-                st.status == "Failed" -> "Tor: couldn't connect, retrying every 30 seconds"
-                st.status == "Recovering" -> "Tor: reconnecting…"
-                else -> "Tor: off"
+                st == null -> "Unknown"
+                !routingVerified -> "Routing not verified"
+                st.enabled -> "Ready"
+                st.status == "Bootstrapping" -> "Connecting…"
+                st.status == "Failed" -> "Couldn't connect, retrying every 30 seconds"
+                st.status == "Recovering" -> "Reconnecting…"
+                else -> "Off"
             }
 
             val builder = AlertDialog.Builder(this@MainActivity).setTitle("Epix settings")
@@ -2102,13 +2148,21 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             if (currentDisplay.isNotEmpty()) {
                 layout.addInfo(R.drawable.ic_panel_globe, "Current xite", currentDisplay)
             }
-            layout.addInfo(R.drawable.ic_panel_shield, "Tor", torLine.removePrefix("Tor: "),
-                tint = st?.let(::colorFor) ?: COLOR_OFF)
+            layout.addInfo(R.drawable.ic_panel_shield, "Tor", torLine,
+                tint = if (routingVerified) st?.let(::nodeTorColor) ?: COLOR_OFF else COLOR_OFF)
             if (onion != null) {
                 layout.addInfo(R.drawable.ic_panel_link, "Your onion address", "$onion.onion", selectable = true)
             }
             layout.addToggle(R.drawable.ic_panel_shield, "Route clearnet through Tor",
-                "Use Tor for websites outside EpixNet", torClearnet, ::setTorClearnet)
+                "Use Tor for websites outside EpixNet", torClearnet) { on ->
+                scope.launch {
+                    if (!applyClearnetRouting(on)) {
+                        panel.dismiss()
+                        android.widget.Toast.makeText(this@MainActivity, "Browser routing could not be verified.",
+                            android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
 
             panel = builder
                 .setView(android.widget.ScrollView(builder.context).apply { addView(layout) })
@@ -2396,22 +2450,16 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         return when (req.optString("cmd")) {
             "status" -> (if (!localUiReady) JSONObject().put("serving", false) else withContext(Dispatchers.IO) {
                 try {
-                    val text = java.net.URL("$nodeBase/EpixNet-Internal/Status")
-                        .openConnection()
-                        .apply { connectTimeout = 2_000; readTimeout = 2_000 }
-                        .getInputStream()
-                        .bufferedReader()
-                        .readText()
-                    JSONObject(text)
+                    JSONObject(readNodeStatus(nodeBase))
                 } catch (e: Exception) {
                     JSONObject().put("serving", false)
                 }
             }).put("ui_port", java.net.URI(nodeBase).port)
-                .put("tor_socks_port", nativeSocksPort ?: JSONObject.NULL).put("tor_clearnet", torClearnet)
-            "getTorClearnet" -> JSONObject().put("on", torClearnet)
+                .put("tor_socks_port", nativeSocksPort ?: JSONObject.NULL).put("tor_clearnet", routingVerified && torClearnet)
+            "getTorClearnet" -> JSONObject().put("on", routingVerified && torClearnet)
             "setTorClearnet" -> {
-                val on = req.optBoolean("on", false)
-                setTorClearnet(on)
+                val on = req.opt("on") as? Boolean ?: return JSONObject().put("error", "Invalid routing setting")
+                if (!applyClearnetRouting(on)) return JSONObject().put("error", "Browser routing could not be verified")
                 JSONObject().put("ok", true).put("on", on)
             }
             "getClearnetAllow" ->
@@ -2743,53 +2791,46 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             setPadding(0, dp(4), 0, dp(4))
         }
 
-    /** Flip the clearnet-through-Tor routing, persist it, and apply it live. */
-    private fun setTorClearnet(on: Boolean) {
-        if (torClearnet == on) return
-        torClearnet = on
-        getPreferences(Context.MODE_PRIVATE).edit().putBoolean(PREF_TOR_CLEARNET, on).apply()
-        EmbeddedNodeHost.updateBrowserSettings(filesDir.absolutePath, on)
-        applyClearnetRouting()
-        // The badge reflects the new routing state at once, not on the next poll.
-        torBadge.setColor(if (on) COLOR_ROUTED else COLOR_READY)
+    /** Serialize the native and wallet switches. Announce Tor only after Gecko confirms the route. */
+    private suspend fun applyClearnetRouting(requested: Boolean? = null): Boolean = routingChanges.withLock {
+        val on = requested ?: torClearnet
+        if (!on) EmbeddedNodeHost.updateBrowserSettings(filesDir.absolutePath, false)
+        routingVerified = try {
+            verifyBrowserRouting(on)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            android.util.Log.e("EpixBrowser", "Unable to verify browser routing", error)
+            false
+        }
+        if (routingVerified) {
+            torClearnet = on
+            if (requested != null) getPreferences(Context.MODE_PRIVATE).edit().putBoolean(PREF_TOR_CLEARNET, on).apply()
+        }
+        EmbeddedNodeHost.updateBrowserSettings(filesDir.absolutePath, routingVerified && on)
+        if (requested != null) torBadge.setColor(when {
+            !routingVerified -> COLOR_FAILED
+            on -> COLOR_ROUTED
+            else -> COLOR_READY
+        })
+        routingVerified
     }
 
-    /**
-     * Point GeckoView's proxy at the node's Tor SOCKS listener (or direct).
-     * When on, general clearnet requests go through Tor; EPIX infrastructure
-     * stays direct, matching the desktop PAC. The node's
-     * own loopback - the UI and every `.epix` page served from 127.0.0.1 - is
-     * never proxied (allow_hijacking_localhost stays false), so xites keep
-     * loading directly. socks_remote_dns keeps DNS inside Tor. This is the
-     * runtime equivalent of the desktop launcher's file PAC.
-     */
-    private fun applyClearnetRouting() {
+    /** Install one batch and check the effective values, including any old profile overrides. */
+    private suspend fun verifyBrowserRouting(on: Boolean): Boolean {
         val user = GeckoPreferenceController.PREF_BRANCH_USER
-        if (torClearnet) {
-            GeckoPreferenceController.setGeckoPref("network.proxy.type", 1, user)
-            GeckoPreferenceController.setGeckoPref("network.proxy.socks", "127.0.0.1", user)
-            GeckoPreferenceController.setGeckoPref("network.proxy.socks_port", nativeSocksPort ?: UnavailableTorProxy.port, user)
-            GeckoPreferenceController.setGeckoPref("network.proxy.socks_version", 5, user)
-            GeckoPreferenceController.setGeckoPref("network.proxy.socks_remote_dns", true, user)
-            GeckoPreferenceController.setGeckoPref("network.proxy.failover_direct", false, user)
-            GeckoPreferenceController.setGeckoPref(
-                "network.proxy.allow_hijacking_localhost", false, user,
-            )
-            // Exempt loopback explicitly, the way the desktop PAC returns DIRECT
-            // for 127.0.0.1/localhost. Relying on allow_hijacking_localhost
-            // alone let the dashboard (served on 127.0.0.1) get routed into the
-            // SOCKS proxy, so it hung until Tor finished bootstrapping - a blank
-            // screen on first launch. The node's UI and every .epix page load
-            // over loopback and must never go through Tor.
-            // The leading dot matches only epix.zone subdomains, preserving
-            // the desktop infrastructure exception without bypassing Tor for
-            // the apex or lookalike domains.
-            GeckoPreferenceController.setGeckoPref(
-                "network.proxy.no_proxies_on", "localhost, 127.0.0.1, .epix.zone", user,
-            )
-        } else {
-            GeckoPreferenceController.setGeckoPref("network.proxy.type", 0, user)
-        }
+        val prefs = BrowserRouting.preferences(nativeSocksPort ?: UnavailableTorProxy.port, on)
+        val applied = GeckoPreferenceController.setGeckoPrefs(prefs.map { (name, value) ->
+            when (value) {
+                is Boolean -> GeckoPreferenceController.SetGeckoPreference.setBoolPref(name, value, user)
+                is Int -> GeckoPreferenceController.SetGeckoPreference.setIntPref(name, value, user)
+                is String -> GeckoPreferenceController.SetGeckoPreference.setStringPref(name, value, user)
+                else -> error("Unsupported preference type for $name")
+            }
+        }).await()
+        if (prefs.keys.any { applied[it] != true }) return false
+        val effective = GeckoPreferenceController.getGeckoPrefs(prefs.keys.toList()).await()
+        return effective.associate { it.pref to it.value } == prefs
     }
 
     private fun nodeUrl(name: String): String = xiteRewrite("epix://$name") ?: "$nodeBase/"

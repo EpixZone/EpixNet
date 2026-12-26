@@ -13,6 +13,11 @@
 
 use crate::state::{DEFAULT_CHAIN_EVM_RPC_URL, DEFAULT_CHAIN_EXPLORER_URL, DEFAULT_VOLUNTEER_QUOTA};
 
+/// A single outbound limit applied independently per Xite and network.
+pub const DEFAULT_PEER_LIMIT: usize = 8;
+pub const MAX_PEER_LIMIT: usize = 128;
+pub const PEER_LIMIT_ERROR: &str = "Enter a whole number from 1 to 128 peers per network.";
+
 /// Editable node config keys shown on the Config page:
 /// `(section, key, label, default, kind)`. Keep each section contiguous.
 /// The form combines related keys without changing the command API.
@@ -37,6 +42,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ("Background sync", "mobile_sync_interval_minutes", "Sync interval (minutes)", "0", "minutes"),
     // --- Network
     ("Network", "offline", "Offline mode", "false", "bool"),
+    ("Network", "peer_limit", "Default peer limit per network", "8", "text"),
     (
         "Network",
         "fileserver_ip_type",
@@ -50,14 +56,12 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     (
         "Tor & I2P",
         "tor",
-        // "Enable" is easy to read as "I am anonymous now" - it is not. It
-        // routes .onion peers over Tor and dials every clearnet peer directly,
-        // from the real IP, which the trackers also see. Say so in the option
-        // itself: by the time someone reads a tooltip they have already chosen.
-        "Tor routing",
-        "enable",
-        "select:Disable=disable|Enable (IP visible on clearnet)=enable|\
-         Always private (Tor/I2P)=always",
+        // Keep the existing saved values. The choice controls whether IP
+        // peers can be dialed directly, independently of the I2P router.
+        "Peer routing",
+        "always",
+        "select:Private only (Tor and I2P)=always|\
+         Allow direct IP and Tor=enable|Allow direct IP without Tor=disable",
     ),
     #[cfg(feature = "bridges")]
     ("Tor & I2P", "tor_use_bridges", "Use Tor bridges", "false", "bool"),
@@ -67,7 +71,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
         "Tor & I2P",
         "i2p",
         "I2P router",
-        "disable",
+        if cfg!(feature = "i2p-autostart") { "embedded" } else { "disable" },
         "select:Disable=disable|Embedded router=embedded|External router=external",
     ),
     ("Tor & I2P", "i2p_sam_port", "External SAM port", "7656", "text"),
@@ -209,6 +213,17 @@ pub fn ui_port(value: &serde_json::Value) -> Option<u16> {
         _ => value.as_u64().and_then(|port| u16::try_from(port).ok()),
     }?;
     (port != 0).then_some(port)
+}
+
+/// Shared by the Config form, WebSocket commands and persisted preferences.
+pub fn peer_limit(value: &serde_json::Value) -> Option<usize> {
+    let limit = match value {
+        serde_json::Value::String(text) if text.trim().bytes().all(|byte| byte.is_ascii_digit()) => {
+            text.trim().parse().ok()?
+        }
+        _ => usize::try_from(value.as_u64()?).ok()?,
+    };
+    (1..=MAX_PEER_LIMIT).contains(&limit).then_some(limit)
 }
 
 /// Zero is the explicit off switch. Invalid persisted values also fail closed.

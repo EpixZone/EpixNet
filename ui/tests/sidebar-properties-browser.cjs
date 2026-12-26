@@ -60,7 +60,6 @@ let scale = 1, nonce = 1, globalSettings = {}, peerFailure = false, signFailure 
 let heldCommand = null;
 const heldReplies = [];
 function releaseReplies() {heldCommand = null; for (const reply of heldReplies.splice(0)) reply();}
-const counts = {total: 318, connected: 3, connectable: 318, onion: 49, local: 3};
 function reset() {
   revision = 1;
   directories = [];
@@ -69,12 +68,14 @@ function reset() {
   publishFailure = false;
   modifiedFiles = [];
   info = {
-    address, peers: 3, peers_serving: 3, size_limit: 100, next_size_limit: 100,
+    address, peers: 3, peers_serving: 3, connected_peers: 2, size_limit: 100, next_size_limit: 100, default_peer_limit: 8,
     auth_address: "epix1fixtureauthor", cert_user_id: null, privatekey: false,
     sidebar_language: "en",
     // Real response shape, illustrative UI data only. Backend coverage lives
     // in the real-server suite, not these fixtures.
     sidebar_details: {
+      max_peer_limit: 128,
+      connected_by_network: {total: 2, onion: 1, i2p: 1, local: 0, ip: 0, rns: 0},
       storage: {files: 124, total: 24 * 1024 * 1024, types: [
         {name: "HTML", bytes: 102400}, {name: "CSS", bytes: 51200}, {name: "JavaScript", bytes: 1048576},
         {name: "Images", bytes: 4194304}, {name: "JSON", bytes: 2097152}, {name: "User data", bytes: 16777216}, {name: "Other", bytes: 894976}]},
@@ -104,7 +105,7 @@ function reset() {
 reset();
 function fixtureHtml() {
   info.sidebar_details.peer_share_url = `http://127.0.0.1:${server.address().port}/${address}/?epixnet_peers=8.8.8.8%3A42222`;
-  return render({address, info, counts, includes, received: 13002342, sent: 3334471,
+  return render({address, info, includes, received: 13002342, sent: 3334471,
     peer_map_open: globalSettings.sidebar_peer_map_open !== false});
 }
 function source(name) {
@@ -183,6 +184,7 @@ wss.on("connection", ws => {
     else if (cmd === "siteSetDownloadoptional") {info.settings.download_optional = first; changed = true;}
     else if (cmd === "siteSetAutodownloadoptional") {info.settings.autodownloadoptional = first; if (first) info.settings.download_optional = true; changed = true;}
     else if (cmd === "siteSetLimit") {info.size_limit = Number(first); changed = true;}
+    else if (cmd === "siteSetPeerLimit") {info.settings.peer_limit = params.peer_limit; changed = true;}
     else if (cmd === "siteSetAutodownloadBigfileLimit") {info.settings.autodownload_bigfile_size_limit = Number(params.limit ?? first); changed = true;}
     else if (cmd === "siteDownloadOptionalPrevious") result = {status: "started"};
     else if (cmd === "sidebarCancelOptionalDownload") {
@@ -932,6 +934,50 @@ async function testXiteSigners(newPage) {
     await refresh(page, "English restored");
     results.cases.push("interface locale updates tabs and map state without translating xite titles");
 
+    const peerLimit = page.locator("#input-peer-limit");
+    assert.equal(await page.locator('label[for="input-peer-limit"]').textContent(), "Maximum outbound peers per network");
+    const peerHelp = page.locator("#peer-limit-help");
+    assert.match(await peerHelp.textContent(), /Tor and I2P count separately\. IP via Tor counts toward Tor\./);
+    assert.match(await peerHelp.textContent(), /Leave blank to use the default \(8\)\.$/);
+    assert.equal(await page.locator(".sidebar-peer-total b").textContent(), "2");
+    assert.equal(await page.locator(".sidebar").getByText(/^(Known|Connectable|Total peers)$/).count(), 0);
+    const networkRows = () => page.locator(".sidebar-peer-networks tr")
+      .evaluateAll(rows => rows.map(row => Array.from(row.cells, cell => cell.textContent)));
+    assert.deepEqual(await networkRows(), [
+      ["Network", "Connected"], ["Tor (Onion)", "1"],
+      ["I2P", "1"], ["Local", "0"],
+    ]);
+    info.sidebar_details.connected_by_network = {total: 1, onion: 0, i2p: 0, local: 0, ip: 1, rns: 1};
+    await refresh(page, "Network connections changed");
+    assert.equal(await page.locator(".sidebar-peer-total b").textContent(), "1");
+    assert.deepEqual((await networkRows()).slice(1), [
+      ["Tor (Onion)", "0"], ["I2P", "0"], ["Local", "0"],
+      ["IP", "1"], ["RNS", "1"],
+    ]);
+    results.cases.push("only connected Xite hosts by network, including idle I2P and active IP and RNS");
+    assert.equal(await peerLimit.inputValue(), "");
+    assert.equal(await peerLimit.getAttribute("placeholder"), "8");
+    for (const invalid of ["0", "1.25", "129"]) {
+      await peerLimit.fill(invalid);
+      assert.equal(await peerLimit.evaluate(el => el.checkValidity()), false);
+    }
+    await peerLimit.fill("16");
+    await refresh(page, "Peer limit draft retained");
+    assert.equal(await peerLimit.inputValue(), "16");
+    const override = await command(page, "siteSetPeerLimit", () => peerLimit.press("Enter"));
+    assert.deepEqual(override.params, {peer_limit: 16});
+    await refresh(page, "Saved override");
+    assert.equal(await peerLimit.inputValue(), "16");
+    await peerLimit.fill("");
+    const inherit = await command(page, "siteSetPeerLimit", () => page.locator("#button-peer-limit").click());
+    assert.deepEqual(inherit.params, {peer_limit: null});
+    info.default_peer_limit = 10;
+    await refresh(page, "Default peer limit changed");
+    assert.equal(await peerLimit.inputValue(), "");
+    assert.equal(await peerLimit.getAttribute("placeholder"), "10");
+    assert.match(await peerHelp.textContent(), /default \(10\)\.$/);
+    results.cases.push("per-network limit for a Xite, numeric validation, draft retention and inheritance");
+
     await page.locator("#peer-endpoint").fill("  192.0.2.10:42424  ");
     const added = await command(page, "peerAdd", () => page.locator("#peer-endpoint").press("Enter"));
     assert.deepEqual(added.params, {peer: "192.0.2.10:42424", site_address: address});
@@ -1128,6 +1174,12 @@ async function testXiteSigners(newPage) {
       scale = setup.scale;
       info.sidebar_details.pending_downloads = ["downloads/" + "long-".repeat(20) + "archive.zip"];
       const mobile = await newPage({viewport: {width: setup.width, height: 844}, isMobile: true, hasTouch: true});
+      const networks = mobile.locator(".sidebar-peer-networks");
+      await networks.screenshot({path: path.join(output, `peer-networks-${setup.width}-scale-${scale}.png`)});
+      assert.equal(await networks.getByRole("row", {name: "I2P 1", exact: true}).count(), 1);
+      await mobile.locator("#input-peer-limit").fill("12");
+      const saved = await command(mobile, "siteSetPeerLimit", () => mobile.locator("#button-peer-limit").tap());
+      assert.deepEqual(saved.params, {peer_limit: 12});
       for (const name of ["overview", "files", "manage"]) {await tab(mobile, name); await noOverflow(mobile);}
       await tab(mobile, "files");
       await command(mobile, "sidebarCancelOptionalDownload", () => mobile.locator(".cancel-download").tap());

@@ -2,6 +2,17 @@
 //! settings + stats), the local user identity, and node metadata.
 
 mod child_promotion;
+mod live_updates;
+mod update_sync;
+pub use update_sync::{SignedReply, VerifiedRoot};
+use update_sync::RootProbe;
+mod connection_progress;
+mod live_peers;
+mod peer_limit;
+pub use live_peers::{LiveHosts, LivePeerCounts};
+pub use connection_progress::UpdateRequest;
+mod live_catchup;
+pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
 mod evx_ping;
 mod evx_connect;
@@ -30,6 +41,7 @@ pub mod native_radio;
 
 use epix_core::{Address, AttemptError, DeferredAttempt, PeerAddr};
 use epix_db::{Database, DbSchema};
+pub use epix_peer::interleave_networks;
 use epix_peer::{DialableNets, Peer, PeerCounts, Peers};
 use epix_transport::Transport;
 use epix_user::{NewXiteData, User};
@@ -314,6 +326,25 @@ impl UpdatePayload {
 /// crate stays free of the transport/swarm dependency, like the resolvers.
 #[async_trait::async_trait]
 pub trait EdxFetcher: Send + Sync {
+    /// Counts of live authenticated identities. A host needs a matching root reply.
+    fn live_peer_counts(&self) -> LivePeerCounts {
+        LivePeerCounts::default()
+    }
+
+    /// Trim idle associations immediately when the user lowers a live limit.
+    fn set_xite_peer_limit(&self, _canonical: &str, _limit: usize) {}
+
+    /// Check the existing control route after a network or foreground wake.
+    /// Return true if the ordinary update loop should retry this peer's xites.
+    async fn recover_live_link(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
+    /// Pin an existing authenticated control link. This must never dial.
+    fn live_record_source(&self, _peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+        None
+    }
+
     /// Exchange a channel packet over a peer that negotiated EVX_CONNECT.
     async fn evx_exchange(&self, _peer: PeerAddr, _packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         None
@@ -392,6 +423,29 @@ pub trait EdxFetcher: Send + Sync {
         address: &str,
         inner_path: &str,
     ) -> Result<Option<Vec<u8>>, String>;
+
+    /// A local capacity decision must not damage the peer's reputation.
+    async fn fetch_signed_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        inner_path: &str,
+    ) -> Result<Option<Vec<u8>>, AttemptError<String>> {
+        self.fetch_signed(peer, address, inner_path).await.map_err(AttemptError::Failed)
+    }
+
+    /// Probe only the signed root. Older fetchers can always supply the
+    /// original bytes. Missing files and failed attempts remain distinct.
+    async fn check_root_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        _local: Option<&VerifiedRoot>,
+    ) -> Result<Option<SignedReply>, AttemptError<String>> {
+        self.fetch_signed_attempt(peer, address, "content.json")
+            .await
+            .map(|body| body.map(SignedReply::Bytes))
+    }
 
     /// Fetch many signed inner_paths (the child/user content.json files a
     /// user_contents xite declares) in ONE session: dial `peers` once and
@@ -3882,6 +3936,7 @@ struct ManagedXite {
     /// same address creates a new value, invalidating capabilities such as a
     /// pending bigfile upload nonce.
     membership_generation: u64,
+    sync: update_sync::SyncProgress,
     settings: XiteSettings,
     /// The human-readable `.epix` name (xID) this xite was resolved from, if
     /// any. Display metadata only - the map is keyed by the bech32 address and
@@ -4307,6 +4362,14 @@ const XID_RETRY_BACKOFF_MAX_SECS: u64 = 30 * 60;
 /// xite's bech32 address to its stored EVX grant as JSON, or `None`.
 pub type EvxGrantSummarySource = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
+/// Registered by the native shell for this run. A saved preference alone
+/// says nothing about which browser is connected to a standalone node.
+#[derive(Clone, Copy)]
+pub enum BrowserHost {
+    Desktop { tor_on: bool },
+    Mobile,
+}
+
 pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
@@ -4365,6 +4428,7 @@ pub struct AppState {
     native_radio: native_radio::NativeRadioControl,
     /// Latest I2P status snapshot for the Stats page (JSON; `{}` when off).
     i2p_status: RwLock<Value>,
+    peer_routes_changed: tokio::sync::Notify,
     /// On-demand resolver: resolve + clone a `.epix` host not yet served (set by
     /// the node, which has the chain + worker). Lets the browser open any
     /// `talk.epix` by typing it, cloning it live.
@@ -4406,6 +4470,8 @@ pub struct AppState {
     verified_manifest_contents:
         std::sync::RwLock<HashMap<String, HashMap<String, Value>>>,
     verified_index_epochs: std::sync::Mutex<HashMap<String, u64>>,
+    // Display-only. Never used for peer selection or content authorization.
+    live_hosts: std::sync::RwLock<HashMap<String, (u64, LiveHosts)>>,
     /// Per-xite memo of the remote signed listing (see
     /// `edx_verified_signed_list`); its async lock is also what makes
     /// concurrent requests share one computation.
@@ -4586,6 +4652,7 @@ pub struct AppState {
     /// reader and the writer took them in opposite orders, and an overlapping
     /// read and write deadlocked every later reader, `serverInfo` included.
     tor_state: RwLock<(bool, String)>,
+    tor_bootstrap_percent: std::sync::atomic::AtomicU8,
     /// Our onion address and the local SOCKS port, once the runtime has them.
     tor_socks_port: RwLock<Option<u16>>,
     /// A Tor transport that routes clearnet peers through an exit, for the
@@ -4755,6 +4822,8 @@ pub struct AppState {
     active_child_syncs: std::sync::Mutex<HashMap<String, usize>>,
     /// Bound the extra peer pushes triggered by verified local completions.
     child_announcements: Arc<tokio::sync::Semaphore>,
+    // Keep capacity for fresh pushes while a clone promotes a backlog.
+    live_announcements: Arc<tokio::sync::Semaphore>,
     /// Xite addresses with an update pass (periodic resync or `siteUpdate`)
     /// currently running, mapped to the phase it is in
     /// ([`UPDATE_PHASE_CHECKING`] -> [`UPDATE_PHASE_UPDATING`]), bracketed by
@@ -4767,7 +4836,7 @@ pub struct AppState {
     /// phase as `update_phase`, so a dashboard that loads (or reloads)
     /// mid-pass renders the row's pill from the xite list instead of waiting
     /// for an event it already missed.
-    xite_updates_in_flight: std::sync::Mutex<HashMap<String, &'static str>>,
+    xite_updates_in_flight: std::sync::Mutex<HashMap<String, connection_progress::Activity>>,
     /// Xite addresses with an on-demand clone currently downloading files,
     /// bracketed by [`Self::begin_clone`] / [`Self::end_clone`]. The html
     /// serving gate reads this: while a clone runs, the page document waits
@@ -4879,6 +4948,7 @@ pub struct AppState {
     /// Per-run secret used only by the native-messaging host. Unlike the UI
     /// CSRF token, this is never rendered into a page served to xite content.
     nmh_token: std::sync::OnceLock<String>,
+    browser_host: std::sync::OnceLock<BrowserHost>,
     /// Hosts allowed as WebSocket `Origin`s (a wrapper's Host is added when
     /// served), so a cross-origin page can't drive the local WS API.
     allowed_ws_origins: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -4927,6 +4997,9 @@ pub struct AppState {
     /// re-add cannot turn an old wake into work for the replacement xite.
     xite_update_requests: std::sync::Mutex<HashMap<String, u64>>,
     update_requests_changed: Arc<tokio::sync::Notify>,
+    manual_probe_requested: Arc<tokio::sync::Notify>,
+    live_view_opened: Arc<tokio::sync::Notify>,
+    live_network_wake: Arc<tokio::sync::Notify>,
     /// Fired when the Tor bridges setting (`tor_use_bridges`) changes, so the
     /// Tor loop can re-bootstrap through (or away from) Snowflake without a
     /// node restart.
@@ -5678,6 +5751,7 @@ pub(crate) struct PublishOptions {
 #[derive(Clone)]
 struct PublishJob {
     address: String,
+    wire_address: String,
     inner_path: String,
     body: Arc<Vec<u8>>,
     modified: f64,
@@ -5915,7 +5989,7 @@ async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
             .edx
                 .push_update(
                     peer.clone(),
-                    &job.address,
+                    &job.wire_address,
                     &job.inner_path,
                 job.body,
                 job.modified,
@@ -6013,34 +6087,22 @@ fn tracker_supported(tracker: &epix_xite::Tracker) -> bool {
     }
 }
 
-/// Whether the overlay state makes `tracker` unusable this pass. Tor Always
-/// routes every peer dial through Tor - but BitTorrent announces do their own
-/// networking (UDP cannot ride Tor at all, and a direct HTTP announce would
-/// leak the real IP), so they are skipped outright in that mode; Epix
-/// announcers keep working over the (Tor-routed) transport. Symmetrically,
-/// onion announcers are unreachable without Tor and i2p announcers without a
-/// ready I2P transport, so they are skipped while their overlay is off rather
-/// than piling up failures (an i2p bootstrap entry used to be dialed - and
-/// scored dead - even on nodes with I2P disabled).
+/// Defer trackers without a usable route before charging a failed attempt.
+/// BitTorrent trackers do their own networking outside the peer transport.
 fn tracker_gated(
     tracker: &epix_xite::Tracker,
     tor_on: bool,
     tor_status: &str,
     i2p_on: bool,
 ) -> bool {
+    let routed = tor_on && tor_status == "Always";
+    let private = epix_core::route_all_via_overlay() || routed;
     match tracker {
-        // The configured route policy, not only the live status: in Tor
-        // Always mode the status moves to Bootstrapping, Recovering or Failed
-        // when Tor degrades, and a direct announce then would leak the real IP.
-        epix_xite::Tracker::Bt(_) => {
-            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
-        }
-        epix_xite::Tracker::CommunityBt(_) => {
-            epix_core::route_all_via_overlay() || (tor_on && tor_status == "Always")
-        }
-        epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on,
+        epix_xite::Tracker::Bt(_) | epix_xite::Tracker::CommunityBt(_) => private,
+        epix_xite::Tracker::Epix(PeerAddr::Onion { .. }) => !tor_on || (private && !routed),
         epix_xite::Tracker::Epix(PeerAddr::I2p { .. }) => !i2p_on,
-        epix_xite::Tracker::Epix(_) => false,
+        epix_xite::Tracker::Epix(PeerAddr::Ip(_)) => private && !routed,
+        epix_xite::Tracker::Epix(_) => private,
     }
 }
 
@@ -6304,6 +6366,7 @@ impl AppState {
             rns_transport: RwLock::new(None),
             native_radio: native_radio::NativeRadioControl::default(),
             i2p_status: RwLock::new(json!({})),
+            peer_routes_changed: tokio::sync::Notify::new(),
             on_demand: RwLock::new(None),
             xite_domain_lookups: Arc::new(std::sync::Mutex::new(HashMap::new())),
             peer_finder: RwLock::new(None),
@@ -6317,6 +6380,7 @@ impl AppState {
             verified_manifest_chains: std::sync::RwLock::new(HashMap::new()),
             verified_manifest_contents: std::sync::RwLock::new(HashMap::new()),
             verified_index_epochs: std::sync::Mutex::new(HashMap::new()),
+            live_hosts: std::sync::RwLock::new(HashMap::new()),
             edx_signed_list_memos: std::sync::Mutex::new(HashMap::new()),
             feed_source_epochs: std::sync::Mutex::new(HashMap::new()),
             db_source_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6369,6 +6433,7 @@ impl AppState {
             clearnet_listener: RwLock::new(None),
             port_reachability: RwLock::new((false, None)),
             tor_state: RwLock::new((false, "Disabled".to_string())),
+            tor_bootstrap_percent: std::sync::atomic::AtomicU8::new(0),
             tor_socks_port: RwLock::new(None),
             tor_exit_transport: RwLock::new(None),
             onion_address: RwLock::new(None),
@@ -6418,6 +6483,7 @@ impl AppState {
             boot_restore_pending: std::sync::atomic::AtomicBool::new(false),
             active_child_syncs: std::sync::Mutex::new(HashMap::new()),
             child_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
+            live_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             xite_updates_in_flight: std::sync::Mutex::new(HashMap::new()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
@@ -6446,6 +6512,7 @@ impl AppState {
             pending_wrapper_keys: std::sync::Mutex::new(HashMap::new()),
             ui_csrf: std::sync::OnceLock::new(),
             nmh_token: std::sync::OnceLock::new(),
+            browser_host: std::sync::OnceLock::new(),
             allowed_ws_origins: std::sync::Mutex::new(std::collections::HashSet::new()),
             launch_homepage: std::sync::Mutex::new(None),
             launch_status: RwLock::new(LaunchStatus::default()),
@@ -6462,6 +6529,9 @@ impl AppState {
             listener_wake: tokio::sync::watch::channel(()).0,
             xite_update_requests: std::sync::Mutex::new(HashMap::new()),
             update_requests_changed: Arc::new(tokio::sync::Notify::new()),
+            manual_probe_requested: Arc::new(tokio::sync::Notify::new()),
+            live_view_opened: Arc::new(tokio::sync::Notify::new()),
+            live_network_wake: Arc::new(tokio::sync::Notify::new()),
             tor_config_changed: Arc::new(tokio::sync::Notify::new()),
             plugin_changes: tokio::sync::watch::channel(()).0,
             #[cfg(feature = "multiuser")]
@@ -6815,12 +6885,18 @@ impl AppState {
     /// refresh). Every announce pass folds these in; a change wakes the
     /// announce loop so new announcers are used right away.
     pub async fn set_extra_trackers(&self, trackers: Vec<epix_xite::Tracker>) {
-        let changed = {
+        let (changed, seed_added) = {
             let mut current = self.extra_trackers.write().await;
             let changed = *current != trackers;
+            let seed_added = trackers.iter().any(|t| {
+                matches!(t, epix_xite::Tracker::Epix(_)) && !current.contains(t)
+            });
             *current = trackers;
-            changed
+            (changed, seed_added)
         };
+        if seed_added {
+            self.request_unchecked_updates().await;
+        }
         if changed {
             // notify_one stores a permit: the announce loop is usually still
             // inside its boot pass when Beacon's first refresh lands, and a
@@ -6972,6 +7048,7 @@ impl AppState {
 
     /// Startup, foreground, and transport readiness refresh all serving xites.
     pub async fn request_all_xite_updates(&self) {
+        self.live_view_opened.notify_one();
         let requested = {
             let xites = self.xites.read().await;
             let mut pending = self.xite_update_requests.lock().unwrap();
@@ -7008,7 +7085,7 @@ impl AppState {
     }
 
     /// Remember a tracker that answered, so it is reused (and shared) later.
-    async fn add_shared_tracker(&self, tracker: &str) {
+    async fn add_shared_tracker(&self, tracker: &str) -> bool {
         let mut list: Vec<String> = self
             .config_get("shared_trackers")
             .await
@@ -7020,7 +7097,9 @@ impl AppState {
         if !list.iter().any(|t| t == tracker) {
             list.push(tracker.to_string());
             self.config_set("shared_trackers", json!(list)).await;
+            return true;
         }
+        false
     }
 
     /// Drop `tracker` from the persisted shared list once it has been dead
@@ -7568,6 +7647,9 @@ impl AppState {
                 let _ = std::fs::write(path, bytes);
             }
         }
+        if key == "peer_limit" {
+            self.apply_default_peer_limit().await;
+        }
         // Snowflake bridges apply live: wake the Tor loop to re-bootstrap through
         // (or away from) the bridge instead of waiting for a node restart.
         if key == "tor_use_bridges" {
@@ -7831,6 +7913,7 @@ impl AppState {
                 settings.own = prev.own;
                 settings.serving = prev.serving;
                 settings.size_limit = prev.size_limit;
+                settings.peer_limit = prev.peer_limit;
                 settings.pool_retention_weeks = prev.pool_retention_weeks;
                 settings.download_optional = prev.download_optional;
                 settings.autodownloadoptional = prev.autodownloadoptional && prev.download_optional;
@@ -8038,6 +8121,7 @@ impl AppState {
                 content: entry.content,
                 registered_address,
                 membership_generation: self.next_db_generation(),
+                sync: update_sync::SyncProgress::default(),
                 settings,
                 display: None,
                 db,
@@ -9368,6 +9452,7 @@ impl AppState {
             self.private_channel_changes.send_replace(());
         }
         x.settings.size_limit = saved.size_limit;
+        x.settings.peer_limit = saved.peer_limit;
         x.settings.pool_retention_weeks = saved.pool_retention_weeks;
         x.settings.autodownloadoptional = saved.autodownloadoptional && saved.download_optional;
         x.settings.autodownload_bigfile_size_limit = saved.autodownload_bigfile_size_limit;
@@ -9528,9 +9613,12 @@ impl AppState {
             match xites.get_mut(address) {
                 Some(x) => {
                     let before = x.peers.len();
-                    x.peers.add_many(filtered, now_secs());
+                    let admitted = x.peers.add_many(filtered, now_secs());
+                    if before == 0 && !x.peers.is_empty() {
+                        self.live_view_opened.notify_one();
+                    }
                     x.settings.peers = x.peers.len() as i64;
-                    x.peers.len() > before
+                    admitted > 0
                 }
                 None => false,
             }
@@ -10479,7 +10567,7 @@ impl AppState {
         let nets = self.dialable_networks().await;
         let (tor_on, tor_status) = self.tor_status().await;
         let listener = *self.clearnet_listener.read().await;
-        let direct = !(tor_on && tor_status == "Always");
+        let direct = !epix_core::route_all_via_overlay() && !(tor_on && tor_status == "Always");
         epix_xite::SelfAdvert {
             port: self.fileserver_port().await,
             advertise_ipv4: direct && listener.is_some_and(|a| a.is_ipv4()),
@@ -10640,6 +10728,9 @@ impl AppState {
                         let _activation = self.xite_activation_gate.clone().read_owned().await;
                         if self.xite_membership_generation(address).await == Some(generation) {
                             self.add_peers(address, peers.iter().cloned()).await;
+                            if let epix_xite::Tracker::Epix(peer) = &tracker {
+                                self.announce_seed_ready(address, generation, peer).await;
+                            }
                         }
                     }
                     // AnnounceShare: remember a tracker that answered - even
@@ -10647,7 +10738,12 @@ impl AppState {
                     // for a given xite - so it is reused (and shared) across
                     // restarts, while the plugin is on.
                     if self.plugin_enabled("AnnounceShare").await {
-                        self.add_shared_tracker(&tracker.to_string()).await;
+                        let added = self.add_shared_tracker(&tracker.to_string()).await;
+                        if added && registration.is_none() && matches!(tracker, epix_xite::Tracker::Epix(_)) {
+                            // A tracker can itself be the only seed. Its peer
+                            // list may have been empty at the first announce.
+                            self.request_unchecked_updates().await;
+                        }
                     }
                     for p in peers {
                         if !all.contains(&p) {
@@ -10861,8 +10957,12 @@ impl AppState {
 
     /// Mark a peer connected/disconnected for a xite.
     pub async fn set_peer_connected(&self, address: &str, addr: &PeerAddr, connected: bool) {
-        if let Some(x) = self.xites.write().await.get_mut(address) {
-            x.peers.set_connected(addr, connected, now_secs());
+        let mut xites = self.xites.write().await;
+        let Some(x) = xites.get_mut(address) else { return };
+        let newly_live = connected && x.peers.get(addr).is_some_and(|p| !p.connected);
+        x.peers.set_connected(addr, connected, now_secs());
+        if newly_live && x.settings.serving && x.sync.needs_check() {
+            self.queue_registered_update(address, x.membership_generation);
         }
     }
 
@@ -11022,8 +11122,8 @@ impl AppState {
     /// moves only at materialize) and the session's actual connected-peer
     /// count; the peer readout is the busiest file's count, since parallel
     /// files usually share the same seeders. When NO active file has a row
-    /// yet (dial phase, msgpack fallback, bigfile pieces) the old fallback
-    /// applies: the optional-bytes delta and the connectable count.
+    /// yet (dial phase, msgpack fallback, bigfile pieces), only the
+    /// optional-bytes delta is available.
     /// `done_bytes` is the running completed-bytes total, advanced by the
     /// round loop as files land. `round`/`rounds` tag the status with the
     /// retry round ("… (retry 2/3)") so retries are visible in the panel
@@ -11068,8 +11168,8 @@ impl AppState {
     /// landed and the widest connected-peer count, from each file's live
     /// transfer row. When NO active file has a row yet (dial phase,
     /// msgpack fallback, bigfile pieces) the fallback applies: the
-    /// optional-bytes delta since `base`, capped to the queued sizes, and
-    /// the connectable count.
+    /// optional-bytes delta since `base`, capped to the queued sizes.
+    /// A dial candidate is not evidence of a live transfer.
     async fn optional_pool_sample(
         &self,
         address: &str,
@@ -11089,7 +11189,6 @@ impl AppState {
         if !rows {
             let size_sum: u64 = files.iter().map(|(_, s)| *s).sum();
             got = self.optional_downloaded_now(address).await.saturating_sub(base).min(size_sum);
-            peers = self.connectable_peers(address, 20).await.len();
         }
         (got, peers)
     }
@@ -11150,16 +11249,32 @@ impl AppState {
         self.port_reachability.read().await.clone()
     }
 
+    /// Arti's estimate is for bootstrap only. A ready route is a separate event.
+    pub fn set_tor_bootstrap_percent(&self, percent: u8) {
+        // The synchronous observer must never block a Tor state transition.
+        let Ok(tor) = self.tor_state.try_read() else { return };
+        let percent = percent.min(99);
+        if tor.1 == "Bootstrapping"
+            && self.tor_bootstrap_percent.swap(percent, Ordering::Relaxed) != percent
+        {
+            self.push_event("setTorProgress", json!(percent), Some("serverChanged"), None);
+        }
+    }
+
     /// Record the in-process Tor client's state, for `serverInfo`. `status` is
     /// the human string EpixNet shows (`OK`/`Always`/`Disabled`).
     pub async fn set_tor_status(&self, enabled: bool, status: &str) {
         let changed = {
             let mut cur = self.tor_state.write().await;
             let was = std::mem::replace(&mut *cur, (enabled, status.to_string()));
-            was.1 != status
+            if was.1 != status {
+                self.tor_bootstrap_percent.store(0, Ordering::Relaxed);
+            }
+            was.1 != status || was.0 != enabled
         };
         // The dashboard shows the Tor state live (serverChanged).
         if changed {
+            self.peer_routes_changed.notify_waiters();
             self.push_server_info().await;
             // A Tor state move changes which trackers are dialable. Wake the
             // announce loop so onion trackers gated during boot get tried
@@ -12720,6 +12835,7 @@ impl AppState {
         self.listener_wake.send_replace(());
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
+        self.live_network_wake.notify_one();
         self.wake_requested_downloads().await;
         self.request_all_xite_updates().await;
         if let Some(hook) = self.on_demand.read().await.clone() {
@@ -14495,6 +14611,7 @@ impl AppState {
         }
         .await;
         let (promoted, warnings, retired, first_slot) = result?;
+        self.note_synced_child(&lease.canonical, &lease.storage_root);
         transaction.lease.release_manifest_mutex();
         for warning in warnings {
             self.log(
@@ -14632,37 +14749,69 @@ impl AppState {
         }
     }
 
+    /// The Update receipt covers this node's verified, durable commit.
+    /// Waiting for another hop's receipt here can chain every downstream
+    /// timeout back to the author. Leave a hint even when all relay slots
+    /// are busy, without queuing unbounded payloads on mobile.
+    async fn announce_child(
+        self: &Arc<Self>,
+        key: &str,
+        lease: &ManifestLease,
+        relay: &UpdatePayload,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) {
+        if !self.accepts_user_manifest(&lease.canonical, &lease.governing).await {
+            return;
+        }
+        let modified = lease.modified;
+        self.record_update_hint(&lease.canonical, modified as i64).await;
+        if self.transport.read().await.is_none() {
+            return;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else { return };
+        // Use the exact signed manifest from this commit. Reading the path
+        // later can pick up the next post and silently drop this one's delta.
+        let generation = {
+            let xites = self.xites.read().await;
+            let Some(xite) = xites.get(key) else { return };
+            if !xite.settings.serving || xite.storage.root() != lease.storage_root
+                || canonical_address(xite.content.as_ref(), key) != lease.canonical
+            {
+                return;
+            }
+            if let Some(root) = &xite.content {
+                if directory_delegates::verify_publication(root, &lease.governing, &lease.signed).is_err() {
+                    return;
+                }
+            }
+            xite.membership_generation
+        };
+        let state = self.clone();
+        let key = key.to_owned();
+        let path = lease.governing.clone();
+        let signed = lease.signed.clone();
+        let payload = relay.relay_form();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if !state.xite_update_is_current(&key, generation).await {
+                return;
+            }
+            let _ = state.publish_body_to(&key, &path, Arc::unwrap_or_clone(signed), payload, PublishOptions {
+                limit: 3,
+                exhaustive: false,
+                expected_modified: Some(modified),
+                progress: None,
+            }).await;
+        });
+    }
+
     async fn announce_promoted_child(
         self: &Arc<Self>,
-        canonical: &str,
+        lease: &ManifestLease,
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        // A local commit must reach readers even if every outbound link
-        // stalls. Always advertise the hint, including when the best-effort
-        // push budget is busy. Never queue unbounded payloads on mobile.
-        let relay_slot = self.accepts_user_manifest(canonical, &pending.inner_path).await;
-        if relay_slot {
-            self.record_update_hint(canonical, pending.modified as i64).await;
-        }
-        if relay_slot && self.transport.read().await.is_some() {
-            if let Ok(slot) = self.child_announcements.clone().try_acquire_owned() {
-                let state = self.clone();
-                let key = pending.keys[0].clone();
-                let path = pending.inner_path.clone();
-                let modified = pending.modified;
-                let payload = relay.relay_form();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = state.publish_to(&key, &path, payload, PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    }).await;
-                });
-            }
-        }
+        self.announce_child(&pending.keys[0], lease, &relay, &self.child_announcements).await;
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
         for key in &pending.keys {
@@ -14763,7 +14912,7 @@ impl AppState {
             return false;
         };
         self.clear_pending_child_state(pending_key, &pending).await;
-        self.announce_promoted_child(&canonical, &pending, relay_payload).await;
+        self.announce_promoted_child(&transaction.lease, &pending, relay_payload).await;
         true
     }
 
@@ -14964,7 +15113,8 @@ impl AppState {
         // spent its whole candidate list on nodes that answered "no such
         // content.json" and never reached the actual seeder, so an updated
         // xite kept serving the stale copy while reporting "Updated".
-        let peers = self.fetch_candidate_peers(address, 10).await;
+        let (_, peer_limit) = self.xite_peer_limit(address).await;
+        let peers = self.root_update_candidate_peers(address, peer_limit.max(10)).await;
         if peers.is_empty() {
             return Err("no known peers to ask".into());
         }
@@ -14978,16 +15128,26 @@ impl AppState {
         // minute" symptom. No stored content.json at all is fine: that's a
         // registered xite whose sync never committed, and resync is exactly
         // what heals it.
-        if view.storage.exists("content.json") {
+        let local = if view.storage.exists("content.json") {
             let mut probe = Xite::new(
                 Address::parse(address.to_string()).map_err(|e| e.to_string())?,
                 view.storage.clone(),
             );
-            if !probe.load_content().unwrap_or(false) {
+            // Verify the very bytes used in the conditional request. A
+            // second read could race a publisher swapping the root on disk.
+            let bytes = view.storage.read("content.json").map_err(|e| e.to_string())?;
+            if probe.stage_content(&bytes).is_err() {
                 return Err("local content.json does not verify for this address".into());
             }
-        }
-        // Did any peer serve us a parseable content.json this pass? A resync
+            probe.content.as_ref()
+                .filter(|root| Some(*root) == view.content.as_ref()
+                    && root.get("address").and_then(Value::as_str) == Some(address))
+                .and_then(LivePeerCounts::fingerprint)
+                .map(|fingerprint| Arc::new(VerifiedRoot { bytes, fingerprint }))
+        } else {
+            None
+        };
+        // Did any peer answer with a matching proof or manifest? A resync
         // that reached NOBODY is a failure to report, not a quiet "you are up
         // to date" - the dashboard's Update button showed success while every
         // peer was unreachable (a seeder whose onion descriptor is still
@@ -15003,28 +15163,49 @@ impl AppState {
         // that even when serving under a `.epix` alias.
         let canonical = canonical_address(view.content.as_ref(), address);
 
-        // The check is a sequential walk over the candidates, each probe
-        // bounded by that peer's dial timeout - which is the whole reason it
-        // can sit there for a minute. Report position in the list so the row
-        // can show how far through it is instead of an opaque wait.
+        // A single unreachable candidate should not block a healthy one.
+        // Keep the per-peer deadlines and limit simultaneous dials per site.
         self.set_check_progress(address, 0, peers.len()).await;
-        for (probed, peer) in peers.iter().enumerate() {
-            let result = self.resync_probe_peer(address, &canonical, peer).await;
-            self.set_check_progress(address, probed + 1, peers.len()).await;
-            let Some((new, bytes)) = result else {
-                continue;
-            };
+        let mut remaining = update_sync::ProbeQueue::new(&peers, peer_limit);
+        // Progress updates also take the Xite lock. A probe queued ahead of
+        // us on that lock must keep running while we report progress.
+        // Dropping the set cancels outstanding probes if the pass is stopped.
+        let mut probes = tokio::task::JoinSet::new();
+        let mut probed = 0;
+        loop {
+            while probes.len() < 4 {
+                let Some((network, peer)) = remaining.start() else { break };
+                let state = self.clone();
+                let address = address.to_owned();
+                let key = canonical.clone();
+                let peer = peer.clone();
+                let local = local.clone();
+                probes.spawn(async move {
+                    let result = state.resync_probe_peer(
+                        &address, &key, &peer, local.as_deref(), local_modified,
+                    ).await;
+                    (network, result)
+                });
+            }
+            let Some(joined) = probes.join_next().await else { break };
+            let (network, result) = joined.map_err(|err| format!("root probe failed: {err}"))?;
+            remaining.finish(network);
+            probed += 1;
+            self.set_check_progress(address, probed, peers.len()).await;
+            let Some(reply) = result else { continue };
             answered = true;
-            let new_modified = new.get("modified").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if new_modified <= local_modified {
-                // This peer has nothing newer - try the NEXT one. Returning
-                // here abandoned the whole pass on the first stale answer, so
-                // a peer lagging behind (or one still serving the previous
-                // version) hid an update that a later peer was ready to give.
-                continue;
+            // A matching peer can be behind another source. Continue
+            // checking the full candidate set until a newer root arrives.
+            let RootProbe::Newer(bytes, source) = reply else { continue };
+            probes.shutdown().await;
+            // The only peer with the new files may have been an exploratory
+            // contact outside the first download batch. Keep it in that batch.
+            let mut peers = peers;
+            if let Some(index) = peers.iter().position(|p| *p == source) {
+                peers[..=index].rotate_right(1);
             }
             return self
-                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers.clone())
+                .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
                 .await;
         }
         if !answered {
@@ -15033,66 +15214,40 @@ impl AppState {
         Ok(false)
     }
 
-    /// One resync candidate: bounded dial, fetch content.json over EDX, score
-    /// the peer registry with the outcome. Returns the parsed content.json
-    /// with its raw bytes only when the peer served a valid one; every other
-    /// outcome returns None after scoring and the caller moves on.
+    /// Query one source and score it. A match or an older version only
+    /// answers for this peer. A newer root still needs full verification.
     ///
     /// Bound each peer attempt so a slow/unresponsive peer doesn't stall the
     /// whole update; overlay peers get the longer dial deadline (a flat
     /// clearnet bound meant resync could never fetch content.json from an
-    /// onion/i2p peer). The nested Option separates "dial/handshake failed"
-    /// (outer None) from "connected but the fetch failed" (inner None), and
-    /// `progressed` marks a handshake that succeeded before the deadline
-    /// expired - so each case feeds the registry its own outcome. Without
-    /// this, probe failures taught selection nothing and dead candidates were
-    /// redialed every pass. A reachable-but-unserving peer gets a FileFail
-    /// ONLY (reputation dock): ConnectOk would reset its error count and
-    /// freshen its response time, promoting a useless peer above never-tried
-    /// candidates in the selection tiebreak.
+    /// onion/i2p peer). A local deferral means no attempt was made. A
+    /// reachable peer without the manifest gets only a file failure.
     async fn resync_probe_peer(
         self: &Arc<Self>,
         address: &str,
         canonical: &str,
         peer: &PeerAddr,
-    ) -> Option<(Value, Vec<u8>)> {
+        local: Option<&VerifiedRoot>,
+        local_modified: f64,
+    ) -> Option<RootProbe> {
         let score = |outcome| self.apply_peer_outcomes(address, vec![(peer.clone(), outcome)]);
-        let progressed = AtomicBool::new(false);
         let fetched = tokio::time::timeout(peer.connect_timeout(), async {
-            // EDX manifest channel: GetSigned over an EDX link works for any
-            // xite. A live link marks `progressed` so a post-handshake
-            // failure scores the peer as alive-but-unserving, not dead.
-            match self.edx_fetch_signed(peer.clone(), canonical, "content.json").await {
-                // Dialed and served the bytes.
-                Some(Ok(Some(bytes))) => {
-                    progressed.store(true, Ordering::Relaxed);
-                    Some(Some(bytes))
-                }
-                // Dialed but no content (alive, unserving).
-                Some(Ok(None)) => {
-                    progressed.store(true, Ordering::Relaxed);
-                    Some(None)
-                }
-                // Dial/link failed, or no fetcher: unreachable.
-                Some(Err(_)) | None => None,
-            }
-        })
-        .await;
+            let fetcher = self.edx_fetcher.read().await.clone()?;
+            Some(fetcher.check_root_attempt(peer.clone(), canonical, local).await)
+        }).await;
         let bytes = match fetched {
-            Ok(Some(Some(bytes))) => bytes,
-            // Alive but couldn't serve the file (or stalled mid-fetch):
-            // dialable, deprioritized.
-            Ok(Some(None)) => {
-                self.log("DEBUG", format!("resync {address}: {peer} had no content.json"),
-                ).await;
+            Ok(Some(Ok(Some(SignedReply::Unchanged)))) if local.is_some() => {
+                score(epix_worker::PeerOutcome::ConnectOk).await;
+                return Some(RootProbe::NoUpdate);
+            }
+            Ok(Some(Ok(Some(SignedReply::Bytes(bytes))))) => bytes,
+            Ok(Some(Err(AttemptError::Deferred(_)))) => return None,
+            Ok(Some(Ok(None | Some(SignedReply::Unchanged)))) => {
+                self.log("DEBUG", format!("resync {address}: {peer} had no content.json")).await;
                 score(epix_worker::PeerOutcome::FileFail).await;
                 return None;
             }
-            Err(_) if progressed.load(Ordering::Relaxed) => {
-                score(epix_worker::PeerOutcome::FileFail).await;
-                return None;
-            }
-            Ok(None) | Err(_) => {
+            Ok(Some(Err(AttemptError::Failed(_)))) | Ok(None) | Err(_) => {
                 self.log("DEBUG", format!("resync {address}: {peer} unreachable")).await;
                 score(epix_worker::PeerOutcome::ConnectFail).await;
                 return None;
@@ -15103,9 +15258,12 @@ impl AppState {
             score(epix_worker::PeerOutcome::FileFail).await;
             return None;
         };
-        // Served a valid content.json: the genuine positive signal.
         score(epix_worker::PeerOutcome::ConnectOk).await;
-        Some((new, bytes))
+        if new.get("modified").and_then(Value::as_f64).unwrap_or(0.0) > local_modified {
+            Some(RootProbe::Newer(bytes, peer.clone()))
+        } else {
+            Some(RootProbe::NoUpdate)
+        }
     }
 
     /// A peer served a NEWER content.json: verify it (full signer/rules
@@ -15160,7 +15318,7 @@ impl AppState {
             candidate_modified,
             epix_blob::ObjId::of(&bytes),
         ) {
-            return Ok(false);
+            return Err("Newer content is pending verification".into());
         }
         // The check phase is over: this xite really is out of date. Move the
         // pass to `updating` so the dashboard's quiet "Checking..." becomes the
@@ -15243,11 +15401,13 @@ impl AppState {
             // update instead of flashing "Updated!" and picking the count back
             // up half a minute later.
             self.refresh_optional_owed(address).await;
+        } else {
+            return Err("Newer content is still missing required files".into());
         }
-        Ok(committed)
+        Ok(true)
     }
 
-    /// Peer counts (connected/connectable/onion/local/total) for the sidebar.
+    /// Registry counts for the node's statistics page.
     pub async fn peer_counts(&self, address: &str) -> PeerCounts {
         self.xites.read().await.get(address).map(|x| x.peers.counts()).unwrap_or_default()
     }
@@ -15323,7 +15483,11 @@ impl AppState {
         // them, and every fetch then ground through its full timeout: a clone
         // that should take seconds stalled for many minutes and then failed as
         // "incomplete", leaving nothing on disk to serve.
-        let mut out = self.connectable_peers(address, limit).await;
+        let out = self.connectable_peers(address, limit).await;
+        self.append_fetch_seeds(address, out).await
+    }
+
+    async fn append_fetch_seeds(&self, address: &str, mut out: Vec<PeerAddr>) -> Vec<PeerAddr> {
         let mut seen: std::collections::HashSet<String> =
             out.iter().map(|p| p.to_string()).collect();
         // A tracker seed is rebuilt fresh from the tracker list every pass, so
@@ -15500,19 +15664,60 @@ impl AppState {
     /// log is global (not per-xite), so one poll per peer covers every xite we
     /// host - we just need a spread of reachable peers to ask. Capped at `limit`.
     pub async fn propagation_peers(&self, limit: usize) -> Vec<PeerAddr> {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut out: Vec<PeerAddr> = Vec::new();
-        for address in self.xite_addresses().await {
-            for p in self.connectable_peers(&address, 8).await {
-                if seen.insert(p.to_string()) {
-                    out.push(p);
-                    if out.len() >= limit {
+        self.propagation_peers_for_round(limit, 0).await
+    }
+
+    pub async fn propagation_peers_for_round(&self, limit: usize, round: usize) -> Vec<PeerAddr> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let nets = self.dialable_networks().await;
+        let now = now_secs();
+        let xites = self.xites.read().await;
+        let mut candidates: Vec<_> = xites.values()
+            .filter(|x| x.settings.serving && x.settings.downloaded.is_some())
+            .map(|x| x.peers.outbound(limit, nets, now).into_iter())
+            .collect();
+        // Reserve half the poll for open pages and their hubs. Rotate
+        // through the rest so a large registry cannot starve later sites.
+        if candidates.len() > limit / 2 {
+            let offset = round.wrapping_mul(limit - limit / 2) % candidates.len();
+            candidates.rotate_left(offset);
+        }
+        drop(xites);
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<_> = self.live_view_peers(limit / 2, round).await.into_iter()
+            .map(|(_, peer)| peer)
+            .filter(|peer| seen.insert(peer.clone()))
+            .collect();
+        // Take one per Xite before a second from any one registry.
+        for _ in 0..limit {
+            for peers in &mut candidates {
+                if let Some(peer) = peers.find(|p| nets.can_dial(p) && seen.insert(p.clone())) {
+                    out.push(peer);
+                    if out.len() == limit {
                         return out;
                     }
                 }
             }
         }
         out
+    }
+
+    /// Register the wait before sampling the current routes. Each startup
+    /// worker must wake independently when either private transport is ready.
+    pub fn peer_routes_changed(&self) -> &tokio::sync::Notify {
+        &self.peer_routes_changed
+    }
+
+    /// Private mode routes public IP destinations through Tor exits. I2P
+    /// has its own transport and works during a Tor outage or cold start.
+    pub async fn private_peer_routes(&self) -> DialableNets {
+        let (up, phase) = self.tor_status().await;
+        let tor = up && phase == "Always";
+        let i2p = self.i2p_transport.read().await.is_some()
+            && self.i2p_status.read().await["phase"] == "Ready";
+        DialableNets { clearnet: tor, onion: tor, i2p, rns: false }
     }
 
     /// Which peer networks this node can DIAL right now. Clearnet uses the
@@ -15523,21 +15728,16 @@ impl AppState {
     /// transport is composed in and the session reports Ready; rns when the
     /// mesh transport is up.
     pub async fn dialable_networks(&self) -> DialableNets {
+        if epix_core::route_all_via_overlay() {
+            return self.private_peer_routes().await;
+        }
         let (tor_enabled, tor_status) = self.tor_status().await;
         let onion = tor_enabled && matches!(tor_status.as_str(), "OK" | "Always");
-        let i2p_ready = self
-            .i2p_status()
-            .await
-            .get("phase")
-            .and_then(|v| v.as_str())
-            .map(|p| p == "Ready")
-            .unwrap_or(false);
         let has_i2p = self.i2p_transport.read().await.is_some();
-        let i2p = i2p_ready && has_i2p;
+        let i2p = has_i2p && self.i2p_status.read().await["phase"] == "Ready";
         let rns = self.rns_transport.read().await.is_some();
         let clearnet = self.base_transport.read().await.is_some() || !(has_i2p || rns);
-        DialableNets { clearnet, onion, i2p, rns,
-        }
+        DialableNets { clearnet, onion, i2p, rns }
     }
 
     /// Apply per-peer fetch outcomes to a xite's peer registry: a
@@ -15643,9 +15843,12 @@ impl AppState {
             && left.merger == right.merger
     }
 
-    /// Bounded wait for an in-progress clone or db rebuild on `address` to
-    /// finish before querying (see `db_query`).
-    async fn await_db_quiet(&self, address: &str) {
+    /// Wait only until a current database is available. A clone can keep
+    /// fetching unrelated files long after it installed a usable database.
+    async fn await_db_ready(&self, address: &str) -> Option<DbQueryReceipt> {
+        if let Some(receipt) = self.current_receipt_for(address).await {
+            return Some(receipt);
+        }
         let canonical = self.canonical_key(address).await;
         let waited = std::time::Instant::now();
         while waited.elapsed() < std::time::Duration::from_secs(45) {
@@ -15656,7 +15859,11 @@ impl AppState {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if let Some(receipt) = self.current_receipt_for(address).await {
+                return Some(receipt);
+            }
         }
+        None
     }
 
     /// A xite that has a database can still be between receipts: right after
@@ -15813,7 +16020,7 @@ impl AppState {
     }
 
     /// A clone or db rebuild is redoing `address`'s schema right now (the
-    /// same busy signal `await_db_quiet` polls).
+    /// same busy signal `await_db_ready` polls).
     async fn db_rebuild_or_clone_in_flight(&self, address: &str) -> bool {
         let canonical = self.canonical_key(address).await;
         self.is_cloning(&canonical)
@@ -15906,12 +16113,9 @@ impl AppState {
 
     pub async fn db_query(&self, address: &str, query: &str, params: &Value,
     ) -> Result<Vec<Value>, String> {
-        // A query racing a clone or db rebuild answered with transient errors
-        // ("database is locked", missing tables), and app boot chains that
-        // expected rows died on them - the frozen loading overlay. Wait out
-        // an in-progress rebuild/clone (bounded) before running.
-        self.await_db_quiet(address).await;
-        let mut receipt = self.current_receipt_for(address).await;
+        // The query still rechecks its receipt under the tree lock before
+        // returning any rows, even when the database is ready mid-clone.
+        let mut receipt = self.await_db_ready(address).await;
         if receipt.is_none() {
             receipt = self.lazy_build_db_receipt(address).await;
         }
@@ -19085,6 +19289,7 @@ impl AppState {
             self.request_xite_update(address).await;
         }
         if permission.starts_with("Merger:") {
+            self.live_view_opened.notify_one();
             self.rebuild_merger_dbs().await;
         }
         Ok(())
@@ -19272,13 +19477,13 @@ impl AppState {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut candidates: Vec<PeerAddr> = Vec::new();
         for address in &addresses {
-            for p in self.fetch_candidate_peers(address, 30).await {
+            for p in self.update_candidate_peers(address, 30).await {
                 if seen.insert(p.to_string()) {
                     candidates.push(p);
                 }
             }
         }
-        self.conn_pool.ensure(opener, &candidates).await;
+        self.conn_pool.ensure_with(opener, &candidates, |peer| self.pooled_peer_ready(peer)).await;
         self.conn_pool.ping_all().await;
 
         // Reconcile the registries' `connected` flags with the pool BOTH
@@ -19319,7 +19524,7 @@ impl AppState {
             canonical_address(x.content.as_ref(), address)
         };
         // The peers we offer them, and the set we already know.
-        let ours = self.connectable_peers(address, 10).await;
+        let ours = self.outbound_peers(address, 10).await;
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
@@ -19497,7 +19702,15 @@ impl AppState {
         // operator disabled - the confusion in EpixNet#239. Only a truly
         // "Disabled" status reads as off.
         let (_tor_enabled, tor_status) = self.tor_status().await;
-        let tor_display = if tor_status == "Disabled" { "off" } else { tor_status.as_str() };
+        let tor_display = match tor_status.as_str() {
+            "Disabled" => "off",
+            // A cached consensus can finish bootstrap before any peer
+            // responds. The live connection table reports actual sessions.
+            "Always" | "OK" => "Ready",
+            phase => phase,
+        };
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let ip_type = if private { "IP via Tor" } else { "clearnet" };
         let (port_opened, ip_ext) = self.port_status().await;
         let stats = self.connection_stats().await;
         let mut h = String::new();
@@ -19520,7 +19733,7 @@ impl AppState {
         let totals = epix_protocol::registry::totals();
         let _ = write!(
             h,
-            "<h2>Connections ({} live, in: {}, out: {}, total made: {} -             clearnet: {}, tor: {}, i2p: {}, mesh: {})</h2>             <table><tr><th>id</th><th>dir</th><th>peer</th><th>type</th>             <th>client</th><th>ping</th><th>open</th><th>idle</th><th>out</th>             <th>in</th><th>last sent</th><th>last recv</th><th>xites</th></tr>",
+            "<h2>Connections ({} live, in: {}, out: {}, total made: {} -             {ip_type}: {}, tor: {}, i2p: {}, mesh: {})</h2>             <table><tr><th>id</th><th>dir</th><th>peer</th><th>type</th>             <th>client</th><th>ping</th><th>open</th><th>idle</th><th>out</th>             <th>in</th><th>last sent</th><th>last recv</th><th>xites</th></tr>",
             stats.total,
             stats.incoming,
             stats.total - stats.incoming,
@@ -19549,6 +19762,7 @@ impl AppState {
                 PeerAddr::Onion { .. } => "onion",
                 PeerAddr::I2p { .. } => "i2p",
                 PeerAddr::Rns(_) => "mesh",
+                PeerAddr::Ip(_) if private => "IP via Tor",
                 PeerAddr::Ip(_) => "ip",
                 PeerAddr::Session { .. } => "session",
             };
@@ -19637,7 +19851,7 @@ impl AppState {
         let _ = write!(
             h,
             "<div class='stat-row'>status: <b>{}</b></div>",
-            if tor_status == "Disabled" { "disabled".into() } else { esc(&tor_status) }
+            if tor_status == "Disabled" { "disabled".into() } else { esc(tor_display) }
         );
         if let Some(onion) = self.onion_address().await {
             let _ = write!(h, "<div class='stat-row'>onion: {}.onion</div>", esc(&onion));
@@ -19677,7 +19891,7 @@ impl AppState {
         }
 
         // Xites.
-        h.push_str("<h2>Xites</h2><table><tr><th>address</th><th>peers (conn/able/total)</th><th>onion</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
+        h.push_str("<h2>Xites</h2><table><tr><th>address</th><th>peers (conn/able/total)</th><th>onion</th><th>I2P</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
         for address in self.xite_addresses().await {
             // One row per xite (skip the display-name alias key, if any).
             if address.contains('.') {
@@ -19693,12 +19907,13 @@ impl AppState {
             };
             let _ = write!(
                 h,
-                "<tr class='{cls}'><td>{label}</td><td>{c}/{able}/{total}</td><td>{onion}</td>                 <td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
+                "<tr class='{cls}'><td>{label}</td><td>{c}/{able}/{total}</td><td>{onion}</td><td>{i2p}</td><td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
                 cls = if serving { "" } else { "muted" },
                 c = pc.connected,
                 able = pc.connectable,
                 total = pc.total,
                 onion = pc.onion,
+                i2p = pc.i2p,
                 local = pc.local,
                 out = sent as f64 / 1024.0,
                 in_ = recv as f64 / 1024.0,
@@ -20027,20 +20242,32 @@ impl AppState {
         exclude: Option<u64>,
         only: Option<u64>,
     ) {
+        self.send_event(self.routed_event(cmd, params, channel, target, exclude, only));
+    }
+
+    fn routed_event(
+        &self,
+        cmd: &str,
+        params: Value,
+        channel: Option<&str>,
+        target: Option<String>,
+        exclude: Option<u64>,
+        only: Option<u64>,
+    ) -> UiEvent {
         // Every pushed command carries a unique id, like EpixNet's
         // UiWebsocket.cmd - the wrapper keys notification toasts on it
         // (`notification-ws-<id>`), so without one every toast shares a key
         // and replaces the previous.
         let id = self.nonce_counter.fetch_add(1, Ordering::Relaxed) as i64;
         let payload = json!({ "cmd": cmd, "params": params, "id": id }).to_string();
-        self.send_event(UiEvent {
+        UiEvent {
             channel: channel.map(str::to_string),
             target,
             target_only: cmd == "channelEvent",
             payload,
             exclude,
             only,
-        });
+        }
     }
 
     /// Send a pushed event. One for a single connection (`only`) goes where
@@ -20113,17 +20340,22 @@ impl AppState {
         inner_path: &str,
         exclude: Option<u64>,
     ) {
-        let mut info = self.xite_info(address).await;
-        if let Value::Object(m) = &mut info {
-            m.insert("event".to_string(), json!(["file_done", inner_path]));
-            self.push_event_routed(
-                "setSiteInfo",
-                info,
-                Some("siteChanged"),
-                Some(address.to_string()),
-                exclude,
-                None,
-            );
+        let mut targets = vec![address.to_owned()];
+        if inner_path.ends_with(".json") {
+            targets.extend(self.open_aliases(address).await);
+        }
+        for key in targets {
+            let mut info = self.xite_info(&key).await;
+            if let Value::Object(m) = &mut info {
+                m.insert("event".to_string(), json!(["file_done", inner_path]));
+                let alias = key != address;
+                let mut event = self.routed_event(
+                    "setSiteInfo", info, Some("siteChanged"), Some(key), exclude, None,
+                );
+                // Merger and all-site sockets already saw the original.
+                event.target_only = alias;
+                self.send_event(event);
+            }
         }
     }
 
@@ -20182,7 +20414,7 @@ impl AppState {
         self.xite_updates_in_flight
             .lock()
             .unwrap()
-            .insert(address.to_string(), UPDATE_PHASE_CHECKING);
+            .insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_CHECKING));
     }
 
     /// A peer answered with a NEWER content.json: the pass moves from checking
@@ -20194,7 +20426,7 @@ impl AppState {
         let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
         match in_flight.get_mut(address) {
             Some(phase) => {
-                *phase = UPDATE_PHASE_UPDATING;
+                phase.phase = UPDATE_PHASE_UPDATING;
                 true
             }
             None => false,
@@ -20210,7 +20442,7 @@ impl AppState {
     /// The phase of the update pass running for this xite, if any - what
     /// `xite_info` reports as `update_phase`.
     pub fn xite_update_phase(&self, address: &str) -> Option<&'static str> {
-        self.xite_updates_in_flight.lock().unwrap().get(address).copied()
+        self.xite_updates_in_flight.lock().unwrap().get(address).map(|a| a.phase)
     }
 
     /// Mark an on-demand clone as downloading a xite's files. Pair with
@@ -20439,6 +20671,7 @@ impl AppState {
             let mut info = self.xite_info(&address).await;
             if let Value::Object(m) = &mut info {
                 m.insert("event".to_string(), json!(["updated", true]));
+                m.insert("update_recovered".into(), json!(true));
                 // Recovery, not a result: retire whatever pill the dropped
                 // window stranded without claiming an update landed.
                 m.insert("update_applied".to_string(), json!(false));
@@ -20469,7 +20702,7 @@ impl AppState {
 
     /// Push a synthetic `setSiteInfo` event for a xite that is still being
     /// cloned (not yet registered), driving the wrapper's loading screen:
-    /// `peers_added` ("Peers found: N"), `file_added` ("N files needs to be
+    /// `peers_added` ("Peers found"), `file_added` ("N files need to be
     /// downloaded"), `file_done` (hides the screen when index.html lands), and
     /// `file_failed` ("download failed" / "No peers found"). `fields` merges
     /// extra keys (e.g. `peers`, `bad_files`) over the minimal shape the
@@ -20910,7 +21143,12 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|x| !x.is_empty());
-        let ip_external = if let Some(ip) = configured_ip {
+        let (tor_enabled, tor_status) = self.tor_status().await;
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let port_opened = port_opened && !private;
+        let ip_external = if private {
+            json!(false)
+        } else if let Some(ip) = configured_ip {
             json!(ip)
         } else if let (true, Some(ip)) = (port_opened, detected_ip) {
             json!(ip)
@@ -20918,7 +21156,6 @@ impl AppState {
             json!(false)
         };
         let fileserver_port = self.fileserver_port().await;
-        let (tor_enabled, tor_status) = self.tor_status().await;
         // Whether the BitTorrent swarm (mainline DHT peer discovery + peer wire)
         // can run. It needs UDP, which Tor can't carry, so it is off in
         // Tor-always mode. A xite uses this to explain to the reader that a
@@ -20928,11 +21165,9 @@ impl AppState {
         let bt_swarm = epix_bt::http::swarm_allowed();
         #[cfg(not(feature = "bittorrent"))]
         let bt_swarm = false;
-        // The dashboard reads `fileserver_ip == "127.0.0.1"` as "route all via
-        // Tor" (the fileserver is loopback-only). Only report that in Tor-always
-        // mode; otherwise "*" (all interfaces), matching EpixNet's default - so
-        // the dashboard doesn't wrongly warn "your browser is not safe".
-        let fileserver_ip = if tor_status == "Always" { "127.0.0.1" } else { "*" };
+        // The dashboard uses the loopback bind to flag browser routing that
+        // differs from the node's private route, including during recovery.
+        let fileserver_ip = if private { "127.0.0.1" } else { "*" };
         let rev = self.rev().await;
         let ui_port = self.ui_port().await;
         let (epix_browser, browser_tor_clearnet) = self.browser_settings().await;
@@ -20955,7 +21190,7 @@ impl AppState {
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_CHAIN_EXPLORER_URL.to_string());
-        json!({
+        let mut info = json!({
             "version": self.version,
             "rev": rev,
             "platform": std::env::consts::OS,
@@ -20966,6 +21201,8 @@ impl AppState {
             "fileserver_port": fileserver_port,
             "tor_enabled": tor_enabled,
             "tor_status": tor_status,
+            "tor_bootstrap_percent": (tor_status == "Bootstrapping")
+                .then(|| self.tor_bootstrap_percent.load(Ordering::Relaxed)),
             "tor_has_meek_bridges": false,
             "tor_use_bridges": tor_use_bridges,
             "network_status": self.network_status().await,
@@ -20981,7 +21218,7 @@ impl AppState {
             "bt_swarm": bt_swarm,
             "epix_browser": epix_browser,
             "xites_lite": self.xites_lite().await,
-            "browser_tor_clearnet": browser_tor_clearnet,
+            "browser_tor_clearnet": browser_tor_clearnet && tor_status != "Disabled",
             // Read-only gateway mode: the dashboard hides node-lifecycle
             // controls (shut down, restart) since the backend refuses them here.
             "ui_restrict": ui_restrict,
@@ -21019,7 +21256,9 @@ impl AppState {
             "plugins_rev": {},
             "user_settings": user_settings,
             "language": language,
-        })
+        });
+        info["connected_peers"] = json!(self.live_peer_counts().await.total);
+        info
     }
 
     /// Per-network inbound reachability for the dashboard's Network pill. Each
@@ -21035,12 +21274,13 @@ impl AppState {
             .await
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|x| !x.is_empty());
-        // Seeding disabled (port 0) means no clearnet inbound at all.
-        let clearnet_enabled = fileserver_port != 0;
-        let clearnet_reachable = clearnet_enabled && port_opened;
-        let clearnet_ip = configured_ip.or(detected_ip);
-
+        // A private listener is loopback only, even while Tor is starting.
         let (tor_up, tor_status) = self.tor_status().await;
+        let private = epix_core::route_all_via_overlay() || tor_status == "Always";
+        let clearnet_enabled = fileserver_port != 0 && !private;
+        let clearnet_reachable = clearnet_enabled && port_opened;
+        let clearnet_ip = if private { None } else { configured_ip.or(detected_ip) };
+
         let onion = self.onion_address().await;
         let tor_ok = matches!(tor_status.as_str(), "OK" | "Always");
         // `enabled` means configured on, not connected: while Arti bootstraps
@@ -21066,6 +21306,7 @@ impl AppState {
         let reachable = clearnet_reachable || tor_reachable || i2p_reachable;
 
         json!({
+            "private_mode": private,
             "reachable": reachable,
             "clearnet": {
                 "enabled": clearnet_enabled,
@@ -21077,7 +21318,7 @@ impl AppState {
                 "enabled": tor_enabled,
                 "reachable": tor_reachable,
                 "status": tor_status,
-                "always": tor_ok && tor_status == "Always",
+                "always": private,
                 "address": onion.map(|o| format!("{o}.onion")),
             },
             "i2p": {
@@ -21093,25 +21334,34 @@ impl AppState {
         })
     }
 
-    /// Whether the node runs under the Epix Browser (its native host writes
-    /// `browser-settings.json` next to the node data) and whether that browser
-    /// routes clearnet (non-`.epix`) traffic through Tor. Returns
-    /// `(epix_browser, tor_clearnet)`. `tor_clearnet` defaults on (opt-out),
-    /// matching epix-nmh's `Settings::tor_clearnet`. The dashboard uses this to
-    /// drop the "your browser is not safe" warning in Tor-always mode when the
-    /// browser already tunnels clearnet through Tor.
+    pub fn set_browser_host(&self, host: BrowserHost) {
+        let _ = self.browser_host.set(host);
+    }
+
+    pub(crate) fn desktop_browser(&self) -> bool {
+        matches!(self.browser_host.get(), Some(BrowserHost::Desktop { .. }))
+    }
+
+    /// Desktop writes its opt-out preference only when the user saves it.
+    /// Mobile explicitly mirrors the current switch on startup. Never infer
+    /// routing from the node's private mode, or from unreadable settings.
     pub async fn browser_settings(&self) -> (bool, bool) {
-        let Some(root) = &self.data_root else { return (false, true);
+        let default_on = match self.browser_host.get() {
+            None => return (false, false),
+            Some(BrowserHost::Desktop { tor_on: false }) => return (true, false),
+            Some(BrowserHost::Desktop { tor_on: true }) => true,
+            Some(BrowserHost::Mobile) => false,
         };
-        match tokio::fs::read(root.join("browser-settings.json")).await {
-            Ok(bytes) => {
-                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let tor_clearnet =
-                    v.get("tor_clearnet").and_then(|b| b.as_bool()).unwrap_or(true);
-                (true, tor_clearnet)
-            }
-            Err(_) => (false, true),
-        }
+        let Some(root) = &self.data_root else { return (true, false) };
+        let routed = match tokio::fs::read(root.join("browser-settings.json")).await {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(prefs)) => prefs.get("tor_clearnet")
+                    .map_or(default_on, |v| v.as_bool() == Some(true)),
+                _ => false,
+            },
+            Err(e) => default_on && e.kind() == std::io::ErrorKind::NotFound,
+        };
+        (true, routed)
     }
 
     /// Whether the native host asks for "xites lite": a homepage that leaves
@@ -21418,6 +21668,9 @@ impl AppState {
             let viewers = bound.entry(address.to_string()).or_default();
             viewers.insert(conn_id) && viewers.len() == 1
         };
+        if first_viewer {
+            self.live_view_opened.notify_one();
+        }
         // A viewer just arrived: let the retry loop re-examine this xite on
         // its next tick instead of waiting out the backoff. The retention
         // prompt only fires with a viewer bound, so without this a xite
@@ -21430,8 +21683,8 @@ impl AppState {
             let state = self.owned_state();
             let address = address.to_string();
             runtime.spawn(async move {
-                if first_viewer && !state.nearby_profile_candidates(&address).await.is_empty() {
-                    state.request_xite_update(&address).await;
+                if first_viewer {
+                    state.request_open_updates().await;
                 }
                 if state.has_on_demand().await {
                     state.request_xite_domain(&address).await;
@@ -21742,14 +21995,18 @@ impl AppState {
     /// Set the base peer transport (TCP, or Tor's MixedTransport). Recomposes
     /// with I2P dispatch if I2P is up, so neither overwrites the other.
     pub async fn set_transport(&self, transport: Arc<dyn Transport>) {
-        *self.base_transport.write().await = Some(transport);
+        let first = self.base_transport.write().await.replace(transport).is_none();
         self.recompose_transport().await;
+        if first && self.edx_fetcher_ready().await {
+            self.request_unchecked_updates().await;
+        }
     }
 
     /// Set the I2P transport (dials `.b32.i2p` peers). Layered onto the base.
     pub async fn set_i2p_transport(&self, transport: Arc<dyn Transport>) {
         *self.i2p_transport.write().await = Some(transport);
         self.recompose_transport().await;
+        self.peer_routes_changed.notify_waiters();
     }
 
     /// Set the Reticulum mesh transport (dials `rns:` dest hashes). Layered
@@ -21762,6 +22019,9 @@ impl AppState {
 
     /// Rebuild the composed transport from the base + the overlay layers.
     async fn recompose_transport(&self) {
+        // Serialize the snapshot with its publication. Concurrent Tor and
+        // I2P startups must not overwrite a newer composition with an old one.
+        let mut current = self.transport.write().await;
         let base = self.base_transport.read().await.clone();
         let i2p = self.i2p_transport.read().await.clone();
         let rns = self.rns_transport.read().await.clone();
@@ -21770,7 +22030,7 @@ impl AppState {
             (None, None, None) => None,
             (base, i2p, rns) => Some(Arc::new(OverlayTransport { base, i2p, rns })),
         };
-        *self.transport.write().await = composed;
+        *current = composed;
     }
 
     /// The (composed) transport set by the node, once available.
@@ -21797,6 +22057,7 @@ impl AppState {
             was != reachability(&cur)
         };
         if changed {
+            self.peer_routes_changed.notify_waiters();
             self.push_server_info().await;
             // Same rule as set_tor_status: an I2P reachability move regates
             // i2p trackers, so the announce loop should run early.
@@ -22494,9 +22755,9 @@ impl AppState {
         peer: PeerAddr,
         address: &str,
         inner_path: &str,
-    ) -> Option<Result<Option<Vec<u8>>, String>> {
+    ) -> Option<Result<Option<Vec<u8>>, AttemptError<String>>> {
         let fetcher = self.edx_fetcher.read().await.clone()?;
-        Some(fetcher.fetch_signed(peer, address, inner_path).await)
+        Some(fetcher.fetch_signed_attempt(peer, address, inner_path).await)
     }
 
     /// Batch EDX signed-content fetch via the installed fetcher (dial `peers`
@@ -23774,17 +24035,21 @@ impl AppState {
     /// registration. Already-admitted child writes retain their own signed
     /// manifest authority; this boundary check does not cancel those writes.
     pub async fn sync_user_content_for_registration(&self, address: &str, generation: u64) -> u64 {
+        self.pull_user_content(address, generation).await.bytes
+    }
+
+    async fn pull_user_content(&self, address: &str, generation: u64) -> user_content_sync::Pull {
         let hook = self.content_syncer.read().await.clone();
-        let Some(hook) = hook else { return 0 };
+        let Some(hook) = hook else { return Default::default() };
         let pass = match self.join_user_content_sync(address, generation).await {
-            user_content_sync::Pass::Finished(bytes) => return bytes,
+            user_content_sync::Pass::Finished(pull) => return pull,
             user_content_sync::Pass::Run(pass) => pass,
         };
         let caller = address;
         let address = pass.address.as_str();
         let (bytes, files) = hook.sync_user_content(address).await;
         if !self.xite_update_is_current(address, pass.generation).await {
-            return 0;
+            return Default::default();
         }
         if bytes > 0 {
             self.rebuild_xite_db(address).await;
@@ -23804,9 +24069,8 @@ impl AppState {
         // dir's content.json verifies, so records land mid-pull instead of
         // after it. Nothing left to do here; the periodic
         // [`Self::resync_merge_files`] sweep remains the safety net.
-        let _ = files;
-        pass.finish(bytes);
-        if self.xite_update_is_current(caller, generation).await { bytes } else { 0 }
+        let pull = pass.finish(user_content_sync::Pull { bytes, changed: bytes > 0 || !files.is_empty() });
+        if self.xite_update_is_current(caller, generation).await { pull } else { Default::default() }
     }
 
     /// Ingest ONE just-arrived file into the xite's database (and, when the
@@ -27497,6 +27761,7 @@ impl AppState {
             changed
         };
         if changed {
+            self.live_view_opened.notify_one();
             self.persist_xites().await;
         }
         changed
@@ -28441,9 +28706,9 @@ impl AppState {
         stage: &ChildMergeStage<'_>,
         full: &str,
         signers: &[String],
-    ) -> Option<Vec<u8>> {
+    ) -> (Option<Vec<u8>>, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
         if self.transport.read().await.is_none() {
-            return None;
+            return (None, Vec::new());
         }
         let mut peers = Vec::new();
         if let Some(peer) = stage.sender {
@@ -28464,13 +28729,8 @@ impl AppState {
                 epix_content::make_container(Vec::new()),
             )
             .await;
-        if !outcomes.is_empty() {
-            self.apply_peer_outcomes(stage.address, outcomes).await;
-        }
-        if served == 0 {
-            return None;
-        }
-        serde_json::to_vec(&fetched).ok()
+        let bytes = if served == 0 { None } else { serde_json::to_vec(&fetched).ok() };
+        (bytes, outcomes)
     }
 
     async fn take_staged_merge_candidate(
@@ -28494,9 +28754,9 @@ impl AppState {
                 return Ok(Some(bytes));
             }
         }
-        Ok(self
-            .fetch_staged_merge_fallback(stage, full, signers)
-            .await)
+        let (bytes, outcomes) = self.fetch_staged_merge_fallback(stage, full, signers).await;
+        self.apply_peer_outcomes(stage.address, outcomes).await;
+        Ok(bytes)
     }
 
     /// Resolve all merge work named by a newly verified child while keeping it
@@ -28511,28 +28771,54 @@ impl AppState {
         stage: ChildMergeStage<'_>,
         payload: &mut UpdatePayload,
     ) -> Result<(), String> {
+        use futures_util::stream::{FuturesOrdered, StreamExt};
+
         let merge_paths = epix_content::declared_merge_files(stage.content);
         payload.validate_against_declared(&merge_paths)?;
 
         let require_delivery = payload.require_merge_delivery;
+        // A local manifest pull has no inline records or live sender. Fetch
+        // two independent files (e.g. comments and topics) over the same
+        // session, retaining declaration order for accounting and staging.
+        let local_pull = payload.defer_required_fetch
+            && !require_delivery
+            && payload.merge_deltas.is_empty()
+            && payload.merge_objects.is_empty()
+            && stage.sender.is_none()
+            && stage.source.is_none();
+        let stage = &stage;
+        let mut paths = merge_paths.into_iter();
+        let mut reads = FuturesOrdered::new();
         let mut staged_deltas = HashMap::new();
-        for rel in merge_paths {
-            let explicit = payload.merge_deltas.contains_key(&rel)
-                || payload.merge_objects.contains_key(&rel);
-            if require_delivery && !explicit {
-                continue;
-            }
-            let full = Self::child_merge_full_path(stage.inner_path, &rel);
+        loop {
+            let (rel, full, candidate) = if local_pull {
+                while reads.len() < 2 {
+                    let Some(rel) = paths.next() else { break };
+                    reads.push_back(async move {
+                        let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                        let (bytes, outcomes) = self
+                            .fetch_staged_merge_fallback(stage, &full, stage.signers)
+                            .await;
+                        (rel, full, bytes, outcomes)
+                    });
+                }
+                let Some((rel, full, bytes, outcomes)) = reads.next().await else { break };
+                self.apply_peer_outcomes(stage.address, outcomes).await;
+                (rel, full, bytes)
+            } else {
+                let Some(rel) = paths.next() else { break };
+                let explicit = payload.merge_deltas.contains_key(&rel)
+                    || payload.merge_objects.contains_key(&rel);
+                if require_delivery && !explicit {
+                    continue;
+                }
+                let full = Self::child_merge_full_path(stage.inner_path, &rel);
+                let candidate = self
+                    .take_staged_merge_candidate(stage, payload, &rel, &full, stage.signers)
+                    .await?;
+                (rel, full, candidate)
+            };
             let max_size = stage.merge_limits.get(&rel).copied().flatten();
-            let candidate = self
-                .take_staged_merge_candidate(
-                    &stage,
-                    payload,
-                    &rel,
-                    &full,
-                    stage.signers,
-                )
-                .await?;
             let verified = match candidate {
                 Some(bytes) => {
                     self
@@ -28658,20 +28944,6 @@ impl AppState {
         Ok(())
     }
 
-    /// The fetch half of [`Self::fetch_and_merge_records`]: dial `peers` in
-    /// order, union each served copy into `merged`, and stop once `union_from`
-    /// copies landed or candidates ran out. Per-peer outcomes are returned so
-    /// the caller can feed the registry: a peer that can't be dialed backs off
-    /// (stops wasting a slot every pass), one that serves the file is rewarded
-    /// and rises in selection. Without this the merge fetch was outcome-blind,
-    /// so dead peers kept their slots and a good seed never gained the
-    /// reputation to be picked. `EPIX_MERGE_TRACE=1` logs every answer.
-    /// Parse and verify one serialized merge container against `signers`;
-    /// the returned container holds only authorized records. Err when nothing
-    /// verifies AND the container is not the canonical empty form (the valid
-    /// "nothing here yet" answer). THE single definition of the signed-CRDT
-    /// envelope rule: staging, inline apply, and the anti-entropy copies all
-    /// pass through here.
     /// The record context of merge file `inner_path` of hub `canonical`:
     /// what a record's signed `ctx` must name, and whether the hub's
     /// owner-signed root requires it.
@@ -28681,6 +28953,8 @@ impl AppState {
         epix_content::RecordContext::of(canonical, inner_path, root)
     }
 
+    /// Keep only authorized records. A canonical empty container also
+    /// counts as a valid answer for staging, inline apply and merge sweeps.
     fn verify_merge_copy(
         bytes: &[u8],
         signers: &[String],
@@ -28714,9 +28988,10 @@ impl AppState {
         canonical: &str,
         inner_path: &str,
         signers: &[String],
-    ) -> (epix_worker::PeerOutcome, String, Option<Value>) {
+    ) -> Option<(epix_worker::PeerOutcome, String, Option<Value>)> {
         let context = self.record_context(canonical, inner_path).await;
-        match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
+        Some(match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
+            Some(Err(AttemptError::Deferred(_))) => return None,
             Some(Ok(Some(bytes))) => match Self::verify_merge_copy(&bytes, signers, &context) {
                 Ok((verified, count)) => (
                     epix_worker::PeerOutcome::FileOk,
@@ -28735,9 +29010,12 @@ impl AppState {
                 "dial failed".to_string(),
                 None,
             ),
-        }
+        })
     }
 
+    /// Overlap the two copies a sweep already needs. Reserve a slot for each
+    /// outstanding request so a live update still tries its sender alone first.
+    /// A failed request frees its slot even if the other peer is slow.
     async fn union_merge_copies(
         &self,
         canonical: &str,
@@ -28747,17 +29025,32 @@ impl AppState {
         union_from: usize,
         mut merged: Value,
     ) -> (Value, usize, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
         let context = self.record_context(canonical, inner_path).await;
         let union_from = union_from.max(1);
         let trace = std::env::var("EPIX_MERGE_TRACE").map_or(false, |v| !v.is_empty() && v != "0");
         let mut served = 0usize;
-        let mut outcomes: Vec<(PeerAddr, epix_worker::PeerOutcome)> = Vec::new();
-        for p in peers {
-            if served >= union_from {
-                break;
+        let mut candidates = peers.iter().enumerate();
+        let mut pending = FuturesUnordered::new();
+        let mut replies = Vec::new();
+        loop {
+            while pending.len() < 2 && served + pending.len() < union_from {
+                let Some((index, peer)) = candidates.next() else { break };
+                let fetch = self.fetch_one_merge_copy(peer, canonical, inner_path, signers);
+                pending.push(async move { (index, fetch.await) });
             }
-            let (outcome, answer, verified) =
-                self.fetch_one_merge_copy(p, canonical, inner_path, signers).await;
+            let Some((index, result)) = pending.next().await else { break };
+            let Some((outcome, answer, verified)) = result else { continue };
+            served += usize::from(verified.is_some());
+            replies.push((index, outcome, answer, verified));
+        }
+
+        // Preserve the serial fold, peer accounting and trace order.
+        replies.sort_unstable_by_key(|reply| reply.0);
+        let mut outcomes = Vec::with_capacity(replies.len());
+        for (index, outcome, answer, verified) in replies {
+            let p = &peers[index];
             outcomes.push((p.clone(), outcome));
             if let Some(verified) = verified {
                 merged = epix_content::merge_orset(
@@ -28765,7 +29058,6 @@ impl AppState {
                     &verified,
                     signers,
                     epix_core::now_ms(), &context);
-                served += 1;
             }
             if trace {
                 self.log("INFO", format!("[merge-trace] {inner_path} <- {p}: {answer}"),
@@ -29008,7 +29300,6 @@ impl AppState {
                     && authority.storage.root() == storage.root() => authority,
             _ => return MergeFetchOutcome::default(),
         };
-        let context = authority.record_context(inner_path);
         // Try the sender first (it just announced this), then its self-declared
         // addresses. Callers that want a broader sweep (the resync anti-entropy
         // net) pass connectable peers in `sender_peers`.
@@ -29038,11 +29329,31 @@ impl AppState {
         if !outcomes.is_empty() {
             self.apply_peer_outcomes(address, outcomes).await;
         }
-        let mut outcome = MergeFetchOutcome { tried, served, changed: false,
-        };
+        let outcome = MergeFetchOutcome { tried, served, changed: false };
         if served == 0 {
             return outcome;
         }
+        self.commit_fetched_records(
+            address, generation, inner_path, transaction, authority, fetched, outcome,
+        ).await
+    }
+
+    // Full sweeps and recovered-link reads must both recheck the registration,
+    // manifest chain, signatures and size limit under the same commit locks.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_fetched_records(
+        &self,
+        address: &str,
+        generation: u64,
+        inner_path: &str,
+        transaction: Option<&ManifestTransaction>,
+        authority: VerifiedMergeAuthority,
+        fetched: Value,
+        mut outcome: MergeFetchOutcome,
+    ) -> MergeFetchOutcome {
+        let canonical = authority.canonical.clone();
+        let storage = authority.storage.clone();
+        let context = authority.record_context(inner_path);
         let mut activation = None;
         let mut manifest = None;
         if let Some(transaction) = transaction {
@@ -29184,13 +29495,13 @@ impl AppState {
     /// across discovery and each network wait before guarded file commits.
     pub async fn resync_merge_files_for_registration(
         self: &Arc<Self>, address: &str, generation: u64,
-    ) {
+    ) -> UpdateOutcome {
         // Directory slots contain hash-declared bundles, never merge records.
         if self.is_xid_directory(address).await {
-            return;
+            return UpdateOutcome::NoChange;
         }
         if !self.xite_update_is_current(address, generation).await {
-            return;
+            return UpdateOutcome::NoChange;
         }
         // The pool is SHUFFLED every pass, and each file unions copies from
         // more than one serving peer (see `fetch_and_merge_records`). Both are
@@ -29202,34 +29513,36 @@ impl AppState {
         // 5-minute sweep and manual Update a silent no-op. Shuffling makes
         // every candidate reachable eventually; the union makes each pass try
         // more than one answer.
-        let mut peers = self.fetch_candidate_peers(address, MERGE_SWEEP_POOL).await;
+        let mut peers = self.update_candidate_peers(address, MERGE_SWEEP_POOL).await;
         if peers.is_empty() {
             self.log("DEBUG", format!("Merge resync {address}: no connectable peers"),
             ).await;
-            return;
+            return UpdateOutcome::NoChange;
         }
         shuffle_peers(&mut peers);
         let Some((_, manifests, _)) = self.verified_manifest_snapshot(address).await else {
-            return;
+            return UpdateOutcome::NoChange;
         };
         let mut files = 0usize;
         let mut unserved = 0usize;
+        let mut changed = false;
         let mut manifests: Vec<_> = manifests.into_iter().collect();
         manifests.sort_by(|left, right| left.0.cmp(&right.0));
         for (content_path, content) in manifests {
             if !self.xite_update_is_current(address, generation).await {
-                return;
+                return UpdateOutcome::NoChange;
             }
             // Visiting a user's page once does not subscribe the reader
             // to further automatic requests for that user's merge files.
             if !self.accepts_user_manifest(address, &content_path).await {
                 continue;
             }
-            let (f, u) = self
+            let (f, u, merged) = self
                 .resync_merge_dir_for_registration(address, generation, &content_path, &content, &peers)
                 .await;
             files += f;
             unserved += u;
+            changed |= merged;
         }
         // Every declared merge file failed on every tried peer: the xite's
         // records CANNOT converge this pass. Say so once per sweep - each
@@ -29244,22 +29557,23 @@ impl AppState {
                 ),
             )
             .await;
+            return UpdateOutcome::Failed;
         }
+        if changed { UpdateOutcome::Applied } else { UpdateOutcome::NoChange }
     }
 
     /// Anti-entropy for the merge files declared by ONE content.json unit:
     /// re-fetch + merge each from `peers`. Broken out of [`resync_merge_files`].
-    /// Returns (merge files seen, merge files no peer served) for the sweep's
-    /// aggregate failure log.
+    /// Returns (files attempted, unserved files, any new records).
     async fn resync_merge_dir(
         &self,
         address: &str,
         content_path: &str,
         content: &Value,
         peers: &[PeerAddr],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, bool) {
         let Some(generation) = self.xite_membership_generation(address).await else {
-            return (0, 0);
+            return (0, 0, false);
         };
         self.resync_merge_dir_for_registration(address, generation, content_path, content, peers)
             .await
@@ -29272,14 +29586,15 @@ impl AppState {
         content_path: &str,
         content: &Value,
         peers: &[PeerAddr],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, bool) {
         let merge_paths = epix_content::declared_merge_files(content);
         if merge_paths.is_empty() {
-            return (0, 0);
+            return (0, 0, false);
         }
         let dir = content_path.strip_suffix("content.json").unwrap_or("").trim_end_matches('/');
         let mut files = 0usize;
         let mut unserved = 0usize;
+        let mut changed = false;
         for rel in merge_paths {
             if !self.xite_update_is_current(address, generation).await {
                 break;
@@ -29299,11 +29614,12 @@ impl AppState {
                     }, generation)
                 .await;
             files += 1;
+            changed |= outcome.changed;
             if outcome.served == 0 {
                 unserved += 1;
             }
         }
-        (files, unserved)
+        (files, unserved, changed)
     }
 
     // ---- Feed engine (derived, read-only cache over the OR-set records) -----
@@ -31219,16 +31535,21 @@ impl AppState {
             .await
             .clone()
             .ok_or("publishing requires EDX (it is disabled)")?;
-        let pool = self
-            .connectable_peers(
-                address,
-                if options.exhaustive {
-                    MAX_PUBLISH_DIALS
-                } else {
-                    options.limit
-                },
-            )
-            .await;
+        let mut options = options;
+        let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
+        let pool = if inner_path.ends_with("/content.json") {
+            // Reach interested readers in the first batch without consuming
+            // the three onward dials that spread a relay to other nodes.
+            let mut readers = self.live_readers(address, modified).await;
+            if !options.exhaustive {
+                options.limit += readers.len();
+            }
+            readers.extend(self.outbound_peers(address, limit).await);
+            readers.truncate(MAX_PUBLISH_DIALS);
+            readers
+        } else {
+            self.connectable_peers(address, limit).await
+        };
         let total = pool.len();
         self.log_publish_pool(address, &pool, &options).await;
         let requires_payload_ack = payload.requires_payload_ack();
@@ -31256,6 +31577,7 @@ impl AppState {
         };
         let job = PublishJob {
             address: address.to_string(),
+            wire_address: if address.ends_with(".epix") { hint_key } else { address.to_string() },
             inner_path: inner_path.to_string(),
             body,
             modified,
@@ -31837,40 +32159,21 @@ impl AppState {
         }
     }
 
-    fn relay_completed_current_merge(
+    async fn relay_completed_current_merge(
         self: &Arc<Self>,
         key: &str,
-        inner_path: &str,
-        modified: f64,
+        lease: &ManifestLease,
         pending: Option<PendingChildRelay>,
         progress: CurrentMergeProgress,
     ) -> InboundUpdate {
         if !progress.changed && pending.is_none() {
             return InboundUpdate::NotChanged;
         }
-        let state = self.clone();
-        let key = key.to_string();
-        let inner_path = inner_path.to_string();
-        let mut relay =
-            pending.map(|relay| relay.payload.relay_form()).unwrap_or_default();
+        let mut relay = pending.map(|relay| relay.payload).unwrap_or_default();
         if !progress.relay_deltas.is_empty() {
             relay.merge_deltas = progress.relay_deltas;
         }
-        tokio::spawn(async move {
-            let _ = state
-                .publish_to(
-                    &key,
-                    &inner_path,
-                    relay,
-                    PublishOptions {
-                        limit: 3,
-                        exhaustive: false,
-                        expected_modified: Some(modified),
-                        progress: None,
-                    },
-                )
-                .await;
-        });
+        self.announce_child(key, lease, &relay, &self.live_announcements).await;
         InboundUpdate::Applied
     }
 
@@ -31987,11 +32290,8 @@ impl AppState {
             self.clear_completed_child_bad_files(completed).await;
         }
         Ok(self.relay_completed_current_merge(
-            key,
-            inner_path,
-            modified,
-            pending,
-            progress))
+            key, &transaction.lease, pending, progress,
+        ).await)
     }
 
     /// What a pushed manifest is measured against: whether the xite was
@@ -33042,16 +33342,18 @@ impl AppState {
             merge_failed,
             missing_child,
         };
-        let modified = Self::inbound_modified(&finish);
-        let can_republish = self.transport.read().await.is_some();
-        self.retain_finished_update(
-            &finish,
-            &outcome,
-            &canonical,
-            modified,
-            can_republish)
-        .await;
-        self.republish_finished_update(&finish, &outcome, can_republish).await;
+        if outcome.relay_ready && finish.child_files.is_some() {
+            self.announce_child(
+                &key, &finish.transaction.lease, &finish.payload, &self.live_announcements,
+            ).await;
+        } else {
+            let modified = Self::inbound_modified(&finish);
+            let can_republish = self.transport.read().await.is_some();
+            self.retain_finished_update(
+                &finish, &outcome, &canonical, modified, can_republish,
+            ).await;
+            self.republish_finished_update(&finish, &outcome, can_republish).await;
+        }
         self.updates_in_flight.lock().unwrap().remove(&finish.uri);
         self.emit_finished_update(&finish, outcome.committed).await;
         outcome.relay_ready
@@ -36112,7 +36414,7 @@ impl AppState {
         self.xite_updates_in_flight
             .lock()
             .unwrap()
-            .insert(address.to_string(), UPDATE_PHASE_DELETING);
+            .insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_DELETING));
         // Invalidate before asynchronous removal starts: deletion can finish
         // between watcher ticks, and a later re-add needs its own lookup.
         self.xite_domain_lookups.lock().unwrap().remove(address);
@@ -36385,8 +36687,9 @@ impl AppState {
         // masked the owed count for exactly the xites that most need to show
         // one.
         let optional_pass_running = self.optional_pass_in_flight(address);
-        let update_phase = self.xite_update_phase(address);
-        let (settings, display, content, known_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress,
+        let (update_phase, sync_step) = self.xite_updates_in_flight.lock().unwrap()
+            .get(address).map(|a| (Some(a.phase), a.step())).unwrap_or_default();
+        let (settings, display, content, known_peers, connected_peers, started_task_num, tasks_active, workers, optional_progress, optional_left, progress, sync_status, initial_sync,
         ) = {
             let xites = self.xites.read().await;
             let Some(entry) = xites.get(address) else {
@@ -36429,12 +36732,15 @@ impl AppState {
                 // null check, so null kills the whole xite list render.
                 entry.content.as_ref().map(summarize_content).unwrap_or_else(|| json!({})),
                 entry.peers.len() as i64,
+                self.hosts_for(address, entry.content.as_ref(), entry.settings.serving).total,
                 entry.started_task_num,
                 entry.tasks_active,
                 entry.workers,
                 entry.optional_progress.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null),
                 optional_left,
                 progress,
+                entry.sync.status(update_phase),
+                !entry.sync.checked_once,
             )
         };
 
@@ -36489,6 +36795,9 @@ impl AppState {
             // that watched it start. Events alone can't do that: they only
             // reach pages that were already open.
             "update_phase": update_phase,
+            "sync_status": sync_status,
+            "initial_sync": initial_sync,
+            "sync_step": sync_step,
             "clone_status": self.clone_status(address),
             // How far the current phase has got, for the row's progress bar:
             // `{done, total}`, or null when the phase has nothing countable
@@ -36501,7 +36810,9 @@ impl AppState {
             "settings": public_settings(&settings),
             "size_limit": size_limit,
             "next_size_limit": next_size_limit,
+            "default_peer_limit": self.default_peer_limit().await,
             "peers": peers.max(1),
+            "connected_peers": connected_peers,
             "started_task_num": started_task_num,
             "tasks": tasks_active,
             // Optional files this node PROMISED to fetch and hasn't got yet -
@@ -36528,7 +36839,11 @@ impl AppState {
     pub async fn xite_list(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for address in self.xite_addresses().await {
+        // Commands such as siteUpdate require a raw address. Prefer the
+        // canonical registration over any alias sharing that content.
+        let mut addresses = self.xite_addresses().await;
+        addresses.sort_by_key(|address| address.contains('.'));
+        for address in addresses {
             let info = self.xite_info(&address).await;
             if info.is_null() {
                 continue;
@@ -37546,8 +37861,8 @@ fn edx_live_progress(stats: &Value) -> Option<(u64, u64)> {
 }
 
 /// One status-sampler tick's phase line, from the byte delta, the file's
-/// size, and the peer count (connected peers for an EDX transfer, else the
-/// connectable count). Byte-level % only exists when bytes moved; otherwise
+/// size, and the connected peer count for an EDX transfer.
+/// Byte-level % only exists when bytes moved; otherwise
 /// the phase names what the fetch is doing.
 fn optional_fetch_status(got: u64, file_size: u64, peers: usize, suffix: &str) -> String {
     if got > 0 {
@@ -38771,14 +39086,7 @@ mod tests {
 
         // A direct clone can bypass all_trackers. Its real Epix failure must
         // still count, while the two unsupported entries get no verdict.
-        state
-            .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Default::default(),
-                stall: Default::default(),
-                release: Default::default(),
-                pex_reply: Vec::new(),
-            }))
-            .await;
+        state.set_edx_fetcher(Arc::new(HardeningFetcher::default())).await;
         state.announce_to_trackers("epix1xyz", &[tcp.clone(), udp, community]).await;
         let stats = state.announcer_stats_planned().await;
         assert_eq!(stats.as_object().unwrap().len(), 1);
@@ -38833,9 +39141,24 @@ mod tests {
         assert_eq!(edx_live_progress(&json!({ "have": 42 })), Some((42, 0)));
 
         // Nothing tracked (msgpack fallback, dial phase): the sampler falls
-        // back to the optional-bytes delta and the connectable count.
+        // back to the optional-bytes delta alone.
         assert_eq!(edx_live_progress(&Value::Null), None);
         assert_eq!(edx_live_progress(&json!({ "have": null, "session": {} })), None);
+    }
+
+    #[tokio::test]
+    async fn optional_pool_does_not_report_dial_candidates_as_active_transfers() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        state
+            .add_xite(address, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.add_peers(address, [PeerAddr::parse("1.1.1.1:15441").unwrap()]).await;
+        assert_eq!(state.connectable_peers(address, 20).await.len(), 1);
+        let files = [("video.mp4".to_owned(), 100)];
+        assert_eq!(state.optional_pool_sample(address, &files, 0).await, (0, 0));
+        assert_eq!(state.xite_info(address).await["connected_peers"], 0);
     }
 
     #[test]
@@ -39019,8 +39342,10 @@ mod tests {
         let state = AppState::with_data_dir("test", dir.path());
         let path = dir.path().join("browser-settings.json");
 
-        // No file: not running under Epix Browser; tor_clearnet defaults on.
-        assert_eq!(state.browser_settings().await, (false, true));
+        assert_eq!(state.browser_settings().await, (false, false));
+        state.set_browser_host(BrowserHost::Desktop { tor_on: true });
+        assert_eq!(state.browser_settings().await, (true, true));
+        assert!(!path.exists(), "reading the default must not save a preference");
 
         // File present with the checkbox off: Epix Browser, clearnet NOT via Tor.
         std::fs::write(&path, br#"{"tor_clearnet": false}"#).unwrap();
@@ -39029,6 +39354,11 @@ mod tests {
         // File present without the key: default on (opt-out).
         std::fs::write(&path, br#"{"clearnet_allow": {}}"#).unwrap();
         assert_eq!(state.browser_settings().await, (true, true));
+
+        std::fs::write(&path, br#"{"tor_clearnet":"yes"}"#).unwrap();
+        assert_eq!(state.browser_settings().await, (true, false));
+        std::fs::write(&path, b"invalid").unwrap();
+        assert_eq!(state.browser_settings().await, (true, false));
     }
 
     #[tokio::test]
@@ -42327,11 +42657,17 @@ mod tests {
                 },
             ).await;
 
-        let rows = state
-            .db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null,
-            )
-            .await
-            .unwrap();
+        // A live page can query an already installed, current database
+        // while the clone continues fetching unrelated files.
+        state.begin_clone(&addr);
+        let rows = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.db_query(&addr, "SELECT post_id, title FROM post ORDER BY post_id", &Value::Null),
+        )
+        .await
+        .expect("current rows were blocked by the clone")
+        .unwrap();
+        state.end_clone(&addr);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["title"], "Hello");
         assert_eq!(rows[1]["post_id"], 2);
@@ -42900,6 +43236,7 @@ mod tests {
             push_update_to_peer(PushAttempt {
                 job: PublishJob {
                     address: "1Site".into(),
+                    wire_address: "1Site".into(),
                     inner_path: "content.json".into(),
                     body: Arc::new(vec![1, 2, 3]),
                     modified: 1.0,
@@ -42936,6 +43273,7 @@ mod tests {
         let cancelled = tokio::spawn(push_update_to_peer(PushAttempt {
             job: PublishJob {
                 address: "1Site".into(),
+                wire_address: "1Site".into(),
                 inner_path: "content.json".into(),
                 body: Arc::new(vec![1, 2, 3]),
                 modified: 1.0,
@@ -43151,24 +43489,37 @@ mod tests {
         assert_eq!(state.content(&address).await.unwrap()["modified"].as_i64(), Some(2000));
     }
 
+    type SignedRequest = (PeerAddr, String, tokio::sync::oneshot::Sender<Result<Option<Vec<u8>>, String>>);
+
     /// Fetcher stand-in for the tests below: records every
     /// address `fetch_signed` is asked to dial (optionally parking there like
     /// a peer that handshakes and then never answers), and answers `pex` with
     /// a canned reply.
+    #[derive(Default)]
     struct HardeningFetcher {
         tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
         stall: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<tokio::sync::Notify>,
         pex_reply: Vec<PeerAddr>,
+        signed_requests: Option<tokio::sync::mpsc::UnboundedSender<SignedRequest>>,
     }
     #[async_trait::async_trait]
     impl EdxFetcher for HardeningFetcher {
+        fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
+            Some(Arc::new(TestRecordSource(peer.clone(), self.signed_requests.clone()?)))
+        }
+
         async fn fetch_signed(
             &self,
             peer: PeerAddr,
             _: &str,
-            _: &str,
+            path: &str,
         ) -> Result<Option<Vec<u8>>, String> {
+            if let Some(requests) = &self.signed_requests {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                requests.send((peer, path.to_string(), send)).unwrap();
+                return receive.await.unwrap();
+            }
             self.tried.lock().unwrap().push(peer);
             while self.stall.load(std::sync::atomic::Ordering::SeqCst) {
                 let released = self.release.notified();
@@ -43310,7 +43661,7 @@ mod tests {
                 tried: tried.clone(),
                 stall: stall.clone(),
                 release: release.clone(),
-                pex_reply: Vec::new(),
+                ..Default::default()
             }))
             .await;
         let mut failures: Vec<String> = Vec::new();
@@ -43607,10 +43958,8 @@ mod tests {
         }));
         state
             .set_edx_fetcher(Arc::new(HardeningFetcher {
-                tried: Arc::new(std::sync::Mutex::new(Vec::new())),
-                stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                release: Arc::new(tokio::sync::Notify::new()),
                 pex_reply: reply,
+                ..Default::default()
             }))
             .await;
 
@@ -52617,6 +52966,259 @@ mod tests {
         serde_json::to_vec(&epix_content::make_container(vec![record])).unwrap()
     }
 
+    async fn merge_requests(
+        state: &AppState,
+    ) -> (Vec<PeerAddr>, tokio::sync::mpsc::UnboundedReceiver<SignedRequest>) {
+        let peers = (1..=5)
+            .map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap())
+            .collect();
+        let (send, requests) = tokio::sync::mpsc::unbounded_channel();
+        state.set_edx_fetcher(Arc::new(HardeningFetcher {
+            signed_requests: Some(send),
+            ..Default::default()
+        })).await;
+        (peers, requests)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn root_check_progress_does_not_block_queued_peer_scores() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = DASHBOARD_XITE_ADDRESS;
+        let root = json!({"address": address, "modified": 100, "files": {}});
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: Some(root.clone()),
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.add_peers(address, peers.into_iter().take(2)).await;
+
+        let mut check = Box::pin(state.resync_xite(address));
+        let replies = tokio::select! {
+            result = &mut check => panic!("check ended before both probes started: {result:?}"),
+            pair = async { [requests.recv().await.unwrap(), requests.recv().await.unwrap()] } => pair,
+        };
+
+        // Queue both score writes behind one reader. The first completion
+        // must let the second writer run before progress can take its turn.
+        let reader = state.xites.read().await;
+        for (_, path, reply) in replies {
+            assert_eq!(path, "content.json");
+            reply.send(Ok(Some(serde_json::to_vec(&root).unwrap()))).unwrap();
+        }
+        assert!(futures_util::poll!(&mut check).is_pending());
+        tokio::task::yield_now().await;
+        drop(reader);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), check)
+            .await
+            .expect("progress blocked behind an unpolled peer score");
+        assert_eq!(result, Ok(false));
+        assert_eq!(state.xites.read().await[address].check_peers, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn merge_copies_overlap_and_replace_only_failed_reads() {
+        use epix_worker::PeerOutcome::{ConnectFail, FileOk};
+        use futures_util::FutureExt;
+
+        let (_dir, state, xite, _, _, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        let signers = [epix_crypt::privatekey_to_address(&key).unwrap()];
+        let first = signed_merge_record(&key, "slow peer");
+        let last = signed_merge_record(&key, "fast peer");
+        let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+        let mut fetch = Box::pin(state.union_merge_copies(
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION,
+            epix_content::make_container(Vec::new()),
+        ));
+
+        // Hold the first reply through both fallback attempts. A serial
+        // implementation never issues the second request at this point.
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        let (peer, _, slow) = requests.try_recv().unwrap();
+        assert_eq!(peer, peers[0]);
+        for (peer, answer) in peers[1..4].iter().zip([
+            Ok(Some(record_delta(forged))),
+            Err("unreachable".into()),
+            Ok(Some(record_delta(last.clone()))),
+        ]) {
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty(), "at most two requests in flight");
+            reply.send(answer).unwrap();
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+        }
+        assert!(requests.is_empty(), "one valid copy and one reserved slot");
+        slow.send(Ok(Some(record_delta(first.clone())))).unwrap();
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(served, 2);
+        let records = epix_content::records_of(&merged);
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(&first) && records.contains(&last));
+        // An answer containing no authorized records is still a completed
+        // transfer for reputation purposes, but cannot satisfy the union.
+        assert_eq!(outcomes, vec![
+            (peers[0].clone(), FileOk),
+            (peers[1].clone(), FileOk),
+            (peers[2].clone(), ConnectFail),
+            (peers[3].clone(), FileOk),
+        ]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_try_live_sender_alone_and_count_a_valid_empty_fallback() {
+        use epix_worker::PeerOutcome::{FileFail, FileOk};
+        use futures_util::FutureExt;
+
+        let state = AppState::new("test");
+        let (peers, mut requests) = merge_requests(&state).await;
+        let empty = epix_content::make_container(Vec::new());
+        let mut fetch = Box::pin(state.union_merge_copies(
+            "test", "posts.json", &[], &peers, 1, empty.clone(),
+        ));
+        for (peer, answer) in peers.iter().zip([None, Some(serde_json::to_vec(&empty).unwrap())]) {
+            assert!(futures_util::poll!(&mut fetch).is_pending());
+            let (asked, _, reply) = requests.try_recv().unwrap();
+            assert_eq!(&asked, peer);
+            assert!(requests.is_empty());
+            reply.send(Ok(answer)).unwrap();
+        }
+        let (merged, served, outcomes) = fetch.now_or_never().unwrap();
+        assert_eq!(merged, empty);
+        assert_eq!(served, 1);
+        assert_eq!(outcomes, vec![(peers[0].clone(), FileFail), (peers[1].clone(), FileOk)]);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_copies_recheck_authority_before_committing_both_answers() {
+        let (_dir, state, xite, storage, child, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let original = storage.read(&posts).unwrap();
+        let fetch = state.fetch_and_merge_records(MergeFetchRequest {
+            address: &xite,
+            inner_path: &posts,
+            signers: &[],
+            max_size: None,
+            sender: None,
+            sender_peers: &peers,
+            union_from: MERGE_SWEEP_UNION,
+            transaction: None,
+        });
+        let answer = async {
+            let (_, _, first) = requests.recv().await.unwrap();
+            let (_, _, second) = requests.recv().await.unwrap();
+            first.send(Ok(Some(record_delta(signed_merge_record(&key, "early"))))).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(storage.read(&posts).unwrap(), original);
+            // The accepted declaration no longer matches the stored child.
+            storage.write(&child, b"{}").unwrap();
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "late"))))).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("both authorized requests must start together");
+        assert_eq!(outcome.tried, 2);
+        assert_eq!(outcome.served, 0);
+        assert!(!outcome.changed);
+        assert_eq!(storage.read(&posts).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_overlaps_two_paths_and_commits_them_together() {
+        check_local_child_pull(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_child_pull_cancels_the_second_read_on_quota_failure() {
+        check_local_child_pull(true).await;
+    }
+
+    async fn check_local_child_pull(reject_first: bool) {
+        let (_dir, state, xite, storage, child, posts, key, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        let parent_path = "data/users/content.json";
+        let mut parent: Value = serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        let rules = &mut parent["user_contents"]["permission_rules"][".*"]["merge_files"];
+        let limit = if reject_first { 64 } else { 100_000 };
+        rules["comments.json"] = json!({"class":"epix-orset-1", "max_size":limit});
+        rules["topics.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        epix_content::sign(&mut parent, &owner).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let root = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state.add_xite(&xite, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+
+        let original = storage.read(&child).unwrap();
+        let original_posts = storage.read(&posts).unwrap();
+        let mut next = json!({
+            "address": xite, "inner_path": child, "modified": 43.0, "files": {},
+            "files_merged": {
+                "comments.json": {"class":"epix-orset-1"},
+                "posts.json": {"class":"epix-orset-1"},
+                "topics.json": {"class":"epix-orset-1"}
+            }
+        });
+        epix_content::sign(&mut next, &key).unwrap();
+        let next = serde_json::to_vec(&next).unwrap();
+        let comments = AppState::child_merge_full_path(&child, "comments.json");
+        let topics = AppState::child_merge_full_path(&child, "topics.json");
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let fetch = state.apply_inbound_update(
+            &xite, &child, Some(next.clone()), Some(43.0), None, None,
+            UpdatePayload { defer_required_fetch: true, ..Default::default() },
+            vec![peers[0].clone()],
+        );
+        let answer = async {
+            let (peer, path, first) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, comments);
+            let (peer, path, mut second) = requests.recv().await.unwrap();
+            assert_eq!(peer, peers[0]);
+            assert_eq!(path, posts);
+            assert!(requests.is_empty(), "only two paths may be outstanding");
+            let comment = record_delta(signed_merge_record(&key, "comment"));
+            if reject_first {
+                first.send(Ok(Some(comment))).unwrap();
+                second.closed().await;
+                return;
+            }
+            // Even a complete second copy must remain private until commit.
+            second.send(Ok(Some(record_delta(signed_merge_record(&key, "post"))))).unwrap();
+            first.send(Ok(Some(comment))).unwrap();
+            let (_, path, third) = requests.recv().await.unwrap();
+            assert_eq!(path, topics);
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+            let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
+            third.send(Ok(Some(record_delta(forged)))).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(fetch, answer)
+        }).await.expect("one peer should serve two merge paths concurrently");
+        assert!(requests.is_empty());
+        assert!(!storage.exists(&topics));
+        if reject_first {
+            assert!(result.is_err());
+            assert_eq!(storage.read(&child).unwrap(), original);
+            assert_eq!(storage.read(&posts).unwrap(), original_posts);
+            assert!(!storage.exists(&comments));
+        } else {
+            assert_eq!(result.unwrap(), InboundUpdate::Applied);
+            assert_eq!(storage.read(&child).unwrap(), next);
+            for (path, body) in [(comments, "comment"), (posts, "post")] {
+                let merged: Value = serde_json::from_slice(&storage.read(&path).unwrap()).unwrap();
+                assert_eq!(epix_content::records_of(&merged)[0]["body"], body);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn edx_signed_reads_and_listing_exclude_a_revoked_stale_child() {
         let (_dir, state, xite, storage, child, posts, _author_key) =
@@ -58626,6 +59228,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stats_page_lists_known_i2p_endpoints_per_xite() {
+        let state = AppState::new("test");
+        let dir = tempfile::tempdir().unwrap();
+        state.add_xite("1Stats", XiteEntry {
+            storage: epix_xite::XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.add_peers("1Stats", [
+            PeerAddr::parse("first.b32.i2p:26552").unwrap(),
+            PeerAddr::parse("second.b32.i2p:26552").unwrap(),
+            PeerAddr::parse("expyuzz4wqqyqhjn.onion:26552").unwrap(),
+        ]).await;
+        let html = state.stats_html().await;
+        let (_, table) = html.split_once("<h2>Xites</h2>").unwrap();
+        assert!(table.contains("<th>onion</th><th>I2P</th><th>local</th>"));
+        assert!(table.contains("<td>0/3/3</td><td>1</td><td>2</td><td>0</td>"));
+    }
+
     /// The "xites" cell of the Stats connection table puts
     /// the xite names a PEER sent (any string, in any request) into a quoted
     /// `title` attribute. A name with a quote in it must stay inside that
@@ -58664,4 +59285,6 @@ mod tests {
         assert!(after.starts_with(">2</span>"), "nothing follows the title attribute: {after}");
         assert!(!value.contains(['\'', '"', '<', '>']), "{value}");
     }
+
+    include!("state/live_catchup_tests.rs");
 }

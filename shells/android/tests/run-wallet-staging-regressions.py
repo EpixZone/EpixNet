@@ -30,7 +30,9 @@ with tempfile.TemporaryDirectory(prefix="epix-wallet-staging-") as directory:
     dest = app / "src/main/assets/extensions/wallet"
     dest.mkdir(parents=True)
     dest_stamp = dest.parent / "wallet.rev-stamp"
-    manifest = {"manifest_version": 2, "version": "0.13.40", "permissions": ["storage"]}
+    manifest = {"manifest_version": 2, "version": "0.13.40",
+                "permissions": ["storage", "nativeMessaging", "proxy"],
+                "optional_permissions": ["proxy", "tabs"]}
 
     def pin(revision, script):
         (shells / "wallet-ext.rev").write_text(revision + "\n")
@@ -54,7 +56,8 @@ with tempfile.TemporaryDirectory(prefix="epix-wallet-staging-") as directory:
         assert re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){3}", data["version"])
         assert all(0 <= int(part) <= 65535 for part in data["version"].split("."))
         assert data["permissions"].count("geckoViewAddons") == 1
-        assert "storage" in data["permissions"]
+        assert "storage" in data["permissions"] and "nativeMessaging" in data["permissions"]
+        assert "proxy" not in data["permissions"] and data["optional_permissions"] == ["tabs"]
         return data["version"]
 
     first_pin = "123456789abc"
@@ -62,9 +65,10 @@ with tempfile.TemporaryDirectory(prefix="epix-wallet-staging-") as directory:
     # An existing same-pin assets copy used the upstream version and old stamp.
     (dest / "manifest.json").write_text(json.dumps(manifest))
     (dest / "background.js").write_text("old cached asset")
-    dest_stamp.write_text(first_pin)
+    dest_stamp.write_text("manifest-v1:" + first_pin)
     first_version = stage()
-    assert first_version != manifest["version"], "legacy same-pin staging must be migrated"
+    assert first_version.startswith("2."), "replace legacy wallet even when the pin is unchanged"
+    assert json.loads((staged / "manifest.json").read_text()) == manifest
     assert (dest / "background.js").read_text() == "first pinned build"
     assert stage() == first_version, "an unchanged pin must keep its version"
 

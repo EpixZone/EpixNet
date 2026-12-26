@@ -135,8 +135,8 @@ android {
 // prefers the repo staging dir shells/wallet-ext when that already holds the
 // pinned rev (populated by build.rs or a local wallet build), else downloads
 // the release. A pin bump re-stages; an unchanged pin reuses the staged copy.
-// GeckoView additionally needs the geckoViewAddons permission for native
-// messaging, which the desktop manifest does not carry, so it is patched in.
+// On Android the native shell owns Gecko routing. Adapt the staged manifest
+// after verification, retaining the native messaging bridge for the wallet UI.
 val walletRev =
     layout.projectDirectory.file("../../wallet-ext.rev").asFile
         .takeIf { it.exists() }?.readText()?.trim().orEmpty()
@@ -154,8 +154,8 @@ val stageWalletExt by tasks.registering {
     val stagedStamp = layout.projectDirectory.file("../../wallet-ext.rev-stamp").asFile
     // The rev this assets copy was staged from (assets/extensions is gitignored).
     val destStamp = File(dest.parentFile, "wallet.rev-stamp")
-    // The prefix also invalidates assets staged before pin-based manifest versions.
-    val pinnedStamp = "manifest-v1:$walletRev"
+    // Re-stage older copies that had the proxy permission.
+    val pinnedStamp = "manifest-v2:$walletRev"
     outputs.dir(dest)
     outputs.file(destStamp)
     inputs.property("walletRev", walletRev)
@@ -206,6 +206,11 @@ val stageWalletExt by tasks.registering {
         @Suppress("UNCHECKED_CAST")
         val json = groovy.json.JsonSlurper().parse(manifest) as MutableMap<String, Any>
         val perms = (json["permissions"] as MutableList<String>)
+        // A proxy.onRequest listener can override Gecko's proxy on every request,
+        // including while a cached wallet status still reflects the previous route.
+        for (key in listOf("permissions", "optional_permissions")) {
+            (json[key] as? MutableList<*>)?.removeAll { it == "proxy" }
+        }
         if (!perms.contains("geckoViewAddons")) {
             perms.add("geckoViewAddons")
         }
@@ -214,6 +219,7 @@ val stageWalletExt by tasks.registering {
         // development overrides need one tied to their actual file contents.
         val hash = if (walletDist != null) {
             val digest = MessageDigest.getInstance("SHA-256")
+            digest.update("manifest-v2:".toByteArray())
             walletDist.walkTopDown().filter { it.isFile }
                 .sortedBy { it.relativeTo(walletDist).invariantSeparatorsPath }
                 .forEach { source ->
@@ -228,7 +234,8 @@ val stageWalletExt by tasks.registering {
         }
         // Four numeric components fit the WebExtension version format. Keep
         // pinned and local versions distinct even if their hash prefixes match.
-        json["version"] = (if (walletDist == null) "1." else "0.") +
+        // A new major version replaces the listener even for an unchanged pin.
+        json["version"] = (if (walletDist == null) "2." else "0.") +
             hash.take(12).chunked(4).joinToString(".") { it.toInt(16).toString() }
         manifest.writeText(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)))
         destStamp.writeText(walletDist?.let { "local:${it.absolutePath}" } ?: pinnedStamp)

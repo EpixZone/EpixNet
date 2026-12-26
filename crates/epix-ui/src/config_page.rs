@@ -203,6 +203,10 @@ fn widget(row: &Row, kind: &str, disabled: bool) -> String {
         _ if key == "ui_port" => format!(
             "<input class='input-text' type='number' min='1' max='65535' required inputmode='numeric' {attrs} value='{value}'>"
         ),
+        _ if key == "peer_limit" => format!(
+            "<input class='input-text' type='number' min='1' max='{}' step='1' required inputmode='numeric' {attrs} value='{value}'>",
+            crate::config_schema::MAX_PEER_LIMIT
+        ),
         "minutes" => format!(
             "<input class='input-text' type='number' min='0' max='10080' step='1' required inputmode='numeric' {attrs} value='{value}'>"
         ),
@@ -254,9 +258,10 @@ fn description(key: &str) -> &'static str {
         "log_level" => "Choose which events to write to the log.",
         "mobile_sync_interval_minutes" => "Sync all active xites every 1 to 10080 minutes. Use 0 to turn sync off. Your phone schedules checks. Frequent checks can use more battery and data. Paused xites stay paused.",
         "offline" => "Stop network connections, including local discovery and mesh.",
+        "peer_limit" => "A value of 8 allows each Xite up to 8 outbound peers over Tor and 8 over I2P. IP peers reached via Tor count toward the Tor limit. Override in Xite properties.",
         "fileserver_port" => "Use 0 to turn off seeding.",
         "ip_external" => "Leave blank for automatic port checks and UPnP. A manual address assumes an open port without testing it. EpixNet manages Tor and I2P addresses automatically.",
-        "tor" => "Enable reveals your IP to clearnet peers and trackers. Always private routes node traffic over Tor and I2P only.",
+        "tor" => "Private only uses Tor or I2P as soon as either is ready. IP destinations require a Tor exit. Direct connections, LAN discovery and mesh stay off. Allowing direct IP exposes your address to peers and trackers.",
         "tor_use_bridges" => "Snowflake also starts automatically if Tor is blocked.",
         "i2p" => "Reach and host peers over I2P. The embedded router starts in the background.",
         "i2p_sam_port" => "Used only with an external I2P router.",

@@ -81,11 +81,35 @@ internal object VerifiedAddonManager {
         else withContext(Dispatchers.IO) { AddonProfile.prepare(files) }.also { profile = it }
     }
 
-    fun initialize(value: GeckoRuntime, preparedProfile: AddonProfile) {
+    suspend fun initialize(value: GeckoRuntime, preparedProfile: AddonProfile): Boolean {
         checkMain()
         check(runtime == null || runtime === value)
         runtime = value; profile = preparedProfile
-        value.webExtensionController.setPromptDelegate(promptDelegate)
+        val controller = value.webExtensionController
+        controller.setPromptDelegate(promptDelegate)
+        // Migrate older grants through Gecko before opening tabs. Keep the extension
+        // and its data so the user can inspect or uninstall it.
+        val extensions = controller.list().await()
+        for (extension in extensions) {
+            val meta = extension.metaData
+            if (extension.isBuiltIn || !meta.enabled) continue
+            val permissions = meta.requiredPermissions.toList() + meta.optionalPermissions + meta.grantedOptionalPermissions
+            if (AddonPolicy.conflicts(permissions)) {
+                val disabled = controller.disable(extension, WebExtensionController.EnableSource.USER).await()
+                check(!disabled.metaData.enabled) { "Unable to disable an extension that controls network settings." }
+            }
+        }
+        return extensions.any { it.isBuiltIn && controlsProxy(it) }
+    }
+
+    private fun controlsProxy(extension: WebExtension): Boolean {
+        val meta = extension.metaData
+        return meta.enabled && ("proxy" in meta.requiredPermissions || "proxy" in meta.grantedOptionalPermissions)
+    }
+
+    suspend fun checkProxyMigration() {
+        val extensions = checkNotNull(runtime).webExtensionController.list().await()
+        check(extensions.none(::controlsProxy)) { "A previous extension still controls browser routing. Try again." }
     }
 
     fun attach(value: AddonHost): Long {
@@ -324,7 +348,8 @@ internal object VerifiedAddonManager {
             val denied = WebExtension.PermissionPromptResponse(false, false, false)
             val request = lifecycle.pending
             val prepared = candidate
-            if (request == null || prepared == null || !permitted(extension) || extension.metaData.downloadUrl != stageUri ||
+            if (request == null || prepared == null || !permitted(extension) || AddonPolicy.conflicts(permissions.asList()) ||
+                extension.metaData.downloadUrl != stageUri ||
                 !lifecycle.prompt(request, extension.id, extension.metaData.version, System.currentTimeMillis())) return GeckoResult.fromValue(denied)
             val host = currentHost() ?: return GeckoResult.fromValue(denied)
             var settled = false
@@ -398,18 +423,21 @@ internal object VerifiedAddonManager {
     private fun permitted(extension: WebExtension): Boolean = !extension.isBuiltIn && !extension.metaData.temporary &&
         extension.metaData.signedState == WebExtension.SignedStateFlags.SIGNED &&
         extension.metaData.blocklistState == WebExtension.BlocklistStateFlags.NOT_BLOCKED &&
-        AddonPolicy.permits(extension.id, extension.metaData.requiredPermissions.toList(), extension.metaData.optionalPermissions.toList())
+        AddonPolicy.permits(extension.id, extension.metaData.requiredPermissions.toList(),
+            extension.metaData.optionalPermissions.toList() + extension.metaData.grantedOptionalPermissions)
     private fun managed(extension: WebExtension): Boolean = snapshot?.managed?.any { it.addonId == extension.id && it.version == extension.metaData.version } == true
     private fun currentHost(): AddonHost? = host.get()?.takeIf { it.addonHostActive }
     private fun changed() { currentHost()?.onAddonsChanged() }
     private fun checkMain() = check(Looper.myLooper() === Looper.getMainLooper())
-    private suspend fun <T : Any> GeckoResult<T>.await(): T = suspendCancellableCoroutine { continuation ->
-        withHandler(main).accept({ value ->
-            if (continuation.isActive) { if (value != null) continuation.resume(value) else continuation.resumeWithException(IllegalStateException("Gecko returned no result")) }
-        }, { error -> if (continuation.isActive) continuation.resumeWithException(error ?: IllegalStateException("Gecko operation failed")) })
-        continuation.invokeOnCancellation { main.post { cancel() } }
-    }
     private suspend fun GeckoResult<Void>.awaitVoid(): Unit = suspendCancellableCoroutine { continuation ->
         withHandler(main).accept({ if (continuation.isActive) continuation.resume(Unit) }, { error -> if (continuation.isActive) continuation.resumeWithException(error ?: IllegalStateException("Gecko operation failed")) })
     }
+}
+
+internal suspend fun <T : Any> GeckoResult<T>.await(): T = suspendCancellableCoroutine { continuation ->
+    val main = Handler(Looper.getMainLooper())
+    withHandler(main).accept({ value ->
+        if (continuation.isActive) { if (value != null) continuation.resume(value) else continuation.resumeWithException(IllegalStateException("Gecko returned no result")) }
+    }, { error -> if (continuation.isActive) continuation.resumeWithException(error ?: IllegalStateException("Gecko operation failed")) })
+    continuation.invokeOnCancellation { main.post { cancel() } }
 }

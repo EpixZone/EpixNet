@@ -106,14 +106,32 @@ pub struct Secured {
     pub remote_static: [u8; 32],
 }
 
+enum Start {
+    Initiator,
+    InitiatorWithMagic,
+    RedialWithHello,
+    Responder,
+}
+
 /// Run Noise-XX as the dialing side and wrap the stream.
 pub async fn secure_initiator(inner: PeerStream) -> io::Result<Secured> {
-    secure(inner, true).await
+    secure(inner, Start::Initiator).await
+}
+
+/// Only for an EDX reconnect. The public opener can travel with our marker.
+/// The peer marker still has to match before we process a handshake reply.
+pub(crate) async fn secure_initiator_with_magic(inner: PeerStream) -> io::Result<Secured> {
+    secure(inner, Start::InitiatorWithMagic).await
+}
+
+/// Caller immediately sends Hello. Its record flush also flushes the finish.
+pub(crate) async fn redial_with_hello(inner: PeerStream) -> io::Result<Secured> {
+    secure(inner, Start::RedialWithHello).await
 }
 
 /// Run Noise-XX as the accepting side and wrap the stream.
 pub async fn secure_responder(inner: PeerStream) -> io::Result<Secured> {
-    secure(inner, false).await
+    secure(inner, Start::Responder).await
 }
 
 fn noise_err(e: snow::Error) -> io::Error {
@@ -130,10 +148,14 @@ async fn read_record(inner: &mut PeerStream, buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn write_record(inner: &mut PeerStream, bytes: &[u8]) -> io::Result<()> {
+async fn queue_record(inner: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     debug_assert!(bytes.len() <= u16::MAX as usize);
     inner.write_all(&(bytes.len() as u16).to_le_bytes()).await?;
-    inner.write_all(bytes).await?;
+    inner.write_all(bytes).await
+}
+
+async fn write_record(inner: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    queue_record(inner, bytes).await?;
     inner.flush().await
 }
 
@@ -142,7 +164,24 @@ fn builder<'a>() -> snow::Builder<'a> {
     crate::noise_kem::builder("XXhfs", PATTERN)
 }
 
-async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
+// One flush for Arti. Read the four-byte echo concurrently so an unchanged
+// acceptor can flush it even when the stream buffers are smaller than a record.
+async fn exchange_opening(inner: &mut PeerStream, opening: &[u8]) -> io::Result<()> {
+    if opening.len() != crate::noise_kem::FIRST {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected XXhfs opener"));
+    }
+    let (mut rx, tx) = tokio::io::split(inner);
+    let send = async {
+        let mut tx = tokio::io::BufWriter::with_capacity(crate::MAGIC.len() + 2 + opening.len(), tx);
+        tx.write_all(&crate::MAGIC).await?;
+        write_record(&mut tx, opening).await
+    };
+    tokio::try_join!(send, crate::frame::read_magic(&mut rx))?;
+    Ok(())
+}
+
+async fn secure(mut inner: PeerStream, start: Start) -> io::Result<Secured> {
+    let initiator = !matches!(start, Start::Responder);
     let keypair = builder().generate_keypair().map_err(noise_err)?;
     let builder = builder().local_private_key(&keypair.private).map_err(noise_err)?;
     let mut hs = if initiator {
@@ -156,13 +195,22 @@ async fn secure(mut inner: PeerStream, initiator: bool) -> io::Result<Secured> {
     if initiator {
         // -> e, e1
         let n = hs.write_message(&[], &mut out).map_err(noise_err)?;
-        write_record(&mut inner, &out[..n]).await?;
+        if matches!(start, Start::InitiatorWithMagic | Start::RedialWithHello) {
+            exchange_opening(&mut inner, &out[..n]).await?;
+        } else {
+            write_record(&mut inner, &out[..n]).await?;
+        }
         // <- e, ee, ekem1, s, es
         read_record(&mut inner, &mut record).await?;
         hs.read_message(&record, &mut []).map_err(noise_err)?;
         // -> s, se
         let n = hs.write_message(&[], &mut out).map_err(noise_err)?;
-        write_record(&mut inner, &out[..n]).await?;
+        queue_record(&mut inner, &out[..n]).await?;
+        // Standalone callers may wait for the acceptor before sending a
+        // request. Only the combined redial can rely on the next flush.
+        if !matches!(start, Start::RedialWithHello) {
+            inner.flush().await?;
+        }
     } else {
         read_record(&mut inner, &mut record[..crate::noise_kem::FIRST]).await?;
         hs.read_message(&record[..crate::noise_kem::FIRST], &mut []).map_err(noise_err)?;

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run production startup widgets in UIKit, without Rust or release signing.
+"""Run production startup and Tor routing widgets in UIKit, without Rust or release signing.
 
 Requires Xcode and an iOS simulator runtime matching its SDK release. Creates
 and deletes its own iPhone simulator; never changes an existing device. JSON checks,
 compiler output, extracted Swift and simctl screenshots remain in --output.
-This validates the native splash, not a complete node or WKWebView boot.
+This covers the native splash and routing controls without booting a node or WKWebView.
 
   python3 shells/ios/tests/run-native-startup-ui.py --output /tmp/epix-ios-ui
   python3 shells/ios/tests/run-native-startup-ui.py --prepare-only --output /tmp/epix-ios-ui
@@ -29,6 +29,7 @@ SIMULATOR_APP_TIMEOUT = 300
 METHODS = (
     "presentSplash", "setStartupProgress", "startStartupPolling",
     "stopStartupPolling", "pollStartupProgress", "hideSplash", "retryBoot", "pageSettled",
+    "torRoutingControls",
 )
 
 # Only the node boundary is doubled. UIView, labels, constraints, animation,
@@ -49,6 +50,8 @@ final class Node {
 @MainActor final class Shell {
     let node = Node()
     var requestedTarget: String?
+    var torClearnet = true
+    func setTorClearnet(_ on: Bool) { torClearnet = on }
     func bootNode(target: String) { requestedTarget = target }
     func syncToolbar() {}
 '''
@@ -123,7 +126,39 @@ SWIFT_CHECKS = r'''
             return
         }
         check(isLandscape == (scenario == "landscape"), "actual window orientation is \(scenario)")
+        exerciseTorSwitch(host)
         exerciseLifecycle(host)
+    }
+
+    func exerciseTorSwitch(_ host: UIView) {
+        for initial in [false, true] {
+            shell.torClearnet = initial
+            let controls = shell.torRoutingControls()
+            controls.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(controls)
+            defer { controls.removeFromSuperview() }
+            NSLayoutConstraint.activate([
+                controls.topAnchor.constraint(equalTo: host.topAnchor),
+                controls.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                controls.widthAnchor.constraint(equalToConstant: 280)
+            ])
+            host.layoutIfNeeded()
+            guard let toggle = controls.arrangedSubviews.last as? UISwitch,
+                  let label = controls.arrangedSubviews.first as? UILabel else {
+                check(false, "Tor switch and label exist")
+                return
+            }
+            check(controls.arrangedSubviews.count == 2, "routing row contains only its label and switch")
+            check(toggle.accessibilityLabel == "Route clearnet through Tor", "Tor switch has a spoken label")
+            check(toggle.isOn == initial, "Tor switch uses saved routing choice")
+            let needed = label.sizeThatFits(CGSize(width: label.bounds.width, height: .greatestFiniteMagnitude))
+            check(label.bounds.width > 0 && label.bounds.height + 1 >= needed.height, "Tor label fits a narrow panel")
+            for on in [!initial, initial] {
+                toggle.isOn = on
+                toggle.sendActions(for: .valueChanged)
+                check(shell.torClearnet == on, "routing choice follows Tor switch")
+            }
+        }
     }
 
     func exerciseLifecycle(_ host: UIView) {
@@ -276,7 +311,7 @@ def prepare(output):
     (output / "source.json").write_text(json.dumps({
         "source": str(source_path.relative_to(ROOT.parent.parent)),
         "sha256": hashlib.sha256(source.encode()).hexdigest(), "methods": METHODS,
-        "scope": "Production UIKit startup methods; node lifecycle is a fixture double. No Rust or WebKit boot.",
+        "scope": "Production UIKit startup and routing widgets with a simulated node and settings store.",
     }, indent=2) + "\n")
     return app
 

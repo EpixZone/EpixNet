@@ -11,6 +11,7 @@ with tempfile.TemporaryDirectory(prefix="epix-addon-tests-") as temporary:
     subprocess.run([
         os.environ["KOTLINC"],
         str(root / "app/src/main/java/zone/epix/app/AddonPolicy.kt"),
+        str(root / "app/src/main/java/zone/epix/app/BrowserRouting.kt"),
         str(root / "app/src/main/java/zone/epix/app/AddonProfile.kt"),
         str(root / "app/src/main/java/zone/epix/app/AddonEngineFiles.kt"),
         str(root / "tests/run-addon-policy-regressions.kt"),

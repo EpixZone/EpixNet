@@ -80,13 +80,10 @@ impl IncomingSession {
         {
             return;
         }
-        let key = self.state.canonical_key(address).await;
-        let Some(generation) = self.state.xite_membership_generation(&key).await else {
+        let canonical = self.state.canonical_key(address).await;
+        let Some((key, generation)) = self.state.live_registration(&canonical).await else {
             return;
         };
-        if !self.state.is_serving(&key).await {
-            return;
-        }
         match binding.generations.get(&key) {
             Some(old) if *old != generation => return,
             None if binding.generations.len() >= 128 => return,
@@ -109,7 +106,9 @@ impl IncomingSession {
                 self.peer.clone(),
                 0,
                 (
-                    self.conn.clone(),
+                    // Only borrowers through the pool consume outbound
+                    // Xite slots. The accepting task still owns this socket.
+                    self.conn.new_holder_group(),
                     source.identity,
                     self.reg.clone(),
                     None,

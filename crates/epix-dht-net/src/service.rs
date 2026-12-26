@@ -48,7 +48,9 @@ impl DhtService {
             return Err("unusable contact address".into());
         }
         if let Request::Announce(_, claimed) = &req {
-            if !usable_addr(claimed) {
+            // IP port zero means "no listener" in the request envelope.
+            // It is never a valid offer to host a xite.
+            if !usable_addr(claimed) || matches!(claimed, PeerAddr::Ip(s) if s.port() == 0) {
                 return Err("unusable announced address".into());
             }
         }
@@ -165,6 +167,24 @@ mod tests {
             }
             other => panic!("got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lookup_only_contact_is_never_an_announced_host() {
+        use epix_dht::NodeId;
+
+        let node = Arc::new(Node::new(NodeId::hash(b"local")));
+        let svc = DhtService::new(node.clone());
+        let conn = PeerAddr::Onion { host: String::new(), port: 0 };
+        let addr = PeerAddr::parse("0.0.0.0:0").unwrap();
+        let caller = Contact::new(NodeId::hash(b"reader"), addr.clone());
+        let key = NodeId::hash(b"rare");
+        let query = pc::encode_request(&caller, &Request::GetPeers(key));
+        assert!(svc.handle_edx(&conn, &query).is_ok());
+        let announce = pc::encode_request(&caller, &Request::Announce(key, addr));
+        assert!(svc.handle_edx(&conn, &announce).is_err());
+        assert_eq!(node.routing_len(), 0);
+        assert_eq!(node.stored_peers(), 0);
     }
 
     #[test]

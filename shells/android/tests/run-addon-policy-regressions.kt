@@ -6,7 +6,10 @@ fun main() {
     for (id in listOf("wallet@epix.zone", "THEME@EPIX.ZONE", "browser-ext@epix.zone", "installer@epix.zone")) {
         expect(!AddonPolicy.permits(id, emptyList(), emptyList()))
     }
-    for (permission in listOf("nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "experiment_apis")) {
+    for (permission in listOf("nativeMessaging", "nativeMessagingFromContent", "nativeMessagingFromAddon",
+        "geckoViewAddons", "experiment_apis", "experiments.network", "management", "mozillaAddons",
+        "mozillaAddonsTheme", "proxy", "dns", "privacy", "browserSettings", "Proxy", "DNS", "BROWSERSETTINGS")) {
+        expect(AddonPolicy.conflicts(listOf("storage", permission)))
         expect(!AddonPolicy.permits("extension@example.invalid", listOf(permission), emptyList()))
         expect(!AddonPolicy.permits("extension@example.invalid", emptyList(), listOf(permission)))
     }
@@ -82,9 +85,19 @@ fun main() {
         expect(runtimeConfig.readText().startsWith(AddonProfile.CONFIG))
         expect(runtimeConfig.readText().contains("network.proxy.socks_port: 55331"))
         expect(runtimeConfig.readText().contains("network.proxy.failover_direct: false"))
+        expect(runtimeConfig.readText().contains("network.proxy.allow_bypass: false"))
         expect(runtimeConfig.readText().contains("network.proxy.type: 1"))
+        expect(runtimeConfig.readText().contains("network.proxy.no_proxies_on: 'localhost, 127.0.0.1'"))
+        expect(runtimeConfig.readText().contains("network.proxy.socks5_remote_dns: true"))
+        expect(runtimeConfig.readText().contains("network.dns.blockDotOnion: true"))
+        expect(runtimeConfig.readText().contains("network.dns.disablePrefetch: true"))
+        expect(runtimeConfig.readText().contains("media.peerconnection.enabled: false"))
+        expect(runtimeConfig.readText().contains("network.http.http3.enable: false"))
+        expect(runtimeConfig.readText().contains("network.webtransport.enabled: false"))
+        expect(".epix.zone" !in runtimeConfig.readText())
         expect(profile.configFile.readText() == AddonProfile.CONFIG)
         expect(profile.browserRuntimeConfig(55332, false).readText().contains("network.proxy.type: 0"))
+        expect(runtimeConfig.readText().contains("network.dns.blockDotOnion: true"))
         expect(runCatching { profile.browserRuntimeConfig(0, true) }.isFailure)
         expect(runCatching { profile.browserRuntimeConfig(65536, true) }.isFailure)
 

@@ -53,20 +53,20 @@ pub enum TorMode {
     /// Tor off: `.onion` peers are unreachable.
     Disable,
     /// Dial `.onion` peers via Tor, everything else direct. Host an onion
-    /// service so Tor-only peers can reach us. The default.
-    #[default]
+    /// service so Tor-only peers can reach us.
     Enable,
     /// Route ALL peer traffic through Tor (EpixNet `--tor always`).
+    #[default]
     Always,
 }
 
 impl TorMode {
     /// Parse the EpixNet config value (`disable` / `enable` / `always`).
     pub fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "disable" | "disabled" | "false" | "off" => TorMode::Disable,
-            "always" => TorMode::Always,
-            _ => TorMode::Enable,
+            "enable" | "enabled" | "true" | "on" => TorMode::Enable,
+            _ => TorMode::Always,
         }
     }
 }
@@ -371,11 +371,52 @@ fn error_with_causes(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// Arti can report a complete directory while bootstrap is still pending.
+/// Only the outcome of the bootstrap future determines readiness.
+fn bootstrap_percent(fraction: f32) -> u8 {
+    ((fraction * 100.0).round() as u8).min(99)
+}
+
+/// Only the bootstrap result can signal readiness. A closed status stream or a
+/// full directory estimate still leaves the client waiting for that result.
+async fn observe_bootstrap<T>(
+    boot: impl std::future::Future<Output = T>,
+    mut events: impl futures::Stream<Item = f32> + Unpin,
+    mut progress: impl FnMut(u8),
+) -> T {
+    let mut last = None;
+    tokio::pin!(boot);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut boot => return result,
+            Some(fraction) = events.next() => {
+                let percent = bootstrap_percent(fraction);
+                if last != Some(percent) {
+                    last = Some(percent);
+                    progress(percent);
+                }
+            }
+        }
+    }
+}
+
 impl Tor {
     /// Bootstrap a Tor client, keeping its state + directory cache under
     /// `data_dir` (`<data>/tor/state`, `<data>/tor/cache`) so later starts
     /// are fast. Returns once the client is usable.
     pub async fn bootstrap(data_dir: &Path, opts: &BootstrapOpts) -> Result<Self> {
+        Self::bootstrap_with_progress(data_dir, opts, |_| {}).await
+    }
+
+    /// Report changes in Arti's estimated bootstrap percentage (0 through 99).
+    /// The estimate can fall if connectivity changes. A successful return
+    /// signals completion. The callback runs in the caller's task.
+    pub async fn bootstrap_with_progress(
+        data_dir: &Path,
+        opts: &BootstrapOpts,
+        progress: impl FnMut(u8),
+    ) -> Result<Self> {
         // `opts` is only read under the `bridges` feature.
         #[cfg(not(feature = "bridges"))]
         let _ = opts;
@@ -404,12 +445,26 @@ impl Tor {
             storage::secure_existing_directory(config.fs_mistrust(), &tor_dir, name)?;
         }
         clear_poisoned_guard_state(&state);
+        Self::bootstrap_client(config, progress).await
+    }
+
+    async fn bootstrap_client(
+        config: arti_client::TorClientConfig,
+        progress: impl FnMut(u8),
+    ) -> Result<Self> {
         let runtime = TokioRustlsRuntime::current()?;
+        let boot_error = |e: arti_client::Error| {
+            Error::Protocol(format!("tor bootstrap: {}", error_with_causes(&e)))
+        };
         let client = TorClient::with_runtime(runtime)
             .config(config)
-            .create_bootstrapped()
+            .create_unbootstrapped_async()
             .await
-            .map_err(|e| Error::Protocol(format!("tor bootstrap: {}", error_with_causes(&e))))?;
+            .map_err(boot_error)?;
+        // Subscribe before starting bootstrap. Cancelling this task drops
+        // the bootstrap future and its observer together.
+        let events = client.bootstrap_events().map(|status| status.as_frac());
+        observe_bootstrap(client.bootstrap(), events, progress).await.map_err(boot_error)?;
         Ok(Self { client })
     }
 
@@ -769,6 +824,39 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_estimate_reserves_completion_for_success() {
+        assert_eq!(bootstrap_percent(-0.1), 0);
+        assert_eq!(bootstrap_percent(0.0), 0);
+        assert_eq!(bootstrap_percent(0.377), 38);
+        assert_eq!(bootstrap_percent(0.999), 99);
+        assert_eq!(bootstrap_percent(1.0), 99);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reports_distinct_estimates_and_waits_after_events_end() {
+        let (finish, result) = tokio::sync::oneshot::channel();
+        let mut reported = Vec::new();
+        {
+            let events = futures::stream::iter([0.0, 0.377, 0.38, 0.21, 0.999, 1.0]);
+            let observed = observe_bootstrap(result, events, |p| reported.push(p));
+            tokio::pin!(observed);
+            // All estimates are ready, but the client has not finished.
+            assert!(futures::poll!(&mut observed).is_pending());
+            finish.send(()).unwrap();
+            observed.await.unwrap();
+        }
+        assert_eq!(reported, [0, 38, 21, 99]);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_failure_takes_priority_over_queued_progress() {
+        let boot = std::future::ready(Err::<(), _>("offline"));
+        let events = futures::stream::iter([1.0]);
+        let result = observe_bootstrap(boot, events, |_| panic!("stale progress")).await;
+        assert_eq!(result, Err("offline"));
+    }
+
+    #[test]
     fn bootstrap_errors_show_the_causes_arti_hides() {
         let error = Layer(
             "tor: problem with filesystem permissions: Error while trying to access persistent state",
@@ -793,7 +881,10 @@ mod tests {
         assert_eq!(TorMode::parse("off"), TorMode::Disable);
         assert_eq!(TorMode::parse("enable"), TorMode::Enable);
         assert_eq!(TorMode::parse("Always"), TorMode::Always);
-        assert_eq!(TorMode::parse(""), TorMode::Enable);
+        assert_eq!(TorMode::parse(" ENABLED "), TorMode::Enable);
+        assert_eq!(TorMode::default(), TorMode::Always);
+        assert_eq!(TorMode::parse(""), TorMode::Always);
+        assert_eq!(TorMode::parse("invalid"), TorMode::Always);
     }
 
     /// Build an `openssh-key-v1` envelope holding an expanded ed25519 key the
@@ -1086,13 +1177,10 @@ mod tests {
         builder.tor_network().set_fallback_caches(vec![fallback]);
         builder.circuit_timing().request_timeout(Duration::from_secs(1));
         let config = builder.build().unwrap();
-        let client = TorClient::with_runtime(TokioRustlsRuntime::current().unwrap())
-            .config(config)
-            .create_unbootstrapped()
-            .unwrap();
-        let attempt = tokio::time::timeout(Duration::from_secs(5), client.bootstrap()).await;
-        assert!(!matches!(attempt, Ok(Ok(()))), "bootstrapped without a directory cache");
-        drop(client);
+        let boot = Tor::bootstrap_client(config, |percent| assert!(percent < 100));
+        let attempt = tokio::time::timeout(Duration::from_secs(5), boot).await;
+        assert!(!matches!(attempt, Ok(Ok(_))), "bootstrapped without a directory cache");
+        assert!(dir.path().join("tor/cache/dir.sqlite3").is_file(), "client did not open its cache");
 
         let lock = dir.path().join("tor").join("cache").join("dir.lock");
         for _ in 0..200 {

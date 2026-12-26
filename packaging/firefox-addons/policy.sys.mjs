@@ -4,6 +4,8 @@ const HEX = /^[0-9a-f]{64}$/;
 const ADDON_ID = /^[A-Za-z0-9@._{}-]{1,255}$/;
 const PHASES = new Set(["Preparing", "Ready", "HandedOff", "Staged", "Installed", "Cancelled", "Failed", "NeedsReconciliation", "Uninstalling", "Uninstalled"]);
 const FORBIDDEN = new Set(["management", "nativemessaging", "nativemessagingfromcontent", "nativemessagingfromaddon", "geckoviewaddons", "experiments", "experiment_apis"]);
+const ROUTING_PERMISSIONS = new Set(["proxy", "dns", "privacy", "browsersettings"]);
+const controlsRouting = permission => ROUTING_PERMISSIONS.has(permission.toLowerCase());
 const bytes = value => new TextEncoder().encode(value).length;
 
 function requireThat(ok, message) { if (!ok) throw new Error(message); }
@@ -17,6 +19,10 @@ export function reservedId(id) { return typeof id === "string" && (id.toLowerCas
 export function addonId(value) { requireThat(typeof value === "string" && ADDON_ID.test(value) && !reservedId(value), "This extension ID is reserved or unsupported."); return value; }
 
 export function validateCandidate(value) {
+  return validateReceipt(value, true);
+}
+
+function validateReceipt(value, forInstall) {
   object(value, "extension receipt");
   hex(value.operation_id, "operation"); addonId(value.addon_id);
   text(value.version, 128, "extension version"); text(value.name, 256, "extension name");
@@ -32,6 +38,7 @@ export function validateCandidate(value) {
     for (const permission of value[name]) {
       text(permission, 2048, "permission"); total += bytes(permission);
       requireThat(!FORBIDDEN.has(permission.toLowerCase()), "Native and experimental extension privileges are unavailable.");
+      if (forInstall) requireThat(!controlsRouting(permission), "Extensions cannot control browser routing or privacy settings.");
     }
   }
   requireThat(total <= LIMITS.permissionBytes, "Extension permissions exceed the review limit.");
@@ -59,7 +66,9 @@ export function parseMirror(raw, profileId) {
     const pending = object(value.pending, "pending extension operation");
     hex(pending.operation_id, "operation"); requireThat(PHASES.has(pending.phase), "Unknown extension operation state.");
     if (pending.candidate !== null) {
-      validateCandidate(pending.candidate);
+      // Older receipts must remain readable for reconciliation and removal.
+      // Every new admission goes through validateCandidate, including prepare().
+      validateReceipt(pending.candidate, false);
       requireThat(pending.operation_id === pending.candidate.operation_id, "Pending receipt does not match its operation.");
     }
     if (pending.uninstall_id != null) addonId(pending.uninstall_id);
@@ -114,6 +123,15 @@ export function macInput(domain, fields, status = null) {
   return result;
 }
 
+// Check the permissions parsed by Firefox as soon as the archive is available,
+// including installations and updates initiated outside the Epix manager.
+function controlsBrowserRouting(addon) {
+  if (!addon || addon.isSystem || addon.isBuiltin) return false;
+  try {
+    return [addon.userPermissions, addon.optionalPermissions].some(set => set?.permissions?.some(controlsRouting));
+  } catch { return true; }
+}
+
 /** One-use local factory admission. No source URL/path allowlist authorizes later objects. */
 export class InstallGuard {
   constructor({ mirror, inspectFile, sameFile, signature, onUnavailable = () => {} }) {
@@ -144,17 +162,17 @@ export class InstallGuard {
       this.ticket = null;
       try {
         const actual = this.inspectFile(install.file);
-        if (ticket.candidate.expires_at_ms <= Date.now() || actual.sha256 !== ticket.candidate.archive_sha256 || actual.bytes !== ticket.candidate.byte_length || !this.signature(install, ticket.candidate)) return this.deny(install);
+        if (controlsBrowserRouting(install.addon) || ticket.candidate.expires_at_ms <= Date.now() || actual.sha256 !== ticket.candidate.archive_sha256 || actual.bytes !== ticket.candidate.byte_length || !this.signature(install, ticket.candidate)) return this.deny(install);
         this.allowed.set(install, ticket.candidate);
         return true;
       } catch { return this.deny(install); }
     }
-    return this.managed(install) ? this.deny(install) : true;
+    return this.managed(install) || controlsBrowserRouting(install?.addon) ? this.deny(install) : true;
   }
   onDownloadStarted(install) { return this.unavailable || this.managed(install) ? this.deny(install) : true; }
-  onDownloadEnded(install) { return this.unavailable || this.managed(install) ? this.deny(install) : true; }
+  onDownloadEnded(install) { return this.unavailable || this.managed(install) || controlsBrowserRouting(install?.addon) ? this.deny(install) : true; }
   onInstallStarted(install) {
-    if (this.unavailable) return this.deny(install);
+    if (this.unavailable || controlsBrowserRouting(install?.addon)) return this.deny(install);
     if (!this.managed(install)) return true;
     const candidate = this.allowed.get(install);
     return !!candidate && this.consented.has(install) && candidate.expires_at_ms > Date.now() && install.addon?.id === candidate.addon_id && install.addon?.version === candidate.version || this.deny(install);

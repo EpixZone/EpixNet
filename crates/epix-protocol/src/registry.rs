@@ -214,6 +214,16 @@ impl ConnHandle {
         *self.entry.peer.lock().unwrap() = Some(peer);
     }
 
+    /// Inbound progress on this exact socket, independent of local writes.
+    pub fn bytes_received(&self) -> u64 {
+        self.entry.bytes_recv.load(Ordering::Relaxed)
+    }
+
+    /// Most recent round-trip measurement on this exact socket, if any.
+    pub fn last_ping_ms(&self) -> Option<u64> {
+        self.entry.ping_ms.load(Ordering::Relaxed).try_into().ok()
+    }
+
     /// Record a measured ping round-trip on this connection.
     pub fn set_ping_ms(&self, ms: i64) {
         self.entry.ping_ms.store(ms, Ordering::Relaxed);

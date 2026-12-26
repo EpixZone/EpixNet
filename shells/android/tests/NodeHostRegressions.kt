@@ -1,7 +1,13 @@
 package zone.epix.app
 
+import com.sun.net.httpserver.HttpServer
 import java.io.File
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -324,6 +330,44 @@ private fun parsedOriginValidation() {
     }
 }
 
+private fun walletStatusStaysOnLoopback() {
+    val original = ProxySelector.getDefault()
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    val base = "http://127.0.0.1:${server.address.port}"
+    val requests = AtomicInteger()
+    val redirected = AtomicInteger()
+    server.createContext("/EpixNet-Internal/Status") { exchange ->
+        exchange.use {
+            if (requests.incrementAndGet() == 1) {
+                val body = """{"serving":true}""".toByteArray()
+                it.sendResponseHeaders(200, body.size.toLong())
+                it.responseBody.write(body)
+            } else {
+                it.responseHeaders.add("Location", "$base/elsewhere")
+                it.sendResponseHeaders(302, -1)
+            }
+        }
+    }
+    server.createContext("/elsewhere") { exchange ->
+        redirected.incrementAndGet()
+        exchange.use { it.sendResponseHeaders(200, -1) }
+    }
+    server.start()
+    try {
+        ProxySelector.setDefault(object : ProxySelector() {
+            override fun select(uri: URI): List<Proxy> = error("Wallet status consulted the system proxy")
+            override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = error("Unexpected proxy")
+        })
+        check(readNodeStatus(base) == """{"serving":true}""")
+        check(runCatching { readNodeStatus(base) }.exceptionOrNull() is IOException)
+        check(runCatching { readNodeStatus("$base/path") }.exceptionOrNull() is IllegalArgumentException)
+        check(requests.get() == 2 && redirected.get() == 0)
+    } finally {
+        ProxySelector.setDefault(original)
+        server.stop(0)
+    }
+}
+
 fun main() = runBlocking {
     withTimeout(30_000) {
         incrementedEndpointIsAccepted()
@@ -337,6 +381,7 @@ fun main() = runBlocking {
         linkageErrorsAreReportedWithoutCatchingVmErrors()
         failedStartingStateCannotRetryOrReset()
         parsedOriginValidation()
+        walletStatusStaysOnLoopback()
     }
-    println("PASS: 11 Android node-host regression groups (real coroutines)")
+    println("PASS: 12 Android node-host regression groups (real coroutines)")
 }
