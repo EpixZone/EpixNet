@@ -908,7 +908,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         warningIcon.setContentHuggingPriority(.required, for: .horizontal)
         warningIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
         let warningText = UILabel()
-        warningText.text = "Many wallet features may be unreliable over Tor. Some providers block Tor, so balances may not load and transactions may fail to send."
+        warningText.text = "Some wallet services may be slower or unavailable over Tor."
         warningText.font = .preferredFont(forTextStyle: .footnote)
         warningText.adjustsFontForContentSizeCategory = true
         warningText.numberOfLines = 0

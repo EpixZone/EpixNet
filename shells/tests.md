@@ -111,9 +111,9 @@ updates without a refresh. No signing or broadcasting is necessary.
 
 Check the native Android and iOS controls and the wallet network panel on a
 narrow screen. With routing off, the wallet warning should be absent. Turn
-routing on and check that the warning appears beside the switch and explains
-that balances may not load and transactions may fail to send. Close and reopen
-the panel. The warning should follow the saved setting without opening a dialog.
+routing on and check that “Some wallet services may be slower or unavailable
+over Tor.” appears beside the switch. Close and reopen the panel. The warning
+should follow the saved setting without opening a dialog.
 Turning routing off should remove it even if the node still reports Tor ready.
 Restore the original routing setting after the check.
 

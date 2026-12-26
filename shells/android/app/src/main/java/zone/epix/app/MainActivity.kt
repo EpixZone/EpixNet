@@ -2156,7 +2156,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                 layout.addInfo(R.drawable.ic_panel_link, "Your onion address", "$onion.onion", selectable = true)
             }
             val walletWarning = layout.addWarning(
-                "Many wallet features may be unreliable over Tor. Some providers block Tor, so balances may not load and transactions may fail to send.",
+                "Some wallet services may be slower or unavailable over Tor.",
                 visible = torClearnet,
             )
             layout.addToggle(R.drawable.ic_panel_shield, "Route clearnet through Tor",

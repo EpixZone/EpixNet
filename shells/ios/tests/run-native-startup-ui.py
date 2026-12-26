@@ -153,7 +153,7 @@ SWIFT_CHECKS = r'''
                 check(false, "Tor switch and wallet warning exist")
                 return
             }
-            check(label.text?.contains("wallet features") == true, "warning explains wallet impact")
+            check(label.text == "Some wallet services may be slower or unavailable over Tor.", "warning explains wallet impact")
             check(toggle.isOn == initial && warning.isHidden != initial, "warning uses saved routing choice")
             for on in [!initial, initial] {
                 toggle.isOn = on
