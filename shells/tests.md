@@ -107,15 +107,13 @@ switch. Check that new public requests follow each selection without restarting
 the app, that onion names never go to local DNS, and that the Dashboard warning
 updates without a refresh. No signing or broadcasting is necessary.
 
-### Wallet warning at the Tor switch
+### Browser routing switch
 
-Check the native Android and iOS controls and the wallet network panel on a
-narrow screen. With routing off, the wallet warning should be absent. Turn
-routing on and check that “Some wallet services may be slower or unavailable
-over Tor.” appears beside the switch. Close and reopen the panel. The warning
-should follow the saved setting without opening a dialog.
-Turning routing off should remove it even if the node still reports Tor ready.
-Restore the original routing setting after the check.
+On Android, iOS and the wallet network panel, check that the Tor switch and
+its label fit on a narrow screen. Toggle the switch and reopen the panel.
+The switch should reflect the saved setting without showing a wallet notice.
+Tor readiness should still reflect the node's status. Restore the original
+routing setting after the check.
 
 ## Android wallet keyboard (issue #531)
 

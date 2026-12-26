@@ -865,7 +865,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         done.contentHorizontalAlignment = .trailing
 
         let scroll = UIScrollView()
-        let routing = torRoutingControls(in: scroll)
+        let routing = torRoutingControls()
         let stack = UIStackView(arrangedSubviews: [title, infoLabel, routing, badgeRow, nearby, sync, done])
         stack.axis = .vertical
         stack.spacing = 14
@@ -889,7 +889,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         window?.rootViewController?.present(vc, animated: true)
     }
 
-    private func torRoutingControls(in scroll: UIScrollView) -> UIStackView {
+    private func torRoutingControls() -> UIStackView {
         let toggleLabel = UILabel()
         toggleLabel.text = "Route clearnet through Tor"
         toggleLabel.font = .systemFont(ofSize: 14)
@@ -898,40 +898,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         toggle.accessibilityLabel = toggleLabel.text
         toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
         toggle.isOn = torClearnet
+        toggle.addAction(UIAction { [weak self, weak toggle] _ in
+            guard let toggle else { return }
+            self?.setTorClearnet(toggle.isOn)
+        }, for: .valueChanged)
+
         let toggleRow = UIStackView(arrangedSubviews: [toggleLabel, toggle])
         toggleRow.alignment = .center
         toggleRow.spacing = 8
-
-        let warningIcon = UIImageView(image: UIImage(systemName: "exclamationmark.triangle.fill"))
-        warningIcon.tintColor = .systemOrange
-        warningIcon.isAccessibilityElement = false
-        warningIcon.setContentHuggingPriority(.required, for: .horizontal)
-        warningIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let warningText = UILabel()
-        warningText.text = "Some wallet services may be slower or unavailable over Tor."
-        warningText.font = .preferredFont(forTextStyle: .footnote)
-        warningText.adjustsFontForContentSizeCategory = true
-        warningText.numberOfLines = 0
-        let walletWarning = UIStackView(arrangedSubviews: [warningIcon, warningText])
-        walletWarning.alignment = .top
-        walletWarning.spacing = 8
-        walletWarning.isHidden = !toggle.isOn
-
-        toggle.addAction(UIAction { [weak self, weak toggle, weak scroll] _ in
-            guard let self, let toggle else { return }
-            self.setTorClearnet(toggle.isOn)
-            walletWarning.isHidden = !toggle.isOn
-            guard toggle.isOn, let scroll else { return }
-            scroll.layoutIfNeeded()
-            let warningFrame = walletWarning.convert(walletWarning.bounds, to: scroll)
-            scroll.scrollRectToVisible(warningFrame, animated: !UIAccessibility.isReduceMotionEnabled)
-            UIAccessibility.post(notification: .announcement, argument: warningText.text)
-        }, for: .valueChanged)
-
-        let controls = UIStackView(arrangedSubviews: [toggleRow, walletWarning])
-        controls.axis = .vertical
-        controls.spacing = 8
-        return controls
+        return toggleRow
     }
 
     @objc private func openSyncSettings() {

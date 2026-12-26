@@ -126,44 +126,37 @@ SWIFT_CHECKS = r'''
             return
         }
         check(isLandscape == (scenario == "landscape"), "actual window orientation is \(scenario)")
-        exerciseTorWarning(host)
+        exerciseTorSwitch(host)
         exerciseLifecycle(host)
     }
 
-    func exerciseTorWarning(_ host: UIView) {
-        let scroll = UIScrollView(frame: host.bounds)
-        host.addSubview(scroll)
-        defer { scroll.removeFromSuperview() }
+    func exerciseTorSwitch(_ host: UIView) {
         for initial in [false, true] {
             shell.torClearnet = initial
-            let controls = shell.torRoutingControls(in: scroll)
+            let controls = shell.torRoutingControls()
             controls.translatesAutoresizingMaskIntoConstraints = false
-            scroll.addSubview(controls)
+            host.addSubview(controls)
+            defer { controls.removeFromSuperview() }
             NSLayoutConstraint.activate([
-                controls.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-                controls.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-                controls.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-                controls.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+                controls.topAnchor.constraint(equalTo: host.topAnchor),
+                controls.leadingAnchor.constraint(equalTo: host.leadingAnchor),
                 controls.widthAnchor.constraint(equalToConstant: 280)
             ])
-            defer { controls.removeFromSuperview() }
-            guard let toggle = descendants(controls).compactMap({ $0 as? UISwitch }).first,
-                  let warning = controls.arrangedSubviews.last,
-                  let label = descendants(warning).compactMap({ $0 as? UILabel }).first else {
-                check(false, "Tor switch and wallet warning exist")
+            host.layoutIfNeeded()
+            guard let toggle = controls.arrangedSubviews.last as? UISwitch,
+                  let label = controls.arrangedSubviews.first as? UILabel else {
+                check(false, "Tor switch and label exist")
                 return
             }
-            check(label.text == "Some wallet services may be slower or unavailable over Tor.", "warning explains wallet impact")
-            check(toggle.isOn == initial && warning.isHidden != initial, "warning uses saved routing choice")
+            check(controls.arrangedSubviews.count == 2, "routing row contains only its label and switch")
+            check(toggle.accessibilityLabel == "Route clearnet through Tor", "Tor switch has a spoken label")
+            check(toggle.isOn == initial, "Tor switch uses saved routing choice")
+            let needed = label.sizeThatFits(CGSize(width: label.bounds.width, height: .greatestFiniteMagnitude))
+            check(label.bounds.width > 0 && label.bounds.height + 1 >= needed.height, "Tor label fits a narrow panel")
             for on in [!initial, initial] {
                 toggle.isOn = on
                 toggle.sendActions(for: .valueChanged)
-                check(shell.torClearnet == on && warning.isHidden != on, "warning follows Tor switch")
-                if on {
-                    scroll.layoutIfNeeded()
-                    let needed = label.sizeThatFits(CGSize(width: label.bounds.width, height: .greatestFiniteMagnitude))
-                    check(label.bounds.width > 0 && label.bounds.height + 1 >= needed.height, "wallet warning fits a narrow panel")
-                }
+                check(shell.torClearnet == on, "routing choice follows Tor switch")
             }
         }
     }

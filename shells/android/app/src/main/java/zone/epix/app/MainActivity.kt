@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -27,7 +26,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowCompat
-import androidx.core.view.doOnNextLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -2155,17 +2153,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             if (onion != null) {
                 layout.addInfo(R.drawable.ic_panel_link, "Your onion address", "$onion.onion", selectable = true)
             }
-            val walletWarning = layout.addWarning(
-                "Some wallet services may be slower or unavailable over Tor.",
-                visible = torClearnet,
-            )
             layout.addToggle(R.drawable.ic_panel_shield, "Route clearnet through Tor",
                 "Use Tor for websites outside EpixNet", torClearnet) { on ->
-                walletWarning.visibility = if (on) View.VISIBLE else View.GONE
-                // Keep the notice and the switch together when the last row expands.
-                if (on) layout.doOnNextLayout {
-                    layout.requestRectangleOnScreen(Rect(0, walletWarning.top, layout.width, layout.height), true)
-                }
                 scope.launch {
                     if (!applyClearnetRouting(on)) {
                         panel.dismiss()
