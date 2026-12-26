@@ -48,11 +48,9 @@ mod imp {
     /// stale cache, so it isn't worth a warning.
     const MIN_CACHE_FOR_STALE_WARNING: usize = 25;
 
-    /// A running embedded emissary router. Dropping it stops the router task.
+    /// The tasks stay attached to the node runtime after SAM startup.
     pub struct EmbeddedRouter {
         sam_port: u16,
-        _router_task: tokio::task::JoinHandle<()>,
-        _stats_task: tokio::task::JoinHandle<()>,
     }
 
     impl EmbeddedRouter {
@@ -137,13 +135,17 @@ mod imp {
                     iv: bundle.ntcp2_iv,
                     key: bundle.ntcp2_key,
                     port: 0,
-                    publish_ipv4: true,
+                    publish_ipv4: false,
                     publish_ipv6: false,
                     max_connections: None,
                     ml_kem: None,
                     disable_pq: false,
                 }),
-                ssu2: Some(Ssu2Config {
+                // The pinned SSU2 peer test asserts on stale IPv4 router
+                // records in debug builds, killing the router task. Use
+                // encrypted NTCP2 alone in those builds until the upstream
+                // peer test can skip that common network condition.
+                ssu2: (!cfg!(debug_assertions)).then_some(Ssu2Config {
                     disable_pq: false,
                     intro_key: bundle.ssu2_intro_key,
                     ipv4: true,
@@ -153,7 +155,7 @@ mod imp {
                     ipv6_host: None,
                     ipv6_mtu: None,
                     port: 0,
-                    publish_ipv4: true,
+                    publish_ipv4: false,
                     publish_ipv6: false,
                     max_connections: None,
                     static_key: bundle.ssu2_static_key,
@@ -205,11 +207,22 @@ mod imp {
             let router_task = tokio::spawn(async move {
                 router.await;
             });
-            // Poll router status into the shared UI status.
-            let stats_task = tokio::spawn(poll_stats(events, status));
+            // An exited router must not leave a stale Ready destination in
+            // the UI, PEX or the dial scheduler. Stop polling it as well.
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = router_task => {}
+                    _ = poll_stats(events, status.clone()) => {}
+                }
+                let mut s = status.write().await;
+                s.phase = crate::I2pPhase::Failed("Embedded router stopped".into());
+                s.b32.clear();
+                s.destination.clear();
+                s.connected_routers = 0;
+            });
 
             tracing::info!(target: "epix::i2p", "embedded i2p router up, SAM on 127.0.0.1:{sam_port}");
-            Ok(Self { sam_port, _router_task: router_task, _stats_task: stats_task })
+            Ok(Self { sam_port })
         }
 
         pub fn sam_port(&self) -> u16 {

@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(
         private.join("config.json"),
         json!({
-            "trackers": format!("epix://{endpoint}"), "i2p": "disable",
+            "trackers": format!("epix://{endpoint}"), "i2p": "disable", "tor": "disable",
             "plugins_disabled": ["Beacon", "AnnounceShare", "AnnounceLocal"],
             "tracker": "disable",
             "fileserver_port": 0, "local_discovery": false, "xid_lc_enabled": false

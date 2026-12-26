@@ -78,6 +78,16 @@ async function run() {
     assert.ok(await field("ui_port").isVisible(), "reveal a hidden invalid input before focusing it");
     await page.locator(".undo:visible").click();
     await category("Network");
+    assert.equal(await page.locator('label[for="field-peer_limit"]').innerText(), "Default peer limit per network");
+    const peerHelp = await page.locator("#help-peer_limit").textContent();
+    assert.match(peerHelp, /each Xite up to 8 outbound peers over Tor and 8 over I2P/);
+    assert.match(peerHelp, /IP peers reached via Tor count toward the Tor limit/);
+    assert.equal(await field("peer_limit").inputValue(), "8");
+    for (const invalid of ["0", "1.5", "129"]) {
+      await field("peer_limit").fill(invalid);
+      assert.equal(await field("peer_limit").evaluate(el => el.checkValidity()), false);
+    }
+    await page.locator(".undo:visible").click();
     await field("ip_external").fill("192.0.2.1");
     await page.locator("#review").click();
     await field("ip_external").fill("");
@@ -90,7 +100,8 @@ async function run() {
     await page.evaluate(() => { document.body.className = "theme-dark"; });
     await snapshot(page, "dark");
     await page.evaluate(() => { document.body.className = "theme-light"; });
-    assert.equal(await field("tor").inputValue(), "enable");
+    assert.equal(await field("tor").inputValue(), "always");
+    assert.equal(await field("tor").locator("option:checked").textContent(), "Private only (Tor and I2P)");
     await page.keyboard.press("/");
     assert.ok(await search.evaluate(input => input === document.activeElement));
     await search.fill("port");
@@ -201,7 +212,10 @@ async function run() {
 
     await page.locator("#category").selectOption("general");
     await field("ui_port").fill("4.3e4");
+    await page.locator("#category").selectOption("network");
+    await field("peer_limit").fill("12");
     await save();
+    assert.equal(config().peer_limit, "12");
     assert.equal(config().ui_port, "43000", "submit the integer accepted by native validation");
     if (coverageDir) await reportCoverage([...scripts, ...await page.coverage.stopJSCoverage()]);
 

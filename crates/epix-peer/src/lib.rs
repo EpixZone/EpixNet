@@ -3,17 +3,50 @@
 //! A xite knows a set of peers, discovered from trackers / PEX / the DHT /
 //! Reticulum announces. Each [`Peer`] carries its address, a live connection
 //! flag, a reputation, and byte counters. [`Peers`] aggregates them into the
-//! counts the UI reports (connected / connectable / onion / local / total) and
+//! counts the UI reports (connected / connectable / onion / I2P / local / total) and
 //! hands the worker a list of addresses to pull from.
 //!
 //! "Connectable" mirrors EpixNet: a peer we learned about only because it dialed
 //! us (its listen port is unknown, encoded as `:0`) is *not* connectable; onion
 //! and Reticulum peers always are.
 
-use epix_core::PeerAddr;
+use epix_core::{PeerAddr, PeerNetwork};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
+
+/// Keep the first peer and the order within each network. A batch capped
+/// after this step can reach another network even with a deep first queue.
+pub fn interleave_networks(peers: &mut Vec<PeerAddr>) {
+    interleave(peers, PeerAddr::peer_network);
+}
+
+fn by_network<T>(items: impl IntoIterator<Item = T>, network: impl Fn(&T) -> PeerNetwork) -> Vec<Vec<T>> {
+    let mut groups: Vec<(PeerNetwork, Vec<T>)> = Vec::new();
+    for item in items {
+        let route = network(&item);
+        if let Some((_, bucket)) = groups.iter_mut().find(|(n, _)| *n == route) {
+            bucket.push(item);
+        } else {
+            groups.push((route, vec![item]));
+        }
+    }
+    groups.into_iter().map(|(_, bucket)| bucket).collect()
+}
+
+fn interleave<T>(items: &mut Vec<T>, network: impl Fn(&T) -> PeerNetwork) -> usize {
+    let Some(first) = items.first().map(&network) else { return 0 };
+    if items.iter().all(|p| network(p) == first) {
+        return 1;
+    }
+    let groups = by_network(items.drain(..), network);
+    let mut queues: Vec<_> = groups.into_iter().map(Vec::into_iter).collect();
+    let rounds = queues.iter().map(|q| q.len()).max().unwrap_or(0);
+    for _ in 0..rounds {
+        items.extend(queues.iter_mut().filter_map(Iterator::next));
+    }
+    queues.len()
+}
 
 /// Which peer networks this node can currently DIAL. Computed by the host
 /// (which knows the transport/Tor/I2P state) and passed into
@@ -22,7 +55,7 @@ use std::net::{IpAddr, SocketAddr};
 /// onion service can still dial onion peers if its Tor client is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DialableNets {
-    /// Direct TCP (the base transport) - true on every real node.
+    /// IP peers are reachable directly or through a ready Tor exit route.
     pub clearnet: bool,
     /// Tor onion dialing (the Tor client is up).
     pub onion: bool,
@@ -322,9 +355,13 @@ impl Peer {
         self.reputation -= 1;
     }
 
-    /// A Tor onion peer.
+    /// Count reverse sessions on the network that accepted them.
     pub fn is_onion(&self) -> bool {
-        matches!(self.addr, PeerAddr::Onion { .. })
+        self.addr.ip_type() == epix_core::IpType::Onion
+    }
+
+    pub fn is_i2p(&self) -> bool {
+        self.addr.ip_type() == epix_core::IpType::I2p
     }
 
     /// Can we dial it? IP peers with a real listen port, plus all onion/RNS
@@ -354,13 +391,14 @@ impl Peer {
     }
 }
 
-/// Aggregate peer counts, as the sidebar's peer graph renders them.
+/// Network counts cover all known endpoints, including disconnected ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerCounts {
     pub total: usize,
     pub connected: usize,
     pub connectable: usize,
     pub onion: usize,
+    pub i2p: usize,
     pub local: usize,
 }
 
@@ -564,7 +602,62 @@ impl Peers {
     /// path anyway: the background prober re-checks benched peers on their own
     /// cooldown and lifts the backoff the moment one answers.
     pub fn connectable_dialable(&self, limit: usize, nets: DialableNets, now: i64) -> Vec<PeerAddr> {
-        self.select_dialable(limit, nets, now, false, true)
+        Self::sample(&self.ranked_dialable(nets, now, false, true), limit, now, 1)
+    }
+
+    /// A root check can retain hosts independently on each network. Sample
+    /// each ranked list before combining them, so one busy network cannot
+    /// crowd all the others out of either the proven or the rotating slots.
+    pub fn connectable_for_updates(
+        &self,
+        limit: usize,
+        nets: DialableNets,
+        now: i64,
+        eligible: impl Fn(&PeerAddr) -> bool,
+    ) -> Vec<PeerAddr> {
+        self.connectable_for_updates_with_live(limit, nets, now, eligible, |_| false)
+    }
+
+    /// Check already open links before a fresh dial can evict them. Apply
+    /// this preference within each sample so it cannot change which peers
+    /// are checked, suppress exploration or crowd out another network.
+    pub fn connectable_for_updates_with_live(
+        &self,
+        limit: usize,
+        nets: DialableNets,
+        now: i64,
+        eligible: impl Fn(&PeerAddr) -> bool,
+        reusable: impl Fn(&PeerAddr) -> bool,
+    ) -> Vec<PeerAddr> {
+        let ranked = self.ranked_dialable(nets, now, false, true);
+        let ready = ranked.into_iter().filter(|p| {
+            nets.can_dial(&p.addr) && (p.connected || p.retry_after <= now) && eligible(&p.addr)
+        });
+        let groups = by_network(ready, |p| p.addr.peer_network());
+        let mut out = Vec::new();
+        for peers in groups {
+            let mut sample = Self::sample(&peers, limit, now, 1);
+            // Snapshot liveness once per selected peer, before reserving
+            // the newcomer slot. Preserve rankings within each tier.
+            sample.sort_by_cached_key(|peer| !reusable(peer));
+            // Give a new source a chance against a full set of old hosts.
+            // Keep room at the front for the best peer and an announcing seed.
+            if limit >= 3 && peers.len() >= limit {
+                if let Some(p) = peers.iter()
+                    .filter(|p| p.time_response == 0 && p.connection_errors == 0
+                        && !p.addr.is_session() && now.saturating_sub(p.time_found) <= 300)
+                    .max_by_key(|p| p.time_found)
+                {
+                    if !sample[..2].contains(&p.addr) {
+                        sample.retain(|peer| *peer != p.addr);
+                        sample.insert(2, p.addr.clone());
+                    }
+                }
+            }
+            out.extend(sample);
+        }
+        interleave_networks(&mut out);
+        out
     }
 
     /// [`Self::connectable_dialable`] for DATA-fetch session slots: peers
@@ -577,24 +670,31 @@ impl Peers {
     /// history keep their normal ranking and the explore rotation still
     /// samples them, so a fresh replica gets its first chance to serve.
     pub fn connectable_for_data(&self, limit: usize, nets: DialableNets, now: i64) -> Vec<PeerAddr> {
-        self.select_dialable(limit, nets, now, true, true)
+        let mut ranked = self.ranked_dialable(nets, now, true, true);
+        // A data session still has one total work budget. Spread each tier
+        // across networks without promoting unproven peers over byte sources.
+        let known = ranked.partition_point(|peer| peer.has_recent_data(now));
+        let mut unproven = ranked.split_off(known);
+        let proven_routes = interleave(&mut ranked, |p| p.addr.peer_network());
+        let other_routes = interleave(&mut unproven, |p| p.addr.peer_network());
+        ranked.extend(unproven);
+        Self::sample(&ranked, limit, now, proven_routes.max(other_routes))
     }
 
     /// Outbound addresses for control requests and the ordinary relay
     /// fanout. A reverse session can serve files and take updates, but the
     /// dialer does not install a control provider on its end of the link.
     pub fn outbound(&self, limit: usize, nets: DialableNets, now: i64) -> Vec<PeerAddr> {
-        self.select_dialable(limit, nets, now, false, false)
+        Self::sample(&self.ranked_dialable(nets, now, false, false), limit, now, 1)
     }
 
-    fn select_dialable(
+    fn ranked_dialable(
         &self,
-        limit: usize,
         nets: DialableNets,
         now: i64,
         prefer_data: bool,
         include_sessions: bool,
-    ) -> Vec<PeerAddr> {
+    ) -> Vec<&Peer> {
         let connectable: Vec<&Peer> = self.map.values()
             .filter(|p| (include_sessions || !p.addr.is_session()) && p.is_connectable())
             .collect();
@@ -642,8 +742,12 @@ impl Peers {
                 .then(durability_bucket(b, now).cmp(&durability_bucket(a, now)))
                 .then(b.time_response.cmp(&a.time_response))
         });
-        if peers.len() <= limit {
-            return peers.into_iter().map(|p| p.addr.clone()).collect();
+        peers
+    }
+
+    fn sample(peers: &[&Peer], limit: usize, now: i64, routes: usize) -> Vec<PeerAddr> {
+        if peers.len() <= limit || limit <= routes {
+            return peers.iter().take(limit).map(|p| p.addr.clone()).collect();
         }
         // Exploit + explore: half the sample follows the ranking, the rest
         // rotates through the remaining candidates (advancing with time), so
@@ -652,7 +756,7 @@ impl Peers {
         // zero reputation per pass (ConnectOk +1, FileFail -1) and so keeps
         // its slot forever, while the one peer that actually has a new
         // version - ranked last if it is overlay-only - never gets dialed.
-        let keep = (limit / 2).max(1);
+        let keep = (limit / 2).max(routes);
         let mut out: Vec<PeerAddr> = peers.iter().take(keep).map(|p| p.addr.clone()).collect();
         let rest = &peers[keep..];
         // Advance a full window per minute, so successive retry passes walk
@@ -713,6 +817,9 @@ impl Peers {
             if peer.is_onion() {
                 c.onion += 1;
             }
+            if peer.is_i2p() {
+                c.i2p += 1;
+            }
             if peer.is_local() {
                 c.local += 1;
             }
@@ -727,6 +834,81 @@ mod tests {
 
     fn ip(s: &str) -> PeerAddr {
         PeerAddr::parse(s).unwrap()
+    }
+
+    fn tor(n: usize) -> PeerAddr {
+        PeerAddr::Onion { host: format!("onion{n}"), port: 26552 }
+    }
+
+    fn i2p(n: usize) -> PeerAddr {
+        PeerAddr::I2p { dest: format!("router{n}.b32"), port: 26552 }
+    }
+
+    #[test]
+    fn mixed_batches_keep_the_first_source_and_intra_network_order() {
+        let session = PeerAddr::Session { id: [42; 32], network: epix_core::IpType::I2p };
+        let mut peers = vec![i2p(1), session.clone(), i2p(3), tor(1), tor(2)];
+        interleave_networks(&mut peers);
+        assert_eq!(peers, [i2p(1), tor(1), session, tor(2), i2p(3)]);
+    }
+
+    #[test]
+    fn updates_fill_each_network_without_widening_transfer_or_relay_limits() {
+        let now = 10_000;
+        let mut peers = Peers::new();
+        for i in 0..80 {
+            let addr = tor(i);
+            peers.add(addr.clone(), 1);
+            peers.get_mut(&addr).unwrap().reputation = 100 - i as i32;
+        }
+        for i in 0..10 {
+            peers.add(i2p(i), 1);
+        }
+        peers.get_mut(&i2p(0)).unwrap().note_connect_fail(now);
+        let nets = DialableNets::all();
+        let selected = peers.connectable_for_updates(8, nets, now, |p| *p != i2p(1));
+        assert_eq!(selected.len(), 16);
+        assert_eq!(selected[0], tor(0));
+        assert!(selected.chunks_exact(2).all(|pair| {
+            pair[0].peer_network() == PeerNetwork::Tor && pair[1].peer_network() == PeerNetwork::I2p
+        }));
+        assert!(!selected.contains(&i2p(0)) && !selected.contains(&i2p(1)));
+        assert_eq!(peers.outbound(8, nets, now).len(), 8);
+        assert_eq!(peers.connectable_for_updates(1, nets, now, |_| true).len(), 2);
+        let data = peers.connectable_for_data(8, nets, now);
+        assert_eq!(data.len(), 8);
+        assert_eq!(data[1].peer_network(), PeerNetwork::I2p);
+        assert!(!data.contains(&i2p(0)));
+        peers.get_mut(&i2p(2)).unwrap().note_data_served(now);
+        assert_eq!(peers.connectable_for_data(1, nets, now), [i2p(2)]);
+        assert!(peers.connectable_for_data(0, nets, now).is_empty());
+    }
+
+    #[test]
+    fn each_full_network_explores_a_new_contact() {
+        let now = 10_000;
+        let mut peers = Peers::new();
+        for addr in [tor, i2p] {
+            for i in 0..64 {
+                peers.add(addr(i), 1);
+                peers.get_mut(&addr(i)).unwrap().reputation = 100 - i as i32;
+            }
+            peers.add(addr(64), now);
+        }
+        let selected = peers.connectable_for_updates(10, DialableNets::all(), now, |_| true);
+        for addr in [tor, i2p] {
+            assert!(selected[..2].contains(&addr(0)));
+            assert!(selected[..6].contains(&addr(64)));
+        }
+        let mut live_first = peers.connectable_for_updates_with_live(
+            10, DialableNets::all(), now, |_| true, |p| *p == tor(3) || *p == i2p(4),
+        );
+        assert!(live_first[..2].contains(&tor(3)) && live_first[..2].contains(&i2p(4)));
+        assert_eq!(live_first[4..6], selected[4..6]);
+        assert_eq!(selected.len(), live_first.len());
+        assert!(selected.iter().all(|peer| live_first.contains(peer)));
+        live_first.retain(|p| *p != tor(3) && *p != i2p(4) && *p != tor(64) && *p != i2p(64));
+        assert_eq!(live_first[..4], selected[..4]);
     }
 
     #[test]
@@ -771,6 +953,30 @@ mod tests {
 
         let onion = Peer::new(ip("expyuzz4wqqyqhjn.onion:15441"), 0);
         assert!(onion.is_onion() && onion.is_connectable() && !onion.is_local());
+    }
+
+    #[test]
+    fn network_counts_include_saved_endpoints_and_reverse_sessions() {
+        use epix_core::IpType;
+
+        let mut peers = Peers::new();
+        let i2p = ip("example.b32.i2p:26552");
+        let incoming = PeerAddr::Session { id: [1; 32], network: IpType::I2p };
+        peers.add_many([
+            i2p.clone(),
+            i2p,
+            incoming.clone(),
+            ip("expyuzz4wqqyqhjn.onion:26552"),
+            PeerAddr::Session { id: [2; 32], network: IpType::Onion },
+            ip("192.168.1.1:26552"),
+        ], 100);
+        peers.set_connected(&incoming, true, 200);
+        let counts = peers.counts();
+        assert_eq!(counts.total, 5);
+        assert_eq!(counts.connected, 1);
+        assert_eq!(counts.i2p, 2);
+        assert_eq!(counts.onion, 2);
+        assert_eq!(counts.local, 1);
     }
 
     #[test]

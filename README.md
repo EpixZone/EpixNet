@@ -9,7 +9,7 @@ EpixNet supports **Tor** and **I2P** in builds that include those features. Rout
 ## What you get
 
 - **Peer-hosted websites.** Sites (EpixNet calls them *xites*) use signed content and peer replication. A copy must remain available locally or from a reachable peer to load it. A valid signature does not establish that content is safe or lawful.
-- **Routing choices.** Supported builds include embedded Tor and I2P. The default Tor `enable` mode supports onion peers while allowing other peer connections to go directly. Browser traffic has separate routing controls. Check your platform's settings before relying on a route.
+- **Routing choices.** Desktop and mobile nodes default to **Private only (Tor and I2P)**. Either network can start finding peers, syncing Xites and fetching signed Xite addresses while the other starts or recovers. IP destinations and chain lookups require a Tor exit. Direct IP connections to peers, LAN discovery and mesh stay off. The embedded I2P router starts by default. Review saved choices in **Config > Tor & I2P**. Offline mode stops both routers. Browser and wallet traffic have separate controls.
 - **You help hold it up.** Your node shares the xites you have visited and helps other people find each other, like a tiny piece of the network living on your machine.
 - **A dashboard.** See the xites you keep, live network activity, and a world map of the people you are connected to.
 - **Network applications.** Discover a chat board, mail, and a newsfeed. Identity or wallet requirements depend on the application and the action you take.
@@ -220,6 +220,25 @@ Open **Config** and choose a category, or press `/` to search across all
 settings by name or config key. Edits stay with you as you move between
 categories. Use **Review changes** to see them together before saving.
 
+Each Xite applies the same outbound peer limit separately to each network.
+The default allows up to 8 peers over Tor and 8 over I2P per Xite.
+Onion addresses and IP addresses reached via Tor share the Tor limit.
+
+Set **Network > Default peer limit per network** to a number from 1 to 128.
+To override it for one Xite, open **Xite properties > Overview**, enter a
+value under **Maximum outbound peers per network** and choose **Save limit**.
+Clear the field and save to use the default again.
+
+Xites share up to 128 distinct outbound peer addresses across all networks.
+When the node needs room, it prefers to keep a working host for each Xite
+before keeping extra copies. A Xite at its per-network limit can try a
+different idle host on that network once per minute. Active transfers can
+finish. Incoming requests and peer discovery have separate limits.
+
+Peers that support [conditional root checks](docs/edx-hybrid.md#conditional-root-checks)
+can confirm an unchanged `content.json` without downloading it again. The
+node still checks other sources for updates and listens for live posts.
+
 Under **Storage**, **Optional files for new xites** controls what to download
 by default. If a publisher blocks preloading, **Preload or use on demand**
 fetches files as you open them and **Preload or skip** leaves them off.
@@ -239,7 +258,7 @@ Set these before you start EpixNet to change how it runs:
 | `EPIX_HEADLESS=1` | Serve the network but never open a browser (for servers). | off |
 | `EPIX_BROWSER=epix` or `system` | Choose the standalone node's browser when automatic opening is enabled. The `--browser` flag takes precedence. | saved choice, otherwise `epix` |
 | `EPIX_UI_ADDR` | The address the dashboard listens on. | `127.0.0.1:42222` |
-| `EPIX_TOR` | Node Tor mode: `enable`, `disable`, or `always`. `always` requires Tor for node peer traffic; browser and wallet routing have separate controls. | `enable` |
+| `EPIX_TOR` | Overrides the saved node setting. `always` requires a private route. `enable` and `disable` allow direct IP connections. | `always` |
 | `EPIX_DATA_DIR` | Where EpixNet keeps its data (xites, keys, settings). The `--data-dir` option does the same and wins. | see below |
 
 If dashboard port `42222` is already taken, EpixNet tries each next port in order until one is available. The selected dashboard port is saved in `ui_port` inside your data folder. For simultaneous standalone nodes, use `EPIX_HEADLESS=1` or `--browser system` and a separate `EPIX_DATA_DIR` per instance. The managed EpixNet Browser retains its single active profile policy.

@@ -677,7 +677,14 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             }
 
             override fun onFirstContentfulPaint(session: GeckoSession) {
-                if (ownsSession(session) && tab.hasNonBlankLocation) tab.restoring = false
+                if (!ownsSession(session) || !tab.hasNonBlankLocation) return
+                tab.restoring = false
+                // The wrapper can paint its live progress while the inner Xite
+                // is still downloading. Keep the startup session and retry
+                // budget until onPageStop confirms a successful load.
+                if (session === startupSession && startupPageStarted && !startupPresentation.failed) {
+                    hideSplash()
+                }
             }
 
             override fun onCrash(session: GeckoSession) {

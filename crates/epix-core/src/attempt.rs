@@ -8,6 +8,8 @@ pub enum DeferredAttempt {
     NegativeDialCache,
     FailedDialFollower,
     TorNotReady,
+    PrivateRouteNotReady,
+    XitePeerLimit,
 }
 
 impl fmt::Display for DeferredAttempt {
@@ -16,6 +18,8 @@ impl fmt::Display for DeferredAttempt {
             Self::NegativeDialCache => "recent dial failure (negative cache)",
             Self::FailedDialFollower => "dial in flight failed",
             Self::TorNotReady => "Tor transport is not ready",
+            Self::PrivateRouteNotReady => "Private route is not ready for this peer",
+            Self::XitePeerLimit => "Xite peer limit reached",
         })
     }
 }
@@ -60,6 +64,7 @@ mod tests {
             DeferredAttempt::NegativeDialCache,
             DeferredAttempt::FailedDialFollower,
             DeferredAttempt::TorNotReady,
+            DeferredAttempt::PrivateRouteNotReady,
         ] {
             let deferred: AttemptError<u8> = AttemptError::Deferred(reason);
             let mapped: AttemptError<String> = deferred.map_failure(|_| panic!("not a failure"));
@@ -76,6 +81,7 @@ mod tests {
             ),
             (DeferredAttempt::FailedDialFollower, "dial in flight failed"),
             (DeferredAttempt::TorNotReady, "Tor transport is not ready"),
+            (DeferredAttempt::PrivateRouteNotReady, "Private route is not ready for this peer"),
         ] {
             let deferred: AttemptError<String> = AttemptError::Deferred(reason);
             let failed = AttemptError::Failed(text.to_string());

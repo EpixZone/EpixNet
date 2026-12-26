@@ -138,6 +138,9 @@ pub struct UiServer {
     bound_listener: Option<std::net::TcpListener>,
 }
 
+#[derive(Clone, Copy)]
+struct BrowserProxy;
+
 impl UiServer {
     pub fn new(state: Arc<AppState>) -> Self {
         Self::with_registry(state, CommandRegistry::with_defaults())
@@ -188,6 +191,12 @@ impl UiServer {
     /// Native launcher handle. Registration happens before any browser starts.
     pub fn addon_broker(&self) -> addon_broker::AddonBroker {
         self.ctx.addon_broker.clone()
+    }
+
+    /// Only the desktop profile's proxy listener gets this marker. A normal
+    /// browser visiting the node's UI port can send the same Host and Origin.
+    pub fn browser_router(&self) -> Router {
+        self.router().layer(axum::Extension(BrowserProxy))
     }
 
     pub fn router(&self) -> Router {
@@ -4073,6 +4082,7 @@ fn valid_page_id(page: &str) -> bool {
 async fn ws_upgrade(
     State(ctx): State<Ctx>,
     Query(q): Query<WsQuery>,
+    proxy: Option<axum::Extension<BrowserProxy>>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -4127,7 +4137,8 @@ async fn ws_upgrade(
         None => (None, false),
     };
     let page = q.page.filter(|page| valid_page_id(page));
-    ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper, page))
+    let browser_proxy = proxy.is_some() && is_proxy_host(strip_port(host));
+    ws.on_upgrade(move |socket| handle_ws(socket, ctx, xite, wrapper, page, browser_proxy))
 }
 
 /// One item pumped from the shared event broadcast to a connection's queue.
@@ -4145,13 +4156,15 @@ async fn handle_ws(
     xite: Option<String>,
     wrapper: bool,
     page: Option<String>,
+    browser_proxy: bool,
 ) {
     use futures_util::{SinkExt, StreamExt};
-    let session = if wrapper {
+    let mut session = if wrapper {
         WsSession::new_wrapper(ctx.state.clone(), xite)
     } else {
         WsSession::new(ctx.state.clone(), xite)
     };
+    session.browser_proxy = browser_proxy;
     let session = std::sync::Arc::new(session);
     // Don't read the broadcast directly in the select loop below: while
     // `sink.send` waits on a slow socket (a backgrounded tab that stops
@@ -4300,6 +4313,13 @@ async fn handle_ws(
                         };
                         let payload = if merged {
                             merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
+                        } else if ev.channel.as_deref() == Some("serverChanged") && session.direct_desktop() {
+                            // Apply the same connection scope as a serverInfo request.
+                            let Ok(mut event) = serde_json::from_str::<Value>(&ev.payload) else { continue };
+                            if event["cmd"] == "setServerInfo" {
+                                session.scope_browser_info(&mut event["params"]);
+                            }
+                            event.to_string()
                         } else {
                             ev.payload
                         };

@@ -226,6 +226,7 @@ final class EpixNode {
     }
     func start(config: NodeConfig) throws {
         precondition(DispatchQueue.current == "userInitiated")
+        precondition(config.torMode.isEmpty, "the node must resolve saved routing and its private default")
         boots += 1
         onStart?()
         if failStart { lifecycle = .failed; throw BootFailure() }

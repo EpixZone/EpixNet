@@ -27,14 +27,13 @@ fn signed_content(priv_hex: &str, address: &str, modified: f64, files: Value) ->
 
 /// Stand up an EDX seeder serving `content.json` (+ the files it declares) for
 /// `address`, from `src` storage. Returns its listening address.
-async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> std::net::SocketAddr {
+async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> (std::net::SocketAddr, tempfile::TempDir) {
     let state = AppState::new("source");
     let store_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(store_dir.path()).unwrap());
     state.set_edx_store(store.clone()).await.unwrap();
     state.add_xite(address, XiteEntry { storage: src, content: None }).await;
     assert!(state.load_content_from_disk(address).await, "load registers files into the EDX store");
-    std::mem::forget(store_dir);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -48,7 +47,86 @@ async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> std::net::SocketAd
         None,
     ));
     tokio::spawn(server.serve(listener));
-    addr
+    (addr, store_dir)
+}
+
+/// Only transport routing is simulated. Each endpoint has a separate
+/// loopback server, authenticated identity and signed Xite manifest.
+#[tokio::test]
+async fn a_full_tor_pool_can_still_verify_eight_i2p_hosts() {
+    use epix_transport::{PeerStream, Transport};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct TestRouter(HashMap<PeerAddr, std::net::SocketAddr>);
+
+    #[async_trait::async_trait]
+    impl Transport for TestRouter {
+        fn scheme(&self) -> &'static str { "loopback" }
+        async fn dial(&self, peer: &PeerAddr) -> epix_core::Result<PeerStream> {
+            TcpTransport.dial(&PeerAddr::Ip(self.0[peer])).await
+        }
+    }
+
+    async fn expect_hosts(client: &AppState, address: &str, tor: usize, i2p: usize) {
+        // The production monitor publishes asynchronously after verifying
+        // the served roots against the local signed manifest.
+        let mut events = client.subscribe_events();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let hosts = &client.sidebar_details(address).await["connected_by_network"];
+                if hosts["onion"] == tor && hosts["i2p"] == i2p {
+                    assert_eq!(client.xite_info(address).await["connected_peers"], tor + i2p);
+                    return;
+                }
+                events.recv().await.unwrap();
+            }
+        }).await.unwrap_or_else(|_| panic!("expected {tor} onion hosts and {i2p} I2P hosts"));
+    }
+
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let manifest = signed_content(&key, &address, 100.0, json!({}));
+    let dir = tempfile::tempdir().unwrap();
+    let storage = XiteStorage::new(dir.path().join("data").join(&address));
+    storage.write("content.json", &manifest).unwrap();
+    let client = AppState::with_data_dir("reader", dir.path());
+    client.add_xite(&address, XiteEntry {
+        storage: storage.clone(),
+        content: None,
+    }).await;
+    epix_runtime::edx::enable_serving(&client, dir.path(), epix_crypt::new_seed(), None)
+        .await.unwrap();
+    assert!(client.load_content_from_disk(&address).await);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let monitor = tokio::spawn(client.clone().monitor_live_peers(stop.clone()));
+
+    let mut stores = Vec::new();
+    let mut tor = TestRouter::default();
+    let mut i2p = TestRouter::default();
+    for id in 0..8 {
+        let (addr, store) = spawn_edx_seeder(&address, storage.clone()).await;
+        stores.push(store);
+        tor.0.insert(PeerAddr::Onion { host: format!("test{id}"), port: 26552 }, addr);
+        let (addr, store) = spawn_edx_seeder(&address, storage.clone()).await;
+        stores.push(store);
+        i2p.0.insert(PeerAddr::I2p { dest: format!("test{id}.b32"), port: 0 }, addr);
+    }
+    client.add_peers(&address, tor.0.keys().chain(i2p.0.keys()).cloned()).await;
+    client.set_transport(Arc::new(tor)).await;
+    client.set_tor_status(true, "OK").await;
+    assert!(!client.resync_xite(&address).await.unwrap());
+    expect_hosts(&client, &address, 8, 0).await;
+
+    client.set_i2p_transport(Arc::new(i2p)).await;
+    client.set_i2p_status(json!({"phase": "Ready"})).await;
+    assert!(!client.resync_xite(&address).await.unwrap());
+    expect_hosts(&client, &address, 8, 8).await;
+
+    client.config_set("peer_limit", json!("2")).await;
+    expect_hosts(&client, &address, 2, 2).await;
+    stop.notify_one();
+    monitor.await.unwrap();
 }
 
 #[tokio::test]
@@ -72,7 +150,7 @@ async fn runtime_resyncs_a_published_update() {
         } }),
     );
     src.write("content.json", &new_content).unwrap();
-    let peer_addr = spawn_edx_seeder(&address, src).await;
+    let (peer_addr, _seeder_store) = spawn_edx_seeder(&address, src).await;
     std::mem::forget(src_dir);
 
     // --- Client: older content.json (modified 100), file not present. A real
@@ -100,6 +178,8 @@ async fn runtime_resyncs_a_published_update() {
             // An ephemeral fileserver port so the runtime stands up the EDX
             // stack (store + fetcher); resync then fetches over it.
             fileserver_port: Some(0),
+            #[cfg(feature = "tor")]
+            tor_mode: epix_runtime::TorMode::Disable,
             offline: false,
             ..Default::default()
         },
@@ -210,6 +290,13 @@ async fn new_peer_resyncs_after_startup_without_waiting_for_the_periodic_tick() 
     prompt_resync("new-peer").await;
 }
 
+/// A reader, eight authenticated old replicas and one independent source.
+/// Only the outsider has the signed update. No manual sync or periodic tick.
+#[tokio::test]
+async fn eight_live_hosts_do_not_lock_out_a_new_source() {
+    prompt_resync("full").await;
+}
+
 #[tokio::test]
 async fn foreground_resyncs_a_completed_xite_on_the_same_network() {
     prompt_resync("foreground").await;
@@ -258,7 +345,17 @@ async fn prompt_resync(trigger: &str) {
         content: Some(serde_json::from_slice(&old_bytes).unwrap()),
     }).await;
     destination.set_transport(Arc::new(TcpTransport)).await;
-    if trigger != "new-peer" {
+    let mut incumbents = Vec::new();
+    if trigger == "full" {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = XiteStorage::new(dir.path());
+            storage.write("content.json", &old_bytes).unwrap();
+            let (addr, store) = spawn_edx_seeder(&address, storage).await;
+            incumbents.push((PeerAddr::Ip(addr), dir, store));
+        }
+        destination.add_peers(&address, incumbents.iter().map(|s| s.0.clone())).await;
+    } else if trigger != "new-peer" {
         destination.add_peers(&address, [peer.clone()]).await;
     }
     let mut events = destination.subscribe_events();
@@ -297,6 +394,19 @@ async fn prompt_resync(trigger: &str) {
         }).await;
         source.edx_register_xite(&address).await.unwrap();
         destination.network_changed().await;
+    } else if trigger == "full" {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let info = destination.xite_info(&address).await;
+                if info["connected_peers"] == 8 && info["sync_status"] == "checked" {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("all eight old replicas must first verify and fill the budget");
+        assert_eq!(destination_storage.read("content.json").unwrap(), old_bytes);
+        // Same delivery path as an independent tracker or DHT reply.
+        destination.add_peers(&address, [peer]).await;
     } else if trigger == "new-peer" {
         // Startup has no peers and must leave the signed local copy alone.
         sleep(Duration::from_millis(200)).await;
@@ -305,6 +415,10 @@ async fn prompt_resync(trigger: &str) {
     }
     let updated = timeout(Duration::from_secs(10), async {
         loop {
+            if trigger == "full" {
+                let info = destination.xite_info(&address).await;
+                assert!(info["connected_peers"].as_u64().unwrap() <= 8);
+            }
             if destination.xite_info(&address).await["content_updated"] == json!(200.0)
                 && destination_storage.read("post.txt").ok().as_deref() == Some(post.as_slice())
             {

@@ -33,8 +33,6 @@ serde_json = "1"
 use std::io::{self, Read};
 #[path = "sidebar_details.rs"] mod details;
 #[path = "sidebar_i18n.rs"] mod i18n;
-#[derive(Clone, Copy, Default)]
-struct PeerCounts { total: u64, connected: u64, connectable: u64, onion: u64, local: u64 }
 mod epix_ui { pub const DEFAULT_SIZE_LIMIT_MB: i64 = ${sizeLimit[1]}; }
 ${sidebar.slice(start, end)}
 
@@ -42,12 +40,9 @@ fn main() {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
     let fixture: Value = serde_json::from_str(&input).unwrap();
-    let count = |key: &str| fixture["counts"][key].as_u64().unwrap_or(0);
-    let counts = PeerCounts { total: count("total"), connected: count("connected"),
-        connectable: count("connectable"), onion: count("onion"), local: count("local") };
     let includes: Vec<String> = fixture["includes"].as_array().unwrap().iter()
         .map(|value| value.as_str().unwrap().to_string()).collect();
-    print!("{}", render_sidebar(fixture["address"].as_str().unwrap(), &fixture["info"], counts,
+    print!("{}", render_sidebar(fixture["address"].as_str().unwrap(), &fixture["info"],
         fixture["received"].as_u64().unwrap_or(0), fixture["sent"].as_u64().unwrap_or(0),
         &includes, fixture["peer_map_open"].as_bool().unwrap_or(true)));
 }

@@ -152,6 +152,28 @@ impl AppState {
         Ok(())
     }
 
+    /// None removes the override so future default changes apply again.
+    pub async fn set_peer_limit_checked(
+        &self,
+        address: &str,
+        limit: Option<usize>,
+    ) -> Result<(), String> {
+        use crate::config_schema::{MAX_PEER_LIMIT, PEER_LIMIT_ERROR};
+        if limit.is_some_and(|n| !(1..=MAX_PEER_LIMIT).contains(&n)) {
+            return Err(PEER_LIMIT_ERROR.into());
+        }
+        self.change_sidebar_settings(address, |settings| settings.peer_limit = limit)
+            .await?;
+        let (canonical, effective) = self.xite_peer_limit(address).await;
+        if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+            fetcher.set_xite_peer_limit(&canonical, effective);
+        }
+        for key in self.alias_keys(&canonical, address).await {
+            self.push_xite_info(&key).await;
+        }
+        Ok(())
+    }
+
     pub async fn set_serving_checked(&self, address: &str, serving: bool) -> Result<(), String> {
         self.change_sidebar_settings(address, |settings| settings.serving = serving)
             .await?;
@@ -159,8 +181,16 @@ impl AppState {
         self.optional_requests.changed.send_replace(());
         if serving {
             self.wake_selected_for(address);
+            self.request_xite_update(address).await;
         } else {
+            if let Some(x) = self.xites.write().await.get_mut(address) {
+                x.sync = Default::default();
+            }
             self.optional_one_shots.lock().unwrap().remove(address);
+            let (canonical, _) = self.xite_peer_limit(address).await;
+            if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+                fetcher.set_xite_peer_limit(&canonical, 0);
+            }
         }
         self.push_xite_info(address).await;
         Ok(())

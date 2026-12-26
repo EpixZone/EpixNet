@@ -49,6 +49,8 @@ async fn isolated_mesh_endpoint() {
         address
     };
     let config = RuntimeConfig {
+        #[cfg(feature = "tor")]
+        tor_mode: epix_runtime::TorMode::Disable,
         mesh_enabled: true,
         mesh_peers: if role == "seed" && std::env::var_os("EPIX_MESH_DIRECT").is_some() { vec![] } else { vec![bridge.clone()] },
         mesh_listen: if role == "seed" && std::env::var_os("EPIX_MESH_DIRECT").is_some() { Some(bridge) } else { None },

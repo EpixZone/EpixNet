@@ -1129,8 +1129,8 @@ if (window.getComputedStyle(document.body).transform) {
           text += " Tor is reconnecting. EpixNet will keep looking for an available route.";
         }
         return text;
-      } else if (reason === "tor_unavailable") {
-        return "Tor isn't available and Always-Tor mode never uses the regular internet.";
+      } else if (reason === "private_unavailable" || reason === "tor_unavailable") {
+        return "Waiting for a private route. Direct peer connections are disabled.";
       } else if (reason === "offline" || reason === "offline_policy") {
         return "EpixNet is in offline mode.";
       } else if (reason === "files_unavailable") {
@@ -1168,6 +1168,11 @@ if (window.getComputedStyle(document.body).transform) {
       $(".loading-retry-status").attr("data-state", status.state);
       $(".loading-auto-label").text("Automatic retries are on");
       $(".loading-auto-help").text("EpixNet keeps trying until this xite is ready or you remove it.");
+      // The last worker snapshot can disappear at commit. Only the node's
+      // verified completion lets us finish a previously measured file count.
+      if (status.state === "complete" && this.files_total > 0 && this.files_done < this.files_total) {
+        this.setTransfer(this.files_total, this.files_total, 0);
+      }
       if (status.state !== "downloading") {
         $(".transfer-peers").text(status.state === "complete" ? "Ready to open" : "Downloaded files are kept");
       }
@@ -1177,7 +1182,8 @@ if (window.getComputedStyle(document.body).transform) {
       // The final file can arrive before the node finishes registering
       // the xite. Keep real failures and scheduled retries visible.
       var filesReceived = this.files_total > 0 && this.files_done === this.files_total;
-      var routeWait = status.reason === "tor_bootstrapping";
+      var privateWait = status.reason === "private_bootstrapping";
+      var routeWait = privateWait || status.reason === "tor_bootstrapping";
       if (filesReceived && (status.state === "downloading" ||
           (status.state === "waiting" && !status.next_retry_at && (!status.reason || routeWait)))) {
         this.clearWatchdog();
@@ -1187,11 +1193,16 @@ if (window.getComputedStyle(document.body).transform) {
         $(".loading-auto-label").text("Preparing the page");
         $(".loading-auto-help").text("The page will open automatically.");
         this.renderStage("Finishing the download", "EpixNet is preparing the downloaded files.", "", false, "");
+      } else if (status.state === "waiting" && privateWait) {
+        this.tor_waiting = true;
+        this.clearWatchdog();
+        this.setPreStage("Connecting privately", "This xite will use the first available private route.");
       } else if (status.state === "waiting" && routeWait) {
         this.setTorWait("Bootstrapping");
       } else if (status.state === "waiting") {
         this.clearWatchdog();
         this.pre_stage = null;
+        this.tor_waiting = false;
         this.renderStage("Waiting for a peer", this.failureText(status.reason) ||
           "This xite is taking a little longer to reach. Files already downloaded are kept.", "", false, "");
         this.renderRetryCountdown();
@@ -1229,9 +1240,9 @@ if (window.getComputedStyle(document.body).transform) {
           $(".loading-retry-note").text(attempt > 1
             ? "Searching again automatically. Your progress is kept."
             : "No action needed. EpixNet will keep looking.");
-          var peers = status.peers || 0;
-          this.setStage(peers > 0 ? Math.max(1, this.stage_index || 0) : (this.stage_index || 0), peers > 0
-            ? "Found " + peers + (peers === 1 ? " peer. Requesting xite information." : " peers. Requesting xite information.")
+          var foundPeers = status.peers > 0;
+          this.setStage(foundPeers ? Math.max(1, this.stage_index || 0) : (this.stage_index || 0), foundPeers
+            ? "Requesting xite information from peers."
             : "Looking for people sharing this xite. Rare xites may take longer.");
         }
         this.startWatchdog();
@@ -1774,6 +1785,26 @@ if (window.getComputedStyle(document.body).transform) {
       this.verifyEvent = bind(this.verifyEvent, this);
       this.log("Created!");
       this.loading = new Loading(this);
+      this.sync_panel = document.getElementById("sync-status");
+      this.sync_badge = document.querySelector(".fixbutton-signal");
+      if (this.sync_badge) {
+        document.addEventListener("visibilitychange", () => this.pollConnectionStatus());
+      }
+      if (this.sync_panel) {
+        if (window.ResizeObserver) {
+          new ResizeObserver(function (entries) {
+            var height = entries[0].target.offsetHeight;
+            if (height > 0) document.body.style.setProperty("--sync-height", height + "px");
+          }).observe(this.sync_panel);
+        }
+        this.sync_panel.querySelector("button").addEventListener("click", (function (_this) {
+          return function () {
+            _this.sync_dismissed = true;
+            _this.sync_panel.hidden = true;
+            _this.renderSyncStatus();
+          };
+        })(this));
+      }
       this.notifications = new Notifications($(".notifications"));
       this.infopanel = new Infopanel($(".infopanel"));
       this.hybridSigning = new HybridSigning(this);
@@ -1905,6 +1936,24 @@ if (window.getComputedStyle(document.body).transform) {
         return this.displayConfirm(message.params[0], message.params[1], answer, void 0, function () {
           return answer(false);
         });
+      } else if (cmd === "setTorProgress") {
+        if (this.server_info && this.server_info.tor_status === "Bootstrapping") {
+          this.server_info.tor_bootstrap_percent = message.params;
+          this.renderSyncStatus();
+        }
+        return;
+      } else if (cmd === "setSyncStep") {
+        if (this.sync_info && message.params.address === (this.address || window.address) &&
+            this.sync_info.address === message.params.address) {
+          this.sync_info.sync_step = message.params.step;
+          // The node enters checking after authenticating this Xite's peer.
+          if (message.params.step === "checking" || message.params.step === "receiving") {
+            this.connection_probe = null;
+            this.peer_connected = true;
+          }
+          this.renderSyncStatus();
+        }
+        return;
       } else if (cmd === "setSiteInfo") {
         this.sendInner(message);
         if (message.params.address === (this.address || window.address)) {
@@ -4008,6 +4057,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onOpenWebsocket = function (e) {
+      this.pending_socket_close = null;
       if (this.ws_lost_timer) {
         clearTimeout(this.ws_lost_timer);
         this.ws_lost_timer = null;
@@ -4051,9 +4101,11 @@ if (window.getComputedStyle(document.body).transform) {
       // Nav-icon / tab notification badge: fetch the current unread total now
       // and keep it fresh on a light timer (the count is cheap on the node).
       this.pollNotificationCount();
+      if (this.sync_badge) this.pollConnectionStatus();
       if (!this.notif_poll_timer) {
         this.notif_poll_timer = setInterval(((function (_this) {
           return function () {
+            if (_this.sync_badge) _this.pollConnectionStatus();
             return _this.pollNotificationCount();
           };
         })(this)), 5000);
@@ -4067,11 +4119,160 @@ if (window.getComputedStyle(document.body).transform) {
       })(this)), 2000);
     };
 
+    // Recheck the node's authenticated connections after a foreground wake
+    // or a missed serverChanged event, independently of this Xite's hosts.
+    Wrapper.prototype.pollConnectionStatus = function () {
+      if (document.hidden || window.resolving_host || !this.ws || !this.ws.connected ||
+          !this.ws.ws || this.ws.ws.readyState !== 1) return;
+      var probe = this.connection_probe = {};
+      this.ws.cmd("connectionStatus", [], (result) => {
+        if (this.connection_probe !== probe || !result || typeof result.connected !== "boolean") return;
+        this.peer_connected = result.connected;
+        this.renderSyncStatus();
+      });
+    };
+
+    Wrapper.prototype.renderSyncStatus = function () {
+      // Per-file events contain only a partial snapshot.
+      var snapshot = this.xite_info;
+      if (snapshot && typeof snapshot.initial_sync === "boolean" && snapshot !== this.sync_info) {
+        this.sync_info = snapshot;
+        if (snapshot.address === (this.address || window.address) && !this.sync_complete &&
+            !(this.server_info && Number.isInteger(this.server_info.connected_peers)) &&
+            (snapshot.sync_step === "checking" || snapshot.sync_step === "receiving")) {
+          this.connection_probe = null;
+          this.peer_connected = true;
+        }
+      }
+      var panel = this.sync_panel, info = this.sync_info, server = this.server_info;
+      var badge = this.sync_badge;
+      if (!panel || !server) return;
+      var tor = server.tor_status, percent = server.tor_bootstrap_percent;
+      var network = server.network_status || {}, i2p = network.i2p || {};
+      var i2pReady = i2p.enabled && i2p.phase === "Ready";
+      var i2pStarting = i2p.enabled && /^Starting/.test(i2p.phase);
+      var torReady = tor === "Always" || tor === "OK";
+      var booting = !i2pReady && tor === "Bootstrapping";
+      var measured = booting && Number.isInteger(percent) && percent > 0 && percent < 100;
+      var waitingI2p = !torReady && i2pStarting;
+      var needsRoute = !i2pReady && (booting || waitingI2p || tor === "Failed" || tor === "Recovering");
+      var offline = server.offline || (this.ws && !this.ws.connected && !this.pending_socket_close);
+      // Tor can be optional. A different route may still have live peers.
+      if (offline || (needsRoute && !Number.isInteger(server.connected_peers))) {
+        this.connection_probe = null;
+        this.peer_connected = false;
+      }
+      // Only finish a dialog that was already showing progress. Remember a
+      // warm connection even if serverInfo arrives before the Xite snapshot.
+      var connected = this.peer_connected;
+      if (connected && panel.hidden) this.sync_complete = true;
+      if (this.loading.screen_visible) {
+        // A first visit already has a full-screen download indicator.
+        panel.hidden = true;
+        if (badge) badge.hidden = true;
+        var meter = document.querySelector(".loading-tor");
+        if (meter) {
+          meter.hidden = !booting || !this.loading.tor_waiting;
+          if (!meter.hidden) {
+            meter.querySelector("span").textContent = measured ? percent + "%" : "";
+            var bar = meter.querySelector("progress");
+            if (measured) bar.value = percent;
+            else bar.removeAttribute("value");
+          }
+        }
+        return;
+      }
+      if (!info || info.address !== (this.address || window.address) || window.resolving_host ||
+          !info.settings || !info.settings.serving || info.update_phase === "deleting") {
+        panel.hidden = true;
+        if (badge) badge.hidden = true;
+        return;
+      }
+      var step = info.sync_step;
+      var withRoute = needsRoute || tor === "Always" || i2pReady;
+      if (badge) {
+        var trying = booting || waitingI2p || tor === "Recovering" || step === "connecting" || step === "verifying" ||
+          (info.initial_sync && info.sync_status === "waiting" && !this.sync_complete);
+        var failed = tor === "Failed" && !i2pReady && !waitingI2p;
+        var state = connected ? "connected" : !offline && !failed && trying ? "connecting" : "offline";
+        badge.hidden = !!connected;
+        if (badge.dataset.state !== state) {
+          badge.dataset.state = state;
+          var label = state === "connecting" ? "Connecting to the network" : "No peers connected";
+          if (!connected) badge.setAttribute("aria-label", label);
+          badge.parentElement.title = connected ? "" : label;
+        }
+      }
+      // Once connected, or manually collapsed, keep subsequent background
+      // checks and reconnects in the signal alone. Never wait for files.
+      if (this.sync_complete || this.sync_dismissed || (!info.initial_sync && panel.hidden)) {
+        if (!connected || this.sync_dismissed) panel.hidden = true;
+        return;
+      }
+      var title, detail, index, count;
+      if (connected) {
+        step = "complete";
+        title = "Connected";
+        detail = "Peer verified.";
+        count = "100%";
+        index = 3;
+        this.sync_complete = true;
+        setTimeout(function () { panel.hidden = true; }, 1000);
+      } else if (offline) {
+        step = "offline";
+        title = "Offline mode";
+        detail = "Showing saved content.";
+        index = 0;
+      } else if (needsRoute) {
+        step = booting ? "tor" : waitingI2p ? "private" : "retry";
+        title = waitingI2p ? "Connecting privately" : booting ? "Connecting to Tor" : "Reconnecting to Tor";
+        detail = "Showing saved content until a peer responds.";
+        if (measured) count = "Tor " + percent + "%";
+        index = 0;
+      } else if (!step && info.sync_status === "failed") {
+        step = "retry";
+        title = "Waiting to retry";
+        detail = "No peer responded. Showing saved content.";
+        index = 1;
+      } else if (step === "verifying") {
+        title = "Verifying a peer";
+        detail = "Checking the peer’s identity.";
+        index = 2;
+      } else if (step === "connecting" || (withRoute && info.sync_status === "waiting")) {
+        step = "connecting";
+        title = "Connecting to peers";
+        detail = i2pReady && !torReady ? "I2P is ready. Waiting for a peer." :
+          tor === "Always" ? "Tor is ready. Waiting for a peer." : "Showing saved content while peers respond.";
+        index = 1;
+      } else {
+        panel.hidden = true;
+        return;
+      }
+      var first = withRoute || index === 0 ? 0 : 1;
+      var heading = panel.querySelector("strong");
+      if (heading.textContent !== title) heading.textContent = title;
+      panel.querySelector(".sync-detail").textContent = detail;
+      panel.querySelector(".sync-count").textContent = count ||
+        (step === "retry" || step === "offline" ? "" : "Step " + (index + 1 - first) + " of " + (3 - first));
+      panel.querySelectorAll("i").forEach(function (bar, i) {
+        bar.hidden = i < first;
+        bar.className = i < index ? "done" : i === index ? "active" : "";
+      });
+      panel.dataset.step = step;
+      panel.hidden = false;
+    };
+
     Wrapper.prototype.setServerInfo = function (server_info) {
       if (!server_info || typeof server_info !== "object" || Array.isArray(server_info) || server_info.error) {
         return;
       }
       this.server_info = server_info;
+      // A busy dashboard and a Xite with no hosts share the same node.
+      if (Number.isInteger(server_info.connected_peers) && server_info.connected_peers >= 0) {
+        this.connection_probe = null;
+        this.peer_connected = server_info.connected_peers > 0;
+      }
+      if (this.sync_panel) this.renderSyncStatus();
       return this.updateTheme();
     };
 
@@ -4100,6 +4301,9 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      var pending = this.pending_socket_close = {};
+      this.connection_probe = null;
+      if (this.sync_panel) this.sync_panel.hidden = true;
       this.wrapperWsInited = false;
       this.clearIframeReload();
       this.iframe_recovery_pending = false;
@@ -4111,9 +4315,15 @@ if (window.getComputedStyle(document.body).transform) {
           // has no timeout), and it makes the following open report a recovery
           // from an outage the user never saw. Reconnected means nothing to
           // report.
-          if (_this.ws.connected) {
+          if (_this.ws.connected || _this.pending_socket_close !== pending) {
             return;
           }
+          _this.pending_socket_close = null;
+          _this.peer_connected = false;
+          // A departing page closes its local socket while the node stays
+          // connected. Show loss only if this page outlives the socket grace
+          // period. Explicit peer losses still render on the first update.
+          if (_this.sync_badge) _this.renderSyncStatus();
           _this.sendInner({
             "cmd": "wrapperClosedWebsocket"
           });
@@ -4715,6 +4925,18 @@ if (window.getComputedStyle(document.body).transform) {
           content: $.extend({}, this.xite_info.content, xite_info.content)
         });
       }
+      // Discovery only advances the search. Only actual file senders get a
+      // count. A legacy snapshot includes this node in its saved peer list.
+      var peersAdded = xite_info.event && xite_info.event[0] === "peers_added";
+      if (peersAdded || (this.loading.screen_visible && !this.xite_info)) {
+        var candidates = xite_info.clone_status && xite_info.clone_status.peers;
+        var foundPeers = typeof candidates === "number" ? candidates > 0 : xite_info.peers > (peersAdded ? 0 : 1);
+        this.loading.printLine(foundPeers ? "Peers found" : "Searching for peers...");
+        if (peersAdded) {
+          this.loading.noteProgress();
+          if (foundPeers) this.loading.setStage(1, "Requesting xite information from peers.");
+        }
+      }
       if (xite_info.event != null) {
         if (xite_info.event[0] === "file_added" && xite_info.bad_files) {
           // Only the required core downloads before the page loads. The
@@ -4787,12 +5009,6 @@ if (window.getComputedStyle(document.body).transform) {
             this.loading.setStage(this.loading.stage_index || 0, detail || "Waiting for the remaining files.", reason === "content_unverified");
             this.loading.clearWatchdog();
           }
-        } else if (xite_info.event[0] === "peers_added") {
-          this.loading.noteProgress();
-          var discovered = xite_info.clone_status && typeof xite_info.clone_status.peers === "number"
-            ? xite_info.clone_status.peers : xite_info.peers;
-          this.loading.printLine("Peers found: " + discovered);
-          if (discovered > 0) this.loading.setStage(1, "Requesting xite information from peers.");
         } else if (xite_info.event[0] === "waiting_tor") {
           this.loading.setTorWait(xite_info.tor_status || xite_info.event[1]);
         } else if (xite_info.event[0] === "tor_skipped") {
@@ -4803,8 +5019,17 @@ if (window.getComputedStyle(document.body).transform) {
       // Reconnects and newly opened tabs receive snapshots rather than the
       // earlier file_done stream. Restore their actual saved progress too.
       if (this.loading.screen_visible && xite_info.started_task_num > 0) {
-        this.loading.setTransfer(xite_info.started_task_num - Math.max(xite_info.tasks || 0, xite_info.bad_files || 0),
-          xite_info.started_task_num, xite_info.peers_serving || 0);
+        var total = xite_info.started_task_num;
+        var done = total - Math.max(xite_info.tasks || 0, xite_info.bad_files || 0);
+        // The startup updater can fetch this manifest while the clone waits
+        // for it. The retained clone counters then stay at zero until commit.
+        // Only use a matching file batch. A checking pass counts peers.
+        var batch = xite_info.progress;
+        if (xite_info.update_phase === "updating" && batch && batch.total === total &&
+            Number.isInteger(batch.done) && batch.done >= 0 && batch.done <= total) {
+          done = Math.max(done, batch.done);
+        }
+        this.loading.setTransfer(done, total, xite_info.peers_serving || 0);
       }
       if (xite_info.clone_status) {
         this.loading.showCloneStatus(xite_info.clone_status);
@@ -4813,14 +5038,6 @@ if (window.getComputedStyle(document.body).transform) {
             this.iframe_recovery_pending = true;
             this.reloadIframe();
           }
-        }
-      }
-      if (this.loading.screen_visible && !this.xite_info) {
-        if (xite_info.peers > 1) {
-          this.loading.printLine("Peers found: " + xite_info.peers);
-        } else {
-          // Show "Searching for peers..." when no peers found yet (before any failures)
-          this.loading.printLine("Searching for peers...");
         }
       }
       if (!this.xite_info && !this.loading.screen_visible && $("#inner-iframe").attr("src").replace("?wrapper=False", "").replace(/\?wrapper_nonce=[A-Za-z0-9]+/, "").indexOf("?") === -1) {
@@ -4857,6 +5074,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       if (xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
       this.xite_info = xite_info;
+      if (this.sync_panel) this.renderSyncStatus();
       if (this.hybridSigning) this.hybridSigning.refresh();
       // Progress can arrive before the first siteInfo response. Permission
       // requests and identity storage must wait for actual settings.

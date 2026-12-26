@@ -30,6 +30,23 @@ pub trait PeerLink: Send + Sync {
 /// client and the transports); without it the pool simply stays empty.
 #[async_trait]
 pub trait LinkOpener: Send + Sync {
+    /// A scheduling hint only. Inspect the authenticated control lane
+    /// without dialing, borrowing it or extending its idle lifetime.
+    fn control_link_reusable(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
+    /// A cached failure is not a new network attempt.
+    fn control_dial_deferred(&self, _peer: &PeerAddr) -> bool {
+        false
+    }
+
+    /// A bounded early probe requires a recent control dial failure.
+    async fn retry_missed_link(&self, _peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
+        Err("No failed dial to retry".into())
+    }
+
+
     async fn open_link(&self, peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String>;
 }
 
@@ -99,6 +116,14 @@ impl ConnectionPool {
     /// dialed concurrently, so one slow/unreachable peer does not hold up the
     /// rest, and the pool lock is not held while dialing.
     pub async fn ensure(&self, opener: Arc<dyn LinkOpener>, peers: &[PeerAddr]) {
+        self.ensure_with(opener, peers, |_| std::future::ready(())).await;
+    }
+
+    /// Report each established link as it arrives. An unrelated slow dial
+    /// must not delay an update waiting on the first working peer.
+    pub(crate) async fn ensure_with<F: std::future::Future<Output = ()>>(
+        &self, opener: Arc<dyn LinkOpener>, peers: &[PeerAddr], ready: impl Fn(PeerAddr) -> F,
+    ) {
         let (have, room) = {
             let conns = self.conns.lock().await;
             (conns.keys().cloned().collect::<Vec<_>>(), self.max.saturating_sub(conns.len()))
@@ -128,9 +153,11 @@ impl ConnectionPool {
             }
             let version = link.version().to_string();
             conns.insert(
-                addr,
+                addr.clone(),
                 PeerConn { link, last_ping_ms: Arc::new(AtomicI64::new(-1)), version },
             );
+            drop(conns);
+            ready(addr).await;
         }
     }
 

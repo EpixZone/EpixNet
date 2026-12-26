@@ -115,6 +115,8 @@ async fn propagation_poll_triggers_resync_of_a_hinted_xite() {
             chart_interval: Duration::from_secs(3600),
             connection_interval: Duration::from_secs(3600),
             fileserver_port: Some(0),
+            #[cfg(feature = "tor")]
+            tor_mode: epix_runtime::TorMode::Disable,
             offline: false,
             ..Default::default()
         },

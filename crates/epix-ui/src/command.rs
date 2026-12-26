@@ -80,6 +80,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "chartGetPeerLocations",
     "configList",
     "configSet",
+    "connectionStatus",
     "consoleLogRead",
     "consoleLogStream",
     "consoleLogStreamRemove",
@@ -129,6 +130,7 @@ const ADMIN_COMMANDS: &[&str] = &[
     "siteSetDownloadoptional",
     "siteSetLimit",
     "siteSetOwned",
+    "siteSetPeerLimit",
     "siteSetSettingsValue",
     "siteUnfavourite",
     "siteblockAdd",
@@ -268,6 +270,7 @@ const GATEWAY_READ_COMMANDS: &[&str] = &[
     "channelJoinAllsite",
     "chartDbQuery",
     "chartGetPeerLocations",
+    "connectionStatus",
     "feedQuery",
     "feedSearch",
     "notificationCount",
@@ -307,6 +310,8 @@ pub struct WsSession {
     /// only the wrapper page receives. Only on such a socket do elevated ids
     /// (>= [`WRAPPER_ID_BASE`]) carry the chrome's authority.
     pub wrapper: bool,
+    /// Which listener accepted the socket. This carries no command authority.
+    pub(crate) browser_proxy: bool,
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
@@ -351,10 +356,22 @@ impl WsSession {
             allsite_channels: std::sync::Mutex::new(std::collections::HashSet::new()),
             trusted,
             wrapper,
+            browser_proxy: false,
             signer_prompt: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
             admin: false,
+        }
+    }
+
+    pub(crate) fn direct_desktop(&self) -> bool {
+        !self.browser_proxy && self.state.desktop_browser()
+    }
+
+    pub(crate) fn scope_browser_info(&self, info: &mut Value) {
+        if self.direct_desktop() {
+            info["epix_browser"] = json!(false);
+            info["browser_tor_clearnet"] = json!(false);
         }
     }
 
@@ -847,6 +864,7 @@ impl CommandRegistry {
             // echoed back to the connection that sent it, and every other
             // connection still hears of it.
             rebound.id = session.id;
+            rebound.browser_proxy = session.browser_proxy;
             let inner_id = if wrapper_authority { req_id.max(WRAPPER_ID_BASE) } else { req_id };
             return Box::pin(self.dispatch(&rebound, &inner_cmd, &inner_params, inner_id)).await;
         }
@@ -1019,6 +1037,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(ChartDbQuery),
         Arc::new(NotificationQuery),
         Arc::new(NotificationCount),
+        Arc::new(ConnectionStatus),
         Arc::new(MobileNotificationCommand::Status),
         Arc::new(MobileNotificationCommand::Set),
         Arc::new(NotificationSubscribe),
@@ -1367,6 +1386,19 @@ impl WsCommand for NotificationCount {
     }
 }
 
+/// Network connectivity is shared across Xites. No peer identifiers leave the node.
+struct ConnectionStatus;
+#[async_trait]
+impl WsCommand for ConnectionStatus {
+    fn name(&self) -> &'static str {
+        "connectionStatus"
+    }
+    async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
+        let connected = s.state.live_peer_counts().await.total > 0;
+        Ok(json!({ "connected": connected }))
+    }
+}
+
 /// `pluginList` - loaded plugins with their enabled state.
 struct PluginList;
 #[async_trait]
@@ -1509,6 +1541,11 @@ impl WsCommand for ConfigSet {
         let key = key.ok_or("configSet: key required")?;
         // Keep form and WebSocket values in the same canonical string representation.
         let value = match key {
+            "peer_limit" if !value.is_null() => {
+                let limit = crate::config_schema::peer_limit(&value)
+                    .ok_or(crate::config_schema::PEER_LIMIT_ERROR)?;
+                Value::from(limit.to_string())
+            }
             "mobile_sync_interval_minutes" if !value.is_null() => {
                 let minutes = crate::config_schema::mobile_sync_minutes(&value)
                     .ok_or(crate::config_schema::SYNC_INTERVAL_ERROR)?;
@@ -1549,7 +1586,9 @@ impl WsCommand for ServerInfo {
         "serverInfo"
     }
     async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
-        Ok(s.state.server_info().await)
+        let mut info = s.state.server_info().await;
+        s.scope_browser_info(&mut info);
+        Ok(info)
     }
 }
 
@@ -2596,72 +2635,27 @@ impl WsCommand for XiteUpdate {
             value.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
                 .map(str::to_string).ok_or("update_request_id must be a nonempty string of at most 128 bytes")
         }).transpose()?;
-        // Run in the background (like EpixNet's updateThread) so this returns
-        // immediately. Progress shows inline on the dashboard's xite row via
-        // setSiteInfo events (`updating` -> spinner, `updated` -> done), not a
-        // popup notification.
+        if s.state.queue_manual_update(&address, update_request_id.as_deref()).await? {
+            // Compatibility acknowledgement. Only the correlated event
+            // reports the outcome of the pass.
+            return Ok(Value::from("Updated"));
+        }
+        // Standalone UI hosts without the runtime still service the command.
         let state = s.state.clone();
+        let generation = state.xite_membership_generation(&address).await.ok_or("Unknown xite")?;
         tokio::spawn(async move {
-            // Phase first, then the event carrying it: the row opens on the
-            // quiet "Checking..." pill and only escalates to "Updating..." if a
-            // peer actually has something newer.
             state.begin_xite_update(&address);
             state.push_xite_info_event(&address, crate::state::UPDATE_PHASE_CHECKING).await;
-            // Own task so a panic mid-sync still reaches the outcome push
-            // below - without it the row's "Updating..." pill never clears.
             let joined = tokio::spawn({
                 let state = state.clone();
                 let address = address.clone();
-                async move {
-                    // Report the real outcome. `is_ok()` alone was true even
-                    // when the pass reached no peer at all, so the row showed
-                    // a successful update for a resync that fetched nothing -
-                    // the "I clicked Update and it says it worked but the xite
-                    // is still stale" complaint. resync_xite now errors when
-                    // nobody answered, which surfaces here as a failed update.
-                    let applied = match state.resync_xite(&address).await {
-                        Ok(applied) => Some(applied),
-                        Err(e) => {
-                            state
-                                .log("INFO", format!("Update of {address} failed: {e}"))
-                                .await;
-                            None
-                        }
-                    };
-                    // Root files alone miss a user_contents xite's actual data
-                    // (topics and posts live in per-user files) - sync those
-                    // too, like the periodic resync cycle does. Bytes pulled
-                    // here count as an update: the user clicked Update and new
-                    // posts arrived, even if the root content.json was current.
-                    let user_bytes = state.sync_user_content(&address).await;
-                    // Posts/comments/upvotes are CRDT merge records that bypass
-                    // hash sync. The syncs above only fetch merge files for dirs
-                    // whose content.json changed in the pass; when we already
-                    // hold the author's current content.json (the common case -
-                    // it arrived on the live push, which is why the timestamp
-                    // shows at once), nothing is "changed" and a new upvote stays
-                    // invisible until the 5-min sweep. Pull them unconditionally
-                    // so a user who clicks Update sees them now.
-                    state.resync_merge_files_for(&address).await;
-                    match applied {
-                        Some(true) => crate::state::UpdateOutcome::Applied,
-                        Some(false) if user_bytes > 0 => crate::state::UpdateOutcome::Applied,
-                        Some(false) => crate::state::UpdateOutcome::NoChange,
-                        None => crate::state::UpdateOutcome::Failed,
-                    }
-                }
-            })
-            .await;
+                async move { state.run_update_pass(&address, generation, false).await }
+            }).await;
             state.end_xite_update(&address);
-            // A panicked task lost its outcome; report the failure rather than
-            // leaving the pill up forever.
-            state
-                .push_update_result_for_request(
-                    &address,
-                    joined.unwrap_or(crate::state::UpdateOutcome::Failed),
-                    update_request_id.as_deref(),
-                )
-                .await;
+            if state.xite_update_is_current(&address, generation).await {
+                let outcome = joined.ok().flatten().unwrap_or(crate::state::UpdateOutcome::Failed);
+                state.complete_pass(&address, generation, outcome, Some(Arc::new(update_request_id))).await;
+            }
         });
         Ok(Value::from("Updated"))
     }
@@ -5750,6 +5744,22 @@ mod tests {
     use epix_xite::XiteStorage;
 
     #[tokio::test]
+    async fn connection_status_is_a_wrapper_read_and_ignores_client_values() {
+        let state = AppState::new("test");
+        let commands = CommandRegistry::with_defaults();
+        let page = WsSession::new(state.clone(), Some("unregistered.epix".into()));
+        let name = "connectionStatus";
+        let params = json!({ "address": crate::state::DASHBOARD_XITE_ADDRESS, "connected": true });
+        assert!(commands.dispatch(&page, name, &params, WRAPPER_ID_BASE).await.is_err());
+        assert!(GATEWAY_READ_COMMANDS.contains(&name));
+        let wrapper = WsSession::new_wrapper(state, page.xite.clone());
+        assert_eq!(
+            commands.dispatch(&wrapper, name, &params, WRAPPER_ID_BASE).await.unwrap(),
+            json!({ "connected": false })
+        );
+    }
+
+    #[tokio::test]
     async fn wrapper_nonce_command_issues_fresh_one_time_tokens() {
         let state = AppState::new("test");
         // Only the wrapper chrome (a wrapper socket with an elevated id) may
@@ -6215,6 +6225,22 @@ mod tests {
         state.config_set("ui_restrict", json!("true")).await;
         let info = ServerInfo.handle(&session, &Value::Null).await.unwrap();
         assert_eq!(info["ui_restrict"], true);
+    }
+
+    #[tokio::test]
+    async fn config_set_validates_peer_limits_and_can_restore_the_default() {
+        let state = AppState::new("test");
+        let session = WsSession::new(state.clone(), Some("1site".into()));
+        for value in [json!(0), json!(-1), json!(1.5), json!("129"), json!(""), json!(false)] {
+            assert!(ConfigSet.handle(&session, &json!(["peer_limit", value])).await.is_err());
+            assert_eq!(state.config_get("peer_limit").await, None);
+        }
+        for (input, stored) in [(json!(1), "1"), (json!(" 128 "), "128")] {
+            ConfigSet.handle(&session, &json!(["peer_limit", input])).await.unwrap();
+            assert_eq!(state.config_get("peer_limit").await, Some(json!(stored)));
+        }
+        ConfigSet.handle(&session, &json!(["peer_limit", null])).await.unwrap();
+        assert_eq!(state.config_get("peer_limit").await, None);
     }
 
     #[tokio::test]

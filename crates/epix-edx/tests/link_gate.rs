@@ -31,8 +31,8 @@ fn test_data(n: usize) -> Vec<u8> {
 struct FixtureProvider;
 #[async_trait::async_trait]
 impl SignedProvider for FixtureProvider {
-    async fn get_signed(&self, _x: &str, _p: &str) -> Option<Vec<u8>> {
-        None
+    async fn get_signed(&self, xite: &str, path: &str) -> Option<Vec<u8>> {
+        (xite == "idle" && path == "content.json").then(|| b"root".to_vec())
     }
     async fn list_signed(&self, _x: &str, _s: u64) -> Vec<(String, u64, u64)> {
         Vec::new()
@@ -429,5 +429,125 @@ async fn cancelled_redial_releases_the_stream_even_if_hello_flush_is_blocked() {
             .unwrap()
             .is_err());
         peer.abort();
+    }
+}
+
+/// Count both directions of the encrypted stream, including Noise and framing.
+async fn measured_hello(
+    client: &ServeCtx,
+    server_caps: u32,
+    seed: u8,
+    mode: link::DialMode<'_>,
+) -> (epix_edx::server::HelloHint, Vec<u8>, u64, u64) {
+    use tokio::io::{copy_bidirectional, duplex};
+    use tokio::time::{timeout, Duration};
+    let mut server = ServeCtx::new(
+        client.store.clone(),
+        Arc::new(FixtureProvider),
+        SERVER_KEY.into(),
+    )
+    .with_binding_seed([seed; 32]);
+    server.caps = server_caps;
+    let (local, mut outbound) = duplex(16384);
+    let (mut inbound, remote) = duplex(16384);
+    let count = tokio::spawn(async move {
+        copy_bidirectional(&mut outbound, &mut inbound)
+            .await
+            .unwrap()
+    });
+    let accept = tokio::spawn(async move {
+        let (conn, incoming) = link::accept_overlay(Box::pin(remote)).await.unwrap();
+        let caller = serve(conn.clone(), incoming, Arc::new(server), None).await;
+        conn.shutdown();
+        caller.unwrap()
+    });
+    timeout(Duration::from_secs(5), async {
+        let (conn, _incoming, peer, hint) =
+            link::dial_authenticated(Box::pin(local), client, vec![], mode)
+                .await
+                .unwrap();
+        assert_eq!(
+            peer.address,
+            epix_crypt::privatekey_to_address(SERVER_KEY).unwrap()
+        );
+        conn.shutdown();
+        let caller = accept.await.unwrap();
+        assert_eq!(
+            caller.address,
+            epix_crypt::privatekey_to_address(CLIENT_KEY).unwrap()
+        );
+        let (sent, received) = count.await.unwrap();
+        (hint, peer.node_pk, sent, received)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn compact_reconnect_saves_bytes_and_refreshes_a_rotated_key_on_both_routes() {
+    use link::DialMode::{First, Returning, ReturningOnion};
+    let (store, _dir) = temp_store();
+    let mut client = ServeCtx::new(store, Arc::new(FixtureProvider), CLIENT_KEY.into());
+    // Keep every capability set at the same encoded width.
+    let legacy = caps::BINARY_HELLO;
+    let compact = legacy | caps::COMPACT_HELLO;
+    client.caps = legacy;
+    let (_, old_key, old_tx, old_rx) = measured_hello(&client, compact, 7, First).await;
+    client.caps = compact;
+    let (old_hint, _, tx, rx) = measured_hello(&client, legacy, 7, First).await;
+    assert_eq!((tx, rx), (old_tx, old_rx));
+    let (_, _, tx, rx) = measured_hello(&client, legacy, 7, Returning(&old_hint)).await;
+    assert_eq!((old_tx - tx, old_rx - rx), (1778, 1778));
+
+    let (first, key, tx, rx) = measured_hello(&client, compact, 7, First).await;
+    assert_eq!(key, old_key);
+    assert_eq!((old_tx - tx, old_rx - rx), (0, 1778));
+    let (second, same, tx, rx) = measured_hello(&client, compact, 7, Returning(&first)).await;
+    assert_eq!(key, same);
+    assert_eq!((old_tx - tx, old_rx - rx), (1778 - 32, 1778 + 1952));
+    let (third, new_key, tx, rx) =
+        measured_hello(&client, compact, 8, ReturningOnion(&second)).await;
+    assert_ne!(new_key, key);
+    assert_eq!((old_tx - tx, old_rx - rx), (1778 - 32, 1778));
+    let (_, same, tx, rx) = measured_hello(&client, compact, 8, ReturningOnion(&third)).await;
+    assert_eq!(new_key, same);
+    assert_eq!((old_tx - tx, old_rx - rx), (1778 - 32, 1778 + 1952));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_exact_root_match_survives_the_next_five_minute_tick() {
+    use epix_edx::server::{IDLE_TIMEOUT, MATCHED_ROOT_IDLE};
+    use tokio::time::{advance, timeout, Duration};
+    let (store, _dir) = temp_store();
+    let mut client = ServeCtx::new(store.clone(), Arc::new(FixtureProvider), CLIENT_KEY.into());
+    client.caps |= caps::CONDITIONAL_ROOT;
+    for local_root in [b"old!", b"root"] {
+        let mut server = ServeCtx::new(store.clone(), Arc::new(FixtureProvider), SERVER_KEY.into());
+        server.caps |= caps::CONDITIONAL_ROOT;
+        let (local, remote) = tokio::io::duplex(16384);
+        let task = tokio::spawn(async move {
+            let (conn, incoming) = link::accept_overlay(Box::pin(remote)).await.unwrap();
+            serve(conn, incoming, Arc::new(server), None).await
+        });
+        let (conn, _incoming, _, _) =
+            link::dial_authenticated(Box::pin(local), &client, vec![], link::DialMode::First)
+                .await
+                .unwrap();
+        let change = fetch::check_root_bounded(&conn, "idle", local_root, 256)
+            .await
+            .unwrap();
+        let matched = local_root == b"root";
+        assert_eq!(change.is_none(), matched);
+        advance(IDLE_TIMEOUT + Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(task.is_finished(), !matched);
+        if matched {
+            advance(MATCHED_ROOT_IDLE - IDLE_TIMEOUT).await;
+        }
+        assert!(timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some());
     }
 }

@@ -48,7 +48,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-default = ["tor", "i2p-embedded", "mesh", "inbound-seeding", "local-discovery", "evx"]
+default = ["tor", "i2p-autostart", "mesh", "inbound-seeding", "local-discovery", "evx"]
 tor = ["epix-runtime/tor"]
 # Desktop workers or the mobile interpreter, selected by the target.
 # The native messaging host builds without this feature.
@@ -86,7 +86,7 @@ i2p-embedded = ["i2p", "epix-runtime/i2p-embedded"]
 # desktop and mobile turn this on - the router is a leaf (no transit, no
 # floodfill), so its footprint is Tor-client-like. A build can drop this
 # feature to compile the router in but leave it opt-in.
-i2p-autostart = ["i2p-embedded"]
+i2p-autostart = ["i2p-embedded", "epix-ui/i2p-autostart"]
 
 [dev-dependencies]
 base64 = "0.23"

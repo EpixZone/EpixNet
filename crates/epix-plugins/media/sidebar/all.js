@@ -1779,7 +1779,7 @@ window.initScrollable = function (chrome) {
         tabs[next].focus();
       }).on("click.properties", "#sidebar-peer-map-toggle", function() {
         sidebar.setPeerMapOpen(!sidebar.peer_map_open, true);
-      }).on("input.properties", "#peer-endpoint, #input-xitelimit, #input-autodownload_bigfile_size_limit, #input-contents, #settings-title, #settings-description, #settings-xid-name", function() {
+      }).on("input.properties", "#peer-endpoint, #input-peer-limit, #input-xitelimit, #input-autodownload_bigfile_size_limit, #input-contents, #settings-title, #settings-description, #settings-xid-name", function() {
         sidebar.property_drafts[this.id] = this.value;
         if (this.id === "peer-endpoint") { sidebar.peer_feedback = ""; sidebar.tag.find("#peer-add-status").text(""); }
         if (this.id === "input-contents") sidebar.updateContentSelection();
@@ -2269,6 +2269,19 @@ window.initScrollable = function (chrome) {
       });
       this.tag.find("#button-settings").off("click touchend").on("click", function() { return sidebar.saveSettings(); });
       bind("#link-directory", "serverShowdirectory", function() { return ["xite", sidebar.wrapper.xite_info.address]; }, {refresh: false, error: "Could not open directory"});
+      this.tag.find("#form-peer-limit").off("submit").on("submit", function(event) {
+        event.preventDefault();
+        var input = sidebar.tag.find("#input-peer-limit")[0];
+        var value = input.value;
+        var params = {peer_limit: value === "" ? null : input.valueAsNumber};
+        return sidebar.runAction("#button-peer-limit", "siteSetPeerLimit", params, {
+          success: value === "" ? "Using the default peer limit" : "Peer limit saved",
+          error: "Could not save peer limit",
+          done: function() {
+            if (sidebar.property_drafts["input-peer-limit"] === value) delete sidebar.property_drafts["input-peer-limit"];
+          }
+        });
+      });
       this.tag.find("#form-addpeer").off("submit").on("submit", (function(_this) {
         return function(e) {
           e.preventDefault();

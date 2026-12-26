@@ -19,6 +19,4 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # WebHID/WebUSB, so the wallet bridges APDUs to this host, which talks to the
 # device directly (the Ledger HID framing is in src/ledger.rs).
 hidapi = "2"
-
-[dev-dependencies]
 tempfile = "3"

@@ -31,7 +31,8 @@ internal object EmbeddedNodeHost {
                     dataDir = request.dataDir,
                     target = request.target.substringBefore('/'),
                     uiAddr = "127.0.0.1:${request.uiPort}",
-                    torMode = "enable",
+                    // Let the node use the saved mode or its private default.
+                    torMode = "",
                     version = request.version,
                 ),
             )

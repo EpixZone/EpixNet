@@ -18,6 +18,11 @@ impl RoutingTable {
     /// Learn a contact. Existing contacts move to most-recently-seen; full
     /// buckets keep the incumbents (a real node would ping the LRU first).
     pub fn insert(&mut self, contact: Contact) {
+        // Keeping a placeholder here would also block learning the caller's
+        // real address when its listener comes up under the same node ID.
+        if !contact.has_route() {
+            return;
+        }
         let idx = match self.local.bucket_index(&contact.id) {
             Some(i) => i,
             None => return, // ourselves

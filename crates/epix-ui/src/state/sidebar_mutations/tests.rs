@@ -475,3 +475,53 @@ async fn sidebar_database_reload_preserves_a_connection_replaced_while_it_waits(
         "replacement"
     );
 }
+
+#[tokio::test]
+async fn peer_limit_inherits_until_explicitly_overridden_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = fixture(dir.path()).await;
+    assert_eq!(state.xite_peer_limit(ADDRESS).await.1, 8);
+    assert_eq!(state.xite_info(ADDRESS).await["default_peer_limit"], 8);
+    assert!(state.xite_info(ADDRESS).await["settings"]["peer_limit"].is_null());
+
+    state.config_set("peer_limit", json!("4")).await;
+    assert_eq!(state.xite_peer_limit(ADDRESS).await.1, 4);
+    assert_eq!(state.xite_peer_limit("not-added-yet").await.1, 4);
+    state.set_peer_limit_checked(ADDRESS, Some(12)).await.unwrap();
+    state.config_set("peer_limit", json!(3)).await;
+    assert_eq!(state.xite_peer_limit(ADDRESS).await.1, 12);
+    let restarted = fixture(dir.path()).await;
+    assert_eq!(restarted.xite_info(ADDRESS).await["settings"]["peer_limit"], 12);
+    assert_eq!(restarted.xite_peer_limit(ADDRESS).await.1, 12);
+    for n in [0, 129, usize::MAX] {
+        assert!(restarted.set_peer_limit_checked(ADDRESS, Some(n)).await.is_err());
+    }
+    assert_eq!(restarted.xite_peer_limit(ADDRESS).await.1, 12);
+    restarted.set_peer_limit_checked(ADDRESS, None).await.unwrap();
+    let restored = fixture(dir.path()).await;
+    assert_eq!(restored.xite_peer_limit(ADDRESS).await.1, 3);
+    assert!(restored.xite_info(ADDRESS).await["settings"]["peer_limit"].is_null());
+    restored.config_set("peer_limit", Value::Null).await;
+    assert_eq!(restored.xite_peer_limit(ADDRESS).await.1, 8);
+}
+
+#[tokio::test]
+async fn peer_limit_changes_are_shared_by_aliases_and_rolled_back_on_write_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = fixture(dir.path()).await;
+    let alias = "dashboard.epix";
+    state.add_xite(alias, XiteEntry {
+        storage: XiteStorage::new(dir.path().join("data").join(ADDRESS)),
+        content: Some(json!({"address": ADDRESS, "files": {}})),
+    }).await;
+    state.set_peer_limit_checked(alias, Some(1)).await.unwrap();
+    for key in [ADDRESS, alias] {
+        assert_eq!(state.xite_peer_limit(key).await, (ADDRESS.to_owned(), 1));
+        assert_eq!(state.xite_info(key).await["settings"]["peer_limit"], 1);
+    }
+    let path = dir.path().join("private/xites.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(state.set_peer_limit_checked(ADDRESS, Some(128)).await.is_err());
+    assert_eq!(state.xite_peer_limit(alias).await.1, 1);
+}

@@ -38,8 +38,7 @@ impl IpType {
 
 /// Whether ALL peer traffic rides an overlay (Tor-always mode): Ip peers are
 /// then dialed through exit circuits and need overlay-sized timeouts, not
-/// clearnet ones. Set once at node boot when the Tor mode resolves; false is
-/// the clearnet default.
+/// clearnet ones. The node sets this at boot before restoring any Xites.
 static ROUTE_ALL_VIA_OVERLAY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -78,6 +77,20 @@ pub fn self_addr_fits_link(own: &PeerAddr, peer: &PeerAddr) -> bool {
     }
 }
 
+/// The transport whose outbound Xite slots a peer uses. PEX continues
+/// to distinguish address types even when they share the same transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerNetwork {
+    Tor,
+    I2p,
+    Direct,
+    Rns,
+}
+
+impl PeerNetwork {
+    pub const ALL: [Self; 4] = [Self::Tor, Self::I2p, Self::Direct, Self::Rns];
+}
+
 /// A peer endpoint. The `Rns` variant is what makes mesh a first-class
 /// transport: trackers/PEX can carry Reticulum destination hashes alongside
 /// IP and onion endpoints.
@@ -100,6 +113,22 @@ pub enum PeerAddr {
 }
 
 impl PeerAddr {
+    /// IP dials through Tor exits share the onion allowance. An accepted
+    /// session keeps the network it arrived on when used in reverse.
+    pub fn peer_network(&self) -> PeerNetwork {
+        self.network_for_routing(route_all_via_overlay())
+    }
+
+    fn network_for_routing(&self, private: bool) -> PeerNetwork {
+        match self.ip_type() {
+            IpType::Onion => PeerNetwork::Tor,
+            IpType::I2p => PeerNetwork::I2p,
+            IpType::Rns => PeerNetwork::Rns,
+            IpType::Ipv4 | IpType::Ipv6 if private && !self.is_session() => PeerNetwork::Tor,
+            IpType::Ipv4 | IpType::Ipv6 => PeerNetwork::Direct,
+        }
+    }
+
     pub fn scheme(&self) -> &'static str {
         match self {
             PeerAddr::Ip(_) => "tcp",
@@ -398,6 +427,26 @@ mod tests {
             let p = PeerAddr::parse(s).unwrap_or_else(|_| panic!("parse {s}"));
             assert_eq!(p.scheme(), scheme);
             assert_eq!(PeerAddr::parse(&p.to_string()).unwrap(), p, "roundtrip {s}");
+        }
+    }
+
+    #[test]
+    fn xite_network_follows_the_route_and_preserves_session_provenance() {
+        for addr in ["192.0.2.1:26552", "[2001:db8::1]:26552"] {
+            let peer = PeerAddr::parse(addr).unwrap();
+            assert_eq!(peer.network_for_routing(true), PeerNetwork::Tor);
+            assert_eq!(peer.network_for_routing(false), PeerNetwork::Direct);
+        }
+        for (network, expected) in [
+            (IpType::Onion, PeerNetwork::Tor),
+            (IpType::I2p, PeerNetwork::I2p),
+            (IpType::Ipv4, PeerNetwork::Direct),
+            (IpType::Ipv6, PeerNetwork::Direct),
+            (IpType::Rns, PeerNetwork::Rns),
+        ] {
+            let peer = PeerAddr::Session { id: [7; 32], network };
+            assert_eq!(peer.network_for_routing(true), expected);
+            assert_eq!(peer.network_for_routing(false), expected);
         }
     }
 
