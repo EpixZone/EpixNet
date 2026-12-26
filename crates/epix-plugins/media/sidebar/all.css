@@ -1019,7 +1019,6 @@ body.theme-dark .sidebar {
 .sidebar .sidebar-properties .graph-legend li { color: var(--properties-muted); }
 .sidebar .sidebar-properties .graph-legend span { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
 .sidebar .sidebar-properties .graph-legend b { color: var(--properties-text); font-weight: 500; font-variant-numeric: tabular-nums; }
-.sidebar .sidebar-peer-counts li::before,
 .sidebar .sidebar-transfer li::before { display: none; }
 .sidebar .sidebar-properties .sidebar-transfer li { display: flex; flex-direction: column; gap: 4px; }
 .sidebar .sidebar-properties .sidebar-transfer b { margin: 0; padding: 0; font-size: 18px; }

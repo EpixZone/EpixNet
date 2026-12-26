@@ -60,7 +60,6 @@ let scale = 1, nonce = 1, globalSettings = {}, peerFailure = false, signFailure 
 let heldCommand = null;
 const heldReplies = [];
 function releaseReplies() {heldCommand = null; for (const reply of heldReplies.splice(0)) reply();}
-const counts = {total: 318, connected: 3, connectable: 318, onion: 49, i2p: 12, local: 3};
 function reset() {
   revision = 1;
   directories = [];
@@ -106,7 +105,7 @@ function reset() {
 reset();
 function fixtureHtml() {
   info.sidebar_details.peer_share_url = `http://127.0.0.1:${server.address().port}/${address}/?epixnet_peers=8.8.8.8%3A42222`;
-  return render({address, info, counts, includes, received: 13002342, sent: 3334471,
+  return render({address, info, includes, received: 13002342, sent: 3334471,
     peer_map_open: globalSettings.sidebar_peer_map_open !== false});
 }
 function source(name) {
@@ -941,20 +940,21 @@ async function testXiteSigners(newPage) {
     assert.match(await peerHelp.textContent(), /Tor and I2P count separately\. IP via Tor counts toward Tor\./);
     assert.match(await peerHelp.textContent(), /Leave blank to use the default \(8\)\.$/);
     assert.equal(await page.locator(".sidebar-peer-total b").textContent(), "2");
+    assert.equal(await page.locator(".sidebar").getByText(/^(Known|Connectable|Total peers)$/).count(), 0);
     const networkRows = () => page.locator(".sidebar-peer-networks tr")
       .evaluateAll(rows => rows.map(row => Array.from(row.cells, cell => cell.textContent)));
     assert.deepEqual(await networkRows(), [
-      ["Network", "Known", "Connected"], ["Tor (Onion)", "49", "1"],
-      ["I2P", "12", "1"], ["Local", "3", "0"],
+      ["Network", "Connected"], ["Tor (Onion)", "1"],
+      ["I2P", "1"], ["Local", "0"],
     ]);
     info.sidebar_details.connected_by_network = {total: 1, onion: 0, i2p: 0, local: 0, ip: 1, rns: 1};
     await refresh(page, "Network connections changed");
     assert.equal(await page.locator(".sidebar-peer-total b").textContent(), "1");
     assert.deepEqual((await networkRows()).slice(1), [
-      ["Tor (Onion)", "49", "0"], ["I2P", "12", "0"], ["Local", "3", "0"],
-      ["IP", "–", "1"], ["RNS", "–", "1"],
+      ["Tor (Onion)", "0"], ["I2P", "0"], ["Local", "0"],
+      ["IP", "1"], ["RNS", "1"],
     ]);
-    results.cases.push("known and live Xite peers by network, including idle I2P and active IP and RNS");
+    results.cases.push("only connected Xite hosts by network, including idle I2P and active IP and RNS");
     assert.equal(await peerLimit.inputValue(), "");
     assert.equal(await peerLimit.getAttribute("placeholder"), "8");
     for (const invalid of ["0", "1.25", "129"]) {
@@ -1176,7 +1176,7 @@ async function testXiteSigners(newPage) {
       const mobile = await newPage({viewport: {width: setup.width, height: 844}, isMobile: true, hasTouch: true});
       const networks = mobile.locator(".sidebar-peer-networks");
       await networks.screenshot({path: path.join(output, `peer-networks-${setup.width}-scale-${scale}.png`)});
-      assert.equal(await networks.getByRole("row", {name: "I2P 12 1"}).count(), 1);
+      assert.equal(await networks.getByRole("row", {name: "I2P 1", exact: true}).count(), 1);
       await mobile.locator("#input-peer-limit").fill("12");
       const saved = await command(mobile, "siteSetPeerLimit", () => mobile.locator("#button-peer-limit").tap());
       assert.deepEqual(saved.params, {peer_limit: 12});

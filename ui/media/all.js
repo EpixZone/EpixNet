@@ -1240,9 +1240,9 @@ if (window.getComputedStyle(document.body).transform) {
           $(".loading-retry-note").text(attempt > 1
             ? "Searching again automatically. Your progress is kept."
             : "No action needed. EpixNet will keep looking.");
-          var peers = status.peers || 0;
-          this.setStage(peers > 0 ? Math.max(1, this.stage_index || 0) : (this.stage_index || 0), peers > 0
-            ? "Found " + peers + (peers === 1 ? " peer. Requesting xite information." : " peers. Requesting xite information.")
+          var foundPeers = status.peers > 0;
+          this.setStage(foundPeers ? Math.max(1, this.stage_index || 0) : (this.stage_index || 0), foundPeers
+            ? "Requesting xite information from peers."
             : "Looking for people sharing this xite. Rare xites may take longer.");
         }
         this.startWatchdog();
@@ -4925,6 +4925,18 @@ if (window.getComputedStyle(document.body).transform) {
           content: $.extend({}, this.xite_info.content, xite_info.content)
         });
       }
+      // Discovery only advances the search. Only actual file senders get a
+      // count. A legacy snapshot includes this node in its saved peer list.
+      var peersAdded = xite_info.event && xite_info.event[0] === "peers_added";
+      if (peersAdded || (this.loading.screen_visible && !this.xite_info)) {
+        var candidates = xite_info.clone_status && xite_info.clone_status.peers;
+        var foundPeers = typeof candidates === "number" ? candidates > 0 : xite_info.peers > (peersAdded ? 0 : 1);
+        this.loading.printLine(foundPeers ? "Peers found" : "Searching for peers...");
+        if (peersAdded) {
+          this.loading.noteProgress();
+          if (foundPeers) this.loading.setStage(1, "Requesting xite information from peers.");
+        }
+      }
       if (xite_info.event != null) {
         if (xite_info.event[0] === "file_added" && xite_info.bad_files) {
           // Only the required core downloads before the page loads. The
@@ -4997,12 +5009,6 @@ if (window.getComputedStyle(document.body).transform) {
             this.loading.setStage(this.loading.stage_index || 0, detail || "Waiting for the remaining files.", reason === "content_unverified");
             this.loading.clearWatchdog();
           }
-        } else if (xite_info.event[0] === "peers_added") {
-          this.loading.noteProgress();
-          var discovered = xite_info.clone_status && typeof xite_info.clone_status.peers === "number"
-            ? xite_info.clone_status.peers : xite_info.peers;
-          this.loading.printLine("Peers found: " + discovered);
-          if (discovered > 0) this.loading.setStage(1, "Requesting xite information from peers.");
         } else if (xite_info.event[0] === "waiting_tor") {
           this.loading.setTorWait(xite_info.tor_status || xite_info.event[1]);
         } else if (xite_info.event[0] === "tor_skipped") {
@@ -5032,14 +5038,6 @@ if (window.getComputedStyle(document.body).transform) {
             this.iframe_recovery_pending = true;
             this.reloadIframe();
           }
-        }
-      }
-      if (this.loading.screen_visible && !this.xite_info) {
-        if (xite_info.peers > 1) {
-          this.loading.printLine("Peers found: " + xite_info.peers);
-        } else {
-          // Show "Searching for peers..." when no peers found yet (before any failures)
-          this.loading.printLine("Searching for peers...");
         }
       }
       if (!this.xite_info && !this.loading.screen_visible && $("#inner-iframe").attr("src").replace("?wrapper=False", "").replace(/\?wrapper_nonce=[A-Za-z0-9]+/, "").indexOf("?") === -1) {

@@ -8,7 +8,6 @@
 //! derived identity - plus the action commands the panel's buttons call.
 
 use async_trait::async_trait;
-use epix_peer::PeerCounts;
 use epix_plugin::Plugin;
 use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
@@ -95,7 +94,6 @@ impl WsCommand for SidebarGetHtmlTag {
         });
         info["sidebar_details"]["can_revoke_channel"] = json!(granted && !restricted);
         info["sidebar_language"] = json!(s.state.ui_language().await);
-        let counts = s.state.peer_counts(&address).await;
         let (recv, sent) = s.state.transfer(&address).await;
         let map_open = s.state.global_settings().await["sidebar_peer_map_open"].as_bool().unwrap_or(true);
         // The signable content.json list: the root plus its includes
@@ -112,7 +110,7 @@ impl WsCommand for SidebarGetHtmlTag {
                     .map(|m| m.keys().cloned().collect::<Vec<_>>())
             })
             .unwrap_or_default();
-        Ok(Value::String(render_sidebar(&address, &info, counts, recv, sent, &includes, map_open)))
+        Ok(Value::String(render_sidebar(&address, &info, recv, sent, &includes, map_open)))
     }
 }
 
@@ -453,7 +451,6 @@ fn render_channel_grant(detail: &Value, language: &str) -> String {
 fn render_sidebar(
     address: &str,
     info: &Value,
-    counts: PeerCounts,
     recv: u64,
     sent: u64,
     includes: &[String],
@@ -477,10 +474,7 @@ fn render_sidebar(
     let label_peers = esc(i18n::translate(language, "Peers"));
     let label_copy_to_clipboard = esc(i18n::translate(language, "Copy to clipboard"));
     let label_connected_peers = esc(i18n::translate(language, "connected peers"));
-    let label_connectable = esc(i18n::translate(language, "Connectable"));
-    let label_total_peers = esc(i18n::translate(language, "Total peers"));
     let label_network = esc(i18n::translate(language, "Network"));
-    let label_known = esc(i18n::translate(language, "Known"));
     let label_connected = esc(i18n::translate(language, "Connected"));
     let label_onion = esc(i18n::translate(language, "Onion"));
     let label_local = esc(i18n::translate(language, "Local"));
@@ -615,36 +609,31 @@ fn render_sidebar(
         _ => String::new(),
     };
 
-    // The registry counts endpoints. Only verified hosts belong in Connected.
+    // Properties shows only live hosts of this Xite's verified root.
     let live = &detail["connected_by_network"];
     let ip_label = if detail["private_mode"] == true { "IP via Tor" } else { "IP" };
     let mut network_rows = String::new();
-    for (network, label, known) in [
-        ("onion", format!("Tor ({label_onion})"), Some(counts.onion)),
-        ("i2p", "I2P".into(), Some(counts.i2p)),
-        ("local", label_local, Some(counts.local)),
-        ("ip", esc(i18n::translate(language, ip_label)), None),
-        ("rns", "RNS".into(), None),
+    for (network, label) in [
+        ("onion", format!("Tor ({label_onion})")),
+        ("i2p", "I2P".into()),
+        ("local", label_local),
+        ("ip", esc(i18n::translate(language, ip_label))),
+        ("rns", "RNS".into()),
     ] {
         let connected = live[network].as_u64().unwrap_or_default();
-        if known.is_none() && connected == 0 {
+        if connected == 0 && matches!(network, "ip" | "rns") {
             continue;
         }
-        let known = known.map(|n| n.to_string()).unwrap_or_else(|| "&ndash;".into());
         network_rows.push_str(&format!(
-            "<tr><th scope='row'>{label}</th><td>{known}</td><td>{connected}</td></tr>"
+            "<tr><th scope='row'>{label}</th><td>{connected}</td></tr>"
         ));
     }
     b.push_str(&format!(
         "<li class='sidebar-section'><div class='sidebar-section-heading'><h2>{label_peers}</h2>\
           <a href='{peer_share_url}' id='link-copypeers' class='link-right'>{label_copy_to_clipboard}</a></div>\
          <div class='sidebar-peer-total'><b>{connected}</b><span>{label_connected_peers}</span></div>\
-         <ul class='graph-legend sidebar-peer-counts'>\
-          <li><span>{label_connectable}</span><b>{connectable}</b></li>\
-          <li><span>{label_total_peers}</span><b>{total_n}</b></li>\
-         </ul>\
          <table class='sidebar-peer-networks'>\
-          <thead><tr><th scope='col'>{label_network}</th><th scope='col'>{label_known}</th><th scope='col'>{label_connected}</th></tr></thead>\
+          <thead><tr><th scope='col'>{label_network}</th><th scope='col'>{label_connected}</th></tr></thead>\
           <tbody>{network_rows}</tbody>\
          </table>\
          {peer_limit}<form id='form-addpeer'>\
@@ -658,8 +647,6 @@ fn render_sidebar(
          </form></li>",
         // Use the same snapshot as the rows. A host on two networks counts once.
         connected = live["total"].as_u64().or_else(|| info["connected_peers"].as_u64()).unwrap_or_default(),
-        connectable = counts.connectable,
-        total_n = counts.total,
         peer_share_url = esc(detail["peer_share_url"].as_str().unwrap_or("#Copy")),
     ));
 
@@ -839,7 +826,7 @@ mod tests {
 
     #[test]
     fn private_channel_revocation_only_appears_for_an_active_grant() {
-        let render = |info: &Value| render_sidebar("chat.epix", info, PeerCounts::default(), 0, 0, &[], true);
+        let render = |info: &Value| render_sidebar("chat.epix", info, 0, 0, &[], true);
         let mut info = json!({"sidebar_details": {}});
         assert!(!render(&info).contains("button-revoke-channel"));
         info["sidebar_details"]["can_revoke_channel"] = json!(true);
@@ -865,7 +852,7 @@ mod tests {
                 "peer_share_url": "http://127.0.0.1:42222/example/?epixnet_peers=8.8.8.8%3A42222"
             }
         });
-        let html = render_sidebar("example", &info, PeerCounts::default(), 0, 0, &[], true);
+        let html = render_sidebar("example", &info, 0, 0, &[], true);
         for value in ["id='privatekey-forget'", "Private key saved.", "id='button-cert-disconnect'",
             "alice@xid.epix", "epix1auth", "1.00 kB / 4.00 kB", "User data", "2.00 kB",
             "Available disk space: 1.00 MB", "cache/example.sqlite", "8.00 kB", "Search feeds",
@@ -878,7 +865,7 @@ mod tests {
         assert!(!html.contains("bc1qexampleaddress123"), "donation metadata stays out of the sidebar");
         let mut without_key = info.clone();
         without_key["privatekey"] = json!(false);
-        let html = render_sidebar("example", &without_key, PeerCounts::default(), 0, 0, &[], false);
+        let html = render_sidebar("example", &without_key, 0, 0, &[], false);
         assert!(html.contains("id='privatekey-add'"));
         assert!(!html.contains("id='privatekey-forget'"));
     }
@@ -886,7 +873,7 @@ mod tests {
     #[test]
     fn translates_static_labels_without_translating_xite_content_or_fabricating_stats() {
         let info = json!({"sidebar_language": "de", "content": {"title": "Files"}, "settings": {}});
-        let html = render_sidebar("example", &info, PeerCounts::default(), 0, 0, &[], true);
+        let html = render_sidebar("example", &info, 0, 0, &[], true);
         assert!(html.contains("<h1>Files</h1>"), "user title remains unchanged");
         assert!(html.contains(">Dateien</button>"), "Files tab uses interface language");
         assert!(html.contains(">Datenbank</h2>"));
@@ -904,7 +891,7 @@ mod tests {
             "donate-btc": "bc1qexampleaddress123", "donate-xmr": "moneroexampleaddress123",
             "donate-ada": "addr1exampleaddress123"}});
         let original = info.clone();
-        let html = render_sidebar("example", &info, PeerCounts::default(), 0, 0, &[], true);
+        let html = render_sidebar("example", &info, 0, 0, &[], true);
         for excluded in ["<h2>Donate</h2>", "sidebar-donation", "https://example.org/support", "Donation instructions",
             "bc1qexampleaddress123", "moneroexampleaddress123", "addr1exampleaddress123",
             "href='bitcoin:", "href='monero:", "href='web+cardano:"] {
@@ -919,7 +906,7 @@ mod tests {
             "settings": { "size_optional": 1024, "cache": { "bad_files": { "a.txt": 1 } } },
             "content": { "title": "Example" },
         });
-        let html = render_sidebar("example.epix", &info, PeerCounts::default(), 0, 0, &[], true);
+        let html = render_sidebar("example.epix", &info, 0, 0, &[], true);
         let overview_start = html.find("<section class='sidebar-panel' id='sidebar-panel-overview'").unwrap();
         let files_start = html.find("<section class='sidebar-panel' id='sidebar-panel-files'").unwrap();
         let manage_start = html.find("<section class='sidebar-panel' id='sidebar-panel-manage'").unwrap();
@@ -972,7 +959,7 @@ mod tests {
     #[test]
     fn peer_map_initial_visibility_matches_saved_preference() {
         for map_open in [false, true] {
-            let html = render_sidebar("example.epix", &json!({}), PeerCounts::default(), 0, 0, &[], map_open);
+            let html = render_sidebar("example.epix", &json!({}), 0, 0, &[], map_open);
             assert!(html.contains(&format!("class='sidebar-peer-map' data-open='{map_open}'")));
             assert!(html.contains(&format!("id='sidebar-peer-map-toggle' aria-expanded='{map_open}'")));
             assert_eq!(html.contains("id='sidebar-peer-map-panel' hidden>"), !map_open);
@@ -994,23 +981,37 @@ mod tests {
     }
 
     #[test]
+    fn discovery_counts_never_appear_in_properties() {
+        let info = json!({
+            "peers": 319,
+            "settings": {"peers": 318, "serving": true},
+        });
+        let html = render_sidebar("example", &info, 0, 0, &[], true);
+        assert!(html.contains("class='sidebar-peer-total'><b>0</b>"));
+        assert!(html.contains("<th scope='col'>Network</th><th scope='col'>Connected</th>"));
+        for discovery in [">Known<", ">Total peers<", ">Connectable<", ">318<", ">319<"] {
+            assert!(!html.contains(discovery), "unexpected discovery value {discovery}");
+        }
+    }
+
+    #[test]
     fn network_counts_show_idle_overlays_and_deduplicate_the_total() {
         let info = json!({
             "connected_peers": 4,
             "sidebar_details": {"connected_by_network":{"total":1,"ip":1,"rns":1}},
         });
-        let html = render_sidebar("example", &info, PeerCounts::default(), 0, 0, &[], true);
+        let html = render_sidebar("example", &info, 0, 0, &[], true);
         assert!(html.contains("class='sidebar-peer-total'><b>1</b>"));
         for label in ["Tor (Onion)", "I2P", "Local"] {
-            assert!(html.contains(&format!("<th scope='row'>{label}</th><td>0</td><td>0</td>")));
+            assert!(html.contains(&format!("<th scope='row'>{label}</th><td>0</td>")));
         }
         for label in ["IP", "RNS"] {
-            assert!(html.contains(&format!("<th scope='row'>{label}</th><td>&ndash;</td><td>1</td>")));
+            assert!(html.contains(&format!("<th scope='row'>{label}</th><td>1</td>")));
         }
         let mut private = info;
         private["sidebar_details"]["private_mode"] = json!(true);
-        let html = render_sidebar("example", &private, PeerCounts::default(), 0, 0, &[], true);
-        assert!(html.contains("<th scope='row'>IP via Tor</th><td>&ndash;</td><td>1</td>"));
+        let html = render_sidebar("example", &private, 0, 0, &[], true);
+        assert!(html.contains("<th scope='row'>IP via Tor</th><td>1</td>"));
     }
 
     #[test]
@@ -1029,9 +1030,8 @@ mod tests {
             },
             "content": { "title": "My Xite", "description": "desc", "files": 7 },
         });
-        let counts = PeerCounts { total: 5, connected: 3, connectable: 4, onion: 1, i2p: 2, local: 1 };
         let includes = vec!["data/users/content.json".to_string()];
-        let html = render_sidebar("1abc.epix", &info, counts, 1_048_576, 524_288, &includes, true);
+        let html = render_sidebar("1abc.epix", &info, 1_048_576, 524_288, &includes, true);
 
         assert!(html.contains("<h1>My Xite</h1>"));
         // A selected identity shows its address and a Change link.
@@ -1049,9 +1049,9 @@ mod tests {
         assert!(html.contains("class='button hidden' id='button-unfavourite'"));
         assert!(html.contains("class='button ' id='button-favourite'"));
         assert!(html.contains("class='sidebar-peer-total'><b>2</b>"), "live host count");
-        assert!(html.contains("<th scope='row'>Tor (Onion)</th><td>1</td><td>1</td>"));
-        assert!(html.contains("<th scope='row'>I2P</th><td>2</td><td>1</td>"));
-        assert!(html.contains("<th scope='row'>Local</th><td>1</td><td>0</td>"));
+        assert!(html.contains("<th scope='row'>Tor (Onion)</th><td>1</td>"));
+        assert!(html.contains("<th scope='row'>I2P</th><td>1</td>"));
+        assert!(html.contains("<th scope='row'>Local</th><td>0</td>"));
         assert!(html.contains("<b>7</b>"), "files count");
         assert!(html.contains("2.00MB"), "total size in MB");
         assert!(html.contains("1.00MB"), "received MB");
@@ -1077,14 +1077,14 @@ mod tests {
         // checkbox is unchecked.
         let mut info2 = info.clone();
         info2["settings"]["own"] = json!(false);
-        let html2 = render_sidebar("1abc.epix", &info2, counts, 0, 0, &[], true);
+        let html2 = render_sidebar("1abc.epix", &info2, 0, 0, &[], true);
         assert!(html2.contains("id='checkbox-owned' />"), "owned checkbox unchecked when not owned");
         assert!(html2.contains("button-sign-publish"), "owner panel always present; CSS toggles it");
         assert!(html2.contains("class='settings-owned'"));
 
         for title in ["", "  "] {
             info2["content"]["title"] = json!(title);
-            let html = render_sidebar("1abc.epix", &info2, counts, 0, 0, &[], true);
+            let html = render_sidebar("1abc.epix", &info2, 0, 0, &[], true);
             assert!(html.contains("<h1>1abc.epix</h1>"), "blank title keeps the address fallback");
         }
     }
@@ -1094,7 +1094,7 @@ mod tests {
         let mut info = json!({"settings": {"serving": false, "download_optional": true},
             "sidebar_details": {"pending_downloads": ["a/file.bin", "b' <tag>&/file.bin"]}});
         let render = |info: &Value| {
-            render_sidebar("example", info, PeerCounts::default(), 0, 0, &[], true)
+            render_sidebar("example", info, 0, 0, &[], true)
         };
         let html = render(&info);
         let files = html.split("id='sidebar-panel-files'").nth(1).unwrap()
@@ -1122,8 +1122,7 @@ mod tests {
                 "cache": { "bad_files": {} } },
             "content": { "title": "X", "files": 0 },
         });
-        let counts = PeerCounts { total: 1, connected: 1, connectable: 1, ..Default::default() };
-        let html = render_sidebar("1abc", &idle, counts, 0, 0, &[], true);
+        let html = render_sidebar("1abc", &idle, 0, 0, &[], true);
         // No identity on this xite: the panel says so and offers to select one.
         assert!(html.contains("No identity selected"), "{html}");
         assert!(html.contains("id='button-identity' class='link-right'>Select</a>"));
@@ -1143,7 +1142,7 @@ mod tests {
                 { "path": "data/users/alice/video.mp4", "size": 2_000_000, "state": "active" },
             ],
         });
-        let html = render_sidebar("1abc", &active, counts, 0, 0, &[], true);
+        let html = render_sidebar("1abc", &active, 0, 0, &[], true);
         assert!(html.contains("class='optional-progress'"), "live panel present");
         // Must be a <div>, not an <li>: an <li> would break out of the card.
         assert!(html.contains("<div class='optional-progress'>"), "panel is a div (one block)");
@@ -1161,7 +1160,7 @@ mod tests {
 
         // No sampled status yet -> falls back to the overall %.
         active["optional_progress"]["status"] = json!("");
-        let html = render_sidebar("1abc", &active, counts, 0, 0, &[], true);
+        let html = render_sidebar("1abc", &active, 0, 0, &[], true);
         assert!(html.contains("33% · video.mp4"), "falls back to % when no phase");
     }
 }

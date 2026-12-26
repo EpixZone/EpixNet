@@ -4463,7 +4463,7 @@ pub struct AppState {
         std::sync::RwLock<HashMap<String, HashMap<String, Value>>>,
     verified_index_epochs: std::sync::Mutex<HashMap<String, u64>>,
     // Display-only. Never used for peer selection or content authorization.
-    live_hosts: std::sync::RwLock<HashMap<String, LiveHosts>>,
+    live_hosts: std::sync::RwLock<HashMap<String, (u64, LiveHosts)>>,
     /// Per-xite memo of the remote signed listing (see
     /// `edx_verified_signed_list`); its async lock is also what makes
     /// concurrent requests share one computation.
@@ -11112,8 +11112,8 @@ impl AppState {
     /// moves only at materialize) and the session's actual connected-peer
     /// count; the peer readout is the busiest file's count, since parallel
     /// files usually share the same seeders. When NO active file has a row
-    /// yet (dial phase, msgpack fallback, bigfile pieces) the old fallback
-    /// applies: the optional-bytes delta and the connectable count.
+    /// yet (dial phase, msgpack fallback, bigfile pieces), only the
+    /// optional-bytes delta is available.
     /// `done_bytes` is the running completed-bytes total, advanced by the
     /// round loop as files land. `round`/`rounds` tag the status with the
     /// retry round ("… (retry 2/3)") so retries are visible in the panel
@@ -11158,8 +11158,8 @@ impl AppState {
     /// landed and the widest connected-peer count, from each file's live
     /// transfer row. When NO active file has a row yet (dial phase,
     /// msgpack fallback, bigfile pieces) the fallback applies: the
-    /// optional-bytes delta since `base`, capped to the queued sizes, and
-    /// the connectable count.
+    /// optional-bytes delta since `base`, capped to the queued sizes.
+    /// A dial candidate is not evidence of a live transfer.
     async fn optional_pool_sample(
         &self,
         address: &str,
@@ -11179,7 +11179,6 @@ impl AppState {
         if !rows {
             let size_sum: u64 = files.iter().map(|(_, s)| *s).sum();
             got = self.optional_downloaded_now(address).await.saturating_sub(base).min(size_sum);
-            peers = self.connectable_peers(address, 20).await.len();
         }
         (got, peers)
     }
@@ -15398,7 +15397,7 @@ impl AppState {
         Ok(true)
     }
 
-    /// Peer counts (connected/connectable/onion/local/total) for the sidebar.
+    /// Registry counts for the node's statistics page.
     pub async fn peer_counts(&self, address: &str) -> PeerCounts {
         self.xites.read().await.get(address).map(|x| x.peers.counts()).unwrap_or_default()
     }
@@ -20693,7 +20692,7 @@ impl AppState {
 
     /// Push a synthetic `setSiteInfo` event for a xite that is still being
     /// cloned (not yet registered), driving the wrapper's loading screen:
-    /// `peers_added` ("Peers found: N"), `file_added` ("N files needs to be
+    /// `peers_added` ("Peers found"), `file_added` ("N files need to be
     /// downloaded"), `file_done` (hides the screen when index.html lands), and
     /// `file_failed` ("download failed" / "No peers found"). `fields` merges
     /// extra keys (e.g. `peers`, `bad_files`) over the minimal shape the
@@ -37843,8 +37842,8 @@ fn edx_live_progress(stats: &Value) -> Option<(u64, u64)> {
 }
 
 /// One status-sampler tick's phase line, from the byte delta, the file's
-/// size, and the peer count (connected peers for an EDX transfer, else the
-/// connectable count). Byte-level % only exists when bytes moved; otherwise
+/// size, and the connected peer count for an EDX transfer.
+/// Byte-level % only exists when bytes moved; otherwise
 /// the phase names what the fetch is doing.
 fn optional_fetch_status(got: u64, file_size: u64, peers: usize, suffix: &str) -> String {
     if got > 0 {
@@ -39123,9 +39122,24 @@ mod tests {
         assert_eq!(edx_live_progress(&json!({ "have": 42 })), Some((42, 0)));
 
         // Nothing tracked (msgpack fallback, dial phase): the sampler falls
-        // back to the optional-bytes delta and the connectable count.
+        // back to the optional-bytes delta alone.
         assert_eq!(edx_live_progress(&Value::Null), None);
         assert_eq!(edx_live_progress(&json!({ "have": null, "session": {} })), None);
+    }
+
+    #[tokio::test]
+    async fn optional_pool_does_not_report_dial_candidates_as_active_transfers() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        state
+            .add_xite(address, XiteEntry { storage: XiteStorage::new(dir.path()), content: None })
+            .await;
+        state.add_peers(address, [PeerAddr::parse("1.1.1.1:15441").unwrap()]).await;
+        assert_eq!(state.connectable_peers(address, 20).await.len(), 1);
+        let files = [("video.mp4".to_owned(), 100)];
+        assert_eq!(state.optional_pool_sample(address, &files, 0).await, (0, 0));
+        assert_eq!(state.xite_info(address).await["connected_peers"], 0);
     }
 
     #[test]

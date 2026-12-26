@@ -63,7 +63,7 @@ impl Monitor {
                 );
             }
             if let Some(&n) = cached.1.and_then(|id| replies.get(&id)) {
-                hosts.insert(key, n);
+                hosts.insert(key, (epoch, n));
             }
         }
         let previous = {
@@ -112,18 +112,22 @@ impl AppState {
         content: Option<&Value>,
         serving: bool,
     ) -> LiveHosts {
-        if !serving || self.offline_by_policy() {
+        if !serving || content.is_none() || self.offline_by_policy() {
             return LiveHosts::default();
         }
         let canonical = canonical_address(content, address);
         if epix_crypt::is_xite_address(address) && canonical != address {
             return LiveHosts::default();
         }
+        // A manifest can change between monitor ticks. Don't carry over
+        // the previous verification while the new root is being checked.
+        let epoch = self.verified_index_epoch(&canonical);
         self.live_hosts
             .read()
             .expect("live hosts")
             .get(&canonical)
-            .copied()
+            .filter(|(verified, _)| *verified == epoch)
+            .map(|(_, hosts)| *hosts)
             .unwrap_or_default()
     }
 
@@ -221,6 +225,13 @@ mod tests {
         }
         monitor.publish(&state, counts()).await;
         assert!(events.try_recv().is_err(), "unchanged counts stay quiet");
+        state.bump_verified_index_epoch(ADDRESS);
+        assert_eq!(state.xite_info(ADDRESS).await["connected_peers"], 0);
+        assert_eq!(state.xite_info(alias).await["connected_peers"], 0);
+        monitor.publish(&state, counts()).await;
+        assert_eq!(state.xite_info(alias).await["connected_peers"], 2);
+        assert_eq!(events.len(), 2, "matching proof republishes both rows");
+        while events.try_recv().is_ok() {}
         state.set_offline_by_policy(true);
         assert_eq!(state.xite_info(alias).await["connected_peers"], 0);
         assert_eq!(

@@ -3053,7 +3053,6 @@ dependencies = [
  "epix-discovery",
  "epix-envelope",
  "epix-pairwise-engine",
- "epix-peer",
  "epix-plugin",
  "epix-protocol",
  "epix-rln",
