@@ -229,11 +229,15 @@ To override it for one Xite, open **Xite properties > Overview**, enter a
 value under **Maximum outbound peers per network** and choose **Save limit**.
 Clear the field and save to use the default again.
 
-Xites share connections, with up to 128 distinct outbound peer addresses
-across all Xites and networks combined. When a network's slots are full,
-an update check can replace one idle host on that network per minute.
-Active transfers can finish. Incoming requests and peer discovery have
-separate limits.
+Xites share up to 128 distinct outbound peer addresses across all networks.
+When the node needs room, it prefers to keep a working host for each Xite
+before keeping extra copies. A Xite at its per-network limit can try a
+different idle host on that network once per minute. Active transfers can
+finish. Incoming requests and peer discovery have separate limits.
+
+Peers that support [conditional root checks](docs/edx-hybrid.md#conditional-root-checks)
+can confirm an unchanged `content.json` without downloading it again. The
+node still checks other sources for updates and listens for live posts.
 
 Under **Storage**, **Optional files for new xites** controls what to download
 by default. If a publisher blocks preloading, **Preload or use on demand**

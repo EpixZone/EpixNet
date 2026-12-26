@@ -29,7 +29,7 @@ use epix_ui::conn_pool::{LinkOpener, PeerLink};
 use epix_ui::state::{
     EdxBatch, EdxBatchProgress, EdxFetcher, EdxMaterializeAuthority, EdxObjectRef,
     EdxPushError, EdxWant, InboundEdxSource, InboundUpdate, UpdatePayload,
-    LivePeerCounts, MAX_MERGE_DELTA_OBJECT_BYTES,
+    LivePeerCounts, SignedReply, VerifiedRoot, MAX_MERGE_DELTA_OBJECT_BYTES,
 };
 use epix_ui::AppState;
 
@@ -51,7 +51,8 @@ const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
     | caps::EVX_PING
     | caps::EVX_CONNECT
     | caps::USER_PAGE
-    | caps::BINARY_HELLO;
+    | caps::BINARY_HELLO
+    | caps::CONDITIONAL_ROOT;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
 /// `version` and the node key are real over EDX; `rev`, `fileserver_port` and
@@ -89,6 +90,7 @@ fn req_kind(req: &Req) -> &'static str {
     match req {
         Req::Hello(_) => "Hello",
         Req::GetSigned { .. } => "GetSigned",
+        Req::CheckRoot { .. } => "CheckRoot",
         Req::ListSigned { .. } => "ListSigned",
         Req::ListXid { .. } => "ListXid",
         Req::GetRange { .. } => "GetRange",
@@ -113,6 +115,7 @@ fn req_kind(req: &Req) -> &'static str {
 fn req_xite(req: &Req) -> Option<&str> {
     match req {
         Req::GetSigned { xite, .. }
+        | Req::CheckRoot { xite, .. }
         | Req::ListSigned { xite, .. }
         | Req::ListXid { xite, .. }
         | Req::HasXite { xite }
@@ -1858,8 +1861,14 @@ struct LinkActivityState {
     warm_holders: std::sync::atomic::AtomicUsize,
     last: Mutex<tokio::time::Instant>,
     events: tokio::sync::watch::Sender<u64>,
-    // Responses to our own bounded GetSigned requests, never incoming names.
-    roots: Mutex<HashMap<String, (ObjId, tokio::time::Instant)>>,
+    // Roots returned by our bounded fetches or confirmed by fresh proofs.
+    roots: Mutex<HashMap<String, RootObservation>>,
+}
+
+struct RootObservation {
+    id: ObjId,
+    seen: tokio::time::Instant,
+    matched: bool,
 }
 
 type LinkActivity = Arc<LinkActivityState>;
@@ -1884,13 +1893,23 @@ impl LinkActivityState {
     const ROOT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
     fn note_root(&self, canonical: &str, bytes: Option<&[u8]>) {
+        self.note_checked_root(canonical, bytes, None);
+    }
+
+    fn note_checked_root(&self, canonical: &str, bytes: Option<&[u8]>, expected: Option<ObjId>) {
         let digest = bytes.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
             .filter(|v| v.get("address").and_then(|a| a.as_str()) == Some(canonical))
             .and_then(|v| LivePeerCounts::fingerprint(&v));
+        self.note_root_digest(canonical, digest, digest.is_some() && digest == expected);
+    }
+
+    fn note_root_digest(&self, canonical: &str, digest: Option<ObjId>, matched: bool) {
         let mut roots = self.roots.lock().expect("link roots");
         if let Some(id) = digest {
-            roots.retain(|_, (_, at)| at.elapsed() < Self::ROOT_TTL);
-            roots.insert(canonical.to_owned(), (id, tokio::time::Instant::now()));
+            roots.retain(|_, root| root.seen.elapsed() < Self::ROOT_TTL);
+            roots.insert(canonical.to_owned(), RootObservation {
+                id, seen: tokio::time::Instant::now(), matched,
+            });
         } else {
             roots.remove(canonical);
         }
@@ -1968,7 +1987,12 @@ impl PooledLink {
         !self.conn.is_closed()
             && self.reverse_serve.as_ref().is_none_or(|task| !task.is_finished())
             && (self.borrowed()
-                || now.saturating_duration_since(self.activity.last()) < LINK_POOL_IDLE)
+                || now.saturating_duration_since(self.activity.last()) < LINK_POOL_IDLE
+                // Keep a proven reverse-push path available between five-minute
+                // checks. Never extend the remote server's idle deadline.
+                || self.activity.roots.lock().expect("link roots").values().any(|root| {
+                    root.matched && now.saturating_duration_since(root.seen) < epix_edx::server::IDLE_TIMEOUT
+                }))
     }
 }
 
@@ -2032,7 +2056,7 @@ impl LinkPool {
         for ((peer, _), link) in links.iter().filter(|(_, link)| link.reusable(now)) {
             let identity = link.identity.node_pk.as_slice();
             peers.insert(identity);
-            for (address, &(id, seen)) in link.activity.roots.lock().expect("link roots").iter() {
+            for (address, &RootObservation { id, seen, .. }) in link.activity.roots.lock().expect("link roots").iter() {
                 if now.saturating_duration_since(seen) >= LinkActivityState::ROOT_TTL {
                     continue;
                 }
@@ -2851,6 +2875,58 @@ impl RuntimeEdxFetcher {
     /// depend on one being installed.
     async fn link(&self, peer: &PeerAddr) -> Result<Link, String> {
         self.link_lane(peer, 0).await
+    }
+
+    /// The conditional path uses the ordinary authenticated link, deadline,
+    /// host accounting and byte limit. Only the root may have a local copy.
+    async fn request_signed(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        inner_path: &str,
+        local: Option<&VerifiedRoot>,
+    ) -> Result<Option<SignedReply>, AttemptError<String>> {
+        let root = inner_path == "content.json";
+        let progress = root.then(|| self.state.watch_update_request(address, &peer)).flatten();
+        let purpose = if root { XiteUse::RootProbe } else { XiteUse::Request };
+        let (permit, (conn, identity, reg, activity)) = self.xite_link(address, &peer, purpose).await?;
+        if let Some(request) = &progress { request.authenticated(); }
+        let limit = signed_limit(self.state.uses_user_sync(address).await, inner_path) as usize;
+        let conditional = local.filter(|v| root && v.bytes().len() <= limit
+            && caps::supports(identity.caps, caps::CONDITIONAL_ROOT));
+        let fetch = async {
+            if let Some(verified) = conditional {
+                reg.note_cmd_sent("CheckRoot", Some(address));
+                epix_edx::fetch::check_root_bounded(&conn, address, verified.bytes(), limit).await
+            } else {
+                reg.note_cmd_sent("GetSigned", Some(address));
+                epix_edx::fetch::fetch_signed_bounded(&conn, address, inner_path, limit).await.map(Some)
+            }
+        };
+        let reply = match tokio::time::timeout(EDX_FETCH_TIMEOUT, fetch).await {
+            Ok(Ok(Some(bytes))) => {
+                if root {
+                    activity.note_checked_root(address, Some(&bytes), local.map(VerifiedRoot::fingerprint));
+                }
+                SignedReply::Bytes(bytes)
+            }
+            Ok(Ok(None)) => {
+                // Only a valid reply to this attempt's challenge gets here.
+                // Use the fingerprint we verified locally, never a peer claim.
+                let verified = conditional.expect("conditional request requires a verified root");
+                activity.note_root_digest(address, Some(verified.fingerprint()), true);
+                SignedReply::Unchanged
+            }
+            Ok(Err(_)) | Err(_) => {
+                if root {
+                    activity.note_root(address, None);
+                    permit.discard();
+                }
+                return Ok(None);
+            }
+        };
+        if let Some(request) = &progress { request.received(); }
+        Ok(Some(reply))
     }
 
     /// Reserve before dial and reuse. A multiplexed peer may serve several
@@ -6094,38 +6170,20 @@ impl EdxFetcher for RuntimeEdxFetcher {
         address: &str,
         inner_path: &str,
     ) -> Result<Option<Vec<u8>>, AttemptError<String>> {
-        // Take the peer's link and ask for the signed bytes. No link is Err
-        // (peer unreachable - score ConnectFail); a live peer that simply does
-        // not serve this content answers with an error we map to Ok(None)
-        // (score FileFail), so the caller tries another peer.
-        let progress = if inner_path == "content.json" { self.state.watch_update_request(address, &peer) } else { None };
-        let purpose = if inner_path == "content.json" { XiteUse::RootProbe } else { XiteUse::Request };
-        let (permit, (conn, _identity, reg, activity)) = self.xite_link(address, &peer, purpose).await?;
-        if let Some(request) = &progress { request.authenticated(); }
-        reg.note_cmd_sent("GetSigned", Some(address));
-        let limit = signed_limit(self.state.uses_user_sync(address).await, inner_path);
-        match tokio::time::timeout(
-            EDX_FETCH_TIMEOUT,
-            epix_edx::fetch::fetch_signed_bounded(&conn, address, inner_path, limit as usize),
-        )
-        .await
-        {
-            Ok(Ok(bytes)) => {
-                if let Some(request) = &progress { request.received(); }
-                if inner_path == "content.json" {
-                    activity.note_root(address, Some(&bytes));
-                }
-                Ok(Some(bytes))
-            }
-            // Alive but no content, or the request stalled: try another peer.
-            Ok(Err(_)) | Err(_) => {
-                if inner_path == "content.json" {
-                    activity.note_root(address, None);
-                    permit.discard();
-                }
-                Ok(None)
-            }
+        match self.request_signed(peer, address, inner_path, None).await? {
+            Some(SignedReply::Bytes(bytes)) => Ok(Some(bytes)),
+            Some(SignedReply::Unchanged) => unreachable!("unconditional request"),
+            None => Ok(None),
         }
+    }
+
+    async fn check_root_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        local: Option<&VerifiedRoot>,
+    ) -> Result<Option<SignedReply>, AttemptError<String>> {
+        self.request_signed(peer, address, "content.json", local).await
     }
 
     async fn fetch_signed_many(
@@ -10022,7 +10080,7 @@ mod tests {
     /// so no pull or later anti-entropy pass can make this assertion pass.
     #[tokio::test]
     async fn portless_publisher_delivers_small_inline_post_before_update_ack() {
-        deliver_small_inline_post(false).await;
+        deliver_small_inline_post(DeliveryPath::Direct).await;
     }
 
     /// The publisher and phone have no listening socket and have never met.
@@ -10030,10 +10088,22 @@ mod tests {
     /// even when its other publish candidates cannot complete a handshake.
     #[tokio::test]
     async fn live_post_reaches_a_portless_reader_through_a_relay() {
-        deliver_small_inline_post(true).await;
+        deliver_small_inline_post(DeliveryPath::LiveView).await;
     }
 
-    async fn deliver_small_inline_post(through_relay: bool) {
+    #[tokio::test]
+    async fn matching_root_check_alone_opens_a_live_return_path_for_posts() {
+        deliver_small_inline_post(DeliveryPath::RootCheck).await;
+    }
+
+    enum DeliveryPath {
+        Direct,
+        LiveView,
+        RootCheck,
+    }
+
+    async fn deliver_small_inline_post(path: DeliveryPath) {
+        let through_relay = !matches!(path, DeliveryPath::Direct);
         let xite_key = epix_crypt::new_seed();
         let xite_addr = epix_crypt::privatekey_to_address(&xite_key).unwrap();
         let author_key = epix_crypt::new_seed();
@@ -10166,19 +10236,30 @@ mod tests {
             ))).await.unwrap();
             reader.set_transport(Arc::new(TcpTransport)).await;
             let phone = Arc::new(RuntimeEdxFetcher::new(reader.clone(), epix_crypt::new_seed(), None));
-            reader.set_edx_fetcher(phone).await;
+            reader.set_edx_fetcher(phone.clone()).await;
             assert!(reader.own_dialable_addresses().await.is_empty());
             reader.add_peers(&xite_addr, [PeerAddr::Ip(receiver_addr)]).await;
             reader.register_bound_conn(&xite_addr, 1);
-            let watcher = tokio::spawn(crate::live_view_loop(
-                reader.clone(), false, Arc::new(tokio::sync::Notify::new()),
-            ));
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while receiver.peer_counts(&xite_addr).await.total == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }).await.expect("opening a page did not establish the return path");
-            watcher.abort();
+            if matches!(path, DeliveryPath::RootCheck) {
+                // No live-view watcher, polling loop or listener on the phone.
+                assert!(!reader.resync_xite(&xite_addr).await.unwrap());
+                let link = phone.link_pool.live(&PeerAddr::Ip(receiver_addr), 0).unwrap();
+                assert!(link.3.roots.lock().unwrap()[&xite_addr].matched);
+                assert!(epix_protocol::registry::snapshot().iter().any(|row| {
+                    row.direction == Direction::Out && row.addr == PeerAddr::Ip(receiver_addr)
+                        && row.last_cmd_sent == "CheckRoot"
+                }));
+            } else {
+                let watcher = tokio::spawn(crate::live_view_loop(
+                    reader.clone(), false, Arc::new(tokio::sync::Notify::new()),
+                ));
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while receiver.peer_counts(&xite_addr).await.total == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("opening a page did not establish the return path");
+                watcher.abort();
+            }
             let sessions = receiver.connectable_peers(&xite_addr, 10).await;
             assert_eq!(sessions.len(), 1);
             assert!(sessions[0].is_session());

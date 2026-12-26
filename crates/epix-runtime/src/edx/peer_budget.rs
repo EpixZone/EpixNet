@@ -140,7 +140,10 @@ impl LinkPool {
                             || !links.iter().any(|((q, _), l)| q == p && l.borrowed()))
                 });
                 if !frees_endpoint {
-                    budget.rotate_endpoint(address, &mut links)?;
+                    // If we're already replacing one peer for this Xite,
+                    // rotating another must leave that reservation intact.
+                    let can_swap = replacement.is_none() && !matches!(purpose, XiteUse::Request);
+                    budget.rotate_endpoint(address, can_swap, &mut links)?;
                 }
             }
             if let Some((victim, host)) = replacement {
@@ -266,7 +269,7 @@ impl PeerBudget {
                 .lock()
                 .expect("link roots")
                 .get(address)
-                .is_some_and(|(_, at)| at.elapsed() < LinkActivityState::ROOT_TTL);
+                .is_some_and(|root| root.seen.elapsed() < LinkActivityState::ROOT_TTL);
         }
         candidates
     }
@@ -310,25 +313,77 @@ impl PeerBudget {
         }
     }
 
-    /// Make room for another Xite without pinning the first 128 sources
-    /// forever. Prefer unshared, least recently used peers. Never interrupt
-    /// a pending dial, a borrowed lane, or a reverse transfer.
-    fn rotate_endpoint(&mut self, address: &str, links: &mut Links) -> Option<()> {
-        let busy: HashSet<_> = links
-            .iter()
-            .filter(|(_, link)| link.borrowed_from_pool())
-            .map(|((p, _), _)| p)
-            .collect();
+    /// Preserve a live source per Xite across all networks before allocating
+    /// extra peers. Only inspect the current pool, after reaping dead links.
+    fn rotate_endpoint(&mut self, address: &str, can_swap: bool, links: &mut Links) -> Option<()> {
+        let mut busy = HashSet::new();
+        // Some(peer) is the Xite's sole host. None means that at least two
+        // distinct endpoints served its root. Extra lanes are not backups.
+        let mut sources = HashMap::<&str, Option<&PeerAddr>>::new();
+        let mut confirmed = HashSet::new();
+        let now = Instant::now();
+        for ((peer, _), link) in links.iter() {
+            let Some(leases) = self.endpoints.get(peer) else {
+                continue;
+            };
+            if link.borrowed_from_pool() {
+                busy.insert(peer);
+            }
+            for (name, root) in link.activity.roots.lock().expect("link roots").iter() {
+                let Some((xite, lease)) = leases.get_key_value(name) else {
+                    continue;
+                };
+                if lease.retained
+                    && !lease.retiring
+                    && now.saturating_duration_since(root.seen) < LinkActivityState::ROOT_TTL
+                {
+                    // A stale or unverified reply cannot replace the only
+                    // host that matched a locally verified manifest.
+                    if root.matched {
+                        if confirmed.insert(xite) {
+                            sources.remove(xite.as_str());
+                        }
+                    } else if confirmed.contains(xite) {
+                        continue;
+                    }
+                    let sole = sources.entry(xite).or_insert(Some(peer));
+                    if *sole != Some(peer) {
+                        *sole = None;
+                    }
+                }
+            }
+        }
+        // Include pending dials here so a batch cannot take several other
+        // Xites' last hosts while its first connection is still opening.
+        let admitted = self
+            .endpoints
+            .values()
+            .any(|leases| leases.contains_key(address));
         let victim = self
             .endpoints
             .iter()
-            .filter(|(peer, leases)| {
-                !busy.contains(*peer)
-                    && !leases.contains_key(address)
-                    && leases.values().all(|l| l.users == 0)
+            .filter_map(|(peer, leases)| {
+                let own = leases.contains_key(address);
+                if (own && !can_swap) || busy.contains(peer) || leases.values().any(|l| l.users > 0)
+                {
+                    return None;
+                }
+                let displaced = leases
+                    .keys()
+                    .filter(|xite| sources.get(xite.as_str()) == Some(&Some(peer)))
+                    .count();
+                // When no spare exists, a probe can rotate its own source.
+                // Only an unserved Xite can displace somebody else's last
+                // host, so the first 128 Xites cannot pin the pool forever.
+                let own_last = sources.get(address) == Some(&Some(peer));
+                if admitted && displaced > usize::from(own_last) {
+                    return None;
+                }
+                let last = leases.values().map(|l| l.last).max();
+                Some(((displaced, own, leases.len(), last), peer))
             })
-            .min_by_key(|(_, leases)| (leases.len(), leases.values().map(|l| l.last).max()))
-            .map(|(peer, _)| peer.clone())?;
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, peer)| peer.clone())?;
         let retired = self.endpoints.remove(&victim).unwrap();
         links.retain(|(peer, _), link| {
             if *peer != victim {
@@ -833,5 +888,103 @@ mod tests {
         }
         assert_eq!(pool.conns.lock().unwrap().len(), MAX_XITE_ENDPOINTS);
         assert!(pool.live(&shared, 0).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hundred_disjoint_xites_keep_a_root_host_after_all_1600_probes() {
+        let pool = Arc::new(LinkPool::default());
+        let mut remotes = Vec::new();
+        for i in 0..100 {
+            let address = format!("xite-{i}");
+            for network in [onion, i2p] {
+                for j in 0..8 {
+                    let p = network(i * 8 + j);
+                    let _probe = pool.reserve_xite_probe(&address, &p, 8).unwrap();
+                    remotes.push(connect(&pool, &p, 0));
+                    signed(&pool, &address, &p, 8);
+                    assert!(pool.conns.lock().unwrap().len() <= MAX_XITE_ENDPOINTS);
+                }
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let counts = pool.live_peer_counts();
+        assert_eq!(counts.total, MAX_XITE_ENDPOINTS);
+        assert_eq!(counts.roots.len(), 100);
+    }
+
+    fn fill_with_pending(pool: &Arc<LinkPool>, start: usize) -> Vec<XitePermit> {
+        (start..MAX_XITE_ENDPOINTS)
+            .map(|i| {
+                pool.reserve_xite("busy", &peer(i), MAX_XITE_ENDPOINTS)
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_shared_spare_yields_before_another_xites_only_host_with_two_lanes() {
+        let pool = Arc::new(LinkPool::default());
+        let _only = connect(&pool, &peer(0), 0);
+        signed(&pool, "only", &peer(0), 8);
+        let _extra = connect(&pool, &peer(0), 1);
+        pool.live(&peer(0), 1)
+            .unwrap()
+            .3
+            .note_root("only", Some(br#"{"address":"only","modified":1}"#));
+        let _first = connect(&pool, &peer(1), 0);
+        let _second = connect(&pool, &peer(2), 0);
+        for i in 1..=2 {
+            signed(&pool, "post", &peer(i), 8);
+            signed(&pool, "talk", &peer(i), 8);
+        }
+        let _active = fill_with_pending(&pool, 3);
+        let _probe = pool.reserve_xite_probe("new", &peer(999), 8).unwrap();
+        assert!(pool.live(&peer(0), 0).is_some());
+        assert_eq!(pool.live_peer_counts().roots.len(), 3);
+        assert_eq!(pool.live_peer_counts().total, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_roots_do_not_displace_a_match_or_extend_idle_lifetime() {
+        let pool = Arc::new(LinkPool::default());
+        let mut remotes = Vec::new();
+        for i in 0..3 {
+            let p = peer(i);
+            remotes.push(connect(&pool, &p, 0));
+            signed(&pool, "post", &p, 8);
+            if i == 0 {
+                let link = pool.live(&p, 0).unwrap();
+                link.3.note_root_digest("post", Some(epix_blob::ObjId::of(b"current")), true);
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let _active = fill_with_pending(&pool, 3);
+        let _probe = pool.reserve_xite_probe("new", &peer(999), 8).unwrap();
+        assert_eq!(pool.live_peer_counts().total, 2);
+        tokio::time::advance(LINK_POOL_IDLE).await;
+        assert_eq!(pool.live_peer_counts().total, 1);
+        assert!(pool.conns.lock().unwrap().contains_key(&(peer(0), 0)));
+        tokio::time::advance(epix_edx::server::IDLE_TIMEOUT - LINK_POOL_IDLE).await;
+        assert_eq!(pool.live_peer_counts().total, 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_rotates_the_requesters_own_host_before_another_xites_last() {
+        let pool = Arc::new(LinkPool::default());
+        let _first = connect(&pool, &peer(0), 0);
+        let _second = connect(&pool, &peer(1), 0);
+        signed(&pool, "post", &peer(0), 8);
+        signed(&pool, "talk", &peer(1), 8);
+        let _active = fill_with_pending(&pool, 2);
+        let transfer = pool.live(&peer(0), 0).unwrap();
+        assert!(pool.reserve_xite_probe("post", &peer(201), 8).is_none());
+        drop(transfer);
+        let _probe = pool.reserve_xite_probe("post", &peer(201), 8).unwrap();
+        assert!(pool.live(&peer(0), 0).is_none());
+        assert!(pool.reserve_xite_probe("post", &peer(202), 8).is_none());
+        assert!(pool.live(&peer(1), 0).is_some());
+        // Leave a path into the network for Xites beyond the node cap.
+        let _new = pool.reserve_xite_probe("new", &peer(203), 8).unwrap();
+        assert!(pool.live(&peer(1), 0).is_none());
     }
 }

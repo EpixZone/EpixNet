@@ -6,6 +6,35 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+/// The exact bytes verified at the start of this pass and the identity
+/// of the parsed manifest used by the live host monitor.
+pub struct VerifiedRoot {
+    pub(super) bytes: Vec<u8>,
+    pub(super) fingerprint: epix_blob::ObjId,
+}
+
+impl VerifiedRoot {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn fingerprint(&self) -> epix_blob::ObjId {
+        self.fingerprint
+    }
+}
+
+/// A match is only valid for the supplied verified root. A full reply
+/// still has to pass normal signer, version and file verification.
+pub enum SignedReply {
+    Unchanged,
+    Bytes(Vec<u8>),
+}
+
+pub(super) enum RootProbe {
+    NoUpdate,
+    Newer(Vec<u8>, PeerAddr),
+}
+
 /// Keep the per-network limit even when replies arrive out of order. A
 /// free I2P slot should start another I2P check while Tor is still busy.
 pub(super) struct ProbeQueue<'a> {

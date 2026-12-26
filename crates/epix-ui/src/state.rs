@@ -4,6 +4,8 @@
 mod child_promotion;
 mod live_updates;
 mod update_sync;
+pub use update_sync::{SignedReply, VerifiedRoot};
+use update_sync::RootProbe;
 mod connection_progress;
 mod live_peers;
 mod peer_limit;
@@ -430,6 +432,19 @@ pub trait EdxFetcher: Send + Sync {
         inner_path: &str,
     ) -> Result<Option<Vec<u8>>, AttemptError<String>> {
         self.fetch_signed(peer, address, inner_path).await.map_err(AttemptError::Failed)
+    }
+
+    /// Probe only the signed root. Older fetchers can always supply the
+    /// original bytes. Missing files and failed attempts remain distinct.
+    async fn check_root_attempt(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        _local: Option<&VerifiedRoot>,
+    ) -> Result<Option<SignedReply>, AttemptError<String>> {
+        self.fetch_signed_attempt(peer, address, "content.json")
+            .await
+            .map(|body| body.map(SignedReply::Bytes))
     }
 
     /// Fetch many signed inner_paths (the child/user content.json files a
@@ -15104,16 +15119,26 @@ impl AppState {
         // minute" symptom. No stored content.json at all is fine: that's a
         // registered xite whose sync never committed, and resync is exactly
         // what heals it.
-        if view.storage.exists("content.json") {
+        let local = if view.storage.exists("content.json") {
             let mut probe = Xite::new(
                 Address::parse(address.to_string()).map_err(|e| e.to_string())?,
                 view.storage.clone(),
             );
-            if !probe.load_content().unwrap_or(false) {
+            // Verify the very bytes used in the conditional request. A
+            // second read could race a publisher swapping the root on disk.
+            let bytes = view.storage.read("content.json").map_err(|e| e.to_string())?;
+            if probe.stage_content(&bytes).is_err() {
                 return Err("local content.json does not verify for this address".into());
             }
-        }
-        // Did any peer serve us a parseable content.json this pass? A resync
+            probe.content.as_ref()
+                .filter(|root| Some(*root) == view.content.as_ref()
+                    && root.get("address").and_then(Value::as_str) == Some(address))
+                .and_then(LivePeerCounts::fingerprint)
+                .map(|fingerprint| Arc::new(VerifiedRoot { bytes, fingerprint }))
+        } else {
+            None
+        };
+        // Did any peer answer with a matching proof or manifest? A resync
         // that reached NOBODY is a failure to report, not a quiet "you are up
         // to date" - the dashboard's Update button showed success while every
         // peer was unreachable (a seeder whose onion descriptor is still
@@ -15131,36 +15156,39 @@ impl AppState {
 
         // A single unreachable candidate should not block a healthy one.
         // Keep the per-peer deadlines and limit simultaneous dials per site.
-        use futures_util::stream::{FuturesUnordered, StreamExt};
         self.set_check_progress(address, 0, peers.len()).await;
         let mut remaining = update_sync::ProbeQueue::new(&peers, peer_limit);
-        let mut probes = FuturesUnordered::new();
+        // Progress updates also take the Xite lock. A probe queued ahead of
+        // us on that lock must keep running while we report progress.
+        // Dropping the set cancels outstanding probes if the pass is stopped.
+        let mut probes = tokio::task::JoinSet::new();
         let mut probed = 0;
         loop {
             while probes.len() < 4 {
                 let Some((network, peer)) = remaining.start() else { break };
-                let key = &canonical;
-                probes.push(async move {
-                    (network, self.resync_probe_peer(address, key, peer).await)
+                let state = self.clone();
+                let address = address.to_owned();
+                let key = canonical.clone();
+                let peer = peer.clone();
+                let local = local.clone();
+                probes.spawn(async move {
+                    let result = state.resync_probe_peer(
+                        &address, &key, &peer, local.as_deref(), local_modified,
+                    ).await;
+                    (network, result)
                 });
             }
-            let Some((network, result)) = probes.next().await else { break };
+            let Some(joined) = probes.join_next().await else { break };
+            let (network, result) = joined.map_err(|err| format!("root probe failed: {err}"))?;
             remaining.finish(network);
             probed += 1;
             self.set_check_progress(address, probed, peers.len()).await;
-            let Some((new, bytes, source)) = result else {
-                continue;
-            };
+            let Some(reply) = result else { continue };
             answered = true;
-            let new_modified = new.get("modified").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if new_modified <= local_modified {
-                // This peer has nothing newer - try the NEXT one. Returning
-                // here abandoned the whole pass on the first stale answer, so
-                // a peer lagging behind (or one still serving the previous
-                // version) hid an update that a later peer was ready to give.
-                continue;
-            }
-            drop(probes);
+            // A matching peer can be behind another source. Continue
+            // checking the full candidate set until a newer root arrives.
+            let RootProbe::Newer(bytes, source) = reply else { continue };
+            probes.shutdown().await;
             // The only peer with the new files may have been an exploratory
             // contact outside the first download batch. Keep it in that batch.
             let mut peers = peers;
@@ -15177,10 +15205,8 @@ impl AppState {
         Ok(false)
     }
 
-    /// One resync candidate: bounded dial, fetch content.json over EDX, score
-    /// the peer registry with the outcome. Returns the parsed content.json
-    /// with its raw bytes only when the peer served a valid one; every other
-    /// outcome returns None after scoring and the caller moves on.
+    /// Query one source and score it. A match or an older version only
+    /// answers for this peer. A newer root still needs full verification.
     ///
     /// Bound each peer attempt so a slow/unresponsive peer doesn't stall the
     /// whole update; overlay peers get the longer dial deadline (a flat
@@ -15192,17 +15218,22 @@ impl AppState {
         address: &str,
         canonical: &str,
         peer: &PeerAddr,
-    ) -> Option<(Value, Vec<u8>, PeerAddr)> {
+        local: Option<&VerifiedRoot>,
+        local_modified: f64,
+    ) -> Option<RootProbe> {
         let score = |outcome| self.apply_peer_outcomes(address, vec![(peer.clone(), outcome)]);
-        let fetched = tokio::time::timeout(
-            peer.connect_timeout(),
-            self.edx_fetch_signed(peer.clone(), canonical, "content.json"),
-        )
-        .await;
+        let fetched = tokio::time::timeout(peer.connect_timeout(), async {
+            let fetcher = self.edx_fetcher.read().await.clone()?;
+            Some(fetcher.check_root_attempt(peer.clone(), canonical, local).await)
+        }).await;
         let bytes = match fetched {
-            Ok(Some(Ok(Some(bytes)))) => bytes,
+            Ok(Some(Ok(Some(SignedReply::Unchanged)))) if local.is_some() => {
+                score(epix_worker::PeerOutcome::ConnectOk).await;
+                return Some(RootProbe::NoUpdate);
+            }
+            Ok(Some(Ok(Some(SignedReply::Bytes(bytes))))) => bytes,
             Ok(Some(Err(AttemptError::Deferred(_)))) => return None,
-            Ok(Some(Ok(None))) => {
+            Ok(Some(Ok(None | Some(SignedReply::Unchanged)))) => {
                 self.log("DEBUG", format!("resync {address}: {peer} had no content.json")).await;
                 score(epix_worker::PeerOutcome::FileFail).await;
                 return None;
@@ -15218,9 +15249,12 @@ impl AppState {
             score(epix_worker::PeerOutcome::FileFail).await;
             return None;
         };
-        // Served a valid content.json: the genuine positive signal.
         score(epix_worker::PeerOutcome::ConnectOk).await;
-        Some((new, bytes, peer.clone()))
+        if new.get("modified").and_then(Value::as_f64).unwrap_or(0.0) > local_modified {
+            Some(RootProbe::Newer(bytes, peer.clone()))
+        } else {
+            Some(RootProbe::NoUpdate)
+        }
     }
 
     /// A peer served a NEWER content.json: verify it (full signer/rules
@@ -52904,6 +52938,45 @@ mod tests {
             ..Default::default()
         })).await;
         (peers, requests)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn root_check_progress_does_not_block_queued_peer_scores() {
+        let dir = tempdir().unwrap();
+        let state = AppState::new("test");
+        let address = DASHBOARD_XITE_ADDRESS;
+        let root = json!({"address": address, "modified": 100, "files": {}});
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: Some(root.clone()),
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.add_peers(address, peers.into_iter().take(2)).await;
+
+        let mut check = Box::pin(state.resync_xite(address));
+        let replies = tokio::select! {
+            result = &mut check => panic!("check ended before both probes started: {result:?}"),
+            pair = async { [requests.recv().await.unwrap(), requests.recv().await.unwrap()] } => pair,
+        };
+
+        // Queue both score writes behind one reader. The first completion
+        // must let the second writer run before progress can take its turn.
+        let reader = state.xites.read().await;
+        for (_, path, reply) in replies {
+            assert_eq!(path, "content.json");
+            reply.send(Ok(Some(serde_json::to_vec(&root).unwrap()))).unwrap();
+        }
+        assert!(futures_util::poll!(&mut check).is_pending());
+        tokio::task::yield_now().await;
+        drop(reader);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), check)
+            .await
+            .expect("progress blocked behind an unpolled peer score");
+        assert_eq!(result, Ok(false));
+        assert_eq!(state.xites.read().await[address].check_peers, (2, 2));
     }
 
     #[tokio::test]

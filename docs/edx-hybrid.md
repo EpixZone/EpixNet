@@ -85,6 +85,30 @@ enroll a Xite or write a lasting pin.
 Overlay routing, underlying radio protocols and EpixChain ownership have
 separate trust requirements.
 
+## Conditional root checks
+
+When both authenticated peers advertise `CONDITIONAL_ROOT` (bit 10), a
+reader with a verified local root can use `CheckRoot` (request 18).
+The request carries the Xite address, a fresh 32-byte random nonce and a
+32-byte check. Older peers, missing roots and child manifests use
+`GetSigned`.
+
+Both sides use BLAKE3 derive-key mode with context `EpixNet EDX2 CheckRoot v1`.
+The input in order is the nonce, the address length in bytes as a
+little-endian u64, the UTF-8 address and the exact signed file bytes.
+The first 32 output bytes form the check. The next 32 form the reply.
+
+The server reads the root under the same serving rules as `GetSigned`.
+On a match it sends one terminal `RootMatch` (response 14). The reader
+accepts only the expected reply to this request. On a difference the
+server streams the full signed root in the same exchange. The reader
+applies the usual byte limits, signer checks and file verification.
+
+A match registers interest on the authenticated connection so the peer
+can push updates back. It only answers for that peer. Other peers may
+have newer roots, and child manifests and merge records can change
+independently of the root.
+
 ## EVX activation
 
 For program execution, verified inspection of a complete Xite also records

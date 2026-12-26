@@ -782,7 +782,19 @@ async fn handle(
     inc: Incoming,
 ) {
     let stream = inc.stream;
-    if let Req::GetSigned { xite, .. } | Req::ListSigned { xite, .. } | Req::Pex { xite, .. } = &inc.req {
+    if matches!(&inc.req, Req::CheckRoot { .. })
+        && !caps::supports(ctx.caps & identity.caps, caps::CONDITIONAL_ROOT)
+    {
+        let _ = conn.respond(stream, Resp::Err {
+            code: err::UNSUPPORTED, msg: "conditional root check not negotiated".into(),
+        }).await;
+        return;
+    }
+    if let Req::GetSigned { xite, .. }
+        | Req::CheckRoot { xite, .. }
+        | Req::ListSigned { xite, .. }
+        | Req::Pex { xite, .. } = &inc.req
+    {
         ctx.provider.note_interest(xite, UpdateSource {
             conn: conn.clone(), identity: (*identity).clone(), reach,
         }).await;
@@ -803,7 +815,10 @@ async fn handle(
             serve_bitfield(conn, ctx, stream, obj).await;
         }
         Req::GetSigned { xite, inner_path } => {
-            serve_get_signed(conn, ctx, stream, xite, inner_path).await;
+            serve_get_signed(conn, ctx, stream, xite, inner_path, None).await;
+        }
+        Req::CheckRoot { xite, nonce, check } => {
+            serve_get_signed(conn, ctx, stream, xite, "content.json".into(), Some((nonce, check))).await;
         }
         Req::ListSigned { xite, since } => {
             let entries = ctx.provider.list_signed(&xite, since).await;
@@ -936,16 +951,27 @@ async fn serve_bitfield(conn: Conn, ctx: Arc<ServeCtx>, stream: u64, obj: ObjId)
     let _ = conn.respond(stream, resp).await;
 }
 
-/// Answer `GetSigned`: stream the signed body, or NOT_FOUND.
+/// Both requests use the same bounded, authorized read. A changed root
+/// streams the bytes we just checked without another read or round trip.
 async fn serve_get_signed(
     conn: Conn,
     ctx: Arc<ServeCtx>,
     stream: u64,
     xite: String,
     inner_path: String,
+    condition: Option<([u8; 32], [u8; 32])>,
 ) {
     match ctx.provider.get_signed(&xite, &inner_path).await {
-        Some(bytes) => serve_signed(conn, stream, bytes).await,
+        Some(bytes) => {
+            if let Some((nonce, check)) = condition {
+                let (digest, proof) = crate::msg::root_challenge(&xite, &nonce, &bytes);
+                if digest == check {
+                    let _ = conn.respond(stream, Resp::RootMatch { proof: proof.into() }).await;
+                    return;
+                }
+            }
+            serve_signed(conn, stream, bytes).await;
+        }
         None => {
             let _ = conn
                 .respond(
@@ -1822,6 +1848,60 @@ mod tests {
 
     fn ctx_for(store: Arc<Store>, provider: Fixture) -> ServeCtx {
         ServeCtx { now: || 0, ..ServeCtx::new(store, Arc::new(provider), TEST_KEY.into()) }
+    }
+
+    #[tokio::test]
+    async fn conditional_root_requires_both_caps_and_keeps_legacy_get_signed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let cap = caps::CONDITIONAL_ROOT;
+        for (local, remote) in [(cap, 0), (0, cap), (0, 0)] {
+            let mut ctx = ctx_for(store.clone(), Fixture { signed: Some(b"root".to_vec()), block: false });
+            ctx.caps = local;
+            let (a, b) = tokio::io::duplex(4096);
+            let (client, _incoming) = Conn::start(a, true);
+            let (server, incoming) = Conn::start(b, false);
+            let identity = PeerIdentity { caps: remote, ..(*peer()).clone() };
+            let task = tokio::spawn(serve_authenticated(
+                server, incoming, Arc::new(ctx), identity, Reach::Overlay,
+            ));
+            let nonce = [1; 32];
+            let (check, _) = crate::msg::root_challenge("forum", &nonce, b"root");
+            let req = Req::CheckRoot { xite: "forum".into(), nonce, check: check.into() };
+            let reply = client.request(req).await.unwrap();
+            assert!(matches!(reply, Resp::Err { code: err::UNSUPPORTED, .. }));
+            let root = crate::fetch::fetch_signed(&client, "forum", "content.json").await.unwrap();
+            assert_eq!(root, b"root");
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_root_only_matches_exact_bytes_and_bounds_streamed_changes() {
+        use crate::fetch::check_root_bounded;
+        let dir = tempfile::tempdir().unwrap();
+        let root = vec![7; BATCH_BUDGET * 2 + 1];
+        let mut ctx = ctx_for(store_in(&dir), Fixture { signed: Some(root.clone()), block: false });
+        ctx.caps |= caps::CONDITIONAL_ROOT;
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, incoming) = Conn::start(b, false);
+        let identity = PeerIdentity { caps: caps::CONDITIONAL_ROOT, ..(*peer()).clone() };
+        let task = tokio::spawn(serve_authenticated(
+            server, incoming, Arc::new(ctx), identity, Reach::Overlay,
+        ));
+        let size = root.len();
+        let reply = check_root_bounded(&client, "forum", &root, size).await.unwrap();
+        assert!(reply.is_none());
+        let mut previous = root.clone();
+        previous[size - 1] ^= 1;
+        let reply = check_root_bounded(&client, "forum", &previous, size).await.unwrap();
+        assert_eq!(reply.unwrap(), root);
+        let too_big = check_root_bounded(&client, "forum", b"old", size - 1).await;
+        assert_eq!(too_big.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        let local = check_root_bounded(&client, "forum", &root, size - 1).await;
+        assert_eq!(local.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        task.abort();
     }
 
     #[tokio::test]
