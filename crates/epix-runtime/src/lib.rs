@@ -1363,7 +1363,7 @@ async fn update_xite(
     let nearby_profile = !state.nearby_profile_candidates(&address).await.is_empty();
     // Use the same eligible sources as the pull itself. A tracker can serve
     // a signed update even if it knows no other peers for this xite.
-    let ready = nearby_profile || !state.update_candidate_peers(&address, 10).await.is_empty();
+    let ready = nearby_profile || state.has_update_candidate(&address).await;
     if !request.periodic && !ready {
         return None;
     }

@@ -1,8 +1,9 @@
-//! Limit outbound Xite work before it can open a socket. Discovery, the
+//! Limit outbound work per Xite and network before it can open a socket. Discovery, the
 //! node-wide control pool and serving inbound requests have separate limits.
 //! Taking an incoming session for an outbound request does use a slot.
 
 use super::{Link, LinkActivityState, LinkKey, LinkPool, PeerAddr, PooledLink, XiteUse};
+use epix_core::PeerNetwork;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
@@ -23,7 +24,7 @@ struct Rank {
 #[derive(Default)]
 pub(super) struct PeerBudget {
     endpoints: HashMap<PeerAddr, HashMap<String, Lease>>,
-    last_rotation: HashMap<String, Instant>,
+    last_rotation: HashMap<(String, PeerNetwork), Instant>,
 }
 
 struct Lease {
@@ -100,7 +101,8 @@ impl LinkPool {
         let mut budget = self.peer_budget.lock().expect("peer budget");
         let mut links = self.conns.lock().expect("link pool");
         budget.reap(&mut links);
-        let occupied = budget.trim(address, limit, &mut links);
+        let network = peer.peer_network();
+        let occupied = budget.trim(address, network, limit, &mut links);
         if let Some(lease) = budget
             .endpoints
             .get_mut(peer)
@@ -114,11 +116,13 @@ impl LinkPool {
             let replacement = if occupied >= limit {
                 let allow_host = match purpose {
                     XiteUse::Request => false,
-                    XiteUse::RootProbe => !budget.last_rotation.contains_key(address),
+                    XiteUse::RootProbe => !budget
+                        .last_rotation
+                        .contains_key(&(address.to_owned(), network)),
                     XiteUse::ObjectSearch => true,
                 };
                 let (victim, rank) = budget
-                    .ranks(address, &links)
+                    .ranks(address, network, &links)
                     .into_iter()
                     .filter(|(_, rank)| !rank.busy && (allow_host || !rank.host))
                     .min_by(|(_, a), (_, b)| a.cmp(b))?;
@@ -144,7 +148,7 @@ impl LinkPool {
                 if host && matches!(purpose, XiteUse::RootProbe) {
                     budget
                         .last_rotation
-                        .insert(address.to_owned(), Instant::now());
+                        .insert((address.to_owned(), network), Instant::now());
                 }
             }
             budget.endpoints.entry(peer.clone()).or_default().insert(
@@ -168,7 +172,11 @@ impl LinkPool {
         let mut budget = self.peer_budget.lock().expect("peer budget");
         let mut links = self.conns.lock().expect("link pool");
         budget.reap(&mut links);
-        budget.trim(address, limit, &mut links);
+        // Settings apply to every network, including ones with no new
+        // dials. A paused Xite releases its idle leases on all of them.
+        for network in PeerNetwork::ALL {
+            budget.trim(address, network, limit, &mut links);
+        }
     }
 }
 
@@ -195,15 +203,23 @@ impl PeerBudget {
 
     /// Retiring an active lease blocks new requests but lets its current
     /// users finish. Lowering a limit can retire many leases in one pass.
-    fn trim(&mut self, address: &str, limit: usize, links: &mut Links) -> usize {
+    fn trim(
+        &mut self,
+        address: &str,
+        network: PeerNetwork,
+        limit: usize,
+        links: &mut Links,
+    ) -> usize {
         let count = self
             .endpoints
-            .values()
-            .filter(|leases| leases.get(address).is_some_and(|l| !l.retiring))
+            .iter()
+            .filter(|(peer, leases)| {
+                peer.peer_network() == network && leases.get(address).is_some_and(|l| !l.retiring)
+            })
             .count();
         if count > limit {
             let extra = count - limit;
-            let mut ranked: Vec<_> = self.ranks(address, links).into_iter().collect();
+            let mut ranked: Vec<_> = self.ranks(address, network, links).into_iter().collect();
             ranked.select_nth_unstable_by(extra - 1, |(_, a), (_, b)| a.cmp(b));
             let victims = ranked
                 .into_iter()
@@ -217,10 +233,16 @@ impl PeerBudget {
 
     /// One pass over the endpoints and one over all lanes, even when a
     /// hundred Xites share the same set of relays.
-    fn ranks<'a>(&'a self, address: &str, links: &Links) -> HashMap<&'a PeerAddr, Rank> {
+    fn ranks<'a>(
+        &'a self,
+        address: &str,
+        network: PeerNetwork,
+        links: &Links,
+    ) -> HashMap<&'a PeerAddr, Rank> {
         let mut candidates: HashMap<_, _> = self
             .endpoints
             .iter()
+            .filter(|(peer, _)| peer.peer_network() == network)
             .filter_map(|(peer, leases)| {
                 let lease = leases.get(address)?;
                 (!lease.retiring).then_some((
@@ -381,6 +403,20 @@ mod tests {
         PeerAddr::Ip(([192, 0, 2, 1], 20_000 + id as u16).into())
     }
 
+    fn onion(id: usize) -> PeerAddr {
+        PeerAddr::Onion {
+            host: format!("peer{id}"),
+            port: 26552,
+        }
+    }
+
+    fn i2p(id: usize) -> PeerAddr {
+        PeerAddr::I2p {
+            dest: format!("peer{id}.b32"),
+            port: 0,
+        }
+    }
+
     fn connect(pool: &LinkPool, peer: &PeerAddr, lane: u8) -> DuplexStream {
         let (local, remote) = tokio::io::duplex(1024);
         let (conn, _incoming) = Conn::start(local, true);
@@ -405,6 +441,65 @@ mod tests {
         permit.commit(&link);
         let reply = format!(r#"{{"address":"{address}","modified":1}}"#);
         link.3.note_root(address, Some(reply.as_bytes()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_hosts_per_network_with_independent_rotation_and_live_limits() {
+        let pool = Arc::new(LinkPool::default());
+        let mut remotes = Vec::new();
+        for network in [onion, i2p] {
+            for id in 1..=8 {
+                let p = network(id);
+                remotes.push(connect(&pool, &p, 0));
+                signed(&pool, "talk", &p, 8);
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            assert!(pool.reserve_xite("talk", &network(9), 8).is_none());
+        }
+        assert_eq!(pool.xite_lanes("talk").len(), 16);
+        assert_eq!(pool.live_peer_counts().total, 16);
+        for network in [i2p, onion] {
+            let p = network(9);
+            let probe = pool.reserve_xite_probe("talk", &p, 8).unwrap();
+            assert!(pool.live(&network(1), 0).is_none());
+            remotes.push(connect(&pool, &p, 0));
+            signed(&pool, "talk", &p, 8);
+            drop(probe);
+            assert!(pool.reserve_xite_probe("talk", &network(10), 8).is_none());
+        }
+        assert_eq!(pool.xite_lanes("talk").len(), 16);
+        let reading = pool.reserve_xite("talk", &i2p(2), 8).unwrap();
+        pool.set_xite_limit("talk", 1);
+        assert_eq!(pool.xite_lanes("talk").len(), 2);
+        assert!(pool.live(&i2p(2), 0).is_some());
+        assert!(pool.live(&onion(9), 0).is_some());
+        pool.set_xite_limit("talk", 0);
+        assert!(pool.live(&onion(9), 0).is_none());
+        assert!(pool.live(&i2p(2), 0).is_some());
+        drop(reading);
+        assert_eq!(pool.live_peer_counts().total, 0);
+    }
+
+    #[test]
+    fn mixed_pending_dials_obey_both_their_network_and_the_shared_node_cap() {
+        let pool = Arc::new(LinkPool::default());
+        let mut pending = Vec::new();
+        for id in 0..MAX_XITE_ENDPOINTS / 2 {
+            let xite = format!("site-{}", id / 8);
+            for network in [onion, i2p] {
+                pending.push(pool.reserve_xite(&xite, &network(id), 8).unwrap());
+                if id % 8 == 7 {
+                    assert!(pool
+                        .reserve_xite_fallback(&xite, &network(id + 1), 8)
+                        .is_none());
+                }
+            }
+        }
+        assert_eq!(pending.len(), MAX_XITE_ENDPOINTS);
+        assert!(pool.reserve_xite("another", &i2p(999), 8).is_none());
+        assert!(pool.reserve_xite("another", &onion(0), 8).is_some());
+        drop(pending.pop());
+        assert!(pool.reserve_xite("another", &i2p(999), 8).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -697,7 +792,8 @@ mod tests {
         };
         let _remote = connect(&pool, &session, 0);
         signed(&pool, "test", &session, 1);
-        assert!(pool.reserve_xite("test", &peer(1), 1).is_none());
+        assert!(pool.reserve_xite("test", &onion(1), 1).is_none());
+        assert!(pool.reserve_xite("test", &i2p(1), 1).is_some());
         pool.set_xite_limit("test", 0);
         assert!(pool.live(&session, 0).is_some());
         assert!(pool.live_peer_counts().roots.is_empty());

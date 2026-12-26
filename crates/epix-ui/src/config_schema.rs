@@ -13,9 +13,10 @@
 
 use crate::state::{DEFAULT_CHAIN_EVM_RPC_URL, DEFAULT_CHAIN_EXPLORER_URL, DEFAULT_VOLUNTEER_QUOTA};
 
+/// A single outbound limit applied independently per Xite and network.
 pub const DEFAULT_PEER_LIMIT: usize = 8;
 pub const MAX_PEER_LIMIT: usize = 128;
-pub const PEER_LIMIT_ERROR: &str = "Enter a whole number from 1 to 128 peers.";
+pub const PEER_LIMIT_ERROR: &str = "Enter a whole number from 1 to 128 peers per network.";
 
 /// Editable node config keys shown on the Config page:
 /// `(section, key, label, default, kind)`. Keep each section contiguous.
@@ -41,7 +42,7 @@ pub const CONFIG_SCHEMA: &[(&str, &str, &str, &str, &str)] = &[
     ("Background sync", "mobile_sync_interval_minutes", "Sync interval (minutes)", "0", "minutes"),
     // --- Network
     ("Network", "offline", "Offline mode", "false", "bool"),
-    ("Network", "peer_limit", "Default maximum peers per Xite", "8", "text"),
+    ("Network", "peer_limit", "Default peer limit per network", "8", "text"),
     (
         "Network",
         "fileserver_ip_type",

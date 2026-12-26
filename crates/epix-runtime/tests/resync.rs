@@ -50,6 +50,85 @@ async fn spawn_edx_seeder(address: &str, src: XiteStorage) -> (std::net::SocketA
     (addr, store_dir)
 }
 
+/// Only transport routing is simulated. Each endpoint has a separate
+/// loopback server, authenticated identity and signed Xite manifest.
+#[tokio::test]
+async fn a_full_tor_pool_can_still_verify_eight_i2p_hosts() {
+    use epix_transport::{PeerStream, Transport};
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct TestRouter(HashMap<PeerAddr, std::net::SocketAddr>);
+
+    #[async_trait::async_trait]
+    impl Transport for TestRouter {
+        fn scheme(&self) -> &'static str { "loopback" }
+        async fn dial(&self, peer: &PeerAddr) -> epix_core::Result<PeerStream> {
+            TcpTransport.dial(&PeerAddr::Ip(self.0[peer])).await
+        }
+    }
+
+    async fn expect_hosts(client: &AppState, address: &str, tor: usize, i2p: usize) {
+        // The production monitor publishes asynchronously after verifying
+        // the served roots against the local signed manifest.
+        let mut events = client.subscribe_events();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let hosts = &client.sidebar_details(address).await["connected_by_network"];
+                if hosts["onion"] == tor && hosts["i2p"] == i2p {
+                    assert_eq!(client.xite_info(address).await["connected_peers"], tor + i2p);
+                    return;
+                }
+                events.recv().await.unwrap();
+            }
+        }).await.unwrap_or_else(|_| panic!("expected {tor} onion hosts and {i2p} I2P hosts"));
+    }
+
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let manifest = signed_content(&key, &address, 100.0, json!({}));
+    let dir = tempfile::tempdir().unwrap();
+    let storage = XiteStorage::new(dir.path().join("data").join(&address));
+    storage.write("content.json", &manifest).unwrap();
+    let client = AppState::with_data_dir("reader", dir.path());
+    client.add_xite(&address, XiteEntry {
+        storage: storage.clone(),
+        content: None,
+    }).await;
+    epix_runtime::edx::enable_serving(&client, dir.path(), epix_crypt::new_seed(), None)
+        .await.unwrap();
+    assert!(client.load_content_from_disk(&address).await);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let monitor = tokio::spawn(client.clone().monitor_live_peers(stop.clone()));
+
+    let mut stores = Vec::new();
+    let mut tor = TestRouter::default();
+    let mut i2p = TestRouter::default();
+    for id in 0..8 {
+        let (addr, store) = spawn_edx_seeder(&address, storage.clone()).await;
+        stores.push(store);
+        tor.0.insert(PeerAddr::Onion { host: format!("test{id}"), port: 26552 }, addr);
+        let (addr, store) = spawn_edx_seeder(&address, storage.clone()).await;
+        stores.push(store);
+        i2p.0.insert(PeerAddr::I2p { dest: format!("test{id}.b32"), port: 0 }, addr);
+    }
+    client.add_peers(&address, tor.0.keys().chain(i2p.0.keys()).cloned()).await;
+    client.set_transport(Arc::new(tor)).await;
+    client.set_tor_status(true, "OK").await;
+    assert!(!client.resync_xite(&address).await.unwrap());
+    expect_hosts(&client, &address, 8, 0).await;
+
+    client.set_i2p_transport(Arc::new(i2p)).await;
+    client.set_i2p_status(json!({"phase": "Ready"})).await;
+    assert!(!client.resync_xite(&address).await.unwrap());
+    expect_hosts(&client, &address, 8, 8).await;
+
+    client.config_set("peer_limit", json!("2")).await;
+    expect_hosts(&client, &address, 2, 2).await;
+    stop.notify_one();
+    monitor.await.unwrap();
+}
+
 #[tokio::test]
 async fn runtime_resyncs_a_published_update() {
     let priv_hex = "11b913374fe145476b2798a4f6b88753c6228d8ea950f905723bcdbb343df0e7";

@@ -936,6 +936,10 @@ async function testXiteSigners(newPage) {
     results.cases.push("interface locale updates tabs and map state without translating xite titles");
 
     const peerLimit = page.locator("#input-peer-limit");
+    assert.equal(await page.locator('label[for="input-peer-limit"]').textContent(), "Maximum outbound peers per network");
+    const peerHelp = page.locator("#peer-limit-help");
+    assert.match(await peerHelp.textContent(), /Tor and I2P count separately\. IP via Tor counts toward Tor\./);
+    assert.match(await peerHelp.textContent(), /Leave blank to use the default \(8\)\.$/);
     assert.equal(await page.locator(".sidebar-peer-total b").textContent(), "2");
     const networkRows = () => page.locator(".sidebar-peer-networks tr")
       .evaluateAll(rows => rows.map(row => Array.from(row.cells, cell => cell.textContent)));
@@ -971,7 +975,8 @@ async function testXiteSigners(newPage) {
     await refresh(page, "Default peer limit changed");
     assert.equal(await peerLimit.inputValue(), "");
     assert.equal(await peerLimit.getAttribute("placeholder"), "10");
-    results.cases.push("per-Xite peer limit, numeric validation, draft retention and inheritance");
+    assert.match(await peerHelp.textContent(), /default \(10\)\.$/);
+    results.cases.push("per-network limit for a Xite, numeric validation, draft retention and inheritance");
 
     await page.locator("#peer-endpoint").fill("  192.0.2.10:42424  ");
     const added = await command(page, "peerAdd", () => page.locator("#peer-endpoint").press("Enter"));

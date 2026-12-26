@@ -3440,15 +3440,23 @@ impl RuntimeEdxFetcher {
             let (_, limit) = this.state.xite_peer_limit(&address).await;
             let mut outcomes: Vec<(PeerAddr, bool)> = Vec::new();
             let mut join = tokio::task::JoinSet::new();
-            let mut pending = peers.into_iter();
+            let mut pending = std::collections::VecDeque::from(peers);
+            let mut active = HashMap::new();
             let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
-                while join.len() < SESSION_DIAL_CONCURRENCY.min(limit)
+                while join.len() < SESSION_DIAL_CONCURRENCY
                     && !tx.is_closed()
                     && (dial_count.load(std::sync::atomic::Ordering::Relaxed) < 8
                         || !found.load(std::sync::atomic::Ordering::Relaxed))
                 {
-                    let Some(peer) = pending.next() else { break };
+                    // A slow dial can occupy the last slot on its network.
+                    // Keep its other candidates queued for fallback, while
+                    // letting a different network start immediately.
+                    let Some(index) = pending.iter().position(|peer| {
+                        let network = peer.peer_network();
+                        active.values().filter(|&&n| n == network).count() < limit
+                    }) else { break };
+                    let peer = pending.remove(index).expect("pending peer");
                     let (key, current) = this.state.xite_peer_limit(&address).await;
                     let Some(permit) = this.link_pool.reserve_xite_fallback(&key, &peer, current) else {
                         // A local capacity decision is not a failed dial.
@@ -3461,13 +3469,20 @@ impl RuntimeEdxFetcher {
                     let address = address.clone();
                     let tx = tx.clone();
                     let found = found.clone();
-                    join.spawn(async move {
+                    let network = peer.peer_network();
+                    let task = join.spawn(async move {
                         this.dial_peer_for_session(peer, address, id, tx, &found, permit).await
                     });
+                    active.insert(task.id(), network);
                 }
-                let Some(res) = join.join_next().await else { break };
-                let Ok((peer, dialed)) = res else { continue };
-                outcomes.push((peer, dialed));
+                let Some(res) = join.join_next_with_id().await else { break };
+                match res {
+                    Ok((task, outcome)) => {
+                        active.remove(&task);
+                        outcomes.push(outcome);
+                    }
+                    Err(error) => { active.remove(&error.id()); }
+                }
             }
             // Release the joiner channel BEFORE the scoring await. Scoring
             // takes the xites write lock; holding `tx` across it means a
@@ -4147,14 +4162,19 @@ impl RuntimeEdxFetcher {
     /// note_edx_dials), late ones included, so a dead peer sinks and a live one
     /// rises - without that the clone kept redialing the same unranked top-N
     /// and gave up while a reachable seeder sat lower.
-    async fn open_session(&self, address: &str, peers: &[PeerAddr], cap: usize) -> Session {
+    async fn open_session(&self, address: &str, mut peers: Vec<PeerAddr>, cap: usize) -> Session {
         let mut join = tokio::task::JoinSet::new();
         let (_, limit) = self.state.xite_peer_limit(address).await;
-        let slots = Arc::new(tokio::sync::Semaphore::new(limit));
-        for peer in peers.iter().take(cap).cloned() {
+        // Bound this transfer's total fanout while giving each network a
+        // chance, even if the highest-ranked peers all use the same one.
+        epix_ui::state::interleave_networks(&mut peers);
+        let mut network_slots = HashMap::new();
+        for peer in peers.into_iter().take(cap) {
             let this = self.clone();
             let address = address.to_owned();
-            let slots = slots.clone();
+            let slots = network_slots.entry(peer.peer_network())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(limit)))
+                .clone();
             join.spawn(async move {
                 // Give later candidates a chance after an unsuccessful first wave.
                 let _slot = slots.acquire().await.expect("session owns its dial slots");
@@ -6118,7 +6138,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // Dial the peers ONCE and GetSigned every path over the reused links,
         // so a forum's N user content.json files cost N requests on live
         // connections, not N dials per peer.
-        let session = self.open_session(address, &peers, 8).await;
+        let session = self.open_session(address, peers, 8).await;
         if session.is_empty() {
             return HashMap::new();
         }
@@ -6485,7 +6505,8 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // Dial the peers ONCE, then fetch every remaining file over the reused
         // links. A file no session peer holds (or that the swarm can't
         // complete) goes to `missed` for the worker.
-        let session = self.open_session(address, &peers, 8).await;
+        let candidate_count = peers.len();
+        let session = self.open_session(address, peers, 8).await;
         if session.is_empty() {
             // This was silent, and a whole failed clone looked identical to
             // one that never tried the network. Say what happened.
@@ -6495,7 +6516,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
                     format!(
                         "EDX {address}: no session peer answered ({} candidate(s)); \
                          {} file(s) to the worker",
-                        peers.len(),
+                        candidate_count,
                         pending.len()
                     ),
                 )

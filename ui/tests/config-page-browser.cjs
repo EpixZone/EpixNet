@@ -78,6 +78,10 @@ async function run() {
     assert.ok(await field("ui_port").isVisible(), "reveal a hidden invalid input before focusing it");
     await page.locator(".undo:visible").click();
     await category("Network");
+    assert.equal(await page.locator('label[for="field-peer_limit"]').innerText(), "Default peer limit per network");
+    const peerHelp = await page.locator("#help-peer_limit").textContent();
+    assert.match(peerHelp, /each Xite up to 8 outbound peers over Tor and 8 over I2P/);
+    assert.match(peerHelp, /IP peers reached via Tor count toward the Tor limit/);
     assert.equal(await field("peer_limit").inputValue(), "8");
     for (const invalid of ["0", "1.5", "129"]) {
       await field("peer_limit").fill(invalid);

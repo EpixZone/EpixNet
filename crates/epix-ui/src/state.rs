@@ -39,6 +39,7 @@ pub mod native_radio;
 
 use epix_core::{Address, AttemptError, DeferredAttempt, PeerAddr};
 use epix_db::{Database, DbSchema};
+pub use epix_peer::interleave_networks;
 use epix_peer::{DialableNets, Peer, PeerCounts, Peers};
 use epix_transport::Transport;
 use epix_user::{NewXiteData, User};
@@ -15089,7 +15090,7 @@ impl AppState {
         // content.json" and never reached the actual seeder, so an updated
         // xite kept serving the stale copy while reporting "Updated".
         let (_, peer_limit) = self.xite_peer_limit(address).await;
-        let peers = self.update_candidate_peers(address, peer_limit.max(10)).await;
+        let peers = self.root_update_candidate_peers(address, peer_limit.max(10)).await;
         if peers.is_empty() {
             return Err("no known peers to ask".into());
         }
@@ -15132,18 +15133,21 @@ impl AppState {
         // Keep the per-peer deadlines and limit simultaneous dials per site.
         use futures_util::stream::{FuturesUnordered, StreamExt};
         self.set_check_progress(address, 0, peers.len()).await;
-        let mut remaining = peers.iter();
+        let mut remaining = update_sync::ProbeQueue::new(&peers, peer_limit);
         let mut probes = FuturesUnordered::new();
-        for peer in remaining.by_ref().take(peer_limit.min(4)) {
-            probes.push(self.resync_probe_peer(address, &canonical, peer));
-        }
         let mut probed = 0;
-        while let Some(result) = probes.next().await {
+        loop {
+            while probes.len() < 4 {
+                let Some((network, peer)) = remaining.start() else { break };
+                let key = &canonical;
+                probes.push(async move {
+                    (network, self.resync_probe_peer(address, key, peer).await)
+                });
+            }
+            let Some((network, result)) = probes.next().await else { break };
+            remaining.finish(network);
             probed += 1;
             self.set_check_progress(address, probed, peers.len()).await;
-            if let Some(peer) = remaining.next() {
-                probes.push(self.resync_probe_peer(address, &canonical, peer));
-            }
             let Some((new, bytes, source)) = result else {
                 continue;
             };
@@ -15436,7 +15440,11 @@ impl AppState {
         // them, and every fetch then ground through its full timeout: a clone
         // that should take seconds stalled for many minutes and then failed as
         // "incomplete", leaving nothing on disk to serve.
-        let mut out = self.connectable_peers(address, limit).await;
+        let out = self.connectable_peers(address, limit).await;
+        self.append_fetch_seeds(address, out).await
+    }
+
+    async fn append_fetch_seeds(&self, address: &str, mut out: Vec<PeerAddr>) -> Vec<PeerAddr> {
         let mut seen: std::collections::HashSet<String> =
             out.iter().map(|p| p.to_string()).collect();
         // A tracker seed is rebuilt fresh from the tracker list every pass, so

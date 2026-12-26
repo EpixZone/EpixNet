@@ -220,15 +220,20 @@ Open **Config** and choose a category, or press `/` to search across all
 settings by name or config key. Edits stay with you as you move between
 categories. Use **Review changes** to see them together before saving.
 
-Each Xite can use up to 8 outbound peers by default. Change **Network >
-Default maximum peers per Xite** to a number from 1 to 128. To give one
-Xite a different limit, open **Xite properties > Overview**, enter a value
-under **Maximum peers for this Xite** and choose **Save limit**. Clear the
-field and save to follow the default again. Xites share connections, with
-up to 128 distinct outbound peer addresses across Xites. If all slots
-hold known hosts, an update check can swap an idle host for a new source
-once per minute. Active transfers can finish. Incoming requests and peer
-discovery have separate limits.
+Each Xite applies the same outbound peer limit separately to each network.
+The default allows up to 8 peers over Tor and 8 over I2P per Xite.
+Onion addresses and IP addresses reached via Tor share the Tor limit.
+
+Set **Network > Default peer limit per network** to a number from 1 to 128.
+To override it for one Xite, open **Xite properties > Overview**, enter a
+value under **Maximum outbound peers per network** and choose **Save limit**.
+Clear the field and save to use the default again.
+
+Xites share connections, with up to 128 distinct outbound peer addresses
+across all Xites and networks combined. When a network's slots are full,
+an update check can replace one idle host on that network per minute.
+Active transfers can finish. Incoming requests and peer discovery have
+separate limits.
 
 Under **Storage**, **Optional files for new xites** controls what to download
 by default. If a publisher blocks preloading, **Preload or use on demand**

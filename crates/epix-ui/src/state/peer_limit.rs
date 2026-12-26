@@ -1,5 +1,5 @@
-//! A Xite inherits the node setting until the user saves an override.
-//! The transport accounts links against the canonical Xite, including aliases.
+//! A Xite inherits the node's per-network limit until the user saves an override.
+//! The transport counts peers separately by network. Aliases share the canonical Xite's limits.
 use super::{canonical_address, AppState};
 use crate::config_schema::{peer_limit, DEFAULT_PEER_LIMIT, MAX_PEER_LIMIT};
 

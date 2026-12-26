@@ -1,8 +1,40 @@
 //! One registration's progress for this process. Persisted peer counts and
 //! tracker replies say nothing about whether this copy has been checked.
 use super::{AppState, PeerAddr, UpdateOutcome};
+use epix_core::PeerNetwork;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+/// Keep the per-network limit even when replies arrive out of order. A
+/// free I2P slot should start another I2P check while Tor is still busy.
+pub(super) struct ProbeQueue<'a> {
+    pending: VecDeque<&'a PeerAddr>,
+    active: HashMap<PeerNetwork, usize>,
+    limit: usize,
+}
+
+impl<'a> ProbeQueue<'a> {
+    pub(super) fn new(peers: &'a [PeerAddr], limit: usize) -> Self {
+        Self { pending: peers.iter().collect(), active: HashMap::new(), limit }
+    }
+
+    pub(super) fn start(&mut self) -> Option<(PeerNetwork, &'a PeerAddr)> {
+        // Finish against the same slot even if routing changes mid-probe.
+        let (index, network) = self.pending.iter().enumerate().find_map(|(index, peer)| {
+            let network = peer.peer_network();
+            (self.active.get(&network).copied().unwrap_or(0) < self.limit)
+                .then_some((index, network))
+        })?;
+        let peer = self.pending.remove(index)?;
+        *self.active.entry(network).or_default() += 1;
+        Some((network, peer))
+    }
+
+    pub(super) fn finish(&mut self, network: PeerNetwork) {
+        *self.active.get_mut(&network).expect("probe was active") -= 1;
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SyncProgress {
@@ -245,13 +277,40 @@ impl AppState {
     /// Unlike general fetches, an update must never probe a fallback on an
     /// overlay that is still bootstrapping, or poison a peer's dial backoff.
     pub async fn update_candidate_peers(&self, address: &str, limit: usize) -> Vec<PeerAddr> {
-        let mut peers = self.fetch_candidate_peers(address, limit).await;
-        let seed = self
-            .xites
-            .read()
-            .await
-            .get(address)
-            .and_then(|x| x.sync.seed.clone());
+        let peers = self.fetch_candidate_peers(address, limit).await;
+        self.finish_update_candidates(address, peers, Some(limit)).await
+    }
+
+    /// Use the same eligibility checks as the eventual root probes. Even
+    /// when the top-ranked network is backed off, another can be ready.
+    pub async fn has_update_candidate(&self, address: &str) -> bool {
+        !self.root_update_candidate_peers(address, 1).await.is_empty()
+    }
+
+    /// Only a root probe needs to fill each network's allowance. Preserve
+    /// the overall candidate caps of connection warming and merge sweeps.
+    pub(super) async fn root_update_candidate_peers(
+        &self, address: &str, per_network: usize,
+    ) -> Vec<PeerAddr> {
+        let nets = self.dialable_networks().await;
+        let opener = self.link_opener().await;
+        let peers = {
+            let xites = self.xites.read().await;
+            let Some(xite) = xites.get(address) else { return Vec::new() };
+            xite.peers.connectable_for_updates(per_network, nets, super::now_secs(), |peer| {
+                !opener.as_ref().is_some_and(|o| o.control_dial_deferred(peer))
+            })
+        };
+        let peers = self.append_fetch_seeds(address, peers).await;
+        let mut peers = self.finish_update_candidates(address, peers, None).await;
+        super::interleave_networks(&mut peers);
+        peers
+    }
+
+    async fn finish_update_candidates(
+        &self, address: &str, mut peers: Vec<PeerAddr>, shared_limit: Option<usize>,
+    ) -> Vec<PeerAddr> {
+        let seed = self.xites.read().await.get(address).and_then(|x| x.sync.seed.clone());
         if let Some(seed) = seed {
             // A recent announce can outrank stale gossip, but keep the best
             // Xite peer first. Never resurrect a removed tracker or dial self.
@@ -277,7 +336,7 @@ impl AppState {
         // rotation on another old contact. Give one newly discovered route
         // a chance even if it missed the ranked sample. Preserve the first
         // proven peer and the announcing seed, and apply the same gates.
-        if peers.len() >= limit && limit >= 3 {
+        if shared_limit.is_some_and(|limit| peers.len() >= limit && limit >= 3) {
             if let Some(newcomer) = xite.peers.peers()
                 .filter(|p| p.time_response == 0 && p.connection_errors == 0
                     && !p.addr.is_session() && p.is_connectable() && nets.can_dial(&p.addr)
@@ -530,6 +589,54 @@ mod tests {
             assert!(state.take_xite_update_requests().contains_key(ADDRESS));
         }
         assert_eq!(state.xites.read().await[ADDRESS].sync.waiting.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn root_checks_have_separate_windows_without_expanding_other_update_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = reader(&dir).await;
+        state.set_tor_status(true, "Always").await;
+        state.set_i2p_transport(Arc::new(epix_transport::TcpTransport)).await;
+        let onion = |i| PeerAddr::Onion { host: format!("onion{i}"), port: 26552 };
+        let i2p = |i| PeerAddr::I2p { dest: format!("router{i}.b32"), port: 26552 };
+        state.add_peers(ADDRESS, (0..8).map(onion).chain((0..8).map(i2p))).await;
+        assert_eq!(state.root_update_candidate_peers(ADDRESS, 10).await.len(), 8);
+
+        state.set_i2p_status(json!({"phase":"Ready"})).await;
+        assert!(state.has_update_candidate(ADDRESS).await);
+        let peers = state.root_update_candidate_peers(ADDRESS, 10).await;
+        assert_eq!(peers.len(), 16);
+        assert!(peers.chunks_exact(2).all(|pair| pair[0].peer_network() != pair[1].peer_network()));
+        state.note_edx_dials(ADDRESS, peers.into_iter().map(|p| (p, true)).collect()).await;
+        assert_eq!(state.update_candidate_peers(ADDRESS, 10).await.len(), 10);
+
+        state.apply_peer_outcomes(
+            ADDRESS, vec![(i2p(0), epix_worker::PeerOutcome::ConnectFail)],
+        ).await;
+        state.set_tor_status(false, "Recovering").await;
+        let peers = state.root_update_candidate_peers(ADDRESS, 10).await;
+        assert_eq!(peers.len(), 7);
+        assert!(!peers.contains(&i2p(0)));
+        assert!(peers.iter().all(|p| p.peer_network() == PeerNetwork::I2p));
+    }
+
+    #[test]
+    fn a_single_slot_per_network_allows_the_faster_network_to_keep_probing() {
+        let tor = |i| PeerAddr::Onion { host: format!("onion{i}"), port: 26552 };
+        let i2p = |i| PeerAddr::I2p { dest: format!("router{i}.b32"), port: 26552 };
+        let peers = [tor(1), i2p(1), tor(2), i2p(2)];
+        let mut queue = ProbeQueue::new(&peers, 1);
+        assert_eq!(queue.start(), Some((PeerNetwork::Tor, &tor(1))));
+        assert_eq!(queue.start(), Some((PeerNetwork::I2p, &i2p(1))));
+        assert_eq!(queue.start(), None);
+        queue.finish(PeerNetwork::I2p);
+        assert_eq!(queue.start(), Some((PeerNetwork::I2p, &i2p(2))));
+        queue.finish(PeerNetwork::I2p);
+        assert_eq!(queue.start(), None);
+        queue.finish(PeerNetwork::Tor);
+        assert_eq!(queue.start(), Some((PeerNetwork::Tor, &tor(2))));
+        queue.finish(PeerNetwork::Tor);
+        assert_eq!(queue.start(), None);
     }
 
     #[tokio::test]

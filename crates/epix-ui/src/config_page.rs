@@ -258,7 +258,7 @@ fn description(key: &str) -> &'static str {
         "log_level" => "Choose which events to write to the log.",
         "mobile_sync_interval_minutes" => "Sync all active xites every 1 to 10080 minutes. Use 0 to turn sync off. Your phone schedules checks. Frequent checks can use more battery and data. Paused xites stay paused.",
         "offline" => "Stop network connections, including local discovery and mesh.",
-        "peer_limit" => "Limits outgoing peer connections for each Xite. Set a different limit in Xite properties.",
+        "peer_limit" => "A value of 8 allows each Xite up to 8 outbound peers over Tor and 8 over I2P. IP peers reached via Tor count toward the Tor limit. Override in Xite properties.",
         "fileserver_port" => "Use 0 to turn off seeding.",
         "ip_external" => "Leave blank for automatic port checks and UPnP. A manual address assumes an open port without testing it. EpixNet manages Tor and I2P addresses automatically.",
         "tor" => "Private only uses Tor or I2P as soon as either is ready. IP destinations require a Tor exit. Direct connections, LAN discovery and mesh stay off. Allowing direct IP exposes your address to peers and trackers.",

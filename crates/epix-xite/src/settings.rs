@@ -88,7 +88,7 @@ pub struct XiteSettings {
     /// Per-xite size limit override (MB); falls back to the global default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_limit: Option<i64>,
-    /// Maximum outbound peer endpoints for this Xite. Absent inherits the node setting.
+    /// Maximum outbound peer endpoints on each network for this Xite. None inherits the node setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_limit: Option<usize>,
     /// Weeks of this xite's pool that the node's user chose to keep (one of

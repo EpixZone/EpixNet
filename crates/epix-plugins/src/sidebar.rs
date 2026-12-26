@@ -609,8 +609,8 @@ fn render_sidebar(
                 .filter(|n| (1..=maximum).contains(n))
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
-            label = esc(i18n::translate(language, "Maximum peers for this Xite")),
-            hint = esc(i18n::translate(language, "Leave blank to use the default")),
+            label = esc(i18n::translate(language, "Maximum outbound peers per network")),
+            hint = esc(i18n::translate(language, "Tor and I2P count separately. IP via Tor counts toward Tor. Leave blank to use the default")),
         ),
         _ => String::new(),
     };
