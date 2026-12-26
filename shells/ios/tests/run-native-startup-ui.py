@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run production startup widgets in UIKit, without Rust or release signing.
+"""Run production startup and Tor routing widgets in UIKit, without Rust or release signing.
 
 Requires Xcode and an iOS simulator runtime matching its SDK release. Creates
 and deletes its own iPhone simulator; never changes an existing device. JSON checks,
 compiler output, extracted Swift and simctl screenshots remain in --output.
-This validates the native splash, not a complete node or WKWebView boot.
+This covers the native splash and routing controls without booting a node or WKWebView.
 
   python3 shells/ios/tests/run-native-startup-ui.py --output /tmp/epix-ios-ui
   python3 shells/ios/tests/run-native-startup-ui.py --prepare-only --output /tmp/epix-ios-ui
@@ -29,6 +29,7 @@ SIMULATOR_APP_TIMEOUT = 300
 METHODS = (
     "presentSplash", "setStartupProgress", "startStartupPolling",
     "stopStartupPolling", "pollStartupProgress", "hideSplash", "retryBoot", "pageSettled",
+    "torRoutingControls",
 )
 
 # Only the node boundary is doubled. UIView, labels, constraints, animation,
@@ -49,6 +50,8 @@ final class Node {
 @MainActor final class Shell {
     let node = Node()
     var requestedTarget: String?
+    var torClearnet = true
+    func setTorClearnet(_ on: Bool) { torClearnet = on }
     func bootNode(target: String) { requestedTarget = target }
     func syncToolbar() {}
 '''
@@ -123,7 +126,46 @@ SWIFT_CHECKS = r'''
             return
         }
         check(isLandscape == (scenario == "landscape"), "actual window orientation is \(scenario)")
+        exerciseTorWarning(host)
         exerciseLifecycle(host)
+    }
+
+    func exerciseTorWarning(_ host: UIView) {
+        let scroll = UIScrollView(frame: host.bounds)
+        host.addSubview(scroll)
+        defer { scroll.removeFromSuperview() }
+        for initial in [false, true] {
+            shell.torClearnet = initial
+            let controls = shell.torRoutingControls(in: scroll)
+            controls.translatesAutoresizingMaskIntoConstraints = false
+            scroll.addSubview(controls)
+            NSLayoutConstraint.activate([
+                controls.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+                controls.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+                controls.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+                controls.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+                controls.widthAnchor.constraint(equalToConstant: 280)
+            ])
+            defer { controls.removeFromSuperview() }
+            guard let toggle = descendants(controls).compactMap({ $0 as? UISwitch }).first,
+                  let warning = controls.arrangedSubviews.last,
+                  let label = descendants(warning).compactMap({ $0 as? UILabel }).first else {
+                check(false, "Tor switch and wallet warning exist")
+                return
+            }
+            check(label.text?.contains("wallet features") == true, "warning explains wallet impact")
+            check(toggle.isOn == initial && warning.isHidden != initial, "warning uses saved routing choice")
+            for on in [!initial, initial] {
+                toggle.isOn = on
+                toggle.sendActions(for: .valueChanged)
+                check(shell.torClearnet == on && warning.isHidden != on, "warning follows Tor switch")
+                if on {
+                    scroll.layoutIfNeeded()
+                    let needed = label.sizeThatFits(CGSize(width: label.bounds.width, height: .greatestFiniteMagnitude))
+                    check(label.bounds.width > 0 && label.bounds.height + 1 >= needed.height, "wallet warning fits a narrow panel")
+                }
+            }
+        }
     }
 
     func exerciseLifecycle(_ host: UIView) {
@@ -276,7 +318,7 @@ def prepare(output):
     (output / "source.json").write_text(json.dumps({
         "source": str(source_path.relative_to(ROOT.parent.parent)),
         "sha256": hashlib.sha256(source.encode()).hexdigest(), "methods": METHODS,
-        "scope": "Production UIKit startup methods; node lifecycle is a fixture double. No Rust or WebKit boot.",
+        "scope": "Production UIKit startup and routing widgets with a simulated node and settings store.",
     }, indent=2) + "\n")
     return app
 

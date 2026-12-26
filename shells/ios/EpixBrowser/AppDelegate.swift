@@ -792,9 +792,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
                 lines.append("Xite: \(self.currentDisplay)")
             }
             if st.enabled {
-                lines.append(self.torClearnet
-                    ? "Tor: on - clearnet routed through Tor"
-                    : "Tor: ready - onion peers reachable")
+                // Keep node readiness independent of the live browser switch.
+                lines.append("Tor: ready")
             } else if st.status == "Bootstrapping" {
                 lines.append("Tor: connecting…")
             } else if st.status == "Failed" {
@@ -826,16 +825,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         infoLabel.text = info
         infoLabel.numberOfLines = 0
         infoLabel.font = .systemFont(ofSize: 14)
-
-        let toggleLabel = UILabel()
-        toggleLabel.text = "Route clearnet through Tor"
-        toggleLabel.font = .systemFont(ofSize: 14)
-        let toggle = UISwitch()
-        toggle.isOn = torClearnet
-        toggle.addTarget(self, action: #selector(torClearnetChanged(_:)), for: .valueChanged)
-        let toggleRow = UIStackView(arrangedSubviews: [toggleLabel, toggle])
-        toggleRow.axis = .horizontal
-        toggleRow.spacing = 8
 
         let badgeLabel = UILabel()
         badgeLabel.text = "Show an app icon badge during background sync and EVX jobs"
@@ -875,11 +864,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
         done.addTarget(self, action: #selector(dismissPanel), for: .touchUpInside)
         done.contentHorizontalAlignment = .trailing
 
-        let stack = UIStackView(arrangedSubviews: [title, infoLabel, toggleRow, badgeRow, nearby, sync, done])
+        let scroll = UIScrollView()
+        let routing = torRoutingControls(in: scroll)
+        let stack = UIStackView(arrangedSubviews: [title, infoLabel, routing, badgeRow, nearby, sync, done])
         stack.axis = .vertical
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         vc.view.addSubview(scroll)
         scroll.addSubview(stack)
@@ -897,6 +887,51 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
         ])
         window?.rootViewController?.present(vc, animated: true)
+    }
+
+    private func torRoutingControls(in scroll: UIScrollView) -> UIStackView {
+        let toggleLabel = UILabel()
+        toggleLabel.text = "Route clearnet through Tor"
+        toggleLabel.font = .systemFont(ofSize: 14)
+        toggleLabel.numberOfLines = 0
+        let toggle = UISwitch()
+        toggle.accessibilityLabel = toggleLabel.text
+        toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
+        toggle.isOn = torClearnet
+        let toggleRow = UIStackView(arrangedSubviews: [toggleLabel, toggle])
+        toggleRow.alignment = .center
+        toggleRow.spacing = 8
+
+        let warningIcon = UIImageView(image: UIImage(systemName: "exclamationmark.triangle.fill"))
+        warningIcon.tintColor = .systemOrange
+        warningIcon.isAccessibilityElement = false
+        warningIcon.setContentHuggingPriority(.required, for: .horizontal)
+        warningIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let warningText = UILabel()
+        warningText.text = "Many wallet features may be unreliable over Tor. Some providers block Tor, so balances may not load and transactions may fail to send."
+        warningText.font = .preferredFont(forTextStyle: .footnote)
+        warningText.adjustsFontForContentSizeCategory = true
+        warningText.numberOfLines = 0
+        let walletWarning = UIStackView(arrangedSubviews: [warningIcon, warningText])
+        walletWarning.alignment = .top
+        walletWarning.spacing = 8
+        walletWarning.isHidden = !toggle.isOn
+
+        toggle.addAction(UIAction { [weak self, weak toggle, weak scroll] _ in
+            guard let self, let toggle else { return }
+            self.setTorClearnet(toggle.isOn)
+            walletWarning.isHidden = !toggle.isOn
+            guard toggle.isOn, let scroll else { return }
+            scroll.layoutIfNeeded()
+            let warningFrame = walletWarning.convert(walletWarning.bounds, to: scroll)
+            scroll.scrollRectToVisible(warningFrame, animated: !UIAccessibility.isReduceMotionEnabled)
+            UIAccessibility.post(notification: .announcement, argument: warningText.text)
+        }, for: .valueChanged)
+
+        let controls = UIStackView(arrangedSubviews: [toggleRow, walletWarning])
+        controls.axis = .vertical
+        controls.spacing = 8
+        return controls
     }
 
     @objc private func openSyncSettings() {
@@ -1443,10 +1478,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UITextFieldDelegate,
             guard self.acceptsWalletMessage(message), let web = message.webView else { return }
             web.evaluateJavaScript("window.__epixStoreReply(\(id), \(json), \(errorJSON))")
         }
-    }
-
-    @objc private func torClearnetChanged(_ sender: UISwitch) {
-        setTorClearnet(sender.isOn)
     }
 
     /// Flip the clearnet-through-Tor routing, persist it, and apply it live.
