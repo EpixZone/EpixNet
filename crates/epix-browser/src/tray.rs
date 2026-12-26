@@ -545,8 +545,11 @@ fn reopen_browser(child: &mut Option<Child>, firefox: &Path, profile: &Path, rou
     }
     open_item.set_text("Open EpixNet");
     let spawn_fresh = |child: &mut Option<Child>| {
-        // The clearnet route may have changed since the node booted.
-        routes.refresh(profile);
+        if let Err(error) = routes.refresh(profile) {
+            eprintln!("Could not refresh the browser profile routes: {error}");
+            open_item.set_text("Browser blocked: could not refresh proxy settings");
+            return;
+        }
         // Query again on the tray thread: Gamescope's resolution can change while closed.
         let window_size = crate::browser_process::gamescope_window_size();
         let mut cmd = crate::browser_process::browser_command(firefox, profile, window_size);

@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::conn::{Conn, Incoming};
 use crate::frame;
 use crate::noise;
+use crate::server::{HelloHint, PeerIdentity, ServeCtx};
 
 /// A live EDX link: the multiplexed connection, its inbound-request
 /// receiver (drop it for a pure client), and the Noise handshake hash the
@@ -93,9 +94,35 @@ pub async fn redial_onion_authenticated(
     listen: Vec<epix_core::PeerAddr>,
     previous_caps: u32,
 ) -> io::Result<(Conn, mpsc::Receiver<Incoming>, crate::server::PeerIdentity)> {
-    use crate::msg::caps;
-    let binary = caps::supports(ctx.caps & previous_caps, caps::BINARY_HELLO);
-    let link = start_dialer(noise::redial_with_hello(stream).await?);
+    let previous = HelloHint::from_caps(previous_caps);
+    let (conn, incoming, identity, _) =
+        dial_authenticated(stream, ctx, listen, DialMode::ReturningOnion(&previous)).await?;
+    Ok((conn, incoming, identity))
+}
+
+/// Only a returning onion service gets the combined marker and opener.
+/// Other routes always wait for the marker echo before starting Noise.
+pub enum DialMode<'a> {
+    First,
+    Returning(&'a HelloHint),
+    ReturningOnion(&'a HelloHint),
+}
+
+/// Establish a new session, returning a proof encoding hint for this
+/// endpoint only after verifying its response against the new transcript.
+pub async fn dial_authenticated(
+    stream: PeerStream,
+    ctx: &ServeCtx,
+    listen: Vec<epix_core::PeerAddr>,
+    mode: DialMode<'_>,
+) -> io::Result<(Conn, mpsc::Receiver<Incoming>, PeerIdentity, HelloHint)> {
+    let (link, previous) = match mode {
+        DialMode::First => (dial(stream).await?, None),
+        DialMode::Returning(hint) => (dial(stream).await?, Some(hint)),
+        DialMode::ReturningOnion(hint) => {
+            (start_dialer(noise::redial_with_hello(stream).await?), Some(hint))
+        }
+    };
     // A winning ping on the old link can cancel this future mid-flush.
     // Abort both pumps on cancellation as well as on an invalid reply.
     struct Pending<'a>(Option<&'a Conn>);
@@ -107,8 +134,9 @@ pub async fn redial_onion_authenticated(
         }
     }
     let mut pending = Pending(Some(&link.conn));
-    let identity = crate::server::client_hello_inner(&link.conn, ctx, listen, None, binary).await?;
+    let (identity, hint) =
+        crate::server::client_hello_inner(&link.conn, ctx, listen, None, previous).await?;
     pending.0 = None;
     drop(pending);
-    Ok((link.conn, link.incoming, identity))
+    Ok((link.conn, link.incoming, identity, hint))
 }

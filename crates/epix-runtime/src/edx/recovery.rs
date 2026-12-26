@@ -153,12 +153,27 @@ impl LinkPool {
 
 /// Holds the link's activity lease for the burst. A failed speculative read
 /// must not trigger a dial, evict the session, or penalize the serving peer.
-pub(super) struct RecoveredSource(pub(super) super::Link);
+pub(super) struct RecoveredSource {
+    pub(super) link: super::Link,
+    pub(super) peer: PeerAddr,
+    pub(super) pool: std::sync::Arc<LinkPool>,
+    pub(super) state: std::sync::Arc<super::AppState>,
+}
+
+impl RecoveredSource {
+    async fn reserve(&self, xite: &str) -> Option<super::peer_budget::XitePermit> {
+        let (canonical, limit) = self.state.xite_peer_limit(xite).await;
+        let permit = self.pool.reserve_xite(&canonical, &self.peer, limit)?;
+        permit.commit(&self.link);
+        Some(permit)
+    }
+}
 
 #[async_trait::async_trait]
 impl epix_ui::state::LiveRecordSource for RecoveredSource {
     async fn listing(&self, xite: &str, since: u64) -> Vec<(String, u64, u64)> {
-        let (conn, _, reg, _) = &self.0;
+        let Some(_permit) = self.reserve(xite).await else { return Vec::new() };
+        let (conn, _, reg, _) = &self.link;
         reg.note_cmd_sent("ListSigned", Some(xite));
         epix_edx::fetch::recent_signed(conn, xite, since)
             .await
@@ -166,7 +181,8 @@ impl epix_ui::state::LiveRecordSource for RecoveredSource {
     }
 
     async fn read(&self, xite: &str, path: &str, limit: usize) -> Option<Vec<u8>> {
-        let (conn, _, reg, _) = &self.0;
+        let _permit = self.reserve(xite).await?;
+        let (conn, _, reg, _) = &self.link;
         reg.note_cmd_sent("GetSigned", Some(xite));
         epix_edx::fetch::fetch_signed_bounded(conn, xite, path, limit)
             .await

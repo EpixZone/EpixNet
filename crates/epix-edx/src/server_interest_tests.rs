@@ -1,7 +1,7 @@
 use super::{ctx_for, store_in, Fixture, TEST_KEY};
 use crate::choke::Reach;
 use crate::conn::Conn;
-use crate::msg::{Hello, HelloAck, Req, Resp, NET_ID};
+use crate::msg::{caps, Hello, HelloAck, Req, Resp, NET_ID};
 use crate::server::{
     binding_sig, check_identity, client_hello, serve, ServeCtx, SignedProvider, UpdateSource,
 };
@@ -16,8 +16,8 @@ impl SignedProvider for Interests {
     async fn note_interest(&self, xite: &str, source: UpdateSource) {
         self.0.lock().unwrap().push((xite.into(), source));
     }
-    async fn get_signed(&self, _: &str, _: &str) -> Option<Vec<u8>> {
-        None
+    async fn get_signed(&self, xite: &str, path: &str) -> Option<Vec<u8>> {
+        (xite == "checked-xite" && path == "content.json").then(|| b"root".to_vec())
     }
     async fn list_signed(&self, _: &str, _: u64) -> Vec<(String, u64, u64)> {
         Vec::new()
@@ -85,11 +85,13 @@ async fn unauthenticated_and_forged_hello_never_report_interest() {
 async fn valid_hello_binds_interest_to_the_same_channel_and_identity() {
     let directory = tempfile::tempdir().unwrap();
     let interests = Arc::new(Interests::default());
-    let ctx = Arc::new(ServeCtx::new(
+    let mut ctx = ServeCtx::new(
         store_in(&directory),
         interests.clone(),
         TEST_KEY.into(),
-    ));
+    );
+    ctx.caps |= caps::CONDITIONAL_ROOT;
+    let ctx = Arc::new(ctx);
     let (a, b) = tokio::io::duplex(4096);
     let (client, _incoming) = Conn::start(a, true);
     let (server, incoming) = Conn::start(b, false);
@@ -103,9 +105,14 @@ async fn valid_hello_binds_interest_to_the_same_channel_and_identity() {
     ));
     // A caught-up reader can list files without needing a GetSigned.
     crate::fetch::list_signed(&client, "listed-xite", 42).await.unwrap();
+    let matched = crate::fetch::check_root_bounded(&client, "checked-xite", b"root", 4).await;
+    assert_eq!(matched.unwrap(), None);
     {
         let seen = interests.0.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].0, "checked-xite");
+        assert!(seen[2].1.conn.same_connection(&server));
+        assert_eq!(seen[2].1.identity.address, seen[0].1.identity.address);
         assert_eq!(seen[1].0, "listed-xite");
         assert!(seen[1].1.conn.same_connection(&server));
         assert_eq!(seen[0].0, "requested-xite");

@@ -104,6 +104,8 @@ bittorrent = ["dep:epix-bt"]
 # "Use Tor bridges" toggle (and the matching serverInfo flag); the actual
 # transport lives in epix-tor. Forwarded from epix-node's `bridges` feature.
 bridges = []
+# Reflect the embedded node's first-run router choice in Config.
+i2p-autostart = []
 
 [dev-dependencies]
 epix-reticulum = { path = "../epix-reticulum" }

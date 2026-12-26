@@ -8,15 +8,22 @@ internal object AddonPolicy {
     private val reservedIds = setOf(
         "wallet@epix.zone", "theme@epix.zone", "browser-ext@epix.zone", "installer@epix.zone",
     )
-    private val nativePermissions = setOf(
-        "nativemessaging", "nativemessagingfromcontent", "geckoviewaddons", "experiment_apis",
+    private val reservedPermissions = setOf(
+        "nativemessaging", "nativemessagingfromcontent", "nativemessagingfromaddon",
+        "geckoviewaddons", "experiment_apis", "management", "mozillaaddons", "mozillaaddonstheme",
+        "proxy", "dns", "privacy", "browsersettings",
     )
 
     fun reserved(id: String): Boolean = id.lowercase(Locale.ROOT) in reservedIds
 
+    fun conflicts(permissions: Iterable<String>): Boolean = permissions.any {
+        val permission = it.lowercase(Locale.ROOT)
+        permission in reservedPermissions || permission.startsWith("experiments.")
+    }
+
     fun permits(id: String, required: List<String>, optional: List<String>): Boolean =
         id.isNotBlank() && id.length <= 255 && !reserved(id) &&
-            (required + optional).none { it.lowercase(Locale.ROOT) in nativePermissions }
+            !conflicts(required) && !conflicts(optional)
 
     /** Extension-created UI may open its own pages or ordinary web pages, never another extension. */
     fun permitsNavigation(extensionBase: String, target: String?): Boolean {

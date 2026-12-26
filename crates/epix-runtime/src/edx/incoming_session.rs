@@ -106,7 +106,9 @@ impl IncomingSession {
                 self.peer.clone(),
                 0,
                 (
-                    self.conn.clone(),
+                    // Only borrowers through the pool consume outbound
+                    // Xite slots. The accepting task still owns this socket.
+                    self.conn.new_holder_group(),
                     source.identity,
                     self.reg.clone(),
                     None,

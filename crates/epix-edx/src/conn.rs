@@ -124,6 +124,7 @@ pub struct Conn {
     /// Bulk lane: background range data. Yields to `outbound` in the writer.
     bulk: mpsc::Sender<Frame>,
     inner: Arc<ConnInner>,
+    holder_group: Arc<()>,
     shared: Arc<Shared>,
 }
 
@@ -209,7 +210,16 @@ impl Conn {
         // going away.
         spawn_reader(read_half, shared.clone(), hi_tx.downgrade(), in_tx, gone_rx, in_budget);
 
-        (Conn { binding: None, pumps: None, outbound: hi_tx, bulk: lo_tx, inner, shared }, in_rx)
+        let conn = Conn {
+            binding: None,
+            pumps: None,
+            outbound: hi_tx,
+            bulk: lo_tx,
+            inner,
+            holder_group: Arc::new(()),
+            shared,
+        };
+        (conn, in_rx)
     }
 
     fn alloc_stream(&self) -> u64 {
@@ -255,6 +265,17 @@ impl Conn {
     /// second link to a peer we are already talking to.
     pub fn holders(&self) -> usize {
         Arc::strong_count(&self.inner)
+    }
+
+    /// Share the same socket and stream IDs, counting this handle and its
+    /// clones separately from the connection's other owners.
+    pub fn new_holder_group(&self) -> Self {
+        Self { holder_group: Arc::new(()), ..self.clone() }
+    }
+
+    /// Number of handles in this group, including this handle.
+    pub fn group_holders(&self) -> usize {
+        Arc::strong_count(&self.holder_group)
     }
 
     /// Send a single-response request and await its `Resp`.
@@ -1048,6 +1069,21 @@ mod tests {
         drop(third);
         drop(second);
         assert_eq!(conn.holders(), 1, "handles going away releases the link back to its owner");
+    }
+
+    #[tokio::test]
+    async fn holder_groups_share_the_connection_and_count_their_own_clones() {
+        let (a, _b) = tokio::io::duplex(4096);
+        let (conn, _incoming) = Conn::start(a, false);
+        let pool = conn.new_holder_group();
+        let transfer = pool.clone();
+        assert!(conn.same_connection(&transfer));
+        assert_eq!(conn.holders(), 3);
+        assert_eq!(conn.group_holders(), 1);
+        assert_eq!(pool.group_holders(), 2);
+        drop(transfer);
+        assert_eq!(pool.group_holders(), 1);
+        assert_eq!(pool.holders(), 2);
     }
 
     /// The blocking senders run on spawn_blocking threads from a pool the

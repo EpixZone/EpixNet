@@ -394,6 +394,9 @@ impl AppState {
                 xites.remove(key);
             }
         }
+        if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+            fetcher.set_xite_peer_limit(&target.canonical, 0);
+        }
         {
             let mut rules = self.pool_rules.write().await;
             for key in &target.keys {

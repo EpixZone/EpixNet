@@ -106,6 +106,17 @@ impl AppState {
         fetcher.recover_live_link(peer).await
     }
 
+    // On cold launch the foreground wake can precede the first WebSocket.
+    // A newly opened view and its permitted hubs may have missed that wake.
+    pub(super) async fn request_open_updates(&self) {
+        let xites = self.xites.read().await;
+        for (address, x) in self.live_views(&xites) {
+            if x.sync.needs_check() || x.settings.permissions.iter().any(|p| p == "LOCAL_PROFILE") {
+                self.queue_registered_update(address, x.membership_generation);
+            }
+        }
+    }
+
     pub async fn live_view_keys(&self) -> HashSet<String> {
         let xites = self.xites.read().await;
         self.live_views(&xites)

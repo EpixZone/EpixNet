@@ -52,11 +52,11 @@ ${extract("pac_url")}
 mod file_url_tests;
 fn main() {
     let root = std::fs::canonicalize(std::env::args().nth(1).unwrap()).unwrap();
-    for enabled in [false, true] {
-        write_profile(&root.join(enabled.to_string()),
+    for extensions in [false, true] {
+        write_profile(&root.join(extensions.to_string()),
             "127.0.0.1:42429".parse().unwrap(), "127.0.0.1:42328".parse().unwrap(),
             "127.0.0.1:42527".parse().unwrap(),
-            "dashboard.epix", true, enabled, true).unwrap();
+            "dashboard.epix", true, extensions).unwrap();
     }
 }`;
     fs.writeFileSync(path.join(root, "src/main.rs"), rust);
@@ -73,8 +73,8 @@ fn main() {
     fs.mkdirSync(profileRoot);
     execFileSync(cargo, ["run", "--quiet", "--offline", "--manifest-path", manifest, "--", profileRoot], options);
 
-    for (const enabled of [false, true]) {
-      const profile = path.join(profileRoot, String(enabled));
+    for (const extensions of [false, true]) {
+      const profile = path.join(profileRoot, String(extensions));
       const prefs = new Map();
       vm.runInNewContext(fs.readFileSync(path.join(profile, "user.js"), "utf8"), {
         user_pref: (key, value) => prefs.set(key, value),
@@ -95,18 +95,28 @@ fn main() {
       const route = host => context.FindProxyForURL(`http://${host}/`, host);
       assert.equal(prefs.get("network.proxy.allow_hijacking_localhost"), false);
       assert.equal(route("a".repeat(56) + ".onion"), "SOCKS5 127.0.0.1:42328",
-        `onion service must use Tor with clearnet routing ${enabled ? "on" : "off"}`);
-      assert.equal(route("example.com"), enabled ? "SOCKS5 127.0.0.1:42328" : "DIRECT");
-      assert.equal(route("pretend.onion.example.com"), enabled ? "SOCKS5 127.0.0.1:42328" : "DIRECT");
+        `onion service must use Tor with extensions ${extensions ? "on" : "off"}`);
+      assert.equal(route("example.com"), "SOCKS5 127.0.0.1:42328");
+      assert.equal(route("pretend.onion.example.com"), "SOCKS5 127.0.0.1:42328");
       assert.equal(route("dashboard.epix"), "PROXY 127.0.0.1:42429");
       assert.equal(route("example.i2p"), "PROXY 127.0.0.1:42527");
-      assert.equal(route("rpc.epix.zone"), "DIRECT");
+      for (const name of ["epix.zone", "rpc.epix.zone", "evmrpc.epix.zone", "nested.rpc.epix.zone", "cdn.epix.zone"]) {
+        assert.equal(route(name), "SOCKS5 127.0.0.1:42328", name);
+      }
+      assert.equal(prefs.get("epix.routing.socks_port"), 42328);
+      assert.equal(prefs.get("network.proxy.socks5_remote_dns"), true);
+      assert.equal(prefs.get("network.proxy.allow_bypass"), false);
+      assert.equal(prefs.get("network.proxy.failover_direct"), false);
+      assert.equal(prefs.get("network.dns.disablePrefetch"), true);
+      for (const name of ["media.peerconnection.enabled", "network.webtransport.enabled", "network.http.http3.enable"]) {
+        assert.equal(prefs.get(name), false, name);
+      }
       assert.equal(route("127.0.0.1"), "DIRECT");
       for (const host of ["localhost.", "epix-fixture.localhost", "epix-fixture.localhost.", "LOCALHOST", "::1", "[::1]", "127.0.0.2", "127.255.255.255"]) {
         assert.equal(route(host), "DIRECT", `reserved local origin ${host} must stay local`);
       }
       for (const host of ["notlocalhost", "localhost.example", "epix-fixture.localhost.example", "127.attacker.example", "127.256.0.1", "[::ffff:7f00:1]", "198.18.0.1"]) {
-        assert.equal(route(host), enabled ? "SOCKS5 127.0.0.1:42328" : "DIRECT");
+        assert.equal(route(host), "SOCKS5 127.0.0.1:42328");
       }
     }
   } finally {

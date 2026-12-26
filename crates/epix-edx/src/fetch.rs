@@ -484,10 +484,42 @@ pub async fn fetch_signed_bounded(
     inner_path: &str,
     max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
+    let req = Req::GetSigned { xite: xite.into(), inner_path: inner_path.into() };
+    signed_reply(conn, req, max_bytes, None)
+        .await?
+        .ok_or_else(|| proto_err("expected Signed body"))
+}
+
+/// Check an already verified root on a link with negotiated CONDITIONAL_ROOT.
+/// Only a valid proof returns None. A different body comes back in the same
+/// request and still needs the caller's ordinary signature verification.
+pub async fn check_root_bounded(
+    conn: &Conn,
+    xite: &str,
+    local: &[u8],
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if local.len() > max_bytes.min(MAX_SIGNED_BYTES) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local root exceeds signed body limit",
+        ));
+    }
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|_| std::io::Error::other("no OS entropy"))?;
+    let (check, proof) = crate::msg::root_challenge(xite, &nonce, local);
+    let req = Req::CheckRoot { xite: xite.into(), nonce, check: check.into() };
+    signed_reply(conn, req, max_bytes, Some(proof)).await
+}
+
+async fn signed_reply(
+    conn: &Conn,
+    req: Req,
+    max_bytes: usize,
+    expected: Option<blake3::Hash>,
+) -> std::io::Result<Option<Vec<u8>>> {
     let limit = max_bytes.min(MAX_SIGNED_BYTES);
-    let mut rx = conn
-        .request_stream(Req::GetSigned { xite: xite.into(), inner_path: inner_path.into() })
-        .await?;
+    let mut rx = conn.request_stream(req).await?;
     let mut out: Vec<u8> = Vec::new();
     let mut frames = 0usize;
     loop {
@@ -499,8 +531,14 @@ pub async fn fetch_signed_bounded(
                 }
                 out.extend_from_slice(&bytes);
                 if last {
-                    return Ok(out);
+                    return Ok(Some(out));
                 }
+            }
+            Some(FrameBody::Resp { last, resp: Resp::RootMatch { proof } }) => {
+                if last && frames == 0 && expected.is_some_and(|digest| digest == proof) {
+                    return Ok(None);
+                }
+                return Err(proto_err("invalid or unexpected root proof"));
             }
             Some(FrameBody::Resp { resp: Resp::Err { code, msg }, .. }) => {
                 return Err(remote_err(code, &msg))
@@ -1220,6 +1258,76 @@ mod tests {
         let got = fetch_signed(&client, "1Abc", "content.json").await.unwrap();
         assert_eq!(got, expect, "every chunk survives reassembly");
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn conditional_root_rejects_replays_echoes_and_mixed_frames() {
+        use crate::msg::root_challenge;
+        let (a, b) = tokio::io::duplex(4096);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, mut incoming) = Conn::start(b, false);
+        let root = b"verified root";
+        let mut previous = None;
+        for case in ["match", "replay", "echo", "forged", "wrong site", "partial", "mixed"] {
+            let send = async {
+                let inc = incoming.recv().await.unwrap();
+                let Req::CheckRoot { xite, nonce, check } = inc.req else {
+                    panic!("expected conditional root check");
+                };
+                let (digest, expected) = root_challenge(&xite, &nonce, root);
+                assert_eq!(digest, check);
+                let proof = match case {
+                    "match" => {
+                        previous = Some((nonce, expected));
+                        expected.into()
+                    }
+                    "replay" => {
+                        let (prior_nonce, prior_proof) = previous.unwrap();
+                        assert_ne!(nonce, prior_nonce);
+                        prior_proof.into()
+                    }
+                    "echo" => check,
+                    "forged" => [0; 32],
+                    "wrong site" => root_challenge("other", &nonce, root).1.into(),
+                    "partial" => expected.into(),
+                    "mixed" => {
+                        // Even an empty preceding chunk invalidates the proof.
+                        let resp = Resp::Signed { bytes: Vec::new() };
+                        let body = FrameBody::Resp { last: false, resp };
+                        server.send(Frame { stream: inc.stream, body }).await.unwrap();
+                        expected.into()
+                    }
+                    _ => unreachable!(),
+                };
+                let body = FrameBody::Resp {
+                    last: case != "partial",
+                    resp: Resp::RootMatch { proof },
+                };
+                server.send(Frame { stream: inc.stream, body }).await.unwrap();
+            };
+            let receive = check_root_bounded(&client, "forum", root, root.len());
+            let (result, ()) = tokio::join!(receive, send);
+            if case == "match" {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_get_signed_rejects_unsolicited_root_proofs() {
+        let (a, b) = tokio::io::duplex(4096);
+        let (client, _incoming) = Conn::start(a, true);
+        let (server, mut incoming) = Conn::start(b, false);
+        let send = async {
+            let inc = incoming.recv().await.unwrap();
+            assert!(matches!(inc.req, Req::GetSigned { .. }));
+            server.respond(inc.stream, Resp::RootMatch { proof: [0; 32] }).await.unwrap();
+        };
+        let receive = fetch_signed(&client, "forum", "content.json");
+        let (result, ()) = tokio::join!(receive, send);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

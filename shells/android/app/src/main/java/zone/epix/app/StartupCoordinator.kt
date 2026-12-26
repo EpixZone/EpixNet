@@ -2,6 +2,8 @@ package zone.epix.app
 
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URI
 import java.net.URISyntaxException
 import java.nio.file.Files
@@ -143,6 +145,22 @@ internal fun trustedNodeBase(url: String?): String? {
     return if (uri.scheme.equals("http", ignoreCase = true) && uri.host == "127.0.0.1" &&
         uri.rawUserInfo == null && uri.port in 1..65535
     ) "http://127.0.0.1:${uri.port}" else null
+}
+
+/** The wallet status bridge may contact only the embedded loopback node. */
+internal fun readNodeStatus(nodeBase: String): String {
+    require(trustedNodeBase(nodeBase) == nodeBase)
+    val connection = URI("$nodeBase/EpixNet-Internal/Status").toURL()
+        .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    try {
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 2_000
+        connection.readTimeout = 2_000
+        if (connection.responseCode != HttpURLConnection.HTTP_OK) throw IOException("Node status unavailable")
+        return connection.inputStream.bufferedReader().use { it.readText() }
+    } finally {
+        connection.disconnect()
+    }
 }
 
 /** Rebase saved node tabs only from the recorded old origin, keeping encoded paths intact. */

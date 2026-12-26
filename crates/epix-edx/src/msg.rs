@@ -82,8 +82,14 @@ pub mod caps {
     /// Understands user directory pages. Each Xite decides whether to serve them.
     pub const USER_PAGE: u32 = 1 << 8;
     /// Can exchange the same complete Hello proofs as fixed-width bytes.
-    /// A binary Hello requests a binary HelloAck. Ordinary Hello stays text.
+    /// A binary Hello requests a binary HelloAck.
     pub const BINARY_HELLO: u32 = 1 << 9;
+    /// Supports a conditional check of an already verified root manifest.
+    pub const CONDITIONAL_ROOT: u32 = 1 << 10;
+    /// With BINARY_HELLO, accepts a binary HelloAck even on first contact.
+    /// A tagged binary Hello can also request omission of the responder's
+    /// public ML-DSA key when the dialer has the same key on hand.
+    pub const COMPACT_HELLO: u32 = 1 << 11;
     /// Original name for the same negotiated bit.
     pub use USER_PAGE as XID_PAGE;
 
@@ -225,6 +231,9 @@ pub enum Req {
     /// an exact GetSigned. Requires `caps::USER_PAGE`. Keep the original
     /// wire name and layout for peers that only support the xID directory.
     ListXid { xite: String, after: String },
+    /// Requires `caps::CONDITIONAL_ROOT` on both sides. Return a proof of an
+    /// exact match or stream the current root as ordinary Signed frames.
+    CheckRoot { xite: String, nonce: [u8; 32], check: [u8; 32] },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,6 +279,29 @@ pub enum Resp {
     /// variant). The receiver sets its per-peer cooldown to this value
     /// instead of guessing, bounded on the client side.
     Busy { retry_after_ms: u32 },
+    /// Only valid as the sole, terminal response to a negotiated CheckRoot.
+    RootMatch { proof: [u8; 32] },
+}
+
+/// The first half of the XOF is sent in the request. A matching peer must
+/// supply the other half, so echoing the request cannot establish hosting.
+/// Bind both to a fresh nonce, the requested Xite and the exact signed bytes.
+pub(crate) fn root_challenge(
+    xite: &str,
+    nonce: &[u8; 32],
+    bytes: &[u8],
+) -> (blake3::Hash, blake3::Hash) {
+    let mut hasher = blake3::Hasher::new_derive_key("EpixNet EDX2 CheckRoot v1");
+    hasher.update(nonce);
+    hasher.update(&(xite.len() as u64).to_le_bytes());
+    hasher.update(xite.as_bytes());
+    hasher.update(bytes);
+    let mut output = hasher.finalize_xof();
+    let mut check = [0; 32];
+    let mut proof = [0; 32];
+    output.fill(&mut check);
+    output.fill(&mut proof);
+    (check.into(), proof.into())
 }
 
 /// Error codes for `Resp::Err`.
@@ -448,6 +480,16 @@ mod tests {
                     xite: "epix1".into(), after: "data/users/alice.epix/content.json".into(),
                 }),
             },
+            Frame {
+                stream: 19,
+                body: FrameBody::Req(Req::CheckRoot {
+                    xite: "epix1".into(), nonce: [1; 32], check: [2; 32],
+                }),
+            },
+            Frame {
+                stream: 19,
+                body: FrameBody::Resp { last: true, resp: Resp::RootMatch { proof: [3; 32] } },
+            },
         ];
         for f in &frames {
             assert_eq!(&round_trip(f), f);
@@ -459,7 +501,7 @@ mod tests {
         let bits = [
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
-            caps::USER_PAGE, caps::BINARY_HELLO,
+            caps::USER_PAGE, caps::BINARY_HELLO, caps::CONDITIONAL_ROOT, caps::COMPACT_HELLO,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -469,6 +511,8 @@ mod tests {
         }
 
         assert!(caps::supports(combined, caps::INLINE_MERGE));
+        assert_eq!(caps::CONDITIONAL_ROOT, 1 << 10);
+        assert_eq!(caps::COMPACT_HELLO, 1 << 11);
         assert!(caps::supports(combined, caps::MESH | caps::INLINE_MERGE));
         assert!(!caps::supports(caps::MESH, caps::INLINE_MERGE));
     }
@@ -531,6 +575,7 @@ mod tests {
             (Req::EvxPing { xite: String::new(), nonce: [0; 32] }, 15),
             (Req::EvxConnect(crate::evx::Packet::Open { target: String::new(), hello: vec![0; 1600] }), 16),
             (Req::ListXid { xite: String::new(), after: String::new() }, 17),
+            (Req::CheckRoot { xite: String::new(), nonce: [0; 32], check: [0; 32] }, 18),
         ];
         for (req, disc) in reqs {
             let bytes =
@@ -569,6 +614,7 @@ mod tests {
             (Resp::ShardMask { bits: vec![] }, 12),
             // Overlay-swarm serving.
             (Resp::Busy { retry_after_ms: 0 }, 13),
+            (Resp::RootMatch { proof: [0; 32] }, 14),
         ];
         for (resp, disc) in resps {
             let bytes = postcard::to_stdvec(&Frame {

@@ -42,6 +42,14 @@ def check_profile(profile):
         if match:
             packages.setdefault(match[1], set()).update(filter(None, match[2].split(",")))
     errors = []
+    for package_name in ("epix-node", "epix-runtime"):
+        if "tor" not in packages.get(package_name, set()):
+            errors.append(f"{package_name}/tor must be enabled")
+    # Resolve each shell separately. A workspace build can pick up autostart
+    # from the server or FFI even if the browser omits it.
+    for package_name in ("epix-node", "epix-ui"):
+        if "i2p-autostart" not in packages.get(package_name, set()):
+            errors.append(f"{package_name}/i2p-autostart must be enabled")
     for consumer in BT_CONSUMERS:
         if consumer not in packages:
             errors.append(f"{consumer} missing from dependency tree")

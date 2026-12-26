@@ -7,7 +7,7 @@ async fn unavailable_node_preserves_trusted_local_routing_policy() {
     let directory = tempfile::tempdir().unwrap();
     let settings = crate::Settings::new(directory.path());
     for enabled in [true, false] {
-        settings.set_tor_clearnet(enabled);
+        settings.set_tor_clearnet(enabled).unwrap();
         let response = super::handle(&settings, 1).await;
         assert_eq!(response["serving"], false);
         assert_eq!(response["tor_clearnet"], enabled);

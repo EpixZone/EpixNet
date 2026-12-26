@@ -53,20 +53,20 @@ pub enum TorMode {
     /// Tor off: `.onion` peers are unreachable.
     Disable,
     /// Dial `.onion` peers via Tor, everything else direct. Host an onion
-    /// service so Tor-only peers can reach us. The default.
-    #[default]
+    /// service so Tor-only peers can reach us.
     Enable,
     /// Route ALL peer traffic through Tor (EpixNet `--tor always`).
+    #[default]
     Always,
 }
 
 impl TorMode {
     /// Parse the EpixNet config value (`disable` / `enable` / `always`).
     pub fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "disable" | "disabled" | "false" | "off" => TorMode::Disable,
-            "always" => TorMode::Always,
-            _ => TorMode::Enable,
+            "enable" | "enabled" | "true" | "on" => TorMode::Enable,
+            _ => TorMode::Always,
         }
     }
 }
@@ -371,11 +371,28 @@ fn error_with_causes(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// Arti can report a complete directory while bootstrap is still pending.
+/// Only the outcome of the bootstrap future determines readiness.
+fn bootstrap_percent(fraction: f32) -> u8 {
+    ((fraction * 100.0).round() as u8).min(99)
+}
+
 impl Tor {
     /// Bootstrap a Tor client, keeping its state + directory cache under
     /// `data_dir` (`<data>/tor/state`, `<data>/tor/cache`) so later starts
     /// are fast. Returns once the client is usable.
     pub async fn bootstrap(data_dir: &Path, opts: &BootstrapOpts) -> Result<Self> {
+        Self::bootstrap_with_progress(data_dir, opts, |_| {}).await
+    }
+
+    /// Report changes in Arti's estimated bootstrap percentage (0 through 99).
+    /// The estimate can fall if connectivity changes. A successful return
+    /// signals completion. The callback runs in the caller's task.
+    pub async fn bootstrap_with_progress(
+        data_dir: &Path,
+        opts: &BootstrapOpts,
+        mut progress: impl FnMut(u8),
+    ) -> Result<Self> {
         // `opts` is only read under the `bridges` feature.
         #[cfg(not(feature = "bridges"))]
         let _ = opts;
@@ -405,11 +422,38 @@ impl Tor {
         }
         clear_poisoned_guard_state(&state);
         let runtime = TokioRustlsRuntime::current()?;
+        let boot_error = |e: arti_client::Error| {
+            Error::Protocol(format!("tor bootstrap: {}", error_with_causes(&e)))
+        };
         let client = TorClient::with_runtime(runtime)
             .config(config)
-            .create_bootstrapped()
+            .create_unbootstrapped_async()
             .await
-            .map_err(|e| Error::Protocol(format!("tor bootstrap: {}", error_with_causes(&e))))?;
+            .map_err(boot_error)?;
+        // Same two steps as Arti's create_bootstrapped, with an observer
+        // on this client. Cancelling bootstrap drops both futures together.
+        {
+            let mut events = client.bootstrap_events();
+            let mut last = None;
+            let boot = client.bootstrap();
+            tokio::pin!(boot);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut boot => {
+                        result.map_err(boot_error)?;
+                        break;
+                    }
+                    Some(status) = events.next() => {
+                        let percent = bootstrap_percent(status.as_frac());
+                        if last != Some(percent) {
+                            last = Some(percent);
+                            progress(percent);
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self { client })
     }
 
@@ -769,6 +813,15 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_estimate_reserves_completion_for_success() {
+        assert_eq!(bootstrap_percent(-0.1), 0);
+        assert_eq!(bootstrap_percent(0.0), 0);
+        assert_eq!(bootstrap_percent(0.377), 38);
+        assert_eq!(bootstrap_percent(0.999), 99);
+        assert_eq!(bootstrap_percent(1.0), 99);
+    }
+
+    #[test]
     fn bootstrap_errors_show_the_causes_arti_hides() {
         let error = Layer(
             "tor: problem with filesystem permissions: Error while trying to access persistent state",
@@ -793,7 +846,10 @@ mod tests {
         assert_eq!(TorMode::parse("off"), TorMode::Disable);
         assert_eq!(TorMode::parse("enable"), TorMode::Enable);
         assert_eq!(TorMode::parse("Always"), TorMode::Always);
-        assert_eq!(TorMode::parse(""), TorMode::Enable);
+        assert_eq!(TorMode::parse(" ENABLED "), TorMode::Enable);
+        assert_eq!(TorMode::default(), TorMode::Always);
+        assert_eq!(TorMode::parse(""), TorMode::Always);
+        assert_eq!(TorMode::parse("invalid"), TorMode::Always);
     }
 
     /// Build an `openssh-key-v1` envelope holding an expanded ed25519 key the

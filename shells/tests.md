@@ -70,34 +70,50 @@ The app uses the lifecycle-aware AndroidX Back dispatcher. An Activity-level
 `onBackPressed` override is not dispatched when targeting Android 16+ with
 predictive Back enabled, even if the current Gecko session has history.
 
-## Android wallet infrastructure routing
+## Android browser and extension routing
 
-With `JAVA_HOME` and `KOTLINC` set as above:
+With `JAVA_HOME` and `KOTLINC` set as above, run the preference, extension
+policy and wallet packaging checks.
 
 ```sh
 python3 shells/android/tests/run-proxy-routing-regressions.py
+python3 shells/android/tests/run-addon-policy-regressions.py
+python3 shells/android/tests/run-wallet-staging-regressions.py
 ```
 
-This compiles the production `applyClearnetRouting()` method against a recording
-Gecko preference controller. It checks SOCKS configuration, remote DNS, loopback
-protection, and switching Tor routing off and back on. A separate model of
-[Gecko 155's host filters](https://github.com/mozilla-firefox/firefox/blob/FIREFOX_155_0_RELEASE/netwerk/base/nsProtocolProxyService.cpp)
-checks that the `.epix.zone` bypass covers infrastructure subdomains without
-covering `epix.zone`, lookalikes, or unrelated hosts. This model is not an
-execution of Gecko's resolver.
+The first check records Gecko preference changes and models Gecko's bypass
+list. The other checks cover the startup preferences, reserved extension
+permissions and removal of proxy control from the Android wallet manifest.
+The pinned wallet archive stays unchanged.
 
-On a disposable debug emulator, keep **Route clearnet through Tor** on and
-verify that the wallet can read `eth_chainId` from `evmrpc.epix.zone`. Check that
-Gecko's actual proxy resolver selects a direct route for infrastructure.
-The resolver also applies extension filters: when Tor is explicitly disabled,
-the wallet already chooses direct routes for general clearnet. Such a result
-does not prove that a host matched Gecko's bypass list. The boundary checks
-above cover that list separately with the source-backed model.
+On a disposable emulator, upgrade a debug profile from the previous APK and
+open the wallet. Check that its extension ID and data are retained, its
+manifest version has changed, and its requests for native status still work.
+Gecko's extension inventory should show no proxy permission on the wallet.
+Previously installed third-party extensions with reserved network permissions
+should be disabled before tabs open. Verify that other extensions still work.
 
-General clearnet should retain SOCKS when Tor is enabled, connecting or failed,
-and clearnet routing is on. Turning clearnet routing off should still select
-direct browsing. These checks do not require signing or broadcasting a
-transaction.
+Keep **Route clearnet through Tor** on. Verify Gecko selects the local SOCKS5
+listener with remote DNS for ordinary pages, JavaScript requests, extensions
+and wallet RPCs, including `evmrpc.epix.zone`. Test an unrelated hostname and
+the domain apex too. Verify that loopback Xites still load while Tor is
+starting, and that public requests fail when the listener refuses them.
+Check for direct connections and DNS requests separately from the UI status.
+WebRTC peer connections, HTTP/3 and WebTransport are disabled in both modes.
+The wallet camera should still work.
+
+Turn the setting off and back on, using both the Android panel and the wallet
+switch. Check that new public requests follow each selection without restarting
+the app, that onion names never go to local DNS, and that the Dashboard warning
+updates without a refresh. No signing or broadcasting is necessary.
+
+### Browser routing switch
+
+On Android, iOS and the wallet network panel, check that the Tor switch and
+its label fit on a narrow screen. Toggle the switch and reopen the panel.
+The switch should reflect the saved setting without showing a wallet notice.
+Tor readiness should still reflect the node's status. Restore the original
+routing setting after the check.
 
 ## Android wallet keyboard (issue #531)
 

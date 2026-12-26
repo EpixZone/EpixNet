@@ -20,6 +20,17 @@ test('candidate schema rejects reserved IDs, optional native privileges and exce
  for(const permission of ['management','nativeMessaging','nativeMessagingFromContent','nativeMessagingFromAddon','experiment_apis'])assert.throws(()=>validateCandidate({...candidate(),optional_permissions:[permission]}));
  assert.throws(()=>validateCandidate({...candidate(),host_permissions:Array(40).fill('x'.repeat(2048))}));
 });
+test('routing permissions are denied during review and at every new admission, including old receipts',()=>{
+ for(const key of ['required_permissions','optional_permissions','host_permissions','optional_host_permissions']){
+  for(const permission of ['proxy','dns','privacy','browserSettings','PrOxY']){
+   const c={...candidate(),[key]:[permission]};
+   assert.throws(()=>validateCandidate(c),/browser routing/);
+   const old=parseMirror(JSON.stringify(mirror(c)),profile);
+   assert.throws(()=>guard(c).prepare(old.pending.candidate,'stage.xpi'),/browser routing/);
+  }
+ }
+ assert.doesNotThrow(()=>validateCandidate({...candidate(),host_permissions:['https://proxy.example.org/*']}));
+});
 test('mirror identity is strict, active receipts protected and secret never comes from disk',()=>{
  const c=candidate();assert.equal(parseMirror(JSON.stringify(mirror(c)),profile).pending.candidate.addon_id,c.addon_id);
  assert.throws(()=>parseMirror(JSON.stringify(mirror(c)),h));assert.throws(()=>parseMirror(JSON.stringify({...mirror(c),pending:{...mirror(c).pending,operation_id:profile}}),profile));
@@ -43,6 +54,30 @@ test('a verified factory object still needs native consent, and consent expires 
 test('managed remote/update staging is denied before install start while unrelated extensions remain unaffected',()=>{
  const c=candidate(),g=guard(c);for(const method of ['onNewInstall','onDownloadStarted','onDownloadEnded','onInstallStarted']){const i=install(c);assert.equal(g[method](i),false);assert.equal(i.cancelled,true)}
  const unrelated=install({...c,addon_id:'other@example.invalid'});assert.equal(g.onNewInstall(unrelated),true);assert.equal(unrelated.cancelled,undefined);
+});
+test('Firefox permission metadata protects both managed and unrelated extension installs and updates',()=>{
+ const c=candidate();
+ for(const key of ['userPermissions','optionalPermissions']){
+  for(const permission of ['proxy','dns','privacy','browserSettings']){
+   const g=guard(c),managed=install(c);
+   managed.addon[key]={permissions:[permission]};
+   g.prepare(c,'stage.xpi');
+   assert.equal(g.onNewInstall(managed),false);
+   assert.equal(g.receipt(managed),null);
+   assert.equal(g.ticket,null);
+   for(const method of ['onNewInstall','onDownloadEnded','onInstallStarted']){
+    const external=install({...c,addon_id:'other@example.invalid'});
+    external.addon[key]={permissions:[permission]};
+    assert.equal(g[method](external),false);
+    assert.equal(external.cancelled,true);
+   }
+  }
+ }
+ // An update dropping a previously required permission remains possible.
+ const update=install({...c,addon_id:'other@example.invalid'});
+ update.existingAddon={id:update.addon.id,userPermissions:{permissions:['proxy']}};
+ update.addon.userPermissions={permissions:['storage']};
+ assert.equal(guard(c).onInstallStarted(update),true);
 });
 test('tampered, unsigned or expired factory candidates never receive approval',()=>{
  const c=candidate();for(const opt of [{inspectFile:()=>({sha256:profile,bytes:c.byte_length})},{inspectFile:()=>({sha256:h,bytes:1})},{signature:()=>false}]){const g=guard(c,opt),i=install(c);g.prepare(c,'stage.xpi');g.onNewInstall(i);assert.equal(i.cancelled,true);assert.equal(g.receipt(i),null)}
