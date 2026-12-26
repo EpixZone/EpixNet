@@ -22,8 +22,8 @@ import android.widget.TextView
 internal class EpixPanelView(context: Context) : LinearLayout(context) {
     private val primary = themeColor(android.R.attr.textColorPrimary)
     private val secondary = themeColor(android.R.attr.textColorSecondary)
-    private val accent = if (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-        Configuration.UI_MODE_NIGHT_YES) 0xffb7a5ff.toInt() else 0xff6042b6.toInt()
+    private val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    private val accent = if (night) 0xffb7a5ff.toInt() else 0xff6042b6.toInt()
 
     init {
         orientation = VERTICAL
@@ -45,6 +45,21 @@ internal class EpixPanelView(context: Context) : LinearLayout(context) {
         if (selectable) (labels.getChildAt(1) as TextView).setTextIsSelectable(true)
         row.addView(labels, LayoutParams(0, WRAP, 1f))
         addView(row, LayoutParams(MATCH, WRAP))
+    }
+
+    fun addWarning(message: String, visible: Boolean): TextView {
+        val notice = text(message, 14f, if (night) 0xffffe2a5.toInt() else 0xff663d00.toInt()).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(if (night) 0xff49330a.toInt() else 0xfffff3d6.toInt())
+            }
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = if (visible) VISIBLE else GONE
+        }
+        addView(notice, LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
+        return notice
     }
 
     fun addToggle(icon: Int, title: String, summary: String, checked: Boolean, onChanged: (Boolean) -> Unit): Switch {

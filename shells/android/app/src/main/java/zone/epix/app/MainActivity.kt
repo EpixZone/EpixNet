@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -26,6 +27,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.doOnNextLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -2072,7 +2074,12 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
      */
     private fun colorFor(st: TorStatus): Int = when {
         !routingVerified -> COLOR_OFF
-        st.enabled -> if (torClearnet) COLOR_ROUTED else COLOR_READY
+        st.enabled && torClearnet -> COLOR_ROUTED
+        else -> nodeTorColor(st)
+    }
+
+    private fun nodeTorColor(st: TorStatus): Int = when {
+        st.enabled -> COLOR_READY
         st.status == "Bootstrapping" -> COLOR_BOOT
         // A Tor that could not connect is a different thing from Tor being
         // off: it is the usual reason a xite finds no peers.
@@ -2092,14 +2099,13 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             }
             if (disposed) return@launch
             val torLine = when {
-                st == null -> "Tor: unknown"
-                !routingVerified -> "Tor: routing not verified"
-                st.enabled && torClearnet -> "Tor: on - clearnet routed through Tor"
-                st.enabled -> "Tor: ready - onion peers reachable"
-                st.status == "Bootstrapping" -> "Tor: connecting…"
-                st.status == "Failed" -> "Tor: couldn't connect, retrying every 30 seconds"
-                st.status == "Recovering" -> "Tor: reconnecting…"
-                else -> "Tor: off"
+                st == null -> "Unknown"
+                !routingVerified -> "Routing not verified"
+                st.enabled -> "Ready"
+                st.status == "Bootstrapping" -> "Connecting…"
+                st.status == "Failed" -> "Couldn't connect, retrying every 30 seconds"
+                st.status == "Recovering" -> "Reconnecting…"
+                else -> "Off"
             }
 
             val builder = AlertDialog.Builder(this@MainActivity).setTitle("Epix settings")
@@ -2144,13 +2150,22 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             if (currentDisplay.isNotEmpty()) {
                 layout.addInfo(R.drawable.ic_panel_globe, "Current xite", currentDisplay)
             }
-            layout.addInfo(R.drawable.ic_panel_shield, "Tor", torLine.removePrefix("Tor: "),
-                tint = st?.let(::colorFor) ?: COLOR_OFF)
+            layout.addInfo(R.drawable.ic_panel_shield, "Tor", torLine,
+                tint = if (routingVerified) st?.let(::nodeTorColor) ?: COLOR_OFF else COLOR_OFF)
             if (onion != null) {
                 layout.addInfo(R.drawable.ic_panel_link, "Your onion address", "$onion.onion", selectable = true)
             }
+            val walletWarning = layout.addWarning(
+                "Many wallet features may be unreliable over Tor. Some providers block Tor, so balances may not load and transactions may fail to send.",
+                visible = torClearnet,
+            )
             layout.addToggle(R.drawable.ic_panel_shield, "Route clearnet through Tor",
                 "Use Tor for websites outside EpixNet", torClearnet) { on ->
+                walletWarning.visibility = if (on) View.VISIBLE else View.GONE
+                // Keep the notice and the switch together when the last row expands.
+                if (on) layout.doOnNextLayout {
+                    layout.requestRectangleOnScreen(Rect(0, walletWarning.top, layout.width, layout.height), true)
+                }
                 scope.launch {
                     if (!applyClearnetRouting(on)) {
                         panel.dismiss()
