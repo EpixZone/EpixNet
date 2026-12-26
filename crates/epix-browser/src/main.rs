@@ -52,51 +52,28 @@ use std::time::Duration;
 
 use epix_core::ports::{bind_loopback_listener, DEFAULT_BROWSER_PROXY_PORT, DEFAULT_I2P_PROXY_PORT};
 
-/// The "route clearnet through Tor" setting (persisted by the native host in
-/// `<data_root>/browser-settings.json`), read at launch to build the file PAC.
-/// `None` when unset - the caller applies the default (on).
-fn tor_clearnet_setting(data_root: &Path) -> Option<bool> {
-    std::fs::read(data_root.join("browser-settings.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("tor_clearnet").and_then(|t| t.as_bool()))
-}
-
-/// What `write_profile` needs to write the managed profile again. The tray
-/// keeps it so a browser reopened without a node restart starts on the current
-/// clearnet route.
+/// Listener addresses owned by this run. Reapply them on a tray reopen.
 #[derive(Clone)]
 pub struct ProfileRoutes {
-    data_root: PathBuf,
     proxy_addr: SocketAddr,
     socks_addr: SocketAddr,
     eepsite_addr: SocketAddr,
     display: String,
     secure: bool,
-    tor_on: bool,
     ext_capable: bool,
 }
 
 impl ProfileRoutes {
-    /// Rewrite the PAC and prefs with the saved "route clearnet through Tor"
-    /// choice. Firefox reads the file PAC when it starts, and the wallet's live
-    /// routing takes over only once its background page has started. Without
-    /// this, a browser reopened after the user turned Tor routing on would send
-    /// its first clearnet requests on the route chosen when the node booted.
-    pub fn refresh(&self, profile: &Path) {
-        let tor_clearnet = self.tor_on && tor_clearnet_setting(&self.data_root).unwrap_or(true);
-        if let Err(e) = write_profile(
+    pub fn refresh(&self, profile: &Path) -> std::io::Result<()> {
+        write_profile(
             profile,
             self.proxy_addr,
             self.socks_addr,
             self.eepsite_addr,
             &self.display,
             self.secure,
-            tor_clearnet,
             self.ext_capable,
-        ) {
-            eprintln!("· could not refresh the browser profile routes: {e}");
-        }
+        )
     }
 }
 
@@ -482,9 +459,8 @@ async fn boot(
     let socks_port = running.state.tor_socks_port().await
         .ok_or_else(|| "The local node did not reserve its Tor proxy.".to_string())?;
     let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
-    // The effective Tor mode the node booted with: the EPIX_TOR override when
-    // set, else the Config page's persisted choice (default always). Must match
-    // the node's resolution so disabling Tor keeps explicit direct browsing.
+    // The tray needs the node mode. Only an explicit browser opt-out allows
+    // direct browsing, even if the node's Tor listener is refusing traffic.
     let tor_mode = if tor_mode.trim().is_empty() {
         running
             .state
@@ -495,18 +471,10 @@ async fn boot(
     } else {
         tor_mode
     };
-    // Route clearnet through Tor by default (opt-out), but only when Tor is on -
-    // The owned SOCKS listener refuses traffic when Tor is off. An explicit
-    // saved setting overrides the clearnet preference default.
     let tor_on = !matches!(
         tor_mode.trim().to_ascii_lowercase().as_str(),
         "disable" | "disabled" | "off" | "false"
     );
-    let tor_clearnet = tor_on && tor_clearnet_setting(&data_root).unwrap_or(true);
-    if tor_clearnet {
-        println!("· routing clearnet through Tor (clearnet is slower, and needs ~40s until Tor is up)");
-    }
-
     // A bare bech32 launch target becomes its dotted alias `<addr>.epix` for
     // everything the browser sees (homepage pref, start URL): browsers
     // special-case single-label hosts, and the node collapses the alias back
@@ -516,7 +484,7 @@ async fn boot(
     // install the theme + wallet extension into it.
     progress.report(startup::Stage::Profile);
     let (profile, secure, addon_credentials) = setup_profile(
-        &data_root, proxy_addr, socks_addr, eepsite_addr, &display, tor_clearnet, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
+        &data_root, proxy_addr, socks_addr, eepsite_addr, &display, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
     ).await?;
     running.state.set_browser_host(epix_ui::state::BrowserHost::Desktop { tor_on });
     ensure_search_policy(&firefox);
@@ -576,13 +544,11 @@ async fn boot(
     let ready = Ready {
         state: running.state.clone(),
         routes: ProfileRoutes {
-            data_root,
             proxy_addr,
             socks_addr,
             eepsite_addr,
             display: display.clone(),
             secure,
-            tor_on,
             ext_capable,
         },
         display,
@@ -691,7 +657,6 @@ async fn setup_profile(
     socks_addr: SocketAddr,
     eepsite_addr: SocketAddr,
     display: &str,
-    tor_clearnet: bool,
     ext_capable: bool,
     firefox: &Path,
     ca: &LocalCa,
@@ -700,7 +665,7 @@ async fn setup_profile(
 ) -> Result<(PathBuf, bool, epix_ui::addon_broker::AddonLaunchCredentials), String> {
     let profile = data_root.join("firefox-profile");
     if let Err(e) =
-        write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, true, tor_clearnet, ext_capable)
+        write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, true, ext_capable)
     {
         return Err(format!("Could not prepare the browser profile: {e}"));
     }
@@ -714,8 +679,8 @@ async fn setup_profile(
         }
     };
     if !secure {
-        let _ =
-            write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, false, tor_clearnet, ext_capable);
+        write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, false, ext_capable)
+            .map_err(|e| format!("Could not prepare the browser profile: {e}"))?;
     }
     Ok((profile, secure, credentials))
 }
@@ -1466,21 +1431,13 @@ fn write_profile(
     eepsite_addr: SocketAddr,
     display: &str,
     secure: bool,
-    tor_clearnet: bool,
     ext_capable: bool,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(profile)?;
 
-    // The file PAC supplies the launch-time fallback route: `.epix` -> the node's
-    // browser proxy; clearnet -> the node's Tor SOCKS listener when the user has
-    // turned on "route clearnet through Tor", else DIRECT. The wallet's
-    // `proxy.onRequest` listener re-decides general clearnet for each new request,
-    // so changing the toggle does not require a browser relaunch.
-    let clearnet = if tor_clearnet {
-        format!("return \"SOCKS5 {socks_addr}\";")
-    } else {
-        "return \"DIRECT\";".to_string()
-    };
+    // Always start on Tor. The browser's request filter is the only place
+    // that can honor a live, explicit opt-out. A stale DIRECT fallback must
+    // never outlive a switch back to Tor or a failed extension startup.
     let pac_path = profile.join("epix.pac");
     let pac = format!(
         "function FindProxyForURL(url, host) {{\n\
@@ -1499,12 +1456,7 @@ fn write_profile(
          \x20 var octets = host.split(\".\");\n\
          \x20 var loopbackV4 = octets.length === 4 && octets[0] === \"127\" && octets.every(function(part) {{ return /^[0-9]{{1,3}}$/.test(part) && Number(part) <= 255; }});\n\
          \x20 if (loopbackV4 || host === \"::1\" || host === \"[::1]\" || /(^|\\.)localhost\\.?$/i.test(host)) {{ return \"DIRECT\"; }}\n\
-         \x20 // The EPIX chain's own infrastructure (rpc/api/evmrpc.epix.zone) always\n\
-         \x20 // goes direct: it is the wallet's essential backend, and the endpoints\n\
-         \x20 // refuse Tor exits, so routing chain RPC through Tor would break the\n\
-         \x20 // wallet. Tor-clearnet stays for general browsing.\n\
-         \x20 if (shExpMatch(host, \"*.epix.zone\")) {{ return \"DIRECT\"; }}\n\
-         \x20 {clearnet}\n\
+         \x20 return \"SOCKS5 {socks_addr}\";\n\
          }}\n"
     );
     std::fs::write(&pac_path, &pac)?;
@@ -1516,11 +1468,15 @@ fn write_profile(
     // proxy error. no_proxies_on is pinned empty: if it ever picks up
     // `<local>` (WinINet import, enterprise template), Firefox bypasses the
     // proxy for every dotless host BEFORE consulting the PAC.
+    let socks_port = socks_addr.port();
     let proxy_prefs = format!(
-        "user_pref(\"network.proxy.type\", 2);\n\
+        "user_pref(\"epix.routing.socks_port\", {socks_port});\n\
+         user_pref(\"network.proxy.type\", 2);\n\
          user_pref(\"network.proxy.autoconfig_url\", \"{pac_url}\");\n\
          user_pref(\"network.proxy.allow_hijacking_localhost\", false);\n\
          user_pref(\"network.proxy.socks_remote_dns\", true);\n\
+         user_pref(\"network.proxy.socks5_remote_dns\", true);\n\
+         user_pref(\"network.proxy.allow_bypass\", false);\n\
          user_pref(\"network.proxy.failover_direct\", false);\n\
          user_pref(\"network.proxy.failover_timeout\", 10);\n\
          user_pref(\"network.proxy.no_proxies_on\", \"\");\n"
@@ -1562,7 +1518,24 @@ fn write_profile(
 
     let prefs = format!(
         r#"// Managed by epix-browser - regenerated on launch.
-{proxy_prefs}{https_prefs}// A dotted host like dashboard.epix navigates; plain terms search with the
+{proxy_prefs}{https_prefs}// The public route is TCP over SOCKS. Do not let pages or extensions
+// start separate ICE, QUIC or speculative DNS traffic across live switches.
+user_pref("media.peerconnection.enabled", false);
+user_pref("media.peerconnection.ice.proxy_only", true);
+user_pref("media.peerconnection.ice.no_host", true);
+user_pref("network.http.http3.enable", false);
+user_pref("network.webtransport.enabled", false);
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("network.connectivity-service.enabled", false);
+user_pref("network.dns.blockDotOnion", true);
+user_pref("network.dns.disablePrefetch", true);
+user_pref("network.dns.disablePrefetchFromHTTPS", true);
+user_pref("network.prefetch-next", false);
+user_pref("network.predictor.enabled", false);
+user_pref("network.http.speculative-parallel-limit", 0);
+user_pref("browser.urlbar.speculativeConnect.enabled", false);
+user_pref("network.trr.mode", 5);
+// A dotted host like dashboard.epix navigates; plain terms search with the
 // default engine (DuckDuckGo via the SearchEngines policy), like the mobile
 // apps. keyword.enabled is set back to true explicitly: earlier builds wrote
 // false, and Firefox persists user.js values into prefs.js, so merely
@@ -1677,17 +1650,15 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn reopening_the_browser_rewrites_the_clearnet_route() {
+    fn browser_reopen_never_leaves_a_direct_fallback() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("firefox-profile");
         let routes = ProfileRoutes {
-            data_root: root.path().to_path_buf(),
             proxy_addr: "127.0.0.1:43112".parse().unwrap(),
             socks_addr: "127.0.0.1:43111".parse().unwrap(),
             eepsite_addr: "127.0.0.1:43113".parse().unwrap(),
             display: "dashboard.epix".into(),
             secure: true,
-            tor_on: true,
             ext_capable: true,
         };
         let save = |on: bool| {
@@ -1699,22 +1670,13 @@ mod startup_tests {
             pac.lines().map(str::trim).rfind(|line| line.starts_with("return")).unwrap().to_string()
         };
 
-        // The node booted with clearnet going direct.
-        save(false);
-        routes.refresh(&profile);
-        assert_eq!(clearnet(), "return \"DIRECT\";");
-
-        // The user turns Tor routing on in the wallet, closes the window and
-        // reopens it from the tray. The new browser must start on Tor.
-        save(true);
-        routes.refresh(&profile);
-        assert_eq!(clearnet(), "return \"SOCKS5 127.0.0.1:43111\";");
-        assert!(profile.join("user.js").exists());
-
-        // With Tor off for this run the SOCKS listener refuses traffic, so the
-        // saved choice must not select it.
-        ProfileRoutes { tor_on: false, ..routes.clone() }.refresh(&profile);
-        assert_eq!(clearnet(), "return \"DIRECT\";");
+        for opt_in in [false, true] {
+            save(opt_in);
+            routes.refresh(&profile).unwrap();
+            assert_eq!(clearnet(), "return \"SOCKS5 127.0.0.1:43111\";");
+            let prefs = std::fs::read_to_string(profile.join("user.js")).unwrap();
+            assert!(prefs.contains(r#""epix.routing.socks_port", 43111"#));
+        }
     }
 
     #[cfg(unix)]

@@ -267,6 +267,8 @@ To choose a desktop dashboard port, set `"ui_port": 44990` in `<data folder>/pri
 
 The local Tor SOCKS proxy starts at `42322`. The desktop EpixNet Browser's xite HTTP proxy starts at `42422`, and its I2P HTTP proxy starts at `42522`. Each holds the first available loopback port from its starting point, so another node or application can keep its existing listener. Automatic dashboard and proxy selection skips `43110` through `43113`. Clients use the actual selected endpoints; do not configure them to use fixed proxy ports. The SOCKS endpoint remains reserved while Tor is starting, disabled, or recovering, and rejects traffic until Tor is ready.
 
+On desktop and Android, Epix Browser defaults to **Route clearnet through Tor**. This includes public requests from scripts, extensions and the wallet. If Tor is unavailable or a site blocks Tor, requests can fail. Only turning off the browser switch permits direct public requests. Restart the browser after turning Tor routing back on to close any earlier direct connections. Private mode controls node peers separately. See [browser routing](shells/README.md#the-epix-wallet).
+
 The file server also tries each next port if its configured `fileserver_port` is taken, starting at `26552` by default. Setting `fileserver_port` to `0` still disables seeding. Use the selected file-server port from the node log for port forwarding.
 
 Your data folder by default:

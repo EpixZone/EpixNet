@@ -403,6 +403,15 @@ fn permissions(value: &Value, key: &str) -> Result<Vec<String>> {
             .as_str()
             .filter(|p| !p.is_empty() && p.len() <= 2048 && !p.chars().any(char::is_control))
             .ok_or_else(|| AddonError::new(AddonErrorCode::InvalidPackage, "Invalid permission"))?;
+        if super::BROWSER_ROUTING_PERMISSIONS
+            .iter()
+            .any(|name| p.eq_ignore_ascii_case(name))
+        {
+            return fail(
+                AddonErrorCode::InvalidPackage,
+                "Extensions cannot control browser routing or privacy settings",
+            );
+        }
         if matches!(
             p,
             "nativeMessaging"
@@ -582,6 +591,27 @@ mod tests {
         let p = inspect_package(&bytes, &AtomicBool::new(false)).unwrap();
         assert_eq!(p.id, "fixture@example.test");
         assert_eq!(p.required, ["storage"]);
+    }
+    #[test]
+    fn extension_network_controls_are_denied_even_when_optional() {
+        for field in [
+            "permissions",
+            "optional_permissions",
+            "host_permissions",
+            "optional_host_permissions",
+        ] {
+            for permission in ["proxy", "dns", "privacy", "browserSettings", "PrOxY"] {
+                let mut m = manifest("1");
+                m[field] = serde_json::json!(["storage", permission]);
+                assert!(
+                    inspect_package(&archive(m), &AtomicBool::new(false)).is_err(),
+                    "{field} must reject {permission}"
+                );
+            }
+        }
+        let mut m = manifest("1");
+        m["permissions"] = serde_json::json!(["storage", "https://proxy.example.org/*"]);
+        assert!(inspect_package(&archive(m), &AtomicBool::new(false)).is_ok());
     }
     #[test]
     fn native_permissions_and_reserved_ids_are_rejected() {
