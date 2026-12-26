@@ -4362,6 +4362,14 @@ const XID_RETRY_BACKOFF_MAX_SECS: u64 = 30 * 60;
 /// xite's bech32 address to its stored EVX grant as JSON, or `None`.
 pub type EvxGrantSummarySource = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
+/// Registered by the native shell for this run. A saved preference alone
+/// says nothing about which browser is connected to a standalone node.
+#[derive(Clone, Copy)]
+pub enum BrowserHost {
+    Desktop { tor_on: bool },
+    Mobile,
+}
+
 pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
@@ -4940,6 +4948,7 @@ pub struct AppState {
     /// Per-run secret used only by the native-messaging host. Unlike the UI
     /// CSRF token, this is never rendered into a page served to xite content.
     nmh_token: std::sync::OnceLock<String>,
+    browser_host: std::sync::OnceLock<BrowserHost>,
     /// Hosts allowed as WebSocket `Origin`s (a wrapper's Host is added when
     /// served), so a cross-origin page can't drive the local WS API.
     allowed_ws_origins: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -6503,6 +6512,7 @@ impl AppState {
             pending_wrapper_keys: std::sync::Mutex::new(HashMap::new()),
             ui_csrf: std::sync::OnceLock::new(),
             nmh_token: std::sync::OnceLock::new(),
+            browser_host: std::sync::OnceLock::new(),
             allowed_ws_origins: std::sync::Mutex::new(std::collections::HashSet::new()),
             launch_homepage: std::sync::Mutex::new(None),
             launch_status: RwLock::new(LaunchStatus::default()),
@@ -21208,7 +21218,7 @@ impl AppState {
             "bt_swarm": bt_swarm,
             "epix_browser": epix_browser,
             "xites_lite": self.xites_lite().await,
-            "browser_tor_clearnet": browser_tor_clearnet,
+            "browser_tor_clearnet": browser_tor_clearnet && tor_status != "Disabled",
             // Read-only gateway mode: the dashboard hides node-lifecycle
             // controls (shut down, restart) since the backend refuses them here.
             "ui_restrict": ui_restrict,
@@ -21324,25 +21334,34 @@ impl AppState {
         })
     }
 
-    /// Whether the node runs under the Epix Browser (its native host writes
-    /// `browser-settings.json` next to the node data) and whether that browser
-    /// routes clearnet (non-`.epix`) traffic through Tor. Returns
-    /// `(epix_browser, tor_clearnet)`. `tor_clearnet` defaults on (opt-out),
-    /// matching epix-nmh's `Settings::tor_clearnet`. The dashboard uses this to
-    /// drop the "your browser is not safe" warning in Tor-always mode when the
-    /// browser already tunnels clearnet through Tor.
+    pub fn set_browser_host(&self, host: BrowserHost) {
+        let _ = self.browser_host.set(host);
+    }
+
+    pub(crate) fn desktop_browser(&self) -> bool {
+        matches!(self.browser_host.get(), Some(BrowserHost::Desktop { .. }))
+    }
+
+    /// Desktop writes its opt-out preference only when the user saves it.
+    /// Mobile explicitly mirrors the current switch on startup. Never infer
+    /// routing from the node's private mode, or from unreadable settings.
     pub async fn browser_settings(&self) -> (bool, bool) {
-        let Some(root) = &self.data_root else { return (false, true);
+        let default_on = match self.browser_host.get() {
+            None => return (false, false),
+            Some(BrowserHost::Desktop { tor_on: false }) => return (true, false),
+            Some(BrowserHost::Desktop { tor_on: true }) => true,
+            Some(BrowserHost::Mobile) => false,
         };
-        match tokio::fs::read(root.join("browser-settings.json")).await {
-            Ok(bytes) => {
-                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let tor_clearnet =
-                    v.get("tor_clearnet").and_then(|b| b.as_bool()).unwrap_or(true);
-                (true, tor_clearnet)
-            }
-            Err(_) => (false, true),
-        }
+        let Some(root) = &self.data_root else { return (true, false) };
+        let routed = match tokio::fs::read(root.join("browser-settings.json")).await {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(prefs)) => prefs.get("tor_clearnet")
+                    .map_or(default_on, |v| v.as_bool() == Some(true)),
+                _ => false,
+            },
+            Err(e) => default_on && e.kind() == std::io::ErrorKind::NotFound,
+        };
+        (true, routed)
     }
 
     /// Whether the native host asks for "xites lite": a homepage that leaves
@@ -39323,8 +39342,10 @@ mod tests {
         let state = AppState::with_data_dir("test", dir.path());
         let path = dir.path().join("browser-settings.json");
 
-        // No file: not running under Epix Browser; tor_clearnet defaults on.
-        assert_eq!(state.browser_settings().await, (false, true));
+        assert_eq!(state.browser_settings().await, (false, false));
+        state.set_browser_host(BrowserHost::Desktop { tor_on: true });
+        assert_eq!(state.browser_settings().await, (true, true));
+        assert!(!path.exists(), "reading the default must not save a preference");
 
         // File present with the checkbox off: Epix Browser, clearnet NOT via Tor.
         std::fs::write(&path, br#"{"tor_clearnet": false}"#).unwrap();
@@ -39333,6 +39354,11 @@ mod tests {
         // File present without the key: default on (opt-out).
         std::fs::write(&path, br#"{"clearnet_allow": {}}"#).unwrap();
         assert_eq!(state.browser_settings().await, (true, true));
+
+        std::fs::write(&path, br#"{"tor_clearnet":"yes"}"#).unwrap();
+        assert_eq!(state.browser_settings().await, (true, false));
+        std::fs::write(&path, b"invalid").unwrap();
+        assert_eq!(state.browser_settings().await, (true, false));
     }
 
     #[tokio::test]

@@ -36,6 +36,7 @@ impl LivePeerCounts {
 #[derive(Default)]
 struct Monitor {
     total: usize,
+    browser: (bool, bool),
     verified: HashMap<String, (u64, Option<ObjId>)>,
 }
 
@@ -75,7 +76,11 @@ impl Monitor {
         if state.events.receiver_count() == 0 {
             return;
         }
-        if total_changed {
+        // The native browser can change routing without changing any peers.
+        // Reuse this node-wide tick so open dashboards don't wait for churn.
+        let browser = state.browser_settings().await;
+        if total_changed || self.browser != browser {
+            self.browser = browser;
             state.push_server_info().await;
         }
         if previous == hosts {

@@ -449,7 +449,7 @@ async fn boot(
     // The proxy serves the same router (with the transparent-proxy host rewrite)
     // over TLS + plain http. Build it before the plain server consumes `server`.
     let proxy_app =
-        tower::ServiceExt::<axum::extract::Request>::map_request(server.router(), epix_ui::rewrite_proxy_host);
+        tower::ServiceExt::<axum::extract::Request>::map_request(server.browser_router(), epix_ui::rewrite_proxy_host);
     tokio::spawn(async move {
         let _ = server.serve(ui_addr).await;
     });
@@ -518,6 +518,7 @@ async fn boot(
     let (profile, secure, addon_credentials) = setup_profile(
         &data_root, proxy_addr, socks_addr, eepsite_addr, &display, tor_clearnet, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
     ).await?;
+    running.state.set_browser_host(epix_ui::state::BrowserHost::Desktop { tor_on });
     ensure_search_policy(&firefox);
     progress.report(startup::Stage::Wallet);
     install_addons(&profile, &firefox, ext_capable);

@@ -310,6 +310,8 @@ pub struct WsSession {
     /// only the wrapper page receives. Only on such a socket do elevated ids
     /// (>= [`WRAPPER_ID_BASE`]) carry the chrome's authority.
     pub wrapper: bool,
+    /// Which listener accepted the socket. This carries no command authority.
+    pub(crate) browser_proxy: bool,
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
@@ -354,10 +356,22 @@ impl WsSession {
             allsite_channels: std::sync::Mutex::new(std::collections::HashSet::new()),
             trusted,
             wrapper,
+            browser_proxy: false,
             signer_prompt: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
             admin: false,
+        }
+    }
+
+    pub(crate) fn direct_desktop(&self) -> bool {
+        !self.browser_proxy && self.state.desktop_browser()
+    }
+
+    pub(crate) fn scope_browser_info(&self, info: &mut Value) {
+        if self.direct_desktop() {
+            info["epix_browser"] = json!(false);
+            info["browser_tor_clearnet"] = json!(false);
         }
     }
 
@@ -850,6 +864,7 @@ impl CommandRegistry {
             // echoed back to the connection that sent it, and every other
             // connection still hears of it.
             rebound.id = session.id;
+            rebound.browser_proxy = session.browser_proxy;
             let inner_id = if wrapper_authority { req_id.max(WRAPPER_ID_BASE) } else { req_id };
             return Box::pin(self.dispatch(&rebound, &inner_cmd, &inner_params, inner_id)).await;
         }
@@ -1571,7 +1586,9 @@ impl WsCommand for ServerInfo {
         "serverInfo"
     }
     async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
-        Ok(s.state.server_info().await)
+        let mut info = s.state.server_info().await;
+        s.scope_browser_info(&mut info);
+        Ok(info)
     }
 }
 

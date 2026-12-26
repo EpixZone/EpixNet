@@ -453,6 +453,9 @@ impl NodeRuntime {
         #[cfg(feature = "tor")]
         if self.config.tor_mode != epix_tor::TorMode::Disable {
             if let Some(dir) = self.data_dir.clone() {
+                // The browser reads status before the startup hold is released.
+                // A pending Tor startup must never look like a direct-route opt-out.
+                self.state.set_tor_status(false, "Bootstrapping").await;
                 self.handles.push(spawn_after_startup_hold(&self.shutdown, tor_loop(
                     self.state.clone(),
                     dir,

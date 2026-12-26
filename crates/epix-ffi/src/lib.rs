@@ -220,6 +220,7 @@ impl EpixNode {
             })
             .await?;
             let ui_addr = running.ui_addr;
+            running.state.set_browser_host(epix_ui::state::BrowserHost::Mobile);
             let ca = Arc::new(LocalCa::load_or_create(&ca_dir)?);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await.map_err(|e| format!("browser proxy: {e}"))?;
