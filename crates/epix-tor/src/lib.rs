@@ -377,6 +377,30 @@ fn bootstrap_percent(fraction: f32) -> u8 {
     ((fraction * 100.0).round() as u8).min(99)
 }
 
+/// Only the bootstrap result can signal readiness. A closed status stream or a
+/// full directory estimate still leaves the client waiting for that result.
+async fn observe_bootstrap<T>(
+    boot: impl std::future::Future<Output = T>,
+    mut events: impl futures::Stream<Item = f32> + Unpin,
+    mut progress: impl FnMut(u8),
+) -> T {
+    let mut last = None;
+    tokio::pin!(boot);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut boot => return result,
+            Some(fraction) = events.next() => {
+                let percent = bootstrap_percent(fraction);
+                if last != Some(percent) {
+                    last = Some(percent);
+                    progress(percent);
+                }
+            }
+        }
+    }
+}
+
 impl Tor {
     /// Bootstrap a Tor client, keeping its state + directory cache under
     /// `data_dir` (`<data>/tor/state`, `<data>/tor/cache`) so later starts
@@ -391,7 +415,7 @@ impl Tor {
     pub async fn bootstrap_with_progress(
         data_dir: &Path,
         opts: &BootstrapOpts,
-        mut progress: impl FnMut(u8),
+        progress: impl FnMut(u8),
     ) -> Result<Self> {
         // `opts` is only read under the `bridges` feature.
         #[cfg(not(feature = "bridges"))]
@@ -421,6 +445,13 @@ impl Tor {
             storage::secure_existing_directory(config.fs_mistrust(), &tor_dir, name)?;
         }
         clear_poisoned_guard_state(&state);
+        Self::bootstrap_client(config, progress).await
+    }
+
+    async fn bootstrap_client(
+        config: arti_client::TorClientConfig,
+        progress: impl FnMut(u8),
+    ) -> Result<Self> {
         let runtime = TokioRustlsRuntime::current()?;
         let boot_error = |e: arti_client::Error| {
             Error::Protocol(format!("tor bootstrap: {}", error_with_causes(&e)))
@@ -430,30 +461,10 @@ impl Tor {
             .create_unbootstrapped_async()
             .await
             .map_err(boot_error)?;
-        // Same two steps as Arti's create_bootstrapped, with an observer
-        // on this client. Cancelling bootstrap drops both futures together.
-        {
-            let mut events = client.bootstrap_events();
-            let mut last = None;
-            let boot = client.bootstrap();
-            tokio::pin!(boot);
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut boot => {
-                        result.map_err(boot_error)?;
-                        break;
-                    }
-                    Some(status) = events.next() => {
-                        let percent = bootstrap_percent(status.as_frac());
-                        if last != Some(percent) {
-                            last = Some(percent);
-                            progress(percent);
-                        }
-                    }
-                }
-            }
-        }
+        // Subscribe before starting bootstrap. Cancelling this task drops
+        // the bootstrap future and its observer together.
+        let events = client.bootstrap_events().map(|status| status.as_frac());
+        observe_bootstrap(client.bootstrap(), events, progress).await.map_err(boot_error)?;
         Ok(Self { client })
     }
 
@@ -821,6 +832,30 @@ mod tests {
         assert_eq!(bootstrap_percent(1.0), 99);
     }
 
+    #[tokio::test]
+    async fn bootstrap_reports_distinct_estimates_and_waits_after_events_end() {
+        let (finish, result) = tokio::sync::oneshot::channel();
+        let mut reported = Vec::new();
+        {
+            let events = futures::stream::iter([0.0, 0.377, 0.38, 0.21, 0.999, 1.0]);
+            let observed = observe_bootstrap(result, events, |p| reported.push(p));
+            tokio::pin!(observed);
+            // All estimates are ready, but the client has not finished.
+            assert!(futures::poll!(&mut observed).is_pending());
+            finish.send(()).unwrap();
+            observed.await.unwrap();
+        }
+        assert_eq!(reported, [0, 38, 21, 99]);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_failure_takes_priority_over_queued_progress() {
+        let boot = std::future::ready(Err::<(), _>("offline"));
+        let events = futures::stream::iter([1.0]);
+        let result = observe_bootstrap(boot, events, |_| panic!("stale progress")).await;
+        assert_eq!(result, Err("offline"));
+    }
+
     #[test]
     fn bootstrap_errors_show_the_causes_arti_hides() {
         let error = Layer(
@@ -1142,13 +1177,10 @@ mod tests {
         builder.tor_network().set_fallback_caches(vec![fallback]);
         builder.circuit_timing().request_timeout(Duration::from_secs(1));
         let config = builder.build().unwrap();
-        let client = TorClient::with_runtime(TokioRustlsRuntime::current().unwrap())
-            .config(config)
-            .create_unbootstrapped()
-            .unwrap();
-        let attempt = tokio::time::timeout(Duration::from_secs(5), client.bootstrap()).await;
-        assert!(!matches!(attempt, Ok(Ok(()))), "bootstrapped without a directory cache");
-        drop(client);
+        let boot = Tor::bootstrap_client(config, |percent| assert!(percent < 100));
+        let attempt = tokio::time::timeout(Duration::from_secs(5), boot).await;
+        assert!(!matches!(attempt, Ok(Ok(_))), "bootstrapped without a directory cache");
+        assert!(dir.path().join("tor/cache/dir.sqlite3").is_file(), "client did not open its cache");
 
         let lock = dir.path().join("tor").join("cache").join("dir.lock");
         for _ in 0..200 {
