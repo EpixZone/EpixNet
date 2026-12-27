@@ -14,6 +14,16 @@ retrying a failed start resets it.
 
 ## Desktop lifecycle
 
+If an update leaves a browser window open after its launcher exits, the next
+foreground launch waits up to one minute for that profile. Save your work
+and close the previous Epix Browser windows. Startup continues automatically
+with the requested xite. If the wait expires, close the windows and start
+EpixNet again. Config restarts can still reconnect the open window in the
+background.
+
+The installer's `--quit` request closes the launcher's own browser before
+the node shuts down, even on desktops without a system tray.
+
 On Windows, the launcher opens the requested xite directly and closes the
 splash when a visible Firefox window appears in its owned process tree. This
 includes Firefox's child browser process and excludes unrelated profiles.

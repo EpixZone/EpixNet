@@ -27,6 +27,7 @@ mod ipc;
 #[cfg(target_os = "linux")]
 mod linux_sandbox;
 mod portable;
+mod profile_lock;
 use epix_browser_net::proxy;
 mod shutdown;
 mod splash_view;
@@ -64,7 +65,9 @@ pub struct ProfileRoutes {
 }
 
 impl ProfileRoutes {
-    pub fn refresh(&self, profile: &Path) -> std::io::Result<()> {
+    pub fn refresh(&self, profile: &Path) -> Result<(), String> {
+        // A background restart has no child handle for an existing window.
+        profile_lock::require_available(profile)?;
         write_profile(
             profile,
             self.proxy_addr,
@@ -74,6 +77,7 @@ impl ProfileRoutes {
             self.secure,
             self.ext_capable,
         )
+        .map_err(|error| format!("Could not refresh proxy settings: {error}"))
     }
 }
 
@@ -260,7 +264,6 @@ fn main() {
         }
     };
 
-    let handle = rt.handle().clone();
     let outcome = startup::run(&rt, !background, move |progress| {
         // This closure runs on main before its future is spawned or polled.
         let window_size = if background {
@@ -268,28 +271,13 @@ fn main() {
         } else {
             browser_process::gamescope_window_size()
         };
-        async move {
-            let (ready, child) = boot(&raw_arg, background, progress, window_size).await?;
-            Ok(tray::TrayContext {
-                ready,
-                child,
-                rt: handle,
-                open_rx,
-            })
-        }
+        async move { boot(&raw_arg, background, progress, window_size, open_rx).await }
     });
     match outcome {
         Ok(startup::Outcome::Finished) => {}
-        Ok(startup::Outcome::WithoutTray { child, firefox }) => match child {
-            Some(child) => {
-                tray::wait_for_browser(child, &firefox);
-                println!("· browser closed - shutting down the node");
-            }
-            None => {
-                eprintln!("· running headless (no tray, no window); the node keeps serving");
-                tray::park();
-            }
-        },
+        Ok(startup::Outcome::WithoutTray { mut child, firefox, open_rx }) => {
+            tray::wait_without_tray(&mut child, &firefox, &open_rx);
+        }
         Err(error) => {
             eprintln!("could not start EpixNet: {error}");
             std::process::exit(1);
@@ -358,15 +346,15 @@ fn attach_console_or_log(data_root: &Path) {
 }
 
 /// Boot the node, write the managed profile, install the extension, and launch
-/// Firefox (non-blocking) unless `background`. Returns the running state the
-/// tray watches plus the browser process (`None` in background mode - the tray
-/// opens the browser on demand). Errors reach the startup window and the log.
+/// Firefox unless `background`. A quit request while waiting for the previous
+/// browser cancels startup before the node starts or the profile is written.
 async fn boot(
     raw_arg: &str,
     background: bool,
     progress: startup::Progress,
     window_size: Option<browser_process::BrowserWindowSize>,
-) -> Result<(Ready, Option<browser_process::BrowserChild>), String> {
+    mut open_rx: std::sync::mpsc::Receiver<ipc::Request>,
+) -> Result<Option<tray::TrayContext>, String> {
     let target = epix_node::parse_target(raw_arg);
     progress.report(startup::Stage::Preparing);
     // Armed before the node starts its network loops. It ends once the first
@@ -379,6 +367,15 @@ async fn boot(
     let data_root = data_lease.root().to_path_buf();
     // Use the final data root after relocation, before starting any listener.
     let requested_ui_addr = browser_ui_addr(&epix_node::ui_bind(&data_root)?)?;
+    let profile = data_root.join("firefox-profile");
+    // Config restarts deliberately leave the browser connected to the node.
+    // A fresh foreground launch must wait before rewriting a live profile.
+    if !background
+        && profile_lock::wait_for_release(&profile, &progress, &mut open_rx, Duration::from_secs(60))
+            .await? == profile_lock::Status::Quit
+    {
+        return Ok(None);
+    }
     ipc::confirm_data_root(&data_root)?;
 
     let firefox = find_firefox().ok_or_else(|| {
@@ -483,8 +480,11 @@ async fn boot(
     // Write the managed profile (CA injected so https://*.epix is trusted), then
     // install the theme + wallet extension into it.
     progress.report(startup::Stage::Profile);
-    let (profile, secure, addon_credentials) = setup_profile(
-        &data_root, proxy_addr, socks_addr, eepsite_addr, &display, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
+    if !background {
+        profile_lock::require_available(&profile)?;
+    }
+    let (secure, addon_credentials) = setup_profile(
+        &profile, proxy_addr, socks_addr, eepsite_addr, &display, ext_capable, &firefox, &ca, &addon_broker, ui_addr,
     ).await?;
     running.state.set_browser_host(epix_ui::state::BrowserHost::Desktop { tor_on });
     ensure_search_policy(&firefox);
@@ -561,7 +561,12 @@ async fn boot(
         tor_on,
         i2p_on,
     };
-    Ok((ready, child))
+    Ok(Some(tray::TrayContext {
+        ready,
+        child,
+        rt: tokio::runtime::Handle::current(),
+        open_rx,
+    }))
 }
 
 /// A live browser must not be killed just because startup presentation could
@@ -646,13 +651,11 @@ fn spawn_eepsite_proxy(listener: tokio::net::TcpListener, state: Arc<epix_ui::Ap
     });
 }
 
-/// Write the managed Firefox profile and install the local CA. Returns the
-/// profile path and whether `https://*.epix` is trusted; a CA-install failure
-/// falls back to http (re-writing the profile without secure origins). A failure
-/// to write the profile at all is fatal.
+/// Prepare Firefox and return its trust status and launch credentials.
+/// If CA installation fails, rewrite the profile to use HTTP.
 #[allow(clippy::too_many_arguments)]
 async fn setup_profile(
-    data_root: &Path,
+    profile: &Path,
     proxy_addr: SocketAddr,
     socks_addr: SocketAddr,
     eepsite_addr: SocketAddr,
@@ -662,27 +665,26 @@ async fn setup_profile(
     ca: &LocalCa,
     addon_broker: &epix_ui::addon_broker::AddonBroker,
     ui_addr: SocketAddr,
-) -> Result<(PathBuf, bool, epix_ui::addon_broker::AddonLaunchCredentials), String> {
-    let profile = data_root.join("firefox-profile");
+) -> Result<(bool, epix_ui::addon_broker::AddonLaunchCredentials), String> {
     if let Err(e) =
-        write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, true, ext_capable)
+        write_profile(profile, proxy_addr, socks_addr, eepsite_addr, display, true, ext_capable)
     {
         return Err(format!("Could not prepare the browser profile: {e}"));
     }
-    let credentials = addon_broker.register_profile(&profile, ui_addr).await?;
-    addons::preflight(firefox, &profile, credentials.profile_id())?;
-    let secure = match install_ca(&profile, firefox, ca) {
-        Ok(()) => ensure_ca_imported(&profile, firefox, ca, &credentials),
+    let credentials = addon_broker.register_profile(profile, ui_addr).await?;
+    addons::preflight(firefox, profile, credentials.profile_id())?;
+    let secure = match install_ca(profile, firefox, ca) {
+        Ok(()) => ensure_ca_imported(profile, firefox, ca, &credentials),
         Err(e) => {
             eprintln!("· note: could not install the local CA ({e}); falling back to http");
             false
         }
     };
     if !secure {
-        write_profile(&profile, proxy_addr, socks_addr, eepsite_addr, display, false, ext_capable)
+        write_profile(profile, proxy_addr, socks_addr, eepsite_addr, display, false, ext_capable)
             .map_err(|e| format!("Could not prepare the browser profile: {e}"))?;
     }
-    Ok((profile, secure, credentials))
+    Ok((secure, credentials))
 }
 
 /// Whether the profile's NSS DB (`cert9.db`) holds this exact CA cert. NSS
