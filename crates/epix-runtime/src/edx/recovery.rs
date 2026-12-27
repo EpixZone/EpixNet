@@ -1,8 +1,8 @@
 //! Recover open pages without waiting for the full liveness deadline before
-//! starting a replacement. Only a previously authenticated control link can
-//! take this path. Discovery and ordinary failed dials keep their own policy.
+//! starting a replacement. A missed dial on an open view may also need a
+//! bounded retry while the OS restores network access.
 
-use super::{LinkPool, OpenedLink, PeerAddr, PooledLink};
+use super::{LinkOpener, LinkPool, OpenedLink, PeerAddr, PooledLink, RuntimeEdxFetcher};
 use std::future::Future;
 use std::time::Duration;
 
@@ -12,6 +12,16 @@ fn probe_delay(overlay: bool, last_ping_ms: Option<u64>) -> Duration {
 }
 
 impl LinkPool {
+    pub(super) fn claim_wake_retry(&self, peer: &PeerAddr) -> bool {
+        let mut recent = self.wake_retries.lock().expect("wake retries");
+        recent.retain(|_, at| at.elapsed() < super::LINK_NEGATIVE_TTL);
+        if recent.contains_key(peer) {
+            return false;
+        }
+        recent.insert(peer.clone(), std::time::Instant::now());
+        true
+    }
+
     /// True requests a fresh catch-up pass for the pages using this peer.
     pub(super) async fn recover_with<F, Fut>(&self, peer: &PeerAddr, dial: F) -> bool
     where
@@ -20,7 +30,8 @@ impl LinkPool {
     {
         let Some((conn, _, reg, _)) = self.live(peer, 0) else {
             // The initial foreground dial may fail while Android is still
-            // switching routes. Let that dial finish, then allow one retry.
+            // switching routes. Let that dial finish before deciding whether
+            // to use the foreground retry budget.
             tokio::time::sleep(Duration::from_secs(1)).await;
             let gate = self.dial_gate(peer, 0);
             let Ok(_held) = tokio::time::timeout(peer.connect_timeout(), gate.lock()).await else {
@@ -32,12 +43,10 @@ impl LinkPool {
             if self.live(peer, 0).is_some() {
                 return true;
             }
-            return self
-                .failed
-                .lock()
-                .expect("link pool")
-                .remove(&(peer.clone(), 0))
-                .is_some();
+            // Keep the failure for retry_missed_link. Removing it here
+            // would leave the peer registry backed off with no way to
+            // prove that the route has recovered until the periodic probe.
+            return self.recent_failure(peer, 0);
         };
 
         let overlay = peer.is_overlay() || epix_core::route_all_via_overlay();
@@ -148,6 +157,39 @@ impl LinkPool {
     pub(super) async fn recover_live_link(&self, peer: &PeerAddr) -> bool {
         self.recover_with(peer, || async { Err("no replacement".into()) })
             .await
+    }
+}
+
+impl RuntimeEdxFetcher {
+    pub(super) async fn retry_live_miss(&self, peer: &PeerAddr) -> bool {
+        // Android can notify us before a new onion circuit is usable.
+        // Allow one further attempt if the first handshake misses too.
+        for attempt in 0..2 {
+            if attempt != 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            // Share the two replacement slots across all open pages. Don't
+            // occupy a slot during backoff or queue behind a stalled route.
+            let Ok(Ok(_slot)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.recovery_slots.acquire(),
+            ).await else {
+                return false;
+            };
+            if !self.control_dial_deferred(peer)
+                || !self.state.can_retry_live_peer(peer).await
+                || (attempt == 0 && !self.link_pool.claim_wake_retry(peer))
+            {
+                return false;
+            }
+            if crate::probe_peer(self, peer, true).await {
+                // Only an authenticated Ping can lift the registry delay.
+                // A normal verified read still has to establish Xite service.
+                self.state.note_probe_outcome(peer, true).await;
+                return true;
+            }
+        }
+        false
     }
 }
 

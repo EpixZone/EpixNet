@@ -1747,18 +1747,17 @@ mod update_tests {
         check_seed_sync(true).await;
     }
 
-    async fn check_seed_sync(manual: bool) {
+    async fn signed_root_pair(
+        source: &std::path::Path, target: &std::path::Path,
+    ) -> (Arc<AppState>, Arc<AppState>, String) {
         use serde_json::json;
-        use tokio::time::timeout;
 
-        let source = tempfile::tempdir().unwrap();
-        let target = tempfile::tempdir().unwrap();
-        let seed = AppState::with_data_dir("seed", source.path());
-        let reader = AppState::with_data_dir("reader", target.path());
+        let seed = AppState::with_data_dir("seed", source);
+        let reader = AppState::with_data_dir("reader", target);
         let key = epix_crypt::new_seed();
         let address = epix_crypt::privatekey_to_address(&key).unwrap();
-        for (state, dir, modified) in [(&reader, &target, 100), (&seed, &source, 200)] {
-            let storage = epix_xite::XiteStorage::new(dir.path().join("data").join(&address));
+        for (state, dir, modified) in [(&reader, target, 100), (&seed, source, 200)] {
+            let storage = epix_xite::XiteStorage::new(dir.join("data").join(&address));
             let mut root = json!({"address": address, "modified": modified, "files": {}});
             epix_content::sign(&mut root, &key).unwrap();
             storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
@@ -1766,6 +1765,16 @@ mod update_tests {
             assert!(state.load_content_from_disk(&address).await);
             assert!(state.mark_downloaded(&address).await);
         }
+        (seed, reader, address)
+    }
+
+    async fn check_seed_sync(manual: bool) {
+        use serde_json::json;
+        use tokio::time::timeout;
+
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (seed, reader, address) = signed_root_pair(source.path(), target.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = PeerAddr::Ip(listener.local_addr().unwrap());
         let cell = edx::new_serve_cell(edx::ControlHandles::detached());
@@ -1824,6 +1833,104 @@ mod update_tests {
         assert_eq!(reader.content(&address).await.unwrap()["modified"], 200);
         shutdown.notify_waiters();
         timeout(budget, coordinator).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreground_retries_a_failed_onion_handshake_and_pulls_the_signed_root() {
+        check_foreground_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn foreground_stops_retrying_when_the_last_view_closes() {
+        check_foreground_recovery(true).await;
+    }
+
+    async fn check_foreground_recovery(close_view: bool) {
+        use tokio::io::DuplexStream;
+        use tokio::time::timeout;
+
+        // Substitute only the onion stream. Recovery still has to authenticate,
+        // exchange a Ping and fetch the newer signed root through normal sync.
+        struct Onion(tokio::sync::mpsc::UnboundedSender<(PeerAddr, DuplexStream)>);
+        #[async_trait::async_trait]
+        impl epix_transport::Transport for Onion {
+            fn scheme(&self) -> &'static str { "test-onion" }
+            async fn dial(&self, peer: &PeerAddr) -> epix_core::Result<epix_transport::PeerStream> {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                self.0.send((peer.clone(), server)).unwrap();
+                Ok(Box::pin(client))
+            }
+        }
+
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (seed, reader, address) = signed_root_pair(source.path(), target.path()).await;
+        let cell = edx::new_serve_cell(edx::ControlHandles::detached());
+        let accept = edx::ensure_edx_serve(&cell, &seed).await.unwrap().overlay_hook();
+        let peer = PeerAddr::Onion { host: "a".repeat(56), port: 26552 };
+        let _owner = reader.register_update_coordinator();
+        reader.set_tor_status(true, "Always").await;
+        reader.set_transport(Arc::new(CountingTransport::default())).await;
+        reader.add_peers(&address, [peer.clone()]).await;
+        reader.register_bound_conn(&address, 1);
+        edx::enable_serving(&reader, target.path(), epix_crypt::new_seed(), None).await.unwrap();
+
+        // Android discarded the old socket. An ordinary dial failed while
+        // the route was down, so both the control lane and registry backed off.
+        let opener = reader.link_opener().await.unwrap();
+        assert!(opener.open_link(peer.clone()).await.is_err());
+        reader.note_edx_dials(&address, vec![(peer.clone(), false)]).await;
+        assert!(opener.control_dial_deferred(&peer));
+        assert!(!reader.has_update_candidate(&address).await);
+        let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        reader.set_transport(Arc::new(Onion(tx))).await;
+        let mut events = reader.subscribe_events();
+        reader.network_changed().await;
+        let shutdown = Arc::new(Notify::new());
+        tokio::time::pause();
+        let live = tokio::spawn(live_view_loop(reader.clone(), true, shutdown.clone()));
+        let _stop_live = AbortTask(live.abort_handle());
+        let sync = tokio::spawn(resync_loop(
+            reader.clone(), true, shutdown.clone(), Duration::from_secs(300),
+        ));
+        let _stop_sync = AbortTask(sync.abort_handle());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let (dialed, first) = tokio::time::timeout_at(deadline, attempts.recv()).await
+            .expect("foreground must recheck a recently failed onion").unwrap();
+        assert_eq!(dialed, peer);
+        if close_view {
+            reader.unregister_bound_conn(&address, 1);
+        }
+        drop(first); // EOF during Hello. No further network or page wake.
+        if close_view {
+            assert!(timeout(PROBE_TICK, attempts.recv()).await.is_err());
+            assert!(opener.control_dial_deferred(&peer));
+            assert!(!reader.has_update_candidate(&address).await);
+            return;
+        }
+        let (dialed, second) = tokio::time::timeout_at(deadline, attempts.recv()).await
+            .expect("one wake should survive a failed first handshake").unwrap();
+        assert_eq!(dialed, peer);
+        assert!(!opener.control_link_reusable(&peer));
+        assert!(!reader.has_update_candidate(&address).await);
+        assert_eq!(reader.content(&address).await.unwrap()["modified"], 100);
+
+        // Resume the clock before real verification and disk work.
+        tokio::time::resume();
+        let inbound = PeerAddr::Onion { host: String::new(), port: 0 };
+        let server = tokio::spawn(accept(inbound, Box::pin(second)));
+        let _stop_server = AbortTask(server.abort_handle());
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let msg: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+                if msg["params"]["event"][0] == "updated" && msg["params"]["update_applied"] == true {
+                    break;
+                }
+            }
+        }).await.expect("the recovered route should wake a verified pull without manual sync");
+        assert_eq!(reader.content(&address).await.unwrap()["modified"], 200);
+        assert!(attempts.try_recv().is_err(), "reuse the authenticated control link");
     }
 
     #[tokio::test]
