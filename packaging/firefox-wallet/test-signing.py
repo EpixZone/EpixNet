@@ -149,18 +149,30 @@ class SigningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "newly extracted"):
             rebuild.restore(unpacked, metadata)
 
-    def reviewer_build(self, unpacked):
+    def extract_wallet(self, unpacked):
         raw = unpacked / "epix-wallet/apps/extension/build/firefox"
         with zipfile.ZipFile(self.archive) as archive:
             archive.extractall(raw)
-        rebuilt = self.root / "rebuilt.xpi"
-        command = [sys.executable, unpacked / "rebuild.py", "package", raw, "--output", rebuilt]
-        return command, raw, rebuilt
+        return raw
+
+    def run_reviewer(self, unpacked, raw=None):
+        # Expose only the tools needed to reach the stage under test.
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        if raw is None:
+            (tools / "dirname").symlink_to(shutil.which("dirname"))
+            command = [shutil.which("bash"), unpacked / "build.sh"]
+        else:
+            command = [sys.executable, unpacked / "rebuild.py", "package", raw,
+                       "--output", unpacked / "rebuilt.xpi"]
+        return subprocess.run(command, env={"PATH": str(tools)}, capture_output=True, text=True)
 
     def test_reviewer_build_matches_launcher_without_native_tools(self):
         unpacked, metadata = self.unpack_source()
-        command, _, rebuilt = self.reviewer_build(unpacked)
-        subprocess.run(command, check=True, env={**os.environ, "PATH": str(self.root / "empty")})
+        raw = self.extract_wallet(unpacked)
+        rebuilt = unpacked / "rebuilt.xpi"
+        result = self.run_reviewer(unpacked, raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(rebuilt.read_bytes(), (self.args.output / "unsigned.xpi").read_bytes())
         files = prepare.read_archive(rebuilt)
         for name, contents in self.exported.items():
@@ -169,14 +181,14 @@ class SigningTests(unittest.TestCase):
         rebuilt.unlink()
         metadata["unsigned_sha256"] = "0" * 64
         (unpacked / "SOURCE.json").write_text(json.dumps(metadata))
-        failure = subprocess.run(command, capture_output=True, text=True)
+        failure = self.run_reviewer(unpacked, raw)
         self.assertNotEqual(failure.returncode, 0)
         self.assertIn("archive differs", failure.stderr)
         self.assertFalse(rebuilt.exists())
 
     def test_reviewer_verifies_files_before_and_after_branding(self):
         unpacked, _ = self.unpack_source()
-        command, raw, rebuilt = self.reviewer_build(unpacked)
+        raw = self.extract_wallet(unpacked)
         # The original and replacement icon must each match their respective digests.
         original = raw / "assets/toolbar-16.png"
         branded = unpacked / "EpixNet/crates/epix-browser/assets/wallet-toolbar-16.png"
@@ -184,11 +196,11 @@ class SigningTests(unittest.TestCase):
             with self.subTest(path=path):
                 contents = path.read_bytes()
                 path.write_bytes(b"changed")
-                failure = subprocess.run(command, capture_output=True, text=True)
+                failure = self.run_reviewer(unpacked, raw)
                 path.write_bytes(contents)
                 self.assertNotEqual(failure.returncode, 0)
                 self.assertIn("assets/toolbar-16.png", failure.stderr)
-                self.assertFalse(rebuilt.exists())
+                self.assertFalse((unpacked / "rebuilt.xpi").exists())
 
     def test_prepare_rejects_launcher_drift_even_with_matching_receipt(self):
         self.exported["epix-urlbar.js"] = b"changed"
@@ -200,11 +212,7 @@ class SigningTests(unittest.TestCase):
 
     def test_missing_review_tool_fails_before_the_first_download(self):
         unpacked, _ = self.unpack_source()
-        tools = self.root / "tools"
-        tools.mkdir()
-        (tools / "dirname").symlink_to(shutil.which("dirname"))
-        result = subprocess.run([shutil.which("bash"), unpacked / "build.sh"],
-                                env={"PATH": str(tools)}, capture_output=True, text=True)
+        result = self.run_reviewer(unpacked)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Missing curl", result.stderr)
         self.assertIn("README.md", result.stderr)
