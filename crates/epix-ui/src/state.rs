@@ -25292,7 +25292,7 @@ impl AppState {
                 return Err(format!("injected checked xID resolution failure for {name}"));
             }
         }
-        let (xid_map, edit_devices) = Self::resolve_merge_identities(names).await?;
+        let (xid_map, edit_devices) = Self::resolve_xid_names_checked(names).await?;
         let now = epix_core::now_ms();
         let staged_sources = inputs.keys().filter_map(|full| {
             Self::staged_db_input_source(staged, full).map(|source| (full.clone(), source))
@@ -25846,15 +25846,9 @@ impl AppState {
         Ok((signers, max_size))
     }
 
-    async fn resolve_xid_names_checked(
-        names: Vec<String>,
-    ) -> Result<epix_content::XidMap, String> {
-        Self::resolve_merge_identities(names).await.map(|(all, _)| all)
-    }
-
     // Keep historical signature verification and current device permissions
     // separate without looking up each name twice.
-    async fn resolve_merge_identities(
+    async fn resolve_xid_names_checked(
         mut names: Vec<String>,
     ) -> Result<(epix_content::XidMap, epix_content::XidMap), String> {
         use futures_util::StreamExt as _;
@@ -25991,7 +25985,7 @@ impl AppState {
             .ok_or_else(|| format!("verified authority disappeared for {inner_path}"))?;
         let names = Self::merge_authority_xid_names(&declaration, &accepted_contents)?;
         drop(_tree);
-        let (xid_map, edit_devices) = Self::resolve_merge_identities(names).await?;
+        let (xid_map, edit_devices) = Self::resolve_xid_names_checked(names).await?;
         let (signers, max_size) = Self::merge_authority_rules(
             &canonical,
             &declaration,
@@ -26046,7 +26040,7 @@ impl AppState {
             .ok_or_else(|| format!("verified authority disappeared for {governing}"))?;
         let names = Self::authority_chain_xid_names(&authority_chain, &accepted_contents)?;
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, _) = Self::resolve_xid_names_checked(names).await?;
         Ok(VerifiedSignedManifestAuthority {
             canonical,
             storage,
@@ -26182,7 +26176,7 @@ impl AppState {
             names.extend(epix_content::verify::chain_cert_xid_name(parent, child_content));
         }
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, _) = Self::resolve_xid_names_checked(names).await?;
         Ok(VerifiedChildAuthority {
             canonical,
             storage,
