@@ -21,16 +21,23 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tao::event::Event;
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 // Use the menu types paired with tray-icon. A separately versioned muda
 // dependency can produce incompatible ContextMenu types after an update.
 use tray_icon::menu::{self as muda, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tray_icon::{Icon, TrayIconBuilder};
 
 use crate::{autostart, Ready};
 
 /// The tray icon, decoded from the same PNG the Linux packaging ships.
 const TRAY_PNG: &[u8] = include_bytes!("../../../packaging/linux/icons/epix-64.png");
+
+/// Work that must wake the desktop even when no window is receiving input.
+pub(crate) enum DesktopEvent {
+    StartupFinished,
+    Menu(MenuEvent),
+}
 
 /// What the launcher needs to hand the tray: the running node's state (for
 /// stats) plus what it takes to reopen the browser.
@@ -153,9 +160,34 @@ impl Session {
         })
     }
 
-    /// Refresh native state and process pending actions. Return true for Quit,
-    /// after closing the managed browser, so the caller can exit its event loop.
-    pub(crate) fn tick(&mut self) -> bool {
+    /// Both startup paths dispatch clicks immediately on the UI thread.
+    pub(crate) fn event(&mut self, event: Event<'_, DesktopEvent>) -> ControlFlow {
+        let quit = match event {
+            Event::UserEvent(DesktopEvent::Menu(ev)) => {
+                on_menu_event(&ev, &self.handles, &mut self.child, |child| {
+                    reopen_browser(
+                        child,
+                        &self.firefox,
+                        &self.profile,
+                        &self.routes,
+                        &self.start_url,
+                        &self.addon_credentials,
+                        &self.handles.open_item,
+                    )
+                })
+            }
+            Event::MainEventsCleared => self.tick(),
+            _ => false,
+        };
+        if quit {
+            ControlFlow::Exit
+        } else {
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1))
+        }
+    }
+
+    /// Refresh the menu and handle any pending single-instance requests.
+    fn tick(&mut self) -> bool {
         refresh_menu_stats(&self.handles, &self.snap);
 
         let has_unread = self.snap.lock().map(|s| s.notif_count > 0).unwrap_or(false);
@@ -185,22 +217,6 @@ impl Session {
             }
         }
 
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            let reopen = |child: &mut Option<Child>| {
-                reopen_browser(
-                    child,
-                    &self.firefox,
-                    &self.profile,
-                    &self.routes,
-                    &self.start_url,
-                    &self.addon_credentials,
-                    &self.handles.open_item,
-                )
-            };
-            if on_menu_event(&ev, &self.handles, &mut self.child, reopen) {
-                return true;
-            }
-        }
         false
     }
 }
@@ -223,7 +239,7 @@ fn log_unavailable(reason: &str) {
 /// thread and only returns by exiting the process from the Quit item. When no
 /// tray can be shown it logs why and hands the browser process back in `Err`,
 /// so the caller can fall back to waiting on it.
-pub fn run(ctx: TrayContext, event_loop: Option<EventLoop<()>>) -> Result<(), Option<Child>> {
+pub fn run(ctx: TrayContext, event_loop: Option<EventLoop<DesktopEvent>>) -> Result<(), Option<Child>> {
     // Do not initialize a native toolkit when there is no display or the tray
     // is disabled. Session::new also checks this for the startup-window path.
     if let Some(reason) = unavailable_reason() {
@@ -241,12 +257,8 @@ pub fn run(ctx: TrayContext, event_loop: Option<EventLoop<()>>) -> Result<(), Op
         }
     };
     let mut session = Session::new(ctx).map_err(|ctx| ctx.child)?;
-    event_loop.run(move |_event, _target, control_flow| {
-        *control_flow = if session.tick() {
-            ControlFlow::Exit
-        } else {
-            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(1000))
-        };
+    event_loop.run(move |event, _target, control_flow| {
+        *control_flow = session.event(event);
     });
 }
 
@@ -379,10 +391,13 @@ pub(crate) fn display_available() -> bool {
 }
 
 /// One application event loop serves both the startup window and the tray.
-pub(crate) fn create_event_loop() -> EventLoop<()> {
+pub(crate) fn create_event_loop() -> EventLoop<DesktopEvent> {
     // The event loop must exist before the tray on Linux (it inits GTK).
+    let mut builder = EventLoopBuilder::<DesktopEvent>::with_user_event();
+    #[cfg(all(test, target_os = "linux"))]
+    tao::platform::unix::EventLoopBuilderExtUnix::with_any_thread(&mut builder, true);
     #[allow(unused_mut)]
-    let mut event_loop: EventLoop<()> = EventLoopBuilder::new().build();
+    let mut event_loop = builder.build();
     // macOS: run as an accessory (menu-bar only) - the default Regular policy
     // would put a windowless generic "exec" icon in the Dock; the visible app
     // is Firefox, the tray is just the background anchor.
@@ -391,6 +406,12 @@ pub(crate) fn create_event_loop() -> EventLoop<()> {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
+    // Muda's default queue cannot wake an idle Tao loop. Register its one
+    // process-wide handler before creating the first menu.
+    let proxy = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(move |event| {
+        let _ = proxy.send_event(DesktopEvent::Menu(event));
+    }));
     event_loop
 }
 
@@ -680,3 +701,7 @@ pub fn wait_for_browser(mut child: Child, #[allow(unused)] firefox: &Path) {
     }
     let _ = child.wait();
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/tray.rs"]
+mod tests;

@@ -174,7 +174,7 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT \
             python3 scripts/ci_install_apt_deps.py \
               protobuf-compiler libudev-dev pkg-config libgtk-3-dev \
-              libayatana-appindicator3-dev libxdo-dev
+              libayatana-appindicator3-dev libxdo-dev xvfb xauth
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: stable
@@ -192,6 +192,10 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: Test browser startup, handoff, add-on cache, and local wallet staging
         run: cargo test -p epix-browser --locked
+      - name: Check tray activation while the desktop event loop is idle
+        run: >-
+          xvfb-run -a cargo test -p epix-browser --locked --bin epix-browser
+          -- --ignored --exact tray::tests::open_menu_wakes_idle_loop
       - name: Test generated proxy routes and wrapper behavior
         run: |
           cargo test -p epix-browser-net -p epix-tls --features epix-tls/blocking --locked
