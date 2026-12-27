@@ -1,9 +1,9 @@
-//! Linked-device editing is a view of verified Epix Post records only.
-//! Do not grant this authority to other Xites or to all signers of a hub.
+//! Only current devices of a certified xID can edit one another's signed
+//! records. Collection signers may also include moderators and site owners.
 
+use super::xid_edit_rules::EditRules;
 use epix_content::{RecordContext, XidIdentity, XidMap};
 use serde_json::Value;
-use std::collections::HashMap;
 
 // A checkpoint from disk can still verify historical content, but cannot
 // establish that a device is still linked. Do not reuse the moderator list.
@@ -31,20 +31,23 @@ pub(super) fn current_devices(
     (active.len() >= 2).then_some(active)
 }
 
-fn edit_file(path: &str) -> bool {
-    path.starts_with("data/users/")
-        && (path.ends_with("/posts.json") || path.ends_with("/comments.json"))
+pub(super) fn contains_edit(container: &Value) -> bool {
+    container["post"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|record| record.get("xid_edit_of").is_some())
+    })
 }
 
+// Avoid parsing unrelated file writes. This is just a preflight filter.
+// Both the actual draft and the declaration are checked under the locks.
 pub(super) fn has_edit(path: &str, bytes: &[u8]) -> bool {
-    edit_file(path)
+    path.rsplit('/')
+        .nth(1)
+        .is_some_and(epix_content::xid::valid_name)
+        && bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
         && serde_json::from_slice::<Value>(bytes)
             .ok()
-            .is_some_and(|v| {
-                v["post"]
-                    .as_array()
-                    .is_some_and(|rs| rs.iter().any(|r| r.get("xid_edit_of").is_some()))
-            })
+            .is_some_and(|v| contains_edit(&v))
 }
 
 /// Fail before writing or answering the page if a stale read, changed
@@ -56,13 +59,13 @@ pub(super) fn check_write(
     existing: &Value,
     incoming: &Value,
 ) -> Result<(), String> {
-    let devices = directory_devices(
-        path,
-        &authority.governing,
-        &authority.accepted_contents,
-        &authority.edit_devices,
-    )
-    .ok_or("Could not verify both devices for this xID. Reconnect and try again.")?;
+    let rules = authority
+        .edit_rules(path)
+        .ok_or("Linked edits require a declared merge collection in a certified xID directory")?;
+    let devices = authority
+        .edit_devices
+        .get(&rules.name)
+        .ok_or("Could not verify both devices for this xID. Reconnect and try again.")?;
     let context = authority.record_context(path);
     let verified = epix_content::merge_orset(
         existing,
@@ -79,78 +82,59 @@ pub(super) fn check_write(
         return Err("Save one linked edit at a time".into());
     };
     if edit["author"] != signer
-        || !epix_content::merge::accepts_xid_edit(verified, &context, devices, edit)
+        || !epix_content::merge::accepts_xid_edit(
+            verified,
+            &context,
+            devices,
+            edit,
+            rules.editable.as_deref(),
+        )
     {
         return Err(
-            "Cannot verify this edit against the original record. Sync this hub and try again."
+            "Cannot verify this edit against the original record. Sync this Xite and try again."
                 .into(),
         );
     }
     Ok(())
 }
 
-/// Both the requested path and the authority chain must describe this exact
-/// xID slot. The hub owner and its moderation keys may also be in the file's
-/// valid_signers, so the directory's own forward lookup is essential.
-fn directory_devices<'a>(
-    path: &str,
-    governing: &str,
-    contents: &HashMap<String, Value>,
-    xid_map: &'a XidMap,
-) -> Option<&'a [XidIdentity]> {
-    let name = epix_content::xid::manifest_name(governing)?;
-    let (dir, file) = path.rsplit_once('/')?;
-    if !matches!(file, "posts.json" | "comments.json")
-        || governing.strip_suffix("/content.json")? != dir
-        || contents.get("content.json")?["merged_type"] != "EpixPost"
-    {
-        return None;
-    }
-    let rules = contents.get("data/users/content.json")?;
-    let cert = contents.get(governing)?;
-    let issuers = rules["user_contents"]["cert_signers"]["xid.epix"].as_array()?;
-    if issuers.len() != 1
-        || issuers[0] != "chain"
-        || cert["cert_auth_type"] != "xid"
-        || !cert["cert_user_id"].as_str()?.ends_with("@xid.epix")
-        || epix_content::verify::chain_cert_xid_name(rules, cert)? != name
-    {
-        return None;
-    }
-    xid_map.get(name).map(Vec::as_slice)
-}
-
 pub(super) fn project(
     verified: Value,
     context: &RecordContext,
-    path: &str,
-    governing: &str,
-    contents: &HashMap<String, Value>,
-    xid_map: &XidMap,
+    devices: &XidMap,
+    resolve: impl FnOnce() -> Option<EditRules>,
 ) -> Value {
-    if !edit_file(path)
-        || !contents
-            .get("content.json")
-            .is_some_and(|root| root["merged_type"] == "EpixPost")
-    {
+    if !contains_edit(&verified) {
         return verified;
     }
-    // A marked edit is never an independent post. In particular, a delayed
-    // anchor or a stale lookup must not let it become the only known author.
-    let devices = directory_devices(path, governing, contents, xid_map).unwrap_or_default();
-    epix_content::merge::project_xid_edits(verified, context, devices)
+    // A marked edit is never an independent record. An unavailable lookup
+    // or an invalid declaration must not turn its signer into the creator.
+    let rules = resolve();
+    let keys = rules
+        .as_ref()
+        .and_then(|r| devices.get(&r.name))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let editable = rules.as_ref().and_then(|r| r.editable.as_deref());
+    epix_content::merge::project_xid_edits(verified, context, keys, editable)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::xid_edit_rules;
+    use super::{
+        check_write, current_devices, has_edit, project, EditRules, RecordContext, Value,
+        XidIdentity, XidMap,
+    };
     use epix_content::{
         derive_post_id, live_records, make_container, merge_orset, record_signed_data,
     };
     use epix_feed::adapter::{records_from_container, FeedDescriptor};
     use serde_json::json;
+    use std::collections::HashMap;
 
     const MANIFEST: &str = "data/users/alice.epix/content.json";
+    const TOPICS: &str = "data/users/alice.epix/topics.json";
     const POSTS: &str = "data/users/alice.epix/posts.json";
     const COMMENTS: &str = "data/users/alice.epix/comments.json";
 
@@ -183,19 +167,29 @@ mod tests {
                     revoked_at_time: 0,
                 })
                 .collect();
+            let collections = json!({
+                "posts.json":{"class":"epix-orset-1"},
+                "comments.json":{"class":"epix-orset-1"},
+                "topics.json":{"class":"epix-orset-1"},
+                "notes.json":{"class":"epix-orset-1", "xid_edit_fields":["caption"]}
+            });
             Self {
                 keys,
                 signers,
                 names: HashMap::from([("alice.epix".to_owned(), devices)]),
                 manifests: HashMap::from([
-                    ("content.json".into(), json!({"merged_type":"EpixPost"})),
+                    ("content.json".into(), json!({"address":"hub"})),
                     (
                         "data/users/content.json".into(),
-                        json!({"user_contents":{"cert_signers":{"xid.epix":["chain"]}}}),
+                        json!({"inner_path":"data/users/content.json","user_contents":{
+                            "cert_signers":{"xid.epix":["chain"]},
+                            "permission_rules":{".*":{"merge_files":collections}}
+                        }}),
                     ),
                     (
                         MANIFEST.into(),
-                        json!({"cert_auth_type":"xid","cert_user_id":"alice@xid.epix"}),
+                        json!({"inner_path":MANIFEST,"cert_auth_type":"xid","cert_user_id":"alice@xid.epix",
+                            "files_merged":collections}),
                     ),
                 ]),
             }
@@ -212,12 +206,20 @@ mod tests {
                 record["comment_id"] = json!(123);
                 record["post_uri"] = json!("bob.epix_456");
                 record["reply_to"] = json!("bob.epix_42");
+            } else if path == TOPICS {
+                record["topic_id"] = json!(123);
+                record["title"] = json!("A topic");
+                record["parent_topic_uri"] = json!("17_bob.epix");
             } else {
                 record["meta"] = json!("attachment");
             }
             let original = sign(&self.keys[0], record.clone());
             record["xid_edit_of"] = original["sign"].clone();
             record["body"] = json!("phone");
+            if path == TOPICS {
+                record["title"] = json!("Updated topic");
+                record["modified"] = json!(20);
+            }
             record["clock"] = json!(2);
             record["supersedes"] = json!(1);
             (original, sign(&self.keys[1], record))
@@ -227,11 +229,15 @@ mod tests {
             let context = RecordContext::of("hub", path, self.manifests.get("content.json"));
             let raw = make_container(versions);
             let verified = merge_orset(&Value::Null, &raw, &self.signers, 100, &context);
-            project(
-                verified,
-                &context,
+            project(verified, &context, &self.names, || self.rules(path))
+        }
+
+        fn rules(&self, path: &str) -> Option<EditRules> {
+            xid_edit_rules::resolve(
+                "hub",
                 path,
                 MANIFEST,
+                &self.manifests[MANIFEST],
                 &self.manifests,
                 &self.names,
             )
@@ -241,7 +247,7 @@ mod tests {
     #[test]
     fn linked_edits_keep_the_signed_version_in_db_and_feed_without_changing_history() {
         let f = Fixture::new();
-        for path in [POSTS, COMMENTS] {
+        for path in [POSTS, COMMENTS, TOPICS] {
             let (desktop, phone) = f.pair(path);
             let history = vec![phone.clone(), desktop.clone()];
             let view = f.view(path, history.clone());
@@ -282,6 +288,21 @@ mod tests {
     }
 
     #[test]
+    fn owner_schema_allows_custom_changes_and_rejects_mismatches() {
+        let path = "data/users/alice.epix/notes.json";
+        let f = Fixture::new();
+        let (a, mut b) = f.pair(path);
+        assert_eq!(
+            live_records(&f.view(path, vec![a.clone(), b.clone()])),
+            vec![a.clone()]
+        );
+        b["body"] = a["body"].clone();
+        b["caption"] = json!("changed");
+        let b = sign(&f.keys[1], b);
+        assert_eq!(live_records(&f.view(path, vec![a, b.clone()])), vec![b]);
+    }
+
+    #[test]
     fn linked_edit_requires_two_current_devices_and_exact_xid_directory() {
         let mut f = Fixture::new();
         let (desktop, phone) = f.pair(POSTS);
@@ -303,11 +324,15 @@ mod tests {
             "data/users/bob.epix/posts.json",
             "data/users/alice.epix/comment_likes.json",
         ] {
-            assert!(directory_devices(path, MANIFEST, &f.manifests, &f.names).is_none());
+            assert!(f.rules(path).is_none());
         }
-        f.manifests.get_mut("content.json").unwrap()["merged_type"] = json!("Other");
-        rejected(&f);
-        f.manifests.get_mut("content.json").unwrap()["merged_type"] = json!("EpixPost");
+        for kind in ["EpixPost", "EpixTalk", "Other"] {
+            f.manifests.get_mut("content.json").unwrap()["merged_type"] = json!(kind);
+            assert_eq!(
+                live_records(&f.view(POSTS, vec![desktop.clone(), phone.clone()])),
+                vec![phone.clone()]
+            );
+        }
         f.manifests.get_mut(MANIFEST).unwrap()["cert_user_id"] = json!("bob@xid.epix");
         rejected(&f);
     }
@@ -429,6 +454,18 @@ mod tests {
             &remove(deletion.clone()),
         )
         .unwrap();
+        let mut newer = original["post"][0].clone();
+        newer["clock"] = json!(3);
+        newer["supersedes"] = json!(2);
+        let current = make_container(vec![original["post"][0].clone(), sign(&f.keys[0], newer)]);
+        assert!(check_write(
+            &authority,
+            POSTS,
+            phone,
+            &current,
+            &remove(deletion.clone())
+        )
+        .is_err());
         deletion["xid_edit_of"] = json!("missing");
         assert!(check_write(&authority, POSTS, phone, &original, &remove(deletion)).is_err());
         assert!(check_write(&authority, POSTS, &f.signers[0], &original, &draft).is_err());

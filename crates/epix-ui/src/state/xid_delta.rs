@@ -1,23 +1,9 @@
-//! An Epix Post peer can receive an edit before the creator's version. Carry
+//! A peer can receive a linked edit before the creator's version. Carry
 //! the exact signed record it refers to, even when a relay already has it.
 
 use epix_content::RecordContext;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-
-pub(super) fn post_hub(contents: &HashMap<String, Value>) -> bool {
-    contents
-        .get("content.json")
-        .is_some_and(|root| root["merged_type"] == "EpixPost")
-}
-
-fn edit_file(path: &str) -> bool {
-    path.strip_prefix("data/users/")
-        .and_then(|tail| tail.split_once('/'))
-        .is_some_and(|(name, file)| {
-            epix_content::xid::valid_name(name) && matches!(file, "posts.json" | "comments.json")
-        })
-}
+use std::collections::HashSet;
 
 fn records(container: &Value) -> &[Value] {
     container["post"].as_array().map_or(&[], Vec::as_slice)
@@ -28,9 +14,8 @@ fn records(container: &Value) -> &[Value] {
 pub(super) fn additions(
     previous: &Value,
     current: &Value,
-    epix_post: bool,
-    path: &str,
     context: &RecordContext,
+    is_authorized: impl FnOnce() -> bool,
 ) -> Vec<Value> {
     let old: HashSet<_> = records(previous)
         .iter()
@@ -38,22 +23,29 @@ pub(super) fn additions(
         .collect();
     let rows = records(current);
     let novel = |r: &Value| r["sign"].as_str().is_some_and(|sign| !old.contains(sign));
-    let linked = epix_post && edit_file(path) && !context.expected.is_empty();
     let mut needed = HashSet::new();
-    if linked {
-        for edit in rows.iter().filter(|r| novel(r)) {
-            if let Some(sig) = edit["xid_edit_of"].as_str() {
-                if edit["ctx"] == context.expected {
-                    needed.insert((edit["post_id"].as_i64(), sig));
-                }
+    // An original that is itself new already travels as a normal addition.
+    // Resolve the effective rules only when an old proof may need resending.
+    if !old.is_empty() && !context.expected.is_empty() {
+        for edit in rows {
+            let Some(sig) = edit["xid_edit_of"].as_str() else {
+                continue;
+            };
+            if edit["deleted"] != true
+                && edit["ctx"] == context.expected
+                && novel(edit)
+                && old.contains(sig)
+            {
+                needed.insert((edit["post_id"].as_i64(), sig));
             }
         }
     }
-    // A delayed edit must not resend the creator's body when the receiver
-    // would miss an older deletion. Newly added tombstones travel in-band.
+    let carry_anchors = !needed.is_empty() && is_authorized();
+    // A tombstone is independently verifiable. Never reattach deleted
+    // content, even when the deletion and a delayed edit arrive together.
     let mut deleted = HashSet::new();
-    if !needed.is_empty() {
-        for r in rows.iter().filter(|r| r["deleted"] == true && !novel(r)) {
+    if carry_anchors {
+        for r in rows.iter().filter(|r| r["deleted"] == true) {
             deleted.insert((r["post_id"].as_i64(), r["target_author"].as_str()));
         }
     }
@@ -64,7 +56,7 @@ pub(super) fn additions(
             if novel(r) {
                 return true;
             }
-            if needed.is_empty() || r.get("xid_edit_of").is_some() || r["deleted"] == true {
+            if !carry_anchors || r.get("xid_edit_of").is_some() || r["deleted"] == true {
                 return false;
             }
             let id = r["post_id"].as_i64();
@@ -80,12 +72,12 @@ pub(super) fn additions(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{additions, records, RecordContext};
     use epix_content::{live_records, make_container, merge::project_xid_edits, merge_orset};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
-    const POSTS: &str = "data/users/alice.epix/posts.json";
-    const COMMENTS: &str = "data/users/alice.epix/comments.json";
+    const TOPICS: &str = "data/users/alice.epix/topics.json";
+    const RECIPES: &str = "data/users/alice.epix/recipes.json";
 
     #[test]
     fn a_relay_with_the_original_forwards_both_proofs_to_an_empty_peer() {
@@ -101,15 +93,13 @@ mod tests {
             revoked_at_time: 0,
         });
         let mut seeds = [[0u8; 32]; 2];
-        let mut root = json!({"merged_type": "EpixPost"});
+        let mut root = json!({});
         for (seed, address) in seeds.iter_mut().zip(&signers) {
             getrandom::fill(seed).unwrap();
             let enrollment = hybrid::enrollment(address, seed).unwrap();
             root[hybrid::KEYS][address] = enrollment["fingerprint"].clone();
         }
-        let hub = post_hub(&HashMap::from([("content.json".into(), root.clone())]));
-        assert!(hub);
-        for path in [POSTS, COMMENTS] {
+        for path in [TOPICS, RECIPES] {
             let ctx = RecordContext::of("hub", path, Some(&root));
             let nonce = epix_crypt::new_seed();
             let mut original = json!({
@@ -117,9 +107,10 @@ mod tests {
                 "author":signers[0], "nonce":nonce, "date_added":1, "clock":1,
                 "ctx":ctx.expected, "body":"original", "supersedes":0
             });
-            if path == COMMENTS {
-                original["comment_id"] = json!(11);
-                original["post_uri"] = json!("bob.epix_42");
+            if path == TOPICS {
+                original["topic_id"] = json!(11);
+            } else {
+                original["ingredients"] = json!(["flour", "water"]);
             }
             let mut edit = original.clone();
             hybrid::sign(&mut original, &keys[0], &seeds[0], &ctx).unwrap();
@@ -135,23 +126,23 @@ mod tests {
             };
             let baseline = merge(&Value::Null, vec![original.clone()]);
             let updated = merge(&baseline, vec![edit.clone()]);
-            let sent = additions(&baseline, &updated, hub, path, &ctx);
+            let sent = additions(&baseline, &updated, &ctx, || true);
             assert_eq!(sent, [original, edit.clone()]);
             let relay = merge(&baseline, sent);
-            let forwarded = additions(&baseline, &relay, hub, path, &ctx);
+            let forwarded = additions(&baseline, &relay, &ctx, || true);
             let empty_peer = merge(&Value::Null, forwarded);
             assert_eq!(empty_peer, updated);
             assert_eq!(
-                live_records(&project_xid_edits(empty_peer, &ctx, &devices)),
+                live_records(&project_xid_edits(empty_peer, &ctx, &devices, None)),
                 vec![edit]
             );
-            assert!(additions(&relay, &updated, hub, path, &ctx).is_empty());
+            assert!(additions(&relay, &updated, &ctx, || panic!("replayed edit")).is_empty());
         }
     }
 
     #[test]
-    fn only_exact_references_in_post_hubs_add_an_anchor_once() {
-        let ctx = RecordContext::of("hub", POSTS, None);
+    fn only_authorized_exact_references_add_an_anchor_once() {
+        let ctx = RecordContext::of("hub", TOPICS, None);
         let original = json!({"post_id":1,"sign":"a","author":"laptop"});
         let unrelated = json!({"post_id":2,"sign":"b"});
         let first = json!({"post_id":1,"sign":"c","xid_edit_of":"a","ctx":ctx.expected});
@@ -164,29 +155,57 @@ mod tests {
             second.clone(),
         ]);
         assert_eq!(
-            additions(&previous, &current, true, POSTS, &ctx),
+            additions(&previous, &current, &ctx, || true),
             [original.clone(), first.clone(), second.clone()]
         );
-        for (hub, path) in [
-            (false, POSTS),
-            (true, "data/users/alice.epix/comment_likes.json"),
-            (true, "data/users/alice.epix/nested/posts.json"),
-            (true, "data/users/key/posts.json"),
-        ] {
-            assert_eq!(
-                additions(&previous, &current, hub, path, &ctx),
-                [first.clone(), second.clone()]
-            );
-        }
+        assert_eq!(
+            additions(&previous, &current, &ctx, || false),
+            [first.clone(), second]
+        );
         let wrong_id = json!({"post_id":2,"sign":"e","xid_edit_of":"a","ctx":ctx.expected});
         let current = make_container(vec![original.clone(), wrong_id.clone()]);
-        assert_eq!(
-            additions(&previous, &current, true, POSTS, &ctx),
-            [wrong_id]
-        );
+        assert_eq!(additions(&previous, &current, &ctx, || true), [wrong_id]);
         let deleted = json!({"post_id":1,"sign":"f","deleted":true});
         let previous = make_container(vec![original.clone(), deleted.clone()]);
         let current = make_container(vec![original, deleted, first.clone()]);
-        assert_eq!(additions(&previous, &current, true, POSTS, &ctx), [first]);
+        assert_eq!(additions(&previous, &current, &ctx, || true), [first]);
+    }
+
+    #[test]
+    fn deletion_deltas_do_not_reattach_removed_content() {
+        let ctx = RecordContext::of("hub", TOPICS, None);
+        let original = json!({"post_id":1,"sign":"a","author":"laptop","body":"removed"});
+        let edit = json!({"post_id":1,"sign":"b","xid_edit_of":"a","ctx":ctx.expected});
+        let delete =
+            json!({"post_id":1,"sign":"c","xid_edit_of":"a","ctx":ctx.expected,"deleted":true});
+        let previous = make_container(vec![original.clone()]);
+        let current = make_container(vec![original.clone(), delete.clone()]);
+        assert_eq!(
+            additions(&previous, &current, &ctx, || panic!("no proof needed")),
+            [delete.clone()]
+        );
+        let current = make_container(vec![original, edit.clone(), delete.clone()]);
+        assert_eq!(
+            additions(&previous, &current, &ctx, || true),
+            [edit, delete]
+        );
+    }
+
+    #[test]
+    fn ordinary_additions_and_new_proof_pairs_skip_the_rule_lookup() {
+        let ctx = RecordContext::of("hub", RECIPES, None);
+        let previous = make_container(vec![json!({"post_id":1,"sign":"a"})]);
+        let original = json!({"post_id":2,"sign":"b","ctx":ctx.expected});
+        let edit = json!({"post_id":2,"sign":"c","xid_edit_of":"b","ctx":ctx.expected});
+        for additions_only in [vec![original.clone()], vec![original, edit]] {
+            let mut rows = records(&previous).to_vec();
+            rows.extend_from_slice(&additions_only);
+            assert_eq!(
+                additions(&previous, &make_container(rows), &ctx, || panic!(
+                    "no old proof needed"
+                )),
+                additions_only
+            );
+        }
     }
 }
