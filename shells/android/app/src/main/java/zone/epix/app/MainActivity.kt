@@ -2228,7 +2228,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             if (tabs.isNotEmpty() && currentTab.url.substringBefore('?').endsWith(".xpi")) setText(currentTab.url)
         }
         layout.addView(android.widget.Button(this).apply {
-            text = "Browse Mozilla Add-ons"
+            setText(R.string.browse_mozilla_addons)
             isAllCaps = false
             setOnClickListener {
                 addonDialog?.dismiss()

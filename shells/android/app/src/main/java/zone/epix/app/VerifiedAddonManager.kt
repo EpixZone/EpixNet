@@ -287,8 +287,12 @@ internal object VerifiedAddonManager {
             return withTimeout(120_000) {
                 val job = coroutineContext.job
                 cancelDownload = { job.cancel() }
-                val flags = GeckoWebExecutor.FETCH_FLAGS_ANONYMOUS or GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS
-                val response = executor.fetch(WebRequest.Builder(source).build(), flags).await { it.body?.close() }
+                // Gecko documents fetch flags as combinable, but its @IntDef omits flag = true.
+                @Suppress("WrongConstant")
+                val response = executor.fetch(
+                    WebRequest.Builder(source).build(),
+                    GeckoWebExecutor.FETCH_FLAGS_ANONYMOUS or GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS,
+                ).await { it.body?.close() }
                 response.body.use { body ->
                     check(response.isSecure && response.statusCode == 200 && response.uri == source && !response.redirected && body != null) {
                         "Unable to download this extension from addons.mozilla.org."
