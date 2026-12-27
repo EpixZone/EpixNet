@@ -27,6 +27,13 @@ const QUIT_WAIT: Duration = Duration::from_secs(30);
 
 type SharedScope = Arc<Mutex<ScopeState>>;
 static ACTIVE_SCOPE: OnceLock<SharedScope> = OnceLock::new();
+static REQUEST_WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// The desktop loop can sleep while the control listener accepts a request.
+/// Keep the queue available to startup and to the fallback without a tray.
+pub fn set_request_waker(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = REQUEST_WAKER.set(Box::new(wake));
+}
 
 enum ScopeState {
     Preparing(String),
@@ -278,11 +285,16 @@ fn handle_conn(mut stream: TcpStream, tx: &Sender<Request>, state: &SharedScope)
     } else {
         parse(&line)
     };
-    if let Some(request) = request {
-        let _ = tx.send(request);
-    }
+    let queued = request.is_some_and(|request| tx.send(request).is_ok());
     if ack {
         let _ = writeln!(stream, "{ACK}");
+    }
+    // Acknowledge Quit before waking the tray, which can exit the process.
+    // PING and rejected requests have no work for the desktop.
+    if queued {
+        if let Some(wake) = REQUEST_WAKER.get() {
+            wake();
+        }
     }
 }
 

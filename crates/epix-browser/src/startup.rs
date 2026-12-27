@@ -10,6 +10,7 @@ use tao::keyboard::Key;
 use tao::platform::run_return::EventLoopExtRunReturn;
 
 use crate::splash_view::SplashView;
+use crate::tray::DesktopEvent;
 
 /// Progress counts completed startup stages, not an estimate of elapsed time.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -297,7 +298,7 @@ where
 
 fn run_without_splash(
     ctx: Option<crate::tray::TrayContext>,
-    event_loop: Option<EventLoop<()>>,
+    event_loop: Option<EventLoop<DesktopEvent>>,
 ) -> Outcome {
     let Some(ctx) = ctx else {
         return Outcome::Finished;
@@ -344,8 +345,11 @@ where
     let future = boot(Progress {
         sender: Some(progress_tx),
     });
+    let proxy = event_loop.create_proxy();
     runtime.spawn(async move {
         let _ = result_tx.send(future.await);
+        // Firefox can take focus and leave the splash idle before the tray exists.
+        let _ = proxy.send_event(DesktopEvent::StartupFinished);
     });
     let mut desktop = Desktop {
         startup: StartupState {
@@ -372,16 +376,13 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn event(&mut self, event: Event<'_, ()>, flow: &mut ControlFlow) {
+    fn event(&mut self, event: Event<'_, DesktopEvent>, flow: &mut ControlFlow) {
         if self.fallback.is_some() {
             *flow = ControlFlow::Exit;
             return;
         }
         if let Some(tray) = &mut self.tray {
-            *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1));
-            if tray.tick() {
-                *flow = ControlFlow::Exit;
-            }
+            *flow = tray.event(event);
             return;
         }
         *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
@@ -443,7 +444,7 @@ impl Desktop {
 
 fn handle_window_event(
     view: &SplashView,
-    event: Event<'_, ()>,
+    event: Event<'_, DesktopEvent>,
     failed: bool,
     flow: &mut ControlFlow,
 ) {

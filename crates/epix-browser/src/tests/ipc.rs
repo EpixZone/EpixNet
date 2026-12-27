@@ -270,6 +270,54 @@ fn installer_operations_work_without_a_root_handshake() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a display, run with xvfb-run on Linux"]
+fn control_requests_wake_idle_loop() {
+    use crate::tray::{create_event_loop, DesktopEvent};
+    use tao::event::Event;
+    use tao::event_loop::ControlFlow;
+    use tao::platform::run_return::EventLoopExtRunReturn;
+
+    let mut event_loop = create_event_loop();
+    let root = tempfile::tempdir().unwrap();
+    let requested = root_scope(root.path()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = spawn_listener(listener, ready_scope(root.path()));
+    let client = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(forward_at(address, "dashboard.epix", true, &requested).unwrap());
+        let mut stream = control_stream(address).unwrap();
+        writeln!(stream, "{QUIT}").unwrap();
+        assert_eq!(read_request(&mut BufReader::new(stream)).unwrap(), ACK);
+    });
+
+    let proxy = event_loop.create_proxy();
+    let watchdog = gtk::glib::timeout_add_local_once(Duration::from_secs(5), move || {
+        let _ = proxy.send_event(DesktopEvent::StartupFinished);
+    });
+    let mut received = Vec::new();
+    event_loop.run_return(|event, _, flow| {
+        *flow = ControlFlow::Wait;
+        if let Event::UserEvent(action) = event {
+            if let DesktopEvent::ControlRequest = action {
+                received.push(requests.try_recv().unwrap());
+                if received.len() < 2 {
+                    return;
+                }
+            }
+            *flow = ControlFlow::Exit;
+        }
+    });
+    client.join().unwrap();
+    assert_eq!(
+        received,
+        [Request::Open("dashboard.epix".into()), Request::Quit]
+    );
+    watchdog.remove();
+}
+
 #[test]
 fn unscoped_navigation_is_rejected_on_the_socket() {
     let root = tempfile::tempdir().unwrap();
