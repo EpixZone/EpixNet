@@ -45,11 +45,18 @@ build instructions. It preserves original commit objects and tracked file modes
 so `rebuild.py restore` restores exact detached revisions and clean Git status.
 The source bundle records the public terms/privacy URLs from the checksum-verified
 wallet build metadata, unsets analytics credentials, and enables the upstream
-store-build validation. On Ubuntu 24.04 LTS, follow `BUILD.txt` to install the
-system packages and run `bash build.sh` from a fresh extraction. The script
-checks the tool downloads, installs the complete Protobuf compiler and headers,
-builds each wallet library and the Firefox extension, and exports the result
-with the locked EpixNet launcher. It checks every upstream and final file and
+store-build validation. On Ubuntu 24.04 LTS, follow the top-level `README.md`
+or `BUILD.txt` in a fresh extraction and run `bash build.sh`. The script
+checks tool downloads, installs the complete Protobuf compiler and headers
+and builds the Firefox extension. Reviewers need neither a Rust toolchain
+nor a C linker.
+
+The publisher still builds the launcher. During preparation, `prepare.py`
+compares its final payload with the one produced by `rebuild.py` from
+the raw wallet and EpixNet assets. If a launcher change or a new wallet
+activates a different transformation, preparation stops and lists the files
+that differ. Update the review packaging and its tests before submitting.
+The reviewer build independently checks every upstream and final file and
 the SHA-256 of the complete `rebuilt.xpi` archive.
 
 When reviewing a new wallet pin, record the release workflow run and tool
