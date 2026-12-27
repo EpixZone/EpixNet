@@ -117,7 +117,9 @@ const server = http.createServer((req, res) => {
           "Cache-Control": "no-store",
         })
         .end(
-          '<!doctype html><html><head><title>Rare xite</title></head><body><h1 id="xite-ready">The rare xite is ready</h1></body></html>'
+          '<!doctype html><html><head><title>Rare xite</title></head><body><h1 id="xite-ready">The rare xite is ready</h1>' +
+          '<script>parent.postMessage({cmd:"innerReady",id:1,wrapper_nonce:new URLSearchParams(location.search).get("wrapper_nonce")},"*")</script>' +
+          '<img src="slow.png"></body></html>'
         );
     } else {
       res
@@ -390,12 +392,17 @@ wss.on("connection", (ws) => {
         })
         .map((el) => el.className)
     );
+    // An incidental image can hold back the iframe load event even after
+    // the document introduced itself. The wrapper should already be usable.
+    let image;
+    await page.route("**/slow.png", route => { image = route; }, { times: 1 });
     ready = true;
     publish({
       event: ["file_done", "style.css"],
       content: { title: "Rare xite", favicon: "img/icon.png" },
-      tasks: 0,
-      bad_files: 0,
+      // The node can finish before the last worker count arrives.
+      tasks: 3,
+      bad_files: 3,
       clone_status: {
         state: "complete",
         attempt: 3,
@@ -411,6 +418,10 @@ wss.on("connection", (ws) => {
       .locator("#xite-ready")
       .textContent({ timeout: 5000 })
       .catch(() => null);
+    assert.ok(image, "the image is still pending");
+    assert.equal(await page.locator(".progressbar").isVisible(), false);
+    assert.equal(await page.locator(".loadingscreen").count(), 0);
+    await image.abort();
     results.completed = await shot("completed");
     results.icons = await page.locator('head link[rel="icon"]').evaluateAll(
       links => links.map(link => new URL(link.href).pathname)

@@ -418,7 +418,8 @@ if (window.getComputedStyle(document.body).transform) {
     }
     elem = this;
     setTimeout((function () {
-      if (elem.css("opacity") === 0) {
+      // Read the target opacity, not an intermediate transition frame.
+      if (elem[0] && elem[0].style.opacity === "0") {
         return elem.css("display", "none");
       }
     }), time);
@@ -964,6 +965,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Loading.prototype.hideProgress = function () {
+      if (this.progress_hidden !== false) return;
       this.log("hideProgress");
       // Leave the RateLimit timer alone; the pending call checks this flag.
       this.progress_hidden = true;
@@ -4617,6 +4619,7 @@ if (window.getComputedStyle(document.body).transform) {
       // The node's waiting placeholder never speaks the frame protocol: a
       // document that does is the xite, whatever the last one reported.
       this.inner_load_state = null;
+      this.dismissLoadingScreen(this.xite_info);
       return this.announceWebsocket();
     };
 
@@ -4654,6 +4657,19 @@ if (window.getComputedStyle(document.body).transform) {
       if (!src || src === "about:blank") return false;
       if (this.inner_load_state) return false;
       return true;
+    };
+
+    // A slow subresource can hold the frame's load event indefinitely.
+    // Once the node verifies the clone, EpixFrame's handshake also proves
+    // the real document has replaced the waiting page. Either can arrive first.
+    Wrapper.prototype.dismissLoadingScreen = function (info) {
+      if (!this.loading.screen_visible || window.resolving_host || !info || !info.settings) return;
+      if (!this.inner_loaded && this.inner_ready && info.clone_status && info.clone_status.state === "complete") {
+        this.inner_loaded = this.loadingDocumentReady();
+      }
+      if (this.inner_loaded && info.settings.size > 0 && info.settings.size <= info.size_limit * 1024 * 1024) {
+        this.loading.hideScreen();
+      }
     };
 
     Wrapper.prototype.setInnerLoadState = function (state) {
@@ -4696,17 +4712,7 @@ if (window.getComputedStyle(document.body).transform) {
       if (window.resolving_host) {
         return; // the iframe is blank; there is no xite to ask about yet
       }
-      // The iframe often finishes AFTER the first siteInfo response has
-      // already been handled (with inner_loaded still false, so the screen
-      // was not hidden). Without this re-check the overlay only goes away on
-      // the next xite event - typically the announce finishing seconds later -
-      // and until then it invisibly swallows every click on the page.
-      if (this.inner_loaded && this.xite_info && this.loading.screen_visible && this.xite_info.settings &&
-          this.xite_info.settings.size > 0 &&
-          this.xite_info.settings.size < this.xite_info.size_limit * 1024 * 1024) {
-        this.log("Inner loaded with siteInfo already in - hiding loading screen");
-        this.loading.hideScreen();
-      }
+      this.dismissLoadingScreen(this.xite_info);
       if (!this.inner_ready) {
         this.probeInner();
       }
@@ -4873,6 +4879,7 @@ if (window.getComputedStyle(document.body).transform) {
           }
           _this.address = xite_info.address;
           _this.setXiteInfo(xite_info);
+          _this.updateProgress(xite_info);
           if (xite_info.settings.size > xite_info.size_limit * 1024 * 1024 && !_this.loading.screen_visible) {
             _this.displayConfirm("Xite is larger than allowed: " + ((xite_info.settings.size / 1024 / 1024).toFixed(1)) + "MB/" + xite_info.size_limit + "MB", "Set limit to " + xite_info.next_size_limit + "MB", function () {
               return _this.ws.cmd("siteSetLimit", [xite_info.next_size_limit], function (res) {
@@ -4939,6 +4946,15 @@ if (window.getComputedStyle(document.body).transform) {
           settings: $.extend({}, this.xite_info.settings, xite_info.settings),
           content: $.extend({}, this.xite_info.content, xite_info.content)
         });
+      }
+      // A final worker callback can arrive after the node verified the
+      // clone. Keep the verified state for this attempt while still applying
+      // any other settings (including changed permissions) in the snapshot.
+      var previous = this.xite_info && this.xite_info.clone_status;
+      var status = xite_info.clone_status;
+      if (previous && status && (status.attempt < previous.attempt ||
+          (status.attempt === previous.attempt && previous.state === "complete" && status.state !== "complete"))) {
+        xite_info = $.extend({}, xite_info, {clone_status: previous});
       }
       // Discovery only advances the search. Only actual file senders get a
       // count. A legacy snapshot includes this node in its saved peer list.
@@ -5069,10 +5085,7 @@ if (window.getComputedStyle(document.body).transform) {
           })(this));
         }
       }
-      if (this.loading.screen_visible && this.inner_loaded && xite_info.settings.size < xite_info.size_limit * 1024 * 1024 && xite_info.settings.size > 0) {
-        this.log("Loading screen visible, but inner loaded");
-        this.loading.hideScreen();
-      }
+      if (this.inner_loaded || this.inner_ready) this.dismissLoadingScreen(xite_info);
       var now_own = (ref = xite_info.settings) != null ? ref.own : void 0;
       var prev_settings = (ref1 = this.xite_info) != null ? ref1.settings : void 0;
       var was_own = prev_settings != null ? prev_settings.own : void 0;
@@ -5218,13 +5231,19 @@ if (window.getComputedStyle(document.body).transform) {
       if (!xite_info || !address || xite_info.address !== address) {
         return;
       }
+      // Completion can retain the last clone counts or reset the total
+      // to zero. Only live workers indicate a separate, later transfer.
+      var status = this.xite_info && this.xite_info.clone_status;
+      if (status && status.state === "complete" && !(xite_info.workers > 0)) {
+        return this.loading.hideProgress();
+      }
       if (!(xite_info.started_task_num > 0)) {
         // Events with no task info (peer additions, announces) say nothing
         // about download progress - leave the bar where it is.
         return;
       }
       if (xite_info.tasks > 0) {
-        return this.loading.setProgress(1 - (Math.max(xite_info.tasks, xite_info.bad_files) / xite_info.started_task_num));
+        return this.loading.setProgress(1 - (Math.max(xite_info.tasks, xite_info.bad_files || 0) / xite_info.started_task_num));
       } else {
         return this.loading.hideProgress();
       }
