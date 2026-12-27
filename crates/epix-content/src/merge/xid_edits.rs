@@ -148,7 +148,7 @@ fn matches_anchor(
         || edit["ctx"].as_str() != Some(context.expected.as_str())
         || supersedes_of(edit) < clock_of(original)
         || clock_of(edit) <= supersedes_of(edit)
-        || editable.is_some_and(|fields| fields.is_empty())
+        || editable.is_some_and(<[String]>::is_empty)
         || edit.get("deleted").is_some_and(|flag| !flag.is_boolean())
         || ["moderated", "target_author"]
             .iter()
