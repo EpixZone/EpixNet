@@ -3647,6 +3647,8 @@ impl OnDemand {
         }
         match try_resolve_on_chain_bound(name, tld).await {
             Ok((address, binding)) => {
+                // The chain proved a name: refused proofs are over.
+                REFUSED_PROOFS_CLOCK_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
                 write_resolve_cache_bound(&self.data_root, &full, &address, binding.as_ref());
                 Ok(Resolved { address, verified: true })
             }
@@ -4039,6 +4041,9 @@ impl OnDemand {
             self.state
                 .resolve_status_set(host, state, Some(reason), Some(error.to_string()))
                 .await;
+            if reason == "trust_unavailable" {
+                self.note_refused_proofs().await;
+            }
             if !retry || std::time::Instant::now() >= deadline {
                 return Err(error.to_string());
             }
@@ -4054,6 +4059,34 @@ impl OnDemand {
         }
     }
 
+    /// Name proofs are being refused although a pin is in force. The clock
+    /// measurement behind the screen's explanation may be up to an hour old
+    /// (the light client's cadence once trusted), so have it taken again,
+    /// at most once a minute. And say in the log, once, when a measurement
+    /// from a finished attempt of the last minute explains the refusals: a
+    /// clock that is ahead establishes trust and then fails every proof as
+    /// stale, which used to leave no line at all. An older measurement is
+    /// not logged; the retry after the new one is.
+    async fn note_refused_proofs(&self) {
+        use std::sync::atomic::Ordering;
+        if !epix_chain::trust_ready() {
+            return;
+        }
+        let status = epix_chain::lc_status::get();
+        let age = (now_secs() as i64).saturating_sub(status.last_attempt_unix);
+        // Older than a minute, or stamped before the clock was moved back.
+        if !(0..=60).contains(&age) {
+            epix_chain::light_client_kick().notify_one();
+            return;
+        }
+        let Some(line) = refused_proofs_clock_log(&status) else {
+            return;
+        };
+        if !REFUSED_PROOFS_CLOCK_WARNED.swap(true, Ordering::Relaxed) {
+            self.state.log("WARN", line).await;
+        }
+    }
+
     /// Block until the name registry can be trusted (the light client has a
     /// usable pin), publishing what the wait is about: the registry itself,
     /// or the network under it when the last probe reached no name server.
@@ -4061,6 +4094,7 @@ impl OnDemand {
         if epix_chain::trust_ready() {
             return Ok(());
         }
+        kick_light_client_if_idle();
         let started = std::time::Instant::now();
         loop {
             let probe = epix_chain::lc_status::snapshot();
@@ -4587,15 +4621,23 @@ fn spawn_xid_lightclient(state: std::sync::Arc<AppState>, data_root: std::path::
         // the app should not wait 15 minutes for names to resolve. Once
         // trusted, settle into the regular cadence.
         let mut fast_retry_secs = 5u64;
-        // One WARN per clock-skew failure streak (see log_xid_lightclient_outcome).
-        let mut warned_clock_skew = false;
+        // What this failure streak has already said in the log (see
+        // log_xid_lightclient_outcome).
+        let mut streak = LightClientLogStreak::default();
+        // The cold-bootstrap request timeout: raised after a cycle in which
+        // sources ran out of time (see next_probe_timeout).
+        let mut probe_timeout = epix_chain::PROBE_TIMEOUT;
         loop {
             let mut cfg = xid_lightclient_config(&state, &data_root).await;
+            cfg.probe_timeout = probe_timeout;
             let mut rpc_candidates = rpc_candidates_for(&cfg, preferred.as_deref());
             let before = epix_chain::pinned_validators();
+            let started = std::time::Instant::now();
             let outcome =
                 advance_with_rpc_rotation(&state, &mut cfg, &mut rpc_candidates).await;
             let advanced_ok = outcome.is_ok();
+            let ran_out = started.elapsed() >= probe_timeout;
+            probe_timeout = next_probe_timeout(probe_timeout, &outcome, ran_out);
             if advanced_ok {
                 // The rotation moved the URL that answered to the front.
                 preferred = rpc_candidates.first().cloned();
@@ -4608,18 +4650,19 @@ fn spawn_xid_lightclient(state: std::sync::Arc<AppState>, data_root: std::path::
             // Only that transition retries - not every tick, or an hourly
             // UpToDate would re-index the whole deferred set forever.
             let anchored_now = before.is_none() && epix_chain::pinned_validators().is_some();
-            log_xid_lightclient_outcome(&state, before, outcome, &mut warned_clock_skew).await;
+            log_xid_lightclient_outcome(&state, before, outcome, &mut streak).await;
             if anchored_now {
                 on_trust_anchored(&state).await;
             }
             let delay =
                 light_client_delay(&state, advanced_ok, &mut fast_retry_secs, interval_secs).await;
             epix_chain::lc_status::set_next_retry_unix(now_secs() as i64 + delay as i64);
-            // A network change (the shell, or the Retry button) wakes the loop
-            // early and resets the backoff: the user just told us to try.
+            // A network change (the shell, or the Retry button), the chain
+            // route opening, or a page that started waiting on trust wakes the
+            // loop early and resets the backoff.
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
-                _ = epix_chain::light_client_wake().notified() => {
+                _ = epix_chain::light_client_kick().notified() => {
                     fast_retry_secs = 5;
                 }
             }
@@ -4649,7 +4692,7 @@ fn rpc_candidates_for(
 }
 
 /// Mirror one cycle's outcome into the status cell the UI reads.
-fn record_light_client_outcome(outcome: &Result<epix_chain::Advance, String>) {
+fn record_light_client_outcome(outcome: &Result<epix_chain::Advance, epix_chain::AdvanceError>) {
     match outcome {
         Ok(_) => {
             epix_chain::lc_status::set_last_error(None);
@@ -4657,8 +4700,50 @@ fn record_light_client_outcome(outcome: &Result<epix_chain::Advance, String>) {
         }
         Err(error) => {
             epix_chain::lc_status::set_phase("failed");
-            epix_chain::lc_status::set_last_error(Some(error.clone()));
+            epix_chain::lc_status::set_last_error(Some(error.message.clone()));
         }
+    }
+}
+
+/// The longest a cold-bootstrap request may take once the timeout has been
+/// raised. Three steps of this, with one source hanging, is two minutes: past
+/// that a longer wait helps nobody.
+const MAX_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The cold-bootstrap request timeout for the next cycle. A cycle in which
+/// sources did not answer, and which lasted at least the timeout (`ran_out`),
+/// doubles it, up to [`MAX_PROBE_TIMEOUT`]: on a slow route (Tor through a
+/// bridge) the first timeout can be too short for every source, every time,
+/// and retrying with the same one never gets there. A success goes back to
+/// the short default, which keeps a dead source from holding up a healthy
+/// bootstrap. Every other failure keeps the value: sources that refused at
+/// once (no connection, an error page) were not short of time, no route says
+/// nothing about them, and a failure past the sources (the clock, a
+/// disagreement) shows that the current timeout was enough to hear them.
+fn next_probe_timeout(
+    current: std::time::Duration,
+    outcome: &Result<epix_chain::Advance, epix_chain::AdvanceError>,
+    ran_out: bool,
+) -> std::time::Duration {
+    match outcome {
+        Ok(_) => epix_chain::PROBE_TIMEOUT,
+        Err(error) if error.cause == epix_chain::TrustCause::Sources && ran_out => {
+            (current * 2).min(MAX_PROBE_TIMEOUT)
+        }
+        Err(_) => current,
+    }
+}
+
+/// A resolve just parked on trust. When the light client is in a long sleep
+/// (it backs off towards its hourly cadence while nothing is waiting, for
+/// example through a slow Tor start), start its next attempt now instead of
+/// leaving the page on "Checking the Epix name registry" until the timer
+/// runs out. A sleep that ends within half a minute anyway is left alone, so
+/// a page that re-asks every few seconds cannot keep the loop spinning.
+fn kick_light_client_if_idle() {
+    let status = epix_chain::lc_status::get();
+    if status.next_retry_unix.saturating_sub(now_secs() as i64) > 30 {
+        epix_chain::light_client_kick().notify_one();
     }
 }
 
@@ -4785,46 +4870,72 @@ async fn advance_with_rpc_rotation(
     state: &Arc<AppState>,
     cfg: &mut epix_chain::LightClientConfig,
     candidates: &mut [String],
-) -> Result<epix_chain::Advance, String> {
-    let mut outcome = Err("no chain RPC endpoints configured".to_string());
+) -> Result<epix_chain::Advance, epix_chain::AdvanceError> {
+    let mut outcome = Err(epix_chain::AdvanceError {
+        message: "no chain RPC endpoints configured".to_string(),
+        cause: epix_chain::TrustCause::Other,
+        endpoint_specific: false,
+    });
     for index in 0..candidates.len() {
         cfg.rpc_url = candidates[index].clone();
         outcome = epix_chain::advance_trusted_set(cfg).await;
-        if outcome.is_ok() {
-            if index != 0 {
-                state
-                    .log(
-                        "INFO",
-                        format!("xID finality: light client rotated to {}", cfg.rpc_url),
-                    )
-                    .await;
-                candidates.swap(0, index);
+        match &outcome {
+            Ok(_) => {
+                if index != 0 {
+                    state
+                        .log(
+                            "INFO",
+                            format!("xID finality: light client rotated to {}", cfg.rpc_url),
+                        )
+                        .await;
+                    candidates.swap(0, index);
+                }
+                break;
             }
-            break;
+            // The cold bootstrap asks every source itself, and the clock,
+            // the first pin's checkpoint and a missing route are the same
+            // whichever endpoint is followed. Trying the next one would only
+            // repeat the whole bootstrap, once per endpoint, for the same
+            // answer.
+            Err(error) if !error.endpoint_specific => break,
+            Err(_) => {}
         }
     }
     outcome
 }
+
+/// What one failure streak of the light client has already put in the log.
+#[derive(Default)]
+struct LightClientLogStreak {
+    /// Failures in a row that were not a missing route.
+    failures: u32,
+    /// The causes already raised to WARN in this streak.
+    warned: Vec<epix_chain::TrustCause>,
+}
+
+/// A failure this many cycles in a row is no longer a hiccup.
+const LIGHT_CLIENT_WARN_AFTER: u32 = 3;
 
 /// Log one light-client advance outcome at the right level: set changes at
 /// INFO, routine advances at DEBUG, an unextendable anchor at WARN, transient
 /// errors (RPC hiccup, Tor not up yet) at DEBUG — the active pin is untouched
 /// in every non-advanced case and the next tick retries.
 ///
-/// One transient-looking error is not transient: a block time the validators
-/// signed that is ahead of this machine's clock means the clock is behind the
-/// chain by more than the allowed drift, and no retry can succeed until the
-/// clock is fixed. That one is raised to WARN with the fix spelled out, once per
-/// failure streak (`warned_clock_skew`), so a default INFO log shows the
-/// cause instead of only the downstream "trust not established" symptoms.
+/// Two kinds of error are not left at DEBUG, each raised to WARN once per
+/// failure streak so a default INFO log shows the cause instead of only the
+/// downstream "trust not established" symptoms:
+/// - a failed clock check. No retry can succeed until the clock is fixed, so
+///   it is raised at once, with the fix spelled out;
+/// - any other failure that has repeated [`LIGHT_CLIENT_WARN_AFTER`] times.
+///   A missing route (Tor still starting) is expected and does not count.
 async fn log_xid_lightclient_outcome(
     state: &AppState,
     before: Option<epix_chain::PinnedSet>,
-    outcome: Result<epix_chain::Advance, String>,
-    warned_clock_skew: &mut bool,
+    outcome: Result<epix_chain::Advance, epix_chain::AdvanceError>,
+    streak: &mut LightClientLogStreak,
 ) {
     if outcome.is_ok() {
-        *warned_clock_skew = false;
+        *streak = LightClientLogStreak::default();
     }
     match outcome {
         Ok(epix_chain::Advance::Advanced { height, validators }) => {
@@ -4857,37 +4968,116 @@ async fn log_xid_lightclient_outcome(
                 .await;
         }
         Err(e) => {
-            if let Some(hint) = light_client_clock_skew_hint(&e) {
-                if !*warned_clock_skew {
-                    *warned_clock_skew = true;
-                    state.log("WARN", hint).await;
-                    return;
-                }
-            }
-            state
-                .log("DEBUG", format!("xID finality: light client: {e}"))
-                .await;
+            let (level, line) = light_client_failure_log(&e, streak, epix_chain::trust_ready());
+            state.log(level, line).await;
         }
     }
+}
+
+/// The level and text for one failed light-client cycle (see
+/// [`log_xid_lightclient_outcome`]). `trusted`: a usable pin is in force, so
+/// names still resolve and only the refresh of the trusted set failed.
+fn light_client_failure_log(
+    error: &epix_chain::AdvanceError,
+    streak: &mut LightClientLogStreak,
+    trusted: bool,
+) -> (&'static str, String) {
+    let debug = || ("DEBUG", format!("xID finality: light client: {error}"));
+    if error.cause == epix_chain::TrustCause::Route {
+        return debug();
+    }
+    streak.failures += 1;
+    let hint = light_client_clock_skew_hint(error, trusted);
+    let persistent = streak.failures >= LIGHT_CLIENT_WARN_AFTER;
+    if (hint.is_none() && !persistent) || streak.warned.contains(&error.cause) {
+        return debug();
+    }
+    streak.warned.push(error.cause);
+    let line = hint.unwrap_or_else(|| {
+        let what = match trusted {
+            true => "the trusted validator set could not be refreshed",
+            false => "the name registry could not be verified",
+        };
+        let effect = match trusted {
+            true => "names keep resolving with the current set",
+            false => "so .epix names do not open yet",
+        };
+        format!(
+            "xID finality: {what} in {} attempts in a row, {effect} ({error}). The light client \
+             keeps retrying on its own",
+            streak.failures
+        )
+    });
+    ("WARN", line)
+}
+
+/// How to put a wrong system clock right, for the log.
+const CLOCK_FIX_ADVICE: &str = "turn on automatic date and time, or re-sync it with NTP \
+    (Windows: `w32tm /resync`, Linux: `sudo chronyc makestep`, WSL2: restart WSL)";
+
+/// Whether the log already says that the clock explains refused name proofs
+/// (see `OnDemand::note_refused_proofs`). Cleared when the chain proves a
+/// name.
+static REFUSED_PROOFS_CLOCK_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The log line for name proofs that are refused while the measured clock
+/// offset explains it, by the same rule the loading screen uses
+/// ([`epix_chain::lc_status::clock_verdict`]). `None` when the clock is not
+/// what the evidence points at, or while an attempt is still running (its
+/// measurement is not in yet).
+fn refused_proofs_clock_log(status: &epix_chain::lc_status::LightClientStatus) -> Option<String> {
+    if !matches!(status.phase.as_str(), "anchored" | "failed") {
+        return None;
+    }
+    let verdict = epix_chain::lc_status::clock_verdict(status, true)?;
+    let secs = status.clock_offset_secs?.saturating_abs();
+    // Servers that lag make a clock look fast, never slow.
+    let clock = match verdict {
+        "fast" => format!(
+            "looks about {secs}s ahead of the chain (or the name servers are that far behind)"
+        ),
+        _ => format!("is about {secs}s behind the chain"),
+    };
+    Some(format!(
+        "xID finality: name proofs are being refused, and this machine's clock {clock}. If the \
+         clock is wrong: {CLOCK_FIX_ADVICE}. Names open again on their own once the clock is \
+         right"
+    ))
 }
 
 /// The operator-facing explanation when a light-client error is really a
 /// local clock problem. The light client rejects a signed block time that is
 /// more than its allowed drift ahead of the local clock; on a live chain that
-/// only happens when THIS machine's clock is behind (a
-/// classic after sleep/hibernate, and on WSL2). Everything downstream then
-/// fails closed with "trust not established", which points nowhere near the
-/// cause, so name the cause and the fix.
-fn light_client_clock_skew_hint(error: &str) -> Option<String> {
-    if !error.contains("ahead of this node's clock") {
+/// only happens when THIS machine's clock is behind (a classic after
+/// sleep/hibernate, on WSL2, and on a PC whose time sync is off). It also
+/// refuses an agreed validator set whose signatures are more than an hour
+/// old, which is what a clock that is ahead looks like. Everything
+/// downstream then fails closed with "trust not established", which points
+/// nowhere near the cause, so name the cause and the fix.
+fn light_client_clock_skew_hint(error: &epix_chain::AdvanceError, trusted: bool) -> Option<String> {
+    if error.cause != epix_chain::TrustCause::Clock {
         return None;
     }
+    let offset = epix_chain::lc_status::get().clock_offset_secs;
+    let direction = match offset {
+        Some(secs) if secs > 0 => format!(
+            "this machine's clock looks about {secs}s ahead of the chain (or the name servers \
+             are that far behind)"
+        ),
+        Some(secs) => format!("this machine's clock is about {}s behind the chain", secs.abs()),
+        None => "this machine's clock does not match the chain".to_string(),
+    };
+    // With a pin in force names resolve for as long as their proofs pass the
+    // resolver's own, wider clock check.
+    let effect = match trusted {
+        true => "xID names may stop resolving until the system clock is corrected",
+        false => "xID names cannot resolve until the system clock is corrected",
+    };
     Some(format!(
-        "xID finality: the light client rejected the chain head because this machine's clock \
-         is behind the chain by more than the allowed drift ({error}). xID names cannot \
-         resolve until the system clock is corrected: re-sync it with NTP (for example \
-         `sudo chronyc makestep`, or on WSL2 restart WSL); the light client retries on its \
-         own once the clock is right"
+        "xID finality: the light client could not verify the name registry because {direction} \
+         ({error}). {effect}: {CLOCK_FIX_ADVICE}; the light client retries on its own once the \
+         clock is right"
     ))
 }
 
@@ -5336,6 +5526,9 @@ async fn serve(
                     #[cfg(feature = "bittorrent")]
                     epix_bt::http::set_socks(Some(format!("socks5h://127.0.0.1:{socks_port}")));
                     state.log("INFO", "Chain RPC now routed through Tor".to_string()).await;
+                    // The light client has been failing for want of a route,
+                    // backing off further each time. Start it now.
+                    epix_chain::wake_light_client();
                     // Chain egress just opened. Every xite whose user content
                     // could not be xID-verified during the Tor-bootstrap
                     // window is still holding a withheld verdict; re-index
@@ -6137,32 +6330,185 @@ mod tests {
         }
     }
 
+    fn light_client_error(
+        cause: epix_chain::TrustCause,
+        message: &str,
+    ) -> epix_chain::AdvanceError {
+        epix_chain::AdvanceError {
+            message: message.to_string(),
+            cause,
+            endpoint_specific: cause == epix_chain::TrustCause::Other,
+        }
+    }
+
     #[test]
     fn clock_skew_hint_names_the_clock_for_a_future_block_time() {
-        let error = "light client: validator set handover at 6212615 REJECTED: the signed block \
-                     time (unix 1792874905) is ahead of this node's clock (leaving current pin \
-                     untouched)";
-        let hint = light_client_clock_skew_hint(error).expect("a future block time is clock skew");
+        let error = light_client_error(
+            epix_chain::TrustCause::Clock,
+            "light client: validator set handover at 6212615 REJECTED: the signed block \
+             time (unix 1792874905) is ahead of this node's clock (leaving current pin \
+             untouched)",
+        );
+        let hint =
+            light_client_clock_skew_hint(&error, false).expect("a future block time is clock skew");
+        assert!(hint.contains("cannot resolve until"), "{hint}");
+        let trusted = light_client_clock_skew_hint(&error, true).expect("the same with a pin");
+        assert!(trusted.contains("may stop resolving until"), "{trusted}");
         assert!(hint.contains("clock"), "{hint}");
         assert!(hint.contains("NTP"), "{hint}");
+        assert!(hint.contains("w32tm /resync"), "names the Windows fix: {hint}");
         assert!(
             hint.contains("handover at 6212615"),
             "keeps the verifier detail: {hint}"
         );
-        // A pin dated ahead of the clock is the same problem.
-        let error = "light client: the trusted validator set is dated 400s ahead of this node's clock";
-        assert!(light_client_clock_skew_hint(error).is_some());
+        // A stale agreed set is the same problem from the other side.
+        let error = light_client_error(
+            epix_chain::TrustCause::Clock,
+            "network bootstrap: the agreed validator set at height 9 signed 7200s ago; refusing \
+             a stale snapshot (or this node's clock is ahead)",
+        );
+        assert!(light_client_clock_skew_hint(&error, false).is_some());
     }
 
     #[test]
     fn clock_skew_hint_leaves_other_light_client_errors_alone() {
-        for error in [
-            "light client: rpc request failed: Tor-always mode: chain RPC blocked until Tor is ready",
-            "network bootstrap: only 1/4 sources reachable (need 2)",
-            "light client: cannot bridge trust from 5 to 900",
+        use epix_chain::TrustCause::{Other, Route, Sources};
+        for (cause, message) in [
+            (Route, "light client: rpc request failed: Tor-always mode: chain RPC blocked until Tor is ready"),
+            (Sources, "network bootstrap: only 1/4 sources reachable (need 2)"),
+            (Other, "light client: cannot bridge trust from 5 to 900"),
         ] {
-            assert!(light_client_clock_skew_hint(error).is_none(), "{error}");
+            let error = light_client_error(cause, message);
+            assert!(light_client_clock_skew_hint(&error, false).is_none(), "{message}");
         }
+    }
+
+    /// A default INFO log must show why names do not open: the clock at
+    /// once, anything else once it has repeated, a missing route never.
+    #[test]
+    fn a_light_client_failure_streak_reaches_the_log_once() {
+        use epix_chain::TrustCause::{Clock, Route, Sources};
+        let mut streak = LightClientLogStreak::default();
+        let route = light_client_error(Route, "light client: no route yet");
+        for _ in 0..5 {
+            assert_eq!(light_client_failure_log(&route, &mut streak, false).0, "DEBUG");
+        }
+        let sources = light_client_error(Sources, "network bootstrap: only 1/4 sources reachable");
+        let levels: Vec<&str> =
+            (0..5).map(|_| light_client_failure_log(&sources, &mut streak, false).0).collect();
+        assert_eq!(levels, ["DEBUG", "DEBUG", "WARN", "DEBUG", "DEBUG"]);
+        let warned = {
+            let mut fresh = LightClientLogStreak { failures: 2, warned: Vec::new() };
+            light_client_failure_log(&sources, &mut fresh, false).1
+        };
+        assert!(warned.contains("only 1/4 sources reachable"), "{warned}");
+        assert!(warned.contains("3 attempts in a row"), "{warned}");
+        assert!(warned.contains("names do not open yet"), "{warned}");
+        // With a usable pin names still open, and the line says so.
+        let refresh = {
+            let mut fresh = LightClientLogStreak { failures: 2, warned: Vec::new() };
+            light_client_failure_log(&sources, &mut fresh, true).1
+        };
+        assert!(refresh.contains("3 attempts in a row"), "{refresh}");
+        assert!(refresh.contains("names keep resolving"), "{refresh}");
+        assert!(!refresh.contains("do not open"), "{refresh}");
+
+        // The clock is named on its first failure, once.
+        let clock = light_client_error(Clock, "the signed block time is ahead of this node's clock");
+        let mut streak = LightClientLogStreak::default();
+        assert_eq!(light_client_failure_log(&clock, &mut streak, false).0, "WARN");
+        assert_eq!(light_client_failure_log(&clock, &mut streak, false).0, "DEBUG");
+    }
+
+    /// A clock that is ahead establishes trust and then fails every name
+    /// proof as stale. The log names it, by the rule the screen uses, and
+    /// stays quiet when the measured clock does not explain the refusals.
+    #[test]
+    fn refused_proofs_are_put_down_to_the_clock_only_on_evidence() {
+        let reading = |cause: Option<&str>, offset: Option<i64>| {
+            let mut status = epix_chain::lc_status::get();
+            status.phase = "anchored".to_string();
+            status.cause = cause.map(str::to_string);
+            status.clock_offset_secs = offset;
+            status
+        };
+        let fast = refused_proofs_clock_log(&reading(None, Some(325))).expect("five minutes fast");
+        assert!(fast.contains("325s ahead of the chain"), "{fast}");
+        assert!(fast.contains("name servers are that far behind"), "{fast}");
+        assert!(fast.contains("w32tm /resync"), "{fast}");
+        // A cycle that is still running has not measured yet.
+        let mut running = reading(None, Some(325));
+        running.phase = "verifying".to_string();
+        assert!(refused_proofs_clock_log(&running).is_none());
+        assert!(refused_proofs_clock_log(&reading(None, Some(24))).is_none());
+        assert!(refused_proofs_clock_log(&reading(None, Some(-75))).is_none());
+        assert!(refused_proofs_clock_log(&reading(None, None)).is_none());
+        let slow = refused_proofs_clock_log(&reading(Some("clock"), Some(-700))).expect("behind");
+        assert!(slow.contains("is about 700s behind the chain"), "{slow}");
+        assert!(!slow.contains("name servers"), "lagging servers cannot make a clock slow: {slow}");
+    }
+
+    /// A bootstrap that ran out of time gets more of it on the next cycle,
+    /// up to a bound. Only a success goes back to the short default: a
+    /// failure past the sources shows the current timeout was enough.
+    #[test]
+    fn the_probe_timeout_grows_only_while_sources_run_out_of_time() {
+        use epix_chain::TrustCause::{Clock, Disagreement, Route, Sources};
+        let short = epix_chain::PROBE_TIMEOUT;
+        let failed = |cause| Err(light_client_error(cause, "failed"));
+        assert_eq!(next_probe_timeout(short, &failed(Sources), true), short * 2);
+        assert_eq!(next_probe_timeout(short * 2, &failed(Sources), true), short * 4);
+        assert_eq!(next_probe_timeout(short * 4, &failed(Sources), true), MAX_PROBE_TIMEOUT);
+        assert_eq!(
+            next_probe_timeout(MAX_PROBE_TIMEOUT, &failed(Sources), true),
+            MAX_PROBE_TIMEOUT
+        );
+        // Sources that refused at once were not short of time.
+        assert_eq!(next_probe_timeout(short, &failed(Sources), false), short);
+        assert_eq!(next_probe_timeout(short * 4, &failed(Route), false), short * 4, "no route");
+        assert_eq!(next_probe_timeout(short * 4, &failed(Clock), true), short * 4);
+        assert_eq!(next_probe_timeout(short * 4, &failed(Disagreement), true), short * 4);
+        let advanced = Ok(epix_chain::Advance::UpToDate { height: 7 });
+        assert_eq!(next_probe_timeout(short * 4, &advanced, true), short);
+    }
+
+    /// A failure that does not depend on the followed endpoint is not
+    /// repeated once per endpoint: with nothing to bootstrap from, the cycle
+    /// ends after the first try.
+    #[tokio::test]
+    async fn a_failed_bootstrap_is_not_repeated_for_every_endpoint() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Two "sources" that answer every request with an error page.
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        // No test in this crate installs a pin, so the cycle below takes the
+        // cold-bootstrap path and changes no trust state when it fails.
+        let state = Arc::new(AppState::new("test"));
+        let mut cfg = epix_chain::LightClientConfig::new();
+        cfg.bootstrap_sources = vec![url.clone(), format!("{url}/second")];
+        cfg.probe_timeout = std::time::Duration::from_secs(5);
+        let mut candidates = vec![url.clone(), format!("{url}/b"), format!("{url}/c"), format!("{url}/d")];
+
+        let outcome = advance_with_rpc_rotation(&state, &mut cfg, &mut candidates).await;
+
+        let error = outcome.expect_err("nothing answered");
+        assert_eq!(error.cause, epix_chain::TrustCause::Sources, "{error}");
+        assert!(error.message.contains("HTTP 503"), "the status is in the error: {error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "one probe per source, not one per endpoint");
     }
 
     /// A layer that counts the events the throttle lets through to it.

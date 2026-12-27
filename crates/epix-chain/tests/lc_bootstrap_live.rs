@@ -30,7 +30,7 @@ async fn cold_boot_with_nothing_bootstraps_from_network_quorum() {
             assert!(*validators >= 1);
             true
         }
-        Err(e) if e.contains("does not attest validator sets yet") => false,
+        Err(e) if e.message.contains("does not attest validator sets yet") => false,
         other => panic!("expected a bootstrap, got {other:?}"),
     };
 

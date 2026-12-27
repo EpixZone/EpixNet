@@ -1048,7 +1048,10 @@ if (window.getComputedStyle(document.body).transform) {
     // lookup does not visibly restart the screen.
     Loading.prototype.setPreStage = function (label, detail, is_error) {
       if (label !== this.pre_stage) {
-        this.printLine(label, is_error ? "error" : "normal");
+        // The label can carry the name being looked up, which comes from the
+        // address bar. It is set as text and never parsed as markup.
+        var line = this.printLine("<span class='console-label'></span>", is_error ? "error" : "normal");
+        if (line) line.find(".console-label").text(label);
       }
       this.pre_stage = label;
       return this.renderStage(label, detail, "next: " + Loading.STAGES[this.stage_index || 0], is_error, "");
@@ -1280,6 +1283,105 @@ if (window.getComputedStyle(document.body).transform) {
       return now - this.resolve_state_since;
     };
 
+    Loading.TRUST_LABEL = "Checking the Epix name registry";
+
+    // Why the registry check is waiting, by the node's trust_cause.
+    Loading.TRUST_WAIT = {
+      sources: {
+        label: "Waiting for the name registry",
+        detail: "The Epix name servers are slow to answer. EpixNet keeps trying and gives them more time."
+      },
+      disagreement: {
+        label: Loading.TRUST_LABEL,
+        detail: "The Epix name servers gave different answers. EpixNet is checking again and will not open a name it cannot verify."
+      },
+      storage: {
+        label: Loading.TRUST_LABEL,
+        detail: "EpixNet could not update its registry checkpoint in its data folder. If the folder is writable and the disk is not full, open Connection activity for the reason."
+      },
+      route: {
+        label: "Connecting privately",
+        detail: "The name registry is checked as soon as the private route is ready."
+      }
+    };
+
+    // " Reached 1 of 4 name servers." once the node has counted them.
+    Loading.prototype.sourcesReachedText = function (status) {
+      if (typeof status.sources_total !== "number") return "";
+      return " Reached " + (status.sources_reachable || 0) + " of " + status.sources_total + " name servers.";
+    };
+
+    // A rounded size for the node's clock offset in seconds, such as
+    // "about 3 minutes". The offset includes up to a minute of normal lag, so
+    // it is never shown exactly. Empty when the node sent no number.
+    Loading.prototype.clockOffsetText = function (seconds) {
+      if (typeof seconds !== "number" || !isFinite(seconds)) return "";
+      var size = Math.abs(seconds);
+      if (size < 120) return "about a minute";
+      if (size < 5400) return "about " + Math.round(size / 60) + " minutes";
+      if (size < 172800) return "about " + Math.round(size / 3600) + " hours";
+      if (size < 31536000) return "about " + Math.round(size / 86400) + " days";
+      return "more than a year";
+    };
+
+    // The fixed label, detail and note for a registry check that is waiting
+    // on a known cause. Null when the node named none: the caller keeps its
+    // default text. A wrong clock outranks every other cause. A slow clock
+    // "looks" slow: the number is a measurement, not a fact. A fast clock is
+    // not asserted at all, because a paused chain reads exactly the same, so
+    // that text is true in both cases and tells the user when to do nothing.
+    Loading.prototype.trustWaitText = function (status) {
+      if (status.clock === "slow" || status.clock === "fast") {
+        var size = this.clockOffsetText(status.clock_offset_secs);
+        if (status.clock === "fast") {
+          return {
+            label: "Check this device's clock",
+            detail: (size
+                ? "The newest registry data is " + size + " old by this device's clock, which is more than EpixNet allows. "
+                : "The newest registry data is older than this device's clock allows. ") +
+              "Either the clock is fast or the Epix network has paused. " +
+              "If the date and time are right there is nothing to do. EpixNet keeps checking.",
+            note: "If the clock is wrong, turn on automatic date and time in the system settings."
+          };
+        }
+        return {
+          label: "Check this device's clock",
+          detail: "This device's clock looks " + (size ? size + " " : "") + "slow. " +
+            "The name registry can only be checked when the date and time are right. " +
+            "EpixNet continues by itself once the clock is corrected.",
+          note: "Turn on automatic date and time in the system settings."
+        };
+      }
+      var cause = status.trust_cause;
+      if (typeof cause !== "string" || !Object.prototype.hasOwnProperty.call(Loading.TRUST_WAIT, cause)) {
+        return null;
+      }
+      var text = Loading.TRUST_WAIT[cause];
+      return {
+        label: text.label,
+        detail: text.detail + (cause === "sources" ? this.sourcesReachedText(status) : ""),
+        note: null
+      };
+    };
+
+    // One console line with the node's own words for the registry wait, for
+    // bug reports. It prints once per explanation, since the detail changes
+    // on every retry. The detail can carry server text, so it is set as text
+    // and never parsed as markup.
+    Loading.prototype.noteTrustDetail = function (status) {
+      var key = (status.clock || "") + "/" + (status.trust_cause || "");
+      if (key !== this.trust_note_key) {
+        this.trust_note_key = key;
+        this.trust_note_printed = false;
+      }
+      var detail = status.detail;
+      if (this.trust_note_printed || typeof detail !== "string" || detail === "") return;
+      var line = this.printLine("Name registry detail: <span class='console-detail'></span>");
+      if (!line) return;
+      this.trust_note_printed = true;
+      line.find(".console-detail").text(detail.length > 300 ? detail.slice(0, 300) + "\u2026" : detail);
+    };
+
     // Resolving mode: the name is still being looked up, so the ticker shows
     // the lookup steps in place of the peer stages. The texts live here; the
     // node's own detail string is only a last resort, and always under a
@@ -1297,11 +1399,15 @@ if (window.getComputedStyle(document.body).transform) {
         label = "Waiting for the name registry";
         detail = "The Epix name servers haven't answered yet. EpixNet will keep checking automatically.";
       } else if (state === "establishing_trust") {
-        label = "Checking the Epix name registry";
-        detail = "This can take a few minutes the first time. EpixNet will continue automatically.";
-        if (this.stateElapsed(status) >= 45 && typeof status.sources_total === "number") {
-          detail += " Reached " + (status.sources_reachable || 0) + " of " + status.sources_total + " name servers.";
-        }
+        var elapsed = this.stateElapsed(status);
+        var wait = this.trustWaitText(status) || {
+          label: Loading.TRUST_LABEL,
+          detail: "This can take a few minutes the first time. EpixNet will continue automatically." +
+            (elapsed >= 45 ? this.sourcesReachedText(status) : "")
+        };
+        label = wait.label;
+        detail = wait.detail;
+        note = wait.note || note;
       } else if (state === "failed") {
         if (reason === "not_found") {
           label = "Waiting for this name";
@@ -1338,7 +1444,11 @@ if (window.getComputedStyle(document.body).transform) {
       $(".loading-attempt").text(status.attempts > 1 ? "Attempt " + status.attempts : "First lookup");
       $(".loading-retry-note").text(note);
       $(".loading-auto-help").text(paused ? "" : "You can leave this tab open while EpixNet keeps checking.");
-      return this.setPreStage(label, detail, is_error);
+      var rendered = this.setPreStage(label, detail, is_error);
+      if (state === "establishing_trust") {
+        this.noteTrustDetail(status);
+      }
+      return rendered;
     };
 
     Loading.prototype.showScreen = function () {
