@@ -12813,11 +12813,16 @@ impl AppState {
             })
         };
         let (_, tor_status) = self.tor_status().await;
-        let lc = epix_chain::lc_status::snapshot();
+        let lc = epix_chain::lc_status::get();
         let (state, reason, detail, address, verified, attempts, since) = match status {
             Some(s) => (s.state, s.reason, s.detail, s.address, s.verified, s.attempts, s.since),
             None => ("idle".to_string(), None, None, None, false, 0u32, now_secs().max(0) as u64),
         };
+        // A pin is in force and this name's proof was refused: the one case
+        // in which a measured clock offset explains the wait on its own.
+        let proofs_rejected =
+            state == "establishing_trust" && reason.as_deref() == Some("trust_unavailable");
+        let clock = epix_chain::lc_status::clock_verdict(&lc, proofs_rejected);
         json!({
             "host": host,
             "state": state,
@@ -12829,8 +12834,14 @@ impl AppState {
             "since": since,
             "tor_status": tor_status,
             "trust": self.xid_trust_label(),
-            "sources_reachable": lc.get("sources_reachable").cloned().unwrap_or(Value::Null),
-            "sources_total": lc.get("sources_total").cloned().unwrap_or(Value::Null),
+            // Why the name registry cannot be verified yet, so the loading
+            // screen can say it: the kind of the light client's last failure,
+            // and the clock when that is what stands in the way.
+            "trust_cause": lc.cause,
+            "clock": clock,
+            "clock_offset_secs": lc.clock_offset_secs,
+            "sources_reachable": lc.sources_reachable,
+            "sources_total": lc.sources_total,
         })
     }
 
@@ -17556,6 +17567,8 @@ impl AppState {
             "deferred_xites": self.xid_deferred_count(),
             "phase": field("phase"),
             "last_error": field("last_error"),
+            "cause": field("cause"),
+            "clock_offset_secs": field("clock_offset_secs"),
             "sources_reachable": field("sources_reachable"),
             "sources_total": field("sources_total"),
             "next_retry_unix": field("next_retry_unix"),

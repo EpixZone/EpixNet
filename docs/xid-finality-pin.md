@@ -58,6 +58,85 @@ I/O error, a lower height, or a different digest at the same height fails closed
 So **requiring finality means shipping `xid_pin.json`**. Drop the trusted file
 in, restart, and confirm the finality log line.
 
+## When the name registry cannot be verified
+
+Until trust is established, no `.epix` name opens unless its xite is already
+on this device. The loading screen shows
+"Checking the Epix name registry" and the node keeps retrying by itself. When
+the node knows why its last attempt failed, the screen names the cause:
+
+- **The clock is slow** ("Check this device's clock", with a rounded size such
+  as "about 3 minutes slow"). Turn on automatic date and time in the system
+  settings. The lookup continues by itself once the clock is right.
+- **The clock is fast, or the chain has paused** (same label). The newest
+  registry data is older than the clock allows. A paused chain reads exactly
+  the same as a fast clock, so the text names both and says that nothing
+  needs doing if the date and time are right. A fast clock is named only
+  when enough name servers confirm that the old block is their newest.
+- **The name servers are slow or unreachable** ("Waiting for the name
+  registry", with "Reached X of Y name servers"). Wait. The node keeps trying
+  and gives the servers more time. If it reaches none, check the connection.
+- **The name servers disagree** (label unchanged). Wait. The node checks again
+  and never opens a name it cannot verify.
+- **The checkpoint cannot be updated** (label unchanged). Make sure the data
+  folder is writable and the disk is not full. The files are
+  `xid_finality_checkpoint.json` and `xid_lc_pin.json` in the data root. If
+  the folder is fine, the "Name registry detail" line gives the reason.
+- **There is no private route yet** ("Connecting privately"). Wait for the
+  private route. The registry is checked as soon as it is ready.
+
+With no known cause the screen keeps the first text. After 45 seconds it adds
+how many name servers answered.
+
+What the node does on its own while it retries:
+
+- Each bootstrap request gets 10 seconds at first. After a cycle in which
+  servers ran out of time, the next cycle allows 20, then 40. A slow route,
+  such as Tor through a bridge, needs that. A success goes back to 10. Any
+  other failure keeps the current value.
+- The block that proves the agreed validator set can come from any server of
+  the agreeing group. Its signatures are checked against the agreed set, so
+  which server supplies it does not matter.
+- A failed bootstrap is tried once per cycle. It asks every server itself, so
+  it is not repeated for each RPC endpoint.
+- The light client starts a cycle at once when the Tor route opens and when a
+  page starts waiting on trust during a long sleep. While name proofs are
+  refused with a pin in force, it also runs a cycle at most once a minute, so
+  the clock measurement stays current.
+- When the endpoint it follows can only move the trusted set to a height
+  below a name proof the node has already verified, it moves on to the next
+  endpoint. An endpoint that is behind the trusted set itself changes
+  nothing.
+- The log gets one WARN line per cause in a failure streak: at once for the
+  clock, and for any other cause once the streak has reached three failures.
+  A missing route while Tor starts is not counted. For a cause other than
+  the clock, with a pin still in force the line says that names keep
+  resolving.
+- The log gets one WARN line when name proofs are refused and a clock
+  measurement of the last minute explains it. It can come again after the
+  chain has proven a name.
+
+The clock must be right to within about a minute. These are the checks:
+
+- A cold bootstrap accepts a signed block time up to 90 seconds ahead of the
+  local clock. A clock that is slow by more than that cannot establish trust.
+- A cold bootstrap rejects an agreed set whose signatures are more than an
+  hour old. A clock that is far ahead fails here.
+- A name proof must be within 120 seconds of the local clock. A clock that is
+  a few minutes fast can establish trust and then reject every name proof.
+
+Where to look:
+
+- `serverInfo.xid_trust`: `phase`, `last_error`, `cause`, `clock_offset_secs`,
+  `sources_reachable`, `sources_total` and `next_retry_unix`.
+  `clock_offset_secs` is this device's clock minus the chain's. Positive
+  means this device is ahead. It includes up to about a minute of normal
+  lag.
+- The node log lines that start with `xID finality`.
+- The loading screen, under "Connection activity". It prints one "Name
+  registry detail" line with the node's own error text each time the cause
+  changes. Copy it into a bug report.
+
 ## Why the pin can only be captured AFTER the chain upgrade
 
 The pin is the mainnet validator set that signs xID state digests. Those
@@ -94,7 +173,6 @@ The capture step is the ONE trusted operation (the pin is the root of trust):
 verify the output against a second independent RPC before shipping, and place
 it where the node reads it (its data root, or the release's default data
 dir). Verify the boot log shows `resolution now requires >2/3 attestation`.
-
 
 ## Re-pinning is automatic: the light client
 
