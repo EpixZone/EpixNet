@@ -82,6 +82,35 @@ fun main() {
         verify(shell.nodeUrl(target) == expected,
             "external link lost path/query/fragment: $link -> ${shell.nodeUrl(target)}")
     }
+    val address = "epix1rr7a3kz8jg702p3l38v8cec0y6946l0lz4kctvcq7dnqlm3j6qzs4zfd4r"
+    for ((link, target) in listOf(
+        "https://$address.content.epix/?k=A%2Bb%2Fc%3D" to "$address.epix/?k=A%2Bb%2Fc%3D",
+        "https://TaLk.CONTENT.epix/a%20b?q=1&q=2#c%20d" to "talk.epix/a%20b?q=1&q=2#c%20d",
+        "https://talk.content.epix?k=abc" to "talk.epix/?k=abc",
+        "https://talk.content.epix:443/?k=abc" to "talk.epix/?k=abc",
+    )) {
+        shell.navigate(link)
+        verify(shell.currentTab.session.url == base + target, "typed gateway link must open the wrapper")
+        verify(shell.xiteRewrite(link) == base + target, "in-page gateway link must open the wrapper")
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link))
+        verify(shell.intentTarget(intent)?.let(shell::nodeUrl) == base + target,
+            "external gateway link must open the wrapper")
+    }
+    for (link in listOf("http://talk.content.epix/", "epix://talk.content.epix/", "talk.content.epix/")) {
+        shell.navigate(link + "?k=test")
+        verify(shell.currentTab.session.url == base + "talk.epix/?k=test", "gateway root must open the wrapper")
+    }
+    for (link in listOf(
+        "http://talk.content.epix/", "https://talk.epix/", "https://.content.epix/",
+        "https://extra.talk.content.epix/", "https://talk.content.epix.example.com/",
+        "https://user@talk.content.epix/", "https://talk.content.epix:8443/",
+        "https://content.content.epix/", "https://talk.content.epix/%2E%2E/Config",
+    )) {
+        verify(shell.intentTarget(Intent(Intent.ACTION_VIEW, Uri.parse(link))) == null,
+            "invalid external gateway link was accepted: $link")
+    }
+    verify(shell.intentTarget(Intent(Intent.ACTION_SEND, Uri.parse("https://talk.content.epix/"))) == null,
+        "only VIEW intents may navigate")
     verify(shell.nodeUrl("dashboard.epix") == base + "dashboard.epix/", "bare xite still opens its root")
     verify(shell.xiteRewrite("https://example.com/path") == null, "ordinary HTTPS URL is unchanged")
     verify(shell.intentTarget(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))) == null,
@@ -104,7 +133,7 @@ fun main() {
 }
 '''
 
-methods = ["navigate", "searchUrl", "friendlyUrl", "xiteRewrite", "nodeUrl", "intentTarget"]
+methods = ["navigate", "searchUrl", "friendlyUrl", "gatewayXite", "xiteRewrite", "nodeUrl", "intentTarget"]
 kotlin = stub + "\n".join(method(name) for name in methods)
 kotlin += "\n    companion object {\n"
 kotlin += "\n".join(constant(name) for name in ["UI_PORT", "XITE_ADDRESS", "BARE_XITE_NAME", "SEARCH_BASE"])

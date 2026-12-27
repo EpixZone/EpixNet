@@ -1319,7 +1319,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         geckoView.requestFocus()
     }
 
-    /** A second epix:// link while running: navigate the current tab. */
+    /** A second deep link while running navigates the current tab. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -1825,7 +1825,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             // A leading "?" always searches (the Firefox convention), even
             // for something that would otherwise parse as an address.
             t.startsWith("?") -> searchUrl(t.removePrefix("?"))
-            t.startsWith("http://") || t.startsWith("https://") -> t
+            t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true) ->
+                xiteRewrite(t) ?: t
             t.startsWith("epix://", ignoreCase = true) -> {
                 val rewritten = xiteRewrite(t) ?: return
                 currentDisplay = rewritten.removePrefix("$nodeBase/")
@@ -1836,8 +1837,8 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                 currentDisplay = t
                 nodeUrl(t)
             }
-            // Looks like a clearnet domain: browse it over https.
-            t.contains('.') && !t.contains(' ') -> "https://$t"
+            // Try a scheme-less xite link before browsing a web domain over HTTPS.
+            t.contains('.') && !t.contains(' ') -> xiteRewrite("https://$t") ?: "https://$t"
             // A single bare word is a xite name ("talk" -> talk.epix), as the
             // README promises; a newcomer typing the name they were given
             // should land on the xite, not on a web search over Tor. Phrases
@@ -1880,6 +1881,16 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         return rest
     }
 
+    /** A shared content host opens its wrapper, just like a desktop document navigation. */
+    private fun gatewayXite(host: String?): String? {
+        val domain = host?.lowercase() ?: return null
+        val label = domain.substringBefore('.')
+        if (domain != "$label.content.epix") return null
+        if (!BARE_XITE_NAME.matches(label) || label.endsWith('-') || label == "content") return null
+        // The node validates address checksums when resolving the dotted alias.
+        return "$label.epix"
+    }
+
     /**
      * The loopback path-form URL for a link only EpixNet can resolve: an
      * `epix://` link, a `https://….epix` host, or a bare `epix1…` address
@@ -1900,10 +1911,14 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             else -> return null
         }
         if (host.isEmpty()) return null
+        val gateway = gatewayXite(host)
         val path = parsed.encodedPath.orEmpty().ifEmpty { "/" }
+        // A shared path must not climb above the xite once it is prefixed on loopback.
+        if (gateway != null && ('\\' in path || ".." in parsed.pathSegments)) return null
+        val xite = gateway ?: host
         val query = parsed.encodedQuery?.let { "?$it" }.orEmpty()
         val fragment = parsed.encodedFragment?.let { "#$it" }.orEmpty()
-        return "$nodeBase/$host$path$query$fragment"
+        return "$nodeBase/$xite$path$query$fragment"
     }
 
     /**
@@ -2837,10 +2852,15 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    /** Pull the xite target out of an `epix://host/path` VIEW intent. */
+    /** Accept epix:// links and HTTPS shares from a single gateway label. */
     private fun intentTarget(intent: Intent?): String? {
-        val data: Uri = intent?.data ?: return null
-        if (!data.scheme.equals("epix", ignoreCase = true)) return null
+        if (intent?.action != Intent.ACTION_VIEW) return null
+        val data = intent.data ?: return null
+        when (data.scheme?.lowercase()) {
+            "epix" -> Unit
+            "https" -> if (gatewayXite(data.encodedAuthority?.removeSuffix(":443")) == null) return null
+            else -> return null
+        }
         return xiteRewrite(data.toString())?.removePrefix("$nodeBase/")
     }
 
