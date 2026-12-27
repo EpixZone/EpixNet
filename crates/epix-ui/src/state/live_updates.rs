@@ -173,6 +173,25 @@ impl AppState {
         self.select_live_peers(limit, round, false).await
     }
 
+    /// A wake may retry a first missed dial, never a repeatedly failing
+    /// peer. Recheck the view and route after waiting for the old dial.
+    pub async fn can_retry_live_peer(&self, peer: &PeerAddr) -> bool {
+        if self.offline_by_policy()
+            || peer.is_session()
+            || !self.dialable_networks().await.can_dial(peer)
+            || self.is_own_peer(peer).await
+        {
+            return false;
+        }
+        let xites = self.xites.read().await;
+        self.live_views(&xites).into_iter().any(|(key, x)| {
+            (!epix_crypt::is_xite_address(key) || canonical_address(x.content.as_ref(), key) == *key)
+                && x.peers.get(peer).is_some_and(|p| {
+                    p.is_connectable() && p.connection_errors <= 1 && p.probe_failures == 0
+                })
+        })
+    }
+
     /// Several open pages can share a relay. Check each socket once and
     /// wake every page using it, even when they outnumber the probe slots.
     pub async fn live_recovery_peers(&self, round: usize) -> HashMap<PeerAddr, Vec<String>> {
@@ -271,6 +290,7 @@ mod tests {
         state.add_peers(&other, [peer.clone()]).await;
         state.register_bound_conn(&page, 1);
         assert!(state.live_view_peers(8, 0).await.is_empty());
+        assert!(!state.can_retry_live_peer(&peer).await);
         state.add_permission(&page, "Merger:EpixPost").await;
         assert!(state.live_user_view(&hub).await);
         assert!(!state.live_user_view(&other).await);
@@ -284,12 +304,21 @@ mod tests {
         );
         assert_eq!(
             state.live_recovery_peers(0).await,
-            HashMap::from([(peer, vec![hub.clone()])])
+            HashMap::from([(peer.clone(), vec![hub.clone()])])
         );
+        assert!(state.can_retry_live_peer(&peer).await);
+        state.set_offline_by_policy(true);
+        assert!(!state.can_retry_live_peer(&peer).await);
+        state.set_offline_by_policy(false);
         assert!(state.set_serving(&hub, false).await);
+        assert!(!state.can_retry_live_peer(&peer).await);
         assert!(state.live_view_peers(8, 1).await.is_empty());
         assert!(state.live_recovery_peers(1).await.is_empty());
         assert!(state.set_serving(&hub, true).await);
+        state.note_edx_dials(&hub, vec![(peer.clone(), false)]).await;
+        assert!(state.can_retry_live_peer(&peer).await);
+        state.note_edx_dials(&hub, vec![(peer.clone(), false)]).await;
+        assert!(!state.can_retry_live_peer(&peer).await);
         state.unregister_bound_conn(&page, 1);
         assert!(!state.live_user_view(&hub).await);
         assert!(state.live_view_peers(8, 2).await.is_empty());

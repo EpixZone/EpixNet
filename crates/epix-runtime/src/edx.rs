@@ -1952,6 +1952,9 @@ struct LinkPool {
     /// pay its 15-40s timeout again for every file. Success clears the entry;
     /// a failed peer becomes dialable again after [`LINK_NEGATIVE_TTL`].
     failed: Mutex<HashMap<LinkKey, std::time::Instant>>,
+    /// A burst of foreground and route notifications shares one retry
+    /// budget per failed control link.
+    wake_retries: Mutex<HashMap<PeerAddr, std::time::Instant>>,
     /// One dial in flight per peer and lane. Looking the cache up and then
     /// dialing is a check-then-act: the announce, PEX and updates loops run on
     /// their own timers and land on the same contact together, so each would
@@ -2159,6 +2162,19 @@ impl LinkPool {
         if self.recent_failure(peer, lane) {
             return Err(AttemptError::Deferred(DeferredAttempt::NegativeDialCache));
         }
+        self.dial_once(peer, lane, false, dial).await
+    }
+
+    /// An early probe owns a single exception under the same lane gate.
+    /// Leave the failure in place until success so a cancelled or failed
+    /// probe neither frees the lane for other callers nor delays expiry.
+    async fn dial_once<F, Fut>(
+        &self, peer: &PeerAddr, lane: u8, retry_miss: bool, dial: F,
+    ) -> Result<Link, AttemptError<String>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<OpenedLink, String>>,
+    {
         #[cfg(test)]
         self.pause_before_dial_gate().await;
         let gate = self.dial_gate(peer, lane);
@@ -2177,11 +2193,12 @@ impl LinkPool {
         }
         // A failed dial can also finish between the first lookup and gate
         // acquisition. Suppress that retry without extending the failure TTL.
-        if self.recent_failure(peer, lane) {
+        if self.recent_failure(peer, lane) != retry_miss {
             return Err(AttemptError::Deferred(DeferredAttempt::NegativeDialCache));
         }
         let opened = match dial().await {
             Ok(opened) => opened,
+            Err(error) if retry_miss => return Err(AttemptError::Failed(error)),
             Err(error) => {
                 self.failed
                     .lock()
@@ -2970,6 +2987,12 @@ impl RuntimeEdxFetcher {
         peer: &PeerAddr,
         lane: u8,
     ) -> Result<Link, AttemptError<String>> {
+        self.open_lane(peer, lane, false).await
+    }
+
+    async fn open_lane(
+        &self, peer: &PeerAddr, lane: u8, retry_miss: bool,
+    ) -> Result<Link, AttemptError<String>> {
         if peer.is_session() {
             if !incoming_session::routing_allows(peer, epix_core::route_all_via_overlay()) {
                 return Err(AttemptError::Failed("direct session forbidden in Private mode".into()));
@@ -2994,12 +3017,15 @@ impl RuntimeEdxFetcher {
                     .ok_or(AttemptError::Deferred(DeferredAttempt::TorNotReady));
             }
         }
-        self.link_pool
-            .get_or_dial(peer, lane, || async {
-                let transport = self.state.transport().await.ok_or("no transport")?;
-                self.dial(&transport, peer, lane).await
-            })
-            .await
+        let dial = || async {
+            let transport = self.state.transport().await.ok_or("no transport")?;
+            self.dial(&transport, peer, lane).await
+        };
+        if retry_miss {
+            self.link_pool.dial_once(peer, lane, true, dial).await
+        } else {
+            self.link_pool.get_or_dial(peer, lane, dial).await
+        }
     }
 
     /// Run ONE control-plane request over a cached (or freshly dialed) link to
@@ -5995,7 +6021,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
     }
 
     async fn recover_live_link(&self, peer: &PeerAddr) -> bool {
-        self.link_pool.recover_with(peer, || async {
+        let retry = self.link_pool.recover_with(peer, || async {
             let _slot = self.recovery_slots.try_acquire().map_err(|_| "recovery busy")?;
             // A wake can probe a socket in backoff. A new connection still
             // requires an open view and a peer eligible for ordinary dials.
@@ -6008,7 +6034,11 @@ impl EdxFetcher for RuntimeEdxFetcher {
             }
             let transport = self.state.transport().await.ok_or("no transport")?;
             self.dial(&transport, peer, 0).await
-        }).await
+        }).await;
+        if retry && self.control_dial_deferred(peer) {
+            return self.retry_live_miss(peer).await;
+        }
+        retry
     }
 
     async fn evx_exchange(&self, peer: PeerAddr, packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
@@ -6810,6 +6840,13 @@ struct WarmLink {
     reg: Arc<ConnHandle>,
 }
 
+impl WarmLink {
+    fn hold((conn, identity, reg, activity): Link) -> Arc<dyn PeerLink> {
+        activity.warm_holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::new(Self { conn, version: identity.version, reg, activity })
+    }
+}
+
 impl Drop for WarmLink {
     fn drop(&mut self) {
         self.activity.warm_holders.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -6846,28 +6883,16 @@ impl LinkOpener for RuntimeEdxFetcher {
     }
 
     async fn retry_missed_link(&self, peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
-        let key = (peer.clone(), 0);
-        let original = self.link_pool.failed.lock().expect("link pool")
-            .remove(&key)
-            .filter(|when| when.elapsed() < LINK_NEGATIVE_TTL)
-            .ok_or("No recent control dial failure")?;
-        // The same gate, routing checks and handshake apply to this attempt.
-        // Retrying early must not postpone the regular probe if it fails.
-        let link = self.open_link(peer).await;
-        if link.is_err() {
-            if let Some(stamp) = self.link_pool.failed.lock().expect("link pool").get_mut(&key) {
-                *stamp = original;
-            }
+        if !self.control_dial_deferred(&peer) {
+            return Err("No recent control dial failure".into());
         }
-        link
+        self.open_lane(&peer, 0, true).await.map(WarmLink::hold).map_err(|e| e.to_string())
     }
 
     async fn open_link(&self, peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
         // Shares the pool: a peer the warm pool holds open is the same link a
         // fetch or a control RPC uses, instead of a second one beside it.
-        let (conn, identity, reg, activity) = self.link(&peer).await?;
-        activity.warm_holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Arc::new(WarmLink { conn, version: identity.version, reg, activity }))
+        self.link(&peer).await.map(WarmLink::hold)
     }
 }
 
@@ -11841,7 +11866,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn foreground_retry_only_releases_the_selected_control_failure() {
+    async fn foreground_preserves_failed_lanes_until_authenticated_retry() {
         let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
         let other = PeerAddr::parse("198.51.100.13:26552").unwrap();
         let pool = LinkPool::default();
@@ -11852,10 +11877,32 @@ mod tests {
             assert!(matches!(failed, Err(AttemptError::Failed(_))));
         }
         assert!(check.await);
-        assert!(!pool.recent_failure(&peer, 0));
+        assert!(pool.recent_failure(&peer, 0));
         assert!(pool.recent_failure(&peer, 1));
         assert!(pool.recent_failure(&other, 0));
-        assert!(!pool.recover_live_link(&peer).await);
+        assert!(pool.claim_wake_retry(&peer));
+        assert!(!pool.claim_wake_retry(&peer));
+        assert!(pool.claim_wake_retry(&other));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_probe_cancellation_preserves_original_backoff() {
+        use std::time::Duration;
+        let peer = PeerAddr::parse("198.51.100.12:26552").unwrap();
+        let pool = LinkPool::default();
+        let key = (peer.clone(), 0);
+        let at = std::time::Instant::now() - Duration::from_secs(3);
+        pool.failed.lock().unwrap().insert(key.clone(), at);
+        let mut probe = Box::pin(pool.dial_once(&peer, 0, true, std::future::pending));
+        assert!(poll_once_pending(probe.as_mut()).await);
+        let ordinary = pool.get_or_dial(&peer, 0, || async { panic!("unexpected dial") }).await;
+        assert_eq!(ordinary.err(), Some(AttemptError::Deferred(DeferredAttempt::NegativeDialCache)));
+        drop(probe);
+        assert!(pool.dial_gate(&peer, 0).try_lock().is_ok());
+        assert_eq!(pool.failed.lock().unwrap()[&key], at);
+        let retry = pool.dial_once(&peer, 0, true, || async { Err("still offline".into()) }).await;
+        assert!(matches!(retry, Err(AttemptError::Failed(_))));
+        assert_eq!(pool.failed.lock().unwrap()[&key], at);
     }
 
     #[tokio::test(start_paused = true)]
@@ -11886,7 +11933,7 @@ mod tests {
         let (failed, retry) = tokio::join!(old_route, pool.recover_live_link(&peer));
         assert!(matches!(failed, Err(AttemptError::Failed(_))));
         assert!(retry);
-        assert!(!pool.recent_failure(&peer, 0));
+        assert!(pool.recent_failure(&peer, 0));
     }
 
     /// A pooled control link that nobody uses must be dropped, not held for the
