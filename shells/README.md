@@ -221,11 +221,16 @@ FFI surface. Both outputs (`app/src/main/jniLibs`, `app/src/main/java/uniffi`)
 are gitignored - they are build artifacts.
 
 `MainActivity` loads the core (`System.loadLibrary("epix_ffi")`), boots the node
-on a coroutine, and points GeckoView at the local node URL. The `epix://`
-intent-filter is in `AndroidManifest.xml`. It installs the Epix Wallet as a
-built-in WebExtension (`ensureBuiltIn`), while the host app applies live proxy
-preferences to GeckoView. The `stageWalletExt` Gradle task stages the wallet
-build into `app/src/main/assets/extensions/wallet/` (see "The Epix Wallet").
+on a coroutine, and points GeckoView at the local node URL. It installs the
+Epix Wallet as a built-in WebExtension (`ensureBuiltIn`), while the host app
+applies live proxy preferences to GeckoView. The `stageWalletExt` Gradle task
+stages the wallet build into `app/src/main/assets/extensions/wallet/` (see
+"The Epix Wallet").
+
+`AndroidManifest.xml` registers separate filters for `epix://` and
+`https://<label>.content.epix/` links. A shared link opens the wrapper for
+`<label>.epix` and passes the query to the page. If Android opens the link in
+another browser, paste it into the EpixNet address bar.
 
 The shell looks like a browser: an address bar (type `talk.epix`, an `epix1…`
 address, a bare word for `<word>.epix`, or any URL) and, Brave-style, the Epix
