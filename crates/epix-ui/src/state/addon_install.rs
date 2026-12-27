@@ -395,7 +395,7 @@ impl AppState {
                 "Too many authority identities",
             );
         }
-        let xid_map = tokio::time::timeout(
+        let (xid_map, _) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             Self::resolve_xid_names_checked(names),
         )

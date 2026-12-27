@@ -5,6 +5,12 @@ root=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$root"
 # shellcheck disable=SC1091
 source ./wallet-build-env.sh
+for tool in curl git python3 tar unzip xz; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Missing $tool. Install the Ubuntu packages listed in README.md and run bash build.sh again." >&2
+        exit 1
+    fi
+done
 arch=$(uname -m)
 case "$arch" in
     aarch64) node_arch=arm64; protoc_arch=aarch_64 ;;
@@ -34,33 +40,18 @@ download "https://github.com/protocolbuffers/protobuf/releases/download/v${REVIE
 unzip -q "$protoc_archive" -d protoc
 test -r protoc/include/google/protobuf/descriptor.proto
 
-export CARGO_HOME="$work/cargo" RUSTUP_HOME="$work/rustup"
-rustup_version=1.29.3
-rustup_binary="rustup-init-${rustup_version}-${arch}"
-download "https://static.rust-lang.org/rustup/archive/${rustup_version}/${arch}-unknown-linux-gnu/rustup-init" "$rustup_binary"
-mv "$rustup_binary" rustup-init
-chmod u+x rustup-init
-./rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
-
-export PATH="$work/protoc/bin:$node_bin:$CARGO_HOME/bin:$PATH"
-export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+export PATH="$work/protoc/bin:$node_bin:$PATH"
 export NX_DAEMON=false NX_PARALLEL=2
 python3 "$root/rebuild.py" restore
 ln -s "$root/epix-wallet/.yarn/releases/yarn-${REVIEW_YARN}.cjs" "$node_bin/yarn"
 test "$(protoc --version)" = "libprotoc $REVIEW_PROTOC"
 test "$(node --version)" = "v$REVIEW_NODE"
 test "$(yarn --version)" = "$REVIEW_YARN"
-printf 'Building with Node %s, npm %s, Yarn %s, %s and %s\n' \
-    "$(node --version)" "$(npm --version)" "$(yarn --version)" "$(protoc --version)" "$(rustc --version)"
+printf 'Building with Node %s, npm %s, Yarn %s and %s\n' \
+    "$(node --version)" "$(npm --version)" "$(yarn --version)" "$(protoc --version)"
 
 cd "$root/epix-wallet"
 yarn install --immutable
 yarn build:libs
 yarn workspace @keplr-wallet/extension build
-export EPIX_WALLET_DIST="$PWD/apps/extension/build/firefox"
-python3 "$root/rebuild.py" verify-wallet "$EPIX_WALLET_DIST"
-
-cd "$root/EpixNet"
-cargo build --locked -p epix-browser --no-default-features
-"$CARGO_TARGET_DIR/debug/epix-browser" --export-wallet "$work/runtime.xpi"
-python3 "$root/rebuild.py" verify-final "$work/runtime.xpi" --output "$root/rebuilt.xpi"
+python3 "$root/rebuild.py" package "$PWD/apps/extension/build/firefox" --output "$root/rebuilt.xpi"

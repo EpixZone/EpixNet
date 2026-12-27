@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zipfile
 
-from rebuild import reviewed_gecko_settings, submission_manifest, write_archive
+from rebuild import package_wallet, reviewed_gecko_settings, submission_manifest, write_archive
 
 ROOT = Path(__file__).resolve().parents[2]
 WALLET_ID = "wallet@epix.zone"
@@ -107,6 +107,58 @@ def source_snapshot(repository, entries):
     return {"revision": revision, "commit": commit, "files": files}
 
 
+def build_instructions(version, tools, unsigned_sha256):
+    return f"""# Rebuild Epix Wallet {version} for Firefox
+
+Use Ubuntu 24.04 LTS on ARM64 or x86_64 with four CPUs, 10 GB RAM, 35 GB free
+disk and internet access. No Rust toolchain, C compiler or system Node
+installation is required. An existing Node installation can stay in place.
+
+Install the following packages if missing.
+
+```sh
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl xz-utils unzip python3 git
+```
+
+Extract the source ZIP into a fresh directory. Run the top-level script
+from the folder containing this README, SOURCE.json and wallet-build-env.sh.
+Use a regular user account. The script handles all package manager commands.
+
+```sh
+bash build.sh
+```
+
+The script uses Node {tools['node']}, the included Yarn {tools['yarn']} and protoc {tools['protoc']}.
+It downloads [Node](https://nodejs.org/dist/v{tools['node']}/) and
+[protoc with headers](https://github.com/protocolbuffers/protobuf/releases/tag/v{tools['protoc']}),
+checks them against review-tools.sha256 and installs them in .review-build.
+It restores the two Git revisions, installs locked dependencies and compiles
+the Firefox extension from the included epix-wallet source.
+
+The top-level rebuild.py verifies every wallet file, applies the toolbar,
+background and manifest changes with the included EpixNet assets and checks
+every final file against SOURCE.json. It writes rebuilt.xpi next to this
+README only if the complete archive matches the original unsigned upload.
+
+To compare the archive and inspect the extension files, run these commands.
+
+```sh
+echo '{unsigned_sha256}  rebuilt.xpi' | sha256sum -c -
+unzip -q rebuilt.xpi -d dist
+```
+
+To retry the build, use a fresh extraction. For the optional tests in
+REVIEWER.txt, run this command before changing to the epix-wallet directory.
+
+```sh
+export PATH="$PWD/.review-build/node/bin:$PATH"
+```
+
+Wallet release build [on GitHub](https://github.com/EpixZone/epix-wallet/actions/runs/{tools['release_run']}).
+""".encode()
+
+
 def source_bundle(output, repositories, version, environment, raw_entries, final_entries, unsigned_sha256):
     entries = {}
     snapshots = {}
@@ -141,26 +193,7 @@ def source_bundle(output, repositories, version, environment, raw_entries, final
     entries["wallet-build-env.sh"] = ("unset KEPLR_EXT_AMPLITUDE_API_KEY KEPLR_EXT_ANALYTICS_API_URL "
         "KEPLR_EXT_ANALYTICS_API_AUTH_TOKEN KEPLR_EXT_GOOGLE_MEASUREMENT_ID KEPLR_EXT_GOOGLE_API_KEY_FOR_MEASUREMENT\n"
         + "".join(f"export {key}={shlex.quote(value)}\n" for key, value in build_environment.items())).encode()
-    entries["BUILD.txt"] = (
-        f"Rebuild Epix Wallet {version} on Ubuntu 24.04 LTS (ARM64 or x86_64).\n"
-        f"Wallet release build: https://github.com/EpixZone/epix-wallet/actions/runs/{tools['release_run']}\n"
-        f"The script installs Node {tools['node']}, the included Yarn {tools['yarn']} and protoc {tools['protoc']}. "
-        "It uses the complete compiler distribution with its standard Protobuf headers and Rust 1.100.0.\n"
-        "Use a fresh directory with 4 CPUs, 10 GB RAM and 35 GB free disk. Network access is needed for tools "
-        "and locked dependencies. On a fresh Ubuntu system install these packages first:\n"
-        "  sudo apt-get update\n"
-        "  sudo apt-get install -y ca-certificates curl xz-utils unzip python3 git build-essential cmake "
-        "pkg-config libudev-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev\n"
-        "Extract this source ZIP, then run the following from the directory containing BUILD.txt:\n"
-        "  bash build.sh\n"
-        "The script restores both exact Git revisions and builds the Firefox wallet from the submitted sources. "
-        "It verifies every upstream file, exports the rebuilt wallet through the EpixNet launcher, "
-        "and applies the submission manifest and deterministic ZIP settings. "
-        "The result is rebuilt.xpi in this directory. Compare the unsigned archive bytes with:\n"
-        f"  echo '{unsigned_sha256}  rebuilt.xpi' | sha256sum -c -\n"
-        "For the optional tests in REVIEWER.txt, make the same Node and Yarn available in your shell:\n"
-        '  export PATH="$PWD/.review-build/node/bin:$PATH"\n'
-    ).encode()
+    entries["README.md"] = entries["BUILD.txt"] = build_instructions(version, tools, unsigned_sha256)
     write_archive(output, entries)
 
 
@@ -204,6 +237,11 @@ def prepare(args, root=ROOT):
     if submitted + (0,) * (4 - len(submitted)) <= installed + (0,) * (4 - len(installed)):
         raise ValueError("Submitted version must be newer than the installed wallet version")
     entries["manifest.json"] = submission_manifest(manifest, version, settings)
+    # Stop before signing if the launcher and the review build no longer agree.
+    reviewer = package_wallet(raw_entries, root, version, settings)
+    if reviewer != entries:
+        changed = sorted(k for k in entries.keys() | reviewer.keys() if entries.get(k) != reviewer.get(k))
+        raise ValueError("Reviewer build differs from launcher export: " + ", ".join(changed))
     extension = args.output / "extension"
     extension.mkdir()
     for name, content in entries.items():

@@ -3,7 +3,7 @@
 //! The launcher keeps the node running after the browser window closes, so the
 //! machine stays a useful peer on the network. The tray is the anchor that
 //! outlives Firefox: it shows live stats (peers, connections, transfer, Tor)
-//! and is the only way to fully quit, short of killing the process.
+//! and accepts Quit from the menu or the launcher's control channel.
 //!
 //! macOS renders it in the menu bar, Windows in the notification area, and
 //! Linux through the StatusNotifier/AppIndicator host of whatever desktop is
@@ -232,19 +232,21 @@ fn unavailable_reason() -> Option<&'static str> {
 }
 
 fn log_unavailable(reason: &str) {
-    eprintln!("· system tray unavailable ({reason}); running until the browser closes");
+    eprintln!("· system tray unavailable ({reason}); running until the browser closes or --quit");
 }
 
 /// Run the tray on the calling (main) thread. On success it takes over the
 /// thread and only returns by exiting the process from the Quit item. When no
-/// tray can be shown it logs why and hands the browser process back in `Err`,
-/// so the caller can fall back to waiting on it.
-pub fn run(ctx: TrayContext, event_loop: Option<EventLoop<DesktopEvent>>) -> Result<(), Option<Child>> {
+/// tray can be shown, return the context so the fallback can still receive Quit.
+pub fn run(
+    ctx: TrayContext,
+    event_loop: Option<EventLoop<DesktopEvent>>,
+) -> Result<(), TrayContext> {
     // Do not initialize a native toolkit when there is no display or the tray
     // is disabled. Session::new also checks this for the startup-window path.
     if let Some(reason) = unavailable_reason() {
         log_unavailable(reason);
-        return Err(ctx.child);
+        return Err(ctx);
     }
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop.unwrap_or_else(create_event_loop)
@@ -253,10 +255,10 @@ pub fn run(ctx: TrayContext, event_loop: Option<EventLoop<DesktopEvent>>) -> Res
         Ok(event_loop) => event_loop,
         Err(_) => {
             log_unavailable("event loop init panicked");
-            return Err(ctx.child);
+            return Err(ctx);
         }
     };
-    let mut session = Session::new(ctx).map_err(|ctx| ctx.child)?;
+    let mut session = Session::new(ctx)?;
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = session.event(event);
     });
@@ -567,8 +569,8 @@ fn reopen_browser(child: &mut Option<Child>, firefox: &Path, profile: &Path, rou
     open_item.set_text("Open EpixNet");
     let spawn_fresh = |child: &mut Option<Child>| {
         if let Err(error) = routes.refresh(profile) {
-            eprintln!("Could not refresh the browser profile routes: {error}");
-            open_item.set_text("Browser blocked: could not refresh proxy settings");
+            eprintln!("Could not reopen Epix Browser: {error}");
+            open_item.set_text(format!("Browser blocked: {error}"));
             return;
         }
         // Query again on the tray thread: Gamescope's resolution can change while closed.
@@ -619,15 +621,6 @@ pub(crate) fn close_browser(child: &mut Option<Child>) {
         }
         let _ = child.kill();
         let _ = child.wait();
-    }
-}
-
-/// Park the current thread forever, keeping the process (and the node) alive.
-/// Used in background mode when no tray host is available: there is no window
-/// to wait on, and the node should keep serving until the process is killed.
-pub fn park() {
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
     }
 }
 
@@ -683,25 +676,41 @@ fn human(bytes: u64) -> String {
     }
 }
 
-/// A convenience the caller uses on the fallback path: keep the launcher alive
-/// until the browser process exits, then let the node shut down. On Windows it
-/// also keeps the Epix icon stamped on the browser's windows (the tray path
-/// does that on its tick; this is the no-tray fallback).
-pub fn wait_for_browser(mut child: Child, #[allow(unused)] firefox: &Path) {
-    #[cfg(windows)]
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {
-                crate::icon::stamp_firefox_windows(firefox);
-                std::thread::sleep(Duration::from_millis(1000));
+/// Without a tray, keep serving until the browser closes or the installer
+/// requests Quit. A background launch has no browser to wait for.
+pub fn wait_without_tray(
+    child: &mut Option<Child>,
+    #[allow(unused)] firefox: &Path,
+    requests: &std::sync::mpsc::Receiver<crate::ipc::Request>,
+) {
+    use crate::ipc::Request;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let Some(browser) = child else {
+        eprintln!("· running headless (no tray, no window); the node keeps serving");
+        for request in requests {
+            if request == Request::Quit {
+                break;
             }
-            Err(_) => break,
+        }
+        return;
+    };
+    while matches!(browser.try_wait(), Ok(None)) {
+        #[cfg(windows)]
+        crate::icon::stamp_firefox_windows(firefox);
+        match requests.recv_timeout(Duration::from_secs(1)) {
+            Ok(Request::Quit) => {
+                close_browser(child);
+                return;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Request::Open(_)) | Err(RecvTimeoutError::Timeout) => {}
         }
     }
-    let _ = child.wait();
+    let _ = browser.wait();
+    println!("· browser closed - shutting down the node");
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "tests/tray.rs"]
 mod tests;

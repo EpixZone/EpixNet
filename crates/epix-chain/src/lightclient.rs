@@ -97,10 +97,28 @@ const MAX_BISECTION_STEPS: usize = 60;
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Total timeout for the cold-bootstrap probes (`/status` and `/validators` on
-/// every source at once). Shorter than the normal one because a dead source
-/// holds up the whole step for this long; still long enough for a Tor round
-/// trip plus TLS.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// every source at once) on the first try. Shorter than the normal one
+/// because a dead source holds up the whole step for this long; still long
+/// enough for a Tor round trip plus TLS on an ordinary circuit.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How far a signed block time may be ahead of this node's clock. Kept a
+/// little under the resolver's own bound ([`crate::finality_policy`], 120 s)
+/// on purpose: the block a bootstrap compares is a few blocks older than the
+/// one a name proof carries, so with equal bounds a clock could pass the
+/// bootstrap and then fail every proof with nothing to say why. With 30 s
+/// here, as it used to be, a clock one minute behind could not establish
+/// trust at all, while a node that already had a pin kept working with it.
+const DEFAULT_CLOCK_DRIFT_SECS: u64 = 90;
+
+/// A clock offset measured while following one endpoint is taken at its word
+/// up to this many seconds: a block that recent says the endpoint is at the
+/// head. Above it the other sources are asked where the head is first.
+const CLOCK_OFFSET_UNCONFIRMED_SECS: i64 = 60;
+
+/// How far past the followed height the head other sources report may be for
+/// them to count as agreeing that the followed endpoint is at the head.
+const CLOCK_CONFIRM_HEAD_SLACK: u64 = 20;
 
 /// The consensus-address bech32 prefix attestations key validators by.
 const VALCONS_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("epixvalcons");
@@ -128,6 +146,10 @@ pub struct LightClientConfig {
     /// NEXT boot re-anchors trust from it instantly instead of failing closed
     /// until the network is reachable. `None` disables persistence.
     pub auto_pin_path: Option<PathBuf>,
+    /// Total timeout for each cold-bootstrap request. The node raises it
+    /// after a bootstrap that ran out of time, so a slow route (Tor through
+    /// a bridge) still gets there.
+    pub probe_timeout: Duration,
 }
 
 impl Default for LightClientConfig {
@@ -139,12 +161,13 @@ impl Default for LightClientConfig {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| DEFAULT_CMT_RPC_URL.to_string()),
             trusting_period_secs: DEFAULT_TRUSTING_PERIOD_SECS,
-            clock_drift_secs: 30,
+            clock_drift_secs: DEFAULT_CLOCK_DRIFT_SECS,
             chain_id: DEFAULT_CHAIN_ID.to_string(),
             bootstrap_sources: DEFAULT_BOOTSTRAP_SOURCES.iter().map(ToString::to_string).collect(),
             bootstrap_quorum: DEFAULT_BOOTSTRAP_QUORUM,
             checkpoint_path: None,
             auto_pin_path: None,
+            probe_timeout: PROBE_TIMEOUT,
         }
     }
 }
@@ -168,7 +191,102 @@ pub enum Advance {
     AnchorExpired { trusted_unix: i64 },
 }
 
+/// What kind of failure an advance cycle ended in. Display data: the loading
+/// screen picks its text from it, and nothing is decided on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustCause {
+    /// Chain requests have no route yet (Tor-always before Tor is up).
+    Route,
+    /// Too few bootstrap sources answered in time, or too few of them are
+    /// at the head.
+    Sources,
+    /// The sources that answered do not agree on one validator set.
+    Disagreement,
+    /// A check against this machine's clock failed.
+    Clock,
+    /// Local storage (the finality checkpoint) refused the pin.
+    Storage,
+    /// Anything else: the followed endpoint did not answer, or the trusted
+    /// set cannot be followed from.
+    Other,
+}
+
+impl TrustCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Sources => "sources",
+            Self::Disagreement => "disagreement",
+            Self::Clock => "clock",
+            Self::Storage => "storage",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Why an advance cycle failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvanceError {
+    pub message: String,
+    pub cause: TrustCause,
+    /// Whether following a different RPC endpoint could do better. False for
+    /// everything that does not depend on the followed endpoint: the cold
+    /// bootstrap (it asks every source itself, and so does the first pin it
+    /// stores), the local clock, a missing route. A pin that is refused
+    /// after following an endpoint is endpoint-specific, whatever the
+    /// reason given: another endpoint may be further along.
+    pub endpoint_specific: bool,
+}
+
+impl AdvanceError {
+    fn local(cause: TrustCause, message: impl Into<String>) -> Self {
+        Self { message: message.into(), cause, endpoint_specific: false }
+    }
+
+    fn endpoint(message: impl Into<String>) -> Self {
+        Self { message: message.into(), cause: TrustCause::Other, endpoint_specific: true }
+    }
+
+    fn prefixed(mut self, prefix: &str) -> Self {
+        self.message.insert_str(0, prefix);
+        self
+    }
+}
+
+impl std::fmt::Display for AdvanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AdvanceError {}
+
+/// A failed request to the followed endpoint, the common case on the
+/// following path.
+impl From<String> for AdvanceError {
+    fn from(message: String) -> Self {
+        Self::endpoint(message)
+    }
+}
+
 // ---- RPC fetch (reuses the crate's egress: socks/Tor route, fail-closed) ----
+
+/// An error with the causes under it. reqwest's own text stops at "error
+/// sending request", which reads the same for a refused connection, a DNS
+/// failure, a certificate problem and a timeout.
+fn with_sources(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(inner) = source {
+        let detail = inner.to_string();
+        if !detail.is_empty() && !text.contains(&detail) {
+            text.push_str(": ");
+            text.push_str(&detail);
+        }
+        source = inner.source();
+    }
+    text
+}
 
 /// `timeout` bounds the whole request (connect, TLS, body): the only knob the
 /// egress client has, and over a SOCKS route a connect timeout would only
@@ -185,10 +303,18 @@ async fn rpc_json_with_timeout(
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("light client: fetch {url}: {e}"))?;
-    resp.json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("light client: parse {url}: {e}"))
+        .map_err(|e| format!("light client: fetch {url}: {}", with_sources(&e)))?;
+    // A CometBFT node answers a height it cannot serve with an error status
+    // and a JSON body, so the body is read either way. When there is no JSON
+    // (a proxy's error page, a rate limit), the status is the useful part.
+    let status = resp.status();
+    resp.json::<serde_json::Value>().await.map_err(|e| {
+        if status.is_success() {
+            format!("light client: parse {url}: {}", with_sources(&e))
+        } else {
+            format!("light client: fetch {url}: HTTP {}", status.as_u16())
+        }
+    })
 }
 
 /// One validator of a CometBFT `/validators` answer. The `address` the
@@ -339,17 +465,24 @@ async fn handover(
     cfg: &LightClientConfig,
     trusted: &PinnedSet,
     signed_height: u64,
-) -> Result<Handover, String> {
+) -> Result<Handover, AdvanceError> {
     let block_height = signed_height
         .checked_add(1)
         .ok_or_else(|| "light client: height overflow".to_string())?;
     let commit = fetch_extended_commit(&cfg.rpc_url, block_height, RPC_TIMEOUT).await?;
     let (_, _, min_power_bps) = crate::finality_policy();
+    let now = crate::now_unix();
+    let rejected = |e: &NextSetError| {
+        format!(
+            "light client: validator set handover at {signed_height} REJECTED: {e} \
+             (leaving current pin untouched)"
+        )
+    };
     let attested = match verify_next_set_attestation(
         &commit,
         signed_height,
         trusted,
-        crate::now_unix(),
+        now,
         secs(cfg.trusting_period_secs),
         secs(cfg.clock_drift_secs),
         min_power_bps,
@@ -357,18 +490,21 @@ async fn handover(
         Ok(NextSetAttestation::Attested(attested)) => attested,
         Ok(NextSetAttestation::NotCarried { .. }) => return Ok(Handover::NotCarried),
         Err(NextSetError::InsufficientPower { .. }) => return Ok(Handover::NotEnoughTrust),
-        Err(e) => {
-            return Err(format!(
-                "light client: validator set handover at {signed_height} REJECTED: {e} \
-                 (leaving current pin untouched)"
-            ));
+        Err(e @ NextSetError::TimeAhead { signed_block_time }) => {
+            // More than 2/3 of the trusted power signed this time, so no
+            // endpoint made it up: this machine's clock is behind, and no
+            // other endpoint will say otherwise.
+            lc_status::set_clock_offset_secs(Some(now.saturating_sub(signed_block_time)));
+            return Err(AdvanceError::local(TrustCause::Clock, rejected(&e)));
         }
+        Err(e) => return Err(rejected(&e).into()),
     };
     let members = fetch_validators(&cfg.rpc_url, block_height).await?;
     check_next_set(&attested, &members)
         .map_err(|e| format!("light client: validator set at {block_height}: {e}"))?;
-    pinned_set_from(&members, &trusted.chain_id, attested.signed_block_time, block_height)
-        .map(Handover::Next)
+    let next =
+        pinned_set_from(&members, &trusted.chain_id, attested.signed_block_time, block_height)?;
+    Ok(Handover::Next(next))
 }
 
 /// Move `trusted` forward to the validator set the chain attested at `target`
@@ -385,7 +521,7 @@ async fn follow(
     cfg: &LightClientConfig,
     trusted: &mut PinnedSet,
     target: u64,
-) -> Result<(), String> {
+) -> Result<(), AdvanceError> {
     let start = trusted.pinned_at_height;
     // Signed heights still worth trying: `floor..=ceil`.
     let mut floor = start;
@@ -408,7 +544,8 @@ async fn follow(
                 return Err(format!(
                     "light client: the chain does not attest validator sets yet (height {goal}); \
                      the trusted set cannot be followed until it does"
-                ));
+                )
+                .into());
             }
             Handover::NotCarried => floor = goal.saturating_add(1),
         }
@@ -416,11 +553,12 @@ async fn follow(
             return Err(format!(
                 "light client: cannot bridge trust from {} to {target}",
                 trusted.pinned_at_height
-            ));
+            )
+            .into());
         }
         goal = floor + (ceil - floor) / 2;
     }
-    Err("light client: bisection exceeded step budget".to_string())
+    Err("light client: bisection exceeded step budget".to_string().into())
 }
 
 /// Run one advance cycle:
@@ -435,22 +573,33 @@ async fn follow(
 ///    record it for the next boot.
 ///
 /// Any error leaves the active pin untouched.
-pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, String> {
+pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, AdvanceError> {
     // Status is display data for the UI (serverInfo.xid_trust). A failure
     // leaves the phase where it got to; the node loop marks it "failed" with
     // the error and the next retry time.
     lc_status::mark_attempt();
+    let outcome = advance_cycle(cfg).await;
+    if let Err(error) = &outcome {
+        lc_status::set_cause(Some(error.cause.as_str()));
+    }
+    outcome
+}
+
+async fn advance_cycle(cfg: &LightClientConfig) -> Result<Advance, AdvanceError> {
     lc_status::set_phase("verifying");
+    // No route for chain requests (Tor-always before Tor is up): nothing can
+    // be asked, so nothing is. Probing anyway would record "0 sources
+    // reachable" for servers that were never contacted.
+    if let Err(error) = crate::chain_egress_ok() {
+        lc_status::clear_sources();
+        return Err(AdvanceError::local(TrustCause::Route, format!("light client: {error}")));
+    }
+    // The route is open now, so a missing route is no longer why this node
+    // waits. Other causes stay until this cycle has its own answer.
+    lc_status::clear_cause_if(TrustCause::Route.as_str());
     let now = crate::now_unix();
     let installed = crate::pinned_validators();
-    if let Some(pin) = &installed {
-        if pin.pinned_at_unix > now.saturating_add(secs(cfg.clock_drift_secs)) {
-            return Err(format!(
-                "light client: the trusted validator set is dated {}s ahead of this node's clock",
-                pin.pinned_at_unix.saturating_sub(now)
-            ));
-        }
-    }
+    refuse_pin_ahead_of_clock(cfg, installed.as_ref(), now)?;
     // Signatures from a set only bind while its validators are still bonded
     // and slashable. Past the trusting period their keys cost nothing to
     // misuse, so a pin that old anchors nothing. The age comes from the pin
@@ -471,7 +620,9 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
                     "light client: cannot establish a trust anchor ({why}) and network \
                      bootstrapping is disabled"
                 );
-                let Some(pin) = stale else { return Err(error) };
+                let Some(pin) = stale else {
+                    return Err(AdvanceError::local(TrustCause::Other, error));
+                };
                 // An Ok outcome, but not a working one: nothing will
                 // re-anchor trust, so say so where the UI looks.
                 lc_status::set_last_error(Some(error));
@@ -480,11 +631,12 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
             }
             let anchor = bootstrap_from_network(cfg)
                 .await
-                .map_err(|e| format!("light client: {why}; {e}"))?;
+                .map_err(|e| e.prefixed(&format!("light client: {why}; ")))?;
             // The agreed set is trust in its own right: put it in force before
             // following the chain from it, so a failure further on does not
             // throw the agreement away.
-            publish_pin(cfg, anchor.clone(), None)?;
+            publish_pin(cfg, anchor.clone(), None)
+                .map_err(|e| AdvanceError::local(TrustCause::Storage, e))?;
             (anchor, None, true)
         }
     };
@@ -509,15 +661,135 @@ pub async fn advance_trusted_set(cfg: &LightClientConfig) -> Result<Advance, Str
     let followed = follow(cfg, &mut trusted, target).await;
     let height = trusted.pinned_at_height;
     let validators = trusted.validators.len();
+    let proven_at_unix = trusted.pinned_at_unix;
     if height > from {
         // Also after a failure part of the way: every set in `trusted` was
         // proven, and the next cycle continues from it instead of repeating
         // the search.
-        publish_pin(cfg, trusted, lineage)?;
+        publish_followed(cfg, trusted, lineage, &followed)?;
     }
     followed?;
+    if !bootstrapped {
+        // A bootstrap measured the clock against several sources a moment
+        // ago; one endpoint's word does not replace that.
+        record_followed_clock_offset(cfg, target, proven_at_unix).await;
+    }
     mark_anchored();
     Ok(Advance::Advanced { height, validators })
+}
+
+/// A pin dated ahead of this machine's clock cannot be followed. Its date is
+/// a block time its validators signed, and it was not ahead of the clock
+/// when it was accepted: the clock has gone back since.
+fn refuse_pin_ahead_of_clock(
+    cfg: &LightClientConfig,
+    installed: Option<&PinnedSet>,
+    now: i64,
+) -> Result<(), AdvanceError> {
+    let Some(pin) = installed else {
+        return Ok(());
+    };
+    if pin.pinned_at_unix <= now.saturating_add(secs(cfg.clock_drift_secs)) {
+        return Ok(());
+    }
+    lc_status::set_clock_offset_secs(Some(now.saturating_sub(pin.pinned_at_unix)));
+    Err(AdvanceError::local(
+        TrustCause::Clock,
+        format!(
+            "light client: the trusted validator set is dated {}s ahead of this node's clock",
+            pin.pinned_at_unix.saturating_sub(now)
+        ),
+    ))
+}
+
+/// Put in force the set that following `cfg.rpc_url` proved. `followed` is
+/// how that following ended: its error wins over a refusal here.
+fn publish_followed(
+    cfg: &LightClientConfig,
+    trusted: PinnedSet,
+    lineage: Option<String>,
+    followed: &Result<(), AdvanceError>,
+) -> Result<(), AdvanceError> {
+    let height = trusted.pinned_at_height;
+    let verified = crate::xid_max_height();
+    if height < verified {
+        // Proven, but older than a name proof this node already verified.
+        // The checkpoint refuses such a pin, and rightly: this endpoint is
+        // behind. Another one may not be.
+        followed.clone()?;
+        return Err(AdvanceError::endpoint(format!(
+            "light client: {} is behind the last verified height {verified} (reached {height})",
+            cfg.rpc_url
+        )));
+    }
+    // A name proof can still land between that check and the publish, so a
+    // refusal here does not stop the rotation either.
+    publish_pin(cfg, trusted, lineage).map_err(|message| AdvanceError {
+        message,
+        cause: TrustCause::Storage,
+        endpoint_specific: true,
+    })
+}
+
+/// Note how this machine's clock compares with the block time the trusted
+/// validators signed for `target`, the height the followed endpoint reported
+/// as (nearly) the head.
+///
+/// The signature proves the time of that block, not that the block is
+/// recent: an endpoint that lags, or replays an old head, makes a correct
+/// clock look fast. So a large offset is recorded only when the other
+/// sources report a head no further along, by the same count a bootstrap
+/// needs to agree. When as many report a head further along, the endpoint
+/// lags and the earlier measurement is dropped. Otherwise (too few answer,
+/// or they are spread out) the earlier measurement stays: that contradicts
+/// nothing.
+async fn record_followed_clock_offset(cfg: &LightClientConfig, target: u64, signed_block_time: i64) {
+    let offset = crate::now_unix().saturating_sub(signed_block_time);
+    if offset <= CLOCK_OFFSET_UNCONFIRMED_SECS {
+        lc_status::set_clock_offset_secs(Some(offset));
+        return;
+    }
+    let (heads, _) = probe_heads(cfg).await;
+    let needed = cfg.bootstrap_quorum.max(heads.len() / 2 + 1);
+    let past = target.saturating_add(CLOCK_CONFIRM_HEAD_SLACK);
+    let further_along = heads.iter().filter(|(_, head)| *head > past).count();
+    if heads_near(&heads, target, CLOCK_CONFIRM_HEAD_SLACK) >= needed {
+        lc_status::set_clock_offset_secs(Some(offset));
+    } else if further_along >= needed {
+        lc_status::set_clock_offset_secs(None);
+    }
+}
+
+/// How many of the probed sources report a head within `slack` blocks of
+/// `height`: the ones for which `height` is (nearly) the newest block. A
+/// source that has not reached `height` says nothing about it, and one far
+/// past it says it is old.
+fn heads_near(heads: &[(String, u64)], height: u64, slack: u64) -> usize {
+    let near = height.saturating_sub(slack)..=height.saturating_add(slack);
+    heads.iter().filter(|(_, head)| near.contains(head)).count()
+}
+
+/// Ask every bootstrap source for its head, all at once (results come back
+/// in source order), so a hanging source costs one probe timeout for the
+/// step, not one per source in turn. Returns the sources that answered with
+/// their heads, and the errors of the ones that did not.
+async fn probe_heads(cfg: &LightClientConfig) -> (Vec<(String, u64)>, Vec<String>) {
+    let probes = join_all(cfg.bootstrap_sources.iter().map(|source| async move {
+        (
+            source.clone(),
+            fetch_latest_height_with_timeout(source, cfg.probe_timeout).await,
+        )
+    }))
+    .await;
+    let mut reachable: Vec<(String, u64)> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for (source, probe) in probes {
+        match probe {
+            Ok(height) => reachable.push((source, height)),
+            Err(e) => failures.push(e),
+        }
+    }
+    (reachable, failures)
 }
 
 /// A cycle ended with a verified pin in force.
@@ -599,34 +871,21 @@ fn persist_auto_pin(cfg: &LightClientConfig, pin_json: Option<Vec<u8>>) {
 /// steer it, and a source that cannot serve that height counts against
 /// agreement. Disagreement, staleness, or ambiguity fails closed and is
 /// retried later.
-async fn bootstrap_from_network(cfg: &LightClientConfig) -> Result<PinnedSet, String> {
-    // 1. Which sources answer, and how far along is each? All probes run at
-    // once (results come back in source order), so a hanging source costs
-    // one probe timeout for the step, not one per source in turn.
+async fn bootstrap_from_network(cfg: &LightClientConfig) -> Result<PinnedSet, AdvanceError> {
+    // 1. Which sources answer, and how far along is each?
     lc_status::set_phase("probing");
-    let probes = join_all(cfg.bootstrap_sources.iter().map(|source| async move {
-        (
-            source.clone(),
-            fetch_latest_height_with_timeout(source, PROBE_TIMEOUT).await,
-        )
-    }))
-    .await;
-    let mut reachable: Vec<(String, u64)> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
-    for (source, probe) in probes {
-        match probe {
-            Ok(height) => reachable.push((source, height)),
-            Err(e) => failures.push(e),
-        }
-    }
+    let (reachable, failures) = probe_heads(cfg).await;
     lc_status::set_sources(reachable.len() as u32, cfg.bootstrap_sources.len() as u32);
     if reachable.len() < cfg.bootstrap_quorum {
-        return Err(format!(
-            "network bootstrap: only {}/{} sources reachable (need {}): {}",
-            reachable.len(),
-            cfg.bootstrap_sources.len(),
-            cfg.bootstrap_quorum,
-            failures.join("; ")
+        return Err(AdvanceError::local(
+            TrustCause::Sources,
+            format!(
+                "network bootstrap: only {}/{} sources reachable (need {}): {}",
+                reachable.len(),
+                cfg.bootstrap_sources.len(),
+                cfg.bootstrap_quorum,
+                failures.join("; ")
+            ),
         ));
     }
     lc_status::set_phase("bootstrapping");
@@ -651,7 +910,10 @@ async fn bootstrap_from_network(cfg: &LightClientConfig) -> Result<PinnedSet, St
         .unwrap_or(0)
         .saturating_sub(3);
     if common == 0 {
-        return Err("network bootstrap: no common height".to_string());
+        return Err(AdvanceError::local(
+            TrustCause::Disagreement,
+            "network bootstrap: no common height",
+        ));
     }
 
     // 4. Group the sources by the validator set they serve for that height.
@@ -659,56 +921,140 @@ async fn bootstrap_from_network(cfg: &LightClientConfig) -> Result<PinnedSet, St
     let answers = join_all(reachable.iter().map(|(source, _)| async move {
         (
             source.clone(),
-            fetch_validators_with_timeout(source, common, PROBE_TIMEOUT).await,
+            fetch_validators_with_timeout(source, common, cfg.probe_timeout).await,
         )
     }))
     .await;
-    let mut claims: Vec<SetClaim> = Vec::new();
-    for (source, answer) in answers {
-        let Ok(members) = answer else { continue };
-        // A set CometBFT could not hold is no claim at all.
-        let Some(hash) = validator_set_hash(&members) else { continue };
-        claims.push(SetClaim { source, hash, members });
-    }
-    let agreed = agree_on_set(&claims, needed)?;
+    let (claims, unanswered) = collect_claims(answers);
+    let agreed = agree_on_set(&claims, needed).map_err(|e| {
+        if unanswered.is_empty() {
+            AdvanceError::local(TrustCause::Disagreement, e)
+        } else {
+            AdvanceError::local(TrustCause::Sources, format!("{e}: {}", unanswered.join("; ")))
+        }
+    })?;
 
     // 5. The agreed set must be one that signs for THIS chain: more than 2/3
     // of it signed the vote extensions of that height, which bind the chain
     // id. Their signed block time is where the trust window starts.
-    let now = crate::now_unix();
-    let candidate = pinned_set_from(&agreed.members, &cfg.chain_id, now, common)?;
-    let commit = fetch_extended_commit(&agreed.source, common + 1, PROBE_TIMEOUT).await?;
-    let (_, _, min_power_bps) = crate::finality_policy();
-    let signed_block_time = match verify_next_set_attestation(
-        &commit,
-        common,
-        &candidate,
-        now,
-        secs(cfg.trusting_period_secs),
-        secs(cfg.clock_drift_secs),
-        min_power_bps,
-    ) {
-        Ok(NextSetAttestation::Attested(attested)) => attested.signed_block_time,
-        Ok(NextSetAttestation::NotCarried { signed_block_time }) => signed_block_time,
-        Err(e) => {
-            return Err(format!(
-                "network bootstrap: the agreed validator set did not sign height {common} of \
-                 chain {}: {e}",
-                cfg.chain_id
-            ));
-        }
-    };
+    let members = &agreed[0].members;
+    let candidate = pinned_set_from(members, &cfg.chain_id, crate::now_unix(), common)
+        .map_err(|e| AdvanceError::local(TrustCause::Disagreement, e))?;
+    let (signed_block_time, now) = signed_time_of_agreed_set(cfg, &agreed, &candidate, common).await?;
 
     // 6. Freshness: every quorum source would have to collude to replay an old
-    // snapshot; reject one anyway.
+    // snapshot; reject one anyway. `needed` sources have reached this height,
+    // which does not make it the head: one source that stalled long ago can
+    // hold it back. Only when as many sources report a head no further along
+    // does an old block time say something about this node's clock.
     let age = now.saturating_sub(signed_block_time);
+    let at_the_head =
+        heads_near(&reachable, common, 3 + CLOCK_CONFIRM_HEAD_SLACK) >= needed;
+    lc_status::set_clock_offset_secs(at_the_head.then_some(age));
     if age.saturating_abs() > BOOTSTRAP_MAX_HEADER_AGE_SECS {
-        return Err(format!(
-            "network bootstrap: the agreed validator set at height {common} signed {age}s ago; \
-             refusing a stale snapshot"
+        let (cause, or_else) = match at_the_head {
+            true => (TrustCause::Clock, "or this node's clock is ahead"),
+            false => (TrustCause::Sources, "a source that is far behind held the height back"),
+        };
+        return Err(AdvanceError::local(
+            cause,
+            format!(
+                "network bootstrap: the agreed validator set at height {common} signed {age}s \
+                 ago; refusing a stale snapshot ({or_else})"
+            ),
         ));
     }
-    pinned_set_from(&agreed.members, &cfg.chain_id, signed_block_time, common)
+    // Both clock checks of a bootstrap have passed: a clock failure from an
+    // earlier attempt no longer describes this machine.
+    lc_status::clear_cause_if(TrustCause::Clock.as_str());
+    pinned_set_from(members, &cfg.chain_id, signed_block_time, common)
+        .map_err(|e| AdvanceError::local(TrustCause::Disagreement, e))
+}
+
+/// Sort the sources' answers for the comparison height into the validator
+/// sets they put forward, and the reasons the others put forward none.
+/// Without those reasons a timeout reads as "the sources disagree".
+fn collect_claims(
+    answers: Vec<(String, Result<Vec<SetMember>, String>)>,
+) -> (Vec<SetClaim>, Vec<String>) {
+    let mut claims: Vec<SetClaim> = Vec::new();
+    let mut unanswered: Vec<String> = Vec::new();
+    for (source, answer) in answers {
+        let members = match answer {
+            Ok(members) => members,
+            Err(e) => {
+                unanswered.push(format!("{source}: {e}"));
+                continue;
+            }
+        };
+        // A set CometBFT could not hold is no claim at all.
+        match validator_set_hash(&members) {
+            Some(hash) => claims.push(SetClaim { source, hash, members }),
+            None => unanswered.push(format!("{source} served a validator set that cannot exist")),
+        }
+    }
+    (claims, unanswered)
+}
+
+/// The block time the agreed set signed for `common`, and the clock reading
+/// it was checked against.
+///
+/// Any source of the agreeing group can supply the block: its signatures are
+/// checked against the agreed set, so the source adds no trust, and one that
+/// cannot serve it must not undo the agreement.
+async fn signed_time_of_agreed_set(
+    cfg: &LightClientConfig,
+    agreed: &[&SetClaim],
+    candidate: &PinnedSet,
+    common: u64,
+) -> Result<(i64, i64), AdvanceError> {
+    let (_, _, min_power_bps) = crate::finality_policy();
+    let unsigned = |e: &NextSetError| {
+        format!(
+            "network bootstrap: the agreed validator set did not sign height {common} of \
+             chain {}: {e}",
+            cfg.chain_id
+        )
+    };
+    let mut refusals: Vec<String> = Vec::new();
+    let mut fetch_failed = false;
+    for claim in agreed {
+        let commit = match fetch_extended_commit(&claim.source, common + 1, cfg.probe_timeout).await
+        {
+            Ok(commit) => commit,
+            Err(e) => {
+                fetch_failed = true;
+                refusals.push(e);
+                continue;
+            }
+        };
+        let now = crate::now_unix();
+        match verify_next_set_attestation(
+            &commit,
+            common,
+            candidate,
+            now,
+            secs(cfg.trusting_period_secs),
+            secs(cfg.clock_drift_secs),
+            min_power_bps,
+        ) {
+            Ok(NextSetAttestation::Attested(attested)) => {
+                return Ok((attested.signed_block_time, now));
+            }
+            Ok(NextSetAttestation::NotCarried { signed_block_time }) => {
+                return Ok((signed_block_time, now));
+            }
+            Err(e @ NextSetError::TimeAhead { signed_block_time }) => {
+                // The agreed set signed this time with more than 2/3 of its
+                // power: the clock here is behind, whatever source is asked.
+                lc_status::set_clock_offset_secs(Some(now.saturating_sub(signed_block_time)));
+                return Err(AdvanceError::local(TrustCause::Clock, unsigned(&e)));
+            }
+            Err(e) => refusals.push(unsigned(&e)),
+        }
+    }
+    let cause = if fetch_failed { TrustCause::Sources } else { TrustCause::Disagreement };
+    Err(AdvanceError::local(cause, refusals.join("; ")))
 }
 
 /// The validator set one bootstrap source serves for the comparison height.
@@ -719,8 +1065,8 @@ struct SetClaim {
 }
 
 /// Pick the validator set a quorum of sources agrees on, failing closed on
-/// ambiguity.
-fn agree_on_set(claims: &[SetClaim], quorum: usize) -> Result<&SetClaim, String> {
+/// ambiguity. Returns the claims of the agreeing group, in source order.
+fn agree_on_set(claims: &[SetClaim], quorum: usize) -> Result<Vec<&SetClaim>, String> {
     let quorum = quorum.max(1);
     let mut groups: Vec<([u8; 32], Vec<usize>)> = Vec::new();
     for (index, claim) in claims.iter().enumerate() {
@@ -752,7 +1098,7 @@ fn agree_on_set(claims: &[SetClaim], quorum: usize) -> Result<&SetClaim, String>
             ));
         }
     }
-    Ok(&claims[winners[0]])
+    Ok(winners.iter().map(|&index| &claims[index]).collect())
 }
 
 #[cfg(test)]
@@ -879,8 +1225,9 @@ mod tests {
         let (real, forged) = ([keyed(1, 10)], [keyed(9, 10)]);
         let claims = [claim("a", &real), claim("b", &forged), claim("c", &real)];
         let agreed = agree_on_set(&claims, 2).unwrap();
-        assert_eq!(agreed.source, "a");
-        assert_eq!(agreed.hash, set_hash(&real));
+        let sources: Vec<&str> = agreed.iter().map(|claim| claim.source.as_str()).collect();
+        assert_eq!(sources, ["a", "c"], "the whole agreeing group, in source order");
+        assert_eq!(agreed[0].hash, set_hash(&real));
     }
 
     #[test]
@@ -1240,7 +1587,7 @@ mod tests {
         let _globals = lc_test_globals(None).await;
         let dir = tempfile::tempdir().unwrap();
         let cfg = test_cfg(dir.path(), "http://127.0.0.1:1", &[]);
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("network bootstrapping is disabled"), "{err}");
         assert!(crate::pinned_validators().is_none());
     }
@@ -1275,7 +1622,7 @@ mod tests {
         let cfg = test_cfg(dir.path(), &rpc.url, &[]);
 
         let outcome = advance_trusted_set(&cfg).await;
-        let err = outcome.expect_err("a handover no pinned validator signed was followed");
+        let err = outcome.expect_err("a handover no pinned validator signed was followed").message;
         assert!(err.contains("cannot bridge trust from 100"), "{err}");
         assert_pin_untouched(&cfg, &pin);
     }
@@ -1361,7 +1708,7 @@ mod tests {
             let rpc = chain.serve();
             let cfg = test_cfg(dir.path(), &rpc.url, &[]);
             let outcome = advance_trusted_set(&cfg).await;
-            let err = outcome.expect_err("the set was handed over by too few validators");
+            let err = outcome.expect_err("the set was handed over by too few validators").message;
             assert!(err.contains("cannot bridge trust from 100"), "{} of 3 signed: {err}", signers.len());
             assert_pin_untouched(&cfg, &pin);
         }
@@ -1384,7 +1731,7 @@ mod tests {
         });
         let cfg = test_cfg(dir.path(), &rpc.url, &[]);
 
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("does not hash to the value the validators signed"), "{err}");
         assert_pin_untouched(&cfg, &pin);
     }
@@ -1431,7 +1778,7 @@ mod tests {
         let rpc = chain.serve();
         let cfg = test_cfg(dir.path(), &rpc.url, &[]);
 
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("does not attest validator sets yet"), "{err}");
         assert_pin_untouched(&cfg, &pin);
     }
@@ -1478,7 +1825,7 @@ mod tests {
         let rpc = chain.serve();
         let cfg = test_cfg(dir.path(), &rpc.url, &[]);
 
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("cannot bridge trust"), "{err}");
         assert_pin_untouched(&cfg, &pin);
     }
@@ -1503,7 +1850,7 @@ mod tests {
         let rpc = chain.serve();
         let cfg = test_cfg(dir.path(), &rpc.url, &[]);
 
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("cannot bridge trust"), "{err}");
         let active = crate::pinned_validators().expect("pin");
         assert!(pin_is(&active, &middle), "the pin is at height {}", active.pinned_at_height);
@@ -1522,7 +1869,7 @@ mod tests {
         let rpc = chain.serve();
         let cfg = test_cfg(dir.path(), &rpc.url, &[]);
 
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("ahead of this node's clock"), "{err}");
         assert_pin_untouched(&cfg, &pin);
     }
@@ -1565,7 +1912,7 @@ mod tests {
         let sources = [honest.serve(), honest.serve()];
         let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
 
-        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        let err = advance_trusted_set(&cfg).await.unwrap_err().message;
         assert!(err.contains("does not attest validator sets yet"), "{err}");
         let active = crate::pinned_validators().expect("the agreed set");
         assert_eq!(active.pinned_at_height, 997);
@@ -1585,7 +1932,7 @@ mod tests {
         let sources = [other.serve(), other.serve()];
         let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
 
-        let err = bootstrap_from_network(&cfg).await.unwrap_err();
+        let err = bootstrap_from_network(&cfg).await.unwrap_err().message;
         assert!(err.contains("did not sign height 997 of chain epix_1916-1"), "{err}");
     }
 
@@ -1600,7 +1947,7 @@ mod tests {
         let sources = [old.serve(), old.serve()];
         let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
 
-        let err = bootstrap_from_network(&cfg).await.unwrap_err();
+        let err = bootstrap_from_network(&cfg).await.unwrap_err().message;
         assert!(err.contains("refusing a stale snapshot"), "{err}");
     }
 
@@ -1764,5 +2111,444 @@ mod tests {
         cfg.bootstrap_quorum = 3;
         let anchor = bootstrap_from_network(&cfg).await;
         assert!(anchor.is_err(), "a quorum of 3 adopted the colluders' set");
+    }
+
+    // ---- what a failed cycle reports (issue #898: a first start that sat on
+    // "Checking the Epix name registry" with no way to see why) ----
+
+    /// The failure a status reader sees after one cycle.
+    fn reported() -> (Option<String>, Option<i64>) {
+        let status = lc_status::get();
+        (status.cause, status.clock_offset_secs)
+    }
+
+    /// A clock a minute behind the chain used to fail the cold bootstrap
+    /// forever (30 s of drift), while a node that already had a pin kept
+    /// resolving with the same clock. It now establishes trust.
+    #[tokio::test]
+    async fn a_clock_one_minute_behind_still_bootstraps() {
+        let _globals = lc_test_globals(None).await;
+        let now = crate::now_unix();
+        let dir = tempfile::tempdir().unwrap();
+        // The chain's head is a minute ahead of this clock.
+        let honest = FakeChain::new(1000, now + 60, vec![(1, honest_set().to_vec())]);
+        let sources = [honest.serve(), honest.serve(), honest.serve()];
+        let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1], &sources[2]]);
+
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 999, validators: 4 }));
+        assert!(crate::trust_usable(), "the pin is usable with that clock");
+        let (cause, offset) = reported();
+        assert_eq!(cause, None);
+        let offset = offset.expect("the bootstrap measured the clock");
+        assert!((-60..=-50).contains(&offset), "about a minute behind, got {offset}");
+    }
+
+    /// A clock several minutes behind cannot bootstrap: the failure is named
+    /// as a clock problem, with the measured offset, and is not something
+    /// another endpoint could fix.
+    #[tokio::test]
+    async fn a_clock_far_behind_is_reported_as_the_clock() {
+        let _globals = lc_test_globals(None).await;
+        let now = crate::now_unix();
+        lc_status::set_clock_offset_secs(None);
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now + 180, vec![(1, honest_set().to_vec())]);
+        let sources = [honest.serve(), honest.serve()];
+        let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert!(err.message.contains("ahead of this node's clock"), "{err}");
+        assert_eq!(err.cause, TrustCause::Clock);
+        assert!(!err.endpoint_specific, "no other endpoint has a different clock");
+        assert!(crate::pinned_validators().is_none(), "nothing was adopted");
+        let (cause, offset) = reported();
+        assert_eq!(cause.as_deref(), Some("clock"));
+        let offset = offset.expect("the signed time was compared with the clock");
+        assert!((-180..=-170).contains(&offset), "about three minutes behind, got {offset}");
+    }
+
+    /// A clock hours ahead looks like sources replaying an old snapshot. The
+    /// refusal stays, and it is reported as a possible clock problem.
+    #[tokio::test]
+    async fn a_clock_hours_ahead_is_reported_as_the_clock() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        lc_status::set_clock_offset_secs(None);
+        let dir = tempfile::tempdir().unwrap();
+        let old = FakeChain::new(1000, now - 2 * 3600, vec![(1, honest_set().to_vec())]);
+        let sources = [old.serve(), old.serve()];
+        let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert!(err.message.contains("refusing a stale snapshot"), "{err}");
+        assert_eq!(err.cause, TrustCause::Clock);
+        assert!(crate::pinned_validators().is_none());
+        let (cause, offset) = reported();
+        assert_eq!(cause.as_deref(), Some("clock"));
+        assert!(offset.is_some_and(|offset| offset >= 2 * 3600), "{offset:?}");
+    }
+
+    /// The block that proves the agreed set signs for this chain can come
+    /// from any source of the agreeing group. One that cannot serve it used
+    /// to end the bootstrap, however many others could.
+    #[tokio::test]
+    async fn the_signed_block_can_come_from_any_agreeing_source() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let chain = honest.clone();
+        // First in source order: answers everything but `/block`.
+        let blockless =
+            RpcMock::spawn(move |path| (!path.starts_with("/block?")).then(|| chain.answer(path))?);
+        let full = honest.serve();
+        let cfg = test_cfg(dir.path(), &full.url, &[&blockless, &full]);
+
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 999, validators: 4 }));
+        assert!(pin_is(&crate::pinned_validators().expect("the first pin"), &honest_set()));
+    }
+
+    /// A source that answers the probe but not the validator set counts
+    /// against agreement, and the error says it did not answer instead of
+    /// calling it a disagreement.
+    #[tokio::test]
+    async fn a_source_that_stops_answering_is_named_in_the_error() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let chain = honest.clone();
+        let probe_only =
+            RpcMock::spawn(move |path| (path == "/status").then(|| chain.answer(path))?);
+        let full = honest.serve();
+        let cfg = test_cfg(dir.path(), &full.url, &[&probe_only, &full]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert_eq!(err.cause, TrustCause::Sources, "{err}");
+        assert!(!err.endpoint_specific);
+        assert!(err.message.contains("strongest agreement is 1/1 sources"), "{err}");
+        assert!(err.message.contains(&probe_only.url), "the silent source is named: {err}");
+        assert_eq!(reported().0.as_deref(), Some("sources"));
+    }
+
+    /// Sources that answer, with different validator sets, are a
+    /// disagreement.
+    #[tokio::test]
+    async fn sources_that_disagree_are_reported_as_a_disagreement() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let other = FakeChain::new(1000, now - 5, vec![(1, attacker_set().to_vec())]);
+        let sources = [honest.serve(), other.serve()];
+        let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert_eq!(err.cause, TrustCause::Disagreement, "{err}");
+        assert!(!err.endpoint_specific);
+    }
+
+    /// With no route for chain requests (Tor-always before Tor is up) no
+    /// source is asked, so none is recorded as unreachable.
+    #[tokio::test]
+    async fn no_route_is_not_reported_as_unreachable_sources() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        lc_status::set_sources(3, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let source = RpcMock::spawn(move |path| {
+            seen.lock().unwrap().push(path.to_string());
+            honest.answer(path)
+        });
+        let cfg = test_cfg(dir.path(), &source.url, &[&source, &source]);
+
+        crate::set_chain_route(None, true);
+        let outcome = advance_trusted_set(&cfg).await;
+        crate::set_chain_route(None, false);
+
+        let err = outcome.unwrap_err();
+        assert_eq!(err.cause, TrustCause::Route, "{err}");
+        assert!(!err.endpoint_specific);
+        assert!(asked.lock().unwrap().is_empty(), "nothing may be sent without a route");
+        let status = lc_status::get();
+        assert_eq!(status.cause.as_deref(), Some("route"));
+        assert_eq!(status.sources_reachable, None, "no server was asked");
+    }
+
+    /// A slow route (Tor through a bridge) needs more than the first probe
+    /// timeout. The timeout is the caller's to raise, and a bootstrap that
+    /// ran out of time says the sources did not answer.
+    #[tokio::test]
+    async fn a_slow_route_bootstraps_once_the_timeout_allows_it() {
+        let now = crate::now_unix();
+        let _globals = lc_test_globals(None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let slow = || {
+            let chain = honest.clone();
+            RpcMock::spawn(move |path| {
+                std::thread::sleep(Duration::from_millis(400));
+                chain.answer(path)
+            })
+        };
+        let sources = [slow(), slow()];
+        let mut cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
+
+        cfg.probe_timeout = Duration::from_millis(100);
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert_eq!(err.cause, TrustCause::Sources, "{err}");
+        assert!(err.message.contains("only 0/2 sources reachable"), "{err}");
+        assert!(crate::pinned_validators().is_none());
+
+        // The mocks serve one request at a time: let the timed-out ones drain.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        cfg.probe_timeout = Duration::from_secs(10);
+        let anchor = bootstrap_from_network(&cfg).await.expect("the slow sources agree");
+        assert!(pin_is(&anchor, &honest_set()));
+    }
+
+    /// An endpoint error on the following path is worth another endpoint,
+    /// and so is a pin refused after following one. Nothing else is.
+    #[tokio::test]
+    async fn only_a_failure_of_the_followed_endpoint_is_endpoint_specific() {
+        let pinned = pinned_validators_set();
+        let dir = tempfile::tempdir().unwrap();
+        let (_globals, pin) = pinned_node(&pinned, dir.path()).await;
+        let dead = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        let cfg = test_cfg(dir.path(), &url, &[]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert!(err.endpoint_specific, "{err}");
+        assert_eq!(err.cause, TrustCause::Other);
+        assert_pin_untouched(&cfg, &pin);
+    }
+
+    /// Following one endpoint, a block time well behind the clock is either
+    /// a fast clock or an endpoint that lags. The offset is recorded only
+    /// when the other sources put the head at the same place.
+    #[tokio::test]
+    async fn a_followed_clock_offset_needs_the_other_sources_to_confirm_the_head() {
+        let pinned = pinned_validators_set();
+        let dir = tempfile::tempdir().unwrap();
+        let (_globals, _pin) = pinned_node(&pinned, dir.path()).await;
+        let now = crate::now_unix();
+        lc_status::set_clock_offset_secs(None);
+        // The followed endpoint: head 202, signed five minutes ago.
+        let chain = FakeChain::new(202, now - 300, vec![(1, pinned.to_vec())]);
+        let rpc = chain.serve();
+
+        // The other sources are far past that height: the endpoint lags, and
+        // the clock is not blamed.
+        let ahead = FakeChain::new(5_000, now - 5, vec![(1, pinned.to_vec())]);
+        let others = [ahead.serve(), ahead.serve()];
+        let cfg = test_cfg(dir.path(), &rpc.url, &[&others[0], &others[1]]);
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 201, validators: 3 }));
+        assert_eq!(reported().1, None, "a lagging endpoint must not look like a fast clock");
+
+        // The other sources agree that this is the head: the clock is ahead.
+        let mut longer = chain.clone();
+        longer.head = 212;
+        longer.head_time = chain.head_time + 10;
+        let rpc = longer.serve();
+        let agreeing = [longer.serve(), longer.serve()];
+        let cfg = test_cfg(dir.path(), &rpc.url, &[&agreeing[0], &agreeing[1]]);
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 211, validators: 3 }));
+        let offset = reported().1.expect("the sources confirmed the head");
+        assert!((290..=310).contains(&offset), "about five minutes fast, got {offset}");
+
+        // Sources that do not answer confirm nothing and contradict nothing:
+        // the measurement they could not check stays.
+        let mut longest = longer.clone();
+        longest.head = 222;
+        longest.head_time = longer.head_time + 10;
+        let rpc = longest.serve();
+        let silent = [RpcMock::spawn(|_| None), RpcMock::spawn(|_| None)];
+        let cfg = test_cfg(dir.path(), &rpc.url, &[&silent[0], &silent[1]]);
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 221, validators: 3 }));
+        assert_eq!(reported().1, Some(offset), "no answer must not erase a confirmed offset");
+
+        // The followed endpoint is one of the sources and lags, one source
+        // is current and one is far behind. Neither the endpoint's own word
+        // nor a source that never reached the height confirms it.
+        lc_status::set_clock_offset_secs(None);
+        let mut lagging = longest.clone();
+        lagging.head = 232;
+        lagging.head_time = longest.head_time + 10;
+        let rpc = lagging.serve();
+        let far_behind = FakeChain::new(50, now - 5, vec![(1, pinned.to_vec())]);
+        let others = [ahead.serve(), far_behind.serve()];
+        let cfg = test_cfg(dir.path(), &rpc.url, &[&rpc, &others[0], &others[1]]);
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 231, validators: 3 }));
+        assert_eq!(reported().1, None, "one lagging endpoint and one stale source prove nothing");
+    }
+
+    /// One source that stalled long ago can hold the comparison height back
+    /// when only two answer. The old block time it leads to says nothing
+    /// about this node's clock, so the clock is not blamed and no offset is
+    /// kept. The refusal itself stays.
+    #[tokio::test]
+    async fn a_source_far_behind_does_not_make_the_clock_look_fast() {
+        let _globals = lc_test_globals(None).await;
+        let now = crate::now_unix();
+        lc_status::set_clock_offset_secs(None);
+        let dir = tempfile::tempdir().unwrap();
+        let set = honest_set().to_vec();
+        // Current: head 50_000, signed five seconds ago.
+        let current = FakeChain::new(50_000, now - 5, vec![(1, set.clone())]);
+        // Stalled at height 10_000, which the current source dates the same.
+        let stalled = FakeChain::new(10_000, current.time_at(10_000), vec![(1, set)]);
+        let sources = [current.serve(), stalled.serve()];
+        let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1]]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert!(err.message.contains("refusing a stale snapshot"), "{err}");
+        assert_eq!(err.cause, TrustCause::Sources, "{err}");
+        assert!(crate::pinned_validators().is_none());
+        let (cause, offset) = reported();
+        assert_eq!(cause.as_deref(), Some("sources"));
+        assert_eq!(offset, None, "a lagging source is no clock measurement");
+
+        // A third source even further behind has not reached the height, so
+        // it does not confirm it as the newest block either.
+        let further_behind = FakeChain::new(9_000, current.time_at(9_000), vec![(1, honest_set().to_vec())]);
+        let third = further_behind.serve();
+        let cfg = test_cfg(dir.path(), &sources[0].url, &[&sources[0], &sources[1], &third]);
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert!(err.message.contains("refusing a stale snapshot"), "{err}");
+        assert_eq!(err.cause, TrustCause::Sources, "{err}");
+        assert_eq!(reported().1, None);
+    }
+
+    /// A clock failure is forgotten as soon as a bootstrap passes its clock
+    /// checks, not only when the whole cycle ends: the user who has just
+    /// corrected the clock must not be told about it again.
+    #[tokio::test]
+    async fn a_corrected_clock_is_no_longer_reported_while_the_cycle_finishes() {
+        let _globals = lc_test_globals(None).await;
+        let now = crate::now_unix();
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let sources = [honest.serve(), honest.serve()];
+        // The endpoint followed after the bootstrap notes what a status
+        // reader sees at that moment.
+        let during = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = during.clone();
+        let chain = honest.clone();
+        let rpc = RpcMock::spawn(move |path| {
+            let status = lc_status::get();
+            seen.lock().unwrap().push(lc_status::clock_verdict(&status, false));
+            chain.answer(path)
+        });
+        let cfg = test_cfg(dir.path(), &rpc.url, &[&sources[0], &sources[1]]);
+        // The last attempt failed on a slow clock.
+        lc_status::set_cause(Some("clock"));
+        lc_status::set_clock_offset_secs(Some(-180));
+
+        advance_trusted_set(&cfg).await.expect("the clock is right now");
+        let during = during.lock().unwrap();
+        assert!(!during.is_empty(), "the endpoint was followed");
+        assert!(during.iter().all(Option::is_none), "the clock is still blamed: {during:?}");
+    }
+
+    /// A followed endpoint that is behind a name proof this node already
+    /// verified cannot move the pin: the checkpoint refuses it. That is the
+    /// endpoint's failure, so the rotation goes on to the next one, and it is
+    /// not reported as a disk problem.
+    #[tokio::test]
+    async fn an_endpoint_behind_the_last_verified_proof_is_endpoint_specific() {
+        let pinned = pinned_validators_set();
+        let dir = tempfile::tempdir().unwrap();
+        let (_globals, pin) = pinned_node(&pinned, dir.path()).await;
+        let now = crate::now_unix();
+        // A name proof was verified at height 300.
+        crate::checkpoint::record_for_test(
+            300,
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap();
+        // The followed endpoint stopped at 202.
+        let behind = FakeChain::new(202, now - 5, vec![(1, pinned.to_vec())]);
+        let rpc = behind.serve();
+        let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        assert!(err.endpoint_specific, "another endpoint may be further along: {err}");
+        assert_ne!(err.cause, TrustCause::Storage, "{err}");
+        assert!(err.message.contains("behind the last verified height 300"), "{err}");
+        assert_pin_untouched(&cfg, &pin);
+
+        // An endpoint at the real head moves the pin.
+        let current = FakeChain::new(402, now - 5, vec![(1, pinned.to_vec())]);
+        let rpc = current.serve();
+        let cfg = test_cfg(dir.path(), &rpc.url, &[]);
+        let outcome = advance_trusted_set(&cfg).await;
+        assert_eq!(outcome, Ok(Advance::Advanced { height: 401, validators: 3 }));
+    }
+
+    /// Once a route exists, "no route" is no longer shown as the reason for
+    /// the wait while the first real attempt is still running.
+    #[tokio::test]
+    async fn a_missing_route_is_forgotten_once_the_route_is_open() {
+        let _globals = lc_test_globals(None).await;
+        let now = crate::now_unix();
+        let dir = tempfile::tempdir().unwrap();
+        let honest = FakeChain::new(1000, now - 5, vec![(1, honest_set().to_vec())]);
+        let during = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = during.clone();
+        let source = RpcMock::spawn(move |path| {
+            seen.lock().unwrap().push(lc_status::get().cause);
+            honest.answer(path)
+        });
+        let cfg = test_cfg(dir.path(), &source.url, &[&source, &source]);
+
+        crate::set_chain_route(None, true);
+        let err = advance_trusted_set(&cfg).await.unwrap_err();
+        crate::set_chain_route(None, false);
+        assert_eq!(err.cause, TrustCause::Route);
+        assert_eq!(lc_status::get().cause.as_deref(), Some("route"));
+
+        advance_trusted_set(&cfg).await.expect("the route is open");
+        let during = during.lock().unwrap();
+        assert!(!during.is_empty(), "the sources were asked");
+        assert!(during.iter().all(Option::is_none), "still shown as no route: {during:?}");
+    }
+
+    /// An error page is reported with its HTTP status, and a connection that
+    /// failed with the reason under reqwest's own message.
+    #[tokio::test]
+    async fn fetch_errors_say_what_went_wrong() {
+        let _globals = lc_test_globals(None).await;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let gateway = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let body = "<html>502 Bad Gateway</html>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let err = fetch_latest_height(&url).await.unwrap_err();
+        gateway.join().unwrap();
+        assert!(err.ends_with("/status: HTTP 502"), "{err}");
+
+        // Nothing listens there any more.
+        let err = fetch_latest_height(&url).await.unwrap_err();
+        assert!(err.len() > format!("light client: fetch {url}/status: ").len(), "{err}");
+        assert!(!err.ends_with("/status)"), "the cause under the request error is missing: {err}");
     }
 }

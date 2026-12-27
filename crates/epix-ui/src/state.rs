@@ -18,6 +18,9 @@ mod evx_ping;
 mod evx_connect;
 mod xite_export;
 mod xid_directory;
+mod xid_delta;
+mod xid_edits;
+mod xid_edit_rules;
 mod xid_inventory;
 pub(crate) mod xite_signers;
 mod tracker_contribution;
@@ -1074,11 +1077,19 @@ struct VerifiedMergeAuthority {
     accepted_contents: HashMap<String, Value>,
     declaration: Value,
     xid_map: epix_content::XidMap,
+    edit_devices: epix_content::XidMap,
     signers: Vec<String>,
     max_size: Option<u64>,
 }
 
 impl VerifiedMergeAuthority {
+    fn edit_rules(&self, path: &str) -> Option<xid_edit_rules::EditRules> {
+        xid_edit_rules::resolve(
+            &self.canonical, path, &self.governing, self.accepted_contents.get(&self.governing)?,
+            &self.accepted_contents, &self.xid_map,
+        )
+    }
+
     fn record_context(&self, path: &str) -> epix_content::RecordContext {
         epix_content::RecordContext::of(
             &self.canonical, path, self.accepted_contents.get("content.json"),
@@ -4156,6 +4167,8 @@ struct ChildMergeStage<'a> {
 
 struct ChildMergeCommit<'a> {
     canonical: &'a str,
+    verified_contents: &'a HashMap<String, Value>,
+    xid_map: &'a epix_content::XidMap,
     inner_path: &'a str,
     storage: &'a XiteStorage,
     content: &'a Value,
@@ -10055,7 +10068,7 @@ impl AppState {
             return self
                 .read_verified_merge_file_bounded(address, inner_path, max_bytes)
                 .await
-                .map(|(bytes, _)| bytes);
+                .map(|(bytes, _, _)| bytes);
         }
         let authority = self
             .verified_signed_manifest_authority(address, inner_path)
@@ -12800,11 +12813,16 @@ impl AppState {
             })
         };
         let (_, tor_status) = self.tor_status().await;
-        let lc = epix_chain::lc_status::snapshot();
+        let lc = epix_chain::lc_status::get();
         let (state, reason, detail, address, verified, attempts, since) = match status {
             Some(s) => (s.state, s.reason, s.detail, s.address, s.verified, s.attempts, s.since),
             None => ("idle".to_string(), None, None, None, false, 0u32, now_secs().max(0) as u64),
         };
+        // A pin is in force and this name's proof was refused: the one case
+        // in which a measured clock offset explains the wait on its own.
+        let proofs_rejected =
+            state == "establishing_trust" && reason.as_deref() == Some("trust_unavailable");
+        let clock = epix_chain::lc_status::clock_verdict(&lc, proofs_rejected);
         json!({
             "host": host,
             "state": state,
@@ -12816,8 +12834,14 @@ impl AppState {
             "since": since,
             "tor_status": tor_status,
             "trust": self.xid_trust_label(),
-            "sources_reachable": lc.get("sources_reachable").cloned().unwrap_or(Value::Null),
-            "sources_total": lc.get("sources_total").cloned().unwrap_or(Value::Null),
+            // Why the name registry cannot be verified yet, so the loading
+            // screen can say it: the kind of the light client's last failure,
+            // and the clock when that is what stands in the way.
+            "trust_cause": lc.cause,
+            "clock": clock,
+            "clock_offset_secs": lc.clock_offset_secs,
+            "sources_reachable": lc.sources_reachable,
+            "sources_total": lc.sources_total,
         })
     }
 
@@ -14535,6 +14559,8 @@ impl AppState {
             self.stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &lease.canonical,
+                    verified_contents: verified_context.contents,
+                    xid_map: verified_context.xid_map,
                     inner_path,
                     storage: &xite.storage,
                     content: &content,
@@ -17541,6 +17567,8 @@ impl AppState {
             "deferred_xites": self.xid_deferred_count(),
             "phase": field("phase"),
             "last_error": field("last_error"),
+            "cause": field("cause"),
+            "clock_offset_secs": field("clock_offset_secs"),
             "sources_reachable": field("sources_reachable"),
             "sources_total": field("sources_total"),
             "next_retry_unix": field("next_retry_unix"),
@@ -21257,6 +21285,7 @@ impl AppState {
             "user_settings": user_settings,
             "language": language,
         });
+        info["xid_record_edits"] = Value::Bool(true);
         info["connected_peers"] = json!(self.live_peer_counts().await.total);
         info
     }
@@ -25286,7 +25315,7 @@ impl AppState {
                 return Err(format!("injected checked xID resolution failure for {name}"));
             }
         }
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, edit_devices) = Self::resolve_xid_names_checked(names).await?;
         let now = epix_core::now_ms();
         let staged_sources = inputs.keys().filter_map(|full| {
             Self::staged_db_input_source(staged, full).map(|source| (full.clone(), source))
@@ -25306,7 +25335,7 @@ impl AppState {
                 let source = DbInputSource { storage: read_storage, path: read_path, full: &full };
                 let value = match input {
                     AcceptedDbInput::Merged(declaration) => Self::merged_db_value(
-                        &canonical, &declaration, &contents, &xid_map, &source, now,
+                        &canonical, &declaration, &contents, &xid_map, &edit_devices, &source, now,
                     )?,
                     AcceptedDbInput::Immutable(entry) => Self::immutable_db_value(&entry, &source)?,
                 };
@@ -25444,6 +25473,7 @@ impl AppState {
         declaration: &VerifiedFileDeclaration,
         contents: &HashMap<String, Value>,
         xid_map: &epix_content::XidMap,
+        edit_devices: &epix_content::XidMap,
         source: &DbInputSource<'_>,
         now: i64,
     ) -> Result<Value, String> {
@@ -25460,7 +25490,13 @@ impl AppState {
             .map_err(|error| format!("merge database input is not JSON ({full}): {error}"))?;
         let empty = epix_content::make_container(Vec::new());
         let context = epix_content::RecordContext::of(canonical, full, contents.get("content.json"));
-        Ok(epix_content::merge_orset(&empty, &raw, &signers, now, &context))
+        let verified = epix_content::merge_orset(&empty, &raw, &signers, now, &context);
+        Ok(xid_edits::project(verified, &context, edit_devices, || {
+            xid_edit_rules::resolve(
+                canonical, full, &declaration.governing, exact_contents.get(&declaration.governing)?,
+                &exact_contents, xid_map,
+            )
+        }))
     }
 
     fn immutable_db_value(entry: &Value, source: &DbInputSource<'_>) -> Result<Value, String> {
@@ -25836,9 +25872,11 @@ impl AppState {
         Ok((signers, max_size))
     }
 
+    // Keep historical signature verification and current device permissions
+    // separate without looking up each name twice.
     async fn resolve_xid_names_checked(
         mut names: Vec<String>,
-    ) -> Result<epix_content::XidMap, String> {
+    ) -> Result<(epix_content::XidMap, epix_content::XidMap), String> {
         use futures_util::StreamExt as _;
         names.sort();
         names.dedup();
@@ -25869,9 +25907,13 @@ impl AppState {
                 .collect()
                 .await;
         let mut xid_map = epix_content::XidMap::new();
+        let mut edit_devices = epix_content::XidMap::new();
         for (name, outcome) in resolved {
             match outcome {
-                Ok((identities, _from_cache)) => {
+                Ok((identities, from_cache)) => {
+                    if let Some(current) = xid_edits::current_devices(&identities, from_cache) {
+                        edit_devices.insert(name.clone(), current);
+                    }
                     let mut identities = chain_xid_identities(identities);
                     identities.sort_by(|a, b| a.address.cmp(&b.address));
                     identities.dedup_by(|a, b| a.address == b.address);
@@ -25884,7 +25926,7 @@ impl AppState {
                 Err(error) => return Err(format!("resolve {name}: {error}")),
             }
         }
-        Ok(xid_map)
+        Ok((xid_map, edit_devices))
     }
 
     fn merge_authority_xid_names(
@@ -25969,7 +26011,7 @@ impl AppState {
             .ok_or_else(|| format!("verified authority disappeared for {inner_path}"))?;
         let names = Self::merge_authority_xid_names(&declaration, &accepted_contents)?;
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, edit_devices) = Self::resolve_xid_names_checked(names).await?;
         let (signers, max_size) = Self::merge_authority_rules(
             &canonical,
             &declaration,
@@ -25984,6 +26026,7 @@ impl AppState {
             accepted_contents,
             declaration: declaration.entry,
             xid_map,
+            edit_devices,
             signers,
             max_size,
         })
@@ -26023,7 +26066,7 @@ impl AppState {
             .ok_or_else(|| format!("verified authority disappeared for {governing}"))?;
         let names = Self::authority_chain_xid_names(&authority_chain, &accepted_contents)?;
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, _) = Self::resolve_xid_names_checked(names).await?;
         Ok(VerifiedSignedManifestAuthority {
             canonical,
             storage,
@@ -26159,7 +26202,7 @@ impl AppState {
             names.extend(epix_content::verify::chain_cert_xid_name(parent, child_content));
         }
         drop(_tree);
-        let xid_map = Self::resolve_xid_names_checked(names).await?;
+        let (xid_map, _) = Self::resolve_xid_names_checked(names).await?;
         Ok(VerifiedChildAuthority {
             canonical,
             storage,
@@ -27885,6 +27928,13 @@ impl AppState {
             self.require_identity_for(address, identity_xite, inner_path)
                 .await?;
         }
+        // Resolve before taking the write locks, then recheck under them.
+        // A removed declaration must never turn an edit into a replacement.
+        let linked = if xid_edits::has_edit(inner_path, bytes) {
+            Some(self.verified_merge_authority(address, inner_path).await?)
+        } else {
+            None
+        };
         let _activation = self.activation_read_fresh().await;
         let (storage, canonical) = {
             let xites = self.xites.read().await;
@@ -27925,16 +27975,24 @@ impl AppState {
             })
             .transpose()?;
         if let Some(draft) = &incoming {
+            if linked.is_none() && xid_edits::contains_edit(draft) {
+                return Err("Linked edits require a certified xID collection".into());
+            }
             let context = self.record_context(&canonical, inner_path).await;
             epix_content::record::hybrid::check_local_draft(draft, &context, epix_core::now_ms())?;
         }
-        let mutation = self.prepare_local_store_mutation(
-            self.edx_store().await,
-            &canonical,
-            &storage,
-            &governing,
-            inner_path,
-        )?;
+        if let Some(authority) = &linked {
+            if authority.canonical != canonical || authority.storage.root() != storage.root()
+                || authority.governing != governing || !merge_file
+            {
+                return Err("The merge file changed before saving the edit".into());
+            }
+            self.verify_merge_authority_locked(authority, inner_path)?;
+        }
+        let store = self.edx_store().await;
+        let prepare = || self.prepare_local_store_mutation(
+            store, &canonical, &storage, &governing, inner_path,
+        );
         // A declared merge file (posts.json) is a signed CRDT: UNION the write
         // with what is already on disk instead of replacing it, so a blank or
         // partial write from a stale page view can never wipe the on-disk set.
@@ -27944,11 +28002,17 @@ impl AppState {
         // derives a compact record delta from it, so the new post can ride in
         // the update push without sending the whole ever-growing merge file.
         let mut written_root = None;
+        let mutation;
         let result = if let Some(incoming) = incoming {
             let merge_lock = self.merge_path_lock(&canonical, inner_path);
             let _guard = merge_lock.lock().await;
             let (existing_bytes, existing) =
                 Self::read_existing_merge_file(&storage, inner_path)?;
+            if let Some(authority) = &linked {
+                let signer = self.user.read().await.auth_address(identity_xite.unwrap_or(address))?;
+                xid_edits::check_write(authority, inner_path, &signer, &existing, &incoming)?;
+            }
+            mutation = prepare()?;
             let old_path = format!("{inner_path}-old");
             if !storage.exists(&old_path) {
                 let snapshot = existing_bytes.unwrap_or_else(|| {
@@ -27964,6 +28028,7 @@ impl AppState {
                     Self::write_durable_merge_file(&storage, inner_path, &out)
                 })
         } else {
+            mutation = prepare()?;
             // Keep the previous version as `<file>-old` (EpixNet's actionFileWrite):
             // the next publish diffs old vs new so peers patch their copies instead
             // of fetching the file back - which they often can't, when the
@@ -28897,27 +28962,19 @@ impl AppState {
                 commit.signers,
                 epix_core::now_ms(), &context,
             );
-            let existing_signatures: std::collections::HashSet<String> =
-                epix_content::records_of(&verified_existing)
-                    .into_iter()
-                    .filter_map(|record| {
-                        record.get("sign").and_then(Value::as_str).map(str::to_string)
-                    })
-                    .collect();
-            let novel = epix_content::records_of(&verified)
-                .into_iter()
-                .filter(|record| {
-                    record
-                        .get("sign")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sign| !existing_signatures.contains(sign))
-                })
-                .collect::<Vec<_>>();
             let merged = epix_content::merge_orset(
                 &verified_existing,
                 &verified,
                 commit.signers,
                 epix_core::now_ms(), &context,
+            );
+            let novel = xid_delta::additions(
+                &verified_existing, &merged, &context, || {
+                    xid_edit_rules::resolve(
+                        commit.canonical, &full, commit.inner_path, commit.content,
+                        commit.verified_contents, commit.xid_map,
+                    ).is_some()
+                },
             );
             let out = Self::encode_merge_with_limit(&full, &merged, max_size)?;
             if merged != existing {
@@ -29127,33 +29184,17 @@ impl AppState {
             &signers,
             epix_core::now_ms(), &context,
         );
-        let existing_records = epix_content::records_of(&verified_existing);
-        let before = existing_records.len();
-        let existing_signatures: std::collections::HashSet<String> = existing_records
-            .into_iter()
-            .filter_map(|record| {
-                record
-                    .get("sign")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect();
-        let novel: Vec<Value> = epix_content::records_of(&verified)
-            .into_iter()
-            .filter(|record| {
-                record
-                    .get("sign")
-                    .and_then(Value::as_str)
-                    .is_some_and(|sign| !existing_signatures.contains(sign))
-            })
-            .collect();
+        let before = verified_existing["post"].as_array().map_or(0, Vec::len);
         let merged = epix_content::merge_orset(
-            &existing,
+            &verified_existing,
             &verified,
             &signers,
             epix_core::now_ms(), &context,
         );
-        let after = epix_content::records_of(&merged).len();
+        let novel = xid_delta::additions(
+            &verified_existing, &merged, &context, || authority.edit_rules(inner_path).is_some(),
+        );
+        let after = merged["post"].as_array().map_or(0, Vec::len);
         let changed = merged != existing;
         let out = Self::encode_merge_with_limit(inner_path, &merged, max_size)?;
         if changed {
@@ -29698,7 +29739,10 @@ impl AppState {
         now: i64,
         out: &mut Vec<epix_feed::Record>,
     ) {
-        let Some((cbytes, signers)) = self.read_verified_merge_file(address, mpath).await else {
+        let Some((cbytes, signers, authority)) = self
+            .read_verified_merge_file_bounded(address, mpath, MAX_MERGE_DELTA_OBJECT_BYTES)
+            .await
+        else {
             return;
         };
         let Ok(container) = serde_json::from_slice::<Value>(&cbytes) else { return;
@@ -29712,22 +29756,22 @@ impl AppState {
         let Some(records) = container.get(&desc.record_key).and_then(|v| v.as_array()) else {
             return;
         };
-        // Verify each record and apply the merge-file fold to this file, so a
-        // moderation tombstone hides its item here exactly as in the database.
+        // Resolve linked edits only for this local view. The EDX reader
+        // must always serve the full signed history, including the anchor.
+        let view;
+        let records = if desc.record_key == "post" && records.iter().any(|r| r.get("xid_edit_of").is_some()) {
+            let context = authority.record_context(mpath);
+            let verified = epix_content::merge_orset(
+                &Value::Null, &container, &signers, now, &context,
+            );
+            view = xid_edits::project(verified, &context, &authority.edit_devices, || {
+                authority.edit_rules(mpath)
+            });
+            view["post"].as_array().expect("OR-set records")
+        } else {
+            records
+        };
         out.extend(epix_feed::adapter::records_from_container(desc, records, &signers, now));
-    }
-
-    async fn read_verified_merge_file(
-        &self,
-        address: &str,
-        inner_path: &str,
-    ) -> Option<(Vec<u8>, Vec<String>)> {
-        self.read_verified_merge_file_bounded(
-            address,
-            inner_path,
-            MAX_MERGE_DELTA_OBJECT_BYTES,
-        )
-        .await
     }
 
     async fn read_verified_merge_file_bounded(
@@ -29735,7 +29779,7 @@ impl AppState {
         address: &str,
         inner_path: &str,
         max_bytes: u64,
-    ) -> Option<(Vec<u8>, Vec<String>)> {
+    ) -> Option<(Vec<u8>, Vec<String>, VerifiedMergeAuthority)> {
         let authority = self.verified_merge_authority(address, inner_path).await.ok()?;
         let _activation = self.xite_activation_gate.clone().read_owned().await;
         let _manifest = self
@@ -29778,7 +29822,7 @@ impl AppState {
         } else {
             bytes
         };
-        Some((bytes, signers))
+        Some((bytes, signers, authority))
     }
 
     /// The merge files one content.json unit declares that belong to `desc`, as
@@ -31121,7 +31165,7 @@ impl AppState {
 
     /// Signed CRDT records added since the first local merge-file edit that
     /// has not reached a peer yet. Each value is a standalone OR-set container
-    /// holding only the new records, not the whole growing posts.json.
+    /// holding the new records and any creator signatures their edits need.
     ///
     /// The snapshot is retained here. [`Self::publish`] removes it only after
     /// at least one peer accepts the update, so retrying a failed publish keeps
@@ -31231,18 +31275,9 @@ impl AppState {
                 &signers,
                 epix_core::now_ms(), &context,
             );
-            let old_signatures: std::collections::HashSet<String> = epix_content::records_of(&verified_old)
-                .into_iter()
-                .filter_map(|r| r.get("sign").and_then(Value::as_str).map(str::to_string))
-                .collect();
-            let added: Vec<Value> = epix_content::records_of(&verified_current)
-                .into_iter()
-                .filter(|r| {
-                    r.get("sign")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sign| !old_signatures.contains(sign))
-                })
-                .collect();
+            let added = xid_delta::additions(
+                &verified_old, &verified_current, &context, || authority.edit_rules(&full).is_some(),
+            );
             if added.is_empty() {
                 continue;
             }
@@ -52672,6 +52707,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_edits_reach_standalone_and_merged_databases() {
+        check_linked_device_edit(false).await;
+        check_linked_device_edit(true).await;
+    }
+
+    async fn check_linked_device_edit(merged: bool) {
+        use crate::command::{CommandRegistry, WsSession};
+
+        let (dir, state, merger) = new_v3_merger().await;
+        let phone = link_test_identity(&state, "editpair").await;
+        let desktop_key = epix_crypt::new_seed();
+        let desktop = epix_crypt::privatekey_to_address(&desktop_key).unwrap();
+        xid_test::link("editpair", &desktop);
+        let owner = epix_crypt::new_seed();
+        let hub = epix_crypt::privatekey_to_address(&owner).unwrap();
+        let storage = XiteStorage::new(dir.path().join("hub"));
+        let path = if merged {
+            "data/users/editpair.epix/posts.json"
+        } else {
+            "data/users/editpair.epix/topics.json"
+        };
+        let file = path.rsplit('/').next().unwrap();
+        let child = "data/users/editpair.epix/content.json";
+        let manifest = |path: &str, key: &str, mut data: Value| {
+            data["address"] = json!(hub);
+            data["inner_path"] = json!(path);
+            data["modified"] = json!(42.0);
+            if data.get("files").is_none() {
+                data["files"] = json!({});
+            }
+            epix_content::sign(&mut data, key).unwrap();
+            storage.write(path, &serde_json::to_vec(&data).unwrap()).unwrap();
+            data
+        };
+        let mut root = json!({"includes":{"data/users/content.json":{}}});
+        if merged {
+            root["merged_type"] = json!("EpixPost");
+        } else {
+            let schema = br#"{
+                "db_name":"Forum","db_file":"db.db","version":2,
+                "maps":{"data/users/.+/topics.json":{
+                    "to_table":[{"node":"post","table":"post"}],
+                    "file_name":"data.json","fold_crdt":"post"
+                }},
+                "tables":{"post":{"cols":[["post_id","INTEGER"],["body","TEXT"],["json_id","INTEGER"]]}}
+            }"#;
+            storage.write("dbschema.json", schema).unwrap();
+            root["files"] = json!({"dbschema.json":{
+                "size":schema.len(), "sha512":XiteStorage::hash_bytes(schema)
+            }});
+        }
+        let root = manifest("content.json", &owner, root);
+        manifest("data/users/content.json", &owner, json!({
+            "user_contents": {
+                "cert_signers":{"xid.epix":["chain"]}, "permissions":{},
+                "permission_rules":{".*":{"max_size":100000,
+                    "merge_files":{(file):{"class":"epix-orset-1","max_size":100000}}
+                }}
+            }
+        }));
+        let cert = epix_crypt::sign_keccak(&format!("{desktop}#xid/editpair"), &desktop_key).unwrap();
+        manifest(child, &desktop_key, json!({
+            "cert_user_id":"editpair@xid.epix", "cert_auth_type":"xid", "cert_sign":cert,
+            "files_merged":{(file):{"class":"epix-orset-1"}}
+        }));
+        let original = signed_merge_record(&desktop_key, "desktop");
+        storage.write(path, &record_delta(original.clone())).unwrap();
+        state.add_xite(&hub, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+        let page = if merged { &merger } else { &hub };
+        let session = WsSession::new(state.clone(), Some(page.clone()));
+        let commands = CommandRegistry::with_defaults();
+        let draft = json!({
+            "body":"phone", "deleted":false, "post_id":original["post_id"],
+            "nonce":original["nonce"], "date_added":original["date_added"],
+            "supersedes":original["clock"], "clock":original["clock"].as_i64().unwrap() + 1,
+            "xid_edit_of":original["sign"]
+        });
+        for invalid in [
+            json!([draft]),
+            json!([draft, "../topics.json", hub]),
+            json!([{"xid_edit_of":original["sign"]}, path, hub]),
+            json!([{"xid_edit_of":"", "post_id":original["post_id"]}, path, hub]),
+        ] {
+            assert!(commands.dispatch(&session, "recordSign", &invalid, 1).await.is_err());
+        }
+        let params = if merged { json!([draft, path, hub]) } else { json!([draft, path]) };
+        let edit = commands.dispatch(&session, "recordSign", &params, 2).await.unwrap();
+        assert_eq!(edit["ctx"], format!("{hub}/{path}"));
+        assert_eq!(edit["author"], phone);
+        state.write_file_owned(&hub, path, &record_delta(edit), Some(page)).await.unwrap();
+        let stored: Value = serde_json::from_slice(&storage.read(path).unwrap()).unwrap();
+        assert_eq!(stored["post"].as_array().unwrap().len(), 2);
+        if merged {
+            state.rebuild_merger_dbs().await;
+        } else {
+            assert!(state.rebuild_xite_db(&hub).await);
+        }
+        let rows = state.db_query(page, "SELECT body FROM post", &Value::Null).await.unwrap();
+        assert_eq!(rows, vec![json!({"body":"phone"})]);
+    }
+
+    #[tokio::test]
     async fn db_merge_snapshot_retains_failure_from_checked_xid_resolution() {
         let dir = tempdir().unwrap();
         let storage = XiteStorage::new(dir.path());
@@ -53475,6 +53612,8 @@ mod tests {
             .stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &xite,
+                    verified_contents: &HashMap::new(),
+                    xid_map: &epix_content::XidMap::new(),
                     inner_path: &child,
                     storage: &storage,
                     content: &candidate,
@@ -54669,6 +54808,8 @@ mod tests {
             .stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &xite,
+                    verified_contents: &HashMap::new(),
+                    xid_map: &epix_content::XidMap::new(),
                     inner_path: &child,
                     storage: &storage,
                     content: &candidate,
@@ -54688,6 +54829,8 @@ mod tests {
             .stage_child_merge_commit(
                 ChildMergeCommit {
                     canonical: &xite,
+                    verified_contents: &HashMap::new(),
+                    xid_map: &epix_content::XidMap::new(),
                     inner_path: &child,
                     storage: &storage,
                     content: &candidate,

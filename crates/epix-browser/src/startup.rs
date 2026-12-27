@@ -16,6 +16,7 @@ use crate::tray::DesktopEvent;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Stage {
     Preparing,
+    PreviousBrowser,
     /// Only the Linux installer's browser-sandbox step reports this stage
     /// (`linux_sandbox`); the splash still knows it everywhere, so a
     /// warnings-as-errors build on other platforms must not flag it.
@@ -36,6 +37,7 @@ impl Stage {
     fn label(self) -> &'static str {
         match self {
             Self::Preparing => "Starting EpixNet",
+            Self::PreviousBrowser => "Close the previous Epix Browser",
             Self::Sandbox => "Approve browser setup",
             Self::Settings => "Loading your settings",
             Self::Xites => "Restoring your xites",
@@ -52,6 +54,9 @@ impl Stage {
     fn detail(self) -> &'static str {
         match self {
             Self::Preparing => "Getting your local workspace ready.",
+            Self::PreviousBrowser => {
+                "Save your work and close its windows. Startup will continue automatically."
+            }
             Self::Sandbox => "Approve the system password prompt to enable the browser sandbox. This is only needed once.",
             Self::Settings => "Loading your saved preferences and identities.",
             Self::Xites => "Checking the xites saved on this device.",
@@ -269,6 +274,7 @@ pub enum Outcome {
     WithoutTray {
         child: Option<crate::browser_process::BrowserChild>,
         firefox: std::path::PathBuf,
+        open_rx: mpsc::Receiver<crate::ipc::Request>,
     },
 }
 
@@ -277,6 +283,7 @@ impl Outcome {
         Self::WithoutTray {
             child: ctx.child,
             firefox: ctx.ready.firefox,
+            open_rx: ctx.open_rx,
         }
     }
 }
@@ -290,13 +297,15 @@ where
 }
 
 fn run_without_splash(
-    ctx: crate::tray::TrayContext,
+    ctx: Option<crate::tray::TrayContext>,
     event_loop: Option<EventLoop<DesktopEvent>>,
 ) -> Outcome {
-    let firefox = ctx.ready.firefox.clone();
+    let Some(ctx) = ctx else {
+        return Outcome::Finished;
+    };
     match crate::tray::run(ctx, event_loop) {
         Ok(()) => Outcome::Finished,
-        Err(child) => Outcome::WithoutTray { child, firefox },
+        Err(ctx) => Outcome::without_tray(ctx),
     }
 }
 
@@ -309,7 +318,7 @@ pub fn run<F, B>(
 ) -> Result<Outcome, String>
 where
     F: FnOnce(Progress) -> B,
-    B: Future<Output = Result<crate::tray::TrayContext, String>> + Send + 'static,
+    B: Future<Output = Result<Option<crate::tray::TrayContext>, String>> + Send + 'static,
 {
     let disabled =
         std::env::var("EPIX_NO_SPLASH").is_ok_and(|value| !value.is_empty() && value != "0");
@@ -359,7 +368,7 @@ where
 }
 
 struct Desktop {
-    startup: StartupState<crate::tray::TrayContext>,
+    startup: StartupState<Option<crate::tray::TrayContext>>,
     view: Option<SplashView>,
     tray: Option<crate::tray::Session>,
     fallback: Option<Outcome>,
@@ -403,6 +412,10 @@ impl Desktop {
         let Some(Ok(ctx)) = self.startup.outcome.take() else {
             return;
         };
+        let Some(ctx) = ctx else {
+            self.fallback = Some(Outcome::Finished);
+            return;
+        };
         if let Some(view) = self.view.take() {
             view.window().set_visible(false);
         }
@@ -423,7 +436,9 @@ impl Desktop {
         }
         // If the display disconnected during boot, preserve the node/browser
         // and let main wait without trying to reenter the stopped event loop.
-        self.startup.finish().map(Outcome::without_tray)
+        self.startup
+            .finish()
+            .map(|ctx| ctx.map_or(Outcome::Finished, Outcome::without_tray))
     }
 }
 

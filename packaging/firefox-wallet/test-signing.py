@@ -3,6 +3,7 @@ import json
 from copy import deepcopy
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,25 +39,55 @@ class SigningTests(unittest.TestCase):
         self.review["build_tools"].update(node="22.9.1", protoc="25.4", release_run=12345)
         (self.review_path.parent / "REVIEWER.txt").write_bytes((HERE / "REVIEWER.txt").read_bytes())
         self.review_path.write_text(json.dumps(self.review))
-        (self.repo / "shells").mkdir()
+        (self.repo / "shells/wallet-ext").mkdir(parents=True)
+        (self.repo / "shells/wallet-ext/README.md").write_bytes(b"Staged wallet\n")
+        assets = self.repo / "crates/epix-browser/assets"
+        assets.mkdir(parents=True)
+        (assets / "wallet-toolbar-16.png").write_bytes(b"small Epix icon")
+        (assets / "wallet-toolbar-48.png").write_bytes(b"large Epix icon")
+        (assets / "epix-address.js").write_bytes(b"address();\n")
+        (assets / "epix-urlbar.js").write_bytes(b"redirect();\n")
         (self.repo / "shells/wallet-ext.rev").write_text(self.wallet_revision[:12])
         self.archive = self.root / "wallet.zip"
-        self.entries = {"manifest.json": json.dumps({"manifest_version": 2, "version": "1.0.0",
-            "applications": {"gecko": {"id": prepare.WALLET_ID}}, "incognito": "spanning"}).encode(),
+        manifest = {"manifest_version": 2, "version": "1.0.0",
+            "applications": {"gecko": {"id": prepare.WALLET_ID}}, "incognito": "spanning",
+            "permissions": ["nativeMessaging", "proxy"], "optional_permissions": ["proxy", "tabs"],
+            "browser_action": {"default_icon": {"16": "old16.png", "48": "old48.png"}, "default_popup": "popup.html"}}
+        self.entries = {"manifest.json": json.dumps(manifest).encode(),
+            "assets/toolbar-16.png": b"old small icon", "assets/toolbar-48.png": b"old large icon",
+            "background.html": b"<script src=browser-polyfill.js></script><script src=background.js></script>",
             "background.js": b"// final wallet code",
+            "toolbar.bundle.js": b"const sizes=[16,48];",
+            "other.js": b"const a=[16,48],b=[16,48];",
             "epix-mobile-build.json": json.dumps({"revision": self.wallet_revision, "modifiedSource": False,
                 "analyticsConfigured": False, "termsURL": "https://example.com/terms/", "privacyURL": "https://example.com/privacy/"}).encode()}
         prepare.write_archive(self.archive, self.entries)
         (self.repo / "shells/wallet-ext.sha256").write_text(prepare.sha256(self.archive.read_bytes()) + " wallet.zip\n")
         self.revision = self.commit(self.repo)
         self.browser = self.root / "browser"
-        metadata = {"source_revision": self.revision[:12], "wallet_revision": self.wallet_revision[:12],
-                    "wallet_source_sha256": prepare.source_fingerprint(self.entries),
-                    "archive_sha256": prepare.sha256(self.archive.read_bytes())}
-        self.browser.write_text(f"#!{sys.executable}\nimport json,shutil,sys\nshutil.copyfile({str(self.archive)!r},sys.argv[2])\nprint({json.dumps(metadata)!r})\n")
-        self.browser.chmod(0o755)
+        # Model a launcher export independently of the reviewer's packaging code.
+        manifest.update(version="1.0.0.0", permissions=["nativeMessaging", "*://*/*"], optional_permissions=["tabs"])
+        manifest["browser_action"]["default_icon"] = {"48": "assets/toolbar-48.png"}
+        self.exported = {**self.entries,
+            "manifest.json": json.dumps(manifest, sort_keys=True).encode(),
+            "assets/toolbar-16.png": b"small Epix icon", "assets/toolbar-48.png": b"large Epix icon",
+            "background.html": (b'<script src=browser-polyfill.js></script><script src="epix-urlbar.js"></script>'
+                                b'<script src=background.js></script>'),
+            "toolbar.bundle.js": b"const sizes=[48];",
+            "epix-urlbar.js": b"(() => {\naddress();\nredirect();\n\n})();\n",
+            "README.md": b"Staged wallet\n"}
+        self.runtime = self.root / "runtime.xpi"
+        self.write_launcher()
         self.args = SimpleNamespace(browser=self.browser, wallet_source=self.wallet, wallet_archive=self.archive,
             version="1.0.0.1", output=self.root / "prepared")
+
+    def write_launcher(self):
+        prepare.write_archive(self.runtime, self.exported)
+        metadata = {"source_revision": self.revision[:12], "wallet_revision": self.wallet_revision[:12],
+                    "wallet_source_sha256": prepare.source_fingerprint(self.entries),
+                    "archive_sha256": prepare.sha256(self.runtime.read_bytes())}
+        self.browser.write_text(f"#!{sys.executable}\nimport json,shutil,sys\nshutil.copyfile({str(self.runtime)!r},sys.argv[2])\nprint({json.dumps(metadata)!r})\n")
+        self.browser.chmod(0o755)
 
     def commit(self, path):
         subprocess.run(["git", "-C", str(path), "add", "."], check=True)
@@ -71,6 +102,10 @@ class SigningTests(unittest.TestCase):
         manifest = json.loads(entries["manifest.json"])
         self.assertEqual(manifest["version"], self.args.version)
         self.assertEqual(manifest["incognito"], "spanning")
+        self.assertEqual(manifest["permissions"], ["nativeMessaging", "*://*/*"])
+        self.assertEqual(manifest["optional_permissions"], ["tabs"])
+        self.assertEqual(manifest["browser_action"], {
+            "default_icon": {"48": "assets/toolbar-48.png"}, "default_popup": "popup.html"})
         self.assertNotIn("applications", manifest)
         self.assertEqual(manifest["browser_specific_settings"], {"gecko": {
             "id": prepare.WALLET_ID, **self.review["gecko"]}})
@@ -78,6 +113,11 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(receipt["wallet_revision"], self.wallet_revision)
         source = prepare.read_archive(self.args.output / "source.zip")
         self.assertIn("epix-wallet/source.js", source)
+        self.assertEqual(source["README.md"], source["BUILD.txt"])
+        self.assertNotIn(b"build-essential", source["BUILD.txt"])
+        self.assertNotIn(b"rustup", source["review-tools.sha256"])
+        for tool in (b"rustup", b"cargo build", b"epix-browser --export-wallet"):
+            self.assertNotIn(tool, source["build.sh"])
         self.assertIn(b"1.0.0.1", source["BUILD.txt"])
         self.assertIn(b"Node 22.9.1, the included Yarn 3.4.1 and protoc 25.4", source["BUILD.txt"])
         self.assertIn(b"/actions/runs/12345", source["BUILD.txt"])
@@ -89,34 +129,102 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prepare.prepare(self.args, self.repo)
 
-    def test_source_bundle_restores_exact_clean_git_metadata(self):
+    def unpack_source(self):
         prepare.prepare(self.args, self.repo)
         unpacked = self.root / "source"
         with zipfile.ZipFile(self.args.output / "source.zip") as archive:
             archive.extractall(unpacked)
         metadata = json.loads((unpacked / "SOURCE.json").read_text())
         rebuild.restore(unpacked, metadata)
+        return unpacked, metadata
+
+    def test_source_bundle_restores_exact_clean_git_metadata(self):
+        unpacked, metadata = self.unpack_source()
         for name, revision in (("EpixNet", self.revision), ("epix-wallet", self.wallet_revision)):
             self.assertEqual(rebuild.git(unpacked / name, "rev-parse", "HEAD"), revision)
             self.assertEqual(rebuild.git(unpacked / name, "status", "--porcelain"), "")
         self.assertEqual(metadata["environment"]["EPIX_TERMS_URL"], "https://example.com/terms/")
         self.assertIn(b"EPIX_MOBILE_STORE_BUILD=1", (unpacked / "wallet-build-env.sh").read_bytes())
         rebuild.verify(self.entries, metadata["wallet_files"])
-        rebuilt = self.root / "rebuilt.xpi"
-        command = [sys.executable, unpacked / "rebuild.py", "verify-final", self.archive, "--output", rebuilt]
-        subprocess.run(command, check=True)
+        with self.assertRaisesRegex(ValueError, "newly extracted"):
+            rebuild.restore(unpacked, metadata)
+
+    def extract_wallet(self, unpacked):
+        raw = unpacked / "epix-wallet/apps/extension/build/firefox"
+        with zipfile.ZipFile(self.archive) as archive:
+            archive.extractall(raw)
+        return raw
+
+    def run_reviewer(self, unpacked, raw=None):
+        # Expose only the tools needed to reach the stage under test.
+        tools = self.root / "tools"
+        tools.mkdir(exist_ok=True)
+        if raw is None:
+            (tools / "dirname").symlink_to(shutil.which("dirname"))
+            command = [shutil.which("bash"), unpacked / "build.sh"]
+        else:
+            command = [sys.executable, unpacked / "rebuild.py", "package", raw,
+                       "--output", unpacked / "rebuilt.xpi"]
+        return subprocess.run(command, env={"PATH": str(tools)}, capture_output=True, text=True)
+
+    def test_reviewer_build_matches_launcher_without_native_tools(self):
+        unpacked, metadata = self.unpack_source()
+        raw = self.extract_wallet(unpacked)
+        rebuilt = unpacked / "rebuilt.xpi"
+        result = self.run_reviewer(unpacked, raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(rebuilt.read_bytes(), (self.args.output / "unsigned.xpi").read_bytes())
+        files = prepare.read_archive(rebuilt)
+        for name, contents in self.exported.items():
+            if name != "manifest.json":
+                self.assertEqual(files[name], contents, name)
         rebuilt.unlink()
         metadata["unsigned_sha256"] = "0" * 64
         (unpacked / "SOURCE.json").write_text(json.dumps(metadata))
-        failure = subprocess.run(command, capture_output=True, text=True)
+        failure = self.run_reviewer(unpacked, raw)
         self.assertNotEqual(failure.returncode, 0)
         self.assertIn("archive differs", failure.stderr)
         self.assertFalse(rebuilt.exists())
-        with self.assertRaisesRegex(ValueError, "differs"):
-            rebuild.verify({**self.entries, "background.js": b"changed"}, metadata["wallet_files"])
-        with self.assertRaisesRegex(ValueError, "newly extracted"):
-            rebuild.restore(unpacked, metadata)
+
+    def test_reviewer_verifies_files_before_and_after_branding(self):
+        unpacked, _ = self.unpack_source()
+        raw = self.extract_wallet(unpacked)
+        # The original and replacement icon must each match their respective digests.
+        original = raw / "assets/toolbar-16.png"
+        branded = unpacked / "EpixNet/crates/epix-browser/assets/wallet-toolbar-16.png"
+        for path in (original, branded):
+            with self.subTest(path=path):
+                contents = path.read_bytes()
+                path.write_bytes(b"changed")
+                failure = self.run_reviewer(unpacked, raw)
+                path.write_bytes(contents)
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn("assets/toolbar-16.png", failure.stderr)
+                self.assertFalse((unpacked / "rebuilt.xpi").exists())
+
+    def test_prepare_rejects_launcher_drift_even_with_matching_receipt(self):
+        self.exported["epix-urlbar.js"] = b"changed"
+        self.runtime.unlink()
+        self.write_launcher()
+        with self.assertRaisesRegex(ValueError, r"differs from launcher export: epix-urlbar\.js"):
+            prepare.prepare(self.args, self.repo)
+        self.assertFalse((self.args.output / "provenance.json").exists())
+
+    def test_missing_review_tool_fails_before_the_first_download(self):
+        unpacked, _ = self.unpack_source()
+        result = self.run_reviewer(unpacked)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing curl", result.stderr)
+        self.assertIn("README.md", result.stderr)
+        self.assertFalse((unpacked / ".review-build").exists())
+
+    def test_background_injection_requires_one_unambiguous_polyfill(self):
+        script = b'<script src="epix-urlbar.js"></script>'
+        for quote in (b'"', b"'", b""):
+            html = b"<script src=" + quote + b"browser-polyfill.js" + quote + b"></script>"
+            self.assertEqual(rebuild.background_page(html), html + script)
+            self.assertEqual(rebuild.background_page(html * 2), html * 2)
+            self.assertEqual(rebuild.background_page(html + script), html + script)
 
     def test_submission_preserves_all_browser_settings_and_rejects_conflicting_aliases(self):
         settings = {"gecko": {"id": prepare.WALLET_ID, "strict_min_version": "102.0",
@@ -194,7 +302,7 @@ class SigningTests(unittest.TestCase):
             self.assertIn("epix-wallet/source.js", source)
             self.assertIn("EpixNet/shells/wallet-ext.rev", source)
             self.assertIn(b"bash build.sh", source["BUILD.txt"])
-            self.assertIn(b'rebuild.py" verify-final', source["build.sh"])
+            self.assertIn(b'rebuild.py" package', source["build.sh"])
             self.assertIn(b"protoc-23.4-linux-aarch_64.zip", source["review-tools.sha256"])
             metadata = json.loads(Path(command[command.index("--amo-metadata") + 1]).read_text())
             self.assertIn("mozilla-lint.json", metadata["version"]["approval_notes"])
@@ -294,7 +402,7 @@ class SigningTests(unittest.TestCase):
         original = self.browser.read_text()
         for old, new in [(self.revision[:12], "0" * 12),
                          (prepare.source_fingerprint(self.entries), "0" * 64),
-                         (prepare.sha256(self.archive.read_bytes()), "0" * 64)]:
+                         (prepare.sha256(self.runtime.read_bytes()), "0" * 64)]:
             self.args.output = self.root / f"rejected-{len(list(self.root.iterdir()))}"
             self.browser.write_text(original.replace(old, new))
             with self.assertRaises(ValueError):

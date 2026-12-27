@@ -91,6 +91,50 @@ def submission_manifest(manifest, version, reviewed_settings):
     return (json.dumps(manifest, indent=2) + "\n").encode()
 
 
+def wallet_manifest(contents, version, settings):
+    # The launcher's serde_json maps are sorted, including nested objects.
+    manifest = json.loads(contents, object_pairs_hook=lambda pairs: dict(sorted(pairs)))
+    for key in ("action", "browser_action"):
+        action = manifest.get(key, {})
+        icons = action.get("default_icon")
+        if isinstance(icons, dict) and "48" in icons:
+            action["default_icon"] = {"48": "assets/toolbar-48.png"}
+    # EpixNet manages the browser route itself.
+    for name in ("permissions", "optional_permissions"):
+        if name in manifest:
+            manifest[name] = [p for p in manifest[name] if p != "proxy"]
+    permissions = manifest.get("permissions")
+    if manifest.get("manifest_version") == 2 and permissions is not None and "*://*/*" not in permissions:
+        permissions.append("*://*/*")
+    return submission_manifest(manifest, version, settings)
+
+
+def background_page(html):
+    anchors = [b"<script src=" + quote + b"browser-polyfill.js" + quote + b"></script>"
+               for quote in (b'"', b"'", b"")]
+    if b"epix-urlbar.js" in html or sum(html.count(anchor) for anchor in anchors) != 1:
+        return html
+    anchor = next(anchor for anchor in anchors if anchor in html)
+    return html.replace(anchor, anchor + b'<script src="epix-urlbar.js"></script>', 1)
+
+
+def package_wallet(entries, repository, version, settings):
+    """Apply the launcher changes used by the pinned wallet. prepare.py checks parity with ext.rs."""
+    assets = repository / "crates/epix-browser/assets"
+    files = entries.copy()
+    files["manifest.json"] = wallet_manifest(entries["manifest.json"], version, settings)
+    files["README.md"] = (repository / "shells/wallet-ext/README.md").read_bytes()
+    for size in (16, 48):
+        files[f"assets/toolbar-{size}.png"] = (assets / f"wallet-toolbar-{size}.png").read_bytes()
+    for name, content in entries.items():
+        if name.endswith(".js") and content.count(b"[16,48]") == 1:
+            files[name] = content.replace(b"[16,48]", b"[48]", 1)
+    files["background.html"] = background_page(entries["background.html"])
+    files["epix-urlbar.js"] = (b"(() => {\n" + (assets / "epix-address.js").read_bytes()
+                               + (assets / "epix-urlbar.js").read_bytes() + b"\n})();\n")
+    return files
+
+
 def verify(entries, expected):
     actual = {name: hashlib.sha256(content).hexdigest() for name, content in entries.items()}
     different = sorted(name for name in actual.keys() | expected.keys() if actual.get(name) != expected.get(name))
@@ -101,34 +145,28 @@ def verify(entries, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("restore", "verify-wallet", "verify-final"))
-    parser.add_argument("artifact", nargs="?", type=Path)
-    parser.add_argument("--output", type=Path, help="Write the verified final unsigned XPI to a new file")
+    operations = parser.add_subparsers(dest="operation", required=True)
+    operations.add_parser("restore")
+    package = operations.add_parser("package")
+    package.add_argument("directory", type=Path, help="Rebuilt Firefox wallet directory")
+    package.add_argument("--output", type=Path, required=True, help="New path for the verified unsigned XPI")
     args = parser.parse_args()
-    if args.output and args.operation != "verify-final":
-        parser.error("--output requires verify-final")
     root = Path(__file__).resolve().parent
     metadata = json.loads((root / "SOURCE.json").read_text())
     if args.operation == "restore":
         restore(root, metadata)
-    elif args.artifact is None:
-        parser.error("verification requires the rebuilt artifact path")
-    elif args.operation == "verify-wallet":
-        paths = list(args.artifact.rglob("*"))
-        if any(path.is_symlink() for path in paths):
-            raise ValueError("Rebuilt wallet contains symbolic links")
-        entries = {path.relative_to(args.artifact).as_posix(): path.read_bytes() for path in paths if path.is_file()}
-        verify(entries, metadata["wallet_files"])
-    else:
-        with zipfile.ZipFile(args.artifact) as archive:
-            entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
-        manifest = json.loads(entries["manifest.json"])
-        wallet_revision = metadata["repositories"]["epix-wallet"]["revision"]
-        settings = reviewed_gecko_settings(root / "EpixNet", wallet_revision)
-        entries["manifest.json"] = submission_manifest(manifest, metadata["version"], settings)
-        verify(entries, metadata["final_files"])
-        if args.output:
-            write_verified_archive(args.output, entries, metadata["unsigned_sha256"])
+        return
+    directory = args.directory
+    paths = list(directory.rglob("*"))
+    if directory.is_symlink() or any(path.is_symlink() for path in paths):
+        raise ValueError("Rebuilt wallet contains symbolic links")
+    entries = {path.relative_to(directory).as_posix(): path.read_bytes() for path in paths if path.is_file()}
+    verify(entries, metadata["wallet_files"])
+    wallet_revision = metadata["repositories"]["epix-wallet"]["revision"]
+    settings = reviewed_gecko_settings(root / "EpixNet", wallet_revision)
+    packaged = package_wallet(entries, root / "EpixNet", metadata["version"], settings)
+    verify(packaged, metadata["final_files"])
+    write_verified_archive(args.output, packaged, metadata["unsigned_sha256"])
 
 
 if __name__ == "__main__":
