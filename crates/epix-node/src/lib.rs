@@ -6352,8 +6352,8 @@ mod tests {
         let hint =
             light_client_clock_skew_hint(&error, false).expect("a future block time is clock skew");
         assert!(hint.contains("cannot resolve until"), "{hint}");
-        let trusted = light_client_clock_skew_hint(&error, true).expect("the same with a pin");
-        assert!(trusted.contains("may stop resolving until"), "{trusted}");
+        let with_pin = light_client_clock_skew_hint(&error, true).expect("the same with a pin");
+        assert!(with_pin.contains("may stop resolving until"), "{with_pin}");
         assert!(hint.contains("clock"), "{hint}");
         assert!(hint.contains("NTP"), "{hint}");
         assert!(hint.contains("w32tm /resync"), "names the Windows fix: {hint}");
