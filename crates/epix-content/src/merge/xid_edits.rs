@@ -1,8 +1,13 @@
 //! Read-only projection for explicitly linked edits. The stored OR-set and
 //! the records sent to peers must retain the originals and all signatures.
 
-use super::*;
-use crate::XidIdentity;
+use super::{
+    author_of, clock_of, content_author, frontier_winner, is_deleted, post_id_of, sign_of,
+    supersedes_of,
+};
+use crate::{RecordContext, XidIdentity};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EDIT_OF: &str = "xid_edit_of";
 
