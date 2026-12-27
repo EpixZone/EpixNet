@@ -3269,8 +3269,8 @@ impl WsCommand for RecordSigningKey {
     }
 }
 
-/// `recordSign(record)` - sign one merge-file post record (a `posts.json`
-/// entry) with the current user's CERT-AWARE auth key, over the canonical
+/// `recordSign(record, inner_path?, address?)` signs one merge-file record
+/// with the current user's cert-aware auth key over the canonical
 /// record payload. Returns the record with `sign` embedded. Canonicalization
 /// happens only here (server side), so there is no JS/Rust byte-parity risk.
 struct RecordSign;
@@ -3303,7 +3303,16 @@ impl WsCommand for RecordSign {
         // A page may name only a hub it may write to. Without
         // `inner_path` the record is context-free, as before; a hub that
         // requires `ctx` refuses such records.
-        let Some(inner_path) = arg_str(p, "inner_path", 1) else {
+        let path = arg_str(p, "inner_path", 1);
+        if let Some(origin) = record.get("xid_edit_of") {
+            if origin.as_str().is_none_or(|v| v.trim().is_empty())
+                || record["post_id"].as_i64().is_none()
+                || !path.is_some_and(epix_content::verify::is_valid_relative_path)
+            {
+                return Err("Linked edits require an original signature, post_id and canonical file path".into());
+            }
+        }
+        let Some(inner_path) = path else {
             return s.state.sign_record(&address, record).await;
         };
         let target = arg_str(p, "address", 2).unwrap_or(&address);

@@ -162,7 +162,7 @@ impl AppState {
         drop(activation);
         // Only merge signer identities may need chain proofs. No xite content
         // is cloned, downloaded, or requested from peers by an export.
-        let xid_map = tokio::time::timeout(
+        let (xid_map, _) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             Self::resolve_xid_names_checked(names.into_iter().collect()),
         )
