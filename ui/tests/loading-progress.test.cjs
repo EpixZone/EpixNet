@@ -26,7 +26,9 @@ function fixture() {
         prop(name, value) { return this.attr(name, value); },
         on(name, fn) { this.events[name] = fn; return this; },
         toggleClass() { return this; }, addClass() { return this; }, removeClass() { return this; },
-        addClassLater() { return this; }, css() { return this; }, append() { return this; },
+        addClassLater() { return this; }, append() { return this; },
+        css(key, value) { if (typeof key === 'object') Object.assign(this.values, key); else this.values[key] = value; return this; },
+        hideLater() { return this; },
         appendTo() { return this; }, insertBefore() { return this; }, remove() { return this; },
         hide() { return this; }, show() { return this; }, removeLater() { return this; },
       };
@@ -49,11 +51,11 @@ function fixture() {
     RateLimit(delay, fn) { fn(); },
   });
   const loading = source.slice(source.indexOf('/* ---- Loading.coffee ---- */'), source.indexOf('/* ---- Notifications.coffee ---- */'));
-  vm.runInContext(loading + '\nvar Wrapper=function(){};\n' + ['setXiteInfo', 'onPageLoad', 'reloadXiteInfo', 'startResolvePoll', 'pollResolveStatus', 'setResolveStatus', 'newInnerDocument', 'innerIsReady', 'probeInner', 'announceWebsocket', 'clearIframeReload', 'loadingDocumentReady', 'setInnerLoadState', 'expectedInnerOrigin', 'onMessageInner', 'handleMessage', 'onOpenWebsocket', 'handleMessageWebsocket'].map(method).join('\n'), context);
+  vm.runInContext(loading + '\nvar Wrapper=function(){};\n' + ['setXiteInfo', 'updateProgress', 'dismissLoadingScreen', 'onPageLoad', 'reloadXiteInfo', 'startResolvePoll', 'pollResolveStatus', 'setResolveStatus', 'newInnerDocument', 'innerIsReady', 'probeInner', 'announceWebsocket', 'clearIframeReload', 'loadingDocumentReady', 'setInnerLoadState', 'expectedInnerOrigin', 'onMessageInner', 'handleMessage', 'onOpenWebsocket', 'handleMessageWebsocket'].map(method).join('\n'), context);
   const wrapper = Object.assign(Object.create(context.Wrapper.prototype), {
     xite_info: null, inner, inner_loaded: false, inner_ready: false,
     event_xite_info: { resolve() {} }, log() {}, reloadXiteInfo() {},
-    sendInner() {}, updateProgress() {}, pollNotificationCount() {}, setAnnouncerInfo() {}, ws: { connected: true, ws: { readyState: 1 }, cmd() {} },
+    sendInner() {}, pollNotificationCount() {}, setAnnouncerInfo() {}, ws: { connected: true, ws: { readyState: 1 }, cmd() {} },
   });
   const load = new context.window.Loading(wrapper);
   wrapper.loading = load; load.screen_visible = true; context.window.show_loadingscreen = true;
@@ -390,6 +392,75 @@ test('name lookup keeps observing backend recovery without a manual retry comman
   assert.equal(requests.length, 6);
   assert.ok(requests.every(cmd => cmd === 'resolveStatus'));
   assert.equal(f.reloaded(), 0);
+});
+
+test('a verified clone with a ready document can open before slow resources finish', () => {
+  for (const readyFirst of [false, true]) {
+    const f = fixture();
+    f.wrapper.setXiteInfo(info(null, { clone_status: { state: 'downloading', attempt: 1 } }));
+    const ready = () => f.wrapper.innerIsReady(true);
+    const complete = () => f.wrapper.setXiteInfo(info(null, { clone_status: { state: 'complete', attempt: 1 } }));
+    if (readyFirst) ready(); else complete();
+    assert.equal(f.load.screen_visible, true);
+    if (readyFirst) complete(); else ready();
+    assert.equal(f.load.screen_visible, false);
+    assert.equal(f.wrapper.inner_loaded, true);
+    assert.equal(f.reloaded(), 0);
+  }
+});
+
+test('readiness cannot dismiss the loader for a blank frame or an oversize clone', () => {
+  for (const blank of [true, false]) {
+    const f = fixture();
+    if (blank) f.innerDocument.location.href = 'about:blank';
+    f.load.showTooLarge = () => {};
+    f.wrapper.setXiteInfo(info(null, { clone_status: { state: 'complete', attempt: 1 },
+      settings: { permissions: [], size: blank ? 100 : 12 * 1024 * 1024 } }));
+    f.wrapper.innerIsReady(true);
+    assert.equal(f.load.screen_visible, true);
+  }
+});
+
+test('a page at its exact size limit can open', () => {
+  const f = fixture();
+  f.wrapper.setXiteInfo(info(null, { settings: { permissions: [], size: 10 * 1024 * 1024 } }));
+  f.wrapper.onPageLoad();
+  assert.equal(f.load.screen_visible, false);
+});
+
+test('completion clears the progress strip even with stale or reset worker counts', () => {
+  for (const snapshot of [false, true]) {
+    const f = fixture();
+    f.context.window.address = 'test.epix';
+    const publish = params => f.wrapper.handleMessageWebsocket({ cmd: 'setSiteInfo', params });
+    const batch = info(null, { clone_status: { state: 'downloading', attempt: 2 } });
+    const complete = info(null, { clone_status: { state: 'complete', attempt: 2 } });
+    const bar = f.context.$('.progressbar').values;
+    publish(batch);
+    publish({ ...complete, address: 'other.epix' });
+    publish(info(null, { started_task_num: 0 }));
+    f.advance(500);
+    assert.equal(bar.opacity, '1');
+    if (snapshot) {
+      f.wrapper.ws.cmd = (_, params, callback) => callback({ ...complete, started_task_num: 0, tasks: 0, bad_files: 0 });
+      f.context.Wrapper.prototype.reloadXiteInfo.call(f.wrapper);
+    } else {
+      publish(complete);
+    }
+    publish(batch); // A late worker callback cannot restart a completed attempt.
+    f.advance(500);
+    assert.equal(bar.opacity, '0');
+    f.wrapper.innerIsReady(true);
+    assert.equal(f.load.screen_visible, false, 'the late callback did not cancel verified completion');
+    publish({ ...complete, workers: 1, bad_files: undefined });
+    assert.equal(bar.opacity, '1', 'subsequent active downloads still have progress');
+    assert.equal(bar.transform, 'scaleX(0.5)');
+    publish({ ...complete, workers: 0, tasks: 0 });
+    f.advance(500);
+    assert.equal(bar.opacity, '0');
+    publish(info(null, { clone_status: { state: 'downloading', attempt: 3 } }));
+    assert.equal(bar.opacity, '1');
+  }
 });
 
 test('a completed clone retries a waiting iframe once and dismisses only its real document', () => {
