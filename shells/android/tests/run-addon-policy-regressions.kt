@@ -3,7 +3,7 @@ package zone.epix.app
 fun main() {
     var checks = 0
     fun expect(value: Boolean) { check(value); checks++ }
-    for (id in listOf("wallet@epix.zone", "THEME@EPIX.ZONE", "browser-ext@epix.zone", "installer@epix.zone")) {
+    for (id in listOf("wallet@epix.zone", "THEME@EPIX.ZONE", "browser-ext@epix.zone", "installer@epix.zone", "Other@EPIX.Zone", "zone.epix.nmh", "epix-internal-ui")) {
         expect(!AddonPolicy.permits(id, emptyList(), emptyList()))
     }
     for (permission in listOf("nativeMessaging", "nativeMessagingFromContent", "nativeMessagingFromAddon",
@@ -115,10 +115,10 @@ fun main() {
         archive.writeText("fixture archive")
         val hash = java.security.MessageDigest.getInstance("SHA-256").digest(archive.readBytes()).joinToString("") { "%02x".format(it) }
         val receipt = AddonProfile.Receipt("test@example.invalid", "1", hash)
-        expect(profile.approvedHash(receipt.addonId, receipt.version, profile.ledger()) == null)
+        expect(profile.approvedReceipt(receipt.addonId, receipt.version, profile.ledger())?.xiteHash == null)
         profile.beginInstall(receipt)
-        expect(profile.approvedHash(receipt.addonId, receipt.version, profile.ledger()) == hash)
-        expect(profile.approvedHash(receipt.addonId, "2", profile.ledger()) == null)
+        expect(profile.approvedReceipt(receipt.addonId, receipt.version, profile.ledger())?.xiteHash == hash)
+        expect(profile.approvedReceipt(receipt.addonId, "2", profile.ledger())?.xiteHash == null)
         expect(AddonProfile.prepare(folder).ledger().pending == receipt)
         profile.finishInstall(receipt)
         expect(AddonProfile.prepare(folder).ledger().confirmed == listOf(receipt))
@@ -128,7 +128,7 @@ fun main() {
         expect(runCatching { AddonProfile.prepare(folder) }.isFailure)
         ledgerFile.writeBytes(ledgerBytes)
         archive.writeText("unapproved replacement")
-        expect(profile.approvedHash(receipt.addonId, receipt.version, profile.ledger()) == null)
+        expect(profile.approvedReceipt(receipt.addonId, receipt.version, profile.ledger())?.xiteHash == null)
         expect(runCatching { AddonProfile.prepare(folder) }.isFailure)
         archive.writeText("fixture archive")
         profile.configFile.delete()
@@ -146,6 +146,68 @@ fun main() {
         java.io.File(staged,"other@example.invalid.xpi").writeText("foreign")
         expect(runCatching { AddonProfile.prepare(folder) }.isFailure)
     } finally { folder.deleteRecursively() }
+    receiptOriginRegressions(::expect)
+    mozillaAddonRegressions(::expect)
     engineFileRegressions(::expect)
     println("Addon policy/lifecycle/profile: $checks checks passed")
+}
+
+private fun receiptOriginRegressions(expect: (Boolean) -> Unit) {
+    val folder = java.nio.file.Files.createTempDirectory("epix-receipts-").toFile()
+    try {
+        val profile = AddonProfile.prepare(folder)
+        val file = java.io.File(profile.directory, "epix-addon-receipts.bin")
+        val extensions = java.io.File(profile.directory, "extensions").apply { mkdir() }
+        val xite = AddonProfile.Receipt("xite@example.invalid", "1", "a".repeat(64))
+        fun legacy(confirmed: List<AddonProfile.Receipt>, pending: AddonProfile.Receipt?) {
+            java.io.DataOutputStream(file.outputStream()).use { out ->
+                fun write(r: AddonProfile.Receipt) {
+                    out.writeUTF(r.addonId); out.writeUTF(r.version); out.writeUTF(r.sha256)
+                }
+                out.writeUTF("epix-gecko-addons-1"); out.writeUTF(profile.profileId)
+                out.writeInt(confirmed.size); confirmed.forEach(::write)
+                out.writeBoolean(pending != null); pending?.let(::write)
+            }
+        }
+        val update = xite.copy(version = "2", sha256 = "b".repeat(64))
+        legacy(listOf(xite), update)
+        expect(AddonProfile.prepare(folder).ledger() == AddonProfile.Ledger(listOf(xite), update))
+        profile.clearPending()
+        expect(runCatching { profile.beginInstall(update.copy(fromMozilla = true)) }.isFailure)
+        expect(profile.ledger() == AddonProfile.Ledger(listOf(xite), null))
+
+        val id = "amo@example.invalid"
+        val archive = java.io.File(extensions, "$id.xpi").apply { writeText("Mozilla package") }
+        val amo = AddonProfile.Receipt(id, "1", checkNotNull(profile.installedHash(id)), fromMozilla = true)
+        profile.beginInstall(amo)
+        val pending = AddonProfile.prepare(folder).ledger()
+        expect(pending == AddonProfile.Ledger(listOf(xite), amo))
+        expect(profile.approvedReceipt(id, "1", pending) == amo)
+        expect(profile.approvedReceipt(id, "1", pending)?.xiteHash == null)
+        expect(runCatching { profile.finishInstall(amo.copy(fromMozilla = false)) }.isFailure)
+        profile.finishInstall(amo)
+        val installed = AddonProfile.prepare(folder).ledger()
+        expect(installed == AddonProfile.Ledger(listOf(xite, amo), null))
+        expect(profile.approvedReceipt(id, "1", installed) == amo)
+        expect(profile.approvedReceipt(id, "2", installed) == null)
+        expect(profile.approvedReceipt(id, "1", installed)?.xiteHash == null)
+        for (invalid in listOf(amo.copy(fromMozilla = false), amo.copy(addonId = "wallet@epix.zone"),
+            amo.copy(version = "v".repeat(129)), amo.copy(sha256 = "invalid"))) {
+            expect(runCatching { profile.beginInstall(invalid) }.isFailure)
+            expect(profile.ledger() == installed)
+        }
+        archive.writeText("unapproved bytes")
+        expect(profile.approvedReceipt(id, "1", installed) == null)
+        expect(runCatching { AddonProfile.prepare(folder) }.isFailure)
+        archive.delete()
+        profile.removed(id)
+        expect(profile.ledger() == AddonProfile.Ledger(listOf(xite), null))
+
+        // At capacity an update still fits. A new install must stop before engine handoff.
+        val full = List(128) { xite.copy(addonId = "$it@example.invalid") }
+        legacy(full, null)
+        expect(runCatching { profile.beginInstall(amo) }.isFailure)
+        profile.beginInstall(full.first().copy(version = "2"))
+        expect(profile.ledger().confirmed == full)
+    } finally { folder.deleteRecursively() }
 }

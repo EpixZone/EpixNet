@@ -5,16 +5,15 @@ import java.util.Locale
 
 /** Native installer policy. A xite or extension cannot grant itself these capabilities. */
 internal object AddonPolicy {
-    private val reservedIds = setOf(
-        "wallet@epix.zone", "theme@epix.zone", "browser-ext@epix.zone", "installer@epix.zone",
-    )
     private val reservedPermissions = setOf(
         "nativemessaging", "nativemessagingfromcontent", "nativemessagingfromaddon",
         "geckoviewaddons", "experiment_apis", "management", "mozillaaddons", "mozillaaddonstheme",
         "proxy", "dns", "privacy", "browsersettings",
     )
 
-    fun reserved(id: String): Boolean = id.lowercase(Locale.ROOT) in reservedIds
+    fun reserved(id: String): Boolean = id.lowercase(Locale.ROOT).let {
+        it.endsWith("@epix.zone") || it == "zone.epix.nmh" || it.startsWith("epix-internal")
+    }
 
     fun conflicts(permissions: Iterable<String>): Boolean = permissions.any {
         val permission = it.lowercase(Locale.ROOT)
@@ -87,7 +86,7 @@ internal class AddonLifecycle {
         attached && attachment == request.attachment && pending === request &&
             request.phase != Phase.RECONCILING
 
-    fun prepared(request: Request, operationId: String, addonId: String, version: String, expiry: Long): Boolean {
+    fun prepared(request: Request, operationId: String?, addonId: String, version: String, expiry: Long): Boolean {
         if (!live(request) || request.phase != Phase.PREPARING) return false
         request.operationId = operationId
         request.addonId = addonId
