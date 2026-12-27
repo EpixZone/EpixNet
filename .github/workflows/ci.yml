@@ -196,6 +196,10 @@ jobs:
         run: >-
           xvfb-run -a cargo test -p epix-browser --locked --bin epix-browser
           -- --ignored --exact tray::tests::open_menu_wakes_idle_loop
+      - name: Check open and quit requests while the desktop event loop is idle
+        run: >-
+          xvfb-run -a cargo test -p epix-browser --locked --bin epix-browser
+          -- --ignored --exact ipc::tests::control_requests_wake_idle_loop
       - name: Test generated proxy routes and wrapper behavior
         run: |
           cargo test -p epix-browser-net -p epix-tls --features epix-tls/blocking --locked

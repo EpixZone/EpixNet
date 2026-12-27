@@ -37,6 +37,7 @@ const TRAY_PNG: &[u8] = include_bytes!("../../../packaging/linux/icons/epix-64.p
 pub(crate) enum DesktopEvent {
     StartupFinished,
     Menu(MenuEvent),
+    ControlRequest,
 }
 
 /// What the launcher needs to hand the tray: the running node's state (for
@@ -176,6 +177,7 @@ impl Session {
                     )
                 })
             }
+            Event::UserEvent(DesktopEvent::ControlRequest) => self.handle_requests(),
             Event::MainEventsCleared => self.tick(),
             _ => false,
         };
@@ -200,7 +202,11 @@ impl Session {
         #[cfg(windows)]
         crate::icon::stamp_firefox_windows(&self.firefox);
 
-        // Later launches hand their targets to this running node.
+        // Requests accepted before tray activation may have no pending wakeup.
+        self.handle_requests()
+    }
+
+    fn handle_requests(&mut self) -> bool {
         while let Ok(request) = self.open_rx.try_recv() {
             match request {
                 crate::ipc::Request::Open(arg) => {
@@ -414,6 +420,10 @@ pub(crate) fn create_event_loop() -> EventLoop<DesktopEvent> {
     MenuEvent::set_event_handler(Some(move |event| {
         let _ = proxy.send_event(DesktopEvent::Menu(event));
     }));
+    let proxy = event_loop.create_proxy();
+    crate::ipc::set_request_waker(move || {
+        let _ = proxy.send_event(DesktopEvent::ControlRequest);
+    });
     event_loop
 }
 
