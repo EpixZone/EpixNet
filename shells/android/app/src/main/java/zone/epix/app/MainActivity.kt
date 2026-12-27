@@ -561,6 +561,17 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             ): GeckoResult<org.mozilla.geckoview.AllowOrDeny>? {
                 if (!ownsSession(session)) return GeckoResult.deny()
                 if (request.uri.startsWith("$nodeBase/") && !localUiReady) return GeckoResult.deny()
+                if (tab === currentTab && MozillaAddon.isInstallLink(
+                    request.triggerUri, request.uri, request.hasUserGesture, request.isRedirect,
+                )) {
+                    if (routingVerified && VerifiedAddonManager.canInstall) {
+                        VerifiedAddonManager.installFromMozilla(session, request.uri, cacheDir)
+                        showAddonManager(session)
+                    } else {
+                        downloadNotice("Extensions are unavailable. Check browser routing and the Extensions panel.")
+                    }
+                    return GeckoResult.deny()
+                }
                 // The error page's "Try again": boot the node again in-process.
                 if (request.uri == RETRY_URI) {
                     retryBoot()
@@ -2143,11 +2154,12 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             layout.addAction(R.drawable.ic_nearby, "Nearby mesh", "Bluetooth and Wi-Fi connections") {
                 nearbyUi.show()
             }
+            lateinit var panel: AlertDialog
             layout.addAction(R.drawable.ic_panel_extensions, "Extensions", "Manage installed extensions") {
+                panel.dismiss()
                 showAddonManager()
             }
 
-            lateinit var panel: AlertDialog
             if (localUiReady) {
                 layout.addAction(R.drawable.ic_panel_globe, "Background sync", "Open Config") {
                     // Use the endpoint returned by this boot, never the default port.
@@ -2202,7 +2214,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         apply(topBar); apply(bottomBar)
     }
 
-    private fun showAddonManager() {
+    private fun showAddonManager(owner: GeckoSession? = null) {
         if (disposed || !::runtime.isInitialized) return
         addonDialog?.let { it.show(); return }
         val layout = LinearLayout(this).apply {
@@ -2215,7 +2227,15 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
             setSingleLine(true)
             if (tabs.isNotEmpty() && currentTab.url.substringBefore('?').endsWith(".xpi")) setText(currentTab.url)
         }
-        layout.addView(label("Install a package published on a signed xite. Xite publisher and Mozilla signatures are both checked."))
+        layout.addView(android.widget.Button(this).apply {
+            text = "Browse Mozilla Add-ons"
+            isAllCaps = false
+            setOnClickListener {
+                addonDialog?.dismiss()
+                navigate("https://addons.mozilla.org/android/")
+            }
+        })
+        layout.addView(label("Or enter a package URL from a signed xite. The xite publisher and Mozilla signatures are both checked."))
         layout.addView(source)
         layout.addView(android.widget.Button(this).apply {
             text = "Verify and install"
@@ -2229,7 +2249,7 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         val dialog = AlertDialog.Builder(this).setTitle("Extensions").setView(scroll)
             .setNegativeButton("Close", null).setNeutralButton("Refresh") { _, _ -> VerifiedAddonManager.refresh() }.create()
         addonDialog = dialog
-        showOwnedDialog(dialog) {
+        showOwnedDialog(dialog, owner) {
             addonDialog = null; addonDialogContent = null
             VerifiedAddonManager.cancel()
         }
@@ -2245,14 +2265,19 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
         val content = addonDialogContent ?: return
         content.removeAllViews()
         content.addView(label(VerifiedAddonManager.message.take(600)))
-        if (VerifiedAddonManager.busy) content.addView(android.widget.Button(this).apply {
+        if (VerifiedAddonManager.installing) content.addView(android.widget.Button(this).apply {
             text = "Cancel pending install"; isAllCaps = false
             setOnClickListener { VerifiedAddonManager.cancel() }
         })
         for (extension in VerifiedAddonManager.extensions) {
             val ownership = VerifiedAddonManager.ownership.firstOrNull { it.addonId == extension.id }
-            content.addView(label("\n${extension.metaData.name ?: extension.id} ${extension.metaData.version}\n${extension.id}\n" +
-                if (ownership == null) "Not installed through a verified xite" else "Publisher: ${ownership.publisher}"))
+            val fromMozilla = VerifiedAddonManager.fromMozilla(extension)
+            val source = when {
+                fromMozilla -> "Source: addons.mozilla.org"
+                ownership != null -> "Publisher: ${ownership.publisher}"
+                else -> "Unmanaged extension"
+            }
+            content.addView(label("\n${extension.metaData.name ?: extension.id} ${extension.metaData.version}\n${extension.id}\n$source"))
             fun button(title: String, enabled: Boolean = true, action: () -> Unit) {
                 content.addView(android.widget.Button(this).apply {
                     text = title; isAllCaps = false; isEnabled = enabled && !VerifiedAddonManager.busy
@@ -2271,12 +2296,14 @@ class MainActivity : AppCompatActivity(), WalletHost, AddonHost {
                     .setView(android.widget.ScrollView(this).apply { addView(text) })
                     .setPositiveButton("Close", null).create())
             }
-            if (ownership != null) {
+            if (ownership != null || fromMozilla) {
                 button("Open extension", extension.metaData.enabled) {
                     addonDialog?.dismiss()
                     if (tabs.isNotEmpty()) VerifiedAddonManager.clickAction(extension, currentTab.session)
                 }
                 button(if (extension.metaData.enabled) "Disable" else "Enable") { VerifiedAddonManager.setEnabled(extension, !extension.metaData.enabled) }
+            }
+            if (ownership != null) {
                 button("Update from xite") {
                     val url = EditText(this).apply { setText(ownership.sourceUrl); setSingleLine(true) }
                     showOwnedDialog(AlertDialog.Builder(this).setTitle("Verify an extension update").setView(url)

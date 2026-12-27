@@ -11,15 +11,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoWebExecutor
+import org.mozilla.geckoview.WebRequest
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import uniffi.epix_ffi.AddonAction
@@ -62,6 +67,10 @@ internal object VerifiedAddonManager {
     private var installResult: GeckoResult<WebExtension>? = null
     private var candidate: AddonCandidate? = null
     private var stageUri: String? = null
+    private var stagedReceipt: AddonProfile.Receipt? = null
+    private var mozillaSession: GeckoSession? = null
+    private var cancelDownload: (() -> Unit)? = null
+    private var approved = emptyList<AddonProfile.Receipt>()
     private var updateId: String? = null
     private var pendingConsent: (() -> Unit)? = null
     private val optionalDenials = mutableSetOf<() -> Unit>()
@@ -72,7 +81,8 @@ internal object VerifiedAddonManager {
         private set
     var message: String = "Start the node to manage extensions."
         private set
-    val busy: Boolean get() = refreshing || maintenance || lifecycle.pending != null
+    val installing: Boolean get() = lifecycle.pending != null
+    val busy: Boolean get() = refreshing || maintenance || installing
     val ownership get() = snapshot?.managed.orEmpty()
     val canInstall: Boolean get() = !busy && snapshot?.needsReconciliation == false
 
@@ -146,23 +156,35 @@ internal object VerifiedAddonManager {
             val node = checkNotNull(EmbeddedNodeHost.node) { "Start the node to manage extensions." }
             val storage = checkNotNull(profile)
             val engine = checkNotNull(runtime).webExtensionController.list().await().filterNot { it.isBuiltIn }
+            val receipts = mutableListOf<AddonProfile.Receipt>()
             val state = withContext(Dispatchers.IO) {
                 val opened = if (sessionNode !== node || snapshot == null) node.addonOpenSession(storage.profileId, AddonEngine.GECKO) else checkNotNull(snapshot)
                 val native = storage.ledger()
                 val inventory = engine.map { ext ->
-                    AddonInstalled(ext.id, ext.metaData.version, storage.approvedHash(ext.id, ext.metaData.version, native), ext.metaData.enabled)
+                    // Inventory every ID, but never attest a store package as a verified xite.
+                    val receipt = storage.approvedReceipt(ext.id, ext.metaData.version, native)
+                    if (receipt != null) receipts.add(receipt)
+                    AddonInstalled(ext.id, ext.metaData.version, receipt?.xiteHash, ext.metaData.enabled)
                 }
                 node.addonReconcile(opened.sessionId, AddonInventory(inventory, storage.hasStagedPackages()))
             }
             sessionNode = node; snapshot = state; extensions = engine
+            approved = receipts.filter { receipt ->
+                receipt.fromMozilla || state.managed.any {
+                    it.addonId == receipt.addonId && it.version == receipt.version && it.archiveSha256 == receipt.sha256
+                }
+            }
             // A complete engine inventory is authoritative only after the core has reconciled it.
             if (!state.needsReconciliation) withContext(Dispatchers.IO) {
                 val native = storage.ledger()
                 native.pending?.let { pending ->
-                    val accepted = state.managed.any { it.addonId == pending.addonId && it.version == pending.version && it.archiveSha256 == pending.sha256 }
-                    if (accepted) storage.finishInstall(pending) else storage.clearPending()
+                    if (pending in approved) storage.finishInstall(pending) else storage.clearPending()
                 }
-                native.confirmed.filter { record -> state.managed.none { it.addonId == record.addonId } }.forEach { storage.removed(it.addonId) }
+                for (record in native.confirmed) {
+                    val removed = if (record.fromMozilla) engine.none { it.id == record.addonId }
+                        else state.managed.none { it.addonId == record.addonId }
+                    if (removed) storage.removed(record.addonId)
+                }
             }
             engine.forEach { ext -> if (managed(ext)) bind(ext) }
             message = operationFailure ?: when {
@@ -172,6 +194,7 @@ internal object VerifiedAddonManager {
             }
         } catch (error: Exception) {
             snapshot = null
+            approved = emptyList()
             message = error.message ?: "Extension state is unavailable."
         } finally { refreshing = false; changed() }
     }
@@ -193,20 +216,10 @@ internal object VerifiedAddonManager {
                 check(lifecycle.prepared(request, prepared.operationId, prepared.addonId, prepared.version, prepared.expiresAtMs.toLong())) { "The extension request was cancelled." }
                 candidate = prepared
                 this@VerifiedAddonManager.updateId = updateId
-                verifyCurrentEngine(prepared, updateId)
+                verifyCurrentEngine(prepared.addonId, updateId)
                 val staged = withContext(Dispatchers.IO) { node.addonStage(session.sessionId, prepared.operationId, prepared.archiveSha256) }
-                check(lifecycle.live(request)) { "The extension request was cancelled." }
-                stageUri = Uri.fromFile(File(staged.path)).toString()
-                message = "Checking the Mozilla signature…"; changed()
-                scope.launch {
-                    delay((prepared.expiresAtMs.toLong() - System.currentTimeMillis()).coerceAtLeast(0))
-                    if (lifecycle.pending === request && request.phase != AddonLifecycle.Phase.APPROVED) cancel(request)
-                }
-                val result = checkNotNull(runtime).webExtensionController.install(checkNotNull(stageUri))
-                installResult = result
-                val installed = result.await()
-                check(lifecycle.mayComplete(request, installed.id, installed.metaData.version) && permitted(installed)) { "Installation finished after its approval was cancelled or changed." }
                 val receipt = receipt(prepared)
+                val installed = installStaged(request, File(staged.path), receipt)
                 withContext(Dispatchers.IO) {
                     check(checkNotNull(profile).installedHash(installed.id) == prepared.archiveSha256) { "Installed archive differs from the verified package." }
                     node.addonReport(session.sessionId, prepared.operationId, AddonEngineOutcome.Installed(installed.id, installed.metaData.version, prepared.archiveSha256))
@@ -231,11 +244,90 @@ internal object VerifiedAddonManager {
                     withContext(Dispatchers.IO) { runCatching { node.addonCancel(session.sessionId, request.operationId) } }
                 }
             } finally {
-                pendingConsent?.invoke(); pendingConsent = null
-                if (lifecycle.finish(request)) { installResult = null; candidate = null; stageUri = null; this@VerifiedAddonManager.updateId = null }
-                changed(); refreshNow()
+                finishRequest(request)
             }
         }
+    }
+
+    /** The caller has intercepted a user tap on the Mozilla site before the download starts. */
+    fun installFromMozilla(session: GeckoSession, source: String, cache: File) {
+        checkMain()
+        if (!canInstall || currentHost() == null || session !in sessions) return
+        operationFailure = null
+        val request = lifecycle.begin()
+        mozillaSession = session
+        message = "Downloading the extension from addons.mozilla.org…"; changed()
+        scope.launch {
+            var archive: File? = null
+            try {
+                val file = withContext(Dispatchers.IO) { File.createTempFile("amo-", ".xpi", cache) }
+                archive = file
+                check(lifecycle.live(request)) { "The extension request was cancelled." }
+                val receipt = downloadFromMozilla(source, file)
+                check(lifecycle.prepared(request, null, receipt.addonId, receipt.version, System.currentTimeMillis() + 300_000)) {
+                    "The extension request was cancelled."
+                }
+                verifyCurrentEngine(receipt.addonId, null)
+                val installed = installStaged(request, file, receipt)
+                withContext(Dispatchers.IO) { checkNotNull(profile).finishInstall(receipt) }
+                message = "${installed.metaData.name ?: installed.id} installed."
+            } catch (error: Exception) {
+                if (lifecycle.live(request)) rememberFailure(error, "Could not install the extension from addons.mozilla.org.")
+            } finally {
+                withContext(Dispatchers.IO) { archive?.delete() }
+                finishRequest(request)
+            }
+        }
+    }
+
+    private suspend fun downloadFromMozilla(source: String, file: File): AddonProfile.Receipt {
+        // Use the same Gecko route as the tab. Never follow a redirect to a different package.
+        val executor = GeckoWebExecutor(checkNotNull(runtime))
+        try {
+            return withTimeout(120_000) {
+                val job = coroutineContext.job
+                cancelDownload = { job.cancel() }
+                val flags = GeckoWebExecutor.FETCH_FLAGS_ANONYMOUS or GeckoWebExecutor.FETCH_FLAGS_NO_REDIRECTS
+                val response = executor.fetch(WebRequest.Builder(source).build(), flags).await { it.body?.close() }
+                response.body.use { body ->
+                    check(response.isSecure && response.statusCode == 200 && response.uri == source && !response.redirected && body != null) {
+                        "Unable to download this extension from addons.mozilla.org."
+                    }
+                    cancelDownload = { job.cancel(); runCatching { body.close() } }
+                    withContext(Dispatchers.IO) { MozillaAddon.stage(body, file) { ensureActive() } }
+                }
+            }
+        } finally { cancelDownload = null }
+    }
+
+    private suspend fun installStaged(request: AddonLifecycle.Request, file: File, receipt: AddonProfile.Receipt): WebExtension {
+        check(lifecycle.live(request)) { "The extension request was cancelled." }
+        val uri = Uri.fromFile(file).toString()
+        stageUri = uri
+        stagedReceipt = receipt
+        message = "Checking the Mozilla signature…"; changed()
+        val expiry = scope.launch {
+            delay((request.expiry - System.currentTimeMillis()).coerceAtLeast(0))
+            if (lifecycle.pending === request && request.phase != AddonLifecycle.Phase.APPROVED) cancel(request)
+        }
+        try {
+            val result = checkNotNull(runtime).webExtensionController.install(uri)
+            installResult = result
+            val installed = result.await()
+            check(lifecycle.mayComplete(request, installed.id, installed.metaData.version) && permitted(installed)) {
+                "Installation finished after its approval was cancelled or changed."
+            }
+            return installed
+        } finally { expiry.cancel() }
+    }
+
+    private suspend fun finishRequest(request: AddonLifecycle.Request) {
+        pendingConsent?.invoke(); pendingConsent = null
+        if (lifecycle.finish(request)) {
+            installResult = null; candidate = null; stageUri = null; updateId = null
+            stagedReceipt = null; mozillaSession = null
+        }
+        changed(); refreshNow()
     }
 
     fun cancel() { lifecycle.pending?.let(::cancel) }
@@ -243,6 +335,10 @@ internal object VerifiedAddonManager {
         lifecycle.reconcile(request)
         pendingConsent?.invoke(); pendingConsent = null
         installResult?.cancel()
+        if (mozillaSession != null) {
+            cancelDownload?.invoke()
+            return
+        }
         val session = snapshot ?: return
         scope.launch(Dispatchers.IO) { runCatching { sessionNode?.addonCancel(session.sessionId, request.operationId) } }
     }
@@ -256,9 +352,9 @@ internal object VerifiedAddonManager {
                 val controller = checkNotNull(runtime).webExtensionController
                 if (enabled) {
                     val current = controller.list().await().singleOrNull { it.id == extension.id }
-                    val owned = ownership.singleOrNull { it.addonId == extension.id }
+                    val owned = approval(extension)
                     check(current != null && owned != null && managed(current) && permitted(current)) { "The installed extension changed." }
-                    check(withContext(Dispatchers.IO) { checkNotNull(profile).installedHash(current.id) } == owned.archiveSha256) { "The installed extension archive changed." }
+                    check(withContext(Dispatchers.IO) { checkNotNull(profile).installedHash(current.id) } == owned.sha256) { "The installed extension archive changed." }
                     controller.enable(current, WebExtensionController.EnableSource.USER).await()
                 }
                 else controller.disable(extension, WebExtensionController.EnableSource.USER).await()
@@ -275,7 +371,7 @@ internal object VerifiedAddonManager {
         maintenance = true; changed()
         scope.launch {
             try {
-                val operation = if (managed(extension)) withContext(Dispatchers.IO) { node.addonBeginUninstall(session.sessionId, extension.id) } else null
+                val operation = if (managed(extension) && !fromMozilla(extension)) withContext(Dispatchers.IO) { node.addonBeginUninstall(session.sessionId, extension.id) } else null
                 checkNotNull(runtime).webExtensionController.uninstall(extension).awaitVoid()
                 withContext(Dispatchers.IO) {
                     if (operation != null) node.addonReport(session.sessionId, operation.operationId, AddonEngineOutcome.Uninstalled(extension.id))
@@ -299,6 +395,7 @@ internal object VerifiedAddonManager {
         extensions.filter(::managed).forEach { bindSession(it, session) }
     }
     fun unbindSession(session: GeckoSession) {
+        if (session === mozillaSession) cancel()
         sessions.remove(session)
         pageActions.keys.filter { it.second === session }.forEach { pageActions.remove(it) }
         extensions.forEach { session.webExtensionController.setTabDelegate(it, null); session.webExtensionController.setActionDelegate(it, null) }
@@ -347,22 +444,32 @@ internal object VerifiedAddonManager {
             val result = GeckoResult<WebExtension.PermissionPromptResponse>()
             val denied = WebExtension.PermissionPromptResponse(false, false, false)
             val request = lifecycle.pending
-            val prepared = candidate
-            if (request == null || prepared == null || !permitted(extension) || AddonPolicy.conflicts(permissions.asList()) ||
+            val receipt = stagedReceipt
+            if (request == null || receipt == null || !permitted(extension) || AddonPolicy.conflicts(permissions.asList()) ||
                 extension.metaData.downloadUrl != stageUri ||
                 !lifecycle.prompt(request, extension.id, extension.metaData.version, System.currentTimeMillis())) return GeckoResult.fromValue(denied)
             val host = currentHost() ?: return GeckoResult.fromValue(denied)
             var settled = false
             fun deny() { if (!settled) { settled = true; result.complete(denied) } }
             pendingConsent = ::deny
-            val text = "Publisher: ${prepared.publisher}\nPackage: ${prepared.innerPath}\nExtension: ${extension.id}\nVersion: ${extension.metaData.version}\n\nMozilla signature verified.\n\nRequired permissions and host access:\n${(prepared.requiredPermissions + prepared.hostPermissions + permissions.toList() + origins.toList()).distinct().joinToString("\n").ifEmpty { "None" }}\n\nData collection:\n${dataCollectionPermissions.joinToString("\n").ifEmpty { "None" }}\n\nXites share this browser's loopback host. Host access can cover multiple xites, not just the publisher."
-            host.askAddonPermission("Install ${extension.metaData.name ?: prepared.name}?", text) { allowed ->
+            val xite = candidate
+            val source = if (xite == null) "Source: addons.mozilla.org"
+                else "Publisher: ${xite.publisher}\nPackage: ${xite.innerPath}"
+            val meta = extension.metaData
+            val access = (xite?.requiredPermissions.orEmpty() + xite?.hostPermissions.orEmpty() +
+                meta.requiredPermissions + meta.requiredOrigins + permissions + origins).distinct()
+            val collection = (meta.requiredDataCollectionPermissions.toList() + dataCollectionPermissions).distinct()
+            val text = "$source\nExtension: ${extension.id}\nVersion: ${meta.version}\n\nMozilla signature verified.\n\n" +
+                "Required permissions and host access:\n${access.joinToString("\n").ifEmpty { "None" }}\n\n" +
+                "Data collection:\n${collection.joinToString("\n").ifEmpty { "None" }}\n\n" +
+                "Xites share this browser's loopback host. Host access can cover multiple xites."
+            host.askAddonPermission("Install ${meta.name ?: xite?.name ?: extension.id}?", text) { allowed ->
                 if (!allowed || settled || !lifecycle.live(request)) { deny(); return@askAddonPermission }
                 scope.launch {
                     try {
-                        verifyCurrentEngine(prepared, updateId)
+                        verifyCurrentEngine(receipt.addonId, updateId)
                         check(!settled && lifecycle.approve(request, System.currentTimeMillis())) { "The approval expired or was cancelled." }
-                        withContext(Dispatchers.IO) { checkNotNull(profile).beginInstall(receipt(prepared)) }
+                        withContext(Dispatchers.IO) { checkNotNull(profile).beginInstall(receipt) }
                         if (!settled && lifecycle.live(request)) {
                             settled = true; result.complete(WebExtension.PermissionPromptResponse(true, false, false))
                         } else deny()
@@ -374,14 +481,14 @@ internal object VerifiedAddonManager {
         override fun onUpdatePrompt(extension: WebExtension, newPermissions: Array<String>, newOrigins: Array<String>, newDataCollectionPermissions: Array<String>): GeckoResult<AllowOrDeny> = GeckoResult.deny()
         override fun onOptionalPrompt(extension: WebExtension, permissions: Array<String>, origins: Array<String>, dataCollectionPermissions: Array<String>): GeckoResult<AllowOrDeny> {
             if (busy || !managed(extension) || !permitted(extension) || !AddonPolicy.permits(extension.id, permissions.toList(), emptyList())) return GeckoResult.deny()
-            val owner = ownership.singleOrNull { it.addonId == extension.id } ?: return GeckoResult.deny()
+            val owner = approval(extension) ?: return GeckoResult.deny()
             val host = currentHost() ?: return GeckoResult.deny()
             val result = GeckoResult<AllowOrDeny>(); var settled = false
             lateinit var deny: () -> Unit
             fun answer(allowed: Boolean) {
                 if (settled) return
                 settled = true; optionalDenials.remove(deny)
-                result.complete(if (allowed && !busy && currentHost() === host && owner in ownership && managed(extension)) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
+                result.complete(if (allowed && !busy && currentHost() === host && owner == approval(extension)) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
             }
             deny = { answer(false) }; optionalDenials.add(deny)
             host.askAddonPermission("Additional extension permissions", "${extension.metaData.name ?: extension.id}\n\n${(permissions.toList() + origins.toList() + dataCollectionPermissions.toList()).joinToString("\n")}\n\nLoopback host access may cover multiple xites.", ::answer)
@@ -389,16 +496,16 @@ internal object VerifiedAddonManager {
         }
     }
 
-    private suspend fun verifyCurrentEngine(value: AddonCandidate, updating: String?) {
+    private suspend fun verifyCurrentEngine(addonId: String, updating: String?) {
         val current = checkNotNull(runtime).webExtensionController.list().await()
-        val existing = current.filter { it.id == value.addonId }
+        val existing = current.filter { it.id == addonId }
         val storage = checkNotNull(profile)
         val expected = snapshot?.managed?.firstOrNull { it.addonId == updating }
         if (updating == null) {
-            check(existing.isEmpty()) { "This extension ID was installed outside this request." }
-            check(withContext(Dispatchers.IO) { storage.installedHash(value.addonId) } == null) { "This extension ID already has a profile archive." }
+            check(existing.isEmpty()) { "This extension is already installed. Manage it in Extensions." }
+            check(withContext(Dispatchers.IO) { storage.installedHash(addonId) } == null) { "This extension ID already has a profile archive." }
         } else {
-            check(updating == value.addonId && expected != null && existing.size == 1 && existing.single().metaData.version == expected.version && permitted(existing.single())) { "The installed extension changed while verifying its update." }
+            check(updating == addonId && expected != null && existing.size == 1 && existing.single().metaData.version == expected.version && permitted(existing.single())) { "The installed extension changed while verifying its update." }
             check(withContext(Dispatchers.IO) { storage.installedHash(updating) } == expected.archiveSha256) { "The installed extension archive changed." }
         }
         check(!withContext(Dispatchers.IO) { storage.hasStagedPackages() }) { "Another extension update is staged." }
@@ -425,7 +532,11 @@ internal object VerifiedAddonManager {
         extension.metaData.blocklistState == WebExtension.BlocklistStateFlags.NOT_BLOCKED &&
         AddonPolicy.permits(extension.id, extension.metaData.requiredPermissions.toList(),
             extension.metaData.optionalPermissions.toList() + extension.metaData.grantedOptionalPermissions)
-    private fun managed(extension: WebExtension): Boolean = snapshot?.managed?.any { it.addonId == extension.id && it.version == extension.metaData.version } == true
+    private fun approval(extension: WebExtension) = approved.singleOrNull {
+        it.addonId == extension.id && it.version == extension.metaData.version
+    }
+    fun fromMozilla(extension: WebExtension) = approval(extension)?.fromMozilla == true
+    private fun managed(extension: WebExtension) = approval(extension) != null
     private fun currentHost(): AddonHost? = host.get()?.takeIf { it.addonHostActive }
     private fun changed() { currentHost()?.onAddonsChanged() }
     private fun checkMain() = check(Looper.myLooper() === Looper.getMainLooper())
@@ -434,10 +545,11 @@ internal object VerifiedAddonManager {
     }
 }
 
-internal suspend fun <T : Any> GeckoResult<T>.await(): T = suspendCancellableCoroutine { continuation ->
+internal suspend fun <T : Any> GeckoResult<T>.await(discard: (T) -> Unit = {}): T = suspendCancellableCoroutine { continuation ->
     val main = Handler(Looper.getMainLooper())
     withHandler(main).accept({ value ->
-        if (continuation.isActive) { if (value != null) continuation.resume(value) else continuation.resumeWithException(IllegalStateException("Gecko returned no result")) }
+        if (value != null) continuation.resume(value) { _, unused, _ -> runCatching { discard(unused) } }
+        else if (continuation.isActive) continuation.resumeWithException(IllegalStateException("Gecko returned no result"))
     }, { error -> if (continuation.isActive) continuation.resumeWithException(error ?: IllegalStateException("Gecko operation failed")) })
     continuation.invokeOnCancellation { main.post { cancel() } }
 }

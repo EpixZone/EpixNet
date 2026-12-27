@@ -20,7 +20,10 @@ import java.security.SecureRandom
 
 /** Pinned GeckoView profile layout. Unsupported layouts stop before Gecko activation. */
 internal class AddonProfile private constructor(val directory: File, val profileId: String) {
-    data class Receipt(val addonId: String, val version: String, val sha256: String)
+    data class Receipt(val addonId: String, val version: String, val sha256: String, val fromMozilla: Boolean = false) {
+        // Mozilla store approvals must never be used as evidence of a xite publisher.
+        val xiteHash: String? get() = if (fromMozilla) null else sha256
+    }
     data class Ledger(val confirmed: List<Receipt>, val pending: Receipt?)
     val configFile: File get() = File(directory, CONFIG_FILE)
 
@@ -36,21 +39,41 @@ internal class AddonProfile private constructor(val directory: File, val profile
     fun ledger(): Ledger {
         val file = File(directory, LEDGER_FILE)
         check(file.exists()) { "Extension ownership receipts are missing" }
-        val input = DataInputStream(ByteArrayInputStream(readRegular(file, 128 * 1024)))
-        check(input.readUTF() == "epix-gecko-addons-1") { "Unsupported extension receipt format" }
+        val input = DataInputStream(ByteArrayInputStream(readRegular(file, MAX_LEDGER_BYTES)))
+        // The original format covered only xites, including any pending approval.
+        val hasSource = when (input.readUTF()) {
+            "epix-gecko-addons-1" -> false
+            LEDGER_FORMAT -> true
+            else -> error("Unsupported extension receipt format")
+        }
         check(input.readUTF() == profileId) { "Extension receipts belong to a different profile" }
-        fun receipt(): Receipt = Receipt(input.readUTF(), input.readUTF(), input.readUTF()).also {
-            check(validId(it.addonId) && it.version.isNotBlank() && it.version.length <= 128 && hex64(it.sha256)) {
+        fun flag(): Boolean = when (input.readUnsignedByte()) {
+            0 -> false
+            1 -> true
+            else -> error("Invalid extension receipt flag")
+        }
+        fun receipt() = Receipt(input.readUTF(), input.readUTF(), input.readUTF(), hasSource && flag())
+        val count = input.readInt()
+        check(count in 0..MAX_RECEIPTS) { "Too many extension receipts" }
+        val confirmed = List(count) { receipt() }
+        val pending = if (flag()) receipt() else null
+        check(input.available() == 0) { "Unexpected extension receipt data" }
+        return Ledger(confirmed, pending).also(::validateLedger)
+    }
+
+    private fun validateLedger(ledger: Ledger) {
+        val owners = ledger.confirmed.associateByTo(mutableMapOf()) { it.addonId }
+        check(owners.size == ledger.confirmed.size) { "Duplicate extension receipt" }
+        for (receipt in ledger.confirmed + listOfNotNull(ledger.pending)) {
+            check(validId(receipt.addonId) && receipt.version.isNotBlank() && receipt.version.length <= 128 && hex64(receipt.sha256)) {
                 "Invalid extension receipt"
             }
         }
-        val count = input.readInt()
-        check(count in 0..128) { "Too many extension receipts" }
-        val confirmed = List(count) { receipt() }
-        check(confirmed.map { it.addonId }.distinct().size == count) { "Duplicate extension receipt" }
-        val pending = if (input.readBoolean()) receipt() else null
-        check(input.available() == 0) { "Unexpected extension receipt data" }
-        return Ledger(confirmed, pending)
+        ledger.pending?.let { pending ->
+            val previous = owners.put(pending.addonId, pending)
+            check(previous == null || previous.fromMozilla == pending.fromMozilla) { "Extension source changed during update" }
+        }
+        check(owners.size <= MAX_RECEIPTS) { "Too many extension receipts" }
     }
 
     /** Call only before engine handoff, while no install is in progress. */
@@ -82,11 +105,11 @@ internal class AddonProfile private constructor(val directory: File, val profile
     }
 
     /** Unknown engine IDs are still inventoried, but never serve as native approval receipts. */
-    fun approvedHash(id: String, version: String, receipts: Ledger): String? {
+    fun approvedReceipt(id: String, version: String, receipts: Ledger): Receipt? {
         val matching = (receipts.confirmed + listOfNotNull(receipts.pending)).filter { it.addonId == id && it.version == version }
         if (matching.isEmpty()) return null
-        val digest = installedHash(id)
-        return digest?.takeIf { value -> matching.any { it.sha256 == value } }
+        val digest = installedHash(id) ?: return null
+        return matching.firstOrNull { it.sha256 == digest }
     }
 
     fun stagedHash(id: String): String? {
@@ -119,7 +142,7 @@ internal class AddonProfile private constructor(val directory: File, val profile
             val digest = installedHash(receipt.addonId)
             val approvedReplacement = state.pending?.takeIf { it.addonId == receipt.addonId }
             check(digest == null || digest == receipt.sha256 || digest == approvedReplacement?.sha256) {
-                "A managed extension changed without a verified xite approval"
+                "A managed extension changed without approval"
             }
         }
         state.pending?.let { pending ->
@@ -155,19 +178,27 @@ internal class AddonProfile private constructor(val directory: File, val profile
     }
 
     private fun writeLedger(ledger: Ledger) {
+        validateLedger(ledger)
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { out ->
-            out.writeUTF("epix-gecko-addons-1"); out.writeUTF(profileId)
-            fun receipt(r: Receipt) { out.writeUTF(r.addonId); out.writeUTF(r.version); out.writeUTF(r.sha256) }
+            out.writeUTF(LEDGER_FORMAT); out.writeUTF(profileId)
+            fun receipt(r: Receipt) {
+                out.writeUTF(r.addonId); out.writeUTF(r.version); out.writeUTF(r.sha256)
+                out.writeBoolean(r.fromMozilla)
+            }
             out.writeInt(ledger.confirmed.size); ledger.confirmed.forEach(::receipt)
             out.writeBoolean(ledger.pending != null); ledger.pending?.let(::receipt)
         }
+        check(bytes.size() <= MAX_LEDGER_BYTES) { "Extension receipts exceed the storage limit" }
         atomicWrite(File(directory, LEDGER_FILE), bytes.toByteArray())
     }
 
     companion object {
         private const val CONFIG_FILE = "epix-addon-runtime.yaml"
         private const val LEDGER_FILE = "epix-addon-receipts.bin"
+        private const val LEDGER_FORMAT = "epix-gecko-addons-2"
+        private const val MAX_LEDGER_BYTES = 128 * 1024
+        private const val MAX_RECEIPTS = 128
         private const val ID_FILE = "epix-addon-profile-id"
         private const val PIN_FILE = "epix-gecko-profile-path"
         private const val MAX_ARCHIVE = 32L * 1024 * 1024

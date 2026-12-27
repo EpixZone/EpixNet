@@ -10,6 +10,25 @@ long-press the Epix icon, then choose **Extensions**. Enter the package's xite
 URL, review its publisher, extension identity and permissions, then approve the native install
 prompt. Closing or cancelling the review does not approve an installation.
 
+## Mozilla Add-ons on Android
+
+In **Extensions**, choose **Browse Mozilla Add-ons**, or visit
+[addons.mozilla.org](https://addons.mozilla.org/android/) in an EpixNet tab.
+On a compatible extension's page, tap **Add to Firefox**. Review the source,
+extension ID, version and permissions, then choose **Allow** or **Cancel**.
+You can open, disable or remove the extension from **Extensions**.
+
+Only a tap on a package link on Mozilla's site starts this flow. EpixNet uses
+the browser's current network route and checks the Mozilla signature. The
+same restrictions on extension permissions apply. Themes and extensions
+without an explicit ID are unsupported. Other sites' downloads still use
+the Android file picker.
+
+Mozilla installations have separate approval records. They cannot replace
+an installed extension or use **Update from xite**. To install another
+version from Mozilla, remove the current version first. Removal can erase
+the extension's settings.
+
 ## Publishing and updating
 
 Publish the unchanged Mozilla-signed XPI under the xite's signed `files` or
