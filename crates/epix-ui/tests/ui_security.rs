@@ -345,11 +345,24 @@ async fn xite_origin_cannot_read_or_submit_node_configuration() {
 async fn configuration_navigation_uses_node_origin_and_preserves_valid_posts() {
     let (state, router) = test_server().await;
     state.set_ui_port(45678).await;
-    let response = router.clone().oneshot(get("/Config", &[
-        ("host", "dashboard.epix"), ("sec-fetch-mode", "navigate"),
-    ])).await.unwrap();
+    let from_xite = [("host", "dashboard.epix"), ("sec-fetch-mode", "navigate")];
+    // The browser profile's proxy listener.
+    let proxy = UiServer::new(state.clone()).browser_router();
+    let response = proxy.clone().oneshot(get("/Config", &from_xite)).await.unwrap();
+    assert_eq!(response.status(), 307);
+    // A node that others may reach shows no mark: they could read it.
+    assert_eq!(response.headers()["location"], "http://127.0.0.1:45678/Config");
+    state.set_ui_loopback(true).await;
+    // The node's own port answers a xite Host from any browser: no mark.
+    let response = router.clone().oneshot(get("/Config", &from_xite)).await.unwrap();
     assert_eq!(response.status(), 307);
     assert_eq!(response.headers()["location"], "http://127.0.0.1:45678/Config");
+    // The browser that routes xite hosts gets the mark that sends the
+    // page's corner button back to this host.
+    let response = proxy.oneshot(get("/Config/", &from_xite)).await.unwrap();
+    assert_eq!(response.status(), 307);
+    return_mark(&response, "/Config");
+    state.set_ui_loopback(false).await;
 
     let response = router.clone().oneshot(get("/Config", &[
         ("host", "127.0.0.1:45678"), ("sec-fetch-mode", "navigate"),
@@ -387,6 +400,17 @@ async fn configuration_navigation_uses_node_origin_and_preserves_valid_posts() {
 async fn body(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.unwrap();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The mark a xite host adds when it hands a navigation over to `page` on
+/// the node origin. Random, so that only the node's own redirect can set it.
+fn return_mark(response: &axum::response::Response, page: &str) -> String {
+    let location = response.headers()["location"].to_str().unwrap();
+    let mark = location
+        .strip_prefix(&format!("http://127.0.0.1:45678{page}?home="))
+        .unwrap_or_else(|| panic!("{location}"));
+    assert!(mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit()), "{location}");
+    mark.to_string()
 }
 
 /// In host mode a xite page runs on its own content host (`name.content.epix`)
@@ -511,11 +535,42 @@ async fn content_host_cannot_reach_node_control_pages() {
 
     // The dashboard page links to these as top-level navigations: they move
     // to the node origin, where the xite page cannot read them.
-    for uri in ["/Plugins", "/Stats", "/Backup"] {
-        let response = send(get(uri, &[host, navigate, ("sec-fetch-dest", "document")])).await;
+    // The slash forms go to the bare page: the node origin's own redirect
+    // of a slash form would drop the mark.
+    state.set_homepage("dashboard.epix");
+    state.set_ui_loopback(true).await;
+    let document = ("sec-fetch-dest", "document");
+    // The browser profile's proxy listener. Only a request that came in
+    // there is from a browser that routes xite hosts, and gets the mark.
+    let proxy = UiServer::new(state.clone()).browser_router();
+    let proxied = |request: axum::extract::Request| {
+        let proxy = proxy.clone();
+        async move { proxy.oneshot(epix_ui::rewrite_proxy_host(request)).await.unwrap() }
+    };
+    for uri in ["/Plugins", "/Stats", "/Backup", "/Plugins/", "/Stats/", "/Backup/"] {
+        let page = uri.trim_end_matches('/');
+        let response = send(get(uri, &[host, navigate, document])).await;
         assert_eq!(response.status(), 307, "{uri}");
-        assert_eq!(response.headers()["location"], format!("http://127.0.0.1:45678{uri}").as_str());
+        assert_eq!(response.headers()["location"], format!("http://127.0.0.1:45678{page}").as_str());
+        let response = proxied(get(uri, &[host, navigate, document])).await;
+        assert_eq!(response.status(), 307, "{uri}");
+        let mark = return_mark(&response, page);
+        // The page there holds the same mark, and the host to go back to.
+        let response = send(get(&format!("{page}?home={mark}"), &[node, navigate, document])).await;
+        assert_eq!(response.status(), 200, "{page}");
+        let held = format!("data-proxy-home='//dashboard.epix/' data-proxy-mark='{mark}'");
+        assert!(body(response).await.contains(&held), "{page}");
     }
+    // On a node that others reach, anyone could read the mark off a page or
+    // off the redirect and put it in a link. Such a node shows none.
+    state.set_ui_loopback(false).await;
+    let response = proxied(get("/Stats/", &[host, navigate, document])).await;
+    assert_eq!(response.headers()["location"], "http://127.0.0.1:45678/Stats");
+    let response = send(get("/Stats", &[node, navigate, document])).await;
+    assert_eq!(response.status(), 200);
+    let page = body(response).await;
+    assert!(page.contains("class='fixbutton'") && !page.contains("data-proxy-mark='"), "{page}");
+    state.set_ui_loopback(true).await;
     // The xite export stays with its own check of the page against the xite
     // it names (the dashboard's "Save as .zip"): the gate lets it through.
     let response = send(get("/EpixNet-Internal/Zip?address=1Source", &fetch)).await;

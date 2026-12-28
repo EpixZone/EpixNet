@@ -105,6 +105,7 @@ impl AppState {
     // can be the first new evidence even when a tracker or PEX adds no rows.
     pub(super) async fn pooled_peer_ready(&self, peer: PeerAddr) {
         let now = super::now_secs();
+        self.forget_dial_failures([&peer]);
         let seed = self.tracker_seed_peers().await.contains(&peer);
         for (address, x) in self.xites.write().await.iter_mut() {
             if !x.settings.serving {
@@ -133,6 +134,8 @@ impl AppState {
         {
             return;
         }
+        // It just answered an announce.
+        self.forget_dial_failures([peer]);
         let mut xites = self.xites.write().await;
         let Some(x) = xites
             .get_mut(address)
@@ -307,7 +310,7 @@ impl AppState {
     /// overlay that is still bootstrapping, or poison a peer's dial backoff.
     pub async fn update_candidate_peers(&self, address: &str, limit: usize) -> Vec<PeerAddr> {
         let peers = self.fetch_candidate_peers(address, limit).await;
-        self.finish_update_candidates(address, peers, Some(limit)).await
+        self.finish_update_candidates(address, peers, Some(limit), false).await
     }
 
     /// Use the same eligibility checks as the eventual root probes. Even
@@ -323,7 +326,7 @@ impl AppState {
     ) -> Vec<PeerAddr> {
         let nets = self.dialable_networks().await;
         let opener = self.link_opener().await;
-        let peers = {
+        let table = {
             let xites = self.xites.read().await;
             let Some(xite) = xites.get(address) else { return Vec::new() };
             xite.peers.connectable_for_updates_with_live(
@@ -334,14 +337,29 @@ impl AppState {
                 |peer| opener.as_ref().is_some_and(|o| o.control_link_reusable(peer)),
             )
         };
-        let peers = self.append_fetch_seeds(address, peers).await;
-        let mut peers = self.finish_update_candidates(address, peers, None).await;
+        // A seed whose last dial failed waits its turn. When that leaves
+        // nobody to dial it is asked after all: the failure may have been a
+        // cold route. "Nobody" is judged on the finished list, because the
+        // last step can still drop a seed that looked ready.
+        let mut peers = Vec::new();
+        for hold_failed in [true, false] {
+            let seeded = self.append_fetch_seeds(address, table.clone(), hold_failed).await;
+            peers = self.finish_update_candidates(address, seeded, None, hold_failed).await;
+            if !peers.is_empty() {
+                break;
+            }
+        }
         super::interleave_networks(&mut peers);
         peers
     }
 
+    /// `hold_failed` is the root check's: see [`Self::append_fetch_seeds`].
     async fn finish_update_candidates(
-        &self, address: &str, mut peers: Vec<PeerAddr>, shared_limit: Option<usize>,
+        &self,
+        address: &str,
+        mut peers: Vec<PeerAddr>,
+        shared_limit: Option<usize>,
+        hold_failed: bool,
     ) -> Vec<PeerAddr> {
         let seed = self.xites.read().await.get(address).and_then(|x| x.sync.seed.clone());
         if let Some(seed) = seed {
@@ -354,7 +372,10 @@ impl AppState {
                 .contains(&epix_xite::Tracker::Epix(seed.clone()));
             let known = peers.contains(&seed);
             peers.retain(|p| p != &seed);
-            if (known || bootstrap) && !self.is_own_peer(&seed).await {
+            // A default tracker comes back even when the list left it out.
+            // That must not undo the hold on one whose last dial failed.
+            let held = hold_failed && !known && self.recently_unreachable(&seed);
+            if (known || bootstrap) && !held && !self.is_own_peer(&seed).await {
                 peers.insert(1.min(peers.len()), seed);
             }
         }
@@ -539,6 +560,8 @@ impl AppState {
         if !self.xite_update_is_current(address, generation).await {
             return None;
         }
+        // What follows only looks for new records. It is not "updating".
+        self.end_xite_root_stage(address).await;
         if !users_first || matches!(root, Ok(true)) {
             changed |= self.pull_user_content(address, generation).await.changed;
         }

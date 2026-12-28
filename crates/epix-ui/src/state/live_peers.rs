@@ -222,6 +222,9 @@ mod tests {
             state.hosts_for(alias, Some(&root), false),
             LiveHosts::default()
         );
+        // The stats page shows the same figure beside its own peer counts,
+        // which here are empty: no address was ever saved for this xite.
+        assert!(state.stats_html().await.contains("<td>2</td><td>0/0/0</td>"));
         assert_eq!(events.len(), 2);
         for _ in 0..2 {
             let event = events.try_recv().unwrap();

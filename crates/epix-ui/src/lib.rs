@@ -558,13 +558,15 @@ Add it to the ui_host config key, or access the UI                  by IP."
             .into_response();
     }
 
+    let proxied = req.extensions().get::<BrowserProxy>().is_some();
     if is_operator_path(req.uri().path()) {
-        if let Some(response) = operator_origin_gate(&ctx, req.headers(), req.uri().path(), req.method(), &host_raw).await {
+        let gate = operator_origin_gate(&ctx, req.headers(), req.uri().path(), req.method(), &host_raw, proxied);
+        if let Some(response) = gate.await {
             return response;
         }
     }
 
-    if let Some(response) = content_host_node_route(&ctx, req.method(), req.uri().path(), &host_raw).await {
+    if let Some(response) = content_host_node_route(&ctx, req.method(), req.uri().path(), &host_raw, proxied).await {
         return response;
     }
 
@@ -636,6 +638,66 @@ fn is_operator_path(path: &str) -> bool {
     matches!(path, "/Config" | "/Config/") || path.starts_with(file_revert::PREFIX)
 }
 
+/// The query key a node page is opened with when a xite host hands the
+/// navigation over to the node origin. The page's corner button then goes
+/// back to the homepage on its own host ([`FIXBUTTON_RETURN_JS`]).
+///
+/// Its plain link is to the node origin's copy of the homepage. There the
+/// node cannot tell which browser is asking, so a dashboard reached that way
+/// has to warn about the browser's routing, also in Epix Browser with
+/// everything set to private.
+const PROXY_RETURN_KEY: &str = "home";
+
+/// The value that goes with [`PROXY_RETURN_KEY`]: random, one per run. A
+/// link someone else wrote must not carry it: it would point the button at
+/// a xite host in a browser that has no way to reach one. So it is shown
+/// only where such a writer cannot read it ([`shown_return_mark`]). It
+/// guards nothing else. `None` without a random source: then no page
+/// returns to a xite host.
+fn proxy_return_mark() -> Option<&'static str> {
+    static MARK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MARK.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok().map(|()| hex::encode(bytes))
+    })
+    .as_deref()
+}
+
+/// The return mark, on a node that may show it: one whose UI only this
+/// machine reaches. That is a loopback listener that is not a restricted
+/// gateway and has no extra host names for a reverse proxy (`ui_host`).
+/// Anywhere else a visitor could read the mark off a page and put it in a
+/// link. Xite script cannot read it. It runs on a content host or on an
+/// opaque origin: node pages are moved or refused there
+/// ([`content_host_node_route`]), one served on any other host is
+/// cross-origin to it with no CORS grant, and the redirect that carries the
+/// mark leaves its origin.
+async fn shown_return_mark(state: &AppState) -> Option<&'static str> {
+    let published = state
+        .config_get("ui_host")
+        .await
+        .is_some_and(|hosts| hosts.as_str().is_some_and(|hosts| !hosts.trim().is_empty()));
+    if state.ui_is_loopback().await && !state.ui_restrict().await && !published {
+        proxy_return_mark()
+    } else {
+        None
+    }
+}
+
+/// Move a navigation from a xite host to the same node page on the node
+/// origin, where xite script cannot read it.
+///
+/// `proxied`: the request came in on the browser profile's proxy listener
+/// ([`UiServer::browser_router`]), so this browser does route xite hosts.
+/// Only then does the page learn that it can go back to one. The node's own
+/// port answers a xite Host from any browser.
+async fn node_page_redirect(ctx: &Ctx, path: &str, proxied: bool) -> Response {
+    let port = ctx.state.ui_port().await;
+    let mark = if proxied { shown_return_mark(&ctx.state).await } else { None };
+    let returns = mark.map(|mark| format!("?{PROXY_RETURN_KEY}={mark}")).unwrap_or_default();
+    Redirect::temporary(&format!("http://127.0.0.1:{port}{path}{returns}")).into_response()
+}
+
 /// A same-origin xite request is not a node-operator request: proxy hosts have
 /// their own origin. Move operator navigation to the node origin, and refuse
 /// writes on xite hosts even when a caller knows the node's CSRF token.
@@ -645,16 +707,18 @@ async fn operator_origin_gate(
     path: &str,
     method: &axum::http::Method,
     host: &str,
+    proxied: bool,
 ) -> Option<Response> {
     if ctx.state.ui_restrict().await {
         return Some((StatusCode::FORBIDDEN, "Node controls are disabled on this gateway").into_response());
     }
     if is_proxy_host(strip_port(host)) {
-        return Some(if matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD) {
-            let target = if path.starts_with(file_revert::PREFIX) { path } else { "/Config" };
-            Redirect::temporary(&format!("http://127.0.0.1:{}{target}", ctx.state.ui_port().await)).into_response()
-        } else {
+        return Some(if !matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD) {
             (StatusCode::FORBIDDEN, "Open node controls on the node's own origin").into_response()
+        } else if path.starts_with(file_revert::PREFIX) {
+            Redirect::temporary(&format!("http://127.0.0.1:{}{path}", ctx.state.ui_port().await)).into_response()
+        } else {
+            node_page_redirect(ctx, "/Config", proxied).await
         });
     }
     // Always protect the token, even if general cross-xite CORS checks are off.
@@ -687,6 +751,7 @@ async fn content_host_node_route(
     method: &axum::http::Method,
     path: &str,
     host: &str,
+    proxied: bool,
 ) -> Option<Response> {
     content_host_xite(strip_port(host))?;
     if !is_global_path(path) || is_operator_path(path) {
@@ -706,9 +771,9 @@ async fn content_host_node_route(
         return None;
     }
     if read && matches!(path, "/Plugins" | "/Plugins/" | "/Stats" | "/Stats/" | "/Backup" | "/Backup/") {
-        return Some(
-            Redirect::temporary(&format!("http://127.0.0.1:{}{path}", ctx.state.ui_port().await)).into_response(),
-        );
+        // To the bare form: the node origin would redirect the slash form
+        // once more, and that redirect drops the query.
+        return Some(node_page_redirect(ctx, path.trim_end_matches('/'), proxied).await);
     }
     Some((StatusCode::FORBIDDEN, "Open node pages on the node's own origin").into_response())
 }
@@ -2178,7 +2243,7 @@ async fn serve_plugins_page(State(ctx): State<Ctx>) -> Response {
     let theme = ctx.state.theme_class().await;
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_plugins_page(&states, &homepage, &theme, ctx.state.ui_csrf_token()),
+        render_plugins_page(&states, PageHome::of(&ctx.state, &homepage).await, &theme, ctx.state.ui_csrf_token()),
     )
         .into_response()
 }
@@ -2221,7 +2286,7 @@ fn plugin_description(name: &str) -> &'static str {
 /// no-JS fallback where each click applies directly.
 fn render_plugins_page(
     states: &[(String, bool, bool)],
-    homepage: &str,
+    home: PageHome<'_>,
     theme: &str,
     csrf: &str,
 ) -> String {
@@ -2264,7 +2329,7 @@ fn render_plugins_page(
          </div>{PLUGINS_PAGE_JS}",
         csrf = esc(csrf),
     );
-    page_shell("Plugins", "Plugins", "", &body, homepage, theme)
+    page_shell("Plugins", "Plugins", "", &body, home, theme)
 }
 
 /// Client script for the plugin manager: stage toggle clicks, show the
@@ -2496,7 +2561,7 @@ fn render_restarting_page(theme: &str, data_move: bool, managed_browser: bool) -
              When the EpixNet tray is ready, close this browser window and open Epix Browser from the tray. \
              This window uses the previous folder's browser profile.</p>\
              <p class='sub'>Browser profiles and wallet extension storage remain in their original folder. \
-             The original node data is also kept as a backup.</p>", "", theme);
+             The original node data is also kept as a backup.</p>", PageHome::default(), theme);
     }
     let body = "<meta http-equiv='refresh' content='6;url=/Config'>\
         <p class='sub'>EpixNet is restarting. This page returns to the settings when the node is back - \
@@ -2512,7 +2577,7 @@ fn render_restarting_page(theme: &str, data_move: bool, managed_browser: bool) -
         }).catch(function(){});\
         },1000);\
         })();</script>";
-    page_shell("Restarting", "Restarting EpixNet", "", body, "", theme)
+    page_shell("Restarting", "Restarting EpixNet", "", body, PageHome::default(), theme)
 }
 
 /// Percent-encode a query-parameter value or one URL path segment.
@@ -2564,6 +2629,7 @@ async fn serve_stats_page(State(ctx): State<Ctx>) -> Response {
         .replace("<table>", "<div class='overflow'><table>")
         .replace("</table>", "</table></div>");
     let homepage = ctx.state.homepage().await.unwrap_or_default();
+    let home = PageHome::of(&ctx.state, &homepage).await;
     let theme = ctx.state.theme_class().await;
     let styled = format!(
         "<style>\
@@ -2579,7 +2645,7 @@ async fn serve_stats_page(State(ctx): State<Ctx>) -> Response {
          </style>\
          <div class='stats-wrap'>{body}</div>"
     );
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], page_shell("Stats", "Stats", "", &styled, &homepage, &theme))
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], page_shell("Stats", "Stats", "", &styled, home, &theme))
         .into_response()
 }
 
@@ -2912,7 +2978,7 @@ fn render_file_manager(address: &str, inner: &str, entries: &[Value], theme: &st
          {evx}<div class='files'>{rows}</div>"
     );
     // From the file browser, the fixbutton returns to the xite being browsed.
-    page_shell("Files", &heading, "", &body, address, theme)
+    page_shell("Files", &heading, "", &body, PageHome::plain(address), theme)
 }
 
 /// Design tokens + shared styles for the server-rendered admin pages, adapted
@@ -3026,7 +3092,7 @@ fn page_shell(
     heading: &str,
     subtitle: &str,
     body: &str,
-    homepage: &str,
+    home: PageHome<'_>,
     theme: &str,
 ) -> String {
     let sub = if subtitle.is_empty() {
@@ -3035,30 +3101,88 @@ fn page_shell(
         format!("<p class='sub'>{subtitle}</p>")
     };
     let markup = format!("<h1>{heading}</h1><div class='content'>{sub}{body}</div>");
-    page_frame(title, &markup, homepage, theme, "")
+    page_frame(title, &markup, home, theme, "")
+}
+
+/// Where the corner button of a standalone node page goes back to.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PageHome<'a> {
+    /// The xite, as the reference its path starts with. Empty: no button.
+    xite: &'a str,
+    /// This run's return mark, when the page may show it.
+    mark: Option<&'static str>,
+}
+
+impl<'a> PageHome<'a> {
+    /// Back to `xite` on the node's own origin, and nowhere else.
+    pub(crate) fn plain(xite: &'a str) -> Self {
+        Self { xite, mark: None }
+    }
+
+    /// Back to the node's homepage. A visitor who came from a xite host goes
+    /// back to the homepage's own host, on a node that may offer that
+    /// ([`shown_return_mark`]).
+    pub(crate) async fn of(state: &AppState, homepage: &'a str) -> Self {
+        Self { xite: homepage, mark: shown_return_mark(state).await }
+    }
 }
 
 /// Shared head, theme and dashboard shortcut for standalone node pages.
-fn page_frame(title: &str, markup: &str, homepage: &str, theme: &str, css: &str) -> String {
+fn page_frame(title: &str, markup: &str, home: PageHome<'_>, theme: &str, css: &str) -> String {
+    let homepage = home.xite;
     // The corner fixbutton (like the wrapper's): click to return to the
     // dashboard. Hidden when there is no homepage xite to go back to.
     let fixbutton = if homepage.is_empty() {
         String::new()
     } else {
-        format!("<a class='fixbutton' draggable='false' href='/{homepage}/' title='Back to the dashboard'></a>")
+        // The same xite on its own host, for a visitor who came from one
+        // and shows the mark for it. Only a reference that can be a host
+        // gets it.
+        let proxy_home = cross_xite_origin(homepage)
+            .zip(home.mark)
+            .map(|(origin, mark)| format!(" data-proxy-home='//{origin}/' data-proxy-mark='{mark}'"))
+            .unwrap_or_default();
+        format!(
+            "<a class='fixbutton' draggable='false' href='/{homepage}/'{proxy_home} title='Back to the dashboard'></a>"
+        )
     };
     // Rubber-band drag: on these standalone pages the fixbutton is not a sidebar
     // handle, so a drag attempt gives way a little then springs back.
-    let script = if homepage.is_empty() { "" } else { FIXBUTTON_DRAG_JS };
+    let (returns, drag) = if homepage.is_empty() { ("", "") } else { (FIXBUTTON_RETURN_JS, FIXBUTTON_DRAG_JS) };
     format!(
         "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title>\
          <meta name='viewport' content='width=device-width, initial-scale=1'>\
          <link rel='icon' type='image/x-icon' href='/uimedia/img/favicon.ico'>\
          <link rel='apple-touch-icon' href='/uimedia/img/apple-touch-icon.png'>\
          <style>{PAGE_CSS}{css}</style></head><body class='{theme}'>\
-         {fixbutton}{markup}{script}</body></html>"
+         {fixbutton}{markup}{returns}{drag}</body></html>"
     )
 }
+
+/// Where the fixbutton of a standalone page goes back to. A visitor a xite
+/// host sent here returns to that xite's own host: the address then carries
+/// [`PROXY_RETURN_KEY`] with this run's mark ([`proxy_return_mark`]), which
+/// the button holds too. So does every later node page in the same tab: the
+/// tab remembers that it came that way, because a form post or a link
+/// between node pages drops the query, and so does the page a node restart
+/// returns to. Only this script sets that memory, and only for the right
+/// mark. Only a page at the node's own address acts on any of it: that is
+/// where the redirect leads, and a page read through a reverse proxy is
+/// somewhere else. The query is taken out of the address, whatever its
+/// value, so that a reload or a bookmark of the page does not carry it.
+/// Anyone else keeps the plain link.
+const FIXBUTTON_RETURN_JS: &str = "<script>(function(){\
+var b=document.querySelector('.fixbutton');if(!b)return;\
+var home=b.getAttribute('data-proxy-home'),mark=b.getAttribute('data-proxy-mark');\
+var key='epix-return-home',via=false,cut=false;\
+var q=location.search.slice(1).split('&').filter(function(p){\
+if(p.indexOf('home=')!==0)return true;\
+cut=true;via=via||(!!mark&&p==='home='+mark);return false;});\
+if(cut)try{history.replaceState(null,'',location.pathname+(q.length?'?'+q.join('&'):'')+location.hash);}catch(e){}\
+if(!home||!mark||location.hostname!=='127.0.0.1')return;\
+try{if(via)sessionStorage.setItem(key,'1');else via=sessionStorage.getItem(key)==='1';}catch(e){}\
+if(via)b.href=home;\
+})();</script>";
 
 /// A drag on the standalone-page fixbutton follows the pointer a little (damped
 /// and capped) then springs back with a slight overshoot, so it's clear the
@@ -4466,7 +4590,8 @@ async fn ui_password_gate(
     // page below answers before it. A xite's content host gets neither: the
     // logout form carries the node CSRF token.
     let host = request.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if let Some(response) = content_host_node_route(&ctx, request.method(), request.uri().path(), host).await {
+    let proxied = request.extensions().get::<BrowserProxy>().is_some();
+    if let Some(response) = content_host_node_route(&ctx, request.method(), request.uri().path(), host, proxied).await {
         return response;
     }
     if ctx.state.ui_password().await.is_none() {
@@ -4568,7 +4693,7 @@ async fn serve_logout_confirm(State(ctx): State<Ctx>) -> Response {
     );
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        page_shell("Log out", "Log out", "", &body, "", &theme),
+        page_shell("Log out", "Log out", "", &body, PageHome::default(), &theme),
     )
         .into_response()
 }
@@ -4768,6 +4893,67 @@ mod csrf_token_tests {
         assert!(!s.ui_csrf_valid(&wrong));
         // Distinct per node (per run).
         assert_ne!(AppState::new("test").ui_csrf_token(), token);
+    }
+}
+
+#[cfg(test)]
+mod page_frame_tests {
+    use super::{page_frame, proxy_return_mark, shown_return_mark, PageHome};
+    use super::{AppState, FIXBUTTON_RETURN_JS, PROXY_RETURN_KEY};
+
+    #[test]
+    fn a_node_page_can_return_to_the_homepage_on_its_own_host() {
+        // One mark per run, and not a guessable one.
+        let mark = proxy_return_mark().expect("a random source");
+        assert!(mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit()), "{mark}");
+        assert_eq!(proxy_return_mark(), Some(mark));
+        let marked = |xite| PageHome { xite, mark: Some(mark) };
+        // A name is its own host.
+        let page = page_frame("Stats", "", marked("dashboard.epix"), "", "");
+        let held = format!("href='/dashboard.epix/' data-proxy-home='//dashboard.epix/' data-proxy-mark='{mark}'");
+        assert!(page.contains(&held), "{page}");
+        // A bare address is a host only as its dotted alias.
+        let address = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+        let page = page_frame("Stats", "", marked(address), "", "");
+        assert!(page.contains(&format!("href='/{address}/' data-proxy-home='//{address}.epix/'")), "{page}");
+        // The script acts on the query the redirect adds, with the mark the
+        // button holds, and on nothing else.
+        assert!(page.contains(FIXBUTTON_RETURN_JS));
+        assert!(FIXBUTTON_RETURN_JS.contains(&format!("p==='{PROXY_RETURN_KEY}='+mark")));
+
+        // Anything that cannot be a host keeps only the plain link, and so
+        // does a page that may not show the mark.
+        for home in [marked("dashboard.epix/data"), PageHome::plain("dashboard.epix/data")] {
+            let page = page_frame("Files", "", home, "", "");
+            assert!(page.contains("href='/dashboard.epix/data/' title="), "{page}");
+            assert!(!page.contains("data-proxy-home='") && !page.contains("data-proxy-mark='"), "{page}");
+        }
+        let page = page_frame("Files", "", PageHome::plain("dashboard.epix"), "", "");
+        assert!(page.contains("href='/dashboard.epix/' title="), "{page}");
+        // No homepage: no button, and nothing to redirect.
+        let page = page_frame("Stats", "", PageHome::default(), "", "");
+        assert!(!page.contains("class='fixbutton'") && !page.contains(FIXBUTTON_RETURN_JS));
+    }
+
+    /// Anyone who can read a page of the node can read the mark off it. So
+    /// only a node that nobody else reaches shows it.
+    #[tokio::test]
+    async fn only_a_loopback_only_node_shows_the_return_mark() {
+        let state = AppState::new("return-mark");
+        assert_eq!(shown_return_mark(&state).await, None, "the listener is not known to be local yet");
+        state.set_ui_loopback(true).await;
+        assert_eq!(shown_return_mark(&state).await, proxy_return_mark());
+        assert!(PageHome::of(&state, "dashboard.epix").await.mark.is_some());
+        state.config_set("ui_restrict", serde_json::json!(true)).await;
+        assert_eq!(shown_return_mark(&state).await, None, "a restricted gateway");
+        state.config_set("ui_restrict", serde_json::json!(false)).await;
+        state.config_set("ui_host", serde_json::json!("gw.example")).await;
+        assert_eq!(shown_return_mark(&state).await, None, "published through a reverse proxy");
+        state.config_set("ui_host", serde_json::json!(" \n")).await;
+        assert_eq!(shown_return_mark(&state).await, proxy_return_mark());
+        state.set_ui_loopback(false).await;
+        assert_eq!(shown_return_mark(&state).await, None, "a LAN or public bind");
+        assert!(PageHome::of(&state, "dashboard.epix").await.mark.is_none());
     }
 }
 

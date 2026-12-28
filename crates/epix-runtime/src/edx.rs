@@ -1962,6 +1962,9 @@ struct LinkPool {
     /// /Stats, and on Tor a fresh circuit apiece. Losers of the race wait here
     /// and take the winner's link.
     dialing: Mutex<HashMap<LinkKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// Peers whose latest dial is still in flight, or was cut off before it
+    /// had a fair try, and since when. See [`DialTrial`].
+    untried: Mutex<HashMap<PeerAddr, tokio::time::Instant>>,
     /// One-shot, pool-local checkpoint for the cache/gate race test.
     #[cfg(test)]
     before_dial_gate: Mutex<Option<DialGateTestPause>>,
@@ -2056,7 +2059,74 @@ const LINK_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 /// a recovered peer is retried on the next periodic pass.
 const LINK_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
 
+/// How long [`LinkPool::dial_was_tried`] remembers a dial that had no fair
+/// try. A caller asks when its own request ends, and a merge fetch can
+/// outlast the dial by a few more dials.
+const DIAL_UNTRIED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One dial, watched from start to end, so that a caller whose request ran
+/// out of time can tell a peer that did not answer from a dial that never
+/// had its turn. Neither the error nor the timeout says which it was: the
+/// wait for a dial slot counts against the dial's time limit, and a caller
+/// with a limit of its own cuts the dial off from outside.
+struct DialTrial<'a> {
+    pool: &'a LinkPool,
+    peer: &'a PeerAddr,
+    /// When the dial got its slot, or began if it needs none.
+    left_queue: std::sync::OnceLock<tokio::time::Instant>,
+    /// The dial ended by itself: with a link, or with the peer's own error.
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> DialTrial<'a> {
+    /// A dial in flight is no try yet. A caller that only waited for this
+    /// dial, and ran out of time before it ended, must read it that way.
+    fn begin(pool: &'a LinkPool, peer: &'a PeerAddr) -> Self {
+        pool.note_untried(peer);
+        Self { pool, peer, left_queue: Default::default(), ended: Default::default() }
+    }
+
+    fn left_queue(&self) {
+        let _ = self.left_queue.set(tokio::time::Instant::now());
+    }
+
+    fn ended(&self) {
+        self.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for DialTrial<'_> {
+    fn drop(&mut self) {
+        // Cut off before it ended, a dial was a real try only if it had a
+        // fair share of its time limit once it was past the queue.
+        let fair = self.peer.connect_timeout() / 2;
+        let tried = self.ended.load(std::sync::atomic::Ordering::Relaxed)
+            || self.left_queue.get().is_some_and(|at| at.elapsed() >= fair);
+        if tried {
+            self.pool.untried.lock().expect("link pool").remove(self.peer);
+        } else {
+            self.pool.note_untried(self.peer);
+        }
+    }
+}
+
 impl LinkPool {
+    fn note_untried(&self, peer: &PeerAddr) {
+        let now = tokio::time::Instant::now();
+        let mut untried = self.untried.lock().expect("link pool");
+        untried.retain(|_, at| now.duration_since(*at) < DIAL_UNTRIED_TTL);
+        untried.insert(peer.clone(), now);
+    }
+
+    /// False when the latest dial to `peer` is still in flight, or was cut
+    /// off before it had a fair try. True for a peer that was never dialed:
+    /// there is nothing to excuse.
+    fn dial_was_tried(&self, peer: &PeerAddr) -> bool {
+        !self.untried.lock().expect("link pool")
+            .get(peer)
+            .is_some_and(|at| at.elapsed() < DIAL_UNTRIED_TTL)
+    }
+
     // Entries reach this pool only after authentication. Deduplicate the same
     // identity across lanes, endpoints and reverse sessions. No lease renewal.
     fn live_peer_counts(&self) -> LivePeerCounts {
@@ -2823,7 +2893,8 @@ impl RuntimeEdxFetcher {
         // safety argument is that nothing here waits unboundedly. An
         // uncapped semaphore wait outside the timeout broke that invariant
         // and let one exhausted dial budget park every dial to the peer.
-        tokio::time::timeout(peer.connect_timeout(), async {
+        let trial = DialTrial::begin(&self.link_pool, peer);
+        let dialed = tokio::time::timeout(peer.connect_timeout(), async {
             let _circuit_slot = match peer.is_overlay()
                 || class.is_overlay()
                 || epix_core::route_all_via_overlay()
@@ -2831,6 +2902,7 @@ impl RuntimeEdxFetcher {
                 true => Some(overlay_dial_permit().await),
                 false => None,
             };
+            trial.left_queue();
             let stream = transport.dial_lane(peer, lane).await.map_err(|e| e.to_string())?;
             if matches!(peer, PeerAddr::Onion { .. }) {
                 self.state.update_stream_opened(peer);
@@ -2884,7 +2956,9 @@ impl RuntimeEdxFetcher {
             Ok::<_, String>((conn, identity, reg, Some(reverse), activity))
         })
         .await
-        .map_err(|_| "EDX dial timed out".to_string())?
+        .map_err(|_| "EDX dial timed out".to_string())?;
+        trial.ended();
+        dialed
     }
 
     /// A live EDX link to `peer`: the cached one when it is still open, else a
@@ -5331,6 +5405,8 @@ async fn overlay_dial_permit() -> tokio::sync::SemaphorePermit<'static> {
     overlay_dial_slots().acquire().await.expect("overlay dial slots are never closed")
 }
 
+
+
 /// Manifest requests kept in flight per link. Held under the seeder's
 /// `epix_edx::server::MAX_CONCURRENT_SERVES` (8) so a batch never queues
 /// behind its own requests on the serving side.
@@ -6880,6 +6956,10 @@ impl LinkOpener for RuntimeEdxFetcher {
         self.link_pool.failed.lock().expect("link pool")
             .get(&(peer.clone(), 0))
             .is_some_and(|when| when.elapsed() < LINK_NEGATIVE_TTL)
+    }
+
+    fn dial_was_tried(&self, peer: &PeerAddr) -> bool {
+        self.link_pool.dial_was_tried(peer)
     }
 
     async fn retry_missed_link(&self, peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
@@ -8789,6 +8869,7 @@ mod tests {
 
         // Saturated: the next peer waits instead of dialing immediately.
         assert!(slots.try_acquire().is_err(), "the cap is a real bound");
+
         let queued = tokio::time::timeout(std::time::Duration::from_millis(50), overlay_dial_permit()).await;
         assert!(queued.is_err(), "a 9th dial queues while all slots are busy");
 
@@ -11707,6 +11788,53 @@ mod tests {
         let real = fetcher.link_lane_attempt(&peer, 0).await;
         assert!(matches!(real, Err(AttemptError::Failed(_))));
         assert!(fetcher.link_pool.recent_failure(&peer, 0));
+    }
+
+    /// A dial waits for its slot inside its own time limit, and a caller
+    /// with a limit of its own drops it from outside. A dial that ends in
+    /// the queue, or just past it, must not count against the peer.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_cut_off_before_a_fair_try_is_not_held_against_the_peer() {
+        let peer = PeerAddr::parse(
+            "23ln3zocykjirek4fzujxrroxh2w5yrouobioeuxyjwbo2izsaduzxad.onion:26552"
+        ).unwrap();
+        let fair = peer.connect_timeout() / 2;
+        let second = std::time::Duration::from_secs(1);
+        let pool = LinkPool::default();
+        assert!(pool.dial_was_tried(&peer), "never dialed: nothing to excuse");
+
+        // Dropped while it still waited for a slot.
+        drop(DialTrial::begin(&pool, &peer));
+        assert!(!pool.dial_was_tried(&peer));
+
+        // It got a slot and then the rest of a fair share: a real try. Not
+        // before it ends, though: someone else may be waiting on this dial.
+        let trial = DialTrial::begin(&pool, &peer);
+        trial.left_queue();
+        tokio::time::advance(fair).await;
+        assert!(!pool.dial_was_tried(&peer));
+        drop(trial);
+        assert!(pool.dial_was_tried(&peer));
+
+        // It got a slot late, and the caller's limit ended a moment after.
+        let trial = DialTrial::begin(&pool, &peer);
+        tokio::time::advance(fair).await;
+        trial.left_queue();
+        tokio::time::advance(fair - second).await;
+        drop(trial);
+        assert!(!pool.dial_was_tried(&peer));
+
+        // The peer's own answer is a real try however fast it comes.
+        let trial = DialTrial::begin(&pool, &peer);
+        trial.left_queue();
+        trial.ended();
+        drop(trial);
+        assert!(pool.dial_was_tried(&peer));
+
+        // An excuse does not last for ever.
+        drop(DialTrial::begin(&pool, &peer));
+        tokio::time::advance(DIAL_UNTRIED_TTL).await;
+        assert!(pool.dial_was_tried(&peer));
     }
 
     #[tokio::test(start_paused = true)]
