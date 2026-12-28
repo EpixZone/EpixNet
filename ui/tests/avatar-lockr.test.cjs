@@ -131,3 +131,70 @@ test("unsupported nodes, invalid data and excessive dimensions cannot become ima
   page.cmd = () => Promise.resolve(png);
   assert.equal(await avatar.get(alice, 48), dataUrl);
 });
+
+// Uses the same optional Chromium installation as fixbutton-hit-area.test.cjs.
+const tools = process.env.EPIX_BROWSER_TEST_TOOLS || join(__dirname, "coverage-tools/node_modules");
+let chromium;
+try { ({ chromium } = require(join(tools, "playwright"))); }
+catch (error) { if (error.code !== "MODULE_NOT_FOUND") throw error; }
+
+test("Copy image address uses the verified Lockr URL inside a sandboxed Xite", {
+  skip: !chromium && "Playwright is not installed"
+}, async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(4000);
+  await page.route("https://reader.test/", route => route.fulfill({
+    contentType: "text/html",
+    body: '<iframe sandbox="allow-scripts" srcdoc="<img width=44 height=44><a><span>Photo</span></a>"></iframe>'
+  }));
+  await page.goto("https://reader.test/");
+  await page.context().grantPermissions(["clipboard-read"], { origin: page.url() });
+  const frame = page.frames()[1];
+  await frame.addScriptTag({ content: helper });
+  const bob = alice.replace("alice", "bob").replace(/b{64}$/, "d".repeat(64));
+  await frame.evaluate(async ({alice, bob, png}) => {
+    window.Page = { cmd: () => Promise.resolve(png) };
+    const link = document.querySelector("a");
+    link.onmousedown = () => { window.openedAccount = true; };
+    await EpixAvatar.bind(document.querySelector("img"), alice, 44);
+    await EpixAvatar.bind(link, bob, 44, {background: true});
+  }, {alice, bob, png});
+  const image = frame.locator("img");
+  const copy = frame.getByRole("button", {name: "Copy image address"});
+  assert.equal(await image.getAttribute("src"), dataUrl);
+  await image.click({button: "right"});
+  await copy.click();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), alice);
+  await frame.locator("span").click({button: "right"});
+  await copy.press("Enter");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), bob);
+  assert.equal(await frame.evaluate(() => !!window.openedAccount), false);
+
+  await image.click({button: "right"});
+  await page.keyboard.press("Escape");
+  assert.equal(await copy.count(), 0);
+  await image.click({button: "right"});
+  await frame.evaluate(() => { Page.user_identity_generation = 2; });
+  await copy.click();
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), bob);
+  await frame.evaluate(() => { delete Page.user_identity_generation; });
+  await image.click({button: "right"});
+  await image.evaluate(el => EpixAvatar.bind(el, "local.png", 44));
+  assert.equal(await copy.count(), 0);
+  // Legacy pictures and Shift + right-click still get the browser menu.
+  for (const [target, shiftKey] of [[image, false], [frame.locator("span"), true]]) {
+    assert.ok(await target.evaluate((el, shiftKey) => el.dispatchEvent(
+      new MouseEvent("contextmenu", {bubbles: true, cancelable: true, shiftKey})
+    ), shiftKey));
+  }
+  await frame.evaluate(() => { document.execCommand = () => false; });
+  await frame.locator("span").click({button: "right"});
+  await copy.click();
+  const address = frame.getByLabel("Lockr image address");
+  assert.equal(await address.inputValue(), bob);
+  assert.ok(await address.evaluate(el => el.selectionStart === 0 && el.selectionEnd === el.value.length));
+  await frame.locator("body").click({position: {x: 1, y: 1}});
+  assert.equal(await address.count(), 0);
+});

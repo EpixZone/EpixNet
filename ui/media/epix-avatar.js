@@ -186,6 +186,116 @@
     }
   }
 
+  // The browser only sees the decoded preview. Keep its copy action tied to
+  // the verified revision, including avatars painted as CSS backgrounds.
+  function preview(element, binding) {
+    return binding.background ? element.style.backgroundImage : element.getAttribute?.("src");
+  }
+
+  function displayedPicture(element) {
+    var binding = bindings.get(element);
+    return binding?.picture && binding.generation === identity(binding.frame) &&
+      element.isConnected && preview(element, binding) === binding.picture;
+  }
+
+  async function copyAddress(doc, source) {
+    // Embedded Xites may lack clipboard-write permission. A user-initiated
+    // copy event works inside the frame without extending that permission.
+    var handled = false;
+    function write(event) {
+      if (!event.clipboardData) return;
+      event.clipboardData.setData("text/plain", source);
+      event.preventDefault();
+      handled = true;
+    }
+    doc.addEventListener("copy", write, true);
+    try {
+      if (doc.execCommand?.("copy") && handled) return true;
+    } catch { /* Try the async clipboard below. */ }
+    finally { doc.removeEventListener("copy", write, true); }
+    try {
+      await root.navigator.clipboard.writeText(source);
+      return true;
+    } catch { return false; }
+  }
+
+  function addressMenu() {
+    var doc = root.document;
+    var menu = doc.createElement("div");
+    var button = doc.createElement("button");
+    var hint = doc.createElement("div");
+    menu.style.cssText = "position:fixed;inset:auto;margin:0;z-index:2147483647;padding:5px;border-radius:10px;" +
+      "background:Canvas;color:CanvasText;border:1px solid #8886;box-shadow:0 5px 20px #0003;" +
+      "font:14px/1.4 system-ui,sans-serif;max-width:calc(100vw - 12px);box-sizing:border-box";
+    button.type = "button";
+    button.textContent = "Copy image address";
+    button.style.cssText = "display:block;width:100%;border:0;border-radius:6px;padding:8px 10px;color:inherit;" +
+      "font:inherit;text-align:left;background:#80808020;cursor:pointer;outline:1px solid #80808044";
+    hint.textContent = "Shift + right-click for browser menu";
+    hint.style.cssText = "padding:6px 10px 3px;font-size:12px;opacity:.8";
+    menu.append(button, hint);
+    return {menu, button, hint};
+  }
+
+  function offerSelection(menu, button, hint, source) {
+    var field = root.document.createElement("input");
+    field.readOnly = true;
+    field.value = source;
+    field.style.cssText = "box-sizing:border-box;width:100%;user-select:text";
+    field.setAttribute("aria-label", "Lockr image address");
+    hint.textContent = "Copy the selected address manually";
+    menu.prepend(field);
+    field.focus();
+    field.select();
+    button.remove();
+  }
+
+  function showAddressMenu(event) {
+    if (event.shiftKey || event.defaultPrevented) return;
+    var element = event.composedPath().find(displayedPicture);
+    if (!element) return;
+    event.preventDefault();
+    event.stopPropagation();
+    var binding = bindings.get(element);
+    var {menu, button, hint} = addressMenu();
+    function close() {
+      // Removing a focused button can itself fire focusout.
+      if (binding.dismiss !== close) return;
+      binding.dismiss = null;
+      menu.remove();
+    }
+    binding.dismiss?.();
+    binding.dismiss = close;
+    menu.onkeydown = key => {
+      if (key.key === "Escape") {
+        key.stopPropagation();
+        close();
+      }
+    };
+    menu.addEventListener("focusout", change => {
+      if (!menu.contains(change.relatedTarget)) close();
+    });
+    button.onclick = async action => {
+      if (!action.isTrusted || !displayedPicture(element) || bindings.get(element) !== binding) return close();
+      var copied = await copyAddress(root.document, binding.source);
+      if (!menu.isConnected) return;
+      if (!copied) return offerSelection(menu, button, hint, binding.source);
+      button.setAttribute("aria-live", "polite");
+      button.textContent = "Address copied";
+      setTimeout(close, 900);
+    };
+    root.document.body.append(menu);
+    menu.style.left = Math.max(4, Math.min(event.clientX, root.innerWidth - menu.offsetWidth - 8)) + "px";
+    menu.style.top = Math.max(4, Math.min(event.clientY, root.innerHeight - menu.offsetHeight - 8)) + "px";
+    button.focus({preventScroll: true});
+  }
+
+  // Some Xites open the account switcher on mousedown, before contextmenu.
+  root.document?.addEventListener?.("mousedown", event => {
+    if (event.button === 2 && event.composedPath().some(displayedPicture)) event.stopPropagation();
+  }, true);
+  root.document?.addEventListener?.("contextmenu", showAddressMenu, true);
+
   function visible(element, binding) {
     if (!root.IntersectionObserver) return Promise.resolve(element.isConnected !== false);
     return new Promise(function (resolve) {
@@ -214,6 +324,7 @@
     if (!current()) return;
     if (lockr && !thumbnail) return unavailable(element, background);
     paint(element, thumbnail || displayUrl(source, size), background);
+    if (lockr) binding.picture = preview(element, binding);
   }
 
   function unavailable(element, background) {
@@ -230,6 +341,7 @@
     if (previous && previous.frame === frame && previous.generation === generation &&
         previous.source === source && previous.size === size && previous.background === background) return previous.done;
     previous?.cancel?.();
+    previous?.dismiss?.();
     if (previous?.background) element.removeAttribute?.("data-avatar-missing");
     var current = {source, size, background, frame, generation};
     bindings.set(element, current);
