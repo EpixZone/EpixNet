@@ -31,6 +31,21 @@ impl Activity {
         }
     }
 
+    /// The root stage is over, and the rest of the pass only looks for new
+    /// records. Returns whether the pass had been updating. A newer root did
+    /// arrive in that case, so the step stays at receiving. `None` means the
+    /// phase is not an update pass's to change: a delete took the row over.
+    pub fn end_root_stage(&mut self) -> Option<bool> {
+        let lowered = match self.phase {
+            UPDATE_PHASE_UPDATING => true,
+            UPDATE_PHASE_CHECKING => false,
+            _ => return None,
+        };
+        self.received |= lowered;
+        self.phase = UPDATE_PHASE_CHECKING;
+        Some(lowered)
+    }
+
     pub fn step(&self) -> Option<&'static str> {
         match self.phase {
             UPDATE_PHASE_UPDATING => Some("receiving"),
@@ -160,8 +175,11 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, PeerAddr};
-    use crate::state::{UpdateOutcome, XiteEntry, DASHBOARD_XITE_ADDRESS as ADDRESS};
+    use super::{Activity, AppState, PeerAddr};
+    use crate::state::{
+        UpdateOutcome, XiteEntry, DASHBOARD_XITE_ADDRESS as ADDRESS, UPDATE_PHASE_CHECKING,
+        UPDATE_PHASE_DELETING,
+    };
     use epix_xite::XiteStorage;
     use serde_json::{json, Value};
 
@@ -280,6 +298,68 @@ mod tests {
         assert_eq!(state.xite_info(ADDRESS).await["sync_step"], "verifying");
         assert!(state.mark_xite_update_applying(ADDRESS));
         assert_eq!(state.xite_info(ADDRESS).await["sync_step"], "receiving");
+    }
+
+    #[tokio::test]
+    async fn the_root_stage_end_keeps_the_step_and_clears_the_peer_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("progress");
+        register(&state, &dir).await;
+        let peer = onion(1);
+
+        // A check that found nothing newer: the phase does not move, so open
+        // pages get a plain update that drops the peer count.
+        state.begin_xite_update(ADDRESS);
+        state.set_check_progress(ADDRESS, 2, 2).await;
+        assert_eq!(state.xite_info(ADDRESS).await["progress"]["done"], 2);
+        let mut events = state.subscribe_events();
+        state.end_xite_root_stage(ADDRESS).await;
+        let body: Value = serde_json::from_str(&events.try_recv().unwrap().payload).unwrap();
+        assert_eq!(body["cmd"], "setSiteInfo");
+        assert!(body["params"]["event"].is_null());
+        assert!(body["params"]["progress"].is_null());
+        assert_eq!(body["params"]["update_phase"], UPDATE_PHASE_CHECKING);
+        assert!(events.try_recv().is_err());
+        // Nothing to clear and no phase to lower: nothing to tell.
+        state.end_xite_root_stage(ADDRESS).await;
+        assert!(events.try_recv().is_err());
+        state.end_xite_update(ADDRESS);
+
+        // A pass that applied a newer root goes back to checking, and its
+        // step stays at receiving: later requests do not restart the dial.
+        state.begin_xite_update(ADDRESS);
+        assert!(state.mark_xite_update_applying(ADDRESS));
+        state.end_xite_root_stage(ADDRESS).await;
+        let info = state.xite_info(ADDRESS).await;
+        assert_eq!(info["update_phase"], UPDATE_PHASE_CHECKING);
+        assert_eq!(info["sync_step"], "receiving");
+        assert!(state.watch_update_request(ADDRESS, &peer).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_update_pass_leaves_the_phase_of_a_delete_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("progress");
+        register(&state, &dir).await;
+        state.begin_xite_update(ADDRESS);
+        state.set_check_progress(ADDRESS, 2, 2).await;
+        // A delete takes the row over while the pass is still running.
+        state
+            .xite_updates_in_flight
+            .lock()
+            .unwrap()
+            .insert(ADDRESS.to_string(), Activity::new(UPDATE_PHASE_DELETING));
+        let mut events = state.subscribe_events();
+        state.end_xite_root_stage(ADDRESS).await;
+        assert!(!state.mark_xite_update_applying(ADDRESS));
+        assert_eq!(state.xite_update_phase(ADDRESS), Some(UPDATE_PHASE_DELETING));
+        assert!(events.try_recv().is_err(), "and open pages are told nothing");
+        // Neither the end of that pass nor the start of another one moves it.
+        state.end_xite_update(ADDRESS);
+        state.begin_xite_update(ADDRESS);
+        assert_eq!(state.xite_update_phase(ADDRESS), Some(UPDATE_PHASE_DELETING));
+        state.end_xite_delete(ADDRESS);
+        assert_eq!(state.xite_update_phase(ADDRESS), None);
     }
 
     #[tokio::test]

@@ -4012,6 +4012,16 @@ struct ManagedXite {
     /// peer's own dial timeout, which is why it can sit for a minute or more on
     /// a cold registry - this is the only honest progress there is for it.
     check_peers: (usize, usize),
+    /// Where the next merge sweep starts: the first merge file the last one
+    /// could not ask every peer for. A sweep has a time limit, and without
+    /// this each one would cover the same head of the list again.
+    merge_sweep_resume: Option<String>,
+    /// Merge files asked of every peer in turn, for nothing, by the sweeps
+    /// that ran out of time since a peer last served one. Once that covers
+    /// every declared file the sweeps have been all the way round with
+    /// nothing to show for it. With the network they were asked on: what
+    /// failed on another one says nothing about this one.
+    merge_sweep_barren: (u64, std::collections::BTreeSet<String>),
 }
 
 /// Per-file state within an [`OptionalProgress`] run. Serialized to the sidebar
@@ -4186,6 +4196,8 @@ pub struct MergeFetchRequest<'a> {
     pub sender_peers: &'a [PeerAddr],
     pub union_from: usize,
     transaction: Option<&'a ManifestTransaction>,
+    /// The sweep this fetch is one file of, if any.
+    sweep: Option<&'a MergeSweep>,
 }
 
 struct InboundFinish {
@@ -4850,6 +4862,13 @@ pub struct AppState {
     /// mid-pass renders the row's pill from the xite list instead of waiting
     /// for an event it already missed.
     xite_updates_in_flight: std::sync::Mutex<HashMap<String, connection_progress::Activity>>,
+    /// Peers whose last dial failed, and when, for every xite at once. Many
+    /// fetch candidates are tracker addresses that no xite's peer registry
+    /// holds, so the registry's backoff never covered them: each update pass
+    /// dialed every dead one again, at up to 45 seconds a dial. Root checks
+    /// and merge sweeps leave these peers for last until the entry expires,
+    /// or until anything shows the peer is alive.
+    unreachable_peers: std::sync::Mutex<UnreachablePeers>,
     /// Xite addresses with an on-demand clone currently downloading files,
     /// bracketed by [`Self::begin_clone`] / [`Self::end_clone`]. The html
     /// serving gate reads this: while a clone runs, the page document waits
@@ -6498,6 +6517,7 @@ impl AppState {
             child_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             live_announcements: Arc::new(tokio::sync::Semaphore::new(4)),
             xite_updates_in_flight: std::sync::Mutex::new(HashMap::new()),
+            unreachable_peers: std::sync::Mutex::new(UnreachablePeers::default()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
             clone_retry_wakes: std::sync::Mutex::new(HashMap::new()),
@@ -8157,6 +8177,8 @@ impl AppState {
                 optional_owed: 0,
                 tasks_total: 0,
                 check_peers: (0, 0),
+                merge_sweep_resume: None,
+                merge_sweep_barren: Default::default(),
             },
         );
         }
@@ -12860,6 +12882,13 @@ impl AppState {
         epix_chain::wake_light_client();
         self.trackers_changed.notify_one();
         self.live_network_wake.notify_one();
+        // Dials that failed on the old network say nothing about this one,
+        // and neither will those still in flight when they end.
+        {
+            let mut unreachable = self.unreachable_peers.lock().unwrap();
+            unreachable.network += 1;
+            unreachable.failed.clear();
+        }
         self.wake_requested_downloads().await;
         self.request_all_xite_updates().await;
         if let Some(hook) = self.on_demand.read().await.clone() {
@@ -15257,6 +15286,7 @@ impl AppState {
         local_modified: f64,
     ) -> Option<RootProbe> {
         let score = |outcome| self.apply_peer_outcomes(address, vec![(peer.clone(), outcome)]);
+        let network = self.dial_network();
         let fetched = tokio::time::timeout(peer.connect_timeout(), async {
             let fetcher = self.edx_fetcher.read().await.clone()?;
             Some(fetcher.check_root_attempt(peer.clone(), canonical, local).await)
@@ -15276,6 +15306,7 @@ impl AppState {
             Ok(Some(Err(AttemptError::Failed(_)))) | Ok(None) | Err(_) => {
                 self.log("DEBUG", format!("resync {address}: {peer} unreachable")).await;
                 score(epix_worker::PeerOutcome::ConnectFail).await;
+                self.note_failed_dials(network, vec![peer]).await;
                 return None;
             }
         };
@@ -15510,10 +15541,15 @@ impl AppState {
         // that should take seconds stalled for many minutes and then failed as
         // "incomplete", leaving nothing on disk to serve.
         let out = self.connectable_peers(address, limit).await;
-        self.append_fetch_seeds(address, out).await
+        self.append_fetch_seeds(address, out, false).await
     }
 
-    async fn append_fetch_seeds(&self, address: &str, mut out: Vec<PeerAddr>) -> Vec<PeerAddr> {
+    /// `hold_failed` leaves out every seed whose last dial failed. Only the
+    /// root check asks for that, and it asks again without it when nobody
+    /// else is left to dial. A clone or a file fetch gets every seed.
+    async fn append_fetch_seeds(
+        &self, address: &str, mut out: Vec<PeerAddr>, hold_failed: bool,
+    ) -> Vec<PeerAddr> {
         let mut seen: std::collections::HashSet<String> =
             out.iter().map(|p| p.to_string()).collect();
         // A tracker seed is rebuilt fresh from the tracker list every pass, so
@@ -15538,11 +15574,17 @@ impl AppState {
                 })
                 .unwrap_or_default()
         };
+        // The registry only benches an address it holds. A check or sweep
+        // scores a seed it never registered, and that score is dropped, so a
+        // dead tracker address was dialed again by every check of every xite.
+        // The node-wide record of failed dials covers those.
         for p in self.native_mesh_candidates(address).await.into_iter().chain(self.tracker_seed_peers().await) {
             let key = p.to_string();
-            if !benched.contains(&key) && seen.insert(key) {
-                out.push(p);
+            let held = hold_failed && self.recently_unreachable(&p);
+            if held || benched.contains(&key) || !seen.insert(key) {
+                continue;
             }
+            out.push(p);
         }
         out
     }
@@ -15663,6 +15705,11 @@ impl AppState {
     pub async fn note_probe_outcome(&self, addr: &PeerAddr, ok: bool) {
         let now = now_secs();
         let mut revived = Vec::new();
+        if ok {
+            // Whether or not a registry holds the peer: an early probe goes
+            // to the seeds that none does.
+            self.forget_dial_failures([addr]);
+        }
         let mut xites = self.xites.write().await;
         for (address, x) in xites.iter_mut() {
             let Some(p) = x.peers.get_mut(addr) else { continue;
@@ -15779,6 +15826,15 @@ impl AppState {
         if outcomes.is_empty() {
             return;
         }
+        // Any answer, even a refusal, shows the peer can be reached. A failed
+        // dial is recorded only where it was a real one: see
+        // `note_dial_failures`.
+        self.forget_dial_failures(
+            outcomes
+                .iter()
+                .filter(|(_, outcome)| *outcome != epix_worker::PeerOutcome::ConnectFail)
+                .map(|(peer, _)| peer),
+        );
         let now = now_secs();
         if let Some(x) = self.xites.write().await.get_mut(address) {
             for (addr, outcome) in outcomes {
@@ -15792,6 +15848,66 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// The network a dial is about to start on, for the report of how it
+    /// ended.
+    fn dial_network(&self) -> u64 {
+        self.unreachable_peers.lock().unwrap().network
+    }
+
+    /// Remember that a dial to each of these peers just failed. Unlike the
+    /// registry's backoff this is not per xite, and it covers addresses no
+    /// registry holds. `network` is [`Self::dial_network`] from before the
+    /// dial: one that began on another network is not counted.
+    fn note_dial_failures<'a>(
+        &self, network: u64, peers: impl IntoIterator<Item = &'a PeerAddr>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let mut unreachable = self.unreachable_peers.lock().unwrap();
+        if unreachable.network != network {
+            return;
+        }
+        unreachable.failed.retain(|_, failed| now.duration_since(*failed) < UNREACHABLE_PEER_TTL);
+        for peer in peers {
+            unreachable.failed.insert(peer.clone(), now);
+        }
+    }
+
+    /// These peers were just seen alive: an answer, an open link, a probe,
+    /// an announce.
+    fn forget_dial_failures<'a>(&self, peers: impl IntoIterator<Item = &'a PeerAddr>) {
+        let mut unreachable = self.unreachable_peers.lock().unwrap();
+        for peer in peers {
+            unreachable.failed.remove(peer);
+        }
+    }
+
+    /// A root check or a merge fetch got nothing from these peers. That is
+    /// a failed dial, with three exceptions. Nothing can dial yet. A link
+    /// to the peer is open after all: the request has one time limit for
+    /// the dial and the answer, so a slow answer ends the same way. Or the
+    /// dial was cut off before it had a fair try: the wait for a dial slot
+    /// counts against the same time limit.
+    async fn note_failed_dials(&self, network: u64, peers: Vec<&PeerAddr>) {
+        if !self.edx_fetcher_ready().await {
+            return;
+        }
+        let opener = self.link_opener().await;
+        let failed = |peer: &&PeerAddr| {
+            opener.as_ref().is_none_or(|o| !o.control_link_reusable(peer) && o.dial_was_tried(peer))
+        };
+        self.note_dial_failures(network, peers.into_iter().filter(failed));
+    }
+
+    /// Whether the last dial to `peer` failed, and recently enough to count.
+    fn recently_unreachable(&self, peer: &PeerAddr) -> bool {
+        self.unreachable_peers
+            .lock()
+            .unwrap()
+            .failed
+            .get(peer)
+            .is_some_and(|failed| failed.elapsed() < UNREACHABLE_PEER_TTL)
     }
 
     async fn apply_peer_cooldowns(
@@ -19918,13 +20034,24 @@ impl AppState {
             }
         }
 
-        // Xites.
-        h.push_str("<h2>Xites</h2><table><tr><th>address</th><th>peers (conn/able/total)</th><th>onion</th><th>I2P</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
+        // Xites. `hosts` is the dashboard's number: connected nodes that
+        // returned this xite's current root. `conn` counts saved addresses
+        // with an open link, which proves nothing about what they hold and
+        // counts one node once per address. Showing both keeps the two pages
+        // comparable.
+        h.push_str("<h2>Xites</h2><div class='stat-row muted'>hosts: connected nodes confirmed to hold the current version, as on the dashboard. peers: saved addresses that are connected / dialable / known.</div>");
+        h.push_str("<table><tr><th>address</th><th>hosts</th><th>peers (conn/able/total)</th><th>onion</th><th>I2P</th><th>local</th><th>out</th><th>in</th><th>serving</th></tr>");
         for address in self.xite_addresses().await {
             // One row per xite (skip the display-name alias key, if any).
             if address.contains('.') {
                 continue;
             }
+            let hosts = {
+                let xites = self.xites.read().await;
+                xites.get(&address).map_or(0, |x| {
+                    self.hosts_for(&address, x.content.as_ref(), x.settings.serving).total
+                })
+            };
             let pc = self.peer_counts(&address).await;
             let (recv, sent) = self.transfer(&address).await;
             let serving = self.is_serving(&address).await;
@@ -19935,7 +20062,7 @@ impl AppState {
             };
             let _ = write!(
                 h,
-                "<tr class='{cls}'><td>{label}</td><td>{c}/{able}/{total}</td><td>{onion}</td><td>{i2p}</td><td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
+                "<tr class='{cls}'><td>{label}</td><td>{hosts}</td><td>{c}/{able}/{total}</td><td>{onion}</td><td>{i2p}</td><td>{local}</td><td>{out:.0}k</td><td>{in_:.0}k</td><td>{serving}</td></tr>",
                 cls = if serving { "" } else { "muted" },
                 c = pc.connected,
                 able = pc.connectable,
@@ -20438,11 +20565,16 @@ impl AppState {
     /// xite, in its opening phase: asking peers whether a newer content.json
     /// even exists. Pair with [`Self::end_xite_update`] before pushing the
     /// outcome.
+    ///
+    /// A row that is being deleted keeps that phase: a pass can still be
+    /// dispatched while the delete waits for its locks, and the phase is
+    /// what keeps the xite from being cloned again meanwhile.
     pub fn begin_xite_update(&self, address: &str) {
-        self.xite_updates_in_flight
-            .lock()
-            .unwrap()
-            .insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_CHECKING));
+        let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
+        if in_flight.get(address).is_some_and(|a| a.phase == UPDATE_PHASE_DELETING) {
+            return;
+        }
+        in_flight.insert(address.to_string(), connection_progress::Activity::new(UPDATE_PHASE_CHECKING));
     }
 
     /// A peer answered with a NEWER content.json: the pass moves from checking
@@ -20453,17 +20585,54 @@ impl AppState {
     pub fn mark_xite_update_applying(&self, address: &str) -> bool {
         let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
         match in_flight.get_mut(address) {
-            Some(phase) => {
+            // A delete took the row over. Its phase is not the pass's to change.
+            Some(phase) if phase.phase != UPDATE_PHASE_DELETING => {
                 phase.phase = UPDATE_PHASE_UPDATING;
                 true
             }
-            None => false,
+            _ => false,
+        }
+    }
+
+    /// The root stage of an update pass is over: the root manifest was
+    /// checked and, if a peer had a newer one, applied together with its
+    /// files. The rest of the pass only looks for new records, which can take
+    /// minutes on a slow network, so it runs as `checking` again. Without this
+    /// the row kept "Updating..." long after the last file had landed. The
+    /// peer walk is finished too, so its count is cleared here: a `checking`
+    /// phase would otherwise show it as a ring stuck part-way. A row that a
+    /// delete took over in the meantime is left as it is.
+    pub async fn end_xite_root_stage(&self, address: &str) {
+        let lowered = {
+            let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
+            let Some(activity) = in_flight.get_mut(address) else { return };
+            let Some(lowered) = activity.end_root_stage() else { return };
+            lowered
+        };
+        let walked = {
+            let mut xites = self.xites.write().await;
+            let Some(entry) = xites.get_mut(address) else { return };
+            std::mem::take(&mut entry.check_peers).1 > 0
+        };
+        if lowered {
+            self.push_xite_info_event(address, UPDATE_PHASE_CHECKING).await;
+        } else if walked {
+            self.push_xite_info(address).await;
         }
     }
 
     /// The update pass for a xite finished (its outcome event is about to be
-    /// pushed).
+    /// pushed). The phase of a delete that took the row over is not the
+    /// pass's to clear: [`Self::end_xite_delete`] does that.
     pub fn end_xite_update(&self, address: &str) {
+        let mut in_flight = self.xite_updates_in_flight.lock().unwrap();
+        if in_flight.get(address).is_some_and(|a| a.phase != UPDATE_PHASE_DELETING) {
+            in_flight.remove(address);
+        }
+    }
+
+    /// The delete of a xite finished, whichever way.
+    fn end_xite_delete(&self, address: &str) {
         self.xite_updates_in_flight.lock().unwrap().remove(address);
     }
 
@@ -28785,14 +28954,7 @@ impl AppState {
             }
         }
         let (fetched, served, outcomes) = self
-            .union_merge_copies(
-                stage.canonical,
-                full,
-                signers,
-                &peers,
-                1,
-                epix_content::make_container(Vec::new()),
-            )
+            .union_merge_copies(stage.canonical, full, signers, &peers, 1, None)
             .await;
         let bytes = if served == 0 { None } else { serde_json::to_vec(&fetched).ok() };
         (bytes, outcomes)
@@ -29039,6 +29201,27 @@ impl AppState {
         }
     }
 
+    /// The next peer to ask for one merge file. A live update asks its
+    /// candidates in order. A sweep leaves out the peers it gave up on, and
+    /// asks nobody once its time is spent. `passed_over` reports a stalled
+    /// peer that was left out: it could still have had this file.
+    fn next_merge_candidate<'p>(
+        candidates: &mut std::iter::Enumerate<std::slice::Iter<'p, PeerAddr>>,
+        sweep: Option<&MergeSweep>,
+        passed_over: &mut bool,
+    ) -> Option<(usize, &'p PeerAddr)> {
+        let Some(sweep) = sweep else { return candidates.next() };
+        let next = candidates.find(|(_, peer)| {
+            *passed_over |= sweep.stalled(peer);
+            !sweep.gave_up_on(peer)
+        })?;
+        if sweep.spent() {
+            sweep.mark_cut();
+            return None;
+        }
+        Some(next)
+    }
+
     async fn fetch_one_merge_copy(
         &self,
         peer: &PeerAddr,
@@ -29047,7 +29230,14 @@ impl AppState {
         signers: &[String],
     ) -> Option<(epix_worker::PeerOutcome, String, Option<Value>)> {
         let context = self.record_context(canonical, inner_path).await;
-        Some(match self.edx_fetch_signed(peer.clone(), canonical, inner_path).await {
+        let network = self.dial_network();
+        let fetched = self.edx_fetch_signed(peer.clone(), canonical, inner_path).await;
+        if matches!(fetched, Some(Err(AttemptError::Failed(_)))) {
+            // Asked here, not once the whole file is done: what the link
+            // pool knows of a dial is about the latest one to that peer.
+            self.note_failed_dials(network, vec![peer]).await;
+        }
+        Some(match fetched {
             Some(Err(AttemptError::Deferred(_))) => return None,
             Some(Ok(Some(bytes))) => match Self::verify_merge_copy(&bytes, signers, &context) {
                 Ok((verified, count)) => (
@@ -29073,6 +29263,12 @@ impl AppState {
     /// Overlap the two copies a sweep already needs. Reserve a slot for each
     /// outstanding request so a live update still tries its sender alone first.
     /// A failed request frees its slot even if the other peer is slow.
+    ///
+    /// As one file of a `sweep`, it leaves out the peers that sweep gave up
+    /// on, and starts no request once the sweep's time is spent. Requests
+    /// already sent still land and are merged.
+    ///
+    /// [`Self::next_merge_candidate`] picks who is asked next.
     async fn union_merge_copies(
         &self,
         canonical: &str,
@@ -29080,27 +29276,40 @@ impl AppState {
         signers: &[String],
         peers: &[PeerAddr],
         union_from: usize,
-        mut merged: Value,
+        sweep: Option<&MergeSweep>,
     ) -> (Value, usize, Vec<(PeerAddr, epix_worker::PeerOutcome)>) {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
         let context = self.record_context(canonical, inner_path).await;
         let union_from = union_from.max(1);
         let trace = std::env::var("EPIX_MERGE_TRACE").map_or(false, |v| !v.is_empty() && v != "0");
+        let mut merged = epix_content::make_container(Vec::new());
         let mut served = 0usize;
         let mut candidates = peers.iter().enumerate();
         let mut pending = FuturesUnordered::new();
         let mut replies = Vec::new();
+        let mut passed_over = false;
         loop {
             while pending.len() < 2 && served + pending.len() < union_from {
-                let Some((index, peer)) = candidates.next() else { break };
+                let next = Self::next_merge_candidate(&mut candidates, sweep, &mut passed_over);
+                let Some((index, peer)) = next else { break };
                 let fetch = self.fetch_one_merge_copy(peer, canonical, inner_path, signers);
-                pending.push(async move { (index, fetch.await) });
+                pending.push(async move {
+                    let asked = tokio::time::Instant::now();
+                    (index, fetch.await, asked.elapsed())
+                });
             }
-            let Some((index, result)) = pending.next().await else { break };
+            let Some((index, result, took)) = pending.next().await else { break };
             let Some((outcome, answer, verified)) = result else { continue };
+            if let Some(sweep) = sweep {
+                let dial_failed = outcome == epix_worker::PeerOutcome::ConnectFail;
+                sweep.note_reply(&peers[index], dial_failed, verified.is_some(), took);
+            }
             served += usize::from(verified.is_some());
             replies.push((index, outcome, answer, verified));
+        }
+        if let Some(sweep) = sweep.filter(|_| passed_over && served < union_from) {
+            sweep.note_passed_over();
         }
 
         // Preserve the serial fold, peer accounting and trace order.
@@ -29318,6 +29527,7 @@ impl AppState {
             sender_peers,
             union_from,
             transaction,
+            sweep,
         } = request;
         if self.transport.read().await.is_none() {
             return MergeFetchOutcome::default(); // offline
@@ -29363,7 +29573,7 @@ impl AppState {
                 &authority.signers,
                 &peers,
                 union_from,
-                epix_content::make_container(vec![]),
+                sweep,
             )
             .await;
         let tried = outcomes.len();
@@ -29529,13 +29739,23 @@ impl AppState {
         let Some(generation) = self.xite_membership_generation(address).await else {
             return;
         };
-        self.resync_merge_files_for_registration(address, generation).await;
+        self.merge_sweep(address, generation, None).await;
+    }
+
+    /// Pull merge files for one registration as the last stage of an update
+    /// pass, for at most [`MERGE_SWEEP_BUDGET`]. The next pass goes on from
+    /// where this one stopped.
+    pub async fn resync_merge_files_for_registration(
+        self: &Arc<Self>, address: &str, generation: u64,
+    ) -> UpdateOutcome {
+        self.merge_sweep(address, generation, Some(MERGE_SWEEP_BUDGET)).await
     }
 
     /// Pull every merge file for one registration, retaining its identity
     /// across discovery and each network wait before guarded file commits.
-    pub async fn resync_merge_files_for_registration(
-        self: &Arc<Self>, address: &str, generation: u64,
+    /// With a `budget` it stops starting requests when that time is spent.
+    async fn merge_sweep(
+        self: &Arc<Self>, address: &str, generation: u64, budget: Option<std::time::Duration>,
     ) -> UpdateOutcome {
         // Directory slots contain hash-declared bundles, never merge records.
         if self.is_xid_directory(address).await {
@@ -29561,46 +29781,187 @@ impl AppState {
             return UpdateOutcome::NoChange;
         }
         shuffle_peers(&mut peers);
-        let Some((_, manifests, _)) = self.verified_manifest_snapshot(address).await else {
+        let peers = self.merge_sweep_peers(peers, budget.is_some()).await;
+        let network = self.dial_network();
+        let Some(paths) = self.merge_sweep_paths(address).await else {
             return UpdateOutcome::NoChange;
         };
-        let mut files = 0usize;
-        let mut unserved = 0usize;
-        let mut changed = false;
-        let mut manifests: Vec<_> = manifests.into_iter().collect();
-        manifests.sort_by(|left, right| left.0.cmp(&right.0));
-        for (content_path, content) in manifests {
+        let sweep = MergeSweep::new(budget);
+        let mut tally = MergeSweepTally { declared: paths.len(), ..Default::default() };
+        for mpath in &paths {
             if !self.xite_update_is_current(address, generation).await {
                 return UpdateOutcome::NoChange;
             }
-            // Visiting a user's page once does not subscribe the reader
-            // to further automatic requests for that user's merge files.
-            if !self.accepts_user_manifest(address, &content_path).await {
-                continue;
+            if sweep.spent() {
+                sweep.stop_before(mpath);
+                break;
             }
-            let (f, u, merged) = self
-                .resync_merge_dir_for_registration(address, generation, &content_path, &content, &peers)
+            let outcome = self
+                .fetch_and_merge_records_for_registration(
+                    MergeFetchRequest {
+                        address,
+                        inner_path: mpath,
+                        signers: &[],
+                        max_size: None,
+                        sender: None,
+                        sender_peers: &peers,
+                        union_from: MERGE_SWEEP_UNION,
+                        transaction: None,
+                        sweep: Some(&sweep),
+                    }, generation)
                 .await;
-            files += f;
-            unserved += u;
-            changed |= merged;
+            tally.files += 1;
+            tally.changed |= outcome.changed;
+            tally.unserved += usize::from(outcome.served == 0);
+            // Time can only have run out inside this file: the loop ends
+            // before the next one.
+            let in_full = outcome.tried > 0 && !sweep.cut();
+            tally.in_full.extend(in_full.then(|| mpath.clone()));
+            sweep.after_file(mpath, outcome.tried);
         }
-        // Every declared merge file failed on every tried peer: the xite's
-        // records CANNOT converge this pass. Say so once per sweep - each
-        // fetch exit is individually silent, and the resulting "Updated!"
-        // with stale posts is undebuggable without this line.
-        if files > 0 && unserved == files {
+        let went_round =
+            self.end_merge_sweep(address, generation, network, &sweep, &tally, &paths).await;
+        self.merge_sweep_outcome(address, sweep.cut(), went_round, tally, peers.len()).await
+    }
+
+    /// What a finished merge sweep amounts to, with the one log line that
+    /// says so. `cut`: time ran out. `went_round`: and with that the sweeps
+    /// since a peer last served a file have asked for every one.
+    async fn merge_sweep_outcome(
+        &self,
+        address: &str,
+        cut: bool,
+        went_round: bool,
+        tally: MergeSweepTally,
+        tried: usize,
+    ) -> UpdateOutcome {
+        let MergeSweepTally { declared, files, unserved, changed, .. } = tally;
+        let nobody_served = files > 0 && unserved == files;
+        if cut && !went_round {
+            // Time ran out before every file was asked for. That says
+            // nothing about whether peers can serve them, so it is not the
+            // failure below. It is still worth a line when nothing came back.
+            let level = if nobody_served { "INFO" } else { "DEBUG" };
+            let served = files - unserved;
+            self.log(
+                level,
+                format!(
+                    "Merge resync {address}: stopped short, {served} of the {files} merge file(s) asked for were served, {declared} declared"
+                ),
+            )
+            .await;
+        } else if nobody_served {
+            // Every declared merge file failed on every tried peer: the xite's
+            // records CANNOT converge this pass. Say so once per sweep - each
+            // fetch exit is individually silent, and the resulting "Updated!"
+            // with stale posts is undebuggable without this line. Sweeps
+            // that ran out of time get here too, once they have been all
+            // the way round the list between them with nothing served.
+            let asked = if went_round {
+                "over the last sweeps, which all ran out of time".to_owned()
+            } else {
+                format!("({tried} tried)")
+            };
             self.log(
                 "INFO",
-                format!(
-                    "Merge resync {address}: no peer served any of {files} merge file(s) ({} tried)",
-                    peers.len()
-                ),
+                format!("Merge resync {address}: no peer served any of {declared} merge file(s) {asked}"),
             )
             .await;
             return UpdateOutcome::Failed;
         }
         if changed { UpdateOutcome::Applied } else { UpdateOutcome::NoChange }
+    }
+
+    /// The peers one merge sweep asks, out of its shuffled candidates, in
+    /// the order it asks them. Opening a link is the slow part of a request
+    /// and a dead address costs a whole dial timeout. So the peers with a
+    /// link already open go first, and those whose last dial failed go last.
+    ///
+    /// A sweep with a time limit (`bounded`) cannot afford the slow ones.
+    /// With enough open links it asks nobody else: the root check of every
+    /// pass is what dials candidates, and whoever answers it has a link by
+    /// the time the sweep runs. And it asks a peer whose last dial failed
+    /// only when there is nobody else. A backfill asks everyone.
+    async fn merge_sweep_peers(&self, peers: Vec<PeerAddr>, bounded: bool) -> Vec<PeerAddr> {
+        let opener = self.link_opener().await;
+        let (mut ask, rest): (Vec<_>, Vec<_>) = peers
+            .into_iter()
+            .partition(|peer| opener.as_ref().is_some_and(|o| o.control_link_reusable(peer)));
+        if bounded && ask.len() >= MERGE_SWEEP_LINKED {
+            return ask;
+        }
+        let (dialable, failed): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|peer| !self.recently_unreachable(peer));
+        ask.extend(dialable);
+        if !bounded || ask.is_empty() {
+            ask.extend(failed);
+        }
+        ask
+    }
+
+    /// The merge files a sweep of this xite covers, in the order it asks for
+    /// them: sorted, and starting where the last sweep that stopped short
+    /// left off, so that a few short sweeps cover every file between them.
+    async fn merge_sweep_paths(&self, address: &str) -> Option<Vec<String>> {
+        let (_, manifests, _) = self.verified_manifest_snapshot(address).await?;
+        let mut paths = Vec::new();
+        for (content_path, content) in &manifests {
+            // Visiting a user's page once does not subscribe the reader
+            // to further automatic requests for that user's merge files.
+            if self.accepts_user_manifest(address, content_path).await {
+                paths.extend(merge_file_paths(content_path, content));
+            }
+        }
+        paths.sort();
+        let resume = self.xites.read().await.get(address)?.merge_sweep_resume.clone();
+        // A file that has gone since still marks the place in the order.
+        let start = resume.map_or(0, |resume| paths.partition_point(|path| *path < resume));
+        paths.rotate_left(start);
+        Some(paths)
+    }
+
+    /// Keep what the next sweep of this xite needs from the one that just
+    /// ended. Returns whether the sweeps that ran out of time have by now
+    /// asked for every declared file since a peer last served one. A single
+    /// sweep that runs out of time proves nothing, but that does: it is the
+    /// failure a sweep that reaches the end reports in one go. Only a file
+    /// asked of every peer the sweep had counts, so the one that time ran
+    /// out in does not. `network` is [`Self::dial_network`] from the start
+    /// of the sweep, `paths` the files declared now.
+    async fn end_merge_sweep(
+        &self,
+        address: &str,
+        generation: u64,
+        network: u64,
+        sweep: &MergeSweep,
+        tally: &MergeSweepTally,
+        paths: &[String],
+    ) -> bool {
+        let network_now = self.dial_network();
+        let mut xites = self.xites.write().await;
+        let Some(entry) = xites.get_mut(address).filter(|x| x.membership_generation == generation)
+        else {
+            return false;
+        };
+        entry.merge_sweep_resume = sweep.resume();
+        let (asked_on, barren) = &mut entry.merge_sweep_barren;
+        if *asked_on != network_now {
+            *asked_on = network_now;
+            barren.clear();
+        }
+        if network != network_now || tally.files == 0 {
+            return false;
+        }
+        if !sweep.cut() || tally.unserved < tally.files {
+            barren.clear();
+            return false;
+        }
+        barren.extend(tally.in_full.iter().cloned());
+        if !paths.iter().all(|path| barren.contains(path)) {
+            return false;
+        }
+        barren.clear();
+        true
     }
 
     /// Anti-entropy for the merge files declared by ONE content.json unit:
@@ -29628,19 +29989,13 @@ impl AppState {
         content: &Value,
         peers: &[PeerAddr],
     ) -> (usize, usize, bool) {
-        let merge_paths = epix_content::declared_merge_files(content);
-        if merge_paths.is_empty() {
-            return (0, 0, false);
-        }
-        let dir = content_path.strip_suffix("content.json").unwrap_or("").trim_end_matches('/');
         let mut files = 0usize;
         let mut unserved = 0usize;
         let mut changed = false;
-        for rel in merge_paths {
+        for mpath in merge_file_paths(content_path, content) {
             if !self.xite_update_is_current(address, generation).await {
                 break;
             }
-            let mpath = if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
             let outcome = self
                 .fetch_and_merge_records_for_registration(
                     MergeFetchRequest {
@@ -29652,6 +30007,7 @@ impl AppState {
                         sender_peers: peers,
                         union_from: MERGE_SWEEP_UNION,
                         transaction: None,
+                        sweep: None,
                     }, generation)
                 .await;
             files += 1;
@@ -31972,6 +32328,7 @@ impl AppState {
                 sender_peers: context.sender_peers,
                 union_from: 1,
                 transaction: Some(context.transaction),
+                sweep: None,
             })
             .await;
         if outcome.changed {
@@ -34378,8 +34735,9 @@ impl AppState {
     }
 
     /// Record how far the update check has walked its candidate peers, and tell
-    /// open pages. Nothing clears this: `xite_info` only reports it while the
-    /// pass is in its checking phase, so a stale pair is never read.
+    /// open pages. `xite_info` only reports it while the pass is in its
+    /// checking phase, and [`Self::end_xite_root_stage`] clears it when the
+    /// walk ends, because the rest of the pass is in that phase too.
     async fn set_check_progress(&self, address: &str, probed: usize, total: usize) {
         {
             let mut xites = self.xites.write().await;
@@ -36462,7 +36820,7 @@ impl AppState {
                 .remove_xite_owned(&owned_address, &task_progress, take_back)
                 .await;
             state.retire_clone_attempts(&owned_address).await;
-            state.end_xite_update(&owned_address);
+            state.end_xite_delete(&owned_address);
             if matches!(
                 &removed,
                 Ok(XiteRemovalOutcome::Unknown | XiteRemovalOutcome::Kept) | Err(_)
@@ -36486,7 +36844,7 @@ impl AppState {
         {
             Ok(removed) => removed,
             Err(error) => {
-                self.end_xite_update(address);
+                self.end_xite_delete(address);
                 self.log("ERROR", format!("Xite removal completion failed: {error}"))
                     .await;
                 progress.report("Site deletion failed; check the node log.", -1);
@@ -36743,8 +37101,10 @@ impl AppState {
             // How far the CURRENT phase has got, as `(done, total)`, for the
             // row's progress bar. Files while a batch is draining, otherwise
             // the check's walk through its candidate peers. Only reported for
-            // the phase it belongs to, which is what keeps a stale pair from
-            // ever being read - neither is cleared when its phase ends.
+            // the phase it belongs to, which keeps a stale pair from being
+            // read. The peer pair is also cleared when the walk ends
+            // (`end_xite_root_stage`), because the pass stays in the checking
+            // phase after it.
             let progress = if entry.tasks_active > 0 && entry.tasks_total > 0 {
                 Some((entry.tasks_total.saturating_sub(entry.tasks_active), entry.tasks_total,
                 ))
@@ -37295,6 +37655,165 @@ const MERGE_SWEEP_POOL: usize = 16;
 /// the whole pass. Kept small because every copy is a full file fetch, often
 /// over Tor, for every merge file of every xite each sweep.
 const MERGE_SWEEP_UNION: usize = 2;
+
+/// Open links a merge sweep needs before it stops dialing anyone else. Twice
+/// the copies one file wants, so a file still has a choice of sources.
+const MERGE_SWEEP_LINKED: usize = 2 * MERGE_SWEEP_UNION;
+
+/// How long the merge sweep of an update pass keeps starting requests. A
+/// sweep asks peers for every declared merge file, one file at a time, and a
+/// file no peer holds walks the whole pool. On a slow network that took 20
+/// to 45 minutes for a single forum, and its row stayed busy all that time.
+/// Requests already sent still finish, so a sweep ends at most one request
+/// later than this. What it did not reach waits for the next pass. A sweep
+/// that backfills a clone or a kept download has no limit: nothing is
+/// waiting on it, and the pages it fills are.
+const MERGE_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// An answer this late that carries nothing counts against the peer. A real
+/// "no such file" comes back in a round trip. A stalled link gives the same
+/// answer, but only when the request times out.
+const MERGE_SWEEP_SLOW_REPLY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Late empty answers before a sweep stops asking a peer. The first one may
+/// only be the dial: an overlay link can take that long to open and then
+/// answer at once. The second one is a stalled link.
+const MERGE_SWEEP_SLOW_REPLIES: u8 = 2;
+
+/// How long a failed dial keeps a peer out of root checks and merge sweeps.
+/// After that it is dialed once more, and any answer clears it sooner. One
+/// update period: a dead address then costs about one dial per period for
+/// the whole node, instead of several in every pass of every xite.
+const UNREACHABLE_PEER_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The peers whose last dial failed, and when. See
+/// [`AppState::note_dial_failures`].
+#[derive(Default)]
+struct UnreachablePeers {
+    /// Goes up with every network change. A dial that began before one says
+    /// nothing about the network after it.
+    network: u64,
+    failed: HashMap<PeerAddr, tokio::time::Instant>,
+}
+
+/// What the files of one merge sweep share: its deadline, and the peers it
+/// gave up on. Without the second, a dead or stalled candidate is asked
+/// again, and waited for again, for every file of the sweep.
+struct MergeSweep {
+    /// `None` for a sweep that runs to the end however long that takes.
+    deadline: Option<tokio::time::Instant>,
+    /// Late empty answers per peer. A failed dial counts as all of them.
+    strikes: std::sync::Mutex<HashMap<PeerAddr, u8>>,
+    /// Time ran out with something left to ask.
+    cut: AtomicBool,
+    /// The file in hand left out a stalled peer and ended short of copies.
+    passed_over: AtomicBool,
+    /// Where the next sweep starts, if not at the top of the list.
+    resume: std::sync::Mutex<Option<String>>,
+}
+
+/// What one merge sweep ends with: files declared, files asked for, the
+/// ones asked of every peer the sweep still had, files no peer served, and
+/// whether any new record landed.
+#[derive(Default)]
+struct MergeSweepTally {
+    declared: usize,
+    files: usize,
+    in_full: Vec<String>,
+    unserved: usize,
+    changed: bool,
+}
+
+impl MergeSweep {
+    /// A peer whose dial failed: no answer of any kind will come from it.
+    const DIAL_FAILED: u8 = u8::MAX;
+
+    fn new(budget: Option<std::time::Duration>) -> Self {
+        Self {
+            deadline: budget.map(|budget| tokio::time::Instant::now() + budget),
+            strikes: Default::default(),
+            cut: Default::default(),
+            passed_over: Default::default(),
+            resume: Default::default(),
+        }
+    }
+
+    fn spent(&self) -> bool {
+        self.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    /// Time ran out with a request left that a whole sweep would have made.
+    /// Such a sweep cannot say that no peer has the files.
+    fn mark_cut(&self) {
+        self.cut.store(true, Ordering::Relaxed);
+    }
+
+    fn cut(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
+    }
+
+    /// Time ran out before `path` was asked for. The next sweep starts
+    /// there, whatever claim an earlier file made: it would otherwise cover
+    /// the same stretch again and never reach the end of the list.
+    fn stop_before(&self, path: &str) {
+        self.mark_cut();
+        *self.resume.lock().unwrap() = Some(path.to_owned());
+    }
+
+    /// `path` has been asked for, with `tried` requests answered. The next
+    /// sweep asks for it again first if nobody could be asked, or if it left
+    /// out a stalled peer and ended short of copies. The first such file
+    /// keeps the claim.
+    fn after_file(&self, path: &str, tried: usize) {
+        let passed_over = self.passed_over.swap(false, Ordering::Relaxed);
+        if passed_over || tried == 0 {
+            self.resume.lock().unwrap().get_or_insert_with(|| path.to_owned());
+        }
+    }
+
+    fn resume(&self) -> Option<String> {
+        self.resume.lock().unwrap().clone()
+    }
+
+    fn strikes(&self, peer: &PeerAddr) -> u8 {
+        self.strikes.lock().unwrap().get(peer).copied().unwrap_or(0)
+    }
+
+    fn gave_up_on(&self, peer: &PeerAddr) -> bool {
+        self.strikes(peer) >= MERGE_SWEEP_SLOW_REPLIES
+    }
+
+    /// A stalled peer may still hold a file it was not asked for. A peer
+    /// that cannot be dialed serves nothing, so leaving it out loses nothing.
+    fn stalled(&self, peer: &PeerAddr) -> bool {
+        (MERGE_SWEEP_SLOW_REPLIES..Self::DIAL_FAILED).contains(&self.strikes(peer))
+    }
+
+    /// One file left out a stalled peer and ended short of copies.
+    fn note_passed_over(&self) {
+        self.passed_over.store(true, Ordering::Relaxed);
+    }
+
+    /// Count one answer against the peer: a failed dial ends it for this
+    /// sweep, a late answer that carried nothing is one strike.
+    fn note_reply(&self, peer: &PeerAddr, dial_failed: bool, served: bool, took: std::time::Duration) {
+        if !dial_failed && (served || took < MERGE_SWEEP_SLOW_REPLY) {
+            return;
+        }
+        let mut strikes = self.strikes.lock().unwrap();
+        let entry = strikes.entry(peer.clone()).or_default();
+        *entry = if dial_failed { Self::DIAL_FAILED } else { (*entry).min(Self::DIAL_FAILED - 2) + 1 };
+    }
+}
+
+/// The inner paths of the merge files one content.json declares.
+fn merge_file_paths(content_path: &str, content: &Value) -> Vec<String> {
+    let dir = content_path.strip_suffix("content.json").unwrap_or("").trim_end_matches('/');
+    epix_content::declared_merge_files(content)
+        .into_iter()
+        .map(|rel| if dir.is_empty() { rel } else { format!("{dir}/{rel}") })
+        .collect()
+}
 
 /// Fisher-Yates with a cheap xorshift seed. Merge sweeps shuffle their
 /// candidate pool so the fetch race has a different grid every pass: with the
@@ -43599,15 +44118,18 @@ mod tests {
         ) -> Result<bool, EdxPushError> {
             Ok(false)
         }
+        // A root update asks for its changed files in one batch, even when
+        // there are none. This stand-in holds no files.
         async fn fetch_files(
             &self,
             _: &str,
-            _: Vec<EdxWant>,
+            want: Vec<EdxWant>,
             _: Vec<PeerAddr>,
             _: Option<Value>,
             _: Option<EdxBatchProgress>,
         ) -> EdxBatch {
-            unreachable!()
+            let missed = want.into_iter().map(|w| w.inner_path).collect();
+            EdxBatch { done: Vec::new(), missed, bytes: 0 }
         }
         async fn list_signed(
             &self,
@@ -53168,8 +53690,7 @@ mod tests {
         let last = signed_merge_record(&key, "fast peer");
         let forged = signed_merge_record(&epix_crypt::new_seed(), "unauthorized");
         let mut fetch = Box::pin(state.union_merge_copies(
-            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION,
-            epix_content::make_container(Vec::new()),
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION, None,
         ));
 
         // Hold the first reply through both fallback attempts. A serial
@@ -53215,7 +53736,7 @@ mod tests {
         let (peers, mut requests) = merge_requests(&state).await;
         let empty = epix_content::make_container(Vec::new());
         let mut fetch = Box::pin(state.union_merge_copies(
-            "test", "posts.json", &[], &peers, 1, empty.clone(),
+            "test", "posts.json", &[], &peers, 1, None,
         ));
         for (peer, answer) in peers.iter().zip([None, Some(serde_json::to_vec(&empty).unwrap())]) {
             assert!(futures_util::poll!(&mut fetch).is_pending());
@@ -53246,6 +53767,7 @@ mod tests {
             sender_peers: &peers,
             union_from: MERGE_SWEEP_UNION,
             transaction: None,
+            sweep: None,
         });
         let answer = async {
             let (_, _, first) = requests.recv().await.unwrap();
@@ -53264,6 +53786,697 @@ mod tests {
         assert_eq!(outcome.served, 0);
         assert!(!outcome.changed);
         assert_eq!(storage.read(&posts).unwrap(), original);
+    }
+
+    /// Answer every request a merge fetch makes until it ends, and report who
+    /// was asked for what. `dead` peers cannot be dialed. `late` peers answer
+    /// with nothing after `delay`. Every other peer answers `reply` at once.
+    async fn answer_merge_requests<T>(
+        fetch: impl std::future::Future<Output = T>,
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<SignedRequest>,
+        dead: &[PeerAddr],
+        late: (&[PeerAddr], std::time::Duration),
+        reply: Option<Vec<u8>>,
+    ) -> (T, Vec<(PeerAddr, String)>) {
+        tokio::pin!(fetch);
+        let mut asked = Vec::new();
+        loop {
+            let (peer, path, answer) = tokio::select! {
+                result = &mut fetch => return (result, asked),
+                Some(request) = requests.recv() => request,
+            };
+            asked.push((peer.clone(), path));
+            if dead.contains(&peer) {
+                answer.send(Err("unreachable".into())).unwrap();
+            } else if late.0.contains(&peer) {
+                let delay = late.1;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = answer.send(Ok(None));
+                });
+            } else {
+                answer.send(Ok(reply.clone())).unwrap();
+            }
+        }
+    }
+
+    fn requests_to(asked: &[(PeerAddr, String)], peer: &PeerAddr) -> usize {
+        asked.iter().filter(|(asked, _)| asked == peer).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_stops_asking_a_peer_that_is_dead_or_stalled() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &peers[..1],
+            (&peers[1..2], MERGE_SWEEP_SLOW_REPLY),
+            None,
+        )
+        .await;
+        // Three files. The peer that cannot be dialed is asked for one. The
+        // one that answers late is asked for two: its first late answer may
+        // only be the dial. The healthy peers are asked for all three.
+        assert_eq!(requests_to(&asked, &peers[0]), 1);
+        assert_eq!(requests_to(&asked, &peers[1]), 2);
+        for peer in &peers[2..] {
+            assert_eq!(requests_to(&asked, peer), 3);
+        }
+        // Nobody had a copy, and the sweep ran to its end: still a failure.
+        // The last file went out without the peer that answers late, so the
+        // next sweep asks for that file first, late peer included.
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        let resume = state.xites.read().await[&xite].merge_sweep_resume.clone();
+        assert!(resume.is_some_and(|path| path.ends_with("/topics.json")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_gives_up_on_a_dead_peer_at_once_and_a_late_one_the_second_time() {
+        let sweep = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        let [dead, late, slow] = [1, 2, 3].map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap());
+        let (fast, long) = (std::time::Duration::from_secs(1), MERGE_SWEEP_SLOW_REPLY);
+        for _ in 0..3 {
+            sweep.note_reply(&slow, false, false, fast);
+            // Slow, but it had the file.
+            sweep.note_reply(&slow, false, true, long);
+        }
+        assert!(!sweep.gave_up_on(&slow));
+        sweep.note_reply(&late, false, false, long);
+        assert!(!sweep.gave_up_on(&late), "the first late answer may only be the dial");
+        sweep.note_reply(&late, false, false, long);
+        assert!(sweep.gave_up_on(&late) && sweep.stalled(&late));
+        sweep.note_reply(&dead, true, false, fast);
+        assert!(sweep.gave_up_on(&dead));
+        assert!(!sweep.stalled(&dead), "a peer that cannot be dialed has nothing to leave out");
+
+        // Who is asked next: the dead and the late peer are left out, and
+        // only the late one counts as passed over.
+        let peers = [dead.clone(), slow.clone(), late.clone()];
+        let mut passed_over = false;
+        let mut candidates = peers.iter().enumerate();
+        let next = AppState::next_merge_candidate(&mut candidates, Some(&sweep), &mut passed_over);
+        assert_eq!(next, Some((1, &slow)));
+        assert!(!passed_over);
+        assert_eq!(AppState::next_merge_candidate(&mut candidates, Some(&sweep), &mut passed_over), None);
+        assert!(passed_over);
+        assert!(!sweep.cut());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_starts_the_next_one_where_it_fell_short() {
+        let sweep = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        sweep.after_file("a.json", 3);
+        assert_eq!(sweep.resume(), None, "a file that was asked for in full leaves no mark");
+        // A file that left out a stalled peer, then one nobody could be
+        // asked for: the first of them is where the next sweep starts.
+        sweep.note_passed_over();
+        sweep.after_file("b.json", 3);
+        sweep.after_file("c.json", 0);
+        sweep.after_file("d.json", 2);
+        assert_eq!(sweep.resume().as_deref(), Some("b.json"));
+        assert!(!sweep.cut());
+        // When the clock cuts the sweep short, the cut decides. The next
+        // sweep would otherwise cover the same stretch again.
+        tokio::time::advance(MERGE_SWEEP_BUDGET).await;
+        assert!(sweep.spent());
+        sweep.stop_before("f.json");
+        assert_eq!(sweep.resume().as_deref(), Some("f.json"));
+        assert!(sweep.cut());
+
+        // A backfill has no clock to be cut by.
+        let backfill = MergeSweep::new(None);
+        tokio::time::advance(std::time::Duration::from_secs(86_400)).await;
+        assert!(!backfill.spent());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracker_seed_whose_dial_failed_waits_its_turn_in_a_root_check() {
+        use epix_worker::PeerOutcome::{ConnectFail, ConnectOk};
+
+        let dir = tempdir().unwrap();
+        let address = DASHBOARD_XITE_ADDRESS;
+        let state = AppState::new("test");
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let seed = PeerAddr::parse("9.9.9.9:26959").unwrap();
+        state.set_extra_trackers(vec![epix_xite::Tracker::Epix(seed.clone())]).await;
+        let checked = || async { state.root_update_candidate_peers(address, 10).await.contains(&seed) };
+        assert!(checked().await);
+
+        // No registry holds a tracker address, so its score used to vanish
+        // and every check of every xite dialed a dead one again.
+        state.note_dial_failures(state.dial_network(), [&seed]);
+        assert!(checked().await, "the only candidate stays: its dial may have met a cold route");
+        let table = PeerAddr::parse("1.1.1.1:15441").unwrap();
+        state.add_peers(address, [table]).await;
+        assert!(!checked().await, "with someone else to ask, it waits its turn");
+        assert!(
+            state.fetch_candidate_peers(address, 10).await.contains(&seed),
+            "a clone or a file fetch still gets every seed"
+        );
+        let recorded = state.xites.read().await[address].peers.get(&seed).is_some();
+        assert!(!recorded, "and it was not saved as a peer of this xite");
+
+        // It comes back with any sign of life, or once the failure is old.
+        state.apply_peer_outcomes(address, vec![(seed.clone(), ConnectOk)]).await;
+        assert!(checked().await);
+        let network = state.dial_network();
+        state.note_dial_failures(network, [&seed]);
+        // A failure scored elsewhere is not proof of a failed dial.
+        state.apply_peer_outcomes(address, vec![(seed.clone(), ConnectFail)]).await;
+        assert!(!checked().await);
+        state.pooled_peer_ready(seed.clone()).await;
+        assert!(checked().await);
+        state.note_dial_failures(network, [&seed]);
+        state.note_probe_outcome(&seed, true).await;
+        assert!(checked().await, "a probe it answered counts, saved as a peer or not");
+        state.note_dial_failures(network, [&seed]);
+        state.network_changed().await;
+        assert!(checked().await, "a new network starts with a clean slate");
+        state.note_dial_failures(network, [&seed]);
+        assert!(checked().await, "and a dial that began on the old one does not spoil it");
+        state.note_dial_failures(state.dial_network(), [&seed]);
+        assert!(!checked().await);
+        tokio::time::advance(UNREACHABLE_PEER_TTL).await;
+        assert!(checked().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_root_check_holds_a_failed_seed_only_while_someone_else_can_be_dialed() {
+        struct Deferred(PeerAddr);
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Deferred {
+            fn control_dial_deferred(&self, peer: &PeerAddr) -> bool {
+                *peer == self.0
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("choosing whom to ask must never open a link")
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let address = DASHBOARD_XITE_ADDRESS;
+        let state = AppState::new("test");
+        state.add_xite(address, XiteEntry {
+            storage: XiteStorage::new(dir.path()),
+            content: None,
+        }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let [kept, other] = ["9.9.9.9:26959", "8.8.8.8:26959"].map(|a| PeerAddr::parse(a).unwrap());
+        let asked = || async { state.root_update_candidate_peers(address, 10).await };
+
+        // The announcer this xite keeps as its seed is a default tracker.
+        // Those come back into the list whatever it held, so the hold has
+        // to cover them too.
+        state.set_bootstrap_trackers(vec![epix_xite::Tracker::Epix(kept.clone())]).await;
+        let generation = state.xite_membership_generation(address).await.unwrap();
+        state.announce_seed_ready(address, generation, &kept).await;
+        state.set_extra_trackers(vec![epix_xite::Tracker::Epix(other.clone())]).await;
+        assert_eq!(asked().await.len(), 2);
+        state.note_dial_failures(state.dial_network(), [&kept]);
+        assert_eq!(asked().await, [other.clone()]);
+
+        // The other seed looks ready, but its last dial is too recent to be
+        // repeated. That leaves nobody, so the held one is asked after all.
+        state.set_link_opener(Arc::new(Deferred(other.clone()))).await;
+        assert_eq!(asked().await, [kept.clone()]);
+        assert!(state.has_update_candidate(address).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_never_left_the_queue_is_not_a_failed_dial() {
+        struct Dials {
+            queued: AtomicBool,
+            linked: PeerAddr,
+        }
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Dials {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                *peer == self.linked
+            }
+            fn dial_was_tried(&self, _: &PeerAddr) -> bool {
+                !self.queued.load(Ordering::Relaxed)
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("judging a failed dial must never open a link")
+            }
+        }
+
+        let state = AppState::new("test");
+        let (peers, _requests) = merge_requests(&state).await;
+        let opener = Arc::new(Dials { queued: AtomicBool::new(true), linked: peers[1].clone() });
+        state.set_link_opener(opener.clone()).await;
+        let network = state.dial_network();
+        let failed = || peers.iter().take(2).collect::<Vec<_>>();
+
+        // A node that cannot dial yet has not found anyone unreachable.
+        let early = AppState::new("test");
+        early.note_failed_dials(early.dial_network(), failed()).await;
+        assert!(!early.recently_unreachable(&peers[0]));
+
+        state.note_failed_dials(network, failed()).await;
+        assert!(!state.recently_unreachable(&peers[0]), "it only waited for a slot");
+        opener.queued.store(false, Ordering::Relaxed);
+        state.note_failed_dials(network, failed()).await;
+        assert!(state.recently_unreachable(&peers[0]));
+        assert!(!state.recently_unreachable(&peers[1]), "an open link is a slow answer, not a failed dial");
+
+        // A dial that was in flight across a network change ends after the
+        // slate was wiped. It must not write on the new one.
+        state.network_changed().await;
+        state.note_failed_dials(network, failed()).await;
+        assert!(!state.recently_unreachable(&peers[0]));
+        state.note_failed_dials(state.dial_network(), failed()).await;
+        assert!(state.recently_unreachable(&peers[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_does_not_dial_a_peer_whose_last_dial_failed() {
+        use epix_worker::PeerOutcome::FileFail;
+        struct Links(Vec<PeerAddr>);
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Links {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                self.0.contains(peer)
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("choosing whom to ask must never open a link")
+            }
+        }
+
+        let state = AppState::new("test");
+        let (peers, _requests) = merge_requests(&state).await;
+        // The root check could not reach four of the five.
+        let network = state.dial_network();
+        state.note_dial_failures(network, &peers[..4]);
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers[4..]);
+        // A backfill has no time limit. It keeps them, at the end.
+        assert_eq!(
+            state.merge_sweep_peers(peers.clone(), false).await,
+            [&peers[4..], &peers[..4]].concat()
+        );
+
+        // An open link is better evidence than an old failure, and so is
+        // any answer since, even a refusal.
+        state.set_link_opener(Arc::new(Links(peers[..1].to_vec()))).await;
+        state.apply_peer_outcomes("test", vec![(peers[1].clone(), FileFail)]).await;
+        assert_eq!(
+            state.merge_sweep_peers(peers.clone(), true).await,
+            [peers[0].clone(), peers[1].clone(), peers[4].clone()]
+        );
+
+        // With nobody else to ask, a failed dial is tried again.
+        state.set_link_opener(Arc::new(Links(Vec::new()))).await;
+        state.note_dial_failures(network, &peers);
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers);
+        assert_eq!(state.merge_sweep_peers(peers[..2].to_vec(), true).await, peers[..2]);
+
+        // And it is forgotten after a while.
+        state.apply_peer_outcomes("test", vec![(peers[4].clone(), FileFail)]).await;
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers[4..]);
+        tokio::time::advance(UNREACHABLE_PEER_TTL).await;
+        assert_eq!(state.merge_sweep_peers(peers.clone(), true).await, peers);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_out_of_time_keeps_what_was_already_asked() {
+        use futures_util::FutureExt;
+
+        let (_dir, state, xite, _, _, posts, key) = inline_merge_fixture().await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        let signers = [epix_crypt::privatekey_to_address(&key).unwrap()];
+        let sweep = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        let mut fetch = Box::pin(state.union_merge_copies(
+            &xite, &posts, &signers, &peers, MERGE_SWEEP_UNION, Some(&sweep),
+        ));
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        let (_, _, first) = requests.try_recv().unwrap();
+        let (_, _, second) = requests.try_recv().unwrap();
+        tokio::time::advance(MERGE_SWEEP_BUDGET).await;
+        assert!(sweep.spent());
+
+        // One copy is still missing, but a spent sweep asks nobody else.
+        let record = signed_merge_record(&key, "asked in time");
+        first.send(Ok(None)).unwrap();
+        second.send(Ok(Some(record_delta(record.clone())))).unwrap();
+        assert!(!sweep.cut());
+        let (merged, served, outcomes) =
+            fetch.now_or_never().expect("a spent sweep asks nobody else");
+        assert!(sweep.cut(), "a peer that could have had a copy was not asked");
+        assert_eq!(served, 1);
+        assert_eq!(epix_content::records_of(&merged), vec![record]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(requests.is_empty());
+
+        // The next file of the same sweep is not started at all.
+        let (_, served, outcomes) = state
+            .union_merge_copies(&xite, &posts, &signers, &peers, MERGE_SWEEP_UNION, Some(&sweep))
+            .now_or_never()
+            .expect("a spent sweep must not wait");
+        assert_eq!(served, 0);
+        assert!(outcomes.is_empty());
+        assert!(requests.is_empty());
+    }
+
+    /// The merge fixture with three declared merge files, a transport and
+    /// five peers, ready for a whole sweep. Also returns the path of
+    /// `posts.json` and the key that signs its records.
+    async fn merge_sweep_fixture() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        String,
+        Vec<PeerAddr>,
+        tokio::sync::mpsc::UnboundedReceiver<SignedRequest>,
+        String,
+        String,
+    ) {
+        let (dir, state, xite, storage, child, posts, key, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        let parent_path = "data/users/content.json";
+        let mut parent: Value = serde_json::from_slice(&storage.read(parent_path).unwrap()).unwrap();
+        let rules = &mut parent["user_contents"]["permission_rules"][".*"]["merge_files"];
+        rules["comments.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        rules["topics.json"] = json!({"class":"epix-orset-1", "max_size":100_000});
+        epix_content::sign(&mut parent, &owner).unwrap();
+        storage.write(parent_path, &serde_json::to_vec(&parent).unwrap()).unwrap();
+        let mut next = json!({
+            "address": xite, "inner_path": child, "modified": 43.0, "files": {},
+            "files_merged": {
+                "comments.json": {"class":"epix-orset-1"},
+                "posts.json": {"class":"epix-orset-1"},
+                "topics.json": {"class":"epix-orset-1"}
+            }
+        });
+        epix_content::sign(&mut next, &key).unwrap();
+        storage.write(&child, &serde_json::to_vec(&next).unwrap()).unwrap();
+        let root = serde_json::from_slice(&storage.read("content.json").unwrap()).unwrap();
+        state.add_xite(&xite, XiteEntry { storage, content: Some(root) }).await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, requests) = merge_requests(&state).await;
+        state.add_peers(&xite, peers.clone()).await;
+        (dir, state, xite, peers, requests, posts, key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_stops_at_its_budget_and_the_next_one_goes_on_from_there() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let started = tokio::time::Instant::now();
+        // Every peer sits on every request for longer than a healthy answer
+        // takes, then has nothing. The first file alone outlasts the budget.
+        let late = std::time::Duration::from_secs(50);
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &[],
+            (&peers, late),
+            None,
+        )
+        .await;
+        // Not a failure: the sweep cannot say that no peer has these files.
+        assert_eq!(outcome, UpdateOutcome::NoChange);
+        let paths: std::collections::HashSet<_> = asked.iter().map(|(_, path)| path).collect();
+        assert_eq!(paths.len(), 1, "later files wait for the next sweep: {asked:?}");
+        assert_eq!(asked.len(), 4, "and the file in hand asks nobody else");
+        assert!(started.elapsed() < MERGE_SWEEP_BUDGET + late);
+
+        // The next sweep starts at the first file this one did not reach.
+        // It gets through them all, so the one after starts at the top again.
+        let empty = serde_json::to_vec(&epix_content::make_container(Vec::new())).unwrap();
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &[],
+            (&[], std::time::Duration::ZERO),
+            Some(empty),
+        )
+        .await;
+        assert_eq!(outcome, UpdateOutcome::NoChange);
+        let order: Vec<_> = asked.iter().map(|(_, path)| path.rsplit('/').next().unwrap()).collect();
+        assert_eq!(order, [
+            "posts.json", "posts.json", "topics.json", "topics.json", "comments.json", "comments.json",
+        ]);
+        assert_eq!(state.xites.read().await[&xite].merge_sweep_resume, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_that_stops_short_still_reports_what_it_merged() {
+        let (_dir, state, xite, _, mut requests, posts, key) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        // As if the last sweep had stopped just before posts.json, and the
+        // sweeps so far had come up empty.
+        {
+            let mut xites = state.xites.write().await;
+            let entry = xites.get_mut(&xite).unwrap();
+            entry.merge_sweep_resume = Some(posts.clone());
+            entry.merge_sweep_barren.1.insert(posts.clone());
+        }
+        let record = record_delta(signed_merge_record(&key, "new"));
+        let sweep = state.resync_merge_files_for_registration(&xite, generation);
+        tokio::pin!(sweep);
+        let outcome = loop {
+            let (_, path, answer) = tokio::select! {
+                outcome = &mut sweep => break outcome,
+                Some(request) = requests.recv() => request,
+            };
+            if path == posts {
+                answer.send(Ok(Some(record.clone()))).unwrap();
+                continue;
+            }
+            // Every request for the next file outlasts the sweep.
+            tokio::spawn(async move {
+                tokio::time::sleep(MERGE_SWEEP_BUDGET).await;
+                let _ = answer.send(Ok(None));
+            });
+        };
+        assert_eq!(outcome, UpdateOutcome::Applied);
+        let resume = state.xites.read().await[&xite].merge_sweep_resume.clone();
+        assert!(resume.is_some_and(|path| path.ends_with("/comments.json")));
+        // A served file: the sweeps have not come up empty after all.
+        assert!(state.xites.read().await[&xite].merge_sweep_barren.1.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_with_enough_open_links_dials_nobody_else() {
+        struct Links(Vec<PeerAddr>);
+        #[async_trait::async_trait]
+        impl crate::conn_pool::LinkOpener for Links {
+            fn control_link_reusable(&self, peer: &PeerAddr) -> bool {
+                self.0.contains(peer)
+            }
+            async fn open_link(
+                &self, _: PeerAddr,
+            ) -> Result<Arc<dyn crate::conn_pool::PeerLink>, String> {
+                panic!("choosing whom to ask must never open a link")
+            }
+        }
+        // Who a whole sweep asks when no peer has a copy of anything.
+        async fn asked_by_a_sweep(
+            state: &Arc<AppState>,
+            xite: &str,
+            requests: &mut tokio::sync::mpsc::UnboundedReceiver<SignedRequest>,
+        ) -> Vec<(PeerAddr, String)> {
+            let generation = state.xite_membership_generation(xite).await.unwrap();
+            let sweep = state.resync_merge_files_for_registration(xite, generation);
+            let none = (&[][..], std::time::Duration::ZERO);
+            answer_merge_requests(sweep, requests, &[], none, None).await.1
+        }
+
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        // Too few links are open: everyone is asked, those peers first.
+        let linked = &peers[2..];
+        assert!(linked.len() < MERGE_SWEEP_LINKED);
+        state.set_link_opener(Arc::new(Links(linked.to_vec()))).await;
+        let asked = asked_by_a_sweep(&state, &xite, &mut requests).await;
+        assert_eq!(asked.len(), 3 * peers.len());
+        assert!(asked[..linked.len()].iter().all(|(peer, _)| linked.contains(peer)), "{asked:?}");
+
+        // One more, and the sweep leaves the peer without a link alone.
+        let linked = &peers[1..];
+        state.set_link_opener(Arc::new(Links(linked.to_vec()))).await;
+        let asked = asked_by_a_sweep(&state, &xite, &mut requests).await;
+        assert_eq!(asked.len(), 3 * linked.len());
+        assert_eq!(requests_to(&asked, &peers[0]), 0);
+
+        // A backfill has no time limit, and asks everyone as it always did.
+        let none = (&[][..], std::time::Duration::ZERO);
+        let backfill = state.resync_merge_files_for(&xite);
+        let ((), asked) = answer_merge_requests(backfill, &mut requests, &[], none, None).await;
+        assert_eq!(asked.len(), 3 * peers.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn merge_sweeps_that_run_out_of_time_fail_once_they_have_been_all_the_way_round() {
+        use UpdateOutcome::{Failed, NoChange};
+
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        // Every peer sits on every request, then has nothing. A sweep gets
+        // two of the three files asked of all five peers before its time is
+        // up, and the next one goes on with the third.
+        let late = (&peers[..], std::time::Duration::from_secs(16));
+        let mut outcomes = Vec::new();
+        for round in 0..5 {
+            if round == 3 {
+                state.network_changed().await;
+            }
+            let sweep = state.resync_merge_files_for_registration(&xite, generation);
+            let (outcome, asked) = answer_merge_requests(sweep, &mut requests, &[], late, None).await;
+            assert_eq!(asked.len(), 2 * peers.len(), "{asked:?}");
+            outcomes.push(outcome);
+        }
+        // One sweep cut short proves nothing. Two of them asked for all
+        // three files between them and got none. Then the count starts
+        // over. So it does on a new network, before the fourth sweep: what
+        // failed on the old one is not held against this one.
+        assert_eq!(outcomes, [NoChange, Failed, NoChange, NoChange, Failed]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_cut_off_inside_a_file_has_not_asked_for_it() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        // Each sweep runs out of time inside its first file, with a peer
+        // left to ask. However many such sweeps: nobody has been asked for
+        // everything, so it is not the failure of a sweep that was.
+        let late = (&peers[..], std::time::Duration::from_secs(50));
+        for _ in 0..4 {
+            let sweep = state.resync_merge_files_for_registration(&xite, generation);
+            let (outcome, asked) = answer_merge_requests(sweep, &mut requests, &[], late, None).await;
+            assert_eq!(outcome, UpdateOutcome::NoChange);
+            assert_eq!(asked.len(), 4);
+        }
+        assert!(state.xites.read().await[&xite].merge_sweep_barren.1.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn merge_sweeps_have_been_all_the_way_round_only_once_every_file_was_asked_in_full() {
+        let (_dir, state, xite, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let network = state.dial_network();
+        let paths = ["a", "b", "c"].map(str::to_owned);
+        let cut = MergeSweep::new(Some(MERGE_SWEEP_BUDGET));
+        cut.mark_cut();
+        // A sweep that ran out of time inside one more file than these,
+        // with nothing served.
+        let barren = |in_full: &[&str]| MergeSweepTally {
+            declared: paths.len(),
+            files: in_full.len() + 1,
+            unserved: in_full.len() + 1,
+            in_full: in_full.iter().map(|path| path.to_string()).collect(),
+            changed: false,
+        };
+        let state = &state;
+        let xite = &xite;
+        let cut = &cut;
+        let went_round = |tally: MergeSweepTally, paths: &[String]| {
+            let paths = paths.to_vec();
+            async move {
+                state.end_merge_sweep(xite, generation, network, cut, &tally, &paths).await
+            }
+        };
+
+        // The same two files twice, out of time inside the third both
+        // times: nobody was asked for that one in full.
+        assert!(!went_round(barren(&["a", "b"]), &paths).await);
+        assert!(!went_round(barren(&["a", "b"]), &paths).await);
+        assert!(went_round(barren(&["c"]), &paths).await);
+
+        // It starts over, and a file that has gone since is not waited for.
+        assert!(!went_round(barren(&["a"]), &paths).await);
+        assert!(!went_round(barren(&[]), &paths[..2]).await);
+        assert!(went_round(barren(&["b"]), &paths[..2]).await);
+
+        // What was asked on another network counts for nothing, and
+        // neither does a sweep that began there.
+        assert!(!went_round(barren(&["a"]), &paths[..2]).await);
+        state.network_changed().await;
+        assert!(!went_round(barren(&["b"]), &paths[..2]).await);
+        assert!(state.xites.read().await[xite].merge_sweep_barren.1.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_sweep_no_peer_can_serve_still_fails_when_it_ran_to_the_end() {
+        let (_dir, state, xite, peers, mut requests, ..) = merge_sweep_fixture().await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let (outcome, asked) = answer_merge_requests(
+            state.resync_merge_files_for_registration(&xite, generation),
+            &mut requests,
+            &[],
+            (&[], std::time::Duration::ZERO),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        assert_eq!(asked.len(), 3 * peers.len(), "every file asks the whole pool");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_updating_phase_ends_with_the_root_stage() {
+        let (_dir, state, xite, _, _, posts, _, owner) =
+            inline_merge_fixture_with_owner_key().await;
+        state.set_transport(Arc::new(epix_transport::TcpTransport)).await;
+        state.set_tor_status(true, "Always").await;
+        let (peers, mut requests) = merge_requests(&state).await;
+        state.add_peers(&xite, peers.into_iter().take(1)).await;
+        let generation = state.xite_membership_generation(&xite).await.unwrap();
+        let mut newer = json!({
+            "address": xite,
+            "modified": 2.0,
+            "files": {},
+            "includes": { "data/users/content.json": {} },
+        });
+        epix_content::sign(&mut newer, &owner).unwrap();
+        let newer = serde_json::to_vec(&newer).unwrap();
+
+        state.begin_xite_update(&xite);
+        let mut events = state.subscribe_events();
+        let mut pass = Box::pin(state.run_update_pass(&xite, generation, false));
+        let mut phases = Vec::new();
+        let outcome = loop {
+            let (_, path, answer) = tokio::select! {
+                outcome = &mut pass => break outcome,
+                Some(request) = requests.recv() => request,
+            };
+            if path == "content.json" {
+                answer.send(Ok(Some(newer.clone()))).unwrap();
+                continue;
+            }
+            // The root and its files are in. The pass is now only looking for
+            // records, and this request is held to observe the row meanwhile.
+            assert_eq!(path, posts);
+            let info = state.xite_info(&xite).await;
+            assert_eq!(info["update_phase"], UPDATE_PHASE_CHECKING);
+            assert_eq!(info["sync_status"], "checking");
+            assert_eq!(info["progress"], Value::Null, "the peer walk is over too");
+            while let Ok(event) = events.try_recv() {
+                let payload: Value = serde_json::from_str(&event.payload).unwrap();
+                let phase = payload["params"]["event"][0].as_str().unwrap_or_default();
+                if [UPDATE_PHASE_UPDATING, UPDATE_PHASE_CHECKING].contains(&phase) {
+                    phases.push(phase.to_string());
+                }
+            }
+            // The peer holds the file and has no record this node lacks.
+            let empty = epix_content::make_container(Vec::new());
+            answer.send(Ok(Some(serde_json::to_vec(&empty).unwrap()))).unwrap();
+        };
+        assert_eq!(outcome, Some(UpdateOutcome::Applied));
+        // Open pages saw the row go to "updating" and come back.
+        assert_eq!(phases, [UPDATE_PHASE_UPDATING, UPDATE_PHASE_CHECKING]);
     }
 
     #[tokio::test]

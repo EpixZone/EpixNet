@@ -41,6 +41,13 @@ pub trait LinkOpener: Send + Sync {
         false
     }
 
+    /// A scheduling hint only. False when the latest dial to the peer was
+    /// cut off before it had a fair try, for one while it still waited for
+    /// a dial slot. Such a dial says nothing about the peer.
+    fn dial_was_tried(&self, _peer: &PeerAddr) -> bool {
+        true
+    }
+
     /// A bounded early probe requires a recent control dial failure.
     async fn retry_missed_link(&self, _peer: PeerAddr) -> Result<Arc<dyn PeerLink>, String> {
         Err("No failed dial to retry".into())
