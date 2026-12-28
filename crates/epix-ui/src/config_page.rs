@@ -4,7 +4,7 @@ use crate::{
     attr_escape as esc,
     config_form::{self, Row},
     config_schema::CONFIG_RESTART_KEYS,
-    page_frame, render_identities_item, AppState,
+    page_frame, render_identities_item, AppState, PageHome,
 };
 use serde_json::Value;
 use std::fmt::Write;
@@ -100,7 +100,7 @@ pub(super) async fn render(state: &AppState, flash: Option<(bool, String)>) -> S
         {restart}<script>{JS}</script>"#,
         search = icon("Search")
     );
-    page_frame("Configuration", &markup, &homepage, &theme, CSS)
+    page_frame("Configuration", &markup, PageHome::of(state, &homepage).await, &theme, CSS)
 }
 
 fn restart_bar(csrf: &str, can_restart: bool) -> String {
