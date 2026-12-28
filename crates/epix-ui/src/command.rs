@@ -4,7 +4,7 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod hybrid;
-mod public_file;
+pub(super) mod public_file;
 mod user_sync;
 
 use crate::state::{AppState, PRIVATE_CHANNELS};

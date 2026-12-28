@@ -145,8 +145,9 @@ Ask the user before storing a reference that may only be available from
 their own node. Signing and publishing a file is separate from a wallet
 transaction. Rejecting a later transaction cannot undo publication.
 
-`publicFileGet` returns base64. It checks the installed declaration and
-the file against the digest in
+`publicFileGet` returns base64 by default. Pass `prepare_only: true` to
+receive `true` after the same checks and any necessary download. Both
+modes check the installed declaration and the file against the digest in
 `epix://<address>/data/users/alice.epix/avatar.png?sha512=<digest>`.
 The digest is the first 32 bytes of SHA-512 in lower-case hex. A cache
 miss requests that user's signed directory. Replacing the file does not
@@ -160,6 +161,18 @@ uses address `epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802`.
 Start a reachable mirror before deploying the clients. A node needs the
 small signed shell and rules to verify the picture, even on a cold read.
 The shared avatar helper requests visible pictures and reuses recent results.
+
+Use `EpixAvatar.bind(image, profile.avatar, size)` on an `img` element.
+After preparing the picture, the helper sets its source to the Lockr file
+on the current node. The browser's **Copy image address** command includes
+the path and `?sha512=` pin. In host mode the URL uses the Lockr's
+`<address>.epix` host. A loopback URL includes the local node's port.
+Keep the portable `epix://` reference in the xID record.
+
+The node checks the pin again on the HTTP read. A missing or replaced
+revision returns 404. Embedding an image alone cannot trigger a network
+lookup. An explicit address-bar visit on a local node can request the
+named directory when the picture is missing.
 
 Default access is limited to the signed `avatar.png` slot on this one
 address. The node checks for a static square PNG up to 256 pixels per

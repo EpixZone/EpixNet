@@ -8,7 +8,8 @@ const helper = readFileSync(join(__dirname, "../media/epix-avatar.js"), "utf8");
 const lockr = "epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802";
 const alice = "epix://" + lockr + "/data/users/alice.epix/avatar.png?sha512=" + "b".repeat(64);
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-const dataUrl = "data:image/png;base64," + png;
+const origin = "http://127.0.0.1:42231";
+const imageUrl = origin + "/" + alice.slice("epix://".length);
 const flush = () => new Promise(setImmediate);
 
 function image() {
@@ -20,7 +21,7 @@ function image() {
   };
 }
 
-function client() {
+function client(wrapper = origin) {
   const visible = new Map(), calls = [];
   class Observer {
     constructor(callback) { this.callback = callback; }
@@ -29,7 +30,10 @@ function client() {
   }
   const page = {
     site_info: { auth_address: "first" },
-    cmd(command, args, reply) { calls.push({ command, args, reply }); }
+    cmd(command, args, reply) {
+      if (command === "wrapperAvatarThumbnailVersion") return reply({version: 1, origin: wrapper});
+      calls.push({ command, args, reply });
+    }
   };
   const window = { parent: {}, Page: page, IntersectionObserver: Observer };
   vm.runInNewContext(helper, { window, atob, URL, Event, setTimeout, clearTimeout });
@@ -73,12 +77,12 @@ test("visible Lockr avatars share a single signed file read across sizes and nev
   assert.equal(visible.size, 0);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, "publicFileGet");
-  assert.deepEqual({ ...calls[0].args }, { url: alice });
-  calls[0].reply(png);
+  assert.deepEqual({ ...calls[0].args }, { url: alice, prepare_only: true });
+  calls[0].reply(true);
   await Promise.all([small, large]);
-  assert.equal(first.src, dataUrl);
-  assert.equal(second.style.backgroundImage, 'url("' + dataUrl + '")');
-  assert.equal(await avatar.get(alice, 36), dataUrl);
+  assert.equal(first.src, imageUrl);
+  assert.equal(second.style.backgroundImage, 'url("' + imageUrl + '")');
+  assert.equal(await avatar.get(alice, 36), imageUrl);
   assert.equal(calls.length, 1);
 });
 
@@ -99,7 +103,7 @@ test("rebinding, removal and an identity change cancel stale visibility and imag
   show(slot);
   await flush();
   page.site_info.auth_address = "next";
-  calls[0].reply(png);
+  calls[0].reply(true);
   await pending;
   assert.equal(slot.src, undefined);
   const retry = avatar.bind(slot, alice, 32);
@@ -112,24 +116,32 @@ test("rebinding, removal and an identity change cancel stale visibility and imag
   assert.equal(slot.errors, 1);
 });
 
-test("unsupported nodes, invalid data and excessive dimensions cannot become image URLs", async () => {
+test("old nodes and untrusted responses cannot replace the verified URL", async () => {
   const { avatar, page, show } = client();
-  const wide = Buffer.from(png, "base64");
-  wide.writeUInt32BE(65535, 16);
-  for (const value of [null, {error: "offline"}, "https://example.org/raw", wide.toString("base64"),
-    "not a picture", Buffer.alloc(256 * 1024 + 1).toString("base64")]) {
+  for (const value of [null, false, {error: "offline"}, "https://example.org/raw", png]) {
     page.cmd = () => Promise.resolve(value);
     const slot = image();
-    const wait = avatar.bind(slot, alice, 40, { background: true });
+    const wait = avatar.bind(slot, alice, 40);
     show(slot);
     await wait;
-    assert.equal(slot["data-avatar-missing"], "");
-    assert.equal(slot.style.backgroundImage, undefined);
+    assert.equal(slot.errors, 1);
+    assert.equal(slot.src, undefined);
   }
   page.cmd = () => Promise.reject(new Error("Unavailable"));
   assert.equal(await avatar.get(alice, 48), null);
-  page.cmd = () => Promise.resolve(png);
-  assert.equal(await avatar.get(alice, 48), dataUrl);
+  for (const origin of ["file:///tmp", "https://reader.test/untrusted/path"]) {
+    const other = client(origin);
+    const read = other.avatar.get(alice, 48);
+    other.calls[0].reply(true);
+    assert.equal(await read, null);
+  }
+});
+
+test("a host-mode Xite points directly to the Lockr host and retains the pin", async () => {
+  const { avatar, calls } = client("https://talk.epix");
+  const read = avatar.get(alice, 56);
+  calls[0].reply(true);
+  assert.equal(await read, alice.replace("epix://" + lockr, "https://" + lockr + ".epix"));
 });
 
 // Uses the same optional Chromium installation as fixbutton-hit-area.test.cjs.
@@ -138,63 +150,41 @@ let chromium;
 try { ({ chromium } = require(join(tools, "playwright"))); }
 catch (error) { if (error.code !== "MODULE_NOT_FOUND") throw error; }
 
-test("Copy image address uses the verified Lockr URL inside a sandboxed Xite", {
+test("a native image keeps its direct Lockr URL and browser context menu", {
   skip: !chromium && "Playwright is not installed"
 }, async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
-  page.setDefaultTimeout(4000);
-  await page.route("https://reader.test/", route => route.fulfill({
-    contentType: "text/html",
-    body: '<iframe sandbox="allow-scripts" srcdoc="<img width=44 height=44><a><span>Photo</span></a>"></iframe>'
-  }));
-  await page.goto("https://reader.test/");
-  await page.context().grantPermissions(["clipboard-read"], { origin: page.url() });
+  page.setDefaultTimeout(5000);
+  const requests = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    if (request.url() === origin + "/") {
+      return route.fulfill({contentType: "text/html",
+        body: '<iframe sandbox="allow-scripts" srcdoc="<img width=44 height=44>"></iframe>'});
+    }
+    if (request.url() !== imageUrl) return route.abort();
+    requests.push(request.headers());
+    return route.fulfill({contentType: "image/png", body: Buffer.from(png, "base64")});
+  });
+  await page.goto(origin);
   const frame = page.frames()[1];
   await frame.addScriptTag({ content: helper });
-  const bob = alice.replace("alice", "bob").replace(/b{64}$/, "d".repeat(64));
-  await frame.evaluate(async ({alice, bob, png}) => {
-    window.Page = { cmd: () => Promise.resolve(png) };
-    const link = document.querySelector("a");
-    link.onmousedown = () => { window.openedAccount = true; };
-    await EpixAvatar.bind(document.querySelector("img"), alice, 44);
-    await EpixAvatar.bind(link, bob, 44, {background: true});
-  }, {alice, bob, png});
-  const image = frame.locator("img");
-  const copy = frame.getByRole("button", {name: "Copy image address"});
-  assert.equal(await image.getAttribute("src"), dataUrl);
-  await image.click({button: "right"});
-  await copy.click();
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), alice);
-  await frame.locator("span").click({button: "right"});
-  await copy.press("Enter");
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), bob);
-  assert.equal(await frame.evaluate(() => !!window.openedAccount), false);
-
-  await image.click({button: "right"});
-  await page.keyboard.press("Escape");
-  assert.equal(await copy.count(), 0);
-  await image.click({button: "right"});
-  await frame.evaluate(() => { Page.user_identity_generation = 2; });
-  await copy.click();
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), bob);
-  await frame.evaluate(() => { delete Page.user_identity_generation; });
-  await image.click({button: "right"});
-  await image.evaluate(el => EpixAvatar.bind(el, "local.png", 44));
-  assert.equal(await copy.count(), 0);
-  // Legacy pictures and Shift + right-click still get the browser menu.
-  for (const [target, shiftKey] of [[image, false], [frame.locator("span"), true]]) {
-    assert.ok(await target.evaluate((el, shiftKey) => el.dispatchEvent(
-      new MouseEvent("contextmenu", {bubbles: true, cancelable: true, shiftKey})
-    ), shiftKey));
-  }
-  await frame.evaluate(() => { document.execCommand = () => false; });
-  await frame.locator("span").click({button: "right"});
-  await copy.click();
-  const address = frame.getByLabel("Lockr image address");
-  assert.equal(await address.inputValue(), bob);
-  assert.ok(await address.evaluate(el => el.selectionStart === 0 && el.selectionEnd === el.value.length));
-  await frame.locator("body").click({position: {x: 1, y: 1}});
-  assert.equal(await address.count(), 0);
+  const result = await frame.evaluate(async ({alice, origin}) => {
+    window.Page = {
+      cmd(name, params) {
+        if (name === "wrapperAvatarThumbnailVersion") return Promise.resolve({version: 1, origin});
+        return Promise.resolve(name === "publicFileGet" && params.prepare_only && params.url === alice);
+      }
+    };
+    const image = document.querySelector("img");
+    await EpixAvatar.bind(image, alice, 44);
+    await image.decode();
+    const nativeMenu = image.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+    return {url: image.currentSrc, nativeMenu, width: image.naturalWidth};
+  }, {alice, origin});
+  assert.deepEqual(result, {url: imageUrl, nativeMenu: true, width: 1});
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].referer, undefined);
 });

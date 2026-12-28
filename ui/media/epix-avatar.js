@@ -11,7 +11,6 @@
   var profileAddress = "epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802";
   var profileRoot = "epix://" + profileAddress + "/data/users/";
   var profilePath = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix\/avatar\.png\?sha512=[a-f0-9]{64}$/;
-  var MAX_PICTURE_BYTES = 256 * 1024;
 
   function isLockr(source) {
     // Never pass even a malformed Epix URL to an image tag or CSS.
@@ -23,36 +22,36 @@
       profilePath.test(source.slice(profileRoot.length));
   }
 
-  function profilePng(value) {
-    if (typeof value !== "string" || value.length > 4 * Math.ceil(MAX_PICTURE_BYTES / 3)) return null;
-    try {
-      // The node verifies the signed digest. Bound the decoder's input and
-      // pixel allocation independently before giving it to the browser.
-      var bytes = atob(value);
-      if (bytes.length > MAX_PICTURE_BYTES || !bytes.startsWith("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")) return null;
-      var dimensions = new DataView(Uint8Array.from(bytes.slice(16, 24), ch => ch.codePointAt(0)).buffer);
-      var width = dimensions.getUint32(0);
-      if (!width || width > 256 || width !== dimensions.getUint32(4)) return null;
-      return "data:image/png;base64," + value;
-    } catch {
-      return null;
+  // A native image URL makes the browser's image actions work. Derive it
+  // from the trusted wrapper origin and the exact, validated Lockr path.
+  function pictureUrl(origin, source) {
+    if (!origin) return null;
+    var node = new URL(origin);
+    var path = source.slice(("epix://" + profileAddress).length);
+    if (node.hostname.endsWith(".epix")) {
+      node.hostname = profileAddress + ".epix";
+      return node.origin + path;
     }
+    return node.origin + "/" + profileAddress + path;
   }
 
-  function requestPicture(frame, source) {
-    return new Promise(function (resolve) {
-      var timer = setTimeout(() => resolve(null), 30000);
+  async function requestPicture(frame, source) {
+    // Prepare only this signed file. The HTTP read verifies the revision
+    // again, even if the owner changes the picture between the two requests.
+    var ready = await new Promise(function (resolve) {
+      var timer = setTimeout(() => resolve(false), 30000);
       function finish(value) {
         clearTimeout(timer);
-        resolve(profilePng(value));
+        resolve(value === true);
       }
       try {
-        var result = frame.cmd("publicFileGet", {url: source}, finish);
-        result?.then?.(finish, () => finish(null));
+        var result = frame.cmd("publicFileGet", {url: source, prepare_only: true}, finish);
+        result?.then?.(finish, () => finish(false));
       } catch {
-        finish(null);
+        finish(false);
       }
     });
+    return ready ? pictureUrl(await wrapperFor(frame), source) : null;
   }
 
   function eligible(source, size) {
@@ -186,116 +185,6 @@
     }
   }
 
-  // The browser only sees the decoded preview. Keep its copy action tied to
-  // the verified revision, including avatars painted as CSS backgrounds.
-  function preview(element, binding) {
-    return binding.background ? element.style.backgroundImage : element.getAttribute?.("src");
-  }
-
-  function displayedPicture(element) {
-    var binding = bindings.get(element);
-    return binding?.picture && binding.generation === identity(binding.frame) &&
-      element.isConnected && preview(element, binding) === binding.picture;
-  }
-
-  async function copyAddress(doc, source) {
-    // Embedded Xites may lack clipboard-write permission. A user-initiated
-    // copy event works inside the frame without extending that permission.
-    var handled = false;
-    function write(event) {
-      if (!event.clipboardData) return;
-      event.clipboardData.setData("text/plain", source);
-      event.preventDefault();
-      handled = true;
-    }
-    doc.addEventListener("copy", write, true);
-    try {
-      if (doc.execCommand?.("copy") && handled) return true;
-    } catch { /* Try the async clipboard below. */ }
-    finally { doc.removeEventListener("copy", write, true); }
-    try {
-      await root.navigator.clipboard.writeText(source);
-      return true;
-    } catch { return false; }
-  }
-
-  function addressMenu() {
-    var doc = root.document;
-    var menu = doc.createElement("div");
-    var button = doc.createElement("button");
-    var hint = doc.createElement("div");
-    menu.style.cssText = "position:fixed;inset:auto;margin:0;z-index:2147483647;padding:5px;border-radius:10px;" +
-      "background:Canvas;color:CanvasText;border:1px solid #8886;box-shadow:0 5px 20px #0003;" +
-      "font:14px/1.4 system-ui,sans-serif;max-width:calc(100vw - 12px);box-sizing:border-box";
-    button.type = "button";
-    button.textContent = "Copy image address";
-    button.style.cssText = "display:block;width:100%;border:0;border-radius:6px;padding:8px 10px;color:inherit;" +
-      "font:inherit;text-align:left;background:#80808020;cursor:pointer;outline:1px solid #80808044";
-    hint.textContent = "Shift + right-click for browser menu";
-    hint.style.cssText = "padding:6px 10px 3px;font-size:12px;opacity:.8";
-    menu.append(button, hint);
-    return {menu, button, hint};
-  }
-
-  function offerSelection(menu, button, hint, source) {
-    var field = root.document.createElement("input");
-    field.readOnly = true;
-    field.value = source;
-    field.style.cssText = "box-sizing:border-box;width:100%;user-select:text";
-    field.setAttribute("aria-label", "Lockr image address");
-    hint.textContent = "Copy the selected address manually";
-    menu.prepend(field);
-    field.focus();
-    field.select();
-    button.remove();
-  }
-
-  function showAddressMenu(event) {
-    if (event.shiftKey || event.defaultPrevented) return;
-    var element = event.composedPath().find(displayedPicture);
-    if (!element) return;
-    event.preventDefault();
-    event.stopPropagation();
-    var binding = bindings.get(element);
-    var {menu, button, hint} = addressMenu();
-    function close() {
-      // Removing a focused button can itself fire focusout.
-      if (binding.dismiss !== close) return;
-      binding.dismiss = null;
-      menu.remove();
-    }
-    binding.dismiss?.();
-    binding.dismiss = close;
-    menu.onkeydown = key => {
-      if (key.key === "Escape") {
-        key.stopPropagation();
-        close();
-      }
-    };
-    menu.addEventListener("focusout", change => {
-      if (!menu.contains(change.relatedTarget)) close();
-    });
-    button.onclick = async action => {
-      if (!action.isTrusted || !displayedPicture(element) || bindings.get(element) !== binding) return close();
-      var copied = await copyAddress(root.document, binding.source);
-      if (!menu.isConnected) return;
-      if (!copied) return offerSelection(menu, button, hint, binding.source);
-      button.setAttribute("aria-live", "polite");
-      button.textContent = "Address copied";
-      setTimeout(close, 900);
-    };
-    root.document.body.append(menu);
-    menu.style.left = Math.max(4, Math.min(event.clientX, root.innerWidth - menu.offsetWidth - 8)) + "px";
-    menu.style.top = Math.max(4, Math.min(event.clientY, root.innerHeight - menu.offsetHeight - 8)) + "px";
-    button.focus({preventScroll: true});
-  }
-
-  // Some Xites open the account switcher on mousedown, before contextmenu.
-  root.document?.addEventListener?.("mousedown", event => {
-    if (event.button === 2 && event.composedPath().some(displayedPicture)) event.stopPropagation();
-  }, true);
-  root.document?.addEventListener?.("contextmenu", showAddressMenu, true);
-
   function visible(element, binding) {
     if (!root.IntersectionObserver) return Promise.resolve(element.isConnected !== false);
     return new Promise(function (resolve) {
@@ -323,8 +212,8 @@
     var thumbnail = await get(source, size, frame);
     if (!current()) return;
     if (lockr && !thumbnail) return unavailable(element, background);
+    if (lockr) element.removeAttribute("crossorigin");
     paint(element, thumbnail || displayUrl(source, size), background);
-    if (lockr) binding.picture = preview(element, binding);
   }
 
   function unavailable(element, background) {
@@ -341,7 +230,6 @@
     if (previous && previous.frame === frame && previous.generation === generation &&
         previous.source === source && previous.size === size && previous.background === background) return previous.done;
     previous?.cancel?.();
-    previous?.dismiss?.();
     if (previous?.background) element.removeAttribute?.("data-avatar-missing");
     var current = {source, size, background, frame, generation};
     bindings.set(element, current);

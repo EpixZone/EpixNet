@@ -3506,6 +3506,30 @@ async fn serve_file(
         return (StatusCode::FORBIDDEN, "Adding new xites is disabled on this node")
             .into_response();
     }
+    // Never let an unpinned, malformed or stale profile link fall through to
+    // a normal file or range read of the current revision. Only a direct
+    // address-bar navigation may fetch a missing picture without a session.
+    if address == state::PUBLIC_IMAGE_STORE
+        && path.starts_with("data/users/")
+        && path.ends_with("/avatar.png")
+    {
+        let selected = selected_file_navigation(&method, &headers)
+            && headers.get("sec-fetch-mode").is_some_and(|v| v == "navigate")
+            && headers.get("sec-fetch-dest").is_some_and(|v| v == "document")
+            && headers.get("sec-fetch-site").is_some_and(|v| v == "none")
+            && ctx.state.ui_is_loopback().await
+            && !ctx.state.ui_restrict().await;
+        let query = strip_wrapper_nonce(raw_query.as_deref().unwrap_or(""));
+        let policy = [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, "sandbox"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ];
+        return match command::public_file::profile_image(&ctx.state, &path, &query, selected).await {
+            Some(bytes) => (policy, [(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+            None => (StatusCode::NOT_FOUND, policy, "not found").into_response(),
+        };
+    }
     // An html document is the page itself: while its xite's core set (every
     // file the root content.json declares) is still downloading, hold it back
     // instead of serving it the moment it lands. index.html downloads first,

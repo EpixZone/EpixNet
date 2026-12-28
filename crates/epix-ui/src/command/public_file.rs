@@ -57,7 +57,18 @@ impl WsCommand for PublicFile {
         match self {
             Self::Get => {
                 let (file, digest) = Slot::parse(text(params, "url")?)?;
-                file.get(session, digest).await
+                let prepare = params.get("prepare_only").map_or(Ok(false), |value| {
+                    value.as_bool().ok_or("Invalid prepare_only")
+                })?;
+                file.open(session, false).await?;
+                let data = file.read(&session.state, digest, true).await?;
+                file.authorized(session).await?;
+                // A browser can now load the same verified revision by URL.
+                Ok(if prepare {
+                    Value::Bool(true)
+                } else {
+                    Value::String(b64_encode(&data))
+                })
             }
             Self::Publish => {
                 let file = Slot::new(
@@ -81,6 +92,28 @@ fn text<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Missing {key}"))
+}
+
+/// Only the default public PNG slot is addressable without a Xite session.
+/// An image embed may display an already prepared file, never initiate a sync.
+pub(crate) async fn profile_image(
+    state: &AppState,
+    path: &str,
+    query: &str,
+    selected: bool,
+) -> Option<Vec<u8>> {
+    let url = format!("epix://{PUBLIC_IMAGE_STORE}/{path}?{query}");
+    let (file, digest) = Slot::parse(&url).ok()?;
+    if !file.default_read() {
+        return None;
+    }
+    file.root(state, selected).await.ok()?;
+    let data = file.read(state, digest, selected).await.ok()?;
+    state
+        .siteblock_reason(file.address)
+        .await
+        .is_none()
+        .then_some(data)
 }
 
 struct Slot<'a> {
@@ -146,22 +179,26 @@ impl<'a> Slot<'a> {
         Ok(())
     }
 
-    async fn open(&self, s: &WsSession, writing: bool) -> Result<(), String> {
-        self.authorized(s).await?;
-        if !s.state.ensure_xite(self.address).await {
+    async fn root(&self, state: &AppState, fetch: bool) -> Result<Value, String> {
+        if fetch && !state.ensure_xite(self.address).await {
             return Err(UNAVAILABLE.into());
         }
-        if !s.state.is_serving(self.address).await {
+        if !state.is_serving(self.address).await {
             return Err(UNAVAILABLE.into());
         }
-        let root = s
-            .state
+        let root = state
             .public_file_root(self.address)
             .await
             .ok_or(UNAVAILABLE)?;
         if root["public_file"]["filename"].as_str() != Some(self.filename) {
             return Err("This file is not shared by the Xite".into());
         }
+        Ok(root)
+    }
+
+    async fn open(&self, s: &WsSession, writing: bool) -> Result<(), String> {
+        self.authorized(s).await?;
+        let root = self.root(&s.state, true).await?;
         if writing && root["public_file"]["writer"].as_str() != Some(s.address()?) {
             return Err("This Xite cannot publish to that directory".into());
         }
@@ -213,20 +250,19 @@ impl<'a> Slot<'a> {
         (bytes.len() as u64 == size && XiteStorage::hash_bytes(&bytes) == digest).then_some(bytes)
     }
 
-    async fn get(&self, s: &WsSession, digest: &str) -> Result<Value, String> {
-        self.open(s, false).await?;
-        let data = match self.cached(&s.state, digest).await {
+    async fn read(&self, state: &AppState, digest: &str, fetch: bool) -> Result<Vec<u8>, String> {
+        let data = match self.cached(state, digest).await {
             Some(bytes) => bytes,
+            None if !fetch => return Err(UNAVAILABLE.into()),
             None => {
-                s.state
+                state
                     .sync_user_directories(self.address, &[self.directory.to_owned()])
                     .await?;
-                self.cached(&s.state, digest).await.ok_or(UNAVAILABLE)?
+                self.cached(state, digest).await.ok_or(UNAVAILABLE)?
             }
         };
-        self.authorized(s).await?;
         self.validate(&data)?;
-        Ok(Value::String(b64_encode(&data)))
+        Ok(data)
     }
 
     fn validate(&self, data: &[u8]) -> Result<(), String> {

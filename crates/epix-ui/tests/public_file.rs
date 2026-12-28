@@ -144,6 +144,14 @@ async fn publishing_requires_the_linked_author_and_preserves_digest_pins() {
             .unwrap(),
         "AQID"
     );
+    let prepare = json!({"url":reply["url"], "prepare_only":true});
+    assert_eq!(
+        registry
+            .dispatch(&page, "publicFileGet", &prepare, 6)
+            .await
+            .unwrap(),
+        true
+    );
     write["content_base64"] = json!("BAUG");
     let next = registry
         .dispatch(&page, "publicFilePublish", &write, 4)
@@ -152,6 +160,10 @@ async fn publishing_requires_the_linked_author_and_preserves_digest_pins() {
     assert_ne!(reply["url"], next["url"]);
     assert!(registry
         .dispatch(&page, "publicFileGet", &read, 5)
+        .await
+        .is_err());
+    assert!(registry
+        .dispatch(&page, "publicFileGet", &prepare, 7)
         .await
         .is_err());
 }
@@ -457,4 +469,84 @@ async fn signed_store_allows_one_photo_without_a_general_read_grant() {
         .await
         .contains_key(manifest));
     assert!(peer.xite_permissions(&caller).await.is_empty());
+    let prepare = json!({"url":reply["url"], "prepare_only":true});
+    assert_eq!(
+        registry
+            .dispatch(&guest, "publicFileGet", &prepare, 6)
+            .await
+            .unwrap(),
+        true
+    );
+    check_profile_image(peer, &address, &data, &storage).await;
+}
+
+#[cfg(feature = "test-support")]
+async fn check_profile_image(
+    peer: Arc<AppState>,
+    address: &str,
+    png: &[u8],
+    storage: &XiteStorage,
+) {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    peer.set_ui_loopback(true).await;
+    peer.set_ui_port(42222).await;
+    let recorder = Arc::new(Lookups::default());
+    peer.set_content_syncer(recorder.clone()).await;
+    let router = epix_ui::UiServer::new(peer.clone()).router();
+    let path = "/data/users/lockrphoto.epix/avatar.png";
+    let uri = format!("{path}?sha512={}", XiteStorage::hash_bytes(png));
+    let get = async |uri: &str, navigate: bool| {
+        let request = Request::builder()
+            .uri(uri)
+            .header("host", format!("{address}.localhost:42222"));
+        let request = if navigate {
+            request
+                .header("sec-fetch-user", "?1")
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", "document")
+                .header("sec-fetch-site", "none")
+        } else {
+            request
+                .header("sec-fetch-mode", "no-cors")
+                .header("sec-fetch-dest", "image")
+                .header("sec-fetch-site", "cross-site")
+        };
+        router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    let image = get(&uri, false).await;
+    assert_eq!(image.status(), StatusCode::OK);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    assert_eq!(image.headers()["cache-control"], "no-store");
+    assert_eq!(image.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(image.headers()["content-security-policy"], "sandbox");
+    assert!(!image.headers().contains_key("access-control-allow-origin"));
+    assert_eq!(to_bytes(image.into_body(), 256 * 1024).await.unwrap(), png);
+    for bad in [
+        path.to_string(),
+        format!("{uri}&extra=1"),
+        format!("{path}?sha512={}", "0".repeat(64)),
+    ] {
+        assert_eq!(get(&bad, false).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Passive loads stay local. Pasting a link requests just the named user.
+    let missing = uri.replace("lockrphoto", "notcached");
+    assert_eq!(get(&missing, false).await.status(), StatusCode::NOT_FOUND);
+    assert!(recorder.0.lock().unwrap().is_empty());
+    assert_eq!(get(&missing, true).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        *recorder.0.lock().unwrap(),
+        vec![vec!["notcached.epix".to_string()]]
+    );
+
+    // Same size on disk does not establish the signed revision.
+    storage.write(&path[1..], &vec![0; png.len()]).unwrap();
+    assert_eq!(get(&uri, false).await.status(), StatusCode::NOT_FOUND);
 }
