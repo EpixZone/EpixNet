@@ -181,6 +181,9 @@ pub struct ResolvedHost {
 /// unreachable, and the only xite granted ADMIN without a prompt.
 pub const DASHBOARD_XITE_ADDRESS: &str = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
 
+/// Default public profile image service. This pin never grants Cors or write access.
+pub(crate) const PUBLIC_IMAGE_STORE: &str = "epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802";
+
 /// The Epix chain's xID xite: where identities are linked on chain, and (as
 /// the channel hub) where identities publish their key bundles. EpixNet's
 /// `xid_xite`.
@@ -9803,7 +9806,7 @@ impl AppState {
         self.add_peers(xite, got).await;
 
         let mut reply = self.pex_peers(xite, need, &exclude).await;
-        if self.selective_user_sync(xite).await {
+        if !self.advertise_user_store(xite).await {
             return reply;
         }
 
@@ -10078,7 +10081,7 @@ impl AppState {
         inner_path: &str,
         max_bytes: u64,
     ) -> Option<Vec<u8>> {
-        if !self.accepts_user_manifest(address, inner_path).await {
+        if !self.serves_user_manifest(address, inner_path).await {
             return None;
         }
         let is_manifest = inner_path == "content.json"
@@ -10657,7 +10660,7 @@ impl AppState {
             }
         };
         let mut advert = self.self_advert().await;
-        if !can_advertise || self.selective_user_sync(&key).await {
+        if !can_advertise || !self.advertise_user_store(&key).await {
             // Empty clones still discover peers, but cannot serve even the
             // signed root. Advertising them would crowd actual holders out of
             // the tracker reply. A verified partial copy remains useful: it
@@ -19672,9 +19675,9 @@ impl AppState {
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
-        let selective = self.selective_user_sync(address).await;
+        let advertise = self.advertise_user_store(address).await;
         for peer in ours.iter().take(max_peers) {
-            let have = if selective {
+            let have = if !advertise {
                 ours.iter().filter(|p| !p.is_private()).cloned().collect()
             } else {
                 self.pex_have_addrs(&ours, peer).await

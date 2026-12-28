@@ -7,12 +7,18 @@ const ALICE: &str = "data/users/alice.epix/content.json";
 const POSTS: &str = "posts/content.json";
 
 async fn forum(storage: XiteStorage) -> Arc<AppState> {
+    directory(storage, SITE, SITE).await
+}
+
+async fn directory(storage: XiteStorage, key: &str, address: &str) -> Arc<AppState> {
     let state = AppState::new("forum");
-    let root =
-        json!({"address":SITE,"modified":1,"user_sync":"selective","includes":{RULES:{},POSTS:{}}});
+    let root = json!({
+        "address":address, "modified":1, "user_sync":"selective",
+        "includes":{RULES:{},POSTS:{}}, "public_file":{"filename":"avatar.png"}
+    });
     state
         .add_xite(
-            SITE,
+            key,
             XiteEntry {
                 storage: storage.clone(),
                 content: Some(root.clone()),
@@ -23,7 +29,10 @@ async fn forum(storage: XiteStorage) -> Arc<AppState> {
         (ROOT.to_owned(), root),
         (RULES.to_owned(), json!({"modified":2,"user_contents":{}})),
         (POSTS.to_owned(), json!({"modified":3})),
-        (ALICE.to_owned(), json!({"modified":4,"files":{}})),
+        (
+            ALICE.to_owned(),
+            json!({"modified":4,"files":{"avatar.png":{"size":3}}}),
+        ),
     ]);
     for (path, doc) in &docs {
         storage
@@ -31,7 +40,7 @@ async fn forum(storage: XiteStorage) -> Arc<AppState> {
             .unwrap();
     }
     state.replace_verified_manifest_chains(
-        SITE,
+        address,
         HashMap::from([
             (ROOT.to_owned(), Vec::new()),
             (RULES.to_owned(), vec![RULES.into()]),
@@ -43,14 +52,80 @@ async fn forum(storage: XiteStorage) -> Arc<AppState> {
         .verified_manifest_contents
         .write()
         .unwrap()
-        .insert(SITE.into(), docs);
+        .insert(address.into(), docs);
     state
+}
+
+const AVATAR: &str = "data/users/alice.epix/avatar.png";
+
+#[tokio::test]
+async fn public_image_reader_seeds_only_an_exact_held_picture() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = XiteStorage::new(temp.path());
+    let state = directory(storage.clone(), PUBLIC_IMAGE_STORE, PUBLIC_IMAGE_STORE).await;
+    let site = PUBLIC_IMAGE_STORE;
+    assert!(!state.advertise_user_store(site).await);
+    assert!(!state.serves_user_manifest(site, ALICE).await);
+    storage.write(AVATAR, b"ok").unwrap();
+    assert!(!state.advertise_user_store(site).await);
+    storage.write(AVATAR, b"png").unwrap();
+    assert!(state.advertise_user_store(site).await);
+    assert!(state.serves_user_manifest(site, ALICE).await);
+    for path in [
+        AVATAR,
+        "data/users/bob.epix/content.json",
+        "data/users/alice.epix/posts.json",
+    ] {
+        assert!(!state.serves_user_manifest(site, path).await);
+    }
+
+    // A selected identity still does not subscribe to photos or list users.
+    let alice = state.test_link_identity("alice").await;
+    state.identity_select(site, Some(&alice)).await.unwrap();
+    assert!(!state.accepts_user_manifest(site, ALICE).await);
+    assert!(state.local_sync_users(site).await.is_empty());
+    assert!(state
+        .edx_user_page(site, "", MANIFEST_BYTES)
+        .await
+        .is_none());
+    assert!(!state.list_modified(site, 0.0).await.contains_key(ALICE));
+    let list = state
+        .edx_verified_signed_list(site, 0.0, MANIFEST_BYTES)
+        .await;
+    assert!(list.iter().all(|(path, _, _)| path != ALICE));
+    assert!(list.iter().any(|(path, _, _)| path == RULES));
+}
+
+#[tokio::test]
+async fn named_picture_store_bootstraps_and_respects_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = XiteStorage::new(temp.path());
+    let name = "pictures.epix";
+    let state = directory(storage.clone(), name, PUBLIC_IMAGE_STORE).await;
+    state.set_owned_checked(name, true).await.unwrap();
+    assert!(state.advertise_user_store(PUBLIC_IMAGE_STORE).await);
+    assert!(!state.serves_user_manifest(name, ALICE).await);
+    storage.write(AVATAR, b"png").unwrap();
+    for address in [name, PUBLIC_IMAGE_STORE] {
+        assert!(state.serves_user_manifest(address, ALICE).await);
+        assert!(!state.accepts_user_manifest(address, ALICE).await);
+    }
+    state.set_serving_checked(name, false).await.unwrap();
+    for address in [name, PUBLIC_IMAGE_STORE] {
+        assert!(!state.serves_user_manifest(address, ALICE).await);
+        assert!(!state.advertise_user_store(address).await);
+    }
 }
 
 #[tokio::test]
 async fn selective_reader_serves_its_author_and_public_includes_only() {
     let temp = tempfile::tempdir().unwrap();
-    let state = forum(XiteStorage::new(temp.path())).await;
+    let storage = XiteStorage::new(temp.path());
+    let state = forum(storage.clone()).await;
+    // An ordinary selective Xite cannot opt cached images into discovery.
+    storage.write(AVATAR, b"png").unwrap();
+    assert!(!state.serves_user_manifest(SITE, ALICE).await);
+    assert!(!state.advertise_user_store(SITE).await);
     assert!(state.uses_user_sync(SITE).await);
     assert!(state.selective_user_sync(SITE).await);
     assert!(state.local_sync_users(SITE).await.is_empty());

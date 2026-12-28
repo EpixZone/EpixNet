@@ -1,10 +1,59 @@
-// Vendored by xites. EpixNet owns the shared thumbnails; the original profile
-// URL stays usable in standalone pages and on nodes without this command.
+// Vendored by xites. A Lockr reference is a signed file request. Only
+// ordinary image URLs can fall back to the browser on older nodes.
 (function (root) {
   "use strict";
   var bindings = new WeakMap();
-  var requests = new WeakMap();
+  var caches = new WeakMap();
+  var MAX_THUMBNAILS = 96;
+  var THUMBNAIL_TTL_MS = 5 * 60 * 1000;
   var capabilities = new WeakMap();
+
+  var profileAddress = "epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802";
+  var profileRoot = "epix://" + profileAddress + "/data/users/";
+  var profilePath = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix\/avatar\.png\?sha512=[a-f0-9]{64}$/;
+  var MAX_PICTURE_BYTES = 256 * 1024;
+
+  function isLockr(source) {
+    // Never pass even a malformed Epix URL to an image tag or CSS.
+    return typeof source === "string" && /^epix:/i.test(source.replaceAll(/\p{Cc}/gu, "").trimStart());
+  }
+
+  function isProfilePicture(source) {
+    return typeof source === "string" && source.startsWith(profileRoot) &&
+      profilePath.test(source.slice(profileRoot.length));
+  }
+
+  function profilePng(value) {
+    if (typeof value !== "string" || value.length > 4 * Math.ceil(MAX_PICTURE_BYTES / 3)) return null;
+    try {
+      // The node verifies the signed digest. Bound the decoder's input and
+      // pixel allocation independently before giving it to the browser.
+      var bytes = atob(value);
+      if (bytes.length > MAX_PICTURE_BYTES || !bytes.startsWith("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")) return null;
+      var dimensions = new DataView(Uint8Array.from(bytes.slice(16, 24), ch => ch.codePointAt(0)).buffer);
+      var width = dimensions.getUint32(0);
+      if (!width || width > 256 || width !== dimensions.getUint32(4)) return null;
+      return "data:image/png;base64," + value;
+    } catch {
+      return null;
+    }
+  }
+
+  function requestPicture(frame, source) {
+    return new Promise(function (resolve) {
+      var timer = setTimeout(() => resolve(null), 30000);
+      function finish(value) {
+        clearTimeout(timer);
+        resolve(profilePng(value));
+      }
+      try {
+        var result = frame.cmd("publicFileGet", {url: source}, finish);
+        result?.then?.(finish, () => finish(null));
+      } catch {
+        finish(null);
+      }
+    });
+  }
 
   function eligible(source, size) {
     if (typeof source !== "string" || source.length > 2048 || !Number.isInteger(size) || size < 1 || size > 128) return false;
@@ -55,14 +104,52 @@
     return check;
   }
 
+  function identity(frame) {
+    return frame?.user_identity_generation ?? frame?.site_info?.auth_address;
+  }
+
+  // Remounting a card can reuse a successful thumbnail. Swapping maps
+  // isolates replies still in flight at an account change.
+  function cacheFor(frame) {
+    var cache = caches.get(frame);
+    var generation = identity(frame);
+    if (!cache || cache.generation !== generation) {
+      cache = {generation, pending: new Map(), ready: new Map()};
+      caches.set(frame, cache);
+    }
+    return cache;
+  }
+
   function get(source, size, frame) {
     frame = frame || root.Page;
-    if (root.parent === root || !eligible(source, size) || !frame || typeof frame.cmd !== "function") return Promise.resolve(null);
-    var pending = requests.get(frame);
-    if (!pending) { pending = new Map(); requests.set(frame, pending); }
-    var key = JSON.stringify([source, size]);
+    if (root.parent === root || typeof frame?.cmd !== "function") return Promise.resolve(null);
+    var picture = isProfilePicture(source);
+    if (!picture && !eligible(source, size)) return Promise.resolve(null);
+    var {pending, ready} = cacheFor(frame);
+    // A Lockr picture is already a bounded square. Different display sizes
+    // share one read of that exact revision.
+    var key = picture ? source : JSON.stringify([source, size]);
+    var cached = ready.get(key);
+    ready.delete(key);
+    if (cached?.expires > Date.now()) {
+      ready.set(key, cached);
+      return Promise.resolve(cached.thumbnail);
+    }
     if (pending.has(key)) return pending.get(key);
-    var request = wrapperFor(frame).then(function (origin) {
+    var read = picture ? requestPicture(frame, source) : requestThumbnail(frame, source, size);
+    var request = read.then(function (thumbnail) {
+      if (thumbnail) {
+        if (ready.size >= MAX_THUMBNAILS) ready.delete(ready.keys().next().value);
+        ready.set(key, {thumbnail: thumbnail, expires: Date.now() + THUMBNAIL_TTL_MS});
+      }
+      return thumbnail;
+    }).finally(function () { pending.delete(key); });
+    pending.set(key, request);
+    return request;
+  }
+
+  function requestThumbnail(frame, source, size) {
+    return wrapperFor(frame).then(function (origin) {
       if (!origin || typeof MessageChannel !== "function") return null;
       return new Promise(function (resolve) {
         // WindowProxy survives navigation. A transferred port delivers the
@@ -79,17 +166,15 @@
         try {
           root.parent.postMessage({cmd: "wrapperGetAvatarThumbnail", id: 0,
             wrapper_nonce: frame.wrapper_nonce, params: {url: source, size: size}}, origin, [channel.port2]);
-        } catch (_) { channel.port2.close(); finish(null); }
+        } catch { channel.port2.close(); finish(null); }
       });
-    }).finally(function () { pending.delete(key); });
-    pending.set(key, request);
-    return request;
+    });
   }
 
   function paint(element, source, background) {
     if (background) {
       // Serialize a single CSS string even for legacy relative URLs.
-      var escaped = source.replace(/["\\\x00-\x1f\x7f]/g, function (ch) {
+      var escaped = source.replaceAll(/["\\\p{Cc}]/gu, function (ch) {
         return "\\" + ch.codePointAt(0).toString(16) + " ";
       });
       element.style.backgroundImage = source ? 'url("' + escaped + '")' : "";
@@ -101,20 +186,58 @@
     }
   }
 
+  function visible(element, binding) {
+    if (!root.IntersectionObserver) return Promise.resolve(element.isConnected !== false);
+    return new Promise(function (resolve) {
+      var observer = new root.IntersectionObserver(function (entries) {
+        if (element.isConnected === false) finish(false);
+        else if (entries.some(entry => entry.isIntersecting)) finish(true);
+      });
+      function finish(ready) {
+        observer.disconnect();
+        binding.cancel = null;
+        resolve(ready);
+      }
+      binding.cancel = () => finish(false);
+      observer.observe(element);
+    });
+  }
+
+  async function render(element, binding) {
+    var {source, size, frame, generation, background} = binding;
+    var current = () => bindings.get(element) === binding && identity(frame) === generation;
+    var lockr = isLockr(source);
+    if (lockr && !isProfilePicture(source)) return unavailable(element, background);
+    if (lockr && !(await visible(element, binding))) return;
+    if (!current()) return;
+    var thumbnail = await get(source, size, frame);
+    if (!current()) return;
+    if (lockr && !thumbnail) return unavailable(element, background);
+    paint(element, thumbnail || displayUrl(source, size), background);
+  }
+
+  function unavailable(element, background) {
+    if (background) element.setAttribute?.("data-avatar-missing", "");
+    else if (element.dispatchEvent) element.dispatchEvent(new Event("error"));
+  }
+
   function bind(element, source, size, options) {
     source = typeof source === "string" ? source : "";
     var background = !!options?.background;
+    var frame = options?.frame || root.Page;
+    var generation = identity(frame);
     var previous = bindings.get(element);
-    if (previous && previous.source === source && previous.size === size && previous.background === background) return previous.done;
-    var current = {source: source, size: size, background: background};
+    if (previous && previous.frame === frame && previous.generation === generation &&
+        previous.source === source && previous.size === size && previous.background === background) return previous.done;
+    previous?.cancel?.();
+    if (previous?.background) element.removeAttribute?.("data-avatar-missing");
+    var current = {source, size, background, frame, generation};
     bindings.set(element, current);
-    if (previous || !source) paint(element, "", previous ? previous.background : background);
+    if (previous || !source) paint(element, "", previous?.background ?? background);
     if (!source) { current.done = Promise.resolve(); return current.done; }
-    current.done = get(source, size, options?.frame).then(function (thumbnail) {
-      if (bindings.get(element) === current) paint(element, thumbnail || displayUrl(source, size), background);
-    });
+    current.done = render(element, current);
     return current.done;
   }
 
-  root.EpixAvatar = {get: get, bind: bind};
+  root.EpixAvatar = {get, bind, isLockr, isProfilePicture, profileAddress};
 })(window);

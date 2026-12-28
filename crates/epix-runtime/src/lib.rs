@@ -785,9 +785,9 @@ async fn dht_announce_xite(
     address: String,
 ) -> usize {
     let key = epix_dht::xite_key(&address);
-    // Directory readers still discover replicas. Claiming the directory for
-    // every partial cache would crowd real replicas out of the peer set.
-    if !claims.is_empty() && !state.selective_user_sync(&address).await {
+    // Directory readers always discover peers. Only announce replicas
+    // and public caches that can answer exact requests.
+    if !claims.is_empty() && state.advertise_user_store(&address).await {
         dht.announce_all(key, claims.as_slice(), rpc.as_ref()).await;
     }
     let mut peers = dht.get_peers(key, rpc.as_ref()).await;

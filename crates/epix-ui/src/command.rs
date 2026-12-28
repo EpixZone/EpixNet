@@ -4,6 +4,7 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod hybrid;
+mod public_file;
 mod user_sync;
 
 use crate::state::{AppState, PRIVATE_CHANNELS};
@@ -589,6 +590,11 @@ impl CommandRegistry {
         {
             return Err("Avatar cache requires local wrapper authority".into());
         }
+        if public_file::COMMANDS.contains(&cmd)
+            && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
+        {
+            return Err("Public files require a local Xite session".into());
+        }
         if cmd == "networkRetry" && params.get("address").is_none() && !session.trusted {
             let admin = session.admin
                 || match session.xite.as_deref() {
@@ -815,7 +821,7 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
-            if inner_cmd == user_sync::COMMAND {
+            if inner_cmd == user_sync::COMMAND || public_file::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("User directories cannot be synced through as".into());
             }
             if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) {
@@ -892,6 +898,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
     #[allow(unused_mut)]
     let mut cmds: Vec<Arc<dyn WsCommand>> = vec![
         Arc::new(Ping),
+        Arc::new(public_file::PublicFile::Get),
+        Arc::new(public_file::PublicFile::Publish),
         Arc::new(AvatarCommand::Get),
         Arc::new(AvatarCommand::Put),
         Arc::new(LocalProfileCommand::Info),
@@ -1167,7 +1175,31 @@ impl WsCommand for FileGet {
             .to_string();
         // Route `cors-…` (Cors permission) and `merged-…` (MergerSite) paths.
         let (target, inner) = s.resolve_target(&inner_path).await?;
-        let mut bytes = s.state.read_file(&target, &inner).await;
+        // A grant alone must not fetch anything. Load the root on the
+        // first explicit, permitted cross-Xite read, including cold nodes.
+        let limit = public_file::read_limit(p)?;
+        if required && inner == "content.json" && inner_path.starts_with("cors-")
+            && (!s.state.has_xite(&target).await || !s.state.xite_core_complete(&target).await)
+        {
+            if (!s.wrapper && !s.trusted) || (!s.trusted && s.state.ui_restrict().await)
+                || !epix_crypt::is_xite_address(&target)
+                || !s.state.ensure_xite(&target).await
+            {
+                return Err("Requested Xite unavailable".into());
+            }
+            // The user may have revoked access during the network request.
+            s.cors_target(&inner_path).await?;
+        }
+        if let Some(max) = limit {
+            if inner_path.starts_with("cors-") && inner == "content.json" {
+                let bytes = s.state.edx_read_verified_signed(&target, &inner, max).await
+                    .ok_or("Signed manifest unavailable")?;
+                s.cors_target(&inner_path).await?;
+                return Ok(file_result(&bytes, &format));
+            }
+        }
+        let read = || public_file::read_local(&s.state, &target, &inner, limit);
+        let mut bytes = read().await?;
         if bytes.is_none() && required {
             // EpixNet's needFile blocks (up to `timeout`, default 300s) until
             // the file arrives. Our command handling is serial per connection,
@@ -1183,16 +1215,23 @@ impl WsCommand for FileGet {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                bytes = s.state.read_file(&target, &inner).await;
+                bytes = read().await?;
             }
         }
         match bytes {
             // base64 is how xites read binary files (git packs, images) over
             // the WS; lossy text corrupts them.
-            Some(b) if format == "base64" => Ok(Value::from(b64_encode(&b))),
-            Some(b) => Ok(Value::from(String::from_utf8_lossy(&b).into_owned())),
+            Some(b) => Ok(file_result(&b, &format)),
             None => Ok(Value::Null),
         }
+    }
+}
+
+fn file_result(bytes: &[u8], format: &str) -> Value {
+    if format == "base64" {
+        Value::from(b64_encode(bytes))
+    } else {
+        Value::from(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -3881,6 +3920,13 @@ impl WsCommand for FileNeed {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("fileNeed: inner_path required")?;
         let (address, inner_path) = s.resolve_target(inner_path).await?;
+        if let Some(max) = public_file::read_limit(p)? {
+            let (entry, _) = s.state.file_info_any(&address, &inner_path).await
+                .ok_or("File has no signed declaration")?;
+            if u64::try_from(entry.size).map_or(true, |size| size > max) {
+                return Err("File exceeds max_bytes".into());
+            }
+        }
         // Optional files are opt-in: a page can't bypass the user's toggle by
         // calling fileNeed directly - same prompt-once flow as the media path.
         // Already-present files pass (file_need just verifies them).

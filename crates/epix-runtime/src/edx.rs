@@ -1188,7 +1188,7 @@ impl SignedProvider for AppStateProvider {
             return self.state.edx_read_verified_signed(xite, inner_path, limit).await;
         }
         let registration = self.state.live_registration(xite).await?;
-        if !self.state.accepts_user_manifest(xite, inner_path).await {
+        if !self.state.serves_user_manifest(xite, inner_path).await {
             return None;
         }
         let bytes = self.state
