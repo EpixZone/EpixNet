@@ -6,7 +6,7 @@ The keys remain in EpixNet. They are derived from the user's master seed with se
 
 ## Consent and API
 
-The xite must request `LOCAL_PROFILE` through the trusted wrapper:
+To use its own profile directly, a xite must request `LOCAL_PROFILE` through the trusted wrapper.
 
 ```javascript
 frame.cmd("wrapperPermissionAdd", "LOCAL_PROFILE", onResult);
@@ -25,12 +25,45 @@ Pass a string to that wrapper command. Every native command below takes an objec
 | `localProfileVerify` | `{record}` | Verify a profile/public record, or verify and open a private envelope |
 | `localProfileList` | `{}` | Verified profiles, readable messages and private groups, plus truncation/rejection indicators |
 | `localProfileLinkXid` | `{}` | Add a signed proof from the currently selected linked xID |
+| `localProfileUseXid` | `{xid}` | Confirm and publish the selected xID as the display name and signed link in one update |
 
 Mutation results contain `record` and `publish`. `publish.status` is `accepted_by_peers` when a peer accepted the signed update, or `local_only` when it is saved locally without such an acknowledgement. Peer acceptance is not proof that another person read a message. The API does not promise a durable delivery queue.
 
 Profile results contain `protocol`, `author`, `display_name`, `encryption_key`, `own`, `signed_profile`, and optional `xid`. Treat `signed_profile` as opaque input for group creation. Public messages contain `id`, `author`, `display_name`, `room`, `text`, `sent_at`, and `own`. Private messages instead carry `group_id`, `title`, `members`, and `kind` (`invitation` or `message`). Group membership is immutable. Create a new group to add or remove members.
 
 An xID link is optional and binds the xite, local signing identity, and encryption key. Its status is `verified`, `stale`, `revoked`, or `unknown`, depending on the chain-backed resolution available to this node. A signed link alone is not proof of current name ownership. Offline or unresolved links never prevent local profile messaging.
+
+Use `localProfileUseXid` when a user chooses to publish under their selected xID. Supply the exact `siteInfo.xid_directory`, such as `alice.epix`. A direct call requires confirmation from the bound local wrapper. Creating a new profile or updating an existing one publishes a single linked record. Updating keeps the existing local author and message history. The same name can renew its proof after its signing key changes. A different linked name is rejected.
+
+## Managing a profile on an owned merged xite
+
+A manager with the matching `Merger:<type>` permission can ask to manage a public profile on a single merged xite. Both xites must be active and signed. The user must own the target and have its signing key stored locally. Use the target's canonical address. The wrapper shows the manager, target, permitted actions and the one local setting the manager can read or create.
+
+```javascript
+frame.cmd("mergerProfile", {
+  address: selectedAddress,
+  action: "request",
+  params: { key: "backup" }
+}, onResult);
+```
+
+Every call takes exactly `{address, action, params}`. Ask only after the user selects a target. When the manager has a selected xID, the prompt names it and asks permission to link it publicly to the target profile. Use the manager's selected identity, as returned by merged `siteInfo`, for `localProfileUseXid`. An anonymous session cannot publish an xID link. A delegated public post on an already linked profile requires the same xID name and signing address. After a key change, renew that name’s profile proof before posting.
+
+Use an application setting that is safe to disclose to the manager. Use an encrypted value for sensitive backups and keep passphrases and raw keys out of settings.
+
+| Action | Parameters | Result |
+| --- | --- | --- |
+| `status` | `{key}` | `{granted}` for the current session and target without prompting |
+| `request` | `{key}` | `{granted}` after confirmation, or `{granted: false}` on dismissal |
+| `getSetting` | `{key}` | `{value}` for the approved name, or `{value: null}` if absent |
+| `createSetting` | `{key, value}` | `"ok"` for a new non-null value. Existing names cannot be overwritten. |
+| `localProfileList` | `{}` | Verified `profiles`, `public_messages`, `truncated` and `rejected` |
+| `localProfileUseXid` | `{xid}` | Publish the approved xID on the target profile. Returns `record` and `publish`. |
+| `localProfilePublicPost` | `{room, text}` | Publish as the target profile. Returns `record` and `publish`. |
+
+Approval covers one local wrapper connection, manager, user, selected identity, target and setting name. Approving another target or name replaces it. Settings names start with an ASCII letter and contain up to 64 letters, digits, dots, underscores or hyphens. The names `constructor` and `prototype` are reserved. Invalid or unavailable targets return an error. Check approval again after reconnecting, selecting a different identity or changing xites.
+
+Opening the merged xite directly uses the same author, signed history and settings. Delegation leaves each xite's `LOCAL_PROFILE` permission unchanged. It excludes private groups, decryption, arbitrary display names and general command forwarding. Public gateways, remote listeners, unbound connections and administrative calls cannot request delegation.
 
 ## Signed xite storage
 

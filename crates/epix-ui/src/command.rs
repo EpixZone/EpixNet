@@ -13,7 +13,7 @@ mod user_sync;
 use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
 use crate::state::shared_asset;
-use crate::state::local_profile::LocalProfileCommand;
+use crate::state::local_profile::{merger, LocalProfileCommand};
 use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -323,6 +323,8 @@ pub struct WsSession {
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
     pub(crate) local_profile_scope: std::sync::OnceLock<String>,
+    /// One approved merged target and setting for this wrapper connection.
+    pub(crate) merger_profile: tokio::sync::Mutex<Option<merger::Approval>>,
     /// The session was rebound through `as` by a caller whose own bound
     /// xite holds ADMIN. It passes the admin gate the way the caller would
     /// have, and nothing more: it is a page-level session with the page's
@@ -365,6 +367,7 @@ impl WsSession {
             signer_prompt: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
+            merger_profile: Default::default(),
             admin: false,
         }
     }
@@ -593,6 +596,16 @@ impl CommandRegistry {
             && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
         {
             return Err("Avatar cache requires local wrapper authority".into());
+        }
+        if cmd == "localProfileUseXid"
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err("Publishing an xID requires a local Xite page".into());
+        }
+        if cmd == merger::COMMAND
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(merger::UNAVAILABLE.into());
         }
         if cmd == download_removal::COMMAND
             && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
@@ -832,7 +845,7 @@ impl CommandRegistry {
             {
                 return Err("Hybrid credentials cannot be accessed through as".into());
             }
-            if LocalProfileCommand::is_command(&inner_cmd) {
+            if LocalProfileCommand::is_command(&inner_cmd) || inner_cmd == merger::COMMAND {
                 return Err("Local profiles cannot be accessed through as".into());
             }
             if inner_cmd == download_removal::COMMAND {
@@ -934,6 +947,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(public_file::PublicFile::Publish),
         Arc::new(AvatarCommand::Get),
         Arc::new(AvatarCommand::Put),
+        Arc::new(merger::MergerProfile),
         Arc::new(LocalProfileCommand::Info),
         Arc::new(LocalProfileCommand::Create),
         Arc::new(LocalProfileCommand::PublicPost),
@@ -943,6 +957,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(LocalProfileCommand::Verify),
         Arc::new(LocalProfileCommand::List),
         Arc::new(LocalProfileCommand::LinkXid),
+        Arc::new(LocalProfileCommand::UseXid),
         Arc::new(ServerInfo),
         Arc::new(ResolveStatusCmd),
         Arc::new(NetworkRetry),
