@@ -137,12 +137,53 @@ async fn oversized_publications_preserve_the_signed_directory() {
 }
 
 #[tokio::test]
+async fn a_bundle_that_fits_alone_cannot_replace_a_signed_file_without_its_credential() {
+    let home = tempfile::tempdir().unwrap();
+    let (state, ms, storage, identity) = publication_fixture(&home, "bundlepartial", 4096).await;
+    let dir = format!("data/users/{}", identity.xid());
+    let primary = format!("{dir}/data.json");
+    let manifest = format!("{dir}/content.json");
+    let auth = &identity.auth_address;
+    let previous = serde_json::to_vec(&json!({"v": 5, "auth": auth})).unwrap();
+    state
+        .write_identity_file_signed(&ms.directory, &identity, "data.json", &previous, None)
+        .await
+        .unwrap();
+    let signed = storage.read(&manifest).unwrap();
+
+    assert_over_limit(&state, &ms, &identity).await;
+    assert_eq!(storage.read(&primary).unwrap(), previous);
+    assert_eq!(storage.read(&manifest).unwrap(), signed);
+    assert!(!storage.exists(&format!("{primary}-old")));
+    assert!(!storage.exists(&format!("{dir}/data-key{auth}.json")));
+
+    // Prove this limit admits the bundle and manifest on their own.
+    let ctx = identity_ctx_for(&state, &ms, &identity).await.unwrap();
+    let bundle = ensure_identity_bundle(&ms, &ctx, &identity.auth_privatekey, 0, now_ms()).unwrap();
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    state
+        .write_identity_file_signed(
+            &ms.directory,
+            &identity,
+            "data.json",
+            &bytes,
+            Some(previous),
+        )
+        .await
+        .unwrap();
+    assert_eq!(storage.read(&primary).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn publication_waits_for_missing_or_stale_sibling_files() {
     let home = tempfile::tempdir().unwrap();
-    let (state, ms, storage, identity) = publication_fixture(&home, "bundlesiblings", 4096).await;
+    let (state, ms, storage, identity) =
+        publication_fixture(&home, "bundlesiblings", 16 * 1024).await;
     let dir = format!("data/users/{}", identity.xid());
     let manifest = format!("{dir}/content.json");
-    let our_file = format!("{dir}/{}", device_bundle_file(&identity.auth_address));
+    let auth = &identity.auth_address;
+    let bundle = device_bundle_file(auth);
+    let credential = format!("data-key{auth}.json");
     let siblings = [
         ("data.json", br#"{"auth":"epix1first"}"#.as_slice()),
         (
@@ -174,14 +215,23 @@ async fn publication_waits_for_missing_or_stale_sibling_files() {
             );
             assert_eq!(storage.read(&manifest).unwrap(), signed);
             assert_eq!(storage.read(&path).ok(), stale.then(|| b"{}".to_vec()));
-            assert!(!storage.exists(&our_file));
+            assert!(!storage.exists(&format!("{dir}/{bundle}")));
+            assert!(!storage.exists(&format!("{dir}/{credential}")));
         }
         storage.write(&path, bytes).unwrap();
     }
     assert!(publish_identity_bundle(&state, &ms, &identity)
         .await
         .is_ok());
-    assert!(storage.exists(&our_file));
+    let signed: Value = serde_json::from_slice(&storage.read(&manifest).unwrap()).unwrap();
+    assert!(signed["signs"][auth].is_string());
+    for file in [bundle, credential] {
+        let bytes = storage.read(&format!("{dir}/{file}")).unwrap();
+        assert_eq!(
+            signed["files"][&file]["sha512"],
+            XiteStorage::hash_bytes(&bytes)
+        );
+    }
     for (filename, bytes) in siblings {
         assert_eq!(storage.read(&format!("{dir}/{filename}")).unwrap(), bytes);
     }

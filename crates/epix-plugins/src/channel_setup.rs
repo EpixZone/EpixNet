@@ -37,7 +37,7 @@ use crate::channel::{
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
-use epix_ui::state::{AppState, IdentityEvent, IdentityStatusProvider};
+use epix_ui::state::{AppState, IdentityEvent, IdentityFileWrite, IdentityStatusProvider};
 use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -624,24 +624,21 @@ async fn publish_identity_bundle(
     };
     let path = format!("{dir}/{filename}");
 
-    if !channels_enabled(state).await {
-        return Err(SetupError::Disabled);
-    }
     let bytes = serde_json::to_vec(&bundle).map_err(|e| SetupError::Definite(e.to_string()))?;
-    // The limit covers the signed manifest and all devices of this name.
-    // Stage the larger bundle and validate the exact candidate before replacing
-    // either file. A sibling update racing slot selection must also retry.
-    state
-        .write_identity_file_signed(&ms.directory, identity, &filename, &bytes, expected)
-        .await
-        .map_err(classify)?;
-    if !channels_enabled(state).await {
-        return Err(SetupError::Disabled);
-    }
-    recipient::publish(state, ms, identity, &ctx.secret.seed, &bundle)
+    let device = IdentityFileWrite { filename, bytes, expected };
+    let credential = recipient::prepare_write(state, ms, identity, &ctx.secret.seed, &bundle)
         .await
         .map_err(classify)?;
     drop(ctx.secret);
+    if !channels_enabled(state).await {
+        return Err(SetupError::Disabled);
+    }
+    // The size limit covers all devices and their signed manifest. Commit
+    // both slots together so a conflict or full directory leaves both intact.
+    state
+        .write_identity_files_signed(&ms.directory, identity, vec![device, credential])
+        .await
+        .map_err(classify)?;
     let content_path = format!("{dir}/content.json");
     ms.identity_db
         .set_identity_bundle(identity_id, Some(&bundle.to_string()))

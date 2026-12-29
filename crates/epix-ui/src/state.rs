@@ -5157,6 +5157,14 @@ struct ChildSigningDraft<'a> {
     replacements: &'a std::collections::BTreeMap<String, Vec<u8>>,
 }
 
+/// One direct child of a linked identity's signed directory. An absent
+/// expected value means the filename must still be vacant at commit time.
+pub struct IdentityFileWrite {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub expected: Option<Vec<u8>>,
+}
+
 struct SignedFileWrite {
     inner_path: String,
     bytes: Vec<u8>,
@@ -5183,16 +5191,6 @@ impl SignedFileWrite {
             || ["files_optional", "files_merged", "files_shard"].into_iter().any(declared)
         {
             return Err("signed writes require an existing required hashed file".into());
-        }
-        // A signed folder can arrive before its device files. Rebuilding it
-        // from incomplete or stale disk contents would drop a sibling or
-        // mistake its primary slot for a vacant one.
-        if self.identity_publication {
-            for file in AppState::signed_child_required_files(manifest_path, content)? {
-                if !storage.verify(&file.inner_path, &file.sha512) {
-                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
-                }
-            }
         }
         let current = match storage.read(&self.inner_path) {
             Ok(bytes) => Some(bytes),
@@ -31106,20 +31104,33 @@ impl AppState {
         bytes: &[u8],
         expected: Option<Vec<u8>>,
     ) -> Result<(), String> {
+        let file = IdentityFileWrite { filename: filename.to_owned(), bytes: bytes.to_vec(), expected };
+        self.write_identity_files_signed(address, identity, vec![file]).await
+    }
+
+    /// Check every slot and the combined size against one candidate manifest.
+    /// Only node code can stage multiple files for a linked identity.
+    pub async fn write_identity_files_signed(
+        &self,
+        address: &str,
+        identity: &epix_user::Identity,
+        files: Vec<IdentityFileWrite>,
+    ) -> Result<(), String> {
         let xid = identity.xid();
-        let directory = format!("data/users/{xid}");
-        let inner_path = format!("{directory}/{filename}");
-        if xid.contains('/') || filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
-            || !epix_content::verify::is_valid_relative_path(&inner_path)
-        {
+        if files.is_empty() || xid.contains('/') {
             return Err("identity writes require a direct user data file".into());
         }
-        let replacement = SignedFileWrite {
-            inner_path,
-            bytes: bytes.to_vec(),
-            expected,
-            identity_publication: true,
-        };
+        let directory = format!("data/users/{xid}");
+        let mut edits = Vec::with_capacity(files.len());
+        for IdentityFileWrite { filename, bytes, expected } in files {
+            let inner_path = format!("{directory}/{filename}");
+            if filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
+                || !epix_content::verify::is_valid_relative_path(&inner_path)
+            {
+                return Err("identity writes require a direct user data file".into());
+            }
+            edits.push(SignedFileWrite { inner_path, bytes, expected, identity_publication: true });
+        }
         let state = self.owned_state();
         let address = address.to_string();
         let signer = UserContentSigner::for_identity(identity);
@@ -31129,7 +31140,7 @@ impl AppState {
                 &format!("{directory}/content.json"),
                 Some(ChildApproval::User(signer)),
                 None,
-                Some(replacement),
+                edits,
                 &address,
             ).await
         })
@@ -31199,7 +31210,7 @@ impl AppState {
                     &governing,
                     privatekey.map(UserContentSigner::raw_key).map(ChildApproval::User),
                     origin,
-                    Some(replacement),
+                    vec![replacement],
                     &identity_xite,
                 )
                 .await
@@ -31227,7 +31238,7 @@ impl AppState {
                     &content_inner_path,
                     signer,
                     origin,
-                    None,
+                    Vec::new(),
                     &identity_xite,
                 )
                 .await
@@ -31324,7 +31335,7 @@ impl AppState {
         content_inner_path: &str,
         signer: Option<ChildApproval>,
         origin: Option<u64>,
-        replacement: Option<SignedFileWrite>,
+        edits: Vec<SignedFileWrite>,
         identity_xite: &str,
     ) -> Result<(), String> {
         let activation = self.xite_activation_gate.clone().read_owned().await;
@@ -31384,14 +31395,26 @@ impl AppState {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .unwrap_or_else(|| json!({}));
+        // A signed folder can arrive before its device files. Rebuilding it
+        // from incomplete or stale disk contents would drop a sibling or
+        // mistake its primary slot for a vacant one.
+        if edits.iter().any(|edit| edit.identity_publication) {
+            for file in Self::signed_child_required_files(content_inner_path, &current_content)? {
+                if !storage.verify(&file.inner_path, &file.sha512) {
+                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
+                }
+            }
+        }
         let mut replacements = std::collections::BTreeMap::new();
-        if let Some(replacement) = &replacement {
+        for replacement in &edits {
             let path = &replacement.inner_path;
             if self.content_inner_path(address, path).await != content_inner_path {
                 return Err("the governing manifest changed before the signed write".into());
             }
             replacement.check(&storage, content_inner_path, &current_content)?;
-            replacements.insert(path.clone(), replacement.bytes.clone());
+            if replacements.insert(path.clone(), replacement.bytes.clone()).is_some() {
+                return Err("duplicate path in signed write".into());
+            }
         }
         let rules = Self::child_rules_from_authority(
             &authority,
@@ -31445,9 +31468,11 @@ impl AppState {
                 .write_atomic_durable(&staged_inner, bytes)
                 .map_err(|error| error.to_string())?;
         }
-        if let Some((edit, expected)) = replacement.as_ref()
-            .and_then(|edit| edit.expected.as_deref().map(|bytes| (edit, bytes)))
-        {
+        for edit in &edits {
+            let Some(expected) = edit.expected.as_deref() else { continue };
+            if expected == edit.bytes {
+                continue;
+            }
             // Preserve the first JSON version until the existing inline diff
             // publisher consumes it. The snapshot is committed with the edit,
             // so a rejected signature cannot leave even a transient draft.
@@ -31482,7 +31507,7 @@ impl AppState {
         .await?;
         let store_result = self.verify_current_store_xite_activated(address, &canonical, &storage)
             .await;
-        if replacement.is_some() {
+        if !edits.is_empty() {
             // The data and signature are already durably committed. A Store
             // maintenance failure must not masquerade as a rejected edit or
             // cause a client to roll back a later writer's accepted update.

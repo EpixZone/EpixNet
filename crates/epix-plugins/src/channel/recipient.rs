@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use epix_chain::XidIdentityStatus::Active;
 use epix_crypt::sealed::{public_key, XID_RECIPIENT_DOMAIN};
 use epix_pairwise_engine::bundle::recipient;
-use epix_ui::{state::AppState, WsCommand, WsSession};
+use epix_ui::state::{AppState, IdentityFileWrite};
+use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -67,13 +68,15 @@ pub(crate) async fn current(
         && recipient::verify(&device, &credential) == Some(local_key(state, auth).await.as_str())
 }
 
-pub(crate) async fn publish(
+/// Stage the credential alongside the bundle, including its slot check
+/// even when the public key has not changed.
+pub(crate) async fn prepare_write(
     state: &AppState,
     ms: &ChannelState,
     identity: &epix_user::Identity,
     seed: &[u8; 32],
     bundle: &Value,
-) -> Result<(), String> {
+) -> Result<IdentityFileWrite, String> {
     let signer = &identity.auth_address;
     let key = local_key(state, signer).await;
     let credential = recipient::issue(seed, &identity.auth_privatekey, bundle, &key)
@@ -87,18 +90,11 @@ pub(crate) async fn publish(
         )
         .await
         .ok();
-    if previous.as_ref() != Some(&bytes) {
-        state
-            .write_identity_file_signed(
-                &ms.directory,
-                identity,
-                &filename(signer),
-                &bytes,
-                previous,
-            )
-            .await?;
-    }
-    Ok(())
+    Ok(IdentityFileWrite {
+        filename: filename(signer),
+        bytes,
+        expected: previous,
+    })
 }
 
 pub(super) struct Lookup;
