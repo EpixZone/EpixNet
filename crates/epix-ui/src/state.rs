@@ -1200,7 +1200,7 @@ struct AcceptedDbSnapshot {
 }
 
 enum AcceptedDbInput {
-    Immutable(Value),
+    Immutable { entry: Value, optional: bool },
     Merged(VerifiedFileDeclaration),
 }
 
@@ -25508,6 +25508,7 @@ impl AppState {
             .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
             .collect::<HashMap<_, _>>();
         let mut inputs = Self::collect_db_inputs(authority)?;
+        let full_snapshot = selected.is_none();
         if let Some(selected) = selected {
             inputs.retain(|path, _| path == selected);
         }
@@ -25544,7 +25545,15 @@ impl AppState {
                     AcceptedDbInput::Merged(declaration) => Self::merged_db_value(
                         &canonical, &declaration, &contents, &xid_map, &edit_devices, &source, now,
                     )?,
-                    AcceptedDbInput::Immutable(entry) => Self::immutable_db_value(&entry, &source)?,
+                    AcceptedDbInput::Immutable { entry, optional } => {
+                        // Optional files are fetched on demand. A cached copy may
+                        // belong to the previous manifest while the new root commits.
+                        let cached = optional && full_snapshot && staged_source.is_none();
+                        let Some(value) = Self::immutable_db_value(&entry, &source, cached)? else {
+                            continue;
+                        };
+                        value
+                    }
                 };
                 values.insert(full, value);
             }
@@ -25598,7 +25607,11 @@ impl AppState {
             for (relative, entry) in entries {
                 let full = format!("{directory}{relative}");
                 if full.ends_with(".json") && !manifest_paths.contains(full.as_str()) {
-                    inputs.insert(full, AcceptedDbInput::Immutable(entry.clone()));
+                    let input = AcceptedDbInput::Immutable {
+                        entry: entry.clone(),
+                        optional: section == "files_optional",
+                    };
+                    inputs.insert(full, input);
                 }
             }
         }
@@ -25706,7 +25719,11 @@ impl AppState {
         }))
     }
 
-    fn immutable_db_value(entry: &Value, source: &DbInputSource<'_>) -> Result<Value, String> {
+    fn immutable_db_value(
+        entry: &Value,
+        source: &DbInputSource<'_>,
+        cached_optional: bool,
+    ) -> Result<Option<Value>, String> {
         let full = source.full;
         let expected_size = entry
             .get("size")
@@ -25721,9 +25738,6 @@ impl AppState {
             .map_err(|error| {
                 format!("could not read verified database input {full}: {error}")
             })?;
-        if bytes.len() as i64 != expected_size {
-            return Err(format!("database input size mismatch: {full}"));
-        }
         let expected_sha = entry.get("sha512").and_then(Value::as_str);
         let expected_b3 = entry
             .get("b3")
@@ -25732,12 +25746,23 @@ impl AppState {
         if expected_sha.is_none() && expected_b3.is_none() {
             return Err(format!("database input has no verified digest: {full}"));
         }
-        if expected_sha.is_some_and(|expected| XiteStorage::hash_bytes(&bytes) != expected)
+        let mismatch = if bytes.len() as i64 != expected_size {
+            Some("size")
+        } else if expected_sha.is_some_and(|expected| XiteStorage::hash_bytes(&bytes) != expected)
             || expected_b3.is_some_and(|expected| epix_blob::ObjId::of(&bytes) != expected)
         {
-            return Err(format!("database input digest mismatch: {full}"));
+            Some("digest")
+        } else {
+            None
+        };
+        if let Some(reason) = mismatch {
+            if cached_optional {
+                return Ok(None);
+            }
+            return Err(format!("database input {reason} mismatch: {full}"));
         }
         serde_json::from_slice::<Value>(&bytes)
+            .map(Some)
             .map_err(|error| format!("database input is not JSON ({full}): {error}"))
     }
 
@@ -42715,6 +42740,49 @@ mod tests {
         // Committed pending entries are gone: another pass is a no-op.
         state.retry_pending_updates().await;
         assert_eq!(storage.read("content.json").unwrap(), v2);
+    }
+
+    #[tokio::test]
+    async fn cached_optional_db_input_waits_for_current_bytes() {
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let path = "data/folders/page.json";
+        let current = br#"{"revision":2}"#;
+        let entry = json!({
+            "size": current.len(),
+            "sha512": XiteStorage::hash_bytes(current),
+        });
+        let authority = |section: &str| VerifiedDbAuthority {
+            manifests: vec![VerifiedManifestUnit {
+                inner_path: "content.json".into(),
+                content: json!({ (section): { (path): entry } }),
+            }],
+            manifest_chains: HashMap::from([("content.json".into(), vec![])]),
+        };
+        let optional = authority("files_optional");
+        let required = authority("files");
+        for stale in [br#"{}"#.as_slice(), br#"{"revision":1}"#.as_slice()] {
+            storage.write(path, stale).unwrap();
+            let snapshot = AppState::db_snapshot_from_authority("test", &storage, &optional)
+                .await
+                .unwrap();
+            assert!(snapshot.paths.iter().any(|name| name == path));
+            assert!(!snapshot.values.iter().any(|(name, _)| name == path));
+            // An explicit ingest still has to verify the requested file.
+            assert!(AppState::db_snapshot_from_authority_selected(
+                "test", &storage, &optional, None, Some(path),
+            )
+            .await
+            .is_err());
+            assert!(AppState::db_snapshot_from_authority("test", &storage, &required)
+                .await
+                .is_err());
+        }
+        storage.write(path, current).unwrap();
+        let refreshed = AppState::db_snapshot_from_authority("test", &storage, &optional)
+            .await
+            .unwrap();
+        assert!(refreshed.values.contains(&(path.into(), json!({"revision": 2}))));
     }
 
     #[tokio::test]
