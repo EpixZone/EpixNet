@@ -68,37 +68,34 @@ pub fn verify<'a>(device: &Value, credential: &'a Value) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::{build_bundle, sign_bundle, PrekeySecret};
+    use crate::bundle::{build_bundle, sign_bundle, tests::rand32, PrekeySecret};
 
     #[test]
     fn recipient_survives_prekey_rotation_and_requires_both_device_signatures() {
-        let seed = [12; 32];
+        let seed = rand32();
         let private = epix_crypt::new_seed();
-        let public = epix_crypt::sealed::public_key(&[16; 32]);
+        let public = epix_crypt::sealed::public_key(&rand32());
+        let mut instance = [0; 16];
+        getrandom::fill(&mut instance).unwrap();
         let device = |seed: &[u8; 32], generation| {
-            let mut b = build_bundle(
-                seed,
-                "alice.epix",
-                &PrekeySecret::generate(seed, &[generation; 32], generation.into()),
-                generation.into(),
-                1984,
-                &[2; 16],
-            );
+            let prekey = PrekeySecret::generate(seed, &rand32(), generation);
+            let mut b = build_bundle(seed, "alice.epix", &prekey, generation, 1984, &instance);
             sign_bundle(seed, &mut b, &private).unwrap();
             b
         };
         let first = device(&seed, 1);
         let next = device(&seed, 2);
+        assert_ne!(first["spk"], next["spk"]);
         let cert = issue(&seed, &private, &first, &public).unwrap();
         assert_eq!(verify(&next, &cert), Some(public.as_str()));
-        assert!(verify(&device(&[15; 32], 1), &cert).is_none());
+        assert!(verify(&device(&rand32(), 1), &cert).is_none());
         for field in ["address", "name", "signature", "dsa_sig", "v", "extra"] {
             let mut bad = cert.clone();
             bad[field] = json!("invalid");
             assert!(verify(&next, &bad).is_none());
         }
         let mut swapped = cert;
-        swapped["encryption_key"] = json!(epix_crypt::sealed::public_key(&[18; 32]));
+        swapped["encryption_key"] = json!(epix_crypt::sealed::public_key(&rand32()));
         assert!(verify(&next, &swapped).is_none());
     }
 }
