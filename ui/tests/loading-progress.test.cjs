@@ -51,7 +51,7 @@ function fixture() {
     RateLimit(delay, fn) { fn(); },
   });
   const loading = source.slice(source.indexOf('/* ---- Loading.coffee ---- */'), source.indexOf('/* ---- Notifications.coffee ---- */'));
-  vm.runInContext(loading + '\nvar Wrapper=function(){};\n' + ['setXiteInfo', 'updateProgress', 'dismissLoadingScreen', 'onPageLoad', 'reloadXiteInfo', 'startResolvePoll', 'pollResolveStatus', 'setResolveStatus', 'newInnerDocument', 'innerIsReady', 'probeInner', 'announceWebsocket', 'clearIframeReload', 'loadingDocumentReady', 'setInnerLoadState', 'expectedInnerOrigin', 'onMessageInner', 'handleMessage', 'onOpenWebsocket', 'handleMessageWebsocket'].map(method).join('\n'), context);
+  vm.runInContext(loading + '\nvar Wrapper=function(){};\n' + ['setXiteInfo', 'updateProgress', 'dismissLoadingScreen', 'onPageLoad', 'reloadXiteInfo', 'startResolvePoll', 'pollResolveStatus', 'setResolveStatus', 'newInnerDocument', 'innerIsReady', 'probeInner', 'announceWebsocket', 'canPickFile', 'clearIframeReload', 'loadingDocumentReady', 'setInnerLoadState', 'expectedInnerOrigin', 'onMessageInner', 'handleMessage', 'onOpenWebsocket', 'handleMessageWebsocket'].map(method).join('\n'), context);
   const wrapper = Object.assign(Object.create(context.Wrapper.prototype), {
     xite_info: null, inner, inner_loaded: false, inner_ready: false,
     event_xite_info: { resolve() {} }, log() {}, reloadXiteInfo() {},

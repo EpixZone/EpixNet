@@ -172,6 +172,26 @@ production wrapper.
 - Fonts and ES modules load from the xite's own files. Fetching another
   xite's files needs `Cors:<address>`, requested through the wrapper.
 
+## Selecting a local file
+
+Keep a normal file input for compatibility. If the authenticated
+`wrapperOpenedWebsocket` message advertises `filePicker: true`, the
+focused Xite can ask the top-level window to open a single-file picker.
+Send the request during a user click. This works when an embedded browser
+cannot open the native chooser inside the isolated frame.
+
+Send `{cmd: "wrapperPickFile", wrapper_nonce}` to the verified parent
+origin with one fresh `MessageChannel` port in the transfer list.
+Listen on the other port for one reply and close it. A successful
+selection returns `{file: File}`, cancellation returns `{file: null}`,
+and `{error: "unavailable"}` means to use the native input instead.
+Discard the reply if the form has closed or the user started another
+selection.
+
+The wrapper checks the sender, isolated origin, frame focus and active
+user gesture. Restricted gateways and opaque frames use their own input.
+The selection stays in the browser. The Xite decides when to upload it.
+
 ## Shared xID avatar thumbnails
 
 A xite can vendor the node's [avatar helper](../ui/media/epix-avatar.js) in

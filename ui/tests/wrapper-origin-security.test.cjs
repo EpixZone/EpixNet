@@ -49,7 +49,7 @@ function fixture({ opaque = false, nonceSecurity = true, src = `${A}/index.html?
     wrapper.onMessageInner(Object.assign({ source: inner, origin, data: message }, overrides));
     return message;
   }
-  return { wrapper, window, frame, inner, accepted, directCommands, outgoing, send };
+  return { wrapper, window, document, frame, inner, accepted, directCommands, outgoing, send };
 }
 
 test("another xite in the same WindowProxy cannot reuse the wrapper nonce", () => {
@@ -166,5 +166,120 @@ test("missing and non-HTTP configured origins cannot receive responses", () => {
     f.window.iframe_src = src;
     f.wrapper.sendInner({ cmd: "response", to: 7, result: "private fixture" });
     assert.equal(f.outgoing.length, 0, String(src));
+  }
+});
+
+function pickerFixture(options) {
+  const f = fixture(options);
+  const inputs = [], replies = [];
+  class Input {
+    showPicker() { this.shown = true; }
+    remove() { this.removed = true; }
+  }
+  Input.prototype.oncancel = null;
+  Object.assign(f.window, {
+    isSecureContext: true, ui_restrict: false, HTMLInputElement: Input,
+    navigator: { userActivation: { isActive: true } },
+  });
+  f.document.activeElement = f.frame;
+  f.document.createElement = tag => {
+    assert.equal(tag, "input");
+    return new Input();
+  };
+  f.document.body = { append(input) { inputs.push(input); } };
+  const port = {
+    postMessage(reply) { replies.push({ ...reply }); },
+    close() { this.closed = true; },
+  };
+  function pick(origin = A, overrides = {}) {
+    const data = { cmd: "wrapperPickFile", wrapper_nonce: "fixtureNonce" };
+    f.send(origin, { data, ports: [port], ...overrides });
+    assert.deepEqual(f.accepted, [], "picker commands must stay out of the node command path");
+    assert.deepEqual(f.directCommands, []);
+  }
+  function expectUnavailable(origin) {
+    pick(origin);
+    assert.deepEqual(inputs, []);
+    assert.deepEqual(replies, [{ error: "unavailable" }]);
+    assert.equal(port.closed, true);
+  }
+  return { ...f, inputs, port, replies, pick, expectUnavailable };
+}
+
+test("the file picker replies only on the requesting port, even after navigation", () => {
+  const f = pickerFixture();
+  assert.equal(f.wrapper.canPickFile(), true);
+  f.pick();
+  assert.equal(f.inputs.length, 1);
+  const [input] = f.inputs;
+  assert.equal(input.type, "file");
+  assert.equal(input.hidden, true);
+  assert.equal(input.shown, true);
+  assert.deepEqual(f.replies, []);
+  f.frame.src = B;
+  const file = { name: "sample.txt" };
+  input.files = [file];
+  input.onchange();
+  assert.deepEqual(f.replies, [{ file }]);
+  assert.deepEqual(f.outgoing, []);
+  assert.equal(input.removed, true);
+  assert.equal(f.port.closed, true);
+});
+
+test("cancel and browser refusal release the picker and close the port", () => {
+  const cancel = pickerFixture();
+  cancel.pick();
+  cancel.inputs[0].oncancel();
+  assert.deepEqual(cancel.replies, [{ file: null }]);
+  const refused = pickerFixture();
+  refused.window.HTMLInputElement.prototype.showPicker = () => { throw new Error("refused"); };
+  refused.pick();
+  assert.deepEqual(refused.replies, [{ error: "unavailable" }]);
+  for (const f of [cancel, refused]) {
+    assert.equal(f.inputs[0].removed, true);
+    assert.equal(f.port.closed, true);
+  }
+});
+
+test("file selection requires an authenticated sender and exactly one reply port", () => {
+  const f = pickerFixture();
+  f.pick(B);
+  f.pick(A, { source: {} });
+  f.pick(A, { data: { cmd: "wrapperPickFile", wrapper_nonce: "wrong" } });
+  // A page-supplied ID must not turn a malformed picker request into a node command.
+  const data = { cmd: "wrapperPickFile", wrapper_nonce: "fixtureNonce", id: 7 };
+  for (const ports of [undefined, [], [f.port, pickerFixture().port]]) f.pick(A, { data, ports });
+  assert.deepEqual(f.inputs, []);
+  assert.deepEqual(f.replies, []);
+});
+
+test("file selection requires a secure, isolated frame and browser picker support", () => {
+  for (const [options, origin] of [[{ opaque: true }, "null"], [{ src: "/index.html" }, NODE]]) {
+    const f = pickerFixture(options);
+    assert.equal(f.wrapper.canPickFile(), false, origin);
+    f.expectUnavailable(origin);
+  }
+  for (const disable of [
+    w => { w.ui_restrict = true; },
+    w => { w.isSecureContext = false; },
+    w => { delete w.HTMLInputElement.prototype.showPicker; },
+    w => { delete w.HTMLInputElement.prototype.oncancel; },
+    w => { delete w.navigator.userActivation; },
+  ]) {
+    const f = pickerFixture();
+    disable(f.window);
+    assert.equal(f.wrapper.canPickFile(), false, disable.toString());
+    f.expectUnavailable();
+  }
+});
+
+test("the requesting frame must have focus and a current user gesture", () => {
+  for (const invalidate of [
+    f => { f.document.activeElement = f.document.body; },
+    f => { f.window.navigator.userActivation.isActive = false; },
+  ]) {
+    const f = pickerFixture();
+    invalidate(f);
+    f.expectUnavailable();
   }
 });

@@ -2252,6 +2252,52 @@ if (window.getComputedStyle(document.body).transform) {
       }
     };
 
+    // A user click inside an isolated frame also activates its parent. Let
+    // the top-level browser own the native chooser on hosts which cannot
+    // open it inside a subframe. The File stays in the browser.
+    Wrapper.prototype.canPickFile = function () {
+      var input = window.HTMLInputElement && window.HTMLInputElement.prototype;
+      var origin = this.expectedInnerOrigin();
+      return !!(window.isSecureContext && !window.ui_restrict && origin && origin !== "null" &&
+        origin !== window.location.origin &&
+        window.navigator && window.navigator.userActivation && input &&
+        typeof input.showPicker === "function" && "oncancel" in input);
+    };
+
+    Wrapper.prototype.actionPickFile = function (port) {
+      var input;
+      function finish(result) {
+        if (input) {
+          input.onchange = input.oncancel = null;
+          input.remove();
+        }
+        try {
+          port.postMessage(result);
+        } finally {
+          port.close();
+        }
+      }
+
+      // A port is scoped to the requesting document. A later navigation
+      // cannot receive the selection through the iframe's WindowProxy.
+      var frame = document.getElementById("inner-iframe");
+      if (!this.canPickFile() || !window.navigator.userActivation.isActive ||
+          !frame || document.activeElement !== frame) {
+        return finish({error: "unavailable"});
+      }
+      input = document.createElement("input");
+      input.type = "file";
+      input.hidden = true;
+      input.onchange = function () { finish({file: input.files[0] || null}); };
+      input.oncancel = function () { finish({file: null}); };
+      document.body.append(input);
+      try {
+        input.showPicker();
+      } catch (error) {
+        finish({error: "unavailable"});
+      }
+    };
+
     Wrapper.prototype.onMessageInner = function (e) {
       var message;
       if (!window.postmessage_nonce_security && this.opener_tested === false) {
@@ -2314,6 +2360,10 @@ if (window.getComputedStyle(document.body).transform) {
       if (message.id !== undefined && !(Number.isSafeInteger(message.id) && message.id >= 0 && message.id < 1000000)) {
         this.log("Invalid inner message id");
         return false;
+      }
+      if (message.cmd === "wrapperPickFile") {
+        if (!e.ports || e.ports.length !== 1) return false;
+        return this.actionPickFile(e.ports[0]);
       }
       return this.handleMessage(message);
     };
@@ -4864,7 +4914,7 @@ if (window.getComputedStyle(document.body).transform) {
         // Marked before posting: a page that answers the announcement with
         // another innerReady is not announced to twice.
         this.wrapperWsInited = true;
-        return this.sendInner({ "cmd": "wrapperOpenedWebsocket" });
+        return this.sendInner({ "cmd": "wrapperOpenedWebsocket", filePicker: this.canPickFile() });
       }
     };
 
