@@ -12,7 +12,9 @@ use std::path::Path;
 use std::ptr::{null, null_mut, NonNull};
 use std::time::Duration;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows_sys::Wdk::Storage::FileSystem::NtCreateFile;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileFsDeviceInformation, NtCreateFile, NtQueryVolumeInformationFile,
+};
 use windows_sys::Win32::Foundation::{
     LocalFree, RtlNtStatusToDosError, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_NO_MORE_FILES, HANDLE, NTSTATUS, UNICODE_STRING,
@@ -32,7 +34,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ALL_ACCESS,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     WRITE_OWNER,
 };
@@ -425,13 +427,11 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056_u32 as NTSTATUS;
 const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034_u32 as NTSTATUS;
 
-/// `open_security` for an entry of `folder`, named from this handle and not
-/// by a full path. A full path is resolved again on every use, and leads
-/// elsewhere once a folder on it is turned into a link.
+/// `open_security` for an entry of `folder`. The name is looked up in the
+/// folder this handle holds, not by path. A path is resolved again on every
+/// use, and leads elsewhere once a folder on it is turned into a link.
 ///
-/// On a local drive the name is looked up in the folder the handle holds. A
-/// network share's server looks it up by the path the handle was opened
-/// with, so what comes back there may be another entry. `open_listed` checks.
+/// That is so on a local drive, and only there. See `on_a_local_drive`.
 ///
 /// The kernel call adds no right of its own. CreateFileW always adds the
 /// right to wait on the file, which an entry's own permissions can withhold
@@ -490,7 +490,7 @@ fn open_beneath(folder: &File, name: &OsStr, access: u32) -> io::Result<File> {
         let code = unsafe { RtlNtStatusToDosError(status) };
         let error = io::Error::from_raw_os_error(code as i32);
         // The walk skips an entry that is gone, and only this status says
-        // so. A lost connection to a share reads as "not found" as well.
+        // so. Others read as "not found" as well, a missing path among them.
         if error.kind() == io::ErrorKind::NotFound && status != STATUS_OBJECT_NAME_NOT_FOUND {
             return Err(io::Error::other(format!("{error} (status {status:#010x})")));
         }
@@ -500,32 +500,23 @@ fn open_beneath(folder: &File, name: &OsStr, access: u32) -> io::Result<File> {
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
-const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
-const FILE_ID_BOTH_DIRECTORY_RESTART_INFO: i32 = 11;
+const FILE_FULL_DIRECTORY_INFO: i32 = 14;
+const FILE_FULL_DIRECTORY_RESTART_INFO: i32 = 15;
 const LISTING_BUFFER: usize = 64 * 1024;
-
-/// An entry as a folder's listing named it: the name, and the number the
-/// file system keeps for the entry that held the name then.
-struct Listed {
-    name: OsString,
-    id: u64,
-}
 
 fn too_many_entries() -> io::Error {
     denied("Private storage holds too many entries to repair")
 }
 
-/// The entries of `folder`, at most `limit` of them, read through its
-/// handle. A handle lists the folder it holds, wherever its path leads by
-/// now, on a local drive and on a network share alike.
-fn listed_entries(folder: &File, limit: usize) -> io::Result<Vec<Listed>> {
+/// The names in `folder`, at most `limit` of them, read through its handle.
+/// A handle lists the folder it holds, wherever its path leads by now.
+fn entry_names(folder: &File, limit: usize) -> io::Result<Vec<OsString>> {
     let malformed = || super::invalid("Private storage returned a malformed folder listing");
-    let name_at = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
-    let id_at = offset_of!(FILE_ID_BOTH_DIR_INFO, FileId);
+    let name_at = offset_of!(FILE_FULL_DIR_INFO, FileName);
     // u64 storage keeps every record aligned.
     let mut buffer = vec![0u64; LISTING_BUFFER / 8];
     let mut names = Vec::new();
-    let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO;
+    let mut class = FILE_FULL_DIRECTORY_RESTART_INFO;
     loop {
         // SAFETY: the handle is live, and the buffer's length is passed with it.
         let filled = unsafe {
@@ -539,13 +530,13 @@ fn listed_entries(folder: &File, limit: usize) -> io::Result<Vec<Listed>> {
         if filled == 0 {
             let error = io::Error::last_os_error();
             let code = error.raw_os_error().unwrap_or_default() as u32;
-            let first = class == FILE_ID_BOTH_DIRECTORY_RESTART_INFO;
+            let first = class == FILE_FULL_DIRECTORY_RESTART_INFO;
             if code == ERROR_NO_MORE_FILES || (first && code == ERROR_FILE_NOT_FOUND) {
                 return Ok(names);
             }
             return Err(error);
         }
-        class = FILE_ID_BOTH_DIRECTORY_INFO;
+        class = FILE_FULL_DIRECTORY_INFO;
         // SAFETY: the buffer is initialized, LISTING_BUFFER bytes long, and
         // not written while this view of it is alive.
         let bytes =
@@ -560,12 +551,8 @@ fn listed_entries(folder: &File, limit: usize) -> io::Result<Vec<Listed>> {
                 u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
                     as usize
             };
-            let next = field(offset_of!(FILE_ID_BOTH_DIR_INFO, NextEntryOffset));
-            let length = field(offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength));
-            // The record is at least `name_at` long, and the ID lies before
-            // the name.
-            let mut id = [0u8; 8];
-            id.copy_from_slice(&record[id_at..id_at + 8]);
+            let next = field(offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset));
+            let length = field(offset_of!(FILE_FULL_DIR_INFO, FileNameLength));
             let name: Vec<u16> = record
                 .get(name_at..name_at.saturating_add(length))
                 .filter(|name| name.len() % 2 == 0)
@@ -578,10 +565,7 @@ fn listed_entries(folder: &File, limit: usize) -> io::Result<Vec<Listed>> {
                 if names.len() == limit {
                     return Err(too_many_entries());
                 }
-                names.push(Listed {
-                    name: OsString::from_wide(&name),
-                    id: u64::from_le_bytes(id),
-                });
+                names.push(OsString::from_wide(&name));
             }
             if next == 0 {
                 break;
@@ -589,21 +573,6 @@ fn listed_entries(folder: &File, limit: usize) -> io::Result<Vec<Listed>> {
             offset = offset.saturating_add(next);
         }
     }
-}
-
-/// `open_beneath` for an entry `listing` named, and for no other. `volume`
-/// is the volume the listed folder is on.
-///
-/// The listing came from the folder's handle, so it names what that folder
-/// held. The open may be answered by path. Whatever answers with another
-/// file ID is not the entry that was listed: one that took its name since,
-/// or one in another folder that the path leads to by now.
-fn open_listed(listing: &File, entry: &Listed, volume: u64, access: u32) -> io::Result<File> {
-    let file = open_beneath(listing, &entry.name, access)?;
-    if super::file_identity(&file)? != super::Identity(volume, entry.id) {
-        return Err(denied("Private storage was replaced during repair"));
-    }
-    Ok(file)
 }
 
 /// Store `descriptor` on this one object. Unlike SetSecurityInfo, the kernel
@@ -702,6 +671,44 @@ fn folder_under_repair(sid: &str) -> String {
 /// What listing a folder and opening its entries beneath it takes.
 const LIST: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE;
 
+/// Whether `file` is on a drive this PC reads itself, and not on a network
+/// share. A share's device carries the remote flag, and only a share answers
+/// the protocol query. A failed query counts as a share.
+///
+/// The repair depends on it. A share's server looks an entry up by path even
+/// when it is named from a folder's handle, so a folder that is turned into
+/// a link during the repair leads elsewhere there. And Windows answers which
+/// file a handle on a share is open on from what it remembers of the name, so
+/// the repair could not tell that it was led elsewhere.
+fn on_a_local_drive(file: &File) -> bool {
+    const FILE_REMOTE_DEVICE: u32 = 0x10;
+    // FILE_FS_DEVICE_INFORMATION: the device type, then its characteristics.
+    let mut device = [0u32; 2];
+    // SAFETY: an all-zero status block is a valid output value.
+    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is live, and the buffer's size is passed with it.
+    let status = unsafe {
+        NtQueryVolumeInformationFile(
+            file.as_raw_handle(),
+            &mut status_block,
+            device.as_mut_ptr().cast(),
+            std::mem::size_of_val(&device) as u32,
+            FileFsDeviceInformation,
+        )
+    };
+    status >= 0 && device[1] & FILE_REMOTE_DEVICE == 0 && !epix_fs::is_remote(file)
+}
+
+fn not_repaired_on_a_share() -> io::Error {
+    denied(
+        "Private storage on a network share is not owner-only any more, as happens when the \
+         data folder is moved or copied by hand. EpixNet does not change permissions on a \
+         share. Remove the inherited permissions from this folder and from everything in it, \
+         so that only your account has access, or keep the EpixNet data folder on a local \
+         drive.",
+    )
+}
+
 /// Give `folder` and everything in it the permissions they would have had if
 /// they had been created here: a folder like a new private folder, a file
 /// like a new file in one. `folder` is the handle the folder was claimed
@@ -709,13 +716,11 @@ const LIST: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE;
 ///
 /// The folder is closed to other accounts before its contents are listed, so
 /// they can add nothing to it, by path or through a handle they opened
-/// earlier. Its entries are listed through its handle. Each is opened beneath
-/// that handle and must be the entry the listing named, so a folder that is
-/// turned into a link meanwhile leads nowhere: a local drive does not follow
-/// it, and what a network share's server finds behind it is refused. It gets
-/// the permissions the check accepts only after every entry it lists has
-/// them. A repair that stops anywhere leaves it failing the check, and the
-/// next open repeats it.
+/// earlier. Its entries are listed through its handle and opened beneath that
+/// handle, never by path, so a folder that is turned into a link meanwhile
+/// leads nowhere. It gets the permissions the check accepts only after every
+/// entry it lists has them. A repair that stops anywhere leaves it failing
+/// the check, and the next open repeats it.
 fn make_private(
     folder: &File,
     open: Reopen,
@@ -731,21 +736,20 @@ fn make_private(
     // The account may list the folder now, whatever its permissions were.
     let listing = open(LIST).map_err(named)?;
     same_entry(&listing, folder).map_err(named)?;
-    let volume = super::file_identity(&listing).map_err(named)?.0;
-    let listed = listed_entries(&listing, limits.entries).map_err(named)?;
-    limits.entries -= listed.len();
-    'entries: for listed in listed {
-        let entry = path.join(&listed.name);
+    let names = entry_names(&listing, limits.entries).map_err(named)?;
+    limits.entries -= names.len();
+    'entries: for name in names {
+        let entry = path.join(&name);
         let named = |error| super::context(error, "Make private", &entry);
-        let beneath = |access| open_listed(&listing, &listed, volume, access);
+        let beneath = |access| open_beneath(&listing, &name, access);
         let (file, is_directory) = loop {
             match claim(&beneath, user) {
                 Ok(claimed) => break claimed,
                 // Gone for good since the listing. Nobody else can put it back.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue 'entries,
-                // On its way out, as an owner probe on a share is while
-                // something on the server looks at it. Wait, never skip:
-                // it is gone the next time, or it stops the repair.
+                // On its way out, while whatever looked at it last still
+                // has it open. Wait, never skip: it is gone the next time,
+                // or it stops the repair.
                 Err(error) if error.kind() == io::ErrorKind::ResourceBusy && limits.waits > 0 => {
                     limits.waits -= 1;
                     std::thread::sleep(REPAIR_WAIT);
@@ -792,6 +796,9 @@ fn make_private(
 /// `pinned` is the handle the folder failed the check through. The repair
 /// reopens the path for the permission change and requires the same folder.
 ///
+/// Only a folder on a local drive is repaired. One on a network share is
+/// refused as it is, with what to do about it: see `on_a_local_drive`.
+///
 /// What this cannot do is undo the time the folder was open to others. What
 /// they read or changed then stays read or changed. Two things from that time
 /// outlast the repair, and only a new folder would shed them. A handle another
@@ -804,6 +811,9 @@ fn make_private(
 pub(super) fn repair_private_directory(pinned: &File, path: &Path) -> io::Result<()> {
     let named = |error| super::context(error, "Make private", path);
     require_private_acls(pinned)?;
+    if !on_a_local_drive(pinned) {
+        return Err(super::context(not_repaired_on_a_share(), "Open", path));
+    }
     let user = volume_user(pinned, path)?;
     let open = |access| open_security(path, access);
     let (root, directory) = claim(&open, &user).map_err(named)?;
@@ -974,6 +984,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let directory = open_directory(temp.path()).unwrap();
         assert!(!epix_fs::is_remote(&directory));
+        assert!(on_a_local_drive(&directory));
         let user = volume_user(&directory, temp.path()).unwrap();
         assert!(!user.remote);
         assert_eq!(user.sid, current_user_sid().unwrap());
@@ -995,6 +1006,7 @@ mod tests {
         let result = std::panic::catch_unwind(|| {
             let parent = open_directory(&root).unwrap();
             assert!(epix_fs::is_remote(&parent));
+            assert!(!on_a_local_drive(&parent));
             let private_path = root.join("private");
             let private = create_private_directory(&private_path, &parent).unwrap();
             let user = volume_user(&private, &private_path).unwrap();
@@ -1009,8 +1021,8 @@ mod tests {
                 "owner probes are deleted on close"
             );
 
-            // A folder that lost its permissions is repaired on a share too,
-            // for the account the server maps this connection to.
+            // A folder that lost its permissions is not repaired on a share.
+            // It is refused as it is, and nothing in it is changed.
             let nested = private_path.join("nested");
             std::fs::create_dir(&nested).unwrap();
             std::fs::write(nested.join("receipts.json"), b"fixture").unwrap();
@@ -1026,34 +1038,20 @@ mod tests {
             set(&private_path, "D:(A;OICI;FA;;;WD)");
             let error = verify_private_directory(&private, &private_path).unwrap_err();
             assert!(is_not_private(&error), "{error}");
-            repair_private_directory(&private, &private_path).unwrap();
-            verify_private_directory(&private, &private_path).unwrap();
-            verify_private_acl(&open_directory(&nested).unwrap(), &user.sid, true).unwrap();
-            for file in &files {
-                verify_private_acl(&File::open(file).unwrap(), &user.sid, false).unwrap();
-                assert_eq!(std::fs::read(file).unwrap(), b"fixture");
-            }
-
-            // A server looks an entry up by the path its folder was opened
-            // with. Another folder stands at that path now. Its entry is not
-            // the one the listing named, and is refused.
-            let listing = open_security(&nested, LIST).unwrap();
-            let volume = super::super::file_identity(&listing).unwrap().0;
-            let listed = listed_entries(&listing, 64).unwrap();
-            assert_eq!(listed.len(), 1);
-            let named = {
-                let file = open_listed(&listing, &listed[0], volume, 0).unwrap();
-                super::super::file_identity(&file).unwrap()
+            let read = || {
+                [&private_path, &nested, &files[0], &files[1]].map(|path| stored_dacl(path))
             };
-            std::fs::rename(&nested, private_path.join("aside")).unwrap();
-            std::fs::create_dir(&nested).unwrap();
-            std::fs::write(nested.join("receipts.json"), b"other").unwrap();
-            match open_listed(&listing, &listed[0], volume, 0) {
-                Ok(file) => assert_eq!(super::super::file_identity(&file).unwrap(), named),
-                Err(error) => {
-                    assert!(error.to_string().contains("replaced during repair"), "{error}")
-                }
-            }
+            let loose = read();
+            let error = repair_private_directory(&private, &private_path).unwrap_err();
+            assert!(error.to_string().contains("on a network share"), "{error}");
+            assert_eq!(read(), loose);
+            let error = verify_private_directory(&private, &private_path).unwrap_err();
+            assert!(is_not_private(&error), "{error}");
+            assert_eq!(
+                std::fs::read_dir(&private_path).unwrap().count(),
+                2,
+                "the refusal leaves the two entries, and no owner probe"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
         result.unwrap();
@@ -1349,8 +1347,9 @@ mod tests {
         drop(held);
 
         // One that is gone while the repair still waits does not stop it.
-        // An owner probe on a share ends like this. The repair gets patience
-        // to spare here: a busy machine may start the other thread late.
+        // What a scanner looked at just before it was deleted ends like this.
+        // The repair gets patience to spare here: a busy machine may start
+        // the other thread late.
         let held = mark();
         let released = std::thread::spawn(move || {
             std::thread::sleep(REPAIR_WAIT * 3);
@@ -1366,30 +1365,6 @@ mod tests {
         make_private(&root, &open, &moved.folder, &user, &mut patient, REPAIR_DEPTH).unwrap();
         released.join().unwrap();
         moved.assert_private();
-    }
-
-    #[test]
-    fn an_entry_that_took_a_listed_name_is_refused() {
-        let moved = Moved::new();
-        let _ = moved.owned_by(&moved.sid);
-        let listing = open_security(&moved.folder, LIST).unwrap();
-        let volume = super::super::file_identity(&listing).unwrap().0;
-        let listed = listed_entries(&listing, 64).unwrap();
-        let find = |name: &str| listed.iter().find(|entry| entry.name == name).unwrap();
-        let mirror = find("mirror.json");
-        // The listing names the entry by the ID an open handle reports.
-        for entry in &listed {
-            drop(open_listed(&listing, entry, volume, 0).unwrap());
-        }
-
-        // Another file takes the name after the listing.
-        std::fs::rename(moved.folder.join("mirror.json"), moved.folder.join("aside.json")).unwrap();
-        std::fs::write(moved.folder.join("mirror.json"), b"other").unwrap();
-        let error = open_listed(&listing, mirror, volume, 0).unwrap_err();
-        assert!(error.to_string().contains("replaced during repair"), "{error}");
-        // On another volume, the same number is another file.
-        let error = open_listed(&listing, find("profile.json"), volume ^ 1, 0).unwrap_err();
-        assert!(error.to_string().contains("replaced during repair"), "{error}");
     }
 
     /// Turn the empty folder `folder` is open on into a junction to `target`.

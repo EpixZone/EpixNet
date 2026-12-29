@@ -644,10 +644,10 @@ struct Directory {
 /// that is not private is how the data folder looks after it was moved or
 /// copied by hand. It is made private again where that is safe: on Unix where
 /// this account owns it and nobody else could write to it, on Windows where
-/// neither it nor anything in it belongs to another account or is a link. On
-/// a local Windows drive, what Administrators or SYSTEM own is repaired too,
-/// where this account may change it. Any other folder that is not private is
-/// refused.
+/// it is on a local drive and neither it nor anything in it belongs to
+/// another account or is a link. What Administrators or SYSTEM own there is
+/// repaired too, where this account may change it. Any other folder that is
+/// not private is refused, one on a Windows network share among them.
 #[derive(Debug)]
 pub(crate) struct ProtectedDirectory(Directory);
 
