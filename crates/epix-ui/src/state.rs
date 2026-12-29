@@ -40,6 +40,7 @@ mod sidebar_details;
 mod sidebar_peers;
 mod merger_index;
 pub(crate) mod merger_setting;
+pub(crate) mod xid_secret;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;
 pub(crate) mod shared_asset;

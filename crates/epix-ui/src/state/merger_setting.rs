@@ -1,6 +1,6 @@
 //! Consent for one local setting on an owned merged Xite. The selected
 //! signing address is part of both the grant and the stored setting name.
-use super::{html_escape, AppState};
+use super::{html_escape, AppState, ManagedXite};
 use crate::command::{validate_grantable_permission, WsCommand, WsSession};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -21,24 +21,49 @@ pub(crate) struct Approval {
     address: String,
     key: String,
     user_id: String,
-    permission: String,
-    xid: String,
-    signer: String,
+    permission: Option<String>,
+    pub(super) xid: String,
+    pub(super) signer: String,
     caller_generation: u64,
     caller_epoch: u64,
     target_generation: u64,
 }
 
+fn merged_permission(manager: &ManagedXite, target: &ManagedXite) -> Result<String, String> {
+    let kind = target
+        .content
+        .as_ref()
+        .and_then(|c| c["merged_type"].as_str())
+        .ok_or(UNAVAILABLE)?;
+    let permission = format!("Merger:{kind}");
+    if !target.settings.own
+        || validate_grantable_permission(&permission).is_err()
+        || !manager.settings.permissions.contains(&permission)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(permission)
+}
+
+fn holds_owner_key(user: &epix_user::User, address: &str) -> bool {
+    user.xites
+        .get(address)
+        .and_then(|xite| xite.privatekey.as_ref())
+        .is_some_and(|key| !key.is_empty())
+}
+
 impl Approval {
-    async fn snapshot(
+    // A direct scope is only for the caller's own secret commands. It never
+    // enters the session's mergerSetting approval slot.
+    pub(super) async fn snapshot(
         state: &AppState,
         id: u64,
         caller: &str,
         address: &str,
         key: &str,
     ) -> Result<Self, String> {
-        if address == caller
-            || !epix_crypt::is_xite_address(address)
+        let merged = address != caller;
+        if !epix_crypt::is_xite_address(address)
             || !epix_crypt::is_xite_address(caller)
             || state.ui_restrict().await
             || !state.ui_is_loopback().await
@@ -50,7 +75,7 @@ impl Approval {
         }
         let (user_id, xid, signer) = {
             let user = state.user.read().await;
-            if user.xite_privatekey(address).is_none() {
+            if merged && !holds_owner_key(&user, address) {
                 return Err(UNAVAILABLE.into());
             }
             let id = user.identity_for(caller).ok_or("Select a linked xID")?;
@@ -66,7 +91,7 @@ impl Approval {
             )
         };
         // The live registry must agree with both signed roots on disk.
-        for name in [caller, address] {
+        for name in std::iter::once(caller).chain(merged.then_some(address)) {
             state
                 .edx_read_verified_signed(name, "content.json", MAX_ROOT)
                 .await
@@ -92,19 +117,12 @@ impl Approval {
                 return Err(UNAVAILABLE.into());
             }
         }
-        let kind = target
-            .content
-            .as_ref()
-            .and_then(|c| c["merged_type"].as_str())
-            .ok_or(UNAVAILABLE)?;
-        let permission = format!("Merger:{kind}");
-        if !target.settings.own
-            || validate_grantable_permission(&permission).is_err()
-            || !manager.settings.permissions.contains(&permission)
-            || manager.settings.permissions.iter().any(|p| p == "ADMIN")
-        {
+        if manager.settings.permissions.iter().any(|p| p == "ADMIN") {
             return Err(UNAVAILABLE.into());
         }
+        let permission = merged
+            .then(|| merged_permission(manager, target))
+            .transpose()?;
         Ok(Self {
             caller: caller.to_string(),
             address: address.to_string(),
@@ -133,16 +151,23 @@ impl Approval {
         )
     }
 
-    fn check_user(&self, user: &epix_user::User) -> Result<(), String> {
+    pub(super) fn check_user<'a>(
+        &self,
+        user: &'a epix_user::User,
+    ) -> Result<&'a epix_user::Identity, String> {
         let selected = user.identity_for(&self.caller).ok_or(DENIED)?;
         if user.master_address != self.user_id
-            || user.xite_privatekey(&self.address).is_none()
+            || (self.permission.is_some() && !holds_owner_key(user, &self.address))
             || selected.auth_address != self.signer
             || selected.xid() != self.xid
         {
             return Err(DENIED.into());
         }
-        Ok(())
+        Ok(selected)
+    }
+
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        state.db_source_epoch(&self.caller) == self.caller_epoch
     }
 
     async fn setting(&self, state: &AppState, value: Option<&Value>) -> Result<Value, String> {
@@ -176,18 +201,13 @@ fn fields(params: &Value, names: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn setting_key(params: &Value) -> Result<&str, String> {
-    let key = params["key"].as_str().ok_or(INVALID)?;
-    if key.len() > 64
-        || !key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        || !key
+pub(super) fn valid_key(key: &str) -> bool {
+    key.len() <= 64
+        && key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        || matches!(key, "constructor" | "prototype")
-    {
-        return Err(INVALID.into());
-    }
-    Ok(key)
+        && !matches!(key, "constructor" | "prototype")
 }
 
 #[async_trait]
@@ -207,6 +227,9 @@ impl WsCommand for MergerSetting {
         let state = &session.state;
         let caller = session.address()?;
         let address = request["address"].as_str().ok_or(INVALID)?;
+        if address == caller {
+            return Err(UNAVAILABLE.into());
+        }
         let action = request["action"].as_str().ok_or(INVALID)?;
         let params = &request["params"];
         let required: &[&str] = match action {
@@ -219,7 +242,10 @@ impl WsCommand for MergerSetting {
         // Serialize only this connection while asking. Do not hold the node's
         // identity or permission lock while the user considers the prompt.
         let mut slot = session.merger_setting.lock().await;
-        let key = setting_key(params)?;
+        let key = params["key"]
+            .as_str()
+            .filter(|key| valid_key(key))
+            .ok_or(INVALID)?;
         let approval = Approval::snapshot(state, session.id, caller, address, key).await?;
         let granted = slot.as_ref() == Some(&approval);
         if action == "status" || (action == "request" && granted) {
@@ -250,7 +276,7 @@ impl WsCommand for MergerSetting {
         // Serialize with permission changes only for the local access. A
         // revoke and re-grant cannot resurrect an earlier session approval.
         let _metadata = state.metadata_persistence_lock.lock().await;
-        if state.db_source_epoch(caller) != approval.caller_epoch {
+        if !approval.current(state) {
             return Err(DENIED.into());
         }
         approval.setting(state, params.get("value")).await

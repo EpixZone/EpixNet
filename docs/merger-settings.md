@@ -54,3 +54,48 @@ The manager can read the approved value, so keep passphrases and raw keys
 out of it. Access uses the locally linked identity and can work offline.
 Applications that need current on-chain authorization for sharing or
 publishing should verify the exact active signer separately.
+
+## Protect a small secret with the selected xID
+
+Any signed Xite can use `xidSeal` and `xidOpen` for its own address through
+its bound local wrapper. For another address, a manager first needs a
+current `mergerSetting` approval for that owned target, setting name and
+signer on the same connection. Both commands take exactly one object.
+
+```javascript
+const scope = {
+  address: siteInfo.address,
+  key: "backup",
+  signer: siteInfo.auth_address
+};
+
+frame.cmd("xidSeal", { ...scope, value: secret }, result => {
+  if (typeof result === "string") saveEncryptedValue(result);
+});
+
+// Later, following a user action
+frame.cmd("xidOpen", { ...scope, value: encryptedValue }, result => {
+  if (typeof result === "string") useSecret(result);
+});
+```
+
+Use the canonical target address, the setting name without a signer suffix,
+and the linked signing address selected on the calling Xite. The setting
+name follows the same rules as `mergerSetting`. The node accepts a nonempty
+UTF-8 string of up to 1,024 bytes for `xidSeal` and returns a Base64 string.
+Both commands leave storage to the caller. Save only the encrypted result.
+
+Each `xidOpen` requires a separate confirmation. The wrapper names the
+caller, target, setting, xID and signing address. Approval releases the
+plaintext to the requesting Xite once. A Xite can keep any value it
+receives, so approve only callers you trust. A dismissal, changed scope or
+invalid ciphertext returns an error. Keep the encrypted backup on failure.
+
+The node uses the selected linked identity's private key locally to derive
+a wrapping key with BLAKE3. The version 1 envelope uses XChaCha20-Poly1305
+with a fresh 24-byte nonce and authenticates the target address, setting
+name and signing address. The identity key stays on the node. Restoring
+access requires the original signing key and encrypted value. Another
+signer linked to the same xID cannot open it. This protects local settings
+and relies on the linked signing key remaining secret. For sending messages
+to other identities, use [hybrid credentials](hybrid-app-api.md).

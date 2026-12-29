@@ -343,3 +343,231 @@ async fn a_selection_change_during_confirmation_invalidates_the_prompt() {
         json!({"granted":false})
     );
 }
+
+enum Reply {
+    Allow,
+    Decline,
+    Deselect,
+    RevokeAndRegrant,
+}
+
+impl Fixture {
+    fn secret(&self, address: &str, value: &str) -> Value {
+        json!({"address": address, "signer": self.signer, "key": "backup", "value": value})
+    }
+
+    async fn seal(&self, page: &WsSession, address: &str, value: &str) -> Value {
+        let mut params = self.secret(address, value);
+        let sealed = self
+            .registry
+            .dispatch(page, "xidSeal", &params, 1)
+            .await
+            .unwrap();
+        assert_ne!(sealed, value);
+        assert!(sealed.is_string());
+        params["value"] = sealed;
+        params
+    }
+
+    // A previous unlock or a merger setting grant never replaces this prompt.
+    async fn open(&self, page: &WsSession, params: &Value, reply: Reply) -> Result<Value, String> {
+        let state = &page.state;
+        let caller = page.address().unwrap();
+        let mut events = state.subscribe_events();
+        let open = self.registry.dispatch(page, "xidOpen", params, 1);
+        let answer = async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let payload: Value = serde_json::from_str(&event.payload).unwrap();
+                if payload["cmd"] != "confirm" {
+                    continue;
+                }
+                assert_eq!(event.only, Some(page.id));
+                let text = payload["params"][0].as_str().unwrap();
+                assert!(text.contains(caller));
+                assert!(text.contains(&state.identity_for(caller).await.unwrap().xid()));
+                for name in ["address", "signer", "key"] {
+                    assert!(text.contains(params[name].as_str().unwrap()));
+                }
+                assert!(!text.contains(params["value"].as_str().unwrap()));
+                let allow = match reply {
+                    Reply::Allow => true,
+                    Reply::Decline => false,
+                    Reply::Deselect => {
+                        state.identity_select(caller, Some("")).await.unwrap();
+                        true
+                    }
+                    Reply::RevokeAndRegrant => {
+                        state.remove_permission(caller, PERMISSION).await;
+                        state.add_permission(caller, PERMISSION).await;
+                        true
+                    }
+                };
+                assert!(state.resolve_callback(payload["id"].as_i64().unwrap(), json!(allow)));
+                return;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(open, answer).0
+        })
+        .await
+        .expect("each unlock must prompt the calling wrapper")
+    }
+
+    async fn reject(&self, page: &WsSession, cmd: &str, params: &Value, id: i64) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.registry.dispatch(page, cmd, params, id),
+        )
+        .await
+        .expect("invalid requests must fail without asking to unlock")
+        .expect_err("request unexpectedly allowed");
+    }
+}
+
+#[tokio::test]
+async fn direct_and_approved_merged_pages_can_open_each_others_sealed_values() {
+    let f = Fixture::new().await;
+    let state = &f.page.state;
+    state
+        .identity_select(&f.target, Some(&f.signer))
+        .await
+        .unwrap();
+    let direct = WsSession::new_wrapper(state.clone(), Some(f.target.clone()));
+    state.register_bound_conn(&f.target, direct.id);
+    let value = "é".repeat(512);
+    let sealed = f.seal(&direct, &f.target, &value).await;
+    let plaintext = f.secret(&f.target, "short");
+    for (cmd, params) in [("xidSeal", &plaintext), ("xidOpen", &sealed)] {
+        f.reject(&f.page, cmd, params, 1).await;
+    }
+
+    f.ask(true, false).await.unwrap();
+    assert_eq!(f.open(&f.page, &sealed, Reply::Allow).await.unwrap(), value);
+    let merged = f.seal(&f.page, &f.target, "short").await;
+    assert!(f.open(&direct, &merged, Reply::Decline).await.is_err());
+    assert_eq!(
+        f.open(&direct, &merged, Reply::Allow).await.unwrap(),
+        "short"
+    );
+    assert!(f.open(&direct, &merged, Reply::Deselect).await.is_err());
+
+    let other_page = WsSession::new_wrapper(state.clone(), Some(f.caller.clone()));
+    state.register_bound_conn(&f.caller, other_page.id);
+    let (other_target, _) = install(state, f.dir.path(), true).await;
+    for (cmd, params) in [("xidSeal", plaintext), ("xidOpen", sealed)] {
+        f.reject(&other_page, cmd, &params, 1).await;
+        let mut changed = params.clone();
+        changed["key"] = json!("other");
+        f.reject(&f.page, cmd, &changed, 1).await;
+        changed = params;
+        changed["address"] = json!(other_target);
+        f.reject(&f.page, cmd, &changed, 1).await;
+    }
+    assert!(f
+        .open(&f.page, &merged, Reply::RevokeAndRegrant)
+        .await
+        .is_err());
+    f.reject(&f.page, "xidOpen", &merged, 1).await;
+}
+
+#[tokio::test]
+async fn sealed_values_authenticate_the_xite_key_signer_and_contents() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let f = Fixture::new().await;
+    let sealed = f.seal(&f.page, &f.caller, "private").await;
+    assert_eq!(
+        f.open(&f.page, &sealed, Reply::Allow).await.unwrap(),
+        "private"
+    );
+    let mut bytes = STANDARD.decode(sealed["value"].as_str().unwrap()).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    f.ask(true, false).await.unwrap();
+    for (field, replacement) in [
+        ("key", json!("other")),
+        ("address", json!(f.target)),
+        ("value", json!(STANDARD.encode(bytes))),
+    ] {
+        let mut changed = sealed.clone();
+        changed[field] = replacement;
+        assert!(f.open(&f.page, &changed, Reply::Allow).await.is_err());
+    }
+    let state = &f.page.state;
+    let other = state.test_support_link_identity("secondalbum").await;
+    state
+        .identity_select(&f.caller, Some(&other))
+        .await
+        .unwrap();
+    f.reject(&f.page, "xidOpen", &sealed, 1).await;
+    let mut switched = sealed;
+    switched["signer"] = json!(other);
+    assert!(f.open(&f.page, &switched, Reply::Allow).await.is_err());
+}
+
+#[tokio::test]
+async fn sealing_and_opening_require_exact_parameters_and_a_selected_linked_signer() {
+    let f = Fixture::new().await;
+    let other = f.page.state.test_support_link_identity("unselected").await;
+    let sealed = f.seal(&f.page, &f.caller, "private").await;
+    let plaintext = f.secret(&f.caller, "private");
+    for (cmd, params, bad_value) in [
+        ("xidSeal", &plaintext, "é".repeat(512) + "a"),
+        ("xidOpen", &sealed, "invalid base64!".to_string()),
+    ] {
+        f.reject(&f.page, cmd, &json!([params]), 1).await;
+        let mut missing = params.clone();
+        missing.as_object_mut().unwrap().remove("signer");
+        f.reject(&f.page, cmd, &missing, 1).await;
+        for (name, value) in [
+            ("extra", json!(true)),
+            ("address", json!("album.epix")),
+            ("signer", json!(other)),
+            ("key", json!("<script>")),
+            ("value", json!(null)),
+            ("value", json!("")),
+            ("value", json!(bad_value)),
+        ] {
+            let mut invalid = params.clone();
+            invalid[name] = value;
+            f.reject(&f.page, cmd, &invalid, 1).await;
+        }
+    }
+    f.page
+        .state
+        .identity_select(&f.caller, Some(""))
+        .await
+        .unwrap();
+    f.reject(&f.page, "xidSeal", &plaintext, 1).await;
+    f.reject(&f.page, "xidOpen", &sealed, 1).await;
+}
+
+#[tokio::test]
+async fn only_an_ordinary_bound_local_page_may_seal_or_open() {
+    let f = Fixture::new().await;
+    let state = &f.page.state;
+    let sealed = f.seal(&f.page, &f.caller, "private").await;
+    for (cmd, params) in [
+        ("xidSeal", f.secret(&f.caller, "private")),
+        ("xidOpen", sealed),
+    ] {
+        for session in [
+            WsSession::new(state.clone(), Some(f.caller.clone())),
+            WsSession::new_wrapper(state.clone(), Some(f.caller.clone())),
+            WsSession::new_trusted(state.clone(), Some(f.caller.clone())),
+        ] {
+            f.reject(&session, cmd, &params, 1).await;
+        }
+        f.reject(&f.page, cmd, &params, WRAPPER_ID_BASE).await;
+        let rebound = json!({"address":f.caller, "cmd":cmd, "params":params});
+        f.reject(&f.page, "as", &rebound, WRAPPER_ID_BASE).await;
+        state.add_permission(&f.caller, "ADMIN").await;
+        f.reject(&f.page, cmd, &params, 1).await;
+        state.remove_permission(&f.caller, "ADMIN").await;
+        state.set_ui_loopback(false).await;
+        f.reject(&f.page, cmd, &params, 1).await;
+        state.set_ui_loopback(true).await;
+        state.config_set("ui_restrict", json!(true)).await;
+        f.reject(&f.page, cmd, &params, 1).await;
+        state.config_set("ui_restrict", json!(false)).await;
+    }
+}

@@ -14,7 +14,7 @@ use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
 use crate::state::shared_asset;
 use crate::state::local_profile::LocalProfileCommand;
-use crate::state::merger_setting;
+use crate::state::{merger_setting, xid_secret};
 use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -598,6 +598,11 @@ impl CommandRegistry {
         {
             return Err("Avatar cache requires local wrapper authority".into());
         }
+        if xid_secret::COMMANDS.contains(&cmd)
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(xid_secret::UNAVAILABLE.into());
+        }
         if cmd == merger_setting::COMMAND
             && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
         {
@@ -844,6 +849,9 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
+            if xid_secret::COMMANDS.contains(&inner_cmd.as_str()) {
+                return Err(xid_secret::UNAVAILABLE.into());
+            }
             if inner_cmd == merger_setting::COMMAND {
                 return Err(merger_setting::UNAVAILABLE.into());
             }
@@ -947,6 +955,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(AvatarCommand::Get),
         Arc::new(AvatarCommand::Put),
         Arc::new(merger_setting::MergerSetting),
+        Arc::new(xid_secret::XidSecret::Seal),
+        Arc::new(xid_secret::XidSecret::Open),
         Arc::new(LocalProfileCommand::Info),
         Arc::new(LocalProfileCommand::Create),
         Arc::new(LocalProfileCommand::PublicPost),
