@@ -166,6 +166,18 @@ impl Approval {
         Ok(selected)
     }
 
+    // A direct Xite can download optional data between box operations. That
+    // advances its database epoch without changing the bound page or signer.
+    // A merger must still match its exact permission epoch, even after regrant.
+    pub(super) fn same_box_scope(&self, other: &Self) -> bool {
+        if self.permission.is_some() || self.caller_epoch == other.caller_epoch {
+            return self == other;
+        }
+        let mut direct = self.clone();
+        direct.caller_epoch = other.caller_epoch;
+        &direct == other
+    }
+
     pub(super) fn current(&self, state: &AppState) -> bool {
         state.db_source_epoch(&self.caller) == self.caller_epoch
     }
@@ -266,6 +278,8 @@ impl WsCommand for MergerSetting {
             if Approval::snapshot(state, session.id, caller, address, key).await? != approval {
                 return Err(DENIED.into());
             }
+            // Replacing a manager setting cannot revive an earlier box unlock.
+            super::xid_box::clear(session)?;
             *slot = Some(approval);
             return Ok(json!({"granted":true}));
         }

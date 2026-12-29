@@ -29,7 +29,7 @@
 //! serves every channel.
 
 use crate::channel::prekeys::{self, OwnSlot, HOLD_OTHER_COMPUTER, HOLD_RETIRED};
-use crate::channel::siblings;
+use crate::channel::{recipient, siblings};
 use crate::channel::{
     channels_enabled, deliver_identity_event, device_bundle_file, ensure_identity_bundle,
     ensure_identity_row, identity_ctx_for, norm_xid, now_ms, own_committed_bundle,
@@ -487,7 +487,10 @@ async fn needs_publish(
         STATE_FAILED => false,
         STATE_PENDING if row.setup.next_ms > now => false,
         STATE_PUBLISHED => match own_slot(state, ms, identity, row.identity_id).await {
-            OwnSlot::Newest => sibling_nudge(state, ms, identity, row.identity_id, now).await,
+            OwnSlot::Newest => {
+                !recipient::current(state, ms, identity, row).await
+                    || sibling_nudge(state, ms, identity, row.identity_id, now).await
+            }
             OwnSlot::Missing | OwnSlot::Older | OwnSlot::Outranked(_) => true,
             OwnSlot::OtherComputer(_) => {
                 hold_for_other_computer(state, ms, identity, row.identity_id).await;
@@ -598,7 +601,6 @@ async fn publish_identity_bundle(
     }
     let bundle = ensure_identity_bundle(ms, &ctx, &identity.auth_privatekey, at_least, now_ms())
         .map_err(SetupError::Definite)?;
-    drop(ctx.secret);
     let auth = ctx.auth.as_str();
     let xid = ctx.xid;
 
@@ -633,6 +635,13 @@ async fn publish_identity_bundle(
         .write_identity_file_signed(&ms.directory, identity, &filename, &bytes, expected)
         .await
         .map_err(classify)?;
+    if !channels_enabled(state).await {
+        return Err(SetupError::Disabled);
+    }
+    recipient::publish(state, ms, identity, &ctx.secret.seed, &bundle)
+        .await
+        .map_err(classify)?;
+    drop(ctx.secret);
     let content_path = format!("{dir}/content.json");
     ms.identity_db
         .set_identity_bundle(identity_id, Some(&bundle.to_string()))

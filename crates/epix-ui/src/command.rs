@@ -14,7 +14,7 @@ use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
 use crate::state::shared_asset;
 use crate::state::local_profile::LocalProfileCommand;
-use crate::state::{merger_setting, xid_secret};
+use crate::state::{merger_setting, xid_box, xid_secret};
 use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -326,6 +326,8 @@ pub struct WsSession {
     pub(crate) local_profile_scope: std::sync::OnceLock<String>,
     /// One signer-scoped setting on one owned merged Xite for this connection.
     pub(crate) merger_setting: tokio::sync::Mutex<Option<merger_setting::Approval>>,
+    /// A single revocable decryption scope, independent of the setting grant.
+    pub(crate) xid_box: std::sync::Mutex<xid_box::BoxSession>,
     /// The session was rebound through `as` by a caller whose own bound
     /// xite holds ADMIN. It passes the admin gate the way the caller would
     /// have, and nothing more: it is a page-level session with the page's
@@ -369,6 +371,7 @@ impl WsSession {
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
             merger_setting: Default::default(),
+            xid_box: Default::default(),
             admin: false,
         }
     }
@@ -598,7 +601,7 @@ impl CommandRegistry {
         {
             return Err("Avatar cache requires local wrapper authority".into());
         }
-        if xid_secret::COMMANDS.contains(&cmd)
+        if (xid_secret::COMMANDS.contains(&cmd) || xid_box::COMMANDS.contains(&cmd))
             && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
         {
             return Err(xid_secret::UNAVAILABLE.into());
@@ -849,7 +852,9 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
-            if xid_secret::COMMANDS.contains(&inner_cmd.as_str()) {
+            if xid_secret::COMMANDS.contains(&inner_cmd.as_str())
+                || xid_box::COMMANDS.contains(&inner_cmd.as_str())
+            {
                 return Err(xid_secret::UNAVAILABLE.into());
             }
             if inner_cmd == merger_setting::COMMAND {
@@ -957,6 +962,10 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(merger_setting::MergerSetting),
         Arc::new(xid_secret::XidSecret::Seal),
         Arc::new(xid_secret::XidSecret::Open),
+        Arc::new(xid_box::XidBox::Unlock),
+        Arc::new(xid_box::XidBox::Lock),
+        Arc::new(xid_box::XidBox::Open),
+        Arc::new(xid_box::XidBox::Seal),
         Arc::new(LocalProfileCommand::Info),
         Arc::new(LocalProfileCommand::Create),
         Arc::new(LocalProfileCommand::PublicPost),

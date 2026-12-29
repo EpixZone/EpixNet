@@ -11,6 +11,7 @@ use std::{path::Path, time::Duration};
 
 const COMMAND: &str = "mergerSetting";
 const PERMISSION: &str = "Merger:Albums";
+const INDEX: &[u8] = b"[]";
 
 async fn install(state: &AppState, dir: &Path, merged: bool) -> (String, XiteStorage) {
     let key = epix_crypt::new_seed();
@@ -19,6 +20,11 @@ async fn install(state: &AppState, dir: &Path, merged: bool) -> (String, XiteSto
     let mut root = json!({"address":address, "modified":1, "files":{}});
     if merged {
         root["merged_type"] = json!("Albums");
+    } else {
+        root["files_optional"] = json!({"index.json": {
+            "size": INDEX.len(), "sha512": XiteStorage::hash_bytes(INDEX),
+            "b3": epix_blob::ObjId::of(INDEX).to_string()
+        }});
     }
     epix_content::sign(&mut root, &key).unwrap();
     storage
@@ -91,9 +97,13 @@ impl Fixture {
     }
 
     async fn ask(&self, allow: bool, revoke: bool) -> Result<Value, String> {
+        self.ask_for("backup", allow, revoke).await
+    }
+
+    async fn ask_for(&self, key: &str, allow: bool, revoke: bool) -> Result<Value, String> {
         let state = &self.page.state;
         let mut events = state.subscribe_events();
-        let prompt = self.call("request", json!({"key":"backup"}));
+        let prompt = self.call("request", json!({"key":key}));
         let answer = async {
             loop {
                 let event = events.recv().await.unwrap();
@@ -104,7 +114,7 @@ impl Fixture {
                 assert_eq!(event.only, Some(self.page.id));
                 let text = payload["params"][0].as_str().unwrap();
                 assert!(text.contains(&self.caller) && text.contains(&self.target));
-                assert!(text.contains("backup") && text.contains("local setting"));
+                assert!(text.contains(key) && text.contains("local setting"));
                 let identity = state.identity_for(&self.caller).await.unwrap();
                 assert!(text.contains(&identity.xid()));
                 if revoke {
@@ -349,6 +359,7 @@ enum Reply {
     Decline,
     Deselect,
     RevokeAndRegrant,
+    LockBoxes,
 }
 
 impl Fixture {
@@ -371,10 +382,20 @@ impl Fixture {
 
     // A previous unlock or a merger setting grant never replaces this prompt.
     async fn open(&self, page: &WsSession, params: &Value, reply: Reply) -> Result<Value, String> {
+        self.confirm(page, "xidOpen", params, reply).await
+    }
+
+    async fn confirm(
+        &self,
+        page: &WsSession,
+        cmd: &str,
+        params: &Value,
+        reply: Reply,
+    ) -> Result<Value, String> {
         let state = &page.state;
         let caller = page.address().unwrap();
         let mut events = state.subscribe_events();
-        let open = self.registry.dispatch(page, "xidOpen", params, 1);
+        let open = self.registry.dispatch(page, cmd, params, 1);
         let answer = async {
             loop {
                 let event = events.recv().await.unwrap();
@@ -386,15 +407,27 @@ impl Fixture {
                 let text = payload["params"][0].as_str().unwrap();
                 assert!(text.contains(caller));
                 assert!(text.contains(&state.identity_for(caller).await.unwrap().xid()));
-                for name in ["address", "signer", "key"] {
+                for name in ["address", "signer"] {
                     assert!(text.contains(params[name].as_str().unwrap()));
                 }
-                assert!(!text.contains(params["value"].as_str().unwrap()));
+                if cmd == "xidBoxUnlock" {
+                    assert!(text.contains("local key") && text.contains("session"));
+                } else {
+                    assert!(text.contains(params["key"].as_str().unwrap()));
+                    assert!(!text.contains(params["value"].as_str().unwrap()));
+                }
                 let allow = match reply {
                     Reply::Allow => true,
                     Reply::Decline => false,
                     Reply::Deselect => {
                         state.identity_select(caller, Some("")).await.unwrap();
+                        true
+                    }
+                    Reply::LockBoxes => {
+                        self.registry
+                            .dispatch(page, "xidBoxLock", &json!({}), 1)
+                            .await
+                            .unwrap();
                         true
                     }
                     Reply::RevokeAndRegrant => {
@@ -569,5 +602,285 @@ async fn only_an_ordinary_bound_local_page_may_seal_or_open() {
         state.config_set("ui_restrict", json!(true)).await;
         f.reject(&f.page, cmd, &params, 1).await;
         state.config_set("ui_restrict", json!(false)).await;
+    }
+}
+
+mod xid_boxes {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use epix_crypt::sealed;
+
+    const UNLOCK: &str = "xidBoxUnlock";
+    const LOCK: &str = "xidBoxLock";
+    const SEAL: &str = "xidBoxSeal";
+    const OPEN: &str = "xidBoxOpen";
+
+    fn scope(address: &str, signer: &str) -> Value {
+        json!({"address":address, "signer":signer})
+    }
+
+    fn batch(address: &str, signer: &str, packets: &[Value]) -> Value {
+        json!({"address":address, "signer":signer, "boxes":packets})
+    }
+
+    async fn seal(f: &Fixture, address: &str, signer: &str, public: &Value, msg: &[u8]) -> Value {
+        let params = json!({"address":address,"signer":signer,"encryption_key":public,
+            "context":"file-1","value":STANDARD.encode(msg)});
+        let packet = f
+            .registry
+            .dispatch(&f.page, SEAL, &params, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            STANDARD.decode(packet.as_str().unwrap()).unwrap().len(),
+            1160 + msg.len()
+        );
+        json!({"context":"file-1","box":packet})
+    }
+
+    #[tokio::test]
+    async fn box_keys_and_consent_are_bound_to_the_session_xite_and_identity() {
+        let f = Fixture::new().await;
+        let state = &f.page.state;
+        let who = scope(&f.caller, &f.signer);
+        let keys = f
+            .confirm(&f.page, UNLOCK, &who, Reply::Allow)
+            .await
+            .unwrap();
+        assert_eq!(keys.as_object().unwrap().len(), 2);
+        assert_eq!(
+            STANDARD
+                .decode(keys["scope_key"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+        let public = &keys["encryption_key"];
+        let expected = state
+            .derive_consumer_seed(sealed::XID_RECIPIENT_DOMAIN, &f.signer)
+            .await;
+        assert_eq!(public, &json!(sealed::public_key(&expected)));
+        let packet = seal(&f, &f.caller, &f.signer, public, &[0, 255]).await;
+        let request = batch(&f.caller, &f.signer, &[packet]);
+        let read = || f.registry.dispatch(&f.page, OPEN, &request, 1);
+        assert_eq!(read().await.unwrap(), json!(["AP8="]));
+        // Materializing an optional index advances the data epoch. The
+        // same signer can continue reading without another prompt.
+        state
+            .edx_materialize_file(
+                &f.caller,
+                "index.json",
+                epix_blob::ObjId::of(INDEX),
+                INDEX,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(read().await.unwrap(), json!(["AP8="]));
+        let another = WsSession::new_wrapper(state.clone(), Some(f.caller.clone()));
+        state.register_bound_conn(&f.caller, another.id);
+        f.reject(&another, OPEN, &request, 1).await;
+
+        assert_eq!(
+            f.registry
+                .dispatch(&f.page, LOCK, &json!({}), 1)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        f.reject(&f.page, OPEN, &request, 1).await;
+        for reply in [Reply::Decline, Reply::LockBoxes] {
+            assert!(f.confirm(&f.page, UNLOCK, &who, reply).await.is_err());
+            f.reject(&f.page, OPEN, &request, 1).await;
+        }
+        assert_eq!(
+            f.confirm(&f.page, UNLOCK, &who, Reply::Allow)
+                .await
+                .unwrap(),
+            keys
+        );
+        state.identity_select(&f.caller, Some("")).await.unwrap();
+        state
+            .identity_select(&f.caller, Some(&f.signer))
+            .await
+            .unwrap();
+        f.reject(&f.page, OPEN, &request, 1).await;
+        assert!(f
+            .confirm(&f.page, UNLOCK, &who, Reply::Deselect)
+            .await
+            .is_err());
+        f.reject(&f.page, UNLOCK, &who, 1).await;
+    }
+
+    #[tokio::test]
+    async fn recipient_can_open_only_their_own_matching_boxes_in_a_batch() {
+        let f = Fixture::new().await;
+        let state = &f.page.state;
+        let other = state.test_support_link_identity("recipient").await;
+        let seed = state
+            .derive_consumer_seed(sealed::XID_RECIPIENT_DOMAIN, &other)
+            .await;
+        let key = json!(sealed::public_key(&seed));
+        let msg = vec![0xff; 4096];
+        // Send before either user has unlocked. The wrapper only needs public data.
+        let packet = seal(&f, &f.caller, &other, &key, &msg).await;
+        let wrong = seal(&f, &f.caller, &f.signer, &key, b"wrong signer").await;
+        let mut changed = packet.clone();
+        changed["context"] = json!("file-2");
+        let request = batch(&f.caller, &other, &[changed, packet, wrong]);
+        let who = scope(&f.caller, &other);
+        f.reject(&f.page, UNLOCK, &who, 1).await;
+        let sender = f
+            .confirm(&f.page, UNLOCK, &scope(&f.caller, &f.signer), Reply::Allow)
+            .await
+            .unwrap();
+        f.reject(&f.page, OPEN, &request, 1).await;
+        state
+            .identity_select(&f.caller, Some(&other))
+            .await
+            .unwrap();
+        f.reject(&f.page, OPEN, &request, 1).await;
+        let reader = f
+            .confirm(&f.page, UNLOCK, &who, Reply::Allow)
+            .await
+            .unwrap();
+        assert_eq!(reader["encryption_key"], key);
+        assert_ne!(reader["scope_key"], sender["scope_key"]);
+        assert_eq!(
+            f.registry
+                .dispatch(&f.page, OPEN, &request, 1)
+                .await
+                .unwrap(),
+            json!([null, STANDARD.encode(msg), null])
+        );
+    }
+
+    #[tokio::test]
+    async fn merged_boxes_share_only_the_approved_target_scope_and_recheck_permission() {
+        let f = Fixture::new().await;
+        let state = &f.page.state;
+        let who = scope(&f.target, &f.signer);
+        f.reject(&f.page, UNLOCK, &who, 1).await;
+        f.ask(true, false).await.unwrap();
+        f.reject(&f.page, UNLOCK, &who, 1).await;
+        f.ask_for("fileKey", true, false).await.unwrap();
+        let keys = f
+            .confirm(&f.page, UNLOCK, &who, Reply::Allow)
+            .await
+            .unwrap();
+        let packet = seal(&f, &f.target, &f.signer, &keys["encryption_key"], b"x").await;
+        let request = batch(&f.target, &f.signer, std::slice::from_ref(&packet));
+        assert_eq!(
+            f.registry
+                .dispatch(&f.page, OPEN, &request, 1)
+                .await
+                .unwrap(),
+            json!(["eA=="])
+        );
+
+        state
+            .identity_select(&f.target, Some(&f.signer))
+            .await
+            .unwrap();
+        let direct = WsSession::new_wrapper(state.clone(), Some(f.target.clone()));
+        state.register_bound_conn(&f.target, direct.id);
+        f.reject(&direct, OPEN, &request, 1).await;
+        assert_eq!(
+            f.confirm(&direct, UNLOCK, &who, Reply::Allow)
+                .await
+                .unwrap(),
+            keys
+        );
+        assert_eq!(
+            f.registry
+                .dispatch(&direct, OPEN, &request, 1)
+                .await
+                .unwrap(),
+            json!(["eA=="])
+        );
+
+        f.ask(true, false).await.unwrap();
+        f.ask_for("fileKey", true, false).await.unwrap();
+        f.reject(&f.page, OPEN, &request, 1).await;
+        assert!(f
+            .confirm(&f.page, UNLOCK, &who, Reply::RevokeAndRegrant)
+            .await
+            .is_err());
+        let home = scope(&f.caller, &f.signer);
+        let local = f
+            .confirm(&f.page, UNLOCK, &home, Reply::Allow)
+            .await
+            .unwrap();
+        assert_eq!(local["encryption_key"], keys["encryption_key"]);
+        assert_ne!(local["scope_key"], keys["scope_key"]);
+        let moved = batch(&f.caller, &f.signer, &[packet]);
+        assert_eq!(
+            f.registry.dispatch(&f.page, OPEN, &moved, 1).await.unwrap(),
+            json!([null])
+        );
+    }
+
+    #[tokio::test]
+    async fn box_commands_validate_structure_lengths_and_transport() {
+        let f = Fixture::new().await;
+        let state = &f.page.state;
+        let who = scope(&f.caller, &f.signer);
+        let keys = f
+            .confirm(&f.page, UNLOCK, &who, Reply::Allow)
+            .await
+            .unwrap();
+        let packet = seal(&f, &f.caller, &f.signer, &keys["encryption_key"], &[0]).await;
+        let valid = json!({"address":f.caller, "signer":f.signer, "encryption_key":keys["encryption_key"],
+            "context":"file-1", "value":"AA=="});
+        for (field, bad) in [
+            ("extra", json!(false)),
+            ("encryption_key", json!("invalid")),
+            ("context", json!("é".repeat(513))),
+            ("value", json!("")),
+            ("value", json!(STANDARD.encode(vec![0; 4097]))),
+            ("value", json!("AA")),
+        ] {
+            let mut params = valid.clone();
+            params[field] = bad;
+            f.reject(&f.page, SEAL, &params, 1).await;
+        }
+        for values in [
+            vec![],
+            vec![packet.clone(); 33],
+            vec![json!({"box":"bad","context":""})],
+            vec![json!({"box":packet["box"],"context":"","other":true})],
+            vec![json!(["file-1", packet["box"]])],
+        ] {
+            f.reject(&f.page, OPEN, &batch(&f.caller, &f.signer, &values), 1)
+                .await;
+        }
+        let request = batch(&f.caller, &f.signer, &[packet]);
+        for (cmd, params) in [
+            (UNLOCK, who),
+            (OPEN, request),
+            (SEAL, valid),
+            (LOCK, json!({})),
+        ] {
+            for page in [
+                WsSession::new(state.clone(), Some(f.caller.clone())),
+                WsSession::new_wrapper(state.clone(), Some(f.caller.clone())),
+                WsSession::new_trusted(state.clone(), Some(f.caller.clone())),
+            ] {
+                f.reject(&page, cmd, &params, 1).await;
+            }
+            f.reject(&f.page, cmd, &json!([params]), 1).await;
+            f.reject(&f.page, cmd, &params, WRAPPER_ID_BASE).await;
+            let rebound = json!({"address":f.caller,"cmd":cmd,"params":params});
+            f.reject(&f.page, "as", &rebound, WRAPPER_ID_BASE).await;
+            state.add_permission(&f.caller, "ADMIN").await;
+            f.reject(&f.page, cmd, &params, 1).await;
+            state.remove_permission(&f.caller, "ADMIN").await;
+            state.set_ui_loopback(false).await;
+            f.reject(&f.page, cmd, &params, 1).await;
+            state.set_ui_loopback(true).await;
+            state.config_set("ui_restrict", json!(true)).await;
+            f.reject(&f.page, cmd, &params, 1).await;
+            state.config_set("ui_restrict", json!(false)).await;
+        }
     }
 }
