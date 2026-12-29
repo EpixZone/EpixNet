@@ -8,7 +8,7 @@ use epix_xite::XiteStorage;
 use serde_json::{json, Value};
 use std::io::Cursor;
 
-pub(super) const COMMANDS: &[&str] = &["publicFileGet", "publicFilePublish"];
+pub(super) const COMMANDS: &[&str] = &["publicFileGet", "publicFileGetLocal", "publicFilePublish"];
 const LIMIT: usize = 256 * 1024;
 const INVALID: &str = "Invalid public file reference";
 const UNAVAILABLE: &str = "Signed file unavailable";
@@ -41,6 +41,7 @@ pub(super) async fn read_local(
 
 pub(super) enum PublicFile {
     Get,
+    GetLocal,
     Publish,
 }
 
@@ -49,19 +50,24 @@ impl WsCommand for PublicFile {
     fn name(&self) -> &'static str {
         match self {
             Self::Get => "publicFileGet",
+            Self::GetLocal => "publicFileGetLocal",
             Self::Publish => "publicFilePublish",
         }
     }
 
     async fn handle(&self, session: &WsSession, params: &Value) -> Result<Value, String> {
         match self {
-            Self::Get => {
+            Self::Get | Self::GetLocal => {
                 let (file, digest) = Slot::parse(text(params, "url")?)?;
                 let prepare = params.get("prepare_only").map_or(Ok(false), |value| {
                     value.as_bool().ok_or("Invalid prepare_only")
                 })?;
-                file.open(session, false).await?;
-                let data = file.read(&session.state, digest, true).await?;
+                // Older nodes ignore unknown flags on publicFileGet. A separate
+                // command lets passive previews fail closed on those nodes.
+                let fetch = matches!(self, Self::Get);
+                file.authorized(session).await?;
+                file.root(&session.state, fetch).await?;
+                let data = file.read(&session.state, digest, fetch).await?;
                 file.authorized(session).await?;
                 // A browser can now load the same verified revision by URL.
                 Ok(if prepare {
@@ -196,10 +202,10 @@ impl<'a> Slot<'a> {
         Ok(root)
     }
 
-    async fn open(&self, s: &WsSession, writing: bool) -> Result<(), String> {
+    async fn open_writer(&self, s: &WsSession) -> Result<(), String> {
         self.authorized(s).await?;
         let root = self.root(&s.state, true).await?;
-        if writing && root["public_file"]["writer"].as_str() != Some(s.address()?) {
+        if root["public_file"]["writer"].as_str() != Some(s.address()?) {
             return Err("This Xite cannot publish to that directory".into());
         }
         Ok(())
@@ -305,7 +311,7 @@ impl<'a> Slot<'a> {
     async fn publish(&self, s: &WsSession, data: Vec<u8>) -> Result<Value, String> {
         self.validate(&data)?;
         let author = self.confirm(s).await?;
-        self.open(s, true).await?;
+        self.open_writer(s).await?;
         self.check_policy(&s.state).await?;
         self.authorized(s).await?;
         let path = self.path();

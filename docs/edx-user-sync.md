@@ -154,6 +154,14 @@ miss requests that user's signed directory. Replacing the file does not
 make an old URL return the new bytes. The public gateway, direct page
 sockets and `as` cannot act on a user's behalf.
 
+For a preview on refresh, use `frame.cmd("publicFileGetLocal", {url})`.
+It applies the same authorization, signed declaration, size and digest
+checks as `publicFileGet` and returns the cached bytes as base64. It never
+requests permission, installs a Xite or asks peers for a file. A missing
+revision or revoked grant fails the read. On failure, including an unknown
+command on an older node, keep the preview button available and wait for
+a click before requesting access or calling `publicFileGet`.
+
 ### xID pictures
 
 The [signed photo store](https://github.com/EpixZone/EpixLockr-Xite/tree/main/xid-lockr)

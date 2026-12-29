@@ -24,6 +24,10 @@ impl ContentSyncer for Lookups {
 }
 
 async fn store(state: &AppState, dir: &std::path::Path) -> String {
+    store_with_file(state, dir, None).await
+}
+
+async fn store_with_file(state: &AppState, dir: &std::path::Path, cached: Option<&[u8]>) -> String {
     let key = epix_crypt::new_seed();
     let address = epix_crypt::privatekey_to_address(&key).unwrap();
     let storage = XiteStorage::new(dir.join("data").join(&address));
@@ -39,6 +43,13 @@ async fn store(state: &AppState, dir: &std::path::Path) -> String {
             "permission_rules":{".*":{"max_size":269312, "files_allowed":"^avatar\\.png$",
                 "files_allowed_optional":"^$", "max_size_optional":0}}}
     });
+    if let Some(bytes) = cached {
+        let name = "alice.epix/avatar.png";
+        storage.write(&format!("data/users/{name}"), bytes).unwrap();
+        directory["files"][name] = json!({
+            "size": bytes.len(), "sha512": XiteStorage::hash_bytes(bytes)
+        });
+    }
     for (path, content) in [("content.json", &mut root), (rules, &mut directory)] {
         epix_content::sign(content, &key).unwrap();
         storage
@@ -94,6 +105,47 @@ async fn only_a_permitted_slot_looks_up_one_user() {
         *recorder.0.lock().unwrap(),
         vec![vec!["alice.epix".to_string()]]
     );
+}
+
+#[tokio::test]
+async fn local_read_requires_a_grant_and_exact_cached_bytes_without_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("test", temp.path());
+    let caller = store(&state, temp.path()).await;
+    let bytes = [1, 2, 3];
+    let target = store_with_file(&state, temp.path(), Some(&bytes)).await;
+    let syncer = Arc::new(Lookups::default());
+    state.set_content_syncer(syncer.clone()).await;
+    let page = WsSession::new_wrapper(state.clone(), Some(caller.clone()));
+    let registry = CommandRegistry::with_defaults();
+    let path = "data/users/alice.epix/avatar.png";
+    let url = format!(
+        "epix://{target}/{path}?sha512={}",
+        XiteStorage::hash_bytes(&bytes)
+    );
+    let local = async |url: &str| {
+        registry
+            .dispatch(&page, "publicFileGetLocal", &json!({"url":url}), 1)
+            .await
+    };
+    let permission = format!("Cors:{target}");
+    assert!(local(&url).await.is_err());
+    assert!(state.xite_permissions(&caller).await.is_empty());
+    state.add_permission(&caller, &permission).await;
+    assert_eq!(local(&url).await.unwrap(), "AQID");
+    assert!(local(&url.replace("alice.epix", "bob.epix")).await.is_err());
+    assert!(local(&url.replace("avatar.png", "other.png"))
+        .await
+        .is_err());
+    let stale = format!("epix://{target}/{path}?sha512={}", "0".repeat(64));
+    assert!(local(&stale).await.is_err());
+    state.remove_permission(&caller, &permission).await;
+    assert!(local(&url).await.is_err());
+    state.add_permission(&caller, &permission).await;
+    let storage = XiteStorage::new(temp.path().join("data").join(&target));
+    storage.write(path, &[4, 5, 6]).unwrap();
+    assert!(local(&url).await.is_err());
+    assert!(syncer.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -177,7 +229,7 @@ async fn page_cannot_rebind_a_public_file_request() {
     let direct = WsSession::new(state.clone(), Some(address.clone()));
     let page = WsSession::new_wrapper(state.clone(), Some(address.clone()));
     let anonymous = WsSession::new_wrapper(state.clone(), None);
-    for cmd in ["publicFileGet", "publicFilePublish"] {
+    for cmd in ["publicFileGet", "publicFileGetLocal", "publicFilePublish"] {
         for session in [&direct, &anonymous] {
             let error = registry
                 .dispatch(session, cmd, &json!({}), WRAPPER_ID_BASE)
@@ -254,6 +306,14 @@ async fn cold_manifest_read_needs_a_grant_and_an_explicit_request() {
     state
         .add_permission(&caller, &format!("Cors:{target}"))
         .await;
+    let url = format!(
+        "epix://{target}/data/users/alice.epix/avatar.png?sha512={}",
+        "0".repeat(64)
+    );
+    assert!(registry
+        .dispatch(&page, "publicFileGetLocal", &json!({"url":url}), 5)
+        .await
+        .is_err());
     request["required"] = json!(false);
     let _ = registry.dispatch(&page, "fileGet", &request, 2).await;
     assert!(resolver.calls.lock().unwrap().is_empty());

@@ -914,6 +914,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(shared_asset::SharedAssetGet),
         Arc::new(prerequisite::XitePrerequisite::default()),
         Arc::new(public_file::PublicFile::Get),
+        Arc::new(public_file::PublicFile::GetLocal),
         Arc::new(public_file::PublicFile::Publish),
         Arc::new(AvatarCommand::Get),
         Arc::new(AvatarCommand::Put),
