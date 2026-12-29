@@ -33,6 +33,7 @@ mod xite_removal_transaction;
 mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
+mod download_removal;
 mod file_sharing;
 pub(crate) use file_sharing::FileSharing;
 mod sidebar_details;
@@ -19095,6 +19096,47 @@ impl AppState {
         storage.read_range(inner_path, offset, length).ok()
     }
 
+    /// The caller holds the manifest and tree locks and settles every prepared
+    /// Store mutation after releasing both locks, including after a failed unlink.
+    fn delete_optional_locked(
+        &self,
+        store: Option<Arc<epix_blob::store::Store>>,
+        canonical: &str,
+        storage: &XiteStorage,
+        governing: &str,
+        inner_path: &str,
+        settlements: &mut Vec<(LocalStoreMutation, bool, String)>,
+    ) -> Result<(), String> {
+        let mutation = self.prepare_local_store_mutation(
+            store,
+            canonical,
+            storage,
+            governing,
+            inner_path,
+        )?;
+        let remove_result = match storage.delete_durable(inner_path) {
+            Ok(()) => Ok(()),
+            Err(epix_core::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        if remove_result.is_ok() {
+            self.bump_db_source_epoch(canonical);
+        }
+        settlements.push((
+            mutation,
+            remove_result.is_ok(),
+            format!("Store transition for optional {canonical}/{inner_path}"),
+        ));
+        remove_result
+    }
+
+    fn forget_optional_download(xite: &mut ManagedXite, path: &str, size: i64) {
+        xite.settings.optional_downloaded = (xite.settings.optional_downloaded - size).max(0);
+        // A fresh download gets a new completion timestamp and upload counter.
+        xite.settings.cache.optional_stats.remove(path);
+    }
+
     /// Delete a downloaded optional file. `optionalFileDelete`.
     pub async fn optional_file_delete(&self, address: &str, inner_path: &str,
     ) -> Result<Value, String> {
@@ -19126,43 +19168,27 @@ impl AppState {
                 "the manifest governing {inner_path} changed while waiting to delete"
             ));
         }
-        let mutation = self.prepare_local_store_mutation(
+        let mut settlements = Vec::new();
+        let remove_result = self.delete_optional_locked(
             self.edx_store().await,
             &canonical,
             &storage,
             &governing,
             inner_path,
-        )?;
-        let remove_result = match storage.delete_durable(inner_path) {
-            Ok(()) => Ok(()),
-            Err(epix_core::Error::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.to_string()),
-        };
-        if remove_result.is_ok() {
-            self.bump_db_source_epoch(&canonical);
-        }
+            &mut settlements,
+        );
         drop(tree);
         drop(manifest_guard);
         let _activation = self
             .settle_local_store_mutations(
-                vec![(
-                    mutation,
-                    remove_result.is_ok(),
-                    format!("Store transition for optional {canonical}/{inner_path}"),
-                )],
+                settlements,
                 StoreActivationGuard::Read(_activation),
             )
             .await?;
         remove_result?;
         let mut changed_pin = false;
         if let Some(x) = self.xites.write().await.get_mut(address) {
-            if optional {
-                x.settings.optional_downloaded = (x.settings.optional_downloaded - info.size).max(0);
-                // Drop the per-file counters so a re-download restamps
-                // "Finished" (uploaded restarts too, like EpixNet).
-                x.settings.cache.optional_stats.remove(inner_path);
-            }
+            Self::forget_optional_download(x, inner_path, info.size);
             changed_pin = x.pinned.remove(inner_path);
         }
         if changed_pin {

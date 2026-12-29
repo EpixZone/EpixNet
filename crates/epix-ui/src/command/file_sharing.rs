@@ -17,9 +17,9 @@ pub(super) enum SharingCommand {
     Set(Mutex<()>),
 }
 
-struct Selection {
-    address: String,
-    paths: Vec<String>,
+pub(super) struct Selection {
+    pub(super) address: String,
+    pub(super) paths: Vec<String>,
     admin_route: bool,
 }
 
@@ -38,8 +38,22 @@ impl Selection {
             .as_array()
             .filter(|values| (1..=256).contains(&values.len()))
             .ok_or(INVALID)?;
-        let first = values[0].as_str().ok_or(INVALID)?;
-        let (address, prefix, admin_route) = match (params.get("address"), cors_route(first)) {
+        let paths = values
+            .iter()
+            .map(|v| v.as_str().ok_or(INVALID))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_paths(caller, params.get("address"), &paths)
+    }
+
+    // Callers that can only use their own files or a Cors read grant
+    // always pass None for the dashboard route.
+    pub(super) fn from_paths(
+        caller: &str,
+        dashboard: Option<&Value>,
+        values: &[&str],
+    ) -> Result<Self, String> {
+        let first = *values.first().ok_or(INVALID)?;
+        let (address, prefix, admin_route) = match (dashboard, cors_route(first)) {
             (Some(Value::String(address)), None) => (address.as_str(), String::new(), true),
             (Some(_), _) => return Err(INVALID.into()),
             (None, Some(address)) => (address, format!("cors-{address}/"), false),
@@ -52,10 +66,7 @@ impl Selection {
         let mut seen = HashSet::new();
         let mut paths = Vec::with_capacity(values.len());
         for value in values {
-            let path = value
-                .as_str()
-                .and_then(|s| s.strip_prefix(&prefix))
-                .ok_or(INVALID)?;
+            let path = value.strip_prefix(&prefix).ok_or(INVALID)?;
             if path.len() > 4096
                 || path.starts_with("cors-")
                 || path.starts_with("merged-")
@@ -100,7 +111,7 @@ impl Selection {
             .map_err(|_| UNAVAILABLE.into())
     }
 
-    fn file_list(&self) -> String {
+    pub(super) fn file_list(&self) -> String {
         // Show the complete range only when every numbered chunk is present.
         // A request that sneaks in a different path gets an explicit list.
         if self.paths.len() > 1 {
