@@ -20,6 +20,7 @@ pub(super) enum SharingCommand {
 struct Selection {
     address: String,
     paths: Vec<String>,
+    admin_route: bool,
 }
 
 fn safe_label(text: &str) -> bool {
@@ -38,16 +39,16 @@ impl Selection {
             .filter(|values| (1..=256).contains(&values.len()))
             .ok_or(INVALID)?;
         let first = values[0].as_str().ok_or(INVALID)?;
-        let (address, prefix) = match cors_route(first) {
-            Some(address)
-                if epix_crypt::is_xite_address(address)
-                    && !address.bytes().any(|c| c.is_ascii_uppercase()) =>
-            {
-                (address, format!("cors-{address}/"))
-            }
-            Some(_) => return Err(INVALID.into()),
-            None => (caller, String::new()),
+        let (address, prefix, admin_route) = match (params.get("address"), cors_route(first)) {
+            (Some(Value::String(address)), None) => (address.as_str(), String::new(), true),
+            (Some(_), _) => return Err(INVALID.into()),
+            (None, Some(address)) => (address, format!("cors-{address}/"), false),
+            (None, None) => (caller, String::new(), false),
         };
+        if !epix_crypt::is_xite_address(address) || address.bytes().any(|c| c.is_ascii_uppercase())
+        {
+            return Err(INVALID.into());
+        }
         let mut seen = HashSet::new();
         let mut paths = Vec::with_capacity(values.len());
         for value in values {
@@ -69,6 +70,7 @@ impl Selection {
         Ok(Self {
             address: address.to_owned(),
             paths,
+            admin_route,
         })
     }
 
@@ -91,9 +93,9 @@ impl Selection {
             return Err(UNAVAILABLE.into());
         }
         // Resolve only installed, verified declarations. The state layer checks
-        // Cors against the caller's registration while resolving the target.
+        // ADMIN or Cors against the caller's registration while resolving the target.
         s.state
-            .file_sharing(caller, &self.address, &self.paths)
+            .file_sharing(caller, &self.address, &self.paths, self.admin_route)
             .await
             .map_err(|_| UNAVAILABLE.into())
     }

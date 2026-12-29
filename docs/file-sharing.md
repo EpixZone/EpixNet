@@ -22,6 +22,15 @@ Use its signed address. The node rejects directories, globs, merger routes,
 unsigned drafts, and files without verified EDX object declarations. A
 declared optional file can have a preference before its bytes arrive.
 
+## Managing files in a dashboard
+
+A dashboard with the `ADMIN` permission can name a single installed Xite
+using `{address, inner_paths}`. Use relative paths from that Xite. The
+same selection plus `sharing` works with `fileSetSharing`. This route
+requires no cross-Xite read grant. It rejects `address: "all"` and paths
+with a `cors-` prefix. The wrapper still asks before a change, and the
+node checks `ADMIN` again before saving.
+
 ## Reading the result
 
 Both commands return the same three booleans.

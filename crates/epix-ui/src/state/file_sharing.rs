@@ -101,6 +101,7 @@ pub(crate) struct FileSharing {
     pub(crate) serving: bool,
     caller: String,
     caller_generation: u64,
+    admin_route: bool,
     address: String,
     generation: u64,
     epoch: u64,
@@ -199,17 +200,21 @@ impl AppState {
         caller: &str,
         address: &str,
         paths: &[String],
+        admin_route: bool,
     ) -> Result<FileSharing, String> {
         let reader = xites
             .get(caller)
             .filter(|x| x.settings.serving)
             .ok_or("Unknown requesting Xite")?;
-        if caller != address
-            && !reader
-                .settings
-                .permissions
-                .contains(&format!("Cors:{address}"))
-        {
+        // Keep the route bound to the approval. A revoked dashboard grant
+        // must not fall back to an unrelated cross-Xite read permission.
+        let permissions = &reader.settings.permissions;
+        let allowed = if admin_route {
+            permissions.iter().any(|p| p == "ADMIN")
+        } else {
+            caller == address || permissions.contains(&format!("Cors:{address}"))
+        };
+        if !allowed {
             return Err("Permission denied".into());
         }
         let target = self.resolve_xite(xites, address).ok_or(UNVERIFIED)?;
@@ -232,6 +237,7 @@ impl AppState {
         Ok(FileSharing {
             caller: caller.to_owned(),
             caller_generation: reader.membership_generation,
+            admin_route,
             address: address.to_owned(),
             generation: target.membership_generation,
             epoch: self.verified_index_epoch(address),
@@ -249,6 +255,7 @@ impl AppState {
         caller: &str,
         address: &str,
         paths: &[String],
+        admin_route: bool,
     ) -> Result<FileSharing, String> {
         if !(1..=MAX_PATHS).contains(&paths.len()) || !epix_crypt::is_xite_address(address) {
             return Err(UNVERIFIED.into());
@@ -256,7 +263,7 @@ impl AppState {
         let _activation = self.xite_activation_gate.clone().read_owned().await;
         let _tree = self.tree_mutation_lock(address).lock_owned().await;
         let xites = self.xites.read().await;
-        let mut snapshot = self.sharing_snapshot(&xites, caller, address, paths)?;
+        let mut snapshot = self.sharing_snapshot(&xites, caller, address, paths, admin_route)?;
         let guard = self.file_sharing.read().map_err(|_| UNAVAILABLE)?;
         snapshot.update(guard.as_ref().ok_or(UNAVAILABLE)?);
         Ok(snapshot)
@@ -284,6 +291,7 @@ impl AppState {
                 &approved.caller,
                 &approved.address,
                 &approved.paths,
+                approved.admin_route,
             )?;
             let docs = state
                 .verified_manifest_contents
@@ -365,7 +373,10 @@ mod tests {
 
     async fn selection(state: &AppState, address: &str, names: &[&str]) -> FileSharing {
         let paths: Vec<_> = names.iter().map(|s| s.to_string()).collect();
-        state.file_sharing(address, address, &paths).await.unwrap()
+        state
+            .file_sharing(address, address, &paths, false)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -420,14 +431,23 @@ mod tests {
         let target = install(&state, dir.path(), b"b").await;
         let caller = install(&state, dir.path(), b"c").await;
         let paths = ["extra.bin".into(), "data.bin".into()];
-        assert!(state.file_sharing(&caller, &target, &paths).await.is_err());
+        assert!(state
+            .file_sharing(&caller, &target, &paths, false)
+            .await
+            .is_err());
         let permission = format!("Cors:{target}");
         state.add_permission(&caller, &permission).await;
-        let approved = state.file_sharing(&caller, &target, &paths).await.unwrap();
+        let approved = state
+            .file_sharing(&caller, &target, &paths, false)
+            .await
+            .unwrap();
         state.remove_permission(&caller, &permission).await;
         assert!(state.set_file_sharing(&approved, false).await.is_err());
         assert!(state.object_sharing_unrestricted());
-        let approved = state.file_sharing(&target, &target, &paths).await.unwrap();
+        let approved = state
+            .file_sharing(&target, &target, &paths, false)
+            .await
+            .unwrap();
         state.set_file_sharing(&approved, false).await.unwrap();
         assert!(!state.object_sharing_unrestricted());
         for id in [ObjId([0x22; 32]), ObjId([0x44; 32]), ObjId::of(b"b")] {
@@ -436,7 +456,7 @@ mod tests {
         assert!(state.object_sharing_allowed(&ObjId::of(b"a")));
         let invalid = ["a.bin".into(), "undeclared".into()];
         assert!(state
-            .file_sharing(&target, &target, &invalid)
+            .file_sharing(&target, &target, &invalid, false)
             .await
             .is_err());
     }

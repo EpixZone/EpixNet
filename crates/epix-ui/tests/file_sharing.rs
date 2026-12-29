@@ -87,9 +87,20 @@ impl Fixture {
         allow: bool,
         revoke: bool,
     ) -> Result<Value, String> {
+        let params = json!({"inner_paths":paths,"sharing":sharing});
+        let grant = format!("Cors:{}", self.target);
+        self.change_with(params, allow, revoke.then_some(grant.as_str()))
+            .await
+    }
+
+    async fn change_with(
+        &self,
+        params: Value,
+        allow: bool,
+        revoke: Option<&str>,
+    ) -> Result<Value, String> {
         let state = &self.page.state;
         let mut events = state.subscribe_events();
-        let params = json!({"inner_paths":paths,"sharing":sharing});
         let request = self.registry.dispatch(&self.page, SET, &params, 1);
         let answer = async {
             loop {
@@ -103,16 +114,14 @@ impl Fixture {
                 assert!(text.contains("identical copies"));
                 assert!(text.contains("packages"));
                 assert!(text.contains(&self.caller));
-                if paths.as_array().unwrap().len() == 2 {
+                if params["inner_paths"].as_array().unwrap().len() == 2 {
                     assert!(text.contains("0.bin through 1.bin"));
                 }
                 let duplicate = self.registry.dispatch(&self.page, SET, &params, 2).await;
                 assert!(duplicate.unwrap_err().contains("pending"));
-                if revoke {
+                if let Some(grant) = revoke {
                     assert!(text.contains(&self.target));
-                    state
-                        .remove_permission(&self.caller, &format!("Cors:{}", self.target))
-                        .await;
+                    state.remove_permission(&self.caller, grant).await;
                 }
                 assert!(state.resolve_callback(payload["id"].as_i64().unwrap(), json!(allow)));
                 return;
@@ -174,6 +183,60 @@ async fn a_grant_is_required_and_rechecked_after_consent() {
     // The same bytes also appear under the caller's own signed root.
     assert_eq!(f.get(json!([FIRST])).await.unwrap()["sharing"], false);
     assert_eq!(f.get(json!([SECOND])).await.unwrap()["sharing"], true);
+}
+
+#[tokio::test]
+async fn dashboard_requires_admin_and_rechecks_it_after_confirmation() {
+    let f = Fixture::new().await;
+    let state = &f.page.state;
+    let params = json!({"address": f.target, "inner_paths": [FIRST], "sharing": false});
+    for command in [GET, SET] {
+        assert!(f
+            .registry
+            .dispatch(&f.page, command, &params, 1)
+            .await
+            .is_err());
+    }
+
+    state.add_permission(&f.caller, "ADMIN").await;
+    let read = f.registry.dispatch(&f.page, GET, &params, 1).await.unwrap();
+    assert_eq!(read["sharing"], true);
+    let declined = f.change_with(params.clone(), false, None).await.unwrap();
+    assert_eq!(declined["declined"], true);
+    assert_eq!(
+        f.change_with(params.clone(), true, None).await.unwrap()["sharing"],
+        false
+    );
+
+    // Even a second, valid read grant must not rescue a revoked ADMIN request.
+    state
+        .add_permission(&f.caller, &format!("Cors:{}", f.target))
+        .await;
+    let mut restore = params.clone();
+    restore["sharing"] = json!(true);
+    assert!(f.change_with(restore, true, Some("ADMIN")).await.is_err());
+    assert!(f.registry.dispatch(&f.page, GET, &params, 1).await.is_err());
+    let granted = json!([format!("cors-{}/{FIRST}", f.target)]);
+    assert_eq!(f.get(granted).await.unwrap()["sharing"], false);
+}
+
+#[tokio::test]
+async fn dashboard_rejects_invalid_targets_and_mixed_routes() {
+    let f = Fixture::new().await;
+    f.page.state.add_permission(&f.caller, "ADMIN").await;
+    let cross = format!("cors-{}/{FIRST}", f.target);
+    for params in [
+        json!({"address": "all", "inner_paths": [FIRST]}),
+        json!({"address": null, "inner_paths": [FIRST]}),
+        json!({"address": f.target.to_uppercase(), "inner_paths": [FIRST]}),
+        json!({"address": f.target, "inner_paths": [cross]}),
+        json!({"address": f.target, "inner_paths": [FIRST, cross]}),
+    ] {
+        assert!(
+            f.registry.dispatch(&f.page, GET, &params, 1).await.is_err(),
+            "{params}"
+        );
+    }
 }
 
 #[tokio::test]
