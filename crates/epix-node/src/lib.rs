@@ -5015,6 +5015,14 @@ fn light_client_failure_log(
 const CLOCK_FIX_ADVICE: &str = "turn on automatic date and time, or re-sync it with NTP \
     (Windows: `w32tm /resync`, Linux: `sudo chronyc makestep`, WSL2: restart WSL)";
 
+/// How far a slow clock is behind, for the log: "is about 700s behind the
+/// chain", or "at least" when the offset is only a lower bound
+/// ([`epix_chain::lc_status::LightClientStatus::clock_offset_floor`]).
+fn clock_behind_text(status: &epix_chain::lc_status::LightClientStatus, secs: i64) -> String {
+    let bound = if status.clock_offset_floor { "at least" } else { "about" };
+    format!("is {bound} {secs}s behind the chain")
+}
+
 /// Whether the log already says that the clock explains refused name proofs
 /// (see `OnDemand::note_refused_proofs`). Cleared when the chain proves a
 /// name.
@@ -5037,7 +5045,7 @@ fn refused_proofs_clock_log(status: &epix_chain::lc_status::LightClientStatus) -
         "fast" => format!(
             "looks about {secs}s ahead of the chain (or the name servers are that far behind)"
         ),
-        _ => format!("is about {secs}s behind the chain"),
+        _ => clock_behind_text(status, secs),
     };
     Some(format!(
         "xID finality: name proofs are being refused, and this machine's clock {clock}. If the \
@@ -5059,13 +5067,15 @@ fn light_client_clock_skew_hint(error: &epix_chain::AdvanceError, trusted: bool)
     if error.cause != epix_chain::TrustCause::Clock {
         return None;
     }
-    let offset = epix_chain::lc_status::get().clock_offset_secs;
-    let direction = match offset {
+    let status = epix_chain::lc_status::get();
+    let direction = match status.clock_offset_secs {
         Some(secs) if secs > 0 => format!(
             "this machine's clock looks about {secs}s ahead of the chain (or the name servers \
              are that far behind)"
         ),
-        Some(secs) => format!("this machine's clock is about {}s behind the chain", secs.abs()),
+        Some(secs) => {
+            format!("this machine's clock {}", clock_behind_text(&status, secs.saturating_abs()))
+        }
         None => "this machine's clock does not match the chain".to_string(),
     };
     // With a pin in force names resolve for as long as their proofs pass the
@@ -6430,6 +6440,7 @@ mod tests {
             status.phase = "anchored".to_string();
             status.cause = cause.map(str::to_string);
             status.clock_offset_secs = offset;
+            status.clock_offset_floor = false;
             status
         };
         let fast = refused_proofs_clock_log(&reading(None, Some(325))).expect("five minutes fast");
@@ -6445,6 +6456,11 @@ mod tests {
         assert!(refused_proofs_clock_log(&reading(None, None)).is_none());
         let slow = refused_proofs_clock_log(&reading(Some("clock"), Some(-700))).expect("behind");
         assert!(slow.contains("is about 700s behind the chain"), "{slow}");
+        // Measured against the stored pin, the gap is only a lower bound.
+        let mut bound = reading(Some("clock"), Some(-700));
+        bound.clock_offset_floor = true;
+        let bound = refused_proofs_clock_log(&bound).expect("behind by at least that much");
+        assert!(bound.contains("is at least 700s behind the chain"), "{bound}");
         assert!(!slow.contains("name servers"), "lagging servers cannot make a clock slow: {slow}");
     }
 

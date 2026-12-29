@@ -311,7 +311,8 @@ test('lookup recovery explains automatic retries without rendering a retry butto
 // The node's resolveStatus answer while it cannot verify the name registry.
 function trustStatus(extra = {}) {
   return { state: 'establishing_trust', reason: null, trust: 'establishing', trust_cause: null, clock: null,
-    clock_offset_secs: null, sources_reachable: null, sources_total: null, detail: null, attempts: 1, ...extra };
+    clock_offset_secs: null, clock_offset_floor: false, sources_reachable: null, sources_total: null, detail: null,
+    attempts: 1, ...extra };
 }
 function trustWait(extra) {
   const f = fixture(); f.context.window.resolving_host = 'fresh.epix';
@@ -343,10 +344,85 @@ test('a fast clock is never stated as fact, because a paused chain looks the sam
   assert.equal(stage.label, "Check this device's clock");
   assert.match(stage.detail, /^The newest registry data is about 2 hours old by this device's clock, which is more than EpixNet allows\./);
   assert.match(stage.detail, /Either the clock is fast or the Epix network has paused\./);
-  assert.match(stage.detail, /If the date and time are right there is nothing to do\. EpixNet keeps checking\.$/);
+  // Two hours is a time zone step. A device on the wrong zone shows the
+  // right date and time, so the zone is named among the things to check.
+  assert.match(stage.detail, /If the date, time and time zone are right there is nothing to do\. EpixNet keeps checking\.$/);
   assert.doesNotMatch(stage.detail, /clock looks |^This device's clock/, 'a fast clock is never stated as fact');
   assert.equal(f.context.$('.loading-retry-note').text(),
-    'If the clock is wrong, turn on automatic date and time in the system settings.');
+    'If the clock is wrong, check the time zone and turn on automatic date and time in the system settings.');
+  const drifted = trustWait({ trust: 'anchored', reason: 'trust_unavailable', clock: 'fast', clock_offset_secs: 6300 });
+  assert.match(drifted.stages.at(-1).detail,
+    /If the date and time are right there is nothing to do\. EpixNet keeps checking\.$/);
+  assert.equal(drifted.context.$('.loading-retry-note').text(),
+    'If the clock is wrong, turn on automatic date and time in the system settings.',
+    'an offset between two hour steps is not a time zone');
+});
+
+// Issue #915: a clock one hour slow showed the right local time, so "turn on
+// automatic date and time" did not tell its owner what to look at.
+const ZONE_NOTE = 'Check the time zone and turn on automatic date and time in the system settings. ' +
+    'If the time shown is then wrong, change the time zone, not the time.';
+test('a slow clock on an hour step points at the time zone', () => {
+  const ZONE = 'A gap this close to a whole or half hour usually means the time zone is set wrong, ' +
+    'even when the time shown looks right. ';
+  // A slow clock reads a little under the step: the newest block is up to
+  // a minute old.
+  for (const [seconds, size] of [[-3600, 'about 60 minutes'], [-3541, 'about 59 minutes'], [-1800, 'about 30 minutes'],
+    [-5370, 'about 90 minutes'], [-19770, 'about 5.5 hours'], [-82800, 'about 23 hours']]) {
+    const f = trustWait({ trust_cause: 'clock', clock: 'slow', clock_offset_secs: seconds });
+    const stage = f.stages.at(-1);
+    assert.equal(stage.label, "Check this device's clock");
+    assert.equal(stage.detail, "This device's clock looks " + size + ' slow. ' + ZONE +
+      'The name registry can only be checked when the date and time are right. ' +
+      'EpixNet continues by itself once the clock is corrected.', String(seconds));
+    assert.equal(f.context.$('.loading-retry-note').text(), ZONE_NOTE, String(seconds));
+  }
+  // Between two steps, on a 45-minute step, a whole day (a wrong date, with
+  // or without a minute of lag) or more.
+  for (const seconds of [-180, -600, -1000, -2700, -84600, -86340, -86400, -93600, -97200, undefined]) {
+    const f = trustWait({ trust_cause: 'clock', clock: 'slow', clock_offset_secs: seconds });
+    assert.doesNotMatch(f.stages.at(-1).detail, /time zone/, String(seconds));
+    assert.equal(f.context.$('.loading-retry-note').text(),
+      'Turn on automatic date and time in the system settings.', String(seconds));
+  }
+});
+
+test('only an offset within three minutes of a whole or half hour looks like a time zone', () => {
+  const f = fixture(), zone = seconds => f.load.clockOffsetLooksLikeTimeZone(seconds);
+  for (const [seconds, expected] of [[0, false], [180, false], [1619, false], [1620, true], [1800, true],
+    [1980, true], [1981, false], [2700, false], [3419, false], [3420, true], [3600, true], [-3600, true],
+    [3780, true], [3781, false], [45000, true], [45900, false], [82800, true], [-82800, true], [82980, true],
+    [82981, false], [84600, false], [86220, false], [86340, false], [86400, false], [-86400, false],
+    [93600, false], [172800, false]]) {
+    assert.equal(zone(seconds), expected, String(seconds));
+  }
+  for (const missing of [null, undefined, NaN, Infinity, -Infinity, '3600', true, {}]) {
+    assert.equal(zone(missing), false);
+  }
+});
+
+// A node that followed the chain a moment ago and then saw its clock go back
+// can only say how far its stored pin is ahead. The real gap is that plus the
+// pin's age, so the size is a floor and no time zone is read into it.
+test('a slow clock measured against the stored pin is shown as a lower bound', () => {
+  const PLAIN = 'The name registry can only be checked when the date and time are right. ' +
+    'EpixNet continues by itself once the clock is corrected.';
+  for (const [seconds, size] of [[-3000, 'at least 50 minutes'], [-2999, 'at least 49 minutes'],
+    [-3600, 'at least 60 minutes'], [-100, 'at least a minute'], [-19770, 'at least 5 hours']]) {
+    const f = trustWait({ trust_cause: 'clock', clock: 'slow', clock_offset_secs: seconds, clock_offset_floor: true });
+    assert.equal(f.stages.at(-1).detail, "This device's clock looks " + size + ' slow. ' + PLAIN, String(seconds));
+    assert.equal(f.context.$('.loading-retry-note').text(),
+      'Turn on automatic date and time in the system settings.', String(seconds));
+  }
+  // Only the node's own true marks a floor, and only for a slow clock.
+  for (const floor of ['true', 1, null, undefined]) {
+    const f = trustWait({ trust_cause: 'clock', clock: 'slow', clock_offset_secs: -3600, clock_offset_floor: floor });
+    assert.match(f.stages.at(-1).detail, /^This device's clock looks about 60 minutes slow\. A gap this close/);
+  }
+  const fast = trustWait({ trust: 'anchored', reason: 'trust_unavailable', clock: 'fast', clock_offset_secs: 3600,
+    clock_offset_floor: true });
+  assert.match(fast.stages.at(-1).detail, /^The newest registry data is about 60 minutes old/);
+  assert.match(fast.context.$('.loading-retry-note').text(), /check the time zone/);
 });
 
 test('a clock verdict with no measured offset names the direction without a number', () => {
@@ -363,9 +439,19 @@ test('the clock offset is rounded and never shown to the second', () => {
   for (const [seconds, text] of [[0, 'about a minute'], [30, 'about a minute'], [59, 'about a minute'],
     [119, 'about a minute'], [-119, 'about a minute'], [120, 'about 2 minutes'], [-120, 'about 2 minutes'],
     [149, 'about 2 minutes'], [150, 'about 3 minutes'], [5399, 'about 90 minutes'], [-5399, 'about 90 minutes'],
-    [5400, 'about 2 hours'], [-5400, 'about 2 hours'], [172799, 'about 48 hours'], [172800, 'about 2 days'],
-    [-200000, 'about 2 days'], [4e7, 'more than a year']]) {
+    [5400, 'about 1.5 hours'], [-5400, 'about 1.5 hours'], [6299, 'about 1.5 hours'], [6300, 'about 2 hours'],
+    [7300, 'about 2 hours'], [19770, 'about 5.5 hours'], [-19830, 'about 5.5 hours'], [172799, 'about 48 hours'],
+    [172800, 'about 2 days'], [-200000, 'about 2 days'], [216000, 'about 3 days'], [31535999, 'about 365 days'],
+    [31536000, 'more than a year'], [4e7, 'more than a year']]) {
     assert.equal(size(seconds), text, String(seconds));
+  }
+  // A lower bound is rounded down, so it never claims more than was measured.
+  for (const [seconds, text] of [[91, 'at least a minute'], [-119, 'at least a minute'], [179, 'at least 2 minutes'],
+    [-2999, 'at least 49 minutes'], [5399, 'at least 89 minutes'], [5400, 'at least 1.5 hours'],
+    [-7199, 'at least 1.5 hours'], [19799, 'at least 5 hours'], [172799, 'at least 47.5 hours'],
+    [259199, 'at least 2 days'], [31535999, 'at least 364 days'], [31536000, 'more than a year'],
+    [4e7, 'more than a year']]) {
+    assert.equal(f.load.clockOffsetText(seconds, true), text, String(seconds));
   }
   for (const missing of [null, undefined, NaN, Infinity, -Infinity, '180', true, {}]) assert.equal(size(missing), '');
 });

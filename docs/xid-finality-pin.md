@@ -67,12 +67,21 @@ the node knows why its last attempt failed, the screen names the cause:
 
 - **The clock is slow** ("Check this device's clock", with a rounded size such
   as "about 3 minutes slow"). Turn on automatic date and time in the system
-  settings. The lookup continues by itself once the clock is right.
+  settings. The lookup continues by itself once the clock is right. When the
+  size is within three minutes of a whole or half hour (up to 23 hours), the
+  screen also says to check the time zone. A device on the wrong zone whose
+  time was set by hand shows the right local time. Its clock is still off by
+  the gap between the zones. If the node holds a pin dated ahead of the
+  clock, it can only say how far that pin is ahead. The screen then says "at
+  least" and gives no time zone hint. That lasts until the clock has passed
+  the pin's date and the node has measured it against a current block. Until
+  then the bound gets smaller on each retry.
 - **The clock is fast, or the chain has paused** (same label). The newest
   registry data is older than the clock allows. A paused chain reads exactly
   the same as a fast clock, so the text names both and says that nothing
   needs doing if the date and time are right. A fast clock is named only
-  when enough name servers confirm that the old block is their newest.
+  when enough name servers confirm that the old block is their newest. On
+  the same whole and half hour steps the text also names the time zone.
 - **The name servers are slow or unreachable** ("Waiting for the name
   registry", with "Reached X of Y name servers"). Wait. The node keeps trying
   and gives the servers more time. If it reaches none, check the connection.
@@ -128,10 +137,12 @@ The clock must be right to within about a minute. These are the checks:
 Where to look:
 
 - `serverInfo.xid_trust`: `phase`, `last_error`, `cause`, `clock_offset_secs`,
-  `sources_reachable`, `sources_total` and `next_retry_unix`.
-  `clock_offset_secs` is this device's clock minus the chain's. Positive
-  means this device is ahead. It includes up to about a minute of normal
-  lag.
+  `clock_offset_floor`, `sources_reachable`, `sources_total` and
+  `next_retry_unix`. `clock_offset_secs` is this device's clock minus the
+  chain's. Positive means this device is ahead. It includes up to about a
+  minute of normal lag. `clock_offset_floor` is true when the offset was
+  taken against the stored pin's date: the clock is behind by at least that
+  much.
 - The node log lines that start with `xID finality`.
 - The loading screen, under "Connection activity". It prints one "Name
   registry detail" line with the node's own error text each time the cause

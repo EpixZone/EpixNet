@@ -12862,6 +12862,9 @@ impl AppState {
             "trust_cause": lc.cause,
             "clock": clock,
             "clock_offset_secs": lc.clock_offset_secs,
+            // A slow offset that is only a lower bound: the screen says "at
+            // least" and reads no time zone into its size.
+            "clock_offset_floor": lc.clock_offset_floor,
             "sources_reachable": lc.sources_reachable,
             "sources_total": lc.sources_total,
         })
@@ -17685,6 +17688,7 @@ impl AppState {
             "last_error": field("last_error"),
             "cause": field("cause"),
             "clock_offset_secs": field("clock_offset_secs"),
+            "clock_offset_floor": field("clock_offset_floor"),
             "sources_reachable": field("sources_reachable"),
             "sources_total": field("sources_total"),
             "next_retry_unix": field("next_retry_unix"),
