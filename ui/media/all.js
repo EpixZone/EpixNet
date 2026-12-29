@@ -1877,6 +1877,115 @@ if (window.getComputedStyle(document.body).transform) {
     }
   }
 
+  // Only the node's session-scoped event can update these cards. A page's
+  // request ID, response or notification never identifies a download.
+  class PrerequisiteDownloads {
+    constructor() {
+      this.entries = new Map();
+    }
+
+    create({address, title, required}) {
+      const card = document.createElement("aside");
+      card.className = "notification notification-info prerequisite-download";
+      card.innerHTML = `
+        <div class="sync-heading"><strong></strong><span class="sync-count"></span></div>
+        <bdi></bdi>
+        <div class="sync-track" aria-hidden="true"><i></i><i></i><i></i></div>
+        <progress hidden></progress>
+        <div class="sync-detail"><span role="status"></span><span class="counts"></span></div>
+        <button type="button" aria-label="Hide download status" title="Hide download status">×</button>`;
+      const name = title.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+      card.querySelector("strong").textContent = required ? "Required Xite" : "Optional Xite";
+      card.querySelector("bdi").textContent = name || address;
+      const id = card.querySelector(".sync-count");
+      id.textContent = address.slice(0, 10) + "…" + address.slice(-6);
+      id.title = address;
+      card.querySelector("progress").setAttribute("aria-label", "Files downloaded for " + (name || address));
+      const entry = { card };
+      card.querySelector("button").onclick = () => {
+        card.remove();
+        entry.card = null; // Keep the dismissal across polling updates.
+      };
+      document.querySelector(".notifications").appendChild(card);
+      this.entries.set(address, entry);
+      return entry;
+    }
+
+    update(data) {
+      if (!data || typeof data.address !== "string" || typeof data.title !== "string" ||
+          typeof data.required !== "boolean") return;
+      const {address, status} = data;
+      let entry = this.entries.get(address);
+      if (!entry && status !== "downloading") return;
+      if (!entry) entry = this.create(data);
+      const remove = () => {
+        if (entry.card) entry.card.remove();
+        this.entries.delete(address);
+      };
+      const ready = status === "ready";
+      if (ready && entry.ready) return;
+      entry.ready = ready;
+      clearTimeout(entry.timer);
+      if (!ready && status !== "downloading") return remove();
+      // Polling stops if the requesting page goes away or its wait expires.
+      entry.timer = setTimeout(remove, ready ? 2500 : 15000);
+      if (!entry.card) return;
+      const info = data.clone_status || {};
+      const [stage, label] = this.stage(info, ready);
+      const card = entry.card;
+      card.classList.toggle("notification-done", ready);
+      const text = card.querySelector('[role="status"]');
+      if (text.textContent !== label) text.textContent = label;
+      const track = card.querySelector(".sync-track");
+      Array.from(track.children).forEach((bar, index) => {
+        bar.className = index < stage ? "done" : index === stage ? "active" : "";
+      });
+      this.transfer(card, track, info, ready);
+    }
+
+    stage(info, ready) {
+      if (ready) return [3, "Ready"];
+      if (info.state === "paused") return [0, info.reason === "offline_policy" ? "Offline mode" : "Download paused"];
+      if (info.state === "waiting") {
+        if (info.reason === "files_unavailable") return [2, "Waiting for remaining files"];
+        if (info.reason === "content_unverified") return [1, "Verification failed. Retrying"];
+        if (["tor_bootstrapping", "private_bootstrapping", "private_unavailable"].includes(info.reason)) {
+          return [0, "Waiting for a private connection"];
+        }
+        return [0, "Waiting for a peer"];
+      }
+      if (info.state === "complete") return [2, "Finishing download"];
+      if (info.state === "downloading") return [2, "Downloading"];
+      if (info.peers > 0) return [1, "Requesting Xite information"];
+      return [0, info.state === "discovering" ? "Finding peers" : "Preparing download"];
+    }
+
+    transfer(card, track, info, ready) {
+      const progress = card.querySelector("progress");
+      const counts = [];
+      const total = info.started_task_num;
+      const left = Math.max(info.tasks, info.bad_files || 0);
+      const measured = !ready && Number.isSafeInteger(total) && total > 0 &&
+        Number.isSafeInteger(info.tasks) && left >= 0 && left <= total;
+      progress.hidden = !measured;
+      track.hidden = measured;
+      if (measured) {
+        progress.max = total;
+        progress.value = total - left;
+        counts.push(progress.value + " of " + total + (total === 1 ? " file" : " files"));
+      }
+      const peers = info.peers_serving;
+      if (info.state === "downloading" && Number.isSafeInteger(peers) && peers > 0) {
+        counts.push(peers + (peers === 1 ? " peer" : " peers"));
+      }
+      if (info.state === "waiting" && Number.isSafeInteger(info.next_retry_at)) {
+        const seconds = Math.ceil(info.next_retry_at - Date.now() / 1000);
+        if (seconds > 0) counts.push("Retry in " + seconds + "s");
+      }
+      card.querySelector(".counts").textContent = counts.length ? " · " + counts.join(" · ") : "";
+    }
+  }
+
   Wrapper = (function () {
     function Wrapper(ws_url) {
       this.reloadIframe = bind(this.reloadIframe, this);
@@ -2054,6 +2163,9 @@ if (window.getComputedStyle(document.body).transform) {
           this.renderSyncStatus();
         }
         return;
+      } else if (cmd === "setPrerequisite") {
+        if (!this.prerequisites) this.prerequisites = new PrerequisiteDownloads();
+        return this.prerequisites.update(message.params);
       } else if (cmd === "setSyncStep") {
         if (this.sync_info && message.params.address === (this.address || window.address) &&
             this.sync_info.address === message.params.address) {

@@ -38,6 +38,7 @@ mod sidebar_peers;
 mod merger_index;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;
+pub(crate) mod shared_asset;
 pub(crate) mod local_profile;
 pub(crate) mod mobile_notifications;
 pub mod native_radio;

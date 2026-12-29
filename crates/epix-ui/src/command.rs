@@ -4,11 +4,13 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod hybrid;
+mod prerequisite;
 pub(super) mod public_file;
 mod user_sync;
 
 use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
+use crate::state::shared_asset;
 use crate::state::local_profile::LocalProfileCommand;
 use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
@@ -590,6 +592,11 @@ impl CommandRegistry {
         {
             return Err("Avatar cache requires local wrapper authority".into());
         }
+        if cmd == shared_asset::COMMAND
+            && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
+        {
+            return Err(shared_asset::UNAVAILABLE.into());
+        }
         if public_file::COMMANDS.contains(&cmd)
             && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
         {
@@ -821,6 +828,12 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
+            if inner_cmd == prerequisite::COMMAND {
+                return Err("Xite prerequisites cannot be requested through as".into());
+            }
+            if inner_cmd == shared_asset::COMMAND {
+                return Err(shared_asset::UNAVAILABLE.into());
+            }
             if inner_cmd == user_sync::COMMAND || public_file::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("User directories cannot be synced through as".into());
             }
@@ -898,6 +911,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
     #[allow(unused_mut)]
     let mut cmds: Vec<Arc<dyn WsCommand>> = vec![
         Arc::new(Ping),
+        Arc::new(shared_asset::SharedAssetGet),
+        Arc::new(prerequisite::XitePrerequisite::default()),
         Arc::new(public_file::PublicFile::Get),
         Arc::new(public_file::PublicFile::Publish),
         Arc::new(AvatarCommand::Get),

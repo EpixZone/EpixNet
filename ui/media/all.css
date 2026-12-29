@@ -1855,6 +1855,40 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 }
 #sync-status[data-step="offline"] .active,
 #sync-status[data-step="retry"] .active { background: var(--epix-warning); }
+.notification.prerequisite-download {
+	display: block;
+	padding-right: 44px;
+	overflow-wrap: anywhere;
+}
+.prerequisite-download bdi {
+	display: block;
+	font-size: 16px;
+	font-weight: 600;
+}
+.prerequisite-download .sync-heading {
+	color: var(--epix-text-mid);
+	margin-bottom: 2px;
+	flex-wrap: wrap;
+}
+.prerequisite-download progress {
+	appearance: none;
+	width: 100%;
+	height: 6px;
+	margin: 7px 0;
+	border: 0;
+	border-radius: 3px;
+	overflow: hidden;
+	background: var(--epix-border);
+	accent-color: var(--epix-accent);
+}
+.prerequisite-download progress::-webkit-progress-bar { background: var(--epix-border); }
+.prerequisite-download progress::-webkit-progress-value { background: var(--epix-accent); border-radius: 3px; }
+.prerequisite-download progress::-moz-progress-bar { background: var(--epix-accent); border-radius: 3px; }
+.prerequisite-download .sync-detail { text-wrap: balance; }
+.prerequisite-download progress:not([hidden]) { display: block; }
+.prerequisite-download [hidden] { display: none; }
+.prerequisite-download .counts { font-variant-numeric: tabular-nums; }
+.prerequisite-download button,
 #sync-status button {
 	position: absolute;
 	top: 0;
@@ -1868,8 +1902,8 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 	border: 0;
 	border-radius: var(--epix-radius-md);
 }
-#sync-status button:focus-visible { outline: 2px solid var(--epix-focus); }
-#sync-status button:hover { color: var(--epix-text); }
+.prerequisite-download button:focus-visible, #sync-status button:focus-visible { outline: 2px solid var(--epix-focus); }
+.prerequisite-download button:hover, #sync-status button:hover { color: var(--epix-text); }
 .loading-tor { margin: 12px 0; font-size: 13px; }
 .loading-tor progress { width: 100%; height: 8px; accent-color: var(--epix-teal); }
 @media screen and (max-width: 760px) {
