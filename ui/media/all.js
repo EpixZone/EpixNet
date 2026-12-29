@@ -1313,15 +1313,34 @@ if (window.getComputedStyle(document.body).transform) {
 
     // A rounded size for the node's clock offset in seconds, such as
     // "about 3 minutes". The offset includes up to a minute of normal lag, so
-    // it is never shown exactly. Empty when the node sent no number.
-    Loading.prototype.clockOffsetText = function (seconds) {
+    // it is never shown exactly. Hours are rounded to the half hour, the step
+    // that time zones differ by. With `at_least` the offset is a lower bound
+    // (the node sends one only above 90 seconds) and is rounded down, as in
+    // "at least 49 minutes". Empty when the node sent no number.
+    Loading.prototype.clockOffsetText = function (seconds, at_least) {
       if (typeof seconds !== "number" || !isFinite(seconds)) return "";
       var size = Math.abs(seconds);
-      if (size < 120) return "about a minute";
-      if (size < 5400) return "about " + Math.round(size / 60) + " minutes";
-      if (size < 172800) return "about " + Math.round(size / 3600) + " hours";
-      if (size < 31536000) return "about " + Math.round(size / 86400) + " days";
+      var lead = at_least ? "at least " : "about ";
+      var whole = at_least ? Math.floor : Math.round;
+      if (size < 120) return lead + "a minute";
+      if (size < 5400) return lead + whole(size / 60) + " minutes";
+      if (size < 172800) return lead + whole(size / 1800) / 2 + " hours";
+      if (size < 31536000) return lead + whole(size / 86400) + " days";
       return "more than a year";
+    };
+
+    // Whether a clock offset looks like a wrong time zone. Nearly all zones
+    // differ by whole or half hours. The few on a 45-minute step keep the
+    // plain advice: a quarter-hour rule would match twice as many unrelated
+    // offsets. A device on the wrong zone whose time was set by hand shows
+    // the right local time, so its owner sees nothing to correct. True within
+    // three minutes of such a step (the offset carries up to a minute of
+    // normal lag), up to 23 hours: a gap of a whole day is a wrong date.
+    Loading.prototype.clockOffsetLooksLikeTimeZone = function (seconds) {
+      if (typeof seconds !== "number" || !isFinite(seconds)) return false;
+      var size = Math.abs(seconds);
+      var rest = size % 1800;
+      return size >= 1620 && size <= 82980 && (rest <= 180 || rest >= 1620);
     };
 
     // The fixed label, detail and note for a registry check that is waiting
@@ -1330,9 +1349,15 @@ if (window.getComputedStyle(document.body).transform) {
     // "looks" slow: the number is a measurement, not a fact. A fast clock is
     // not asserted at all, because a paused chain reads exactly the same, so
     // that text is true in both cases and tells the user when to do nothing.
+    // An offset on an hour step adds the time zone to the advice. A slow
+    // offset that the node marks as a floor was measured against its stored
+    // pin: the real gap is larger, so the size is "at least" and says nothing
+    // about time zones.
     Loading.prototype.trustWaitText = function (status) {
       if (status.clock === "slow" || status.clock === "fast") {
-        var size = this.clockOffsetText(status.clock_offset_secs);
+        var floor = status.clock === "slow" && status.clock_offset_floor === true;
+        var size = this.clockOffsetText(status.clock_offset_secs, floor);
+        var zone = !floor && this.clockOffsetLooksLikeTimeZone(status.clock_offset_secs);
         if (status.clock === "fast") {
           return {
             label: "Check this device's clock",
@@ -1340,16 +1365,28 @@ if (window.getComputedStyle(document.body).transform) {
                 ? "The newest registry data is " + size + " old by this device's clock, which is more than EpixNet allows. "
                 : "The newest registry data is older than this device's clock allows. ") +
               "Either the clock is fast or the Epix network has paused. " +
-              "If the date and time are right there is nothing to do. EpixNet keeps checking.",
-            note: "If the clock is wrong, turn on automatic date and time in the system settings."
+              (zone
+                ? "If the date, time and time zone are right there is nothing to do. "
+                : "If the date and time are right there is nothing to do. ") +
+              "EpixNet keeps checking.",
+            note: zone
+              ? "If the clock is wrong, check the time zone and turn on automatic date and time in the system settings."
+              : "If the clock is wrong, turn on automatic date and time in the system settings."
           };
         }
         return {
           label: "Check this device's clock",
           detail: "This device's clock looks " + (size ? size + " " : "") + "slow. " +
+            (zone
+              ? "A gap this close to a whole or half hour usually means the time zone is set wrong, " +
+                "even when the time shown looks right. "
+              : "") +
             "The name registry can only be checked when the date and time are right. " +
             "EpixNet continues by itself once the clock is corrected.",
-          note: "Turn on automatic date and time in the system settings."
+          note: zone
+            ? "Check the time zone and turn on automatic date and time in the system settings. " +
+              "If the time shown is then wrong, change the time zone, not the time."
+            : "Turn on automatic date and time in the system settings."
         };
       }
       var cause = status.trust_cause;

@@ -546,8 +546,18 @@ async fn resolve_progress_says_why_the_name_registry_is_not_verified() {
     assert_eq!(status["trust_cause"], "clock");
     assert_eq!(status["clock"], "slow");
     assert_eq!(status["clock_offset_secs"], -180);
+    assert_eq!(status["clock_offset_floor"], false);
     assert_eq!(status["sources_reachable"], 3);
     assert_eq!(status["sources_total"], 4);
+
+    // The clock went back while a pin was held: the distance to the pin is
+    // only a lower bound, and the screen is told so.
+    lc_status::set_clock_offset_floor_secs(-3000);
+    let status = state.resolve_status_json("clock.epix").await;
+    assert_eq!(status["clock"], "slow");
+    assert_eq!(status["clock_offset_secs"], -3000);
+    assert_eq!(status["clock_offset_floor"], true);
+    assert_eq!(state.xid_trust_status()["clock_offset_floor"], true);
 
     // Too few name servers answered: not the clock's fault, whatever it reads.
     lc_status::set_cause(Some("sources"));
@@ -575,6 +585,7 @@ async fn resolve_progress_says_why_the_name_registry_is_not_verified() {
     assert_eq!(status["clock_offset_secs"], 300);
     let trust = state.xid_trust_status();
     assert_eq!(trust["clock_offset_secs"], 300);
+    assert_eq!(trust["clock_offset_floor"], false, "a new measurement is no longer a bound");
     assert!(trust["cause"].is_null(), "{trust}");
 
     lc_status::set_clock_offset_secs(None);

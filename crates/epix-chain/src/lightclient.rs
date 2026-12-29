@@ -680,7 +680,11 @@ async fn advance_cycle(cfg: &LightClientConfig) -> Result<Advance, AdvanceError>
 
 /// A pin dated ahead of this machine's clock cannot be followed. Its date is
 /// a block time its validators signed, and it was not ahead of the clock
-/// when it was accepted: the clock has gone back since.
+/// when it was accepted: the clock has gone back since. By how much is not
+/// known here: the pin is as old as its last advance, so the distance to it
+/// is recorded as a lower bound. (An operator's `xid_pin.json` is dated by
+/// the clock of the machine that captured it. The bound holds for it as
+/// long as that clock was not fast.)
 fn refuse_pin_ahead_of_clock(
     cfg: &LightClientConfig,
     installed: Option<&PinnedSet>,
@@ -692,7 +696,7 @@ fn refuse_pin_ahead_of_clock(
     if pin.pinned_at_unix <= now.saturating_add(secs(cfg.clock_drift_secs)) {
         return Ok(());
     }
-    lc_status::set_clock_offset_secs(Some(now.saturating_sub(pin.pinned_at_unix)));
+    lc_status::set_clock_offset_floor_secs(now.saturating_sub(pin.pinned_at_unix));
     Err(AdvanceError::local(
         TrustCause::Clock,
         format!(
@@ -2166,6 +2170,41 @@ mod tests {
         assert_eq!(cause.as_deref(), Some("clock"));
         let offset = offset.expect("the signed time was compared with the clock");
         assert!((-180..=-170).contains(&offset), "about three minutes behind, got {offset}");
+    }
+
+    /// A node that followed the chain and then saw its clock go back by an
+    /// hour holds a pin dated ahead of the clock. The distance to the pin
+    /// understates the gap by the pin's age (issue #915: "about 50 minutes
+    /// slow" for a clock an hour off), so it is reported as a lower bound.
+    /// A measurement against a current block replaces it.
+    #[tokio::test]
+    async fn a_pin_ahead_of_the_clock_reports_a_lower_bound() {
+        let _globals = lc_test_globals(None).await;
+        let cfg = LightClientConfig::new();
+        let now = crate::now_unix();
+        let set = honest_set();
+        lc_status::set_clock_offset_secs(None);
+
+        // No pin, or one within the allowed drift: followed, nothing recorded.
+        assert!(refuse_pin_ahead_of_clock(&cfg, None, now).is_ok());
+        let near = pin_of(&set, now + 60, 900);
+        assert!(refuse_pin_ahead_of_clock(&cfg, Some(&near), now).is_ok());
+        assert_eq!(lc_status::get().clock_offset_secs, None);
+
+        let ahead = pin_of(&set, now + 3000, 900);
+        let err = refuse_pin_ahead_of_clock(&cfg, Some(&ahead), now).unwrap_err();
+        assert_eq!(err.cause, TrustCause::Clock);
+        assert!(!err.endpoint_specific, "no other endpoint has a different clock");
+        assert!(err.message.contains("dated 3000s ahead of this node's clock"), "{err}");
+        let status = lc_status::get();
+        assert_eq!(status.clock_offset_secs, Some(-3000));
+        assert!(status.clock_offset_floor, "the pin's age is missing from the gap");
+
+        lc_status::set_clock_offset_secs(Some(-3600));
+        let status = lc_status::get();
+        assert_eq!(status.clock_offset_secs, Some(-3600));
+        assert!(!status.clock_offset_floor, "a current block gives the real offset");
+        lc_status::set_clock_offset_secs(None);
     }
 
     /// A clock hours ahead looks like sources replaying an old snapshot. The

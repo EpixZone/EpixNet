@@ -866,6 +866,12 @@ pub mod lc_status {
         /// did not confirm the height as current. Never an input to any
         /// check.
         pub clock_offset_secs: Option<i64>,
+        /// Whether `clock_offset_secs` only bounds a slow clock from below.
+        /// True when it was taken against the date of the stored pin and not
+        /// against a current block: the clock is behind by that much plus
+        /// the time since the pin last advanced, which this node cannot
+        /// know.
+        pub clock_offset_floor: bool,
         /// Bootstrap sources that answered the last `/status` probe, once one
         /// has run.
         pub sources_reachable: Option<u32>,
@@ -883,6 +889,7 @@ pub mod lc_status {
                 last_error: None,
                 cause: None,
                 clock_offset_secs: None,
+                clock_offset_floor: false,
                 sources_reachable: None,
                 sources_total: None,
                 last_attempt_unix: 0,
@@ -938,8 +945,21 @@ pub mod lc_status {
         });
     }
 
+    /// Record a measurement against a current block, or that there is none.
     pub fn set_clock_offset_secs(offset: Option<i64>) {
-        update(|status| status.clock_offset_secs = offset);
+        update(|status| {
+            status.clock_offset_secs = offset;
+            status.clock_offset_floor = false;
+        });
+    }
+
+    /// Record an offset that only bounds a slow clock from below (see
+    /// [`LightClientStatus::clock_offset_floor`]).
+    pub fn set_clock_offset_floor_secs(offset: i64) {
+        update(|status| {
+            status.clock_offset_secs = Some(offset);
+            status.clock_offset_floor = true;
+        });
     }
 
     /// The last probe is no longer a description of the network (the route
@@ -1065,6 +1085,7 @@ mod lc_status_tests {
             "last_error",
             "cause",
             "clock_offset_secs",
+            "clock_offset_floor",
             "sources_reachable",
             "sources_total",
             "last_attempt_unix",
@@ -1082,6 +1103,14 @@ mod lc_status_tests {
         lc_status::set_clock_offset_secs(Some(-180));
         assert_eq!(lc_status::snapshot()["cause"], "clock");
         assert_eq!(lc_status::snapshot()["clock_offset_secs"], -180);
+        assert_eq!(lc_status::snapshot()["clock_offset_floor"], false);
+        // An offset against the stored pin is a lower bound, until the next
+        // measurement against a current block.
+        lc_status::set_clock_offset_floor_secs(-3000);
+        assert_eq!(lc_status::snapshot()["clock_offset_secs"], -3000);
+        assert_eq!(lc_status::snapshot()["clock_offset_floor"], true);
+        lc_status::set_clock_offset_secs(Some(-180));
+        assert_eq!(lc_status::snapshot()["clock_offset_floor"], false);
         assert!(snapshot["last_attempt_unix"].as_i64().unwrap() > 0);
         assert_eq!(snapshot["last_success_unix"], 0);
 
@@ -1139,6 +1168,7 @@ mod lc_status_tests {
             last_error: None,
             cause: cause.map(str::to_string),
             clock_offset_secs: offset,
+            clock_offset_floor: false,
             sources_reachable: None,
             sources_total: None,
             last_attempt_unix: 0,
