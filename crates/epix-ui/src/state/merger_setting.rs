@@ -1,16 +1,19 @@
-//! Delegation is scoped to one wrapper, master identity and owned, merged Xite.
-//! No persistent profile permission or generic cross-Xite command is granted.
-use super::{protocol, AppState, Keys, LocalProfileCommand, Operation, WsCommand, WsSession};
-use crate::{command::validate_grantable_permission, state::html_escape};
+//! Consent for one local setting on an owned merged Xite. The selected
+//! signing address is part of both the grant and the stored setting name.
+use super::{html_escape, AppState};
+use crate::command::{validate_grantable_permission, WsCommand, WsSession};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-pub(crate) const COMMAND: &str = "mergerProfile";
+pub(crate) const COMMAND: &str = "mergerSetting";
 pub(crate) const UNAVAILABLE: &str = "An active owned merged Xite and a local wrapper are required";
 const DENIED: &str = "Request approval for this merged Xite first";
-const INVALID: &str = "Invalid mergerProfile parameters";
+const INVALID: &str = "Invalid mergerSetting parameters";
 
-pub(crate) struct MergerProfile;
+const MAX_REQUEST: usize = 64 * 1024;
+const MAX_ROOT: u64 = 16 * 1024 * 1024;
+
+pub(crate) struct MergerSetting;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Approval {
@@ -19,7 +22,8 @@ pub(crate) struct Approval {
     key: String,
     user_id: String,
     permission: String,
-    selected: Option<(String, String)>,
+    xid: String,
+    signer: String,
     caller_generation: u64,
     caller_epoch: u64,
     target_generation: u64,
@@ -41,21 +45,33 @@ impl Approval {
             || state.conn_xite(id).as_deref() != Some(caller)
             || state.siteblock_reason(caller).await.is_some()
             || state.siteblock_reason(address).await.is_some()
-            || state.local_profile_canonical(caller).await? != caller
-            || state.local_profile_canonical(address).await? != address
         {
             return Err(UNAVAILABLE.into());
         }
-        let (user_id, selected) = {
+        let (user_id, xid, signer) = {
             let user = state.user.read().await;
             if user.xite_privatekey(address).is_none() {
                 return Err(UNAVAILABLE.into());
             }
-            let selected = user
-                .identity_for(caller)
-                .map(|id| (id.xid(), id.auth_address.clone()));
-            (user.master_address.clone(), selected)
+            let id = user.identity_for(caller).ok_or("Select a linked xID")?;
+            if !epix_content::xid::valid_name(&id.xid())
+                || !epix_crypt::is_valid_address(&id.auth_address)
+            {
+                return Err(UNAVAILABLE.into());
+            }
+            (
+                user.master_address.clone(),
+                id.xid(),
+                id.auth_address.clone(),
+            )
         };
+        // The live registry must agree with both signed roots on disk.
+        for name in [caller, address] {
+            state
+                .edx_read_verified_signed(name, "content.json", MAX_ROOT)
+                .await
+                .ok_or(UNAVAILABLE)?;
+        }
         let xites = state.xites.read().await;
         let manager = xites.get(caller).ok_or(UNAVAILABLE)?;
         let target = xites.get(address).ok_or(UNAVAILABLE)?;
@@ -94,7 +110,8 @@ impl Approval {
             address: address.to_string(),
             key: key.to_string(),
             user_id,
-            selected,
+            xid,
+            signer,
             permission,
             caller_generation: manager.membership_generation,
             caller_epoch: state.db_source_epoch(caller),
@@ -102,42 +119,26 @@ impl Approval {
         })
     }
 
-    pub(super) async fn check(&self, state: &AppState, id: u64) -> Result<(), String> {
-        if Self::snapshot(state, id, &self.caller, &self.address, &self.key).await? != *self {
-            return Err(DENIED.into());
-        }
-        Ok(())
-    }
-
     fn question(&self) -> String {
-        let publication = self.selected.as_ref().map_or_else(String::new, |(name, _)| {
-            format!(
-                "It can create or update your public profile and link <bdi>{}</bdi> to its history.<br>",
-                html_escape(name)
-            )
-        });
         format!(
             concat!(
-                "<strong>Allow public profile access for this session?</strong><br>",
-                "<bdi>{}</bdi> can read public profiles and messages, ",
-                "and publish messages as you on <bdi>{}</bdi>.<br>{}",
-                "It can also read the local setting <bdi>{}</bdi> and create it if missing. ",
-                "Only allow this if you trust this Xite with that setting."
+                "<strong>Allow access to one local setting for this session?</strong><br>",
+                "<bdi>{}</bdi> can read <bdi>{}</bdi> for <bdi>{}</bdi> on <bdi>{}</bdi> ",
+                "and create it if missing."
             ),
             html_escape(&self.caller),
+            html_escape(&self.key),
+            html_escape(&self.xid),
             html_escape(&self.address),
-            publication,
-            html_escape(&self.key)
         )
     }
 
     fn check_user(&self, user: &epix_user::User) -> Result<(), String> {
-        let selected = user
-            .identity_for(&self.caller)
-            .map(|id| (id.xid(), id.auth_address.clone()));
+        let selected = user.identity_for(&self.caller).ok_or(DENIED)?;
         if user.master_address != self.user_id
             || user.xite_privatekey(&self.address).is_none()
-            || self.selected != selected
+            || selected.auth_address != self.signer
+            || selected.xid() != self.xid
         {
             return Err(DENIED.into());
         }
@@ -145,7 +146,8 @@ impl Approval {
     }
 
     async fn setting(&self, state: &AppState, value: Option<&Value>) -> Result<Value, String> {
-        let key = self.key.as_str();
+        let full_key = format!("{}-{}", self.key, self.signer);
+        let key = full_key.as_str();
         let Some(value) = value else {
             let user = state.user.read().await;
             self.check_user(&user)?;
@@ -189,7 +191,7 @@ fn setting_key(params: &Value) -> Result<&str, String> {
 }
 
 #[async_trait]
-impl WsCommand for MergerProfile {
+impl WsCommand for MergerSetting {
     fn name(&self) -> &'static str {
         COMMAND
     }
@@ -199,7 +201,7 @@ impl WsCommand for MergerProfile {
             return Err(UNAVAILABLE.into());
         }
         fields(request, &["address", "action", "params"])?;
-        if serde_json::to_vec(request).map_err(|_| INVALID)?.len() > protocol::MAX_RECORD {
+        if serde_json::to_vec(request).map_err(|_| INVALID)?.len() > MAX_REQUEST {
             return Err(INVALID.into());
         }
         let state = &session.state;
@@ -210,21 +212,14 @@ impl WsCommand for MergerProfile {
         let required: &[&str] = match action {
             "status" | "request" | "getSetting" => &["key"],
             "createSetting" if !params["value"].is_null() => &["key", "value"],
-            "localProfileList" => &[],
-            "localProfileUseXid" => &["xid"],
-            "localProfilePublicPost" => &["room", "text"],
             _ => return Err(INVALID.into()),
         };
         fields(params, required)?;
 
         // Serialize only this connection while asking. Do not hold the node's
         // identity or permission lock while the user considers the prompt.
-        let mut slot = session.merger_profile.lock().await;
-        let key = if params.get("key").is_some() {
-            setting_key(params)?
-        } else {
-            &slot.as_ref().ok_or(DENIED)?.key
-        };
+        let mut slot = session.merger_setting.lock().await;
+        let key = setting_key(params)?;
         let approval = Approval::snapshot(state, session.id, caller, address, key).await?;
         let granted = slot.as_ref() == Some(&approval);
         if action == "status" || (action == "request" && granted) {
@@ -242,7 +237,9 @@ impl WsCommand for MergerProfile {
             {
                 return Ok(json!({"granted":false}));
             }
-            approval.check(state, session.id).await?;
+            if Approval::snapshot(state, session.id, caller, address, key).await? != approval {
+                return Err(DENIED.into());
+            }
             *slot = Some(approval);
             return Ok(json!({"granted":true}));
         }
@@ -250,39 +247,12 @@ impl WsCommand for MergerProfile {
             return Err(DENIED.into());
         }
 
-        let guard = state.local_profile_lock.clone().lock_owned().await;
-        approval.check(state, session.id).await?;
-        let command = match action {
-            "getSetting" | "createSetting" => {
-                return approval.setting(state, params.get("value")).await
-            }
-            "localProfileList" => LocalProfileCommand::List,
-            "localProfileUseXid" => LocalProfileCommand::UseXid,
-            "localProfilePublicPost" => LocalProfileCommand::PublicPost,
-            _ => return Err(INVALID.into()),
-        };
-        let (keys, identity) = {
-            let user = state.user.read().await;
-            approval.check_user(&user)?;
-            let identity = user.identity_for(caller);
-            (
-                Keys::from_seed(&user.master_seed, address)?,
-                identity.cloned(),
-            )
-        };
-        let operation = Operation {
-            state: state.clone(),
-            address: address.to_string(),
-            params: params.clone(),
-            keys,
-            user_id: approval.user_id.clone(),
-            identity,
-            origin: session.id,
-            delegated: Some(approval),
-            guard,
-        };
-        tokio::spawn(async move { command.execute(operation).await })
-            .await
-            .map_err(|_| "Local profile operation failed".to_string())?
+        // Serialize with permission changes only for the local access. A
+        // revoke and re-grant cannot resurrect an earlier session approval.
+        let _metadata = state.metadata_persistence_lock.lock().await;
+        if state.db_source_epoch(caller) != approval.caller_epoch {
+            return Err(DENIED.into());
+        }
+        approval.setting(state, params.get("value")).await
     }
 }

@@ -39,6 +39,7 @@ pub(crate) use file_sharing::FileSharing;
 mod sidebar_details;
 mod sidebar_peers;
 mod merger_index;
+pub(crate) mod merger_setting;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;
 pub(crate) mod shared_asset;
@@ -19475,7 +19476,7 @@ impl AppState {
     /// Persisted.
     pub async fn remove_permission(&self, address: &str, permission: &str) {
         // A revoked grant cannot race an accepted native profile transaction.
-        let _profiles = if permission == "LOCAL_PROFILE" || permission.starts_with("Merger:") {
+        let _profiles = if permission == "LOCAL_PROFILE" {
             Some(self.local_profile_lock.lock().await)
         } else {
             None
@@ -19513,7 +19514,6 @@ impl AppState {
         }
         self.save_grants().await;
         drop(_metadata);
-        drop(_profiles);
         if matches!(permission, PRIVATE_CHANNELS | "ADMIN") {
             self.private_channel_changes.send_replace(());
         }

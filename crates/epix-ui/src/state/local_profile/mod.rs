@@ -2,7 +2,6 @@
 //! use the normal verified child-manifest pipeline; private groups contain only
 //! authenticated profiles. New groups require version 2 hybrid keys.
 mod boxes;
-pub(crate) mod merger;
 mod protocol;
 mod storage;
 #[cfg(test)]
@@ -34,7 +33,6 @@ pub(crate) enum LocalProfileCommand {
     Verify,
     List,
     LinkXid,
-    UseXid,
 }
 impl LocalProfileCommand {
     pub(crate) fn is_command(cmd: &str) -> bool {
@@ -55,7 +53,6 @@ impl WsCommand for LocalProfileCommand {
             Self::Verify => "localProfileVerify",
             Self::List => "localProfileList",
             Self::LinkXid => "localProfileLinkXid",
-            Self::UseXid => "localProfileUseXid",
         }
     }
     async fn handle(&self, session: &WsSession, params: &Value) -> Result<Value, String> {
@@ -84,11 +81,6 @@ impl WsCommand for LocalProfileCommand {
             return Err("Local profile request exceeds limit".into());
         }
         let state = session.state.clone();
-        let approved_xid = if matches!(self, Self::UseXid) {
-            Some(confirm_xid(session, address, params).await?)
-        } else {
-            None
-        };
         let guard = state.local_profile_lock.clone().lock_owned().await;
         if !state
             .xite_permissions(address)
@@ -111,11 +103,6 @@ impl WsCommand for LocalProfileCommand {
                 user.identity_for(address).cloned(),
             )
         };
-        if let Some((master, auth)) = approved_xid {
-            if master != user_id || identity.as_ref().map(|id| &id.auth_address) != Some(&auth) {
-                return Err("The selected identity changed".into());
-            }
-        }
         let operation = Operation {
             state,
             address: address.to_string(),
@@ -124,7 +111,6 @@ impl WsCommand for LocalProfileCommand {
             user_id,
             identity,
             origin: session.id,
-            delegated: None,
             guard,
         };
         let command = *self;
@@ -134,48 +120,6 @@ impl WsCommand for LocalProfileCommand {
             .await
             .map_err(|_| "Local profile operation failed".to_string())?
     }
-}
-
-async fn confirm_xid(
-    session: &WsSession,
-    address: &str,
-    params: &Value,
-) -> Result<(String, String), String> {
-    let state = &session.state;
-    if !session.wrapper
-        || session.trusted
-        || session.admin
-        || !state.ui_is_loopback().await
-        || state.conn_xite(session.id).as_deref() != Some(address)
-        || !state.is_serving(address).await
-        || state.siteblock_reason(address).await.is_some()
-        || state.local_profile_canonical(address).await? != address
-    {
-        return Err("Publishing an xID requires a local Xite page".into());
-    }
-    let name = string(params, "xid")?;
-    if params.as_object().is_none_or(|args| args.len() != 1) {
-        return Err("Pass only the selected xID".into());
-    }
-    let approved = {
-        let user = state.user.read().await;
-        let identity = user
-            .identity_for(address)
-            .filter(|id| id.xid() == name)
-            .ok_or("Select the matching linked xID")?;
-        (user.master_address.clone(), identity.auth_address.clone())
-    };
-    let body = format!(
-        "Publish <bdi>{}</bdi> as your profile on <bdi>{}</bdi>? This publicly links your xID to your local profile and its history.",
-        crate::state::html_escape(name), crate::state::html_escape(address)
-    );
-    if !state
-        .confirm_to(Some(session.id), address, &body, "Publish xID")
-        .await
-    {
-        return Err("Publication cancelled".into());
-    }
-    Ok(approved)
 }
 
 fn limits() -> Value {
@@ -193,7 +137,6 @@ struct Operation {
     user_id: String,
     identity: Option<epix_user::Identity>,
     origin: u64,
-    delegated: Option<merger::Approval>,
     guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -207,7 +150,6 @@ impl LocalProfileCommand {
             user_id,
             identity,
             origin,
-            delegated,
             guard: _operation,
         } = operation;
         let address = address.as_str();
@@ -222,16 +164,7 @@ impl LocalProfileCommand {
             resolve_profile_xid(&mut result).await;
             return Ok(result);
         }
-        let mut documents = state.local_documents(address, &keys.author).await?;
-        // The signed document is verified before filtering. A merger never
-        // opens private envelopes. Commits reload the complete signed history.
-        if delegated.is_some() {
-            for (_, doc) in &mut documents.docs {
-                doc.private_messages.clear();
-                doc.public_messages
-                    .retain(|record| record["kind"] == "public");
-            }
-        }
+        let documents = state.local_documents(address, &keys.author).await?;
         let own = documents
             .docs
             .iter()
@@ -262,52 +195,15 @@ impl LocalProfileCommand {
                         lookups += 1;
                     }
                 }
-                if let Some(approval) = delegated {
-                    approval.check(&state, origin).await?;
-                    return Ok(json!({
-                        "profiles": view.profiles, "public_messages": view.public_messages,
-                        "truncated": view.truncated, "rejected": view.rejected,
-                    }));
-                }
                 return Ok(view.json());
             }
             _ => {}
-        }
-        if delegated.is_some() && matches!(self, Self::PublicPost) {
-            if let Some(link) = own
-                .profile
-                .as_ref()
-                .map(|p| &p["xid"])
-                .filter(|xid| !xid.is_null())
-            {
-                let matches = identity.as_ref().is_some_and(|id| {
-                    link["name"] == id.xid() && link["author"] == id.auth_address
-                });
-                if !matches {
-                    return Err(
-                        "Select the linked xID or renew its profile proof before posting".into(),
-                    );
-                }
-            }
         }
         let record = self.mutation(&keys, &own, &view, params, identity.as_ref())?;
         if state.user.read().await.master_address != user_id {
             return Err("Local profile changed; reopen this xite".into());
         }
-        if matches!(self, Self::UseXid)
-            && delegated.is_none()
-            && (state.conn_xite(origin).as_deref() != Some(address)
-                || state.ui_restrict().await
-                || !state.ui_is_loopback().await
-                || !state.is_serving(address).await
-                || state.siteblock_reason(address).await.is_some()
-                || state.identity_for(address).await != identity)
-        {
-            return Err("The selected identity or Xite changed".into());
-        }
-        if let Some(approval) = delegated {
-            approval.check(&state, origin).await?;
-        } else if !state
+        if !state
             .xite_permissions(address)
             .await
             .iter()
@@ -424,26 +320,6 @@ impl LocalProfileCommand {
     ) -> Result<Value, String> {
         if matches!(self, Self::Create) {
             return keys.profile(string(params, "display_name")?, own.profile.as_ref());
-        }
-        if matches!(self, Self::UseXid) {
-            let name = string(params, "xid")?;
-            let identity = identity
-                .filter(|id| id.xid() == name)
-                .ok_or("Select the matching linked xID")?;
-            let old = own.profile.as_ref();
-            if old
-                .is_some_and(|profile| !profile["xid"].is_null() && profile["xid"]["name"] != name)
-            {
-                return Err("This profile is already linked to a different xID".into());
-            }
-            // Upgrade a linked legacy profile with its original name first.
-            // Only the final linked record ever reaches disk or peers.
-            let upgraded = old
-                .filter(|profile| !protocol::is_v2(profile) && !profile["xid"].is_null())
-                .map(|profile| keys.link(profile, identity))
-                .transpose()?;
-            let profile = keys.profile(name, upgraded.as_ref().or(old))?;
-            return keys.link(&profile, identity);
         }
         let profile = own.profile.as_ref().ok_or("Create a local profile first")?;
         if matches!(self, Self::LinkXid) {
