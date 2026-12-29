@@ -3,6 +3,7 @@
 //! This is the seam the plugin system extends - each command is a [`WsCommand`],
 //! and plugins register additional commands into the [`CommandRegistry`].
 
+mod file_sharing;
 mod hybrid;
 mod prerequisite;
 pub(super) mod public_file;
@@ -828,6 +829,9 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
+            if file_sharing::COMMANDS.contains(&inner_cmd.as_str()) {
+                return Err("File sharing cannot be accessed through as".into());
+            }
             if inner_cmd == prerequisite::COMMAND {
                 return Err("Xite prerequisites cannot be requested through as".into());
             }
@@ -912,6 +916,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
     let mut cmds: Vec<Arc<dyn WsCommand>> = vec![
         Arc::new(Ping),
         Arc::new(shared_asset::SharedAssetGet),
+        Arc::new(file_sharing::SharingCommand::Get),
+        Arc::new(file_sharing::SharingCommand::Set(Default::default())),
         Arc::new(prerequisite::XitePrerequisite::default()),
         Arc::new(public_file::PublicFile::Get),
         Arc::new(public_file::PublicFile::GetLocal),

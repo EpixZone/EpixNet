@@ -1148,6 +1148,11 @@ impl InboundEdxSource for LiveUpdateSource {
 
 #[async_trait::async_trait]
 impl SignedProvider for AppStateProvider {
+    // Incoming sockets and reverse requests on outgoing links use this provider.
+    fn object_sharing_allowed(&self, id: &ObjId) -> bool {
+        self.state.object_sharing_allowed(id)
+    }
+
     async fn evx_connect(&self, packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         self.state.answer_evx_connect(packet).await
     }
@@ -5981,6 +5986,26 @@ fn update_frame<'a>(
     }
 }
 
+/// A patch can carry the complete file as inserted lines. Use the exact
+/// manifest that accompanies this update, even for a relay. If an active
+/// policy cannot identify a file, omit its patch and let peers fetch it.
+fn retain_shared_diffs(
+    signed: &[u8],
+    diffs: &mut Vec<(String, Vec<u8>)>,
+    allowed: impl Fn(&ObjId) -> bool,
+) {
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(signed) else {
+        diffs.clear();
+        return;
+    };
+    diffs.retain(|(path, _)| {
+        manifest["files"][path.as_str()]["b3"]
+            .as_str()
+            .and_then(ObjId::from_hex)
+            .is_some_and(|id| allowed(&id))
+    });
+}
+
 struct OutboundUpdate<'a> {
     address: &'a str,
     inner_path: &'a str,
@@ -6591,7 +6616,11 @@ impl EdxFetcher for RuntimeEdxFetcher {
         // The pool object remains pinned while its reverse transfer is in flight.
         let receiver_must_pull = pool_object || (!delta_objects.is_empty() && wire_inline.is_empty());
         let body = if pool_object { POOL_OBJECT_MARKER } else { signed.as_slice() };
-        let frame = update_frame(body, &payload, wire_inline);
+        let mut frame = update_frame(body, &payload, wire_inline);
+        // Preserve SHA-only legacy patches when no objects are withheld.
+        if !frame.diffs.is_empty() && !self.state.object_sharing_unrestricted() {
+            retain_shared_diffs(body, &mut frame.diffs, |id| self.state.object_sharing_allowed(id));
+        }
         reg.note_cmd_sent("Update", Some(address));
         let request_guard = UpdateRequestGuard::new(&conn, receiver_must_pull);
         let pushed = send_update_request(
@@ -9687,6 +9716,28 @@ mod tests {
         // A wildly large embedded count can't pre-allocate/OOM: it just runs
         // off the end of the short buffer and returns None.
         assert!(decode_actions(&u64::MAX.to_le_bytes()).is_none());
+    }
+
+    #[test]
+    fn outbound_diffs_omit_withheld_and_unidentified_objects() {
+        let public = ObjId::of(b"public");
+        let root = serde_json::json!({
+            "files": {
+                "visible": { "b3": public.to_string() },
+                "hidden": { "b3": ObjId::of(b"private").to_string() },
+                "legacy": { "sha512": "only" }
+            }
+        });
+        let mut diffs = vec![
+            ("visible".to_string(), vec![1]),
+            ("hidden".to_string(), vec![2]),
+            ("legacy".to_string(), vec![3]),
+            ("missing".to_string(), vec![4]),
+        ];
+        retain_shared_diffs(root.to_string().as_bytes(), &mut diffs, |id| *id == public);
+        assert_eq!(diffs, vec![("visible".to_string(), vec![1])]);
+        retain_shared_diffs(b"invalid", &mut diffs, |_| true);
+        assert!(diffs.is_empty());
     }
 
     #[test]

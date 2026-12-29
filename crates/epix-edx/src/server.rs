@@ -116,6 +116,12 @@ async fn encode_queue_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
 /// node's registry is behind async locks and disk IO.
 #[async_trait::async_trait]
 pub trait SignedProvider: Send + Sync + 'static {
+    /// Consult the current local sharing policy for inventory and uploads.
+    /// Object requests carry only an ID, so the decision must cover all
+    /// paths for those bytes. Standalone providers share their entire store.
+    fn object_sharing_allowed(&self, _id: &ObjId) -> bool {
+        true
+    }
     /// Process an ephemeral guest channel packet, if the node supports it.
     async fn evx_connect(&self, _packet: crate::evx::Packet) -> Option<Vec<u8>> {
         None
@@ -1006,6 +1012,10 @@ const BATCH_BUDGET: usize = MAX_FRAME_LEN - 4096;
 
 /// Answer `GetBitfield`: the object's size plus its present-group runs.
 async fn serve_bitfield(conn: Conn, ctx: Arc<ServeCtx>, stream: u64, obj: ObjId) {
+    if !ctx.provider.object_sharing_allowed(&obj) {
+        let _ = conn.respond(stream, Resp::Err { code: err::NOT_FOUND, msg: obj.to_string() }).await;
+        return;
+    }
     let resp = match ctx.store.info(obj).and_then(|info| {
         Ok(match info {
             Some((size, _)) => {
@@ -1064,15 +1074,12 @@ async fn serve_xite_summary(conn: Conn, ctx: Arc<ServeCtx>, stream: u64, xite: S
     let _ = conn.respond(stream, resp).await;
 }
 
-/// Answer `HasShards`: one packed bit per requested addr, set iff we hold
-/// it complete. Answered for anything held, independent of the volunteer
-/// responsibility predicate (responsibility governs only what we PULL,
-/// never what we serve of what we already have). Needs the store only -
-/// no control provider, no cap.
+/// Answer `HasShards` for complete, shared objects. Volunteer responsibility
+/// governs what we pull independently of what we may advertise.
 async fn serve_shard_mask(conn: Conn, ctx: Arc<ServeCtx>, stream: u64, addrs: Vec<ObjId>) {
     let mut bits = vec![0u8; addrs.len().div_ceil(8)];
     for (i, a) in addrs.iter().enumerate() {
-        if ctx.store.is_complete(*a).unwrap_or(false) {
+        if ctx.provider.object_sharing_allowed(a) && ctx.store.is_complete(*a).unwrap_or(false) {
             bits[i / 8] |= 1 << (i % 8);
         }
     }
@@ -1321,6 +1328,13 @@ async fn serve_range(
         return;
     }
 
+    if !ctx.provider.object_sharing_allowed(&obj) {
+        let _ = conn
+            .respond(stream, Resp::Err { code: err::NOT_FOUND, msg: format!("object {obj}") })
+            .await;
+        return;
+    }
+
     // What actually goes on the wire, not what was asked for: the encoder
     // rounds every range outward to a whole chunk group and adds proof
     // bytes, so a 1-byte range costs a full group. Charging the requested
@@ -1399,12 +1413,13 @@ async fn serve_range(
 
     // Encode on a blocking thread, streaming frames through the writer
     // adapter as they fill — bounded memory, cancellable between frames.
-    let store = ctx.store.clone();
+    let writer_ctx = ctx.clone();
     let now = (ctx.now)();
     let writer_conn = conn.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let mut sink = FrameSink::new(writer_conn, stream, bulk);
-        store.encode_slice(obj, &byte_ranges, &mut sink, now)?;
+        let mut sink = FrameSink::new(writer_conn, stream, bulk, writer_ctx.provider.as_ref(), obj);
+        sink.check_sharing()?;
+        writer_ctx.store.encode_slice(obj, &byte_ranges, &mut sink, now)?;
         sink.finish()
     })
     .await;
@@ -1472,7 +1487,7 @@ async fn serve_many(
     // MAX_MANY_ITEMS * MAX_MANY_ITEM_BYTES per request with no accounting at
     // all, which is the global cap, the foreground yield and reciprocity
     // choking defeated by picking one request type.
-    let Some(mut servable) = many_servable(&conn, ctx.store.clone(), stream, objs).await else {
+    let Some(mut servable) = many_servable(&conn, ctx.clone(), stream, objs).await else {
         return;
     };
     let asked = servable.len();
@@ -1510,11 +1525,9 @@ async fn serve_many(
     // file IO, up to MAX_MANY_ITEMS times. Frames go out through the same
     // blocking senders the range encoder uses, so backpressure and the send
     // stall deadline still apply.
-    let store = ctx.store.clone();
     let writer_conn = conn.clone();
-    let on_served = ctx.on_served.clone();
     let res = tokio::task::spawn_blocking(move || {
-        read_and_frame_many(&store, &writer_conn, stream, servable, now, bulk, on_served)
+        read_and_frame_many(&ctx, &writer_conn, stream, servable, now, bulk)
     })
     .await;
     if let Err(join_err) = res {
@@ -1534,13 +1547,14 @@ async fn serve_many(
 /// INTERNAL and returns None, so the caller must only return, not reply.
 async fn many_servable(
     conn: &Conn,
-    store: Arc<Store>,
+    ctx: Arc<ServeCtx>,
     stream: u64,
     objs: Vec<ObjId>,
 ) -> Option<Vec<(ObjId, u64)>> {
     let sized = tokio::task::spawn_blocking(move || {
         objs.into_iter()
-            .filter_map(|obj| match store.info(obj) {
+            .filter(|obj| ctx.provider.object_sharing_allowed(obj))
+            .filter_map(|obj| match ctx.store.info(obj) {
                 Ok(Some((size, true))) if size <= MAX_MANY_ITEM_BYTES => Some((obj, size)),
                 _ => None,
             })
@@ -1616,55 +1630,53 @@ fn admit_many(
 /// terminal frame goes out unless a send fails first. `on_served` is
 /// credited per item, after the frame carrying it was actually sent.
 fn read_and_frame_many(
-    store: &Store,
+    ctx: &ServeCtx,
     conn: &Conn,
     stream: u64,
     servable: Vec<(ObjId, u64)>,
     now: u64,
     bulk: bool,
-    on_served: Option<ServedHook>,
 ) {
-    let sizes = |items: &[(ObjId, Vec<u8>)]| -> Vec<(ObjId, u64)> {
-        items.iter().map(|(obj, bytes)| (*obj, bytes.len() as u64)).collect()
-    };
-    let credit = |items: Vec<(ObjId, u64)>| {
-        if let Some(hook) = &on_served {
-            for (obj, bytes) in items {
+    // Permissions can change during queue admission, disk reads or a slow
+    // peer's previous frame. Only credit bytes included in the final cut.
+    let send = |mut items: Vec<(ObjId, Vec<u8>)>, last: bool| -> std::io::Result<()> {
+        items.retain(|(obj, _)| ctx.provider.object_sharing_allowed(obj));
+        if items.is_empty() && !last {
+            return Ok(());
+        }
+        let served: Vec<_> = items.iter().map(|(id, bytes)| (*id, bytes.len() as u64)).collect();
+        let frame = Frame { stream, body: FrameBody::Resp { last, resp: Resp::Many { items } } };
+        send_on_lane(conn, frame, bulk)?;
+        if let Some(hook) = &ctx.on_served {
+            for (obj, bytes) in served {
                 hook(obj, bytes);
             }
         }
+        Ok(())
     };
-    let mut batch: Vec<(ObjId, Vec<u8>)> = Vec::new();
+    let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
     for (obj, _) in servable {
-        let bytes = match store.read_bytes(obj, now) {
+        if !ctx.provider.object_sharing_allowed(&obj) {
+            continue;
+        }
+        let bytes = match ctx.store.read_bytes(obj, now) {
             Ok(b) => b,
             Err(_) => continue, // absent/corrupt: silently omitted, client refetches
         };
         let cost = bytes.len() + MANY_ITEM_OVERHEAD;
         if batch_bytes + cost > BATCH_BUDGET && !batch.is_empty() {
-            let out = std::mem::take(&mut batch);
-            batch_bytes = 0;
-            let served = sizes(&out);
-            let frame = Frame {
-                stream,
-                body: FrameBody::Resp { last: false, resp: Resp::Many { items: out } },
-            };
-            if let Err(e) = send_on_lane(conn, frame, bulk) {
+            if let Err(e) = send(std::mem::take(&mut batch), false) {
                 stalled_teardown(conn, &e);
                 return;
             }
-            credit(served);
+            batch_bytes = 0;
         }
         batch_bytes += cost;
         batch.push((obj, bytes));
     }
-    let served = sizes(&batch);
-    let frame =
-        Frame { stream, body: FrameBody::Resp { last: true, resp: Resp::Many { items: batch } } };
-    match send_on_lane(conn, frame, bulk) {
-        Ok(()) => credit(served),
-        Err(e) => stalled_teardown(conn, &e),
+    if let Err(e) = send(batch, true) {
+        stalled_teardown(conn, &e);
     }
 }
 
@@ -1693,7 +1705,9 @@ fn send_on_lane(conn: &Conn, frame: Frame, bulk: bool) -> std::io::Result<()> {
 /// frames pushed onto the connection's outbound queue via blocking_send
 /// (it runs on a spawn_blocking thread). Checks peer-cancel between
 /// frames and reports it as `ErrorKind::Interrupted`.
-struct FrameSink {
+struct FrameSink<'a> {
+    provider: &'a dyn SignedProvider,
+    obj: ObjId,
     conn: Conn,
     stream: u64,
     buf: Vec<u8>,
@@ -1702,15 +1716,32 @@ struct FrameSink {
     bulk: bool,
 }
 
-impl FrameSink {
-    fn new(conn: Conn, stream: u64, bulk: bool) -> Self {
-        Self { conn, stream, buf: Vec::with_capacity(MAX_FRAME_LEN), bulk }
+impl<'a> FrameSink<'a> {
+    fn new(
+        conn: Conn,
+        stream: u64,
+        bulk: bool,
+        provider: &'a dyn SignedProvider,
+        obj: ObjId,
+    ) -> Self {
+        Self { provider, obj, conn, stream, buf: Vec::with_capacity(MAX_FRAME_LEN), bulk }
+    }
+
+    // Stop an in-progress range when sharing is revoked. Bytes already
+    // handed to the transport cannot be recalled.
+    fn check_sharing(&self) -> std::io::Result<()> {
+        if self.provider.object_sharing_allowed(&self.obj) {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("object {}", self.obj)))
+        }
     }
 
     fn send(&mut self, last: bool) -> std::io::Result<()> {
         if self.conn.take_cancelled(self.stream) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "peer cancelled"));
         }
+        self.check_sharing()?;
         let bytes = std::mem::take(&mut self.buf);
         let frame = Frame { stream: self.stream, body: FrameBody::Data { last, bytes } };
         // The error is returned as-is so its KIND survives: `blocking_send`
@@ -1730,7 +1761,7 @@ impl FrameSink {
     }
 }
 
-impl std::io::Write for FrameSink {
+impl std::io::Write for FrameSink<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let mut rest = data;
         while !rest.is_empty() {
@@ -1754,6 +1785,9 @@ impl std::io::Write for FrameSink {
 mod tests {
     mod interest {
         include!("server_interest_tests.rs");
+    }
+    mod sharing {
+        include!("server_sharing_tests.rs");
     }
 
     use super::*;

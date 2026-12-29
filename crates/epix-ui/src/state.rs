@@ -33,6 +33,8 @@ mod xite_removal_transaction;
 mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
+mod file_sharing;
+pub(crate) use file_sharing::FileSharing;
 mod sidebar_details;
 mod sidebar_peers;
 mod merger_index;
@@ -4401,6 +4403,7 @@ pub enum BrowserHost {
 
 pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
+    file_sharing: std::sync::RwLock<Option<file_sharing::Policy>>,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
     addon_profiles: std::sync::Mutex<crate::addons::Profiles>,
     /// Weak self-reference used only to detach cancellation-safe completion
@@ -6375,6 +6378,7 @@ impl AppState {
             .map(|directory| crate::deletion_reserve::DeletionReserve::new(directory.to_path_buf()));
         let state = Arc::new(Self {
             avatar_cache: avatar_cache::AvatarCache::default(),
+            file_sharing: std::sync::RwLock::new(file_sharing::load(persist.data_root.as_deref())),
             local_profile_lock: Arc::new(tokio::sync::Mutex::new(())),
             addon_profiles: std::sync::Mutex::new(crate::addons::Profiles::default()),
             self_weak: std::sync::OnceLock::new(),
@@ -7976,11 +7980,9 @@ impl AppState {
                 settings.ajax_key = prev.ajax_key;
             }
             None => {
-                // Default OFF. This is not "seed what you have" - a node
-                // already serves every chunk it holds, with no toggle. This
-                // one PREFETCHES the entire optional set, so defaulting it on
-                // meant opening a multi-GB xite silently pulled all of it over
-                // Tor. Fetch on demand; seed what that leaves behind.
+                // Default OFF. Bulk prefetch would download an entire optional
+                // collection just by opening a Xite. Fetch on demand and share
+                // held chunks unless the user opted out for those objects.
                 //
                 // A xite can opt its visitors out of prefetch-by-default with
                 // `"autodownloadoptional_default": false` in its content.json
@@ -23857,10 +23859,10 @@ impl AppState {
             .verified_manifest_chains
             .write()
             .expect("verified_manifest_chains") = chains;
-        *self
-            .verified_manifest_contents
-            .write()
-            .expect("verified_manifest_contents") = contents;
+        let mut installed = self.verified_manifest_contents.write().expect("verified_manifest_contents");
+        *installed = contents;
+        self.remember_sharing_bundles(installed.values().flat_map(HashMap::values));
+        drop(installed);
         for canonical in changed {
             self.bump_verified_index_epoch(&canonical);
         }
@@ -24124,6 +24126,7 @@ impl AppState {
                     .collect(),
             );
         }
+        self.remember_sharing_bundles(manifests.iter().map(|manifest| &manifest.content));
         drop(map);
         self.bump_verified_index_epoch(canonical);
     }
@@ -24159,6 +24162,9 @@ impl AppState {
         )?;
         if self.new_xid_slot(canonical, governing) {
             self.insert_xid_slot(canonical, governing, authority_chain, content, &declarations);
+            if content.get("bundles").is_some() {
+                self.remember_sharing_bundles(std::iter::once(content));
+            }
             return Ok(declarations);
         }
         let revoked = {
@@ -24187,6 +24193,7 @@ impl AppState {
             let canonical_contents = contents.entry(canonical.to_string()).or_default();
             canonical_contents.retain(|path, _| !revoked.contains(path));
             canonical_contents.insert(governing.to_string(), content.clone());
+            self.remember_sharing_bundles(std::iter::once(content));
         }
         if !revoked.is_empty() {
             // The dropped descendants were verified under the old `governing`;
