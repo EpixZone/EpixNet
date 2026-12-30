@@ -59,13 +59,15 @@ fn print_help() {
     println!("epix-server {}", env!("EPIX_VERSION"));
     println!("Usage: epix-server [options] [xite address | name.epix | epix://link]");
     println!("       epix-server [--data-dir <folder>] <action> [args...]");
+    println!("       epix-server [--data-dir <folder>] --print-data-dir");
     println!();
     println!("Options:");
-    use epix_ui::paths::{data_dir_help, help_option, help_table};
+    use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys and settings"),
+            print_data_dir_help(),
             help_option(
                 "--browser epix|system",
                 &[
@@ -138,6 +140,22 @@ async fn run(args: Vec<std::ffi::OsString>) {
         builder.create(&root).await.expect("create data root");
         let code = actions::run(action, &cli[1..], &root, env!("EPIX_VERSION")).await;
         std::process::exit(code);
+    }
+    // A script asks where the data is. Answer before a node, a browser or a
+    // data folder exists. An action keeps the option as its own argument.
+    if epix_ui::paths::wants_data_dir(&cli) {
+        // The rest must be a launch this program accepts. A mistyped option
+        // is an error here too, never a folder for some other launch.
+        let launch: Vec<String> = cli
+            .iter()
+            .filter(|arg| *arg != epix_ui::paths::PRINT_DATA_DIR_OPTION)
+            .cloned()
+            .collect();
+        if let Err(error) = launch::Arguments::parse(&launch, DEFAULT_DASHBOARD) {
+            eprintln!("{error}. Use epix-server --help for usage.");
+            std::process::exit(2);
+        }
+        std::process::exit(epix_ui::paths::print_data_dir());
     }
 
     // Accept a raw `epix1…` address, a `.epix` name, or an `epix://…` deep link

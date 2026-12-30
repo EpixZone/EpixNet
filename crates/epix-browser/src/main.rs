@@ -106,13 +106,15 @@ fn print_help() {
     println!("epix-browser {}", env!("EPIX_VERSION"));
     println!("Usage: epix-browser [options] [xite address | name.epix | epix://link]");
     println!("       epix-browser --quit");
+    println!("       epix-browser [--data-dir <folder>] --print-data-dir");
     println!();
     println!("Options:");
-    use epix_ui::paths::{data_dir_help, help_option, help_table};
+    use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys, settings and the browser profile"),
+            print_data_dir_help(),
             help_option(
                 "--background",
                 &["Start the node and tray without opening a window."],
@@ -154,6 +156,21 @@ fn main() {
             Err(error) => { eprintln!("{error}"); std::process::exit(1); }
         }
         return;
+    }
+    // A script asks where the data is. Answer before anything is started or
+    // written: no log file, no login item and no portable registration.
+    if epix_ui::paths::wants_data_dir(&args) {
+        // A pipe or a file gets the line. Without one, the terminal shows it.
+        #[cfg(windows)]
+        attach_parent_console();
+        let code = match data_dir {
+            Ok(_) => epix_ui::paths::print_data_dir(),
+            Err(error) => {
+                eprintln!("{error}. Use epix-browser --help for usage.");
+                2
+            }
+        };
+        std::process::exit(code);
     }
     // Must run before anything prints: as a windows-subsystem app we have no
     // console; adopt the parent's (dev runs from a terminal) or log to a file.
@@ -299,6 +316,43 @@ fn show_error_dialog(message: &str) {
     }
 }
 
+/// Adopt the console of the terminal that started the launcher, if there is
+/// one. AttachConsole wires the std handles to that console. A handle that
+/// already leads to a file or a pipe is put back, so a redirect wins: cmd.exe
+/// redirects (`> file`, `|`, `for /f`) without marking the handles as given,
+/// and AttachConsole alone would send that output to the terminal.
+#[cfg(windows)]
+fn attach_parent_console() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+    let redirected = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+        // SAFETY: both calls take a handle by value and only query it.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let handle = unsafe { GetStdHandle(stream) };
+        let open = !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            && unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN;
+        open.then_some((stream, handle))
+    });
+    // SAFETY: plain FFI call with a constant argument; no pointers involved.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return false;
+    }
+    for (stream, handle) in redirected.into_iter().flatten() {
+        // SAFETY: the handle was this process's own std handle a moment ago
+        // and nothing closed it since.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { SetStdHandle(stream, handle) };
+    }
+    true
+}
+
 /// The launcher has no console of its own on Windows (GUI subsystem, so no
 /// terminal window pops up behind the browser). Printed output still has to
 /// land somewhere: attach to the parent process's console when there is one
@@ -308,14 +362,8 @@ fn show_error_dialog(message: &str) {
 #[cfg(windows)]
 fn attach_console_or_log(data_root: &Path) {
     use std::os::windows::io::IntoRawHandle;
-    use windows_sys::Win32::System::Console::{
-        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-    };
-    // Launched from a terminal: adopt its console. AttachConsole also wires up
-    // the std handles unless they were explicitly redirected (`> file` wins).
-    // SAFETY: plain FFI call with a constant argument; no pointers involved.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    if attach_parent_console() {
         return;
     }
     // Desktop launch (shortcut / epix:// / autostart): log to a file.

@@ -192,6 +192,8 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: Test browser startup, handoff, add-on cache, and local wallet staging
         run: cargo test -p epix-browser --locked
+      - name: Test that the server prints its data folder without starting
+        run: cargo test -p epix-server --locked --test print_data_dir
       - name: Check tray activation while the desktop event loop is idle
         run: >-
           xvfb-run -a cargo test -p epix-browser --locked --bin epix-browser
