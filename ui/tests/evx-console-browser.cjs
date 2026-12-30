@@ -12,7 +12,7 @@ const ceilings = {memory_bytes:64*m,storage_bytes:16*m,process_rss_bytes:128*m,w
 
 // Use the shipped wrapper link and consent renderers in both routing modes.
 const wrapperSource = fs.readFileSync(path.resolve(__dirname,"../media/all.js"),"utf8");
-const methods = ["canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxMobileTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice","evxShown","evxGrantOutcome","evxTerminalTickets","actionEvxRequest"].map(name => {
+const methods = ["xiteOrigin", "canonicalXiteLink","evxDeclaration","evxSessionConsent","evxTerminalResources","evxTerminalPrompt","evxMobileTerminalPrompt","evxSessionHtml","verifyEvent","evxTrackerConsent","evxTrackerFeedHtml","evxPromptBody","evxRunnableOnce","displayChoice","evxShown","evxGrantOutcome","evxTerminalTickets","actionEvxRequest"].map(name => {
   const start = wrapperSource.indexOf("Wrapper.prototype."+name+" = function");
   const end = wrapperSource.indexOf("\n    };",start);
   assert.ok(start>0 && end>start);
