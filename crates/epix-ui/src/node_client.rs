@@ -5,14 +5,15 @@
 //! folder, and each side proves itself with the per-run token kept under
 //! `private`. The token is never sent: a request carries a MAC over a fresh
 //! nonce, and the answer carries one back. A program that took over a stale
-//! port can neither read a request nor forge an answer.
+//! port learns the name that was asked for and nothing else: it gets no
+//! secret, and it cannot forge an answer.
 
 use crate::{
     new_nmh_nonce, nmh_request_mac, nmh_response_mac_valid, NMH_RESOLVE_PATH, NMH_STATUS_PATH,
 };
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The route behind the sidebar's "Save as .zip".
@@ -87,15 +88,24 @@ fn client() -> Result<reqwest::Client, Failure> {
         .map_err(|error| refused(error.to_string()))
 }
 
-/// POST a signed JSON request and return the status with the parsed answer.
-/// `what` names the request in error messages.
+/// What came back for a signed request.
+enum Posted {
+    /// A status and a JSON answer. Its MAC is not checked yet.
+    Answer(u16, Value),
+    /// A page for a person, such as the login page of a dashboard password.
+    Page,
+    /// An answer that is not the JSON a node sends.
+    Garbled(String),
+}
+
+/// POST a signed JSON request. `what` names the request in error messages.
 async fn signed_post(
     endpoint: SocketAddr,
     path: &str,
     body: Value,
     wait: Duration,
     what: &str,
-) -> Result<(u16, Value), Failure> {
+) -> Result<Posted, Failure> {
     let mut response = client()?
         .post(format!("http://{endpoint}{path}"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -106,14 +116,14 @@ async fn signed_post(
         .map_err(|error| unavailable(what, error))?;
     let status = response.status().as_u16();
     if is_page(&response) {
-        return Err(refused(LOGIN_PAGE));
+        return Ok(Posted::Page);
     }
     // Enforce the size cap during the read, not after it. A stale or hostile
     // process on the loopback port could otherwise stream a body without end
     // into memory. Refuse a large Content-Length first, then count the parts.
-    let too_large = || refused(format!("invalid node {what} response: body is too large"));
+    let too_large = || Posted::Garbled(format!("invalid node {what} response: body is too large"));
     if response.content_length().is_some_and(|length| length > MAX_ANSWER as u64) {
-        return Err(too_large());
+        return Ok(too_large());
     }
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = response
@@ -122,13 +132,14 @@ async fn signed_post(
         .map_err(|error| refused(format!("invalid node {what} response: {error}")))?
     {
         if bytes.len() + chunk.len() > MAX_ANSWER {
-            return Err(too_large());
+            return Ok(too_large());
         }
         bytes.extend_from_slice(&chunk);
     }
-    let answer = serde_json::from_slice(&bytes)
-        .map_err(|error| refused(format!("invalid node {what} response: {error}")))?;
-    Ok((status, answer))
+    Ok(match serde_json::from_slice(&bytes) {
+        Ok(answer) => Posted::Answer(status, answer),
+        Err(error) => Posted::Garbled(format!("invalid node {what} response: {error}")),
+    })
 }
 
 fn text<'a>(answer: &'a Value, field: &str) -> Option<&'a str> {
@@ -143,7 +154,18 @@ pub async fn resolve(endpoint: SocketAddr, token: &str, name: &str) -> Result<St
     let mac = nmh_request_mac(token, &nonce, name).map_err(refused)?;
     let request = json!({ "name": name, "nonce": nonce, "mac": mac });
     let wait = Duration::from_secs(30);
-    let (status, answer) = signed_post(endpoint, NMH_RESOLVE_PATH, request, wait, "resolve").await?;
+    let (status, answer) =
+        match signed_post(endpoint, NMH_RESOLVE_PATH, request, wait, "resolve").await? {
+            Posted::Answer(status, answer) => (status, answer),
+            Posted::Garbled(message) => return Err(refused(message)),
+            Posted::Page => {
+                // A node with a dashboard password answers this request with
+                // its login page. Any other program can send a page too, so
+                // ask for proof before blaming a password.
+                confirm(endpoint, token).await?;
+                return Err(refused(LOGIN_PAGE));
+            }
+        };
     if text(&answer, "nonce") != Some(nonce.as_str()) {
         return Err(unauthentic());
     }
@@ -163,12 +185,20 @@ pub async fn resolve(endpoint: SocketAddr, token: &str, name: &str) -> Result<St
 }
 
 /// Prove that the listener at `endpoint` is the node that wrote `token`.
+/// The node answers this request with or without a dashboard password, so
+/// anything but a signed answer comes from another program.
 pub async fn confirm(endpoint: SocketAddr, token: &str) -> Result<(), Failure> {
+    let unauthentic =
+        || Failure::Unauthentic("node status response authentication failed".into());
     let nonce = new_nmh_nonce().map_err(refused)?;
     let mac = nmh_request_mac(token, &nonce, NMH_STATUS_PATH).map_err(refused)?;
     let request = json!({ "nonce": nonce, "mac": mac });
     let wait = Duration::from_secs(10);
-    let (status, answer) = signed_post(endpoint, NMH_STATUS_PATH, request, wait, "status").await?;
+    let Posted::Answer(status, answer) =
+        signed_post(endpoint, NMH_STATUS_PATH, request, wait, "status").await?
+    else {
+        return Err(unauthentic());
+    };
     let payload = text(&answer, "payload");
     let claimed = text(&answer, "mac").unwrap_or_default();
     // The node signs a status it cannot fully serve too, such as with Tor off.
@@ -177,7 +207,7 @@ pub async fn confirm(endpoint: SocketAddr, token: &str) -> Result<(), Failure> {
     {
         Ok(())
     } else {
-        Err(Failure::Unauthentic("node status response authentication failed".into()))
+        Err(unauthentic())
     }
 }
 
@@ -194,10 +224,80 @@ async fn reason(mut response: reqwest::Response) -> String {
     String::from_utf8_lossy(&bytes).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The unfinished archive beside the file it will replace. It is removed
+/// unless the whole archive arrived. A run that is killed leaves it behind,
+/// and the next run for the same file writes over it.
+struct Part {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Part {
+    fn create(path: PathBuf) -> std::io::Result<Self> {
+        let file = std::fs::File::create(&path)?;
+        Ok(Self { path, file: Some(file) })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        match &mut self.file {
+            Some(file) => file.write_all(bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// Put the finished archive in the place of `file`, in one step.
+    fn publish(mut self, file: &Path) -> std::io::Result<()> {
+        if let Some(written) = self.file.take() {
+            written.sync_all()?;
+        }
+        std::fs::rename(&self.path, file)?;
+        // Nothing is left to remove.
+        self.path = PathBuf::new();
+        Ok(())
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // Close before the removal: Windows keeps an open file in place.
+        drop(self.file.take());
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The file to write and the unfinished copy beside it, as `<name>.part`.
+fn destination(output: &Path) -> Result<(PathBuf, PathBuf), Failure> {
+    let cannot = |why: String| refused(format!("Cannot write {}: {why}", output.display()));
+    // A link is written through, as a shell redirect does. Replacing the link
+    // would leave the file it names unchanged.
+    let file = match std::fs::symlink_metadata(output) {
+        Ok(found) if found.file_type().is_symlink() => {
+            std::fs::canonicalize(output).map_err(|error| cannot(error.to_string()))?
+        }
+        _ => output.to_path_buf(),
+    };
+    match std::fs::metadata(&file) {
+        Ok(found) if found.is_dir() => return Err(cannot("it is a folder".into())),
+        Ok(found) if !found.is_file() => return Err(cannot("it is not a regular file".into())),
+        _ => {}
+    }
+    let mut part = file
+        .file_name()
+        .ok_or_else(|| cannot("it does not name a file".into()))?
+        .to_os_string();
+    part.push(".part");
+    let part = file.with_file_name(part);
+    Ok((file, part))
+}
+
 /// Save the node's verified public archive of the xite at `address` as the
 /// file `output`, and return its size. The archive holds the signed public
-/// files only. `output` is replaced in one step, after the whole archive has
-/// arrived: a failure leaves an older file as it was.
+/// files only. It is written to `<output>.part` first and takes the place of
+/// `output` in one step, after the whole archive has arrived: a failure
+/// leaves an older file as it was, and no unfinished copy.
 pub async fn export(
     endpoint: SocketAddr,
     token: &str,
@@ -207,8 +307,31 @@ pub async fn export(
     if epix_core::Address::parse(address).is_err() {
         return Err(refused(format!("{address} is not a xite address")));
     }
+    let (file, part) = destination(output)?;
+    let cannot_write =
+        |error: std::io::Error| refused(format!("Cannot write {}: {error}", output.display()));
     // The archive is not signed, so learn first who is listening.
     confirm(endpoint, token).await?;
+    // Open the unfinished copy before the node builds the archive. A folder
+    // that is missing or read-only fails here, not after minutes of work.
+    let mut part = Part::create(part).map_err(cannot_write)?;
+    let response = request_archive(endpoint, address).await?;
+    let length = response
+        .content_length()
+        .ok_or_else(|| refused("EpixNet sent an archive without a size"))?;
+    receive(response, length, &mut part).await.map_err(|failure| match failure {
+        Received::Network(failure) => failure,
+        Received::Disk(error) => cannot_write(error),
+    })?;
+    part.publish(&file).map_err(cannot_write)?;
+    Ok(length)
+}
+
+/// Ask for the archive and return the answer that carries it.
+async fn request_archive(
+    endpoint: SocketAddr,
+    address: &str,
+) -> Result<reqwest::Response, Failure> {
     // The export is the user's own request, like the sidebar link, so it is
     // sent as a navigation. The node refuses a read it cannot attribute.
     let client = client()?;
@@ -258,50 +381,41 @@ pub async fn export(
     if kind != Some("application/zip") {
         return Err(refused("EpixNet did not answer with an archive"));
     }
-    let length = response
-        .content_length()
-        .ok_or_else(|| refused("EpixNet sent an archive without a size"))?;
-    receive(response, length, output).await
+    Ok(response)
 }
 
-/// Write the archive beside `output`, then move it into place.
+/// Why an archive was not received.
+enum Received {
+    Network(Failure),
+    Disk(std::io::Error),
+}
+
+/// Write the whole archive, `length` bytes, to the unfinished copy.
 async fn receive(
     mut response: reqwest::Response,
     length: u64,
-    output: &Path,
-) -> Result<u64, Failure> {
-    use std::io::Write as _;
-
-    let cannot_write =
-        |error: std::io::Error| refused(format!("Cannot write {}: {error}", output.display()));
-    let folder = match output.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let mut pending = tempfile::Builder::new();
-    pending.prefix(".epix-export-").suffix(".tmp");
-    // A temporary file is private by default. The archive holds public files
-    // only, so it gets the mode of any file the user creates (umask applies).
-    #[cfg(unix)]
-    pending.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    let mut pending = pending.tempfile_in(folder).map_err(cannot_write)?;
+    part: &mut Part,
+) -> Result<(), Received> {
+    let network = |message: String| Received::Network(refused(message));
     let mut received = 0u64;
     loop {
         let chunk = tokio::time::timeout(PART_WAIT, response.chunk())
             .await
-            .map_err(|_| refused("EpixNet stopped sending the archive"))?
-            .map_err(|error| refused(format!("The archive did not arrive whole: {error}")))?;
+            .map_err(|_| network("EpixNet stopped sending the archive".into()))?
+            .map_err(|error| network(format!("The archive did not arrive whole: {error}")))?;
         let Some(chunk) = chunk else { break };
         received += chunk.len() as u64;
         if received > length {
-            return Err(refused("The archive is larger than EpixNet said"));
+            return Err(network("The archive is larger than EpixNet said".into()));
         }
-        pending.write_all(&chunk).map_err(cannot_write)?;
+        part.write(&chunk).map_err(Received::Disk)?;
     }
     if received != length {
-        return Err(refused("The archive did not arrive whole"));
+        return Err(network("The archive did not arrive whole".into()));
     }
-    pending.as_file().sync_all().map_err(cannot_write)?;
-    pending.persist(output).map_err(|error| cannot_write(error.error))?;
-    Ok(length)
+    Ok(())
 }
+
+#[cfg(test)]
+#[path = "node_client/tests.rs"]
+mod tests;

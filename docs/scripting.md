@@ -50,6 +50,9 @@ curl -s "http://127.0.0.1:$port/EpixNet-Internal/Status"    # {"serving":true, .
 
 This request needs no header. `/StatsJson` answers the same way with totals.
 
+With a dashboard password both answer with the login page, as HTML and with
+status 200. Check that the answer is JSON before you trust it.
+
 ## Xite addresses
 
 An address has one of two forms. Both start with `epix1` and use the bech32
@@ -103,6 +106,10 @@ The running EpixNet answers. It uses its cache when the entry is fresh, and
 asks the name registry when it is not. It checks the registry's answer the
 same way it does for the browser. Nothing is downloaded.
 
+When the registry cannot be reached, EpixNet answers from the last entry it
+checked, as it does for the browser. The address can be an older one then,
+if the name has moved since. The exit code is 0 in both cases.
+
 - EpixNet must be running. Without it the answer is exit code 1 with
   `EpixNet is not running for the data folder ...`.
 - A dashboard password blocks it. An address still works, because it needs
@@ -113,9 +120,10 @@ same way it does for the browser. Nothing is downloaded.
   can pass whatever it was given.
 
 `resolve-cache.json` in the data folder holds the names this node resolved
-before. Do not use it in place of `--resolve`. It has no entry for a name
-the node never opened, and an old entry may point at a xite the name has
-left.
+before. Do not read it in place of `--resolve`. It has no entry for a name
+the node never opened, and nothing in it is checked again when you read it.
+`--resolve` asks the registry first and falls back to that file only when
+the registry does not answer.
 
 ## Saving a xite
 
@@ -135,8 +143,13 @@ every file it puts in.
   cache files and all keys and settings.
 - Paths in the zip start at the xite's root. There is no folder named after
   the address. Files are stored, not compressed.
-- The output file is replaced in one step, after the whole archive has
-  arrived. A failed export leaves an older file as it was.
+- The archive is written to `<file>.part` beside the output, and takes the
+  output's place in one step after it has arrived whole. A failed export
+  leaves an older file as it was and removes the `.part` file. A run that is
+  killed can leave the `.part` file. The next run for the same file writes
+  over it.
+- The folder of the output file must exist. A link as the output file is
+  written through to the file it names.
 
 The export fails with exit code 1, and says why, when:
 

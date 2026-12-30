@@ -95,6 +95,14 @@ fn a_name_or_an_export_without_a_running_node_fails_and_starts_nothing() {
     let mistyped = format!("{}q", &DASH[..DASH.len() - 1]);
     let said = failure(&run(server(&home).args(["--resolve", &mistyped])), 1);
     assert!(said.contains("bad checksum"), "{said}");
+    // The file to write is a path, and a path need not be Unicode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let file = std::ffi::OsStr::from_bytes(b"dash-\xff.zip");
+        let said = failure(&run(server(&home).args(["--export-xite", DASH]).arg(file)), 1);
+        assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
+    }
     assert!(names(&home).is_empty());
 }
 
@@ -109,6 +117,7 @@ fn a_request_that_is_not_complete_is_a_usage_error_never_a_launch() {
         &["--export-xite", DASH],
         &["--export-xite", DASH, "dash.zip", "more"],
         &["--print-data-dir", "--resolve", DASH],
+        &["--resolve", DASH, "--print-data-dir"],
         &["--browser", "system", "--resolve", DASH],
         &["--resolve=talk.epix"],
     ] {

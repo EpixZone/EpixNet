@@ -94,7 +94,8 @@ fn a_request_without_a_running_node_fails_and_starts_nothing() {
         &["--resolve", "talk.epix", "blog.epix"],
         &["--background", "--resolve", DASH],
         &["--export-xite", DASH],
-        &["--data-dir", "--resolve", DASH],
+        &["--resolve", DASH, "--print-data-dir"],
+        &["--print-data-dir", "--resolve", DASH],
         &["--resolve=talk.epix"],
     ] {
         let said = failure(&ask(arguments), 2);

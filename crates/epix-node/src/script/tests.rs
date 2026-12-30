@@ -189,12 +189,26 @@ async fn the_running_node_resolves_a_name_and_proves_itself() {
     assert!(error.contains("is not the EpixNet of the data folder"), "{error}");
 }
 
+#[test]
+fn an_answer_that_is_not_the_nodes_names_the_program_that_sent_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = Node { endpoint: "127.0.0.1:42222".parse().unwrap(), token: String::new() };
+    let said = |failure: Failure| explain(failure, folder.path(), &node);
+    assert_eq!(
+        said(Failure::Refused("invalid node resolve response: body is too large".into())),
+        "The program on 127.0.0.1:42222 did not answer as EpixNet: \
+         invalid node resolve response: body is too large"
+    );
+    assert_eq!(said(Failure::Refused("EpixNet said no".into())), "EpixNet said no");
+    assert!(said(Failure::Unreachable(String::new())).contains("is not running"));
+    assert!(said(Failure::Unauthentic(String::new())).contains("is not the EpixNet"));
+}
+
 #[tokio::test]
 async fn a_node_that_has_stopped_is_reported_as_not_running() {
-    // The files of the last run stay in the folder. Nothing listens now.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    drop(listener);
+    // The files of the last run stay in the folder. Nothing listens now:
+    // port 1 is one that no program on a test machine serves.
+    let endpoint: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let warnings = crate::publish_nmh_endpoint(folder.path(), endpoint, &"cd".repeat(32));
     assert!(warnings.is_empty(), "{warnings:?}");

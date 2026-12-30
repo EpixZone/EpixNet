@@ -161,6 +161,11 @@ fn explain(failure: Failure, root: &Path, node: &Node) -> String {
             node.endpoint,
             root.display()
         ),
+        // An answer that is not the node's JSON. The node of the folder
+        // never sends one, so name the program that did.
+        Failure::Refused(message) if message.starts_with("invalid node ") => {
+            format!("The program on {} did not answer as EpixNet: {message}", node.endpoint)
+        }
         Failure::Refused(message) => message,
     }
 }

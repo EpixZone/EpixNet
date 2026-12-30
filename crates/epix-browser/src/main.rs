@@ -162,6 +162,20 @@ fn main() {
         }
         return;
     }
+    // A script asks the running node for an address or an archive. This
+    // starts nothing: the answer comes from the node that already owns the
+    // data folder. It is read first, so that the option beside
+    // --print-data-dir is an error, as it is for epix-server.
+    let script = epix_node::script::take_request(&raw_args);
+    if !matches!(script, Ok(None)) {
+        let usage = |error: String| (2, format!("{error}. Use epix-browser --help for usage."));
+        let outcome = match (&data_dir, script) {
+            (Err(error), _) => Err(usage(error.clone())),
+            (Ok(_), Err(error)) => Err(usage(error)),
+            (Ok(_), Ok(request)) => answer_script(request),
+        };
+        std::process::exit(report_script(outcome));
+    }
     // A script asks where the data is. Answer before anything is started or
     // written: no log file, no login item and no portable registration.
     if epix_ui::paths::wants_data_dir(&args) {
@@ -175,19 +189,6 @@ fn main() {
             }
         };
         std::process::exit(code);
-    }
-    // A script asks the running node for an address or an archive. Like the
-    // folder above, this starts nothing: the answer comes from the node that
-    // already owns the data folder.
-    let script = epix_node::script::take_request(&raw_args);
-    if !matches!(script, Ok(None)) {
-        let usage = |error: String| (2, format!("{error}. Use epix-browser --help for usage."));
-        let outcome = match (&data_dir, script) {
-            (Err(error), _) => Err(usage(error.clone())),
-            (Ok(_), Err(error)) => Err(usage(error)),
-            (Ok(_), Ok(request)) => answer_script(request),
-        };
-        std::process::exit(report_script(outcome));
     }
     // Must run before anything prints: as a windows-subsystem app we have no
     // console; adopt the parent's (dev runs from a terminal) or log to a file.
