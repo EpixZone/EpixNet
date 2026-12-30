@@ -21,6 +21,21 @@ struct Put {
 struct Vote {
     address: String,
     reason: String,
+    #[serde(default, rename = "itemId", deserialize_with = "item_id")]
+    item_id: Option<String>,
+}
+
+// Missing means an address vote. An explicit null must never turn an
+// intended item vote into a vote against the whole source.
+fn item_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+// The parent digest is needed during the local commit only. The persisted
+// V1 ballot format stays identical for address and item votes.
+pub(super) enum Change {
+    Vote { listing: String, ballot: Ballot },
+    Put(Entry),
 }
 
 const DENIED: &str = "This Xite cannot use that directory";
@@ -54,13 +69,23 @@ fn allowed(local: &Snapshot, policy: &Policy, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn can_vote(local: &Snapshot, policy: &Policy, key: &str, xid: &str) -> Result<(), String> {
-    allowed(local, policy, key)?;
-    if !local.listed(key) {
+fn can_vote(
+    local: &Snapshot,
+    policy: &Policy,
+    listing: &str,
+    key: &str,
+    xid: &str,
+) -> Result<(), String> {
+    let blocked = local.blocked(policy);
+    if blocked.contains(listing) || !local.listed(listing) {
         return Err(BLOCKED.into());
     }
+    if blocked.contains(key) {
+        return Err("This item was removed from the directory".into());
+    }
     if local.votes.iter().any(|v| v.key == key && v.xid == xid) {
-        return Err("This xID already voted on this listing".into());
+        let subject = if key == listing { "listing" } else { "item" };
+        return Err(format!("This xID already voted on this {subject}"));
     }
     Ok(())
 }
@@ -71,9 +96,13 @@ async fn vote(
     local: &Snapshot,
     request: Vote,
     xid: &str,
-) -> Result<Snapshot, String> {
-    let key = target_key(&request.address)?;
-    can_vote(local, &a.policy, &key, xid)?;
+) -> Result<Change, String> {
+    let listing = target_key(&request.address)?;
+    let key = match request.item_id {
+        Some(id) => item_key(&request.address, &id)?,
+        None => listing.clone(),
+    };
+    can_vote(local, &a.policy, &listing, &key, xid)?;
     let ballot = ballots::sign(
         &session.state,
         session.address()?,
@@ -85,9 +114,7 @@ async fn vote(
     if ballot.xid != xid {
         return Err(CHANGED.into());
     }
-    let mut delta = Snapshot::empty(&a.index);
-    delta.votes.push(ballot);
-    Ok(delta)
+    Ok(Change::Vote { listing, ballot })
 }
 
 async fn put(
@@ -96,7 +123,7 @@ async fn put(
     local: &Snapshot,
     request: Put,
     xid: &str,
-) -> Result<Snapshot, String> {
+) -> Result<Change, String> {
     let key = target_key(&request.address)?;
     allowed(local, &a.policy, &key)?;
     let previous = local
@@ -122,14 +149,45 @@ async fn put(
     if name != xid {
         return Err(CHANGED.into());
     }
-    let mut delta = Snapshot::empty(&a.index);
-    delta.entries.push(Entry {
+    Ok(Change::Put(Entry {
         xid: name,
         auth,
         signature,
         record,
-    });
-    Ok(delta)
+    }))
+}
+
+impl Change {
+    // Signing can await an xID lookup. Recheck authorization against the
+    // current snapshot while holding the directory mutation lock.
+    pub(super) fn commit(
+        self,
+        current: &Snapshot,
+        policy: &Policy,
+    ) -> Result<Option<Snapshot>, String> {
+        let mut delta = Snapshot::empty(&current.index);
+        match self {
+            Change::Vote { listing, ballot } => {
+                can_vote(current, policy, &listing, &ballot.key, &ballot.xid)?;
+                delta.votes.push(ballot);
+            }
+            Change::Put(e) => {
+                allowed(current, policy, &e.record.key)?;
+                if e.record.references_block(&current.blocked(policy)) {
+                    return Err(BLOCKED.into());
+                }
+                if current
+                    .entries
+                    .iter()
+                    .any(|v| v.id() == e.id() && v.rank() >= e.rank())
+                {
+                    return Err(CHANGED.into());
+                }
+                delta.entries.push(e);
+            }
+        }
+        Ok(Some(delta))
+    }
 }
 
 #[async_trait]
@@ -177,7 +235,7 @@ impl WsCommand for Command {
         let xid = identity.xid();
         let local = state.index_snapshot(&a).await?;
         let args = Value::Object(args);
-        let delta = match self {
+        let change = match self {
             Self::Vote => {
                 vote(
                     s,
@@ -206,25 +264,7 @@ impl WsCommand for Command {
             return Err(CHANGED.into());
         }
         let (_, changed) = state
-            .index_transaction(&a, |current| {
-                if let Some(v) = delta.votes.first() {
-                    can_vote(current, &a.policy, &v.key, &xid)?;
-                }
-                if let Some(e) = delta.entries.first() {
-                    allowed(current, &a.policy, &e.record.key)?;
-                    if e.record.references_block(&current.blocked(&a.policy)) {
-                        return Err(BLOCKED.into());
-                    }
-                    if current
-                        .entries
-                        .iter()
-                        .any(|v| v.id() == e.id() && v.rank() >= e.rank())
-                    {
-                        return Err(CHANGED.into());
-                    }
-                }
-                Ok(Some(delta))
-            })
+            .index_transaction(&a, |current| change.commit(current, &a.policy))
             .await?;
         if changed {
             state

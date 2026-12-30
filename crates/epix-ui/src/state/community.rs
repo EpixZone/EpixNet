@@ -36,21 +36,41 @@ fn valid_key(key: &str) -> bool {
 
 // Compatible with the existing EpixSites removal registry. The signature
 // binds a ballot to one index even when two indexes use the same digest.
+fn commitment(subject: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for field in ["epix-removal-v1", "epix-xite-removal-v1"]
+        .into_iter()
+        .chain(subject.iter().copied())
+    {
+        digest.update((field.len() as u32).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
 fn target_key(address: &str) -> Result<String, String> {
     if !valid_address(address) {
         return Err(INVALID.into());
     }
-    let mut digest = Sha256::new();
-    for field in [
-        "epix-removal-v1",
-        "epix-xite-removal-v1",
-        "address",
-        address,
-    ] {
-        digest.update((field.len() as u32).to_be_bytes());
-        digest.update(field.as_bytes());
+    Ok(commitment(&["address", address]))
+}
+
+// RemovalRegistry item IDs are case-sensitive opaque names, never paths
+// to open locally. Only their source-scoped commitments enter the index.
+fn valid_item_id(id: &str) -> bool {
+    id.len() <= 256
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
+        && !id.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+fn item_key(address: &str, id: &str) -> Result<String, String> {
+    if !valid_address(address) || !valid_item_id(id) {
+        return Err(INVALID.into());
     }
-    Ok(hex::encode(digest.finalize()))
+    Ok(commitment(&["item", address, id]))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -102,6 +122,35 @@ struct Record {
     value: Value,
 }
 
+// Match only a query on this address, including its dotted host form.
+// Never pair an address with a filename or parameter from another link.
+// Keep the original case of the item ID even when the host was uppercase.
+fn references_item(address: &str, suffix: &str, blocked: &BTreeSet<String>) -> bool {
+    let suffix = if suffix
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case(".epix"))
+    {
+        &suffix[5..]
+    } else {
+        suffix
+    };
+    let Some(query) = suffix
+        .strip_prefix("/?")
+        .or_else(|| suffix.strip_prefix('?'))
+    else {
+        return false;
+    };
+    let end = query
+        .find(|c: char| c.is_whitespace() || r#"?#"\'<>()[]"#.contains(c))
+        .unwrap_or(query.len());
+    query[..end].split('&').any(|part| {
+        let Some(("file" | "item", id)) = part.split_once('=') else {
+            return false;
+        };
+        valid_item_id(id) && blocked.contains(&commitment(&["item", address, id]))
+    })
+}
+
 impl Record {
     // A comment, URL or object key on another listing can repeat an
     // address. Drop the signed record as a unit rather than editing it.
@@ -109,12 +158,17 @@ impl Record {
         if blocked.is_empty() || self.value.is_null() {
             return false;
         }
-        let text = self.value.to_string().to_ascii_lowercase();
+        let raw = self.value.to_string();
+        let text = raw.to_ascii_lowercase();
         text.match_indices("epix1").any(|(start, _)| {
             [43, 63].into_iter().any(|len| {
-                text.get(start..start + len)
-                    .and_then(|addr| target_key(addr).ok())
-                    .is_some_and(|key| blocked.contains(&key))
+                let Some(address) = text.get(start..start + len) else {
+                    return false;
+                };
+                let Ok(key) = target_key(address) else {
+                    return false;
+                };
+                blocked.contains(&key) || references_item(address, &raw[start + len..], blocked)
             })
         })
     }
@@ -324,6 +378,6 @@ impl Snapshot {
               "slot":r.slot,"value":r.value,"clock":r.clock}))
             })
             .collect();
-        json!({"version":1,"entries":entries,"counts":counts,"minimum":policy.minimum,"percent":policy.percent})
+        json!({"version":1,"itemVotes":true,"entries":entries,"counts":counts,"minimum":policy.minimum,"percent":policy.percent})
     }
 }

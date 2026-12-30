@@ -22,7 +22,7 @@ Add the following setting to the root manifest and sign it with the Xite key.
 }
 ```
 
-The minimum is 1 through 2,048 distinct removal voters per address. The
+The minimum is 1 through 2,048 distinct removal voters per target. The
 percentage is an integer from 51 through 100. The example accepts 12 remove
 and 4 keep. It leaves a listing with 10 remove and 4 keep visible.
 
@@ -59,7 +59,7 @@ await frame.cmd("communityIndexPut", { address, slot: "listing", value: null })
 ```
 
 * `communityIndexList` returns version 1, visible entries and counts keyed by
-  address digest. Each entry has `key`, `address`, `xid`, `slot`, `clock` in
+  address or item digest. Each entry has `key`, `address`, `xid`, `slot`, `clock` in
   milliseconds and `value`. A count contains `remove`, `total`, `removed`
   and `own` (the selected xID's choice or null). A listing with no votes
   may have no count. Refresh on a `setSiteInfo` event named `community_index`.
@@ -74,8 +74,46 @@ await frame.cmd("communityIndexPut", { address, slot: "listing", value: null })
 * `communityIndexVote` takes a listed address and one of `keep`, `malware`,
   `abuse` or `scam`. All choices except keep count towards removal. Show
   the user the target and public nature of the action before submitting.
-  Each xID has one vote per address in this index across all linked devices.
+  Each xID has one vote per target in this index across all linked devices.
   A conflicting keep wins when merging unsettled votes.
+
+## Vote on an item in a listed Xite
+
+Check for `itemVotes === true` in the list response before offering item votes
+or showing a moderated item list. An older node can still serve address listings.
+Never retry a failed item vote as an address vote.
+
+```js
+const itemId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const key = RemovalRegistry.targetKey("epix-xite-removal-v1", "item", { address, itemId })
+const result = await frame.cmd("communityIndexList", {})
+const listed = result.entries.some(entry => entry.address === address && entry.slot === "listing")
+const ballot = result.counts[key]
+if (result.itemVotes === true && listed && !ballot?.removed && !ballot?.own) {
+  // Only after the user confirms the item and choice.
+  await frame.cmd("communityIndexVote", { address, itemId, reason: "abuse" })
+}
+```
+
+Use a stable ID from the source's signed catalog. IDs are case sensitive,
+1 to 256 ASCII characters long, and match `[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}`.
+Slash-separated components cannot be empty, `.` or `..`. Omit `itemId` entirely
+for a vote on an address. An explicit null or malformed ID fails.
+
+The same minimum and percentage apply independently to each item, its source
+and its siblings. EpixNet checks the source listing before signing and again
+before saving. It never fetches the item. The client must verify membership
+against the source's signed data, check that the parent listing is visible
+and exclude removed items before search, paging, totals and opening links.
+Refresh these decisions when the source or index changes.
+
+Compute item keys using the encoding below with the fields
+`epix-removal-v1`, `epix-xite-removal-v1`, `item`, the canonical source
+address and the item ID. The index stores the same signed digest ballots
+for both kinds of target. It needs no item listings. Keep names, file IDs,
+paths, thumbnails and links in the source catalog. Anyone who knows the
+address and ID can test the digest. Item removal hides that ID in this
+index even after a rename or move. A new ID or source is a separate target.
 
 ## Verification, replication and privacy
 
@@ -101,9 +139,12 @@ keep votes. Unrelated records can still synchronize. Already admitted records
 are checked offline for signature integrity on restart.
 
 Each peer combines verified replies to a poll with local votes before applying
-the rule. A peer that accepts a removal keeps the deciding ballots and drops
-every slot for that address. It also discards records that quote the literal
-blocked address in their metadata. It atomically replaces the current file in
+the rule. A peer that accepts a removal keeps the deciding ballots. Address
+removal drops every slot for that address. Item removal leaves the source address
+unblocked. Peers also discard records that quote a blocked address
+or a recognized direct link to a removed item (`?file=` or `?item=`).
+This includes a listing that embeds such a link, because a signed record
+cannot be edited. Each peer atomically replaces the current file in
 `private/community-index/` and rejects stale submissions under the same key.
 Removing the index from the node also removes that local snapshot.
 

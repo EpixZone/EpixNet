@@ -211,3 +211,58 @@ async fn community_background_sweep_pulls_only_removal_proof_after_discovery() {
         .await;
     assert!(result.is_err(), "a new peer re-added a blocked address");
 }
+
+#[tokio::test]
+async fn community_item_removal_crosses_edx_without_publishing_item_metadata() {
+    let (root, index, source) = fixture();
+    let writer = Node::start("writer", &index, &root).await;
+    let item_id = "4a3ddc10b52a3988c98f381cb05d1bf3";
+    writer.select(&index, "edxitemauthor").await;
+    writer
+        .run(
+            &index,
+            "communityIndexPut",
+            json!({"address":source,"slot":"listing","value":{"name":"Media collection"}}),
+        )
+        .await;
+    writer
+        .run(
+            &index,
+            "communityIndexPut",
+            json!({"address":source,"slot":"note","value":{
+                "url":format!("epix://{source}/?file={item_id}"), "title":"private example.mp4"
+            }}),
+        )
+        .await;
+    for n in 0..10 {
+        writer.select(&index, &format!("edxitemvoter{n}")).await;
+        writer
+            .run(
+                &index,
+                "communityIndexVote",
+                json!({"address":source,"itemId":item_id,"reason":"abuse"}),
+            )
+            .await;
+    }
+
+    // A new peer only needs the index. No copy of the source or its
+    // catalog, item names or IDs is required to verify the decision.
+    let reader = Node::start("reader", &index, &root).await;
+    reader.state.add_peers(&index, [writer.peer.clone()]).await;
+    let view = reader.run(&index, "communityIndexList", json!({})).await;
+    assert_eq!(view["itemVotes"], true);
+    assert_eq!(view["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(view["entries"][0]["address"], source);
+    let counts = view["counts"].as_object().unwrap();
+    assert_eq!(counts.len(), 1);
+    let (key, count) = counts.iter().next().unwrap();
+    assert_eq!(key.len(), 64);
+    assert_eq!(count["removed"], true);
+    assert_eq!(count["remove"], 10);
+    let raw = reader.state.community_export(&index).await.unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    for term in [item_id, "private example.mp4", "itemId", "itemVotes"] {
+        assert!(!text.contains(term));
+    }
+    assert_eq!(raw, writer.state.community_export(&index).await.unwrap());
+}
