@@ -33,7 +33,11 @@ mod xite_removal_transaction;
 mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
+mod optional_pages;
+pub use optional_pages::is_optional_page;
 mod download_removal;
+mod file_join;
+mod sparse_mirror;
 mod file_sharing;
 pub(crate) use file_sharing::FileSharing;
 mod sidebar_details;
@@ -490,6 +494,18 @@ pub trait EdxFetcher: Send + Sync {
         len: u64,
     ) -> Result<Option<Vec<u8>>, String>;
 
+    /// Fetch only the groups covering this pinned object range. Never fall
+    /// back to HTTP streaming, which can start a full background download.
+    async fn fetch_exact_range(
+        &self,
+        _address: &str,
+        _inner_path: &str,
+        _object: EdxObjectRef,
+        _range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        Err("Exact range transfer unavailable".into())
+    }
+
     /// Push a signed update to a single `peer` over EDX (the `Req::Update`
     /// message: the content.json `signed` body, `modified` version, per-file
     /// update `payload` (regular-file diffs plus inline merge-record deltas),
@@ -603,6 +619,11 @@ pub trait EdxFetcher: Send + Sync {
         peer: PeerAddr,
         after: u64,
     ) -> Result<(Vec<(String, i64)>, u64), String>;
+
+    /// A verified local range returned without calling the network fetcher.
+    fn note_cached_range(
+        &self, _address: &str, _path: &str, _object: EdxObjectRef, _range: std::ops::Range<u64>,
+    ) {}
 
     /// Live transfer telemetry for one file: which peers are serving it,
     /// at what rate, what is in flight and what failed. `Value::Null` when
@@ -1263,9 +1284,12 @@ const MAX_REHOME_OBJECTS: usize = 128;
 const MAX_REHOME_CANDIDATES_PER_OBJECT: usize = 8;
 const MAX_REHOME_CANDIDATES_TOTAL: usize = 512;
 const MAX_VERIFIED_MANIFESTS_PER_XITE: usize = 100_000;
-const MAX_VERIFIED_WALK_ENTRIES_PER_XITE: usize = 100_000;
+const MAX_VERIFIED_WALK_ENTRIES_PER_XITE: usize = XiteStorage::MAX_WALK_ENTRIES;
 const MAX_VERIFIED_DECLARATIONS_PER_MANIFEST: usize = 100_000;
-const MAX_VERIFIED_DECLARATIONS_PER_XITE: usize = 100_000;
+// A declaration is a physical chunk. Allow multiple chunks per logical
+// object and room for old and new generations during key rotation. Each
+// signed unit still has its original declaration and transfer limits.
+const MAX_VERIFIED_DECLARATIONS_PER_XITE: usize = 512_000;
 const MAX_DB_SCHEMA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DB_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_XITE_REMOVAL_INTENTS: usize = 100_000;
@@ -4100,7 +4124,8 @@ impl OptionalProgress {
             } else {
                 0.0
             },
-            "files": self.files.iter().map(|f| json!({
+            // Keep exact counters without serializing 100k rows for every update.
+            "files": self.files.iter().take(256).map(|f| json!({
                 "path": f.path,
                 "size": f.size,
                 "state": f.state.as_str(),
@@ -12195,7 +12220,7 @@ impl AppState {
 
     /// A stored file's (size, mtime-in-nanos), or `None` if it is absent.
     fn file_size_mtime(storage: &XiteStorage, rel: &str) -> Option<(u64, i64)> {
-        let meta = storage.path(rel).ok().and_then(|p| std::fs::metadata(p).ok())?;
+        let meta = storage.complete_metadata(rel)?;
         let mtime = meta
             .modified()
             .ok()
@@ -18144,7 +18169,7 @@ impl AppState {
     /// root-only lookup misses). Returns `(entry, dir, optional)` where `dir`
     /// is the declaring content.json's directory (`""` for the root) - paths
     /// inside the entry (e.g. a bigfile's `piecemap`) are relative to it.
-    async fn declared_entry(&self, address: &str, inner_path: &str,
+    pub(crate) async fn declared_entry(&self, address: &str, inner_path: &str,
     ) -> Option<(Value, String, bool)> {
         let canonical = {
             let xites = self.xites.read().await;
@@ -18442,12 +18467,8 @@ impl AppState {
                 // Presence by stat, never by hash: one Files-tab render over
                 // a media xite must not re-read gigabytes. A corrupt file at
                 // the right size is the verify command's job to flag.
-                let is_downloaded = optional_file_present(
-                    &xite.storage,
-                    &stats,
-                    &f.inner_path,
-                    f.size,
-                    f.bigfile);
+                let stat = stats.get(&f.inner_path);
+                let is_downloaded = f.present(&xite.storage, stat);
                 if optional_row_excluded(
                     &f,
                     is_downloaded,
@@ -18457,32 +18478,17 @@ impl AppState {
                 ) {
                     return None;
                 }
-                let stat = stats.get(&f.inner_path);
-                // Seeders: peers whose hashfield advertises the file, plus us.
-                let peer = peer_fields.iter().filter(|hf| hf.has_hash(&f.sha512)).count()
-                    + is_downloaded as usize;
-                let mut row = json!({
-                    "inner_path": f.inner_path,
-                    "size": f.size,
-                    "sha512": f.sha512,
-                    "is_downloaded": is_downloaded,
-                    "is_pinned": pinned.contains(&f.inner_path),
-                    "uploaded": stat.map(|s| s.uploaded).unwrap_or(0),
-                    "peer": peer,
-                    "time_downloaded": optional_time_downloaded(
-                        &xite.storage,
-                        stat.map(|s| s.time_downloaded),
-                        is_downloaded,
-                        &f.inner_path,
-                    ),
-                });
+                let peers = peer_fields.iter().filter(|hf| hf.has_hash(&f.sha512)).count();
+                let mut row = f.row(
+                    &xite.storage, stat, is_downloaded, pinned.contains(&f.inner_path), peers,
+                );
                 // A partial bigfile reports the piece size it wants live
                 // progress for, filled in after the sort+trim below so a
                 // Files-tab render never walks transfer rows for files it
                 // won't show.
-                if let Some(piece_size) =
-                    add_bigfile_row_fields(&mut row, &f, is_downloaded, &downloading)
-                {
+                if let Some(piece_size) = add_bigfile_row_fields(
+                    &mut row, &f, is_downloaded, downloading.contains(&f.inner_path),
+                ) {
                     bigfile_piece_sizes.insert(f.inner_path.clone(), piece_size);
                 }
                 Some(row)
@@ -18518,57 +18524,52 @@ impl AppState {
         }
     }
 
-    /// Info for one optional file, or null. `optionalFileInfo`. For a big file
-    /// (>1MB with a `piecemap`) it also carries the piece layout (Bigfile).
-    pub async fn optional_file_info(&self, address: &str, inner_path: &str,
+    /// Resolve one verified root or child declaration. Media players call
+    /// this once per chunk, so never list or stat the rest of the Xite here.
+    pub async fn optional_file_info(
+        &self,
+        address: &str,
+        inner_path: &str,
     ) -> Result<Value, String> {
-        let mut info = self
-            .optional_file_list(address, "all", "", 0)
-            .await?
-            .into_iter()
-            .find(|f| f["inner_path"] == inner_path)
-            .unwrap_or(Value::Null);
-        if info.is_null() {
-            info = self.child_optional_info(address, inner_path).await?;
+        let Some((entry, dir, true)) = self.declared_entry(address, inner_path).await else {
+            if !self.has_any_alias(address).await {
+                return Err("unknown xite".into());
+            }
+            return Ok(Value::Null);
+        };
+        let f = DeclaredOptional::from_entry(inner_path.to_string(), &entry);
+        let (storage, stat, pinned, downloading) = {
+            let xites = self.xites.read().await;
+            let x = self.resolve_xite(&xites, address).ok_or("unknown xite")?;
+            let downloading = f.bigfile
+                && x.optional_progress.as_ref().is_some_and(|p| {
+                    p.files.iter().any(|f| f.path == inner_path && f.state == OptFileState::Active)
+                });
+            (
+                x.storage.clone(),
+                x.settings.cache.optional_stats.get(inner_path).cloned(),
+                x.pinned.contains(inner_path),
+                downloading,
+            )
+        };
+        let downloaded = f.present(&storage, stat.as_ref());
+        // The single-file API counts just this node, unlike the dashboard list.
+        let mut info = f.row(&storage, stat.as_ref(), downloaded, pinned, 0);
+        if let Some(piece_size) = add_bigfile_row_fields(&mut info, &f, downloaded, downloading) {
+            let sizes = HashMap::from([(f.inner_path, piece_size)]);
+            self.fill_bigfile_piece_progress(address, std::slice::from_mut(&mut info), &sizes).await;
         }
         if let Value::Object(map) = &mut info {
-            // Cosmetic parity with EpixNet's file_optional db row: count
-            // ourselves as the one known peer once the file is downloaded.
-            let downloaded = map.get("is_downloaded").and_then(|v| v.as_bool()).unwrap_or(false);
-            map.insert("peer".into(), json!(u8::from(downloaded)));
-            self.add_bigfile_fields(address, inner_path, map).await;
+            Self::add_bigfile_fields(&entry, &dir, map);
         }
         Ok(info)
     }
 
-    /// Optional-file info from the governing child content.json, for the files
-    /// the root scan misses: user content declares its optional files in
-    /// `data/users/<auth>/content.json`. Null when undeclared or not optional.
-    async fn child_optional_info(&self, address: &str, inner_path: &str) -> Result<Value, String> {
-        let Some((f, true)) = self.file_info_any(address, inner_path).await else {
-            return Ok(Value::Null);
-        };
-        let (storage, is_pinned) = {
-            let xites = self.xites.read().await;
-            let x = xites.get(address).ok_or("unknown xite")?;
-            (x.storage.clone(), x.pinned.contains(inner_path))
-        };
-        Ok(json!({
-            "inner_path": f.inner_path,
-            "size": f.size,
-            "sha512": f.sha512,
-            // Stat, not hash: display info, same reasoning as the list.
-            "is_downloaded": f.size >= 0 && storage.present_at_size(inner_path, f.size as u64),
-            "is_pinned": is_pinned,
-        }))
-    }
-
     /// Add the Bigfile piece layout to an optional-file info object when the
     /// entry is >1MB and declared with a `piecemap`.
-    async fn add_bigfile_fields(
-        &self,
-        address: &str,
-        inner_path: &str,
+    fn add_bigfile_fields(
+        entry: &Value,
+        dir: &str,
         map: &mut serde_json::Map<String, Value>,
     ) {
         let size = map
@@ -18578,9 +18579,6 @@ impl AppState {
         if size <= 1024 * 1024 {
             return;
         }
-        let Some((entry, dir, _)) = self.declared_entry(address, inner_path).await else {
-            return;
-        };
         let piece_size = entry
             .get("piece_size")
             .and_then(epix_content::verify::exact_nonnegative_size)
@@ -18601,8 +18599,7 @@ impl AppState {
     /// On-disk size of a xite file (for HTTP Range / Content-Range).
     pub async fn file_size(&self, address: &str, inner_path: &str) -> Option<u64> {
         let storage = self.xites.read().await.get(address)?.storage.clone();
-        let path = storage.path(inner_path).ok()?;
-        std::fs::metadata(path).ok().map(|m| m.len())
+        storage.complete_metadata(inner_path).map(|m| m.len())
     }
 
     /// The declared size of a big file (an entry carrying a `piecemap`), or
@@ -19271,7 +19268,7 @@ impl AppState {
         let size = metadata
             .get("size")
             .and_then(epix_content::verify::exact_nonnegative_size)?;
-        let disk = std::fs::metadata(xite.storage.path(inner_path).ok()?).ok()?;
+        let disk = xite.storage.complete_metadata(inner_path)?;
         if disk.len() != size as u64 || policy.wants_complete(inner_path) {
             return None;
         }
@@ -23038,6 +23035,25 @@ impl AppState {
         Some(fetcher.fetch_range(address, inner_path, start, len).await)
     }
 
+    pub(crate) async fn edx_fetch_exact_range(
+        &self,
+        address: &str,
+        inner_path: &str,
+        object: EdxObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        let fetcher = self.edx_fetcher.read().await.clone().ok_or("EDX unavailable")?;
+        fetcher.fetch_exact_range(address, inner_path, object, range).await
+    }
+
+    pub(crate) async fn edx_note_cached_range(
+        &self, address: &str, path: &str, object: EdxObjectRef, range: std::ops::Range<u64>,
+    ) {
+        if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+            fetcher.note_cached_range(address, path, object, range);
+        }
+    }
+
     /// Live EDX transfer telemetry for one file (the player's stats panel).
     /// `Null` with no fetcher installed or nothing tracked for the file.
     pub async fn edx_transfer_stats(
@@ -23426,9 +23442,19 @@ impl AppState {
         if epix_blob::ObjId::of(bytes) != id {
             return Err(format!("EDX bytes for {address}/{inner_path} do not match {id}"));
         }
-        let (canonical, storage, manifest_permit) = self
+        let permit = self
             .edx_materialize_permit(address, inner_path, id, authority)
             .await?;
+        self.install_permitted_bytes(address, inner_path, bytes, permit).await
+    }
+
+    async fn install_permitted_bytes(
+        &self,
+        address: &str,
+        inner_path: &str,
+        bytes: &[u8],
+        (canonical, storage, manifest_permit): (String, XiteStorage, MaterializePermit),
+    ) -> Result<(), String> {
         let staged = manifest_permit.is_staged();
         let (destination, destination_inner) =
             manifest_permit.destination(&storage, inner_path);
@@ -23458,9 +23484,19 @@ impl AppState {
         id: epix_blob::ObjId,
         authority: Option<&EdxMaterializeAuthority>,
     ) -> Result<(), String> {
-        let (canonical, storage, mut manifest_permit) = self
+        let permit = self
             .edx_materialize_permit(address, inner_path, id, authority)
             .await?;
+        self.install_permitted_object(address, inner_path, id, permit).await
+    }
+
+    async fn install_permitted_object(
+        &self,
+        address: &str,
+        inner_path: &str,
+        id: epix_blob::ObjId,
+        (canonical, storage, mut manifest_permit): (String, XiteStorage, MaterializePermit),
+    ) -> Result<(), String> {
         let store = self.edx_store().await.ok_or("no EDX store")?;
         if let MaterializePermit::Staged { lease, staged_inner } = &mut manifest_permit {
             *staged_inner = lease.register_staged(
@@ -25155,14 +25191,7 @@ impl AppState {
     }
 
     fn stored_manifest_paths_bounded(storage: &XiteStorage) -> Result<Vec<String>, String> {
-        let mut manifests = storage
-            .list_files_checked(MAX_VERIFIED_WALK_ENTRIES_PER_XITE)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|inner_path| {
-                inner_path != "content.json" && inner_path.ends_with("/content.json")
-            })
-            .collect::<Vec<_>>();
+        let mut manifests = storage.list_child_manifests().map_err(|error| error.to_string())?;
         if manifests.len().saturating_add(1) > MAX_VERIFIED_MANIFESTS_PER_XITE {
             return Err(format!(
                 "stored manifest walk exceeds {} manifests",
@@ -30799,6 +30828,36 @@ impl AppState {
         }
     }
 
+    // New files have no exact declaration yet. Walk just their ancestors
+    // instead of copying and sorting every accepted page for each write.
+    fn accepted_file_parent(&self, canonical: &str, path: &str) -> Option<String> {
+        let chains = self.verified_manifest_chains.read().expect("verified_manifest_chains");
+        let contents = self.verified_manifest_contents.read().expect("verified_manifest_contents");
+        let chains = chains.get(canonical)?;
+        let contents = contents.get(canonical)?;
+        if !chains.get("content.json")?.is_empty() || !contents.contains_key("content.json") {
+            return None;
+        }
+        let prefixes = path.rmatch_indices('/').map(|(i, _)| i + 1).chain([0]);
+        for end in prefixes {
+            let candidate = format!("{}content.json", &path[..end]);
+            let Some(content) = contents.get(&candidate) else { continue };
+            let Some(chain) = chains.get(&candidate) else { continue };
+            if end != 0 && (chain.last() != Some(&candidate)
+                || !chain.iter().all(|parent| contents.contains_key(parent)))
+            {
+                continue;
+            }
+            if content.get("user_contents").is_some() {
+                if let Some((user, _)) = path[end..].split_once('/') {
+                    return Some(format!("{}{user}/content.json", &path[..end]));
+                }
+            }
+            return Some(candidate);
+        }
+        None
+    }
+
     pub async fn content_inner_path(&self, address: &str, inner_path: &str) -> String {
         if inner_path == "content.json" || inner_path.ends_with("/content.json") {
             return inner_path.to_string();
@@ -30829,68 +30888,8 @@ impl AppState {
             }
         }
 
-        let chains = self
-            .verified_manifest_chains
-            .read()
-            .expect("verified_manifest_chains")
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let contents = self
-            .verified_manifest_contents
-            .read()
-            .expect("verified_manifest_contents")
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let accepted_root = chains
-            .get("content.json")
-            .is_some_and(Vec::is_empty)
-            && contents.contains_key("content.json");
-        if accepted_root {
-            let mut manifests = contents.keys().cloned().collect::<Vec<_>>();
-            manifests.sort_by(|left, right| {
-                right
-                    .matches('/')
-                    .count()
-                    .cmp(&left.matches('/').count())
-                    .then_with(|| right.cmp(left))
-            });
-            for governing in manifests {
-                let valid_chain = chains.get(&governing).is_some_and(|chain| {
-                    if governing == "content.json" {
-                        chain.is_empty()
-                    } else {
-                        chain.last() == Some(&governing)
-                            && chain.iter().all(|path| contents.contains_key(path))
-                    }
-                });
-                if !valid_chain {
-                    continue;
-                }
-                let directory = governing
-                    .strip_suffix("/content.json")
-                    .unwrap_or("");
-                let relative = if directory.is_empty() {
-                    Some(inner_path)
-                } else {
-                    inner_path.strip_prefix(&format!("{directory}/"))
-                };
-                let Some(relative) = relative else { continue };
-                let content = &contents[&governing];
-                if content.get("user_contents").is_some() {
-                    if let Some((user_segment, _)) = relative.split_once('/') {
-                        let prefix = if directory.is_empty() {
-                            user_segment.to_string()
-                        } else {
-                            format!("{directory}/{user_segment}")
-                        };
-                        return format!("{prefix}/content.json");
-                    }
-                }
-                return governing;
-            }
-            return "content.json".to_string();
+        if let Some(path) = self.accepted_file_parent(&canonical, inner_path) {
+            return path;
         }
 
         // Before any root has been accepted, retain the local draft behavior
@@ -34220,13 +34219,10 @@ impl AppState {
             }
         };
         tally(content.as_ref().and_then(|c| c.get("files_optional")), "");
-        for child in storage.list_files().unwrap_or_else(|e| {
+        for child in storage.list_child_manifests().unwrap_or_else(|e| {
             eprintln!("optional tally: xite file walk failed: {e}");
             Vec::new()
         }) {
-            if !child.ends_with("/content.json") {
-                continue; // the root's was tallied from memory above
-            }
             let Ok(bytes) = storage.read(&child) else { continue;
             };
             let Ok(child_json) = serde_json::from_slice::<Value>(&bytes) else {
@@ -34442,6 +34438,18 @@ impl AppState {
         size: i64,
         asker: Option<u64>,
     ) {
+        self.prompt_optional_access(address, inner_path, size, asker, true);
+    }
+
+    /// Range readers retry after consent and never enqueue a full-file job.
+    pub(crate) fn prompt_optional_access(
+        self: &Arc<Self>,
+        address: &str,
+        inner_path: &str,
+        size: i64,
+        asker: Option<u64>,
+        request_file: bool,
+    ) {
         if !self.optional_prompts.lock().unwrap().insert(address.to_string()) {
             return;
         }
@@ -34467,10 +34475,7 @@ impl AppState {
                 )
             };
             if state.confirm_to(asker, &address, &body, "Download").await {
-                // The prompt was raised by ONE file; enable the toggle but fetch
-                // just that file here (trigger_download = false), not the whole
-                // optional set.
-                if state.set_download_optional(&address, true, false).await {
+                if state.set_download_optional(&address, true, false).await && request_file {
                     let _ = state.request_optional_file(&address, &inner_path).await;
                 }
                 state.push_xite_info(&address).await;
@@ -34738,7 +34743,8 @@ impl AppState {
     /// under two of them is still one download.
     async fn optional_scope_owed(&self, address: &str, dirs: &Option<Vec<String>>) -> usize {
         match dirs {
-            None => self.missing_optional_files(address, None).await.len(),
+            None => self.missing_optional_files(address, None).await.len()
+                + self.missing_optional_pages(address, None).await.len(),
             Some(dirs) => {
                 let mut paths = std::collections::HashSet::new();
                 for d in dirs {
@@ -35709,9 +35715,10 @@ impl AppState {
             key: address.to_string(),
         };
 
+        let page_failures = self.fetch_optional_pages(address, directory).await;
         let todo = self.missing_optional_files(address, directory).await;
         if todo.is_empty() {
-            return (0, 0, false);
+            return (0, page_failures, false);
         }
         let total = todo.len();
         self.log("INFO", format!("Downloading {total} optional file(s) for {address}"),
@@ -35732,7 +35739,7 @@ impl AppState {
         // have the files) and retries only the failures. Bounded so the pass
         // always terminates; the startup resume remains the restart-level retry.
         const ROUNDS: usize = 3;
-        let (mut fetched, mut failed) = (0usize, 0usize);
+        let (mut fetched, mut failed) = (0usize, page_failures);
         let mut bytes_done: u64 = 0;
         let mut cancelled = false;
         // (snapshot index, path, size) - indices stay stable across rounds so
@@ -35927,7 +35934,7 @@ impl AppState {
             .filter(|f| {
                 directory.map(|p| f.inner_path.starts_with(p)).unwrap_or(true)
             })
-            .filter(|f| !optional_file_present(&storage, &stats, &f.inner_path, f.size, f.bigfile))
+            .filter(|f| !f.present(&storage, stats.get(&f.inner_path)))
             .map(|f| (f.inner_path, f.size.max(0) as u64))
             .collect()
     }
@@ -36008,10 +36015,7 @@ impl AppState {
         // missing would re-plan it forever.
         for f in declared_files_under(&storage, Some(&content), "files") {
             let size = f.size.max(0) as u64;
-            let at_size = match storage.path(&f.inner_path) {
-                Ok(p) => tokio::fs::metadata(p).await.map(|m| m.len() as i64 == f.size).unwrap_or(false),
-                Err(_) => false,
-            };
+            let at_size = storage.present_at_size(&f.inner_path, size);
             if at_size {
                 present = present.saturating_add(size);
             } else {
@@ -36021,7 +36025,7 @@ impl AppState {
         let file_limit = self.optional_file_limit_bytes(address).await;
         for f in declared_files_under(&storage, Some(&content), "files_optional") {
             let size = f.size.max(0) as u64;
-            if optional_file_present(&storage, &stats, &f.inner_path, f.size, f.bigfile) {
+            if f.present(&storage, stats.get(&f.inner_path)) {
                 // Already-held files still consume the storage budget, even
                 // when a newly lowered automatic limit would not fetch them.
                 present = present.saturating_add(size);
@@ -38297,6 +38301,44 @@ struct DeclaredOptional {
     piece_size: i64,
 }
 
+impl DeclaredOptional {
+    fn from_entry(inner_path: String, entry: &Value) -> Self {
+        Self {
+            inner_path,
+            size: entry.get("size").and_then(epix_content::verify::exact_nonnegative_size).unwrap_or(0),
+            sha512: entry.get("sha512").and_then(Value::as_str).unwrap_or_default().to_string(),
+            bigfile: entry.get("piecemap").is_some(),
+            piece_size: entry.get("piece_size").and_then(Value::as_i64).unwrap_or(1024 * 1024),
+        }
+    }
+
+    fn present(&self, storage: &XiteStorage, stat: Option<&epix_xite::OptionalFileStat>) -> bool {
+        optional_file_present(storage, stat, &self.inner_path, self.size, self.bigfile)
+    }
+
+    fn row(
+        &self,
+        storage: &XiteStorage,
+        stat: Option<&epix_xite::OptionalFileStat>,
+        downloaded: bool,
+        pinned: bool,
+        peers: usize,
+    ) -> Value {
+        json!({
+            "inner_path": self.inner_path,
+            "size": self.size,
+            "sha512": self.sha512,
+            "is_downloaded": downloaded,
+            "is_pinned": pinned,
+            "uploaded": stat.map(|s| s.uploaded).unwrap_or(0),
+            "peer": peers + usize::from(downloaded),
+            "time_downloaded": optional_time_downloaded(
+                storage, stat.map(|s| s.time_downloaded), downloaded, &self.inner_path,
+            ),
+        })
+    }
+}
+
 /// Whether `optionalFileList`'s filters drop this file: the `downloaded` and
 /// `bigfile` filter words, and the search box's `filter_inner_path` LIKE
 /// pattern.
@@ -38328,11 +38370,11 @@ fn optional_time_downloaded(
     is_downloaded: bool,
     inner_path: &str,
 ) -> i64 {
-    if let Some(t) = recorded.filter(|t| *t > 0) {
-        return t;
-    }
     if !is_downloaded {
         return 0;
+    }
+    if let Some(t) = recorded.filter(|t| *t > 0) {
+        return t;
     }
     storage
         .path(inner_path)
@@ -38353,19 +38395,18 @@ fn add_bigfile_row_fields(
     row: &mut Value,
     f: &DeclaredOptional,
     is_downloaded: bool,
-    downloading: &std::collections::HashSet<String>,
+    downloading: bool,
 ) -> Option<i64> {
     if !f.bigfile {
         return None;
     }
     let piece_size = f.piece_size.max(1);
-    let pieces = (f.size + piece_size - 1) / piece_size;
+    let pieces = f.size / piece_size + i64::from(f.size % piece_size != 0);
     if let Value::Object(o) = row {
         o.insert("pieces".into(), json!(pieces));
         o.insert("pieces_downloaded".into(), json!(if is_downloaded { pieces } else { 0 }),
         );
-        o.insert("is_downloading".into(), json!(downloading.contains(&f.inner_path)),
-        );
+        o.insert("is_downloading".into(), json!(downloading));
     }
     if is_downloaded {
         None
@@ -38401,33 +38442,14 @@ fn declared_files_under(
         for (rel, info) in files {
             let inner_path =
                 if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-            out.push(DeclaredOptional {
-                inner_path,
-                size: info
-                    .get("size")
-                    .and_then(epix_content::verify::exact_nonnegative_size)
-                    .unwrap_or(0),
-                sha512: info
-                    .get("sha512")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                bigfile: info.get("piecemap").is_some(),
-                piece_size: info
-                    .get("piece_size")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(1024 * 1024),
-            });
+            out.push(DeclaredOptional::from_entry(inner_path, info));
         }
     };
     scan(content.and_then(|c| c.get(key)), "");
-    for child in storage.list_files().unwrap_or_else(|e| {
+    for child in storage.list_child_manifests().unwrap_or_else(|e| {
         eprintln!("optional scan: xite file walk failed: {e}");
         Vec::new()
     }) {
-        if !child.ends_with("/content.json") || child == "content.json" {
-            continue;
-        }
         let Ok(bytes) = storage.read(&child) else { continue;
         };
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { continue;
@@ -38478,14 +38500,14 @@ fn sql_like(pattern: &str, text: &str) -> bool {
 /// files forever.
 fn optional_file_present(
     storage: &XiteStorage,
-    stats: &HashMap<String, epix_xite::OptionalFileStat>,
+    stat: Option<&epix_xite::OptionalFileStat>,
     path: &str,
     size: i64,
     bigfile: bool,
 ) -> bool {
     let at_size = size >= 0 && storage.present_at_size(path, size as u64);
     if bigfile {
-        at_size && stats.get(path).map(|s| s.time_downloaded > 0).unwrap_or(false)
+        at_size && stat.is_some_and(|s| s.time_downloaded > 0)
     } else {
         at_size
     }
@@ -38572,7 +38594,7 @@ fn compute_optional_state(
             // hash: this runs for every xite at every startup, and re-hashing
             // a media xite's gigabytes each boot pinned the disk for minutes.
             let bigfile = info.get("piecemap").is_some();
-            if optional_file_present(storage, stats, &path, size, bigfile) {
+            if optional_file_present(storage, stats.get(&path), &path, size, bigfile) {
                 hf.add_hash(sha512);
                 bytes = bytes.saturating_add(size);
             }
@@ -50625,6 +50647,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_file_info_reads_only_the_verified_child_and_one_stat() {
+        const CHILD: &str = "media/af/content.json";
+        const PATH: &str = "media/af/10/photo.bin";
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut child = json!({
+            "address": address, "inner_path": CHILD, "modified": 1.0, "files": {},
+            "files_optional": {
+                "10/photo.bin": { "size": 3, "sha512": XiteStorage::hash_bytes(b"png") },
+                "10/movie.bin": {
+                    "size": 2097153, "sha512": "aa".repeat(32),
+                    "piece_size": 1048576, "piecemap": "10/movie.map"
+                }
+            }
+        });
+        epix_content::sign(&mut child, &key).unwrap();
+        storage.write(CHILD, &serde_json::to_vec(&child).unwrap()).unwrap();
+        let mut root = json!({
+            "address": address, "modified": 1.0, "files": {},
+            "includes": { (CHILD): {} }
+        });
+        epix_content::sign(&mut root, &key).unwrap();
+        storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+        let state = AppState::new("test");
+        state.add_xite(&address, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+        let missing = state.optional_file_info(&address, PATH).await.unwrap();
+        assert_eq!(missing["is_downloaded"], false);
+        assert_eq!(missing["peer"], 0);
+        let movie = state.optional_file_info(&address, "media/af/10/movie.bin").await.unwrap();
+        assert_eq!(movie["piecemap"], "media/af/10/movie.map");
+        assert_eq!(movie["pieces"], 3);
+        assert_eq!(movie["pieces_downloaded"], 0);
+
+        storage.write(PATH, b"png").unwrap();
+        state.set_pin(&address, PATH, true).await;
+        {
+            let mut xites = state.xites.write().await;
+            let xite = xites.get_mut(&address).unwrap();
+            let stat = xite.settings.cache.optional_stats.entry(PATH.into()).or_default();
+            stat.uploaded = 42;
+            stat.time_downloaded = 123;
+        }
+        // A scan of every on-disk child would pick up this unsigned edit.
+        child["files_optional"]["10/photo.bin"]["size"] = json!(10);
+        storage.write(CHILD, &serde_json::to_vec(&child).unwrap()).unwrap();
+        let info = state.optional_file_info(&address, PATH).await.unwrap();
+        assert_eq!(info, json!({
+            "inner_path": PATH, "size": 3, "sha512": XiteStorage::hash_bytes(b"png"),
+            "is_downloaded": true, "peer": 1, "is_pinned": true, "uploaded": 42,
+            "time_downloaded": 123
+        }));
+        assert!(state.optional_file_info(&address, "other").await.unwrap().is_null());
+    }
+
+    #[tokio::test]
     async fn optional_file_lifecycle() {
         let dir = tempdir().unwrap();
         let storage = XiteStorage::new(dir.path());
@@ -56693,6 +56772,41 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.governing, parent);
         assert_eq!(fallback.entry["b3"], ancestor_id.to_string());
+    }
+
+    #[test]
+    fn verified_inventory_accepts_100k_objects_across_child_manifests() {
+        let root = tempdir().unwrap();
+        let storage = XiteStorage::new(root.path());
+        let mut entries = Vec::new();
+        let digest = epix_blob::ObjId::of(b"same bytes under distinct paths").to_string();
+        let page = json!({ "files_optional": {
+            "objects.json": { "b3": digest }
+        } });
+        AppState::append_object_declarations(
+            "site", "site", &storage, "content.json", &[], &page, &mut entries,
+        ).unwrap();
+        for bucket in 0..256 {
+            let mut files = serde_json::Map::new();
+            for number in (bucket..100_000).step_by(256) {
+                let key = format!("{:02x}/{number:032x}/0.bin", (number / 256) % 256);
+                files.insert(key, json!({ "b3": digest }));
+            }
+            let manifest = json!({ "files_optional": files });
+            AppState::append_object_declarations(
+                "site", "site", &storage, &format!("objects/{bucket:02x}/content.json"),
+                &["content.json".into()], &manifest, &mut entries,
+            ).unwrap();
+        }
+        assert_eq!(entries.len(), 100_001);
+        assert!(entries.last().unwrap().inner_path.starts_with("objects/ff/"));
+        // The independent single-unit bound remains in force.
+        let excessive = json!({"files_shard": {
+            "file": {"chunks": vec![Value::Null; MAX_VERIFIED_DECLARATIONS_PER_MANIFEST + 1]}
+        }});
+        assert!(AppState::append_object_declarations(
+            "site", "site", &storage, "objects/aa/content.json", &[], &excessive, &mut entries,
+        ).is_err());
     }
 
     #[cfg(unix)]

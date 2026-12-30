@@ -777,6 +777,9 @@ pub async fn fetch_bitfield(conn: &Conn, obj: ObjId) -> std::io::Result<(u64, Gr
         Resp::Bitfield { size, runs } => {
             let bits = GroupBits::from_wire(&runs)
                 .ok_or_else(|| proto_err("malformed bitfield runs"))?;
+            if bits.ranges().last().is_some_and(|run| run.end > epix_blob::bitfield::group_count(size)) {
+                return Err(proto_err("bitfield exceeds object size"));
+            }
             Ok((size, bits))
         }
         Resp::Err { code, msg } => Err(remote_err(code, &msg)),

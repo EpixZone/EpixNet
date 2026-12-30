@@ -285,7 +285,83 @@ async fn ordinary_sync_fetches_newest_signed_child_from_a_tracker_seed() {
 }
 
 #[tokio::test]
+async fn optional_page_stays_remote_until_requested_then_streams_by_name() {
+    use epix_ui::{CommandRegistry, WsSession};
+    const MANIFEST: &str = "data/public/Films/content.json";
+    const PATH: &str = "data/public/Films/Planet.mp4";
+    let reader = Node::new().await;
+    let source = Node::new().await;
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let sign = |mut content| {
+        epix_content::sign(&mut content, &key).unwrap();
+        epix_content::dumps_content(&content).into_bytes()
+    };
+    let movie = vec![b'a'; 3 * 1024 * 1024];
+    let hash = XiteStorage::hash_bytes(&movie);
+    let child = sign(json!({
+        "address": address, "inner_path": MANIFEST, "modified": 2, "files": {},
+        "optional": "^[^/]+$",
+        "files_optional": { "Planet.mp4": {
+            "size": movie.len(), "sha512": hash, "b3": ObjId::of(&movie).to_string()
+        }}
+    }));
+    let root = sign(json!({
+        "address": address, "inner_path": "content.json", "modified": 3, "files": {},
+        "autodownloadoptional_default": false,
+        "includes": { (MANIFEST): {
+            "signers": [address], "signers_required": 1, "optional_page": true,
+            "page_sha512": XiteStorage::hash_bytes(&child), "includes_allowed": false,
+            "files_allowed": "^$", "files_allowed_optional": "^[^/]+$"
+        }}
+    }));
+    let disk = reader.install(&address, &root, &[]).await;
+    source.install(&address, &root, &[(MANIFEST, &child), (PATH, &movie)]).await;
+    let peers = vec![source.peer.clone()];
+    reader.state.add_peers(&address, peers.clone()).await;
+    let mut xite = Xite::new(Address::parse(address.clone()).unwrap(), disk.clone());
+    assert!(xite.load_content().unwrap());
+    sync_included_content(
+        &mut xite, &peers, Some(&reader.state), &address, Instant::now(), None,
+    ).await;
+    assert!(!disk.exists(MANIFEST));
+    let registry = CommandRegistry::with_defaults();
+    let session = WsSession::new(reader.state.clone(), Some(address.clone()));
+    let page = json!({"inner_path": MANIFEST, "max_bytes": 8388608});
+    assert!(reader.state.set_download_optional(&address, false, false).await);
+    assert!(registry.dispatch(&session, "fileNeed", &page, 1).await.is_err());
+    assert!(!disk.exists(MANIFEST));
+    assert!(reader.state.set_download_optional(&address, true, false).await);
+    registry.dispatch(&session, "fileNeed", &page, 1).await.unwrap();
+    assert_eq!(disk.read(MANIFEST).unwrap(), child);
+    assert!(!disk.exists(PATH));
+    let range = json!({
+        "inner_path": PATH, "offset": 2 * 1024 * 1024, "length": 3,
+        "sha512": hash, "mirror": true
+    });
+    let bytes = registry.dispatch(&session, "fileReadRange", &range, 2).await.unwrap();
+    assert_eq!(bytes, "YWFh");
+    #[cfg(target_os = "linux")]
+    {
+        let visible = disk.root().join(PATH);
+        assert!(epix_blob::partial::marked(&visible));
+        let partial = std::fs::read(visible).unwrap();
+        assert_eq!(partial.len(), movie.len());
+        assert_eq!(partial[0], 0);
+        assert_eq!(&partial[2097152..2097155], b"aaa");
+        assert!(disk.read(PATH).is_err());
+    }
+    let target = json!({"inner_path": PATH});
+    let info = registry.dispatch(&session, "optionalFileInfo", &target, 3).await.unwrap();
+    assert_eq!(info["is_downloaded"], false);
+    registry.dispatch(&session, "fileNeed", &target, 4).await.unwrap();
+    assert_eq!(disk.read(PATH).unwrap(), movie);
+}
+
+#[tokio::test]
 async fn deferred_child_promotion_reports_an_update_only_once() {
+    const OPTIONAL: &str = "section/media/preview.bin";
+    const PREVIEW: &[u8] = b"an optional preview";
     let reader = Node::new().await;
     let source = Node::new().await;
     let key = epix_crypt::new_seed();
@@ -296,6 +372,7 @@ async fn deferred_child_promotion_reports_an_update_only_once() {
     };
     let root = sign(json!({
         "address": address, "inner_path": "content.json", "modified": 1, "files": {},
+        "autodownloadoptional_default": false,
         "includes": { (MANIFEST): { "signers": [address], "signers_required": 1 } }
     }));
     // The root is already current. The only child needs a separate payload
@@ -305,11 +382,15 @@ async fn deferred_child_promotion_reports_an_update_only_once() {
         "files": { "data.json": {
             "size": PAYLOAD.len(), "sha512": XiteStorage::hash_bytes(PAYLOAD),
             "b3": ObjId::of(PAYLOAD).to_string()
+        }},
+        "files_optional": { "media/preview.bin": {
+            "size": PREVIEW.len(), "sha512": XiteStorage::hash_bytes(PREVIEW),
+            "b3": ObjId::of(PREVIEW).to_string()
         }}
     }));
     let storage = reader.install(&address, &root, &[]).await;
     source
-        .install(&address, &root, &[(MANIFEST, &child), (FILE, PAYLOAD)])
+        .install(&address, &root, &[(MANIFEST, &child), (FILE, PAYLOAD), (OPTIONAL, PREVIEW)])
         .await;
     reader
         .state
@@ -340,7 +421,10 @@ async fn deferred_child_promotion_reports_an_update_only_once() {
         assert_eq!(result, Some(outcome));
         assert_eq!(storage.read(MANIFEST).unwrap(), child);
         assert_eq!(storage.read(FILE).unwrap(), PAYLOAD);
+        assert!(!storage.exists(OPTIONAL), "neither initial sync nor a recheck fetches optional data");
     }
+    assert!(reader.state.file_need(&address, OPTIONAL).await.unwrap());
+    assert_eq!(storage.read(OPTIONAL).unwrap(), PREVIEW);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

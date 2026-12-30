@@ -20,6 +20,7 @@
 pub mod bitfield;
 pub mod bundle;
 pub mod manifest;
+pub mod partial;
 pub mod policy;
 pub mod responsibility;
 pub mod store;

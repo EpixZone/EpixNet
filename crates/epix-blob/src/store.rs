@@ -778,7 +778,9 @@ impl Store {
     /// directory can be replaced by a symlink after manifest verification.
     fn open_xite_file(&self, path: &std::path::Path) -> io::Result<File> {
         let relative = normalized_extern_rel(self.rel_of(path)?)?;
-        open_regular_beneath(self.xite_root()?, &relative)
+        let file = open_regular_beneath(self.xite_root()?, &relative)?;
+        crate::partial::require_complete(&file)?;
+        Ok(file)
     }
 
     fn xite_file_exists(&self, path: &std::path::Path) -> io::Result<bool> {
@@ -798,7 +800,9 @@ impl Store {
         let relative = self.extern_rel(id)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("no extern path for {id}"))
         })?;
-        open_regular_beneath(self.xite_root()?, &normalized_extern_rel(relative)?)
+        let file = open_regular_beneath(self.xite_root()?, &normalized_extern_rel(relative)?)?;
+        crate::partial::require_complete(&file)?;
+        Ok(file)
     }
 
     fn open_data_file(&self, id: ObjId, rec: &ObjRecord) -> io::Result<File> {
@@ -3521,10 +3525,45 @@ impl Store {
     /// only the range from disk, so a media seek never materializes the whole
     /// file.
     pub fn read_range(&self, id: ObjId, start: u64, len: u64, now: u64) -> io::Result<Vec<u8>> {
+        self.read_range_inner(id, start, len, now, None)
+    }
+
+    /// Require an exact range of the signed size. Even a partially downloaded
+    /// sparse object must prove the groups again from the bytes returned.
+    pub fn read_verified_range(
+        &self,
+        id: ObjId,
+        size: u64,
+        range: Range<u64>,
+        now: u64,
+    ) -> io::Result<Vec<u8>> {
+        if range.is_empty() || range.end > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "range exceeds signed size"));
+        }
+        self.read_range_inner(id, range.start, range.end - range.start, now, Some(size))
+    }
+
+    fn read_range_inner(
+        &self,
+        id: ObjId,
+        start: u64,
+        len: u64,
+        now: u64,
+        signed_size: Option<u64>,
+    ) -> io::Result<Vec<u8>> {
         let rec = self.required(id)?;
+        if signed_size.is_some_and(|size| rec.size != size) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "object size mismatch"));
+        }
         let end = start.saturating_add(len).min(rec.size);
         if start >= rec.size || end <= start {
             return Ok(Vec::new());
+        }
+        if rec.loc == Loc::Sparse && !rec.bits().contains_all(&groups_for_bytes(&(start..end))) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{id} range [{start},{end}) not present"),
+            ));
         }
         let bytes = match rec.loc {
             Loc::Slab { slab, off } => {
@@ -3538,25 +3577,13 @@ impl Store {
                 copy_verified_file_range(&f, off, rec.size, id, start..end, &mut bytes, || Ok(()))?;
                 bytes
             }
-            Loc::Sparse => {
-                let groups = crate::bitfield::groups_for_bytes(&(start..end));
-                if !rec.bits().contains_all(&groups) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("{id} range [{start},{end}) not present"),
-                    ));
-                }
-                // An extern object reads through to the xite file. If the
-                // user deleted or replaced it, this open (or the short read
-                // below) fails, the caller refetches, and `revalidate`
-                // retires the stale record - the same stance a sparse file
-                // torn by a crash gets.
+            Loc::Sparse if signed_size.is_none() => {
                 let f = self.open_data_file(id, &rec)?;
                 let mut buf = vec![0u8; (end - start) as usize];
                 positioned_io::ReadAt::read_exact_at(&f, start, &mut buf)?;
                 buf
             }
-            Loc::Extern => {
+            Loc::Sparse | Loc::Extern => {
                 // Encode validates the exact chunk groups while reading them
                 // from the mutable xite file. Decode then returns bytes from
                 // that same verified slice. This avoids both a check/use
@@ -5117,6 +5144,9 @@ fn copy_regular_file_beneath(
     use rustix::fs::{AtFlags, Mode, OFlags};
 
     let replace_existing = match open_regular_beneath(root, relative) {
+        // Even if all remaining holes happen to be zero bytes in the
+        // signed object, install the complete inode without its marker.
+        Ok(file) if crate::partial::require_complete(&file).is_err() => true,
         Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
@@ -7073,6 +7103,24 @@ mod tests {
             std::fs::metadata(store.obao_path(id)).unwrap().len(),
             outboard_size(size)
         );
+    }
+
+    #[test]
+    fn verified_ranges_recheck_partial_sparse_bytes_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let ranges = [0..GROUP_BYTES];
+        let (id, size, encoded) = slice_for(&data, &ranges);
+        store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+        store.write_slice(id, &ranges, &encoded[..], 2).unwrap();
+        assert_eq!(store.read_verified_range(id, size, 10..20, 3).unwrap(), data[10..20]);
+        assert!(store.read_verified_range(id, size + 1, 10..20, 3).is_err());
+        assert!(store.read_verified_range(id, size, GROUP_BYTES..GROUP_BYTES + 1, 3).is_err());
+        let mut corrupt = data.clone();
+        corrupt[12] ^= 1;
+        std::fs::write(store.sparse_path(id), corrupt).unwrap();
+        assert!(store.read_verified_range(id, size, 10..20, 3).is_err());
     }
 
     #[test]

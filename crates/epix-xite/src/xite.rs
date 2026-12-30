@@ -127,7 +127,7 @@ impl VerifyContext for VerifiedWalkCtx<'_> {
 /// The local sign cache at the xite root. A dotfile, so [`skip_hashing`]
 /// keeps it out of every signed manifest; it never syncs to peers.
 const SIGN_CACHE: &str = ".sign-cache.json";
-const MAX_STORED_MANIFEST_WALK_ENTRIES: usize = 100_000;
+const MAX_STORED_MANIFESTS: usize = 100_000;
 
 /// One file's cached hashes, trusted only while its (size, mtime_ns) is
 /// unchanged - the same stat contract git's index uses. The cache exists
@@ -210,7 +210,7 @@ impl PreparedChildSign {
 /// stale mtime with fresh hashes and the NEXT sign re-reads - never the
 /// reverse, which would freeze a wrong hash into the manifest.
 fn stat_size_mtime(storage: &XiteStorage, inner: &str) -> Option<(u64, i64)> {
-    let meta = storage.path(inner).ok().and_then(|p| std::fs::metadata(p).ok())?;
+    let meta = storage.complete_metadata(inner)?;
     let mtime = meta
         .modified()
         .ok()
@@ -356,6 +356,18 @@ fn pattern_matches(re: &Option<fancy_regex::Regex>, rel: &str) -> bool {
     re.as_ref().is_some_and(|re| re.is_match(rel).unwrap_or(false))
 }
 
+/// Apply the same relative path patterns used by the signer to a new file.
+pub fn is_optional_path(manifest: &Value, relative: &str) -> bool {
+    !ignores_paths(manifest, [relative])
+        && pattern_matches(&path_pattern(manifest.get("optional")), relative)
+}
+
+/// Check a batch of staging paths against the same compiled signing policy.
+pub fn ignores_paths<'a>(manifest: &Value, paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let ignore = path_pattern(manifest.get("ignore"));
+    paths.into_iter().all(|path| skip_hashing(path) || pattern_matches(&ignore, path))
+}
+
 /// How `hash_unit_files` treats one dir-relative path: `None` skips it
 /// (content.json units, transient files, ignored paths, nested units, and
 /// declared-optional entries whose stored metadata must survive), otherwise
@@ -472,9 +484,10 @@ impl VerifiedManifest {
     }
 
     /// Required hashed files declared by this verified unit, with paths
-    /// prefixed by the unit's own directory.
+    /// prefixed by the unit's own directory. The sync walk queues these
+    /// immediately. Leave optional entries to on-demand and bulk downloads.
     pub fn files(&self) -> Vec<FileEntry> {
-        Xite::child_file_entries(&self.inner_path, &self.content)
+        Xite::child_entries_under(&self.inner_path, &self.content, &["files"])
     }
 
     /// Included manifest paths declared by this verified unit, prefixed by
@@ -869,6 +882,10 @@ impl Xite {
     }
 
     fn child_file_entries(inner_path: &str, json: &Value) -> Vec<FileEntry> {
+        Self::child_entries_under(inner_path, json, &["files", "files_optional"])
+    }
+
+    fn child_entries_under(inner_path: &str, json: &Value, sections: &[&str]) -> Vec<FileEntry> {
         // The child's declared files are relative to its own directory.
         let dir = match inner_path.rsplit_once('/') {
             Some((d, _)) => d.to_string(),
@@ -876,7 +893,7 @@ impl Xite {
         };
         let join = |rel: &str| if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") };
         let mut out = Vec::new();
-        for node in ["files", "files_optional"] {
+        for &node in sections {
             if let Some(files) = json.get(node).and_then(|f| f.as_object()) {
                 for (path, info) in files {
                     // Left out like the root's (see `files_under`), judged by
@@ -1344,7 +1361,7 @@ impl Xite {
         });
         self.begin_archive_replay_from_paths(
             manifests,
-            MAX_STORED_MANIFEST_WALK_ENTRIES,
+            MAX_STORED_MANIFESTS,
         )
     }
 
@@ -1488,9 +1505,9 @@ impl Xite {
             for entry in entries {
                 let entry = entry?;
                 visited = visited.saturating_add(1);
-                if visited > MAX_STORED_MANIFEST_WALK_ENTRIES {
+                if visited > XiteStorage::MAX_WALK_ENTRIES {
                     return Err(Error::Other(format!(
-                        "stored manifest walk exceeds {MAX_STORED_MANIFEST_WALK_ENTRIES} entries"
+                        "stored manifest walk exceeds {} entries", XiteStorage::MAX_WALK_ENTRIES
                     )));
                 }
                 let file_type = entry.file_type()?;
@@ -1534,7 +1551,7 @@ impl Xite {
         let mut pruned = std::collections::BTreeMap::new();
         for inner in self
             .storage
-            .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?
+            .list_unit_files_checked(dir, XiteStorage::MAX_WALK_ENTRIES)?
         {
             if !inner.starts_with(&prefix) || !inner.ends_with("data.json") {
                 continue;
@@ -1705,7 +1722,7 @@ impl Xite {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
         let listing = self
             .storage
-            .list_unit_files_checked(dir, MAX_STORED_MANIFEST_WALK_ENTRIES)?;
+            .list_unit_files_checked(dir, XiteStorage::MAX_WALK_ENTRIES)?;
         // Directories governed by their own content.json own their subtrees.
         let mut nested_dirs: Vec<String> = listing
             .iter()
@@ -2331,13 +2348,10 @@ impl Xite {
         for id in epix_blob::manifest::bundles(content).keys() {
             out.push((*id, String::new()));
         }
-        for cj in self.storage.list_files().unwrap_or_else(|e| {
+        for cj in self.storage.list_child_manifests().unwrap_or_else(|e| {
             eprintln!("edx_object_paths: xite file walk failed: {e}");
             Vec::new()
         }) {
-            if cj == "content.json" || !cj.ends_with("/content.json") {
-                continue;
-            }
             let dir = &cj[..cj.len() - "content.json".len()]; // trailing '/'
             let Ok(bytes) = self.storage.read(&cj) else { continue };
             let Ok(child) = serde_json::from_slice::<Value>(&bytes) else { continue };
@@ -2668,13 +2682,7 @@ impl Xite {
     ) -> Result<(usize, usize)> {
         let mut registered = 0usize;
         let mut skipped = 0usize;
-        for cj in self
-            .storage
-            .list_files_checked(MAX_STORED_MANIFEST_WALK_ENTRIES)?
-        {
-            if cj == "content.json" || !cj.ends_with("/content.json") {
-                continue;
-            }
+        for cj in self.storage.list_child_manifests()? {
             let dir = &cj[..cj.len() - "content.json".len()]; // trailing '/'
             let Ok(bytes) = self.storage.read(&cj) else { continue };
             let Ok(child) = serde_json::from_slice::<Value>(&bytes) else { continue };

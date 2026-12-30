@@ -2914,6 +2914,11 @@ async fn discover_child_manifest_paths(
         }
     };
     merge_child_manifest_listing(&mut paths, list);
+    // A signed optional page is resolved by fileNeed or a bulk opt-in.
+    // A peer listing must not force it into a cold clone.
+    if let Some(root) = &xite.content {
+        paths.retain(|path, _| !epix_ui::state::is_optional_page(root, path));
+    }
     trace_clone!(t0, "listModified race done, {} path(s) known", paths.len());
     (paths, live_peer)
 }

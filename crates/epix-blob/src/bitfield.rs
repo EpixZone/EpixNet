@@ -212,9 +212,26 @@ impl GroupBits {
     /// Groups present in `other` but not in `self` (the delta a peer
     /// needs after a `HaveRanges` push).
     pub fn added_in(&self, other: &Self) -> Self {
-        let mut out = other.clone();
-        for r in &self.runs {
-            out.remove(r.clone());
+        // A fragmented peer may advertise thousands of runs. Walk the two
+        // sorted lists once instead of rebuilding the result for each run.
+        let mut out = Self::new();
+        let mut present = self.runs.iter().peekable();
+        for wanted in &other.runs {
+            let mut cursor = wanted.start;
+            while let Some(run) = present.peek() {
+                if run.start >= wanted.end {
+                    break;
+                }
+                if cursor < run.start {
+                    out.add(cursor..run.start);
+                }
+                cursor = cursor.max(run.end);
+                if cursor >= wanted.end {
+                    break;
+                }
+                present.next();
+            }
+            out.add(cursor..wanted.end);
         }
         out
     }
@@ -420,6 +437,10 @@ mod tests {
         let old = bits(&[0..4]);
         let new = bits(&[0..6, 10..12]);
         assert_eq!(old.added_in(&new).ranges(), &[4..6, 10..12]);
+        let wanted = bits(&[0..2, 4..8, 9..18, 25..28]);
+        let held = bits(&[1..6, 7..10, 13..14, 15..16, 17..24, 26..28]);
+        assert_eq!(held.added_in(&wanted).ranges(), &[0..1, 6..7, 10..13, 14..15, 16..17, 25..26]);
+        assert!(wanted.added_in(&wanted).is_empty());
     }
 
     #[test]

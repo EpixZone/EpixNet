@@ -4,6 +4,8 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod download_removal;
+pub(crate) mod file_join;
+mod file_range;
 mod file_sharing;
 mod hybrid;
 mod prerequisite;
@@ -217,6 +219,7 @@ const DELETE_XITE_COMMANDS: &[&str] = &["siteDelete", "mergerSiteDelete"];
 /// delete files on a xite the gateway only serves.
 const WRITE_COMMANDS: &[&str] = &[
     "fileWrite",
+    file_join::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -233,6 +236,7 @@ const WRITE_COMMANDS: &[&str] = &[
 /// xite read another's files (see [`CommandRegistry::dispatch`]).
 const CORS_REFUSED_COMMANDS: &[&str] = &[
     "fileWrite",
+    file_join::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -320,6 +324,7 @@ pub struct WsSession {
     pub(crate) browser_proxy: bool,
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
+    staging: std::sync::Mutex<file_join::Receipts>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
@@ -368,6 +373,7 @@ impl WsSession {
             wrapper,
             browser_proxy: false,
             signer_prompt: Default::default(),
+            staging: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
             merger_setting: Default::default(),
@@ -615,6 +621,11 @@ impl CommandRegistry {
             && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
         {
             return Err(download_removal::SESSION.into());
+        }
+        if cmd == file_join::COMMAND
+            && (restrict || (!session.wrapper && !session.trusted) || session.admin)
+        {
+            return Err("Joining files requires a local Xite session".into());
         }
         if cmd == shared_asset::COMMAND
             && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
@@ -1004,6 +1015,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(FileWrite),
         Arc::new(FileWriteSign),
         Arc::new(FileDelete),
+        Arc::new(file_join::FileJoin),
         Arc::new(FileRules),
         Arc::new(CorsPermission),
         Arc::new(XiteSetOwned),
@@ -1136,6 +1148,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(UserSetGlobalSettings),
         Arc::new(WrapperNonce),
         Arc::new(FileGet),
+        Arc::new(file_range::FileReadRange),
         // Identities: link, list and select xIDs, plus the legacy cert*
         // wrappers older xites still call.
         Arc::new(IdentityList),
@@ -2475,6 +2488,7 @@ impl WsCommand for FileWrite {
         s.state
             .write_file_as(&target, &inner, &bytes, &identity_xite)
             .await?;
+        file_join::record_staged_write(s, &target, &inner, &bytes);
         // Offer written data files to the xite's database ingest (like
         // EpixNet's storage.onUpdated). Indexing is gated on accepted input:
         // on a xite with an accepted (signed) db authority a file is indexed
@@ -3984,6 +3998,14 @@ impl WsCommand for FileNeed {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("fileNeed: inner_path required")?;
         let (address, inner_path) = s.resolve_target(inner_path).await?;
+        if epix_content::verify::is_child_manifest_path(&inner_path) {
+            let limit = public_file::read_limit(p)?;
+            let asker = s.state.dialog_conn(s.id);
+            if let Some(result) = s.state.need_optional_page(&address, &inner_path, limit, asker).await {
+                result?;
+                return Ok(Value::from("ok"));
+            }
+        }
         if let Some(max) = public_file::read_limit(p)? {
             let (entry, _) = s.state.file_info_any(&address, &inner_path).await
                 .ok_or("File has no signed declaration")?;

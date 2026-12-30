@@ -82,10 +82,11 @@ impl AppState {
                 else {
                     continue;
                 };
+                let path = format!("{prefix}{relative}");
                 if super::optional_file_present(
                     &target.storage,
-                    &target.settings.cache.optional_stats,
-                    &format!("{prefix}{relative}"),
+                    target.settings.cache.optional_stats.get(&path),
+                    &path,
                     size,
                     entry.get("piecemap").is_some(),
                 ) {

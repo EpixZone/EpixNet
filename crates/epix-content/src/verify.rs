@@ -870,17 +870,21 @@ fn verify_content_rules(
             ));
         }
     }
-    if let Some(pat) = rules.get("files_allowed").and_then(|v| v.as_str()) {
-        for path in content.get("files").and_then(|v| v.as_object()).into_iter().flat_map(|m| m.keys()) {
-            if !regex_full_match(pat, path) {
-                return err(format!("File not allowed: {path}"));
-            }
+    // A single include can govern thousands of files. Compile its pattern
+    // once per populated section while still checking every declared path.
+    for (node, rule, label) in [
+        ("files", "files_allowed", "File"),
+        ("files_optional", "files_allowed_optional", "Optional file"),
+    ] {
+        let Some(pattern) = rules.get(rule).and_then(Value::as_str) else { continue };
+        let Some(files) = content.get(node).and_then(Value::as_object) else { continue };
+        if files.is_empty() {
+            continue;
         }
-    }
-    if let Some(pat) = rules.get("files_allowed_optional").and_then(|v| v.as_str()) {
-        for path in content.get("files_optional").and_then(|v| v.as_object()).into_iter().flat_map(|m| m.keys()) {
-            if !regex_full_match(pat, path) {
-                return err(format!("Optional file not allowed: {path}"));
+        let allowed = full_match_pattern(pattern);
+        for path in files.keys() {
+            if !allowed.as_ref().is_some_and(|re| re.is_match(path)) {
+                return err(format!("{label} not allowed: {path}"));
             }
         }
     }
@@ -1485,8 +1489,11 @@ pub fn is_merge_manifest_alias(path: &str) -> bool {
 /// Anchored full-string regex match (`^pat$`), as EpixNet's `SafeRe.match` with
 /// the `^…$` wrapping used at the call sites.
 pub fn regex_full_match(pattern: &str, text: &str) -> bool {
-    let anchored = format!("^(?:{pattern})$");
-    regex::Regex::new(&anchored).map(|re| re.is_match(text)).unwrap_or(false)
+    full_match_pattern(pattern).is_some_and(|re| re.is_match(text))
+}
+
+fn full_match_pattern(pattern: &str) -> Option<regex::Regex> {
+    regex::Regex::new(&format!("^(?:{pattern})$")).ok()
 }
 
 /// Regex match anchored at the start only - Python `re.match` semantics, which
@@ -1520,6 +1527,36 @@ mod tests {
         fn loaded_content(&self, inner_path: &str) -> Option<Value> {
             self.files.get(inner_path).cloned()
         }
+    }
+
+    #[test]
+    fn include_patterns_check_every_file_and_reject_malformed_rules() {
+        let path = "folder/content.json";
+        let root = json!({"includes": {(path): {
+            "files_allowed": "index[.]txt", "files_allowed_optional": "[^/]+[.]pdf"
+        }}});
+        let mut ctx = DiskCtx { files: [("content.json".to_owned(), root)].into() };
+        let entry = json!({"sha512": "0".repeat(64), "size": 1});
+        let mut child = json!({
+            "files": {"index.txt": entry},
+            "files_optional": {"a.pdf": entry, "b.pdf": entry}
+        });
+        verify_content_rules(path, &child, 1, &ctx).unwrap();
+        for (node, name, message) in [
+            ("files", "other-index.txt", "File not allowed"),
+            ("files_optional", "z.pdf.js", "Optional file not allowed"),
+            ("files_optional", "z/a.pdf", "Optional file not allowed"),
+        ] {
+            child[node][name] = entry.clone();
+            let error = verify_content_rules(path, &child, 1, &ctx).unwrap_err();
+            assert_eq!(error.0, format!("{message}: {name}"));
+            child[node].as_object_mut().unwrap().remove(name);
+        }
+        let root = ctx.files.get_mut("content.json").unwrap();
+        root["includes"][path]["files_allowed_optional"] = json!("(");
+        assert!(verify_content_rules(path, &child, 1, &ctx).is_err());
+        child["files_optional"] = json!({});
+        verify_content_rules(path, &child, 1, &ctx).unwrap();
     }
 
     #[test]

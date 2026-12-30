@@ -951,15 +951,26 @@ fn missing_groups(
     needed
 }
 
-/// Whether any handle holds at least one of the `needed` groups — the bar
-/// a cached peer session must clear to be reused for a fetch of them. An
-/// empty `needed` (nothing to fetch) clears it trivially. Pure.
-fn can_supply(handles: &[PeerHandle], needed: &epix_blob::bitfield::GroupBits) -> bool {
-    needed.is_empty()
-        || needed
-            .ranges()
-            .iter()
-            .any(|r| r.clone().any(|g| handles.iter().any(|h| h.bits.contains(g))))
+/// The dialer and the collector stop searching once the peers collectively
+/// cover the requested groups. Bulk downloads admit late peers throughout
+/// the transfer, so they can still begin with the first usable response.
+struct SessionCoverage {
+    size: u64,
+    missing: Mutex<Option<epix_blob::bitfield::GroupBits>>,
+}
+
+impl SessionCoverage {
+    fn record(&self, bits: &epix_blob::bitfield::GroupBits) {
+        let mut missing = self.missing.lock().expect("session coverage");
+        if let Some(wanted) = &*missing {
+            let gaps = bits.added_in(wanted);
+            *missing = (!gaps.is_empty()).then_some(gaps);
+        }
+    }
+
+    fn covered(&self) -> bool {
+        self.missing.lock().expect("session coverage").is_none()
+    }
 }
 
 /// The length of the contiguous prefix of the byte `window` whose covering
@@ -3543,6 +3554,9 @@ impl RuntimeEdxFetcher {
         &self,
         address: &str,
         id: ObjId,
+        size: u64,
+        needed: Option<&epix_blob::bitfield::GroupBits>,
+        connected: &[PeerHandle],
     ) -> Result<
         (
             Vec<PeerHandle>,
@@ -3551,21 +3565,26 @@ impl RuntimeEdxFetcher {
         ),
         String,
     > {
-        let peers = self.session_candidates(address, id).await;
+        let mut peers = self.session_candidates(address, id).await;
+        peers.retain(|peer| !connected.iter().any(|h| h.label == peer.to_string()));
         if peers.is_empty() {
             return Err("no peers".into());
         }
         let total = peers.len();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let attempted = self.spawn_dial_driver(peers, address.to_string(), id, tx);
+        let coverage = Arc::new(SessionCoverage {
+            size,
+            missing: Mutex::new(Some(needed.cloned().unwrap_or_default())),
+        });
+        let attempted = self.spawn_dial_driver(peers, address.to_string(), id, tx, coverage.clone());
 
         let mut handles: Vec<PeerHandle> = Vec::new();
         let mut node_pks: HashMap<String, Vec<u8>> = HashMap::new();
         let mut resolved = 0usize;
-        // Armed by the first usable handle: from then on the collection is
-        // bounded by the grace, not by the slowest dial.
+        // A fast peer holding some other piece must not end the search
+        // before a complementary peer has a chance to respond.
         let mut grace: Option<tokio::time::Instant> = None;
-        let search_deadline = tokio::time::Instant::now() + SESSION_SEARCH_TIMEOUT;
+        let mut search_deadline = tokio::time::Instant::now() + SESSION_SEARCH_TIMEOUT;
         while resolved < total {
             let next = tokio::select! {
                 r = rx.recv() => r,
@@ -3580,8 +3599,12 @@ impl RuntimeEdxFetcher {
                 resolved += 1;
             }
             if let Some((conn, identity, bits)) = got {
-                if handles.is_empty() {
+                if grace.is_none() && coverage.covered() {
                     grace = Some(tokio::time::Instant::now() + SESSION_FIRST_HANDLE_GRACE);
+                } else if handles.is_empty() {
+                    // Still return any useful prefix when a missing piece
+                    // cannot be located without a long overlay timeout.
+                    search_deadline = tokio::time::Instant::now() + SESSION_REFRESH_TIMEOUT;
                 }
                 // Lanes of one peer share its label, so crediting, upload
                 // accounting and the transfer readout all still see a single
@@ -3596,8 +3619,9 @@ impl RuntimeEdxFetcher {
         // add_cached_lane, and the bulk path joins it into the running fetch
         // through the returned channel.
         self.xfer.note_session(
-            id, address, now_secs(), attempted.load(std::sync::atomic::Ordering::Relaxed) as u64,
-            handles.len() as u64,
+            id, address, now_secs(),
+            (connected.len() + attempted.load(std::sync::atomic::Ordering::Relaxed)) as u64,
+            (connected.len() + handles.len()) as u64,
         );
         if handles.is_empty() {
             return Err("no EDX peer holds this object".into());
@@ -3619,6 +3643,7 @@ impl RuntimeEdxFetcher {
         address: String,
         id: ObjId,
         tx: tokio::sync::mpsc::UnboundedSender<LaneResult>,
+        coverage: Arc<SessionCoverage>,
     ) -> Arc<std::sync::atomic::AtomicUsize> {
         let this = self.clone();
         let attempted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3629,12 +3654,11 @@ impl RuntimeEdxFetcher {
             let mut join = tokio::task::JoinSet::new();
             let mut pending = std::collections::VecDeque::from(peers);
             let mut active = HashMap::new();
-            let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 while join.len() < SESSION_DIAL_CONCURRENCY
                     && !tx.is_closed()
                     && (dial_count.load(std::sync::atomic::Ordering::Relaxed) < 8
-                        || !found.load(std::sync::atomic::Ordering::Relaxed))
+                        || !coverage.covered())
                 {
                     // A slow dial can occupy the last slot on its network.
                     // Keep its other candidates queued for fallback, while
@@ -3655,10 +3679,10 @@ impl RuntimeEdxFetcher {
                     let this = this.clone();
                     let address = address.clone();
                     let tx = tx.clone();
-                    let found = found.clone();
+                    let coverage = coverage.clone();
                     let network = peer.peer_network();
                     let task = join.spawn(async move {
-                        this.dial_peer_for_session(peer, address, id, tx, &found, permit).await
+                        this.dial_peer_for_session(peer, address, id, tx, &coverage, permit).await
                     });
                     active.insert(task.id(), network);
                 }
@@ -3693,7 +3717,7 @@ impl RuntimeEdxFetcher {
         address: String,
         id: ObjId,
         tx: tokio::sync::mpsc::UnboundedSender<LaneResult>,
-        found: &std::sync::atomic::AtomicBool,
+        coverage: &SessionCoverage,
         permit: peer_budget::XitePermit,
     ) -> (PeerAddr, bool) {
         // Any authenticated lane can start the image. Waiting specifically for
@@ -3728,7 +3752,7 @@ impl RuntimeEdxFetcher {
         )
         .await
         {
-            Ok(Ok((size, bits))) if size == 0 || !bits.is_empty() => bits,
+            Ok(Ok((size, bits))) if size == coverage.size && (size == 0 || !bits.is_empty()) => bits,
             Ok(Ok(_)) => {
                 permit.discard();
                 lanes.abort_all();
@@ -3756,7 +3780,7 @@ impl RuntimeEdxFetcher {
                 return (peer, false);
             }
         };
-        found.store(true, std::sync::atomic::Ordering::Relaxed);
+        coverage.record(&bits);
         self.note_search_holder(id, &peer);
         // The first working lane starts the fetch; the others follow as they land.
         let _ = tx.send((peer.clone(), Some((conn, identity.clone(), bits.clone())), true));
@@ -3847,6 +3871,7 @@ impl RuntimeEdxFetcher {
         &self,
         mut late: tokio::sync::mpsc::UnboundedReceiver<LaneResult>,
         id: ObjId,
+        size: u64,
         address: String,
         node_pks: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         join_tx: tokio::sync::mpsc::UnboundedSender<PeerHandle>,
@@ -3865,6 +3890,7 @@ impl RuntimeEdxFetcher {
                     // duplicate the handle in the cached session.
                     this.add_cached_lane(id, clone_handle(&handle), identity.node_pk);
                 }
+                this.xfer.note_availability(id, &address, size, std::slice::from_ref(&handle), now_secs());
                 if join_tx.send(handle).is_err() {
                     break; // fetch over; the dial driver still scores the rest
                 }
@@ -3877,7 +3903,7 @@ impl RuntimeEdxFetcher {
     /// bitfield (the peer may hold more groups than when it was dialed) and
     /// drop handles whose connection died or stopped answering - the
     /// eviction that keeps a dead session from being reused for a whole TTL.
-    async fn refresh_handles(&self, handles: Vec<PeerHandle>, id: ObjId) -> Vec<PeerHandle> {
+    async fn refresh_handles(&self, handles: Vec<PeerHandle>, id: ObjId, size: u64) -> Vec<PeerHandle> {
         let mut join = tokio::task::JoinSet::new();
         for h in handles {
             if h.conn.is_closed() {
@@ -3890,7 +3916,9 @@ impl RuntimeEdxFetcher {
                 )
                 .await
                 {
-                    Ok(Ok((_sz, bits))) => Some(PeerHandle { bits, ..h }),
+                    Ok(Ok((reported, bits))) if reported == size && !bits.is_empty() => {
+                        Some(PeerHandle { bits, ..h })
+                    }
                     _ => None,
                 }
             });
@@ -3930,24 +3958,13 @@ impl RuntimeEdxFetcher {
         );
     }
 
-    /// Peer session for `id`, able to supply at least one of the `needed`
-    /// groups: reused from the cache when a serve dialed the links within
-    /// the TTL, else dialed fresh (concurrently) and cached. Shared by the
-    /// range serve, the read-ahead and the moov warm-up, so consecutive
-    /// windows of one playback ride the same overlay links.
-    ///
-    /// A cache hit is REVALIDATED (bitfield refresh per link): handles
-    /// whose connection errored are evicted, and the survivors must still
-    /// hold something we need — liveness alone would pin a session of peers
-    /// that answer bitfields but hold none of the needed groups, with the
-    /// per-request re-stamp keeping the useless entry warm forever while a
-    /// redial would find the peer that holds them. Only a usable session is
-    /// reused and re-stamped, so an actively streaming file keeps its
-    /// session for as long as it works.
+    /// Recheck live peers and find complementary peers for any holes in
+    /// their collective coverage. Keep useful partial sources on a seek.
     async fn peers_for(
         &self,
         address: &str,
         id: ObjId,
+        size: u64,
         needed: &epix_blob::bitfield::GroupBits,
     ) -> Result<(Vec<PeerHandle>, HashMap<String, Vec<u8>>), String> {
         let now = now_secs();
@@ -3963,25 +3980,35 @@ impl RuntimeEdxFetcher {
                 (hit.handles.iter().map(clone_handle).collect::<Vec<_>>(), hit.node_pks.clone())
             })
         };
-        if let Some((mut handles, node_pks)) = cached {
+        let (mut handles, mut node_pks) = cached.unwrap_or_default();
+        let mut gaps = needed.clone();
+        if !handles.is_empty() {
             let (canonical, _) = self.state.xite_peer_limit(address).await;
             let admitted = self.link_pool.xite_lanes(&canonical);
             handles.retain(|h| admitted.iter().any(|conn| conn.same_connection(&h.conn)));
             drop(admitted);
-            let live = self.refresh_handles(handles, id).await;
-            if !live.is_empty() && can_supply(&live, needed) {
-                let node_pks: HashMap<String, Vec<u8>> = live
-                    .iter()
-                    .filter_map(|h| node_pks.get(&h.label).map(|pk| (h.label.clone(), pk.clone())))
-                    .collect();
-                self.cache_peers(id, &live, &node_pks);
-                return Ok((live, node_pks));
+            handles = self.refresh_handles(handles, id, size).await;
+            node_pks.retain(|label, _| handles.iter().any(|h| &h.label == label));
+            for h in &handles {
+                gaps = h.bits.added_in(&gaps);
+                if gaps.is_empty() {
+                    break;
+                }
             }
         }
-        // The dial channel is dropped: a streaming window is over in
-        // seconds, and late lanes reach the NEXT window through the cached
-        // session (add_cached_lane) as they always have.
-        let (handles, node_pks, _late) = self.build_peers(address, id).await?;
+        if !gaps.is_empty() {
+            match self.build_peers(address, id, size, Some(&gaps), &handles).await {
+                Ok((new, keys, _late)) => {
+                    handles.extend(new);
+                    node_pks.extend(keys);
+                }
+                // A short prefix still helps an HTTP stream. The exact
+                // range command verifies that every requested group landed.
+                Err(_) if gaps != *needed => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.xfer.note_availability(id, address, size, &handles, now_secs());
         self.cache_peers(id, &handles, &node_pks);
         Ok((handles, node_pks))
     }
@@ -4001,7 +4028,7 @@ impl RuntimeEdxFetcher {
     ) -> Option<String> {
         // The cached (revalidated) session from the previous window
         // or read-ahead, else fresh concurrent dials.
-        let (handles, node_pks) = match self.peers_for(address, id, needed).await {
+        let (handles, node_pks) = match self.peers_for(address, id, size, needed).await {
             Ok(peers) => peers,
             Err(e) => return Some(e),
         };
@@ -4194,7 +4221,7 @@ impl RuntimeEdxFetcher {
             if needed.is_empty() {
                 break;
             }
-            let Ok((handles, node_pks)) = self.peers_for(address, id, &needed).await else {
+            let Ok((handles, node_pks)) = self.peers_for(address, id, size, &needed).await else {
                 return;
             };
             // Reserve only once a holder is known (see `run_readahead`); the
@@ -4313,7 +4340,7 @@ impl RuntimeEdxFetcher {
         if needed.is_empty() {
             return; // already warm
         }
-        let Ok((handles, node_pks)) = self.peers_for(address, id, &needed).await else { return };
+        let Ok((handles, node_pks)) = self.peers_for(address, id, size, &needed).await else { return };
         // Reserve only once a holder is known: reserving before the dial lets
         // an unobtainable owner-declared size sit in the store for bytes that
         // never arrive. This runs concurrently with the serve of the same
@@ -5107,7 +5134,8 @@ impl RuntimeEdxFetcher {
             return Ok(true);
         }
 
-        let (handles, node_pks, late) = self.build_peers(address, id).await?;
+        let (handles, node_pks, late) = self.build_peers(address, id, size, None, &[]).await?;
+        self.xfer.note_availability(id, address, size, &handles, now_secs());
         // Register the session in the peer cache BEFORE fetching. This is
         // what lets add_cached_lane land the extra overlay lanes still
         // dialing - over Tor they nearly always finish after the
@@ -5130,7 +5158,7 @@ impl RuntimeEdxFetcher {
         // read while the fetch stayed frozen on whatever made the 2s cut.
         let node_pks = Arc::new(Mutex::new(node_pks));
         let (join_tx, joiners) = tokio::sync::mpsc::unbounded_channel();
-        self.spawn_late_link_feed(late, id, address.to_string(), node_pks.clone(), join_tx);
+        self.spawn_late_link_feed(late, id, size, address.to_string(), node_pks.clone(), join_tx);
         let report = match swarm.fetch_growable(&needed, handles, joiners, deadline, now).await {
             Ok(report) => report,
             Err(e) => {
@@ -6399,6 +6427,49 @@ impl EdxFetcher for RuntimeEdxFetcher {
         served
     }
 
+    async fn fetch_exact_range(
+        &self,
+        address: &str,
+        inner_path: &str,
+        object: EdxObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        let EdxObjectRef { id, size } = object;
+        if range.is_empty() || range.end > size || range.end - range.start > 1024 * 1024 {
+            return Err("Invalid EDX file range".into());
+        }
+        if self.resolve(address, inner_path).await? != Some((id, size)) {
+            return Err("File revision changed".into());
+        }
+        let store = self.state.edx_store().await.ok_or("EDX unavailable")?;
+        let now = now_secs();
+        // Request only missing proof groups. A range inside an archive, for
+        // example, must not warm or complete unrelated parts of the file.
+        let needed = missing_groups(&store.present_bits(id).unwrap_or_default(), &range);
+        if !needed.is_empty() {
+            let _foreground = self.note_foreground_fetch();
+            if let Some(error) = self.fetch_missing(address, &store, id, size, &needed, now).await {
+                return Err(error);
+            }
+        }
+        let bytes = store.read_verified_range(id, size, range.clone(), now)
+            .map_err(|_| "Verified range unavailable")?;
+        self.xfer.note_serve(
+            id, address, inner_path, size, now, (range.start, range.end), bytes.len() as u64,
+            needed.is_empty(),
+        );
+        // Ordinary optional downloads only install a completed object.
+        // The command may additionally opt into a marked sparse preview.
+        if store.info(id).ok().flatten() == Some((size, true))
+            && !self.state.xite_owned(address).await
+            && !self.state.xite_file_exists(address, inner_path).await
+        {
+            self.materialize(address, inner_path, id, size, &store, None).await?;
+        }
+        let _ = store.enforce_quota(store_quota());
+        Ok(bytes)
+    }
+
     async fn fetch_range(
         &self,
         address: &str,
@@ -6883,6 +6954,15 @@ impl EdxFetcher for RuntimeEdxFetcher {
             epix_edx::fetch::updates_since(&conn, after).await
         })
         .await
+    }
+
+    fn note_cached_range(
+        &self, address: &str, path: &str, object: EdxObjectRef, range: std::ops::Range<u64>,
+    ) {
+        self.xfer.note_serve(
+            object.id, address, path, object.size, now_secs(), (range.start, range.end),
+            range.end - range.start, true,
+        );
     }
 
     async fn transfer_stats(
@@ -7983,13 +8063,21 @@ mod tests {
         extra: serde_json::Value,
         movie_len: usize,
     ) -> (String, Vec<u8>, serde_json::Value, Vec<u8>, std::net::SocketAddr, Vec<u8>) {
+        spawn_named_seeder(extra, movie_len, "movie.bin").await
+    }
+
+    async fn spawn_named_seeder(
+        extra: serde_json::Value,
+        movie_len: usize,
+        path: &str,
+    ) -> (String, Vec<u8>, serde_json::Value, Vec<u8>, std::net::SocketAddr, Vec<u8>) {
         let privkey = epix_crypt::new_seed();
         let address = epix_crypt::privatekey_to_address(&privkey).unwrap();
         let xite_dir = tempfile::tempdir().unwrap();
         let storage = XiteStorage::new(xite_dir.path());
         storage.write("index.html", &vec![b'h'; 5_000]).unwrap();
         let movie: Vec<u8> = (0..movie_len).map(|i| (i % 251) as u8).collect();
-        storage.write("movie.bin", &movie).unwrap();
+        storage.write(path, &movie).unwrap();
         let mut xite = Xite::new(epix_core::Address::parse(address.clone()).unwrap(), storage);
         xite.content = Some(extra);
         xite.sign(&privkey, 1000.0).unwrap();
@@ -8290,6 +8378,219 @@ mod tests {
             )))
             .await;
         (state, dir)
+    }
+
+    #[tokio::test]
+    async fn file_read_range_fetches_only_requested_groups_and_installs_complete_objects() {
+        use base64::Engine as _;
+        use epix_ui::{CommandRegistry, WsSession};
+        use serde_json::json;
+
+        let path = "data/public/Movies/sample.mp4";
+        let (address, manifest, content, movie, peer, _) = spawn_named_seeder(
+            json!({ "optional": ".*", "autodownloadoptional_default": false }),
+            MOOV_MIN_SIZE as usize + 1,
+            path,
+        ).await;
+        let (state, dir) = client_for(&address, &manifest, &content, peer).await;
+        let storage = XiteStorage::new(dir.path());
+        let registry = CommandRegistry::with_defaults();
+        let session = WsSession::new(state.clone(), Some(address.clone()));
+        let mut request = json!({
+            "inner_path": path, "offset": 2 * 1024 * 1024, "length": 1000,
+            "sha512": XiteStorage::hash_bytes(&movie), "local_only": true
+        });
+        let cmd = "fileReadRange";
+        assert!(state.set_download_optional(&address, false, false).await);
+        assert!(registry.dispatch(&session, cmd, &request, 1).await.unwrap().is_null());
+        request["local_only"] = json!(false);
+        let denied = registry.dispatch(&session, cmd, &request, 2).await.unwrap_err();
+        assert!(denied.contains("disabled"), "{denied}");
+        assert!(state.set_download_optional(&address, true, false).await);
+        let bytes = registry.dispatch(&session, cmd, &request, 3).await.unwrap();
+        let start = 2 * 1024 * 1024;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        assert_eq!(bytes, b64.encode(&movie[start..start + 1000]));
+        let named = dir.path().join(path);
+        assert!(!named.exists(), "sparse previews need explicit opt-in");
+        request["local_only"] = json!(true);
+        request["mirror"] = json!(true);
+        assert_eq!(registry.dispatch(&session, cmd, &request, 4).await.unwrap(), bytes);
+        assert!(!named.exists(), "a passive preview never writes");
+        let stats = state.edx_transfer_stats(&address, path, None).await;
+        assert_eq!(stats["served_cached"], 1000);
+        assert_eq!(stats["served"], 2000);
+        request["local_only"] = json!(false);
+        assert_eq!(registry.dispatch(&session, cmd, &request, 4).await.unwrap(), bytes);
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            let sparse = std::fs::read(&named).unwrap();
+            assert_eq!(sparse.len(), movie.len());
+            assert_eq!(sparse[..start], vec![0; start]);
+            assert_eq!(sparse[start..start + 1000], movie[start..start + 1000]);
+            assert!(sparse[start + 1000..].iter().all(|&byte| byte == 0));
+        }
+        assert!(!storage.exists(path));
+        assert!(!state.xite_file_exists(&address, path).await);
+        let info = state.optional_file_info(&address, path).await.unwrap();
+        assert_eq!(info["is_downloaded"], false);
+        assert_eq!(info["time_downloaded"], 0);
+        request["local_only"] = json!(true);
+        request["offset"] = json!(0);
+        assert!(registry.dispatch(&session, cmd, &request, 5).await.unwrap().is_null());
+        assert!(state.pending_optional_downloads(&address).await.is_empty());
+        request["local_only"] = json!(false);
+        for (index, chunk) in movie.chunks(1024 * 1024).enumerate() {
+            request["offset"] = json!(index * 1024 * 1024);
+            request["length"] = json!(chunk.len());
+            let result = registry.dispatch(&session, cmd, &request, 6).await.unwrap();
+            assert_eq!(result, b64.encode(chunk));
+        }
+        assert_eq!(storage.read(path).unwrap(), movie);
+        let info = state.optional_file_info(&address, path).await.unwrap();
+        assert_eq!(info["is_downloaded"], true);
+        assert!(info["time_downloaded"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn file_read_range_combines_disjoint_seeders_after_a_cached_seek() {
+        use base64::Engine as _;
+        use epix_blob::bitfield::GROUP_BYTES;
+        use epix_ui::{CommandRegistry, WsSession};
+        use serde_json::json;
+
+        const PATH: &str = "data/public/Movies/disjoint.mp4";
+        const SIZE: u64 = GROUP_BYTES * 8;
+        let bytes: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let id = ObjId::of(&bytes);
+        let hash = XiteStorage::hash_bytes(&bytes);
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut content = json!({
+            "address": address, "modified": 1.0, "files": {},
+            "files_optional": { (PATH): { "size": SIZE, "sha512": hash, "b3": id.to_string() } }
+        });
+        epix_content::sign(&mut content, &key).unwrap();
+        let manifest = serde_json::to_vec(&content).unwrap();
+        let outboard = epix_blob::verified::OutboardBytes::from_slice(&bytes);
+        let mut peers = Vec::new();
+        for part in [0..SIZE / 2, SIZE / 2..SIZE] {
+            // Neither peer ever receives the full file. Each advertises
+            // and serves its own independently verified half over TCP.
+            let (state, root) = client_without_peers(&address, &manifest, &content).await;
+            let store = state.edx_store().await.unwrap();
+            store.ensure_sparse(id, Ns::Plain, SIZE, 1).unwrap();
+            let mut encoded = Vec::new();
+            let ranges = [part];
+            epix_blob::verified::encode_slice(&bytes[..], &outboard, &ranges, &mut encoded).unwrap();
+            store.write_slice(id, &ranges, &encoded[..], 1).unwrap();
+            assert!(!store.is_complete(id).unwrap());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            peers.push(listener.local_addr().unwrap());
+            let server = epix_protocol::PeerServer::new(edx_hook(
+                state, store, epix_crypt::new_seed(), None, ControlHandles::detached(), false, None,
+            ));
+            tokio::spawn(async move {
+                let _root = root;
+                let _ = server.serve(listener).await;
+            });
+        }
+
+        let (client, _dir) = client_for(&address, &manifest, &content, peers[0]).await;
+        client.set_download_optional(&address, true, false).await;
+        let registry = CommandRegistry::with_defaults();
+        let session = WsSession::new(client.clone(), Some(address.clone()));
+        let request = |offset, length| json!({
+            "inner_path": PATH, "offset": offset, "length": length, "sha512": hash,
+        });
+        // Populate a warm session holding only the first half.
+        registry.dispatch(&session, "fileReadRange", &request(0, 100), 1).await.unwrap();
+        client.add_peers(&address, [PeerAddr::Ip(peers[1])]).await;
+        let start = 2 * GROUP_BYTES;
+        let end = 6 * GROUP_BYTES;
+        let seek = request(start, end - start);
+        let result = registry.dispatch(&session, "fileReadRange", &seek, 2).await.unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        assert_eq!(result, b64.encode(&bytes[start as usize..end as usize]));
+        let stats = client.edx_transfer_stats(&address, PATH, None).await;
+        assert_eq!(stats["have"], GROUP_BYTES * 5, "only the requested groups landed");
+        let sources = stats["peers"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(stats["session"]["connected"], 2);
+        for map in ["hhhh....", "....hhhh"] {
+            let source = sources.iter().find(|p| p["availability"]["map"] == map).unwrap();
+            assert_eq!(source["availability"]["have"], SIZE / 2);
+            assert!(source["bytes"].as_u64().unwrap() > 0);
+            assert_eq!(source["failed"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_read_range_materializes_cached_complete_public_objects_only_when_allowed() {
+        use epix_ui::{CommandRegistry, WsSession};
+        use serde_json::json;
+
+        let path = "data/public/Documents/cached.pdf";
+        let private = "data/private/cached.pdf";
+        let data = b"already in the object store";
+        let id = ObjId::of(data);
+        let hash = XiteStorage::hash_bytes(data);
+        let entry = json!({ "size": data.len(), "sha512": hash, "b3": id.to_string() });
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut content = json!({
+            "address": address, "modified": 1.0, "files": {},
+            "files_optional": { (path): entry, (private): entry }
+        });
+        epix_content::sign(&mut content, &key).unwrap();
+        let manifest = serde_json::to_vec(&content).unwrap();
+        let (state, dir) = client_without_peers(&address, &manifest, &content).await;
+        let storage = XiteStorage::new(dir.path());
+        let store = state.edx_store().await.unwrap();
+        store.insert_bytes(id, Ns::Plain, data, 1).unwrap();
+        let registry = CommandRegistry::with_defaults();
+        let session = WsSession::new(state.clone(), Some(address.clone()));
+        let request = |inner: &str| json!({
+            "inner_path": inner, "offset": 1, "length": 3, "sha512": hash, "mirror": true,
+        });
+        let cmd = "fileReadRange";
+        state.set_download_optional(&address, false, false).await;
+        registry.dispatch(&session, cmd, &request(path), 1).await.unwrap();
+        assert!(!dir.path().join(path).exists());
+        state.set_download_optional(&address, true, false).await;
+        registry.dispatch(&session, cmd, &request(private), 2).await.unwrap();
+        assert!(!dir.path().join(private).exists());
+        state.set_owned(&address, true).await;
+        registry.dispatch(&session, cmd, &request(path), 3).await.unwrap();
+        assert!(!dir.path().join(path).exists());
+        state.set_owned(&address, false).await;
+        registry.dispatch(&session, cmd, &request(path), 4).await.unwrap();
+        assert_eq!(storage.read(path).unwrap(), data);
+        assert_eq!(state.optional_file_info(&address, path).await.unwrap()["is_downloaded"], true);
+    }
+
+    #[tokio::test]
+    async fn file_read_range_sparse_preview_resumes_as_a_normal_full_download() {
+        use epix_ui::{CommandRegistry, WsSession};
+        use serde_json::json;
+
+        let path = "data/public/Documents/example.pdf";
+        let (address, manifest, content, file, peer, _) =
+            spawn_named_seeder(json!({ "optional": ".*" }), 400_000, path).await;
+        let (state, dir) = client_for(&address, &manifest, &content, peer).await;
+        let storage = XiteStorage::new(dir.path());
+        state.set_download_optional(&address, true, false).await;
+        let registry = CommandRegistry::with_defaults();
+        let session = WsSession::new(state.clone(), Some(address.clone()));
+        let params = json!({
+            "inner_path": path, "offset": 45, "length": 200,
+            "sha512": XiteStorage::hash_bytes(&file), "mirror": true
+        });
+        registry.dispatch(&session, "fileReadRange", &params, 1).await.unwrap();
+        assert!(!storage.exists(path));
+        assert!(state.file_need(&address, path).await.unwrap());
+        assert_eq!(storage.read(path).unwrap(), file);
+        assert_eq!(state.optional_file_info(&address, path).await.unwrap()["is_downloaded"], true);
     }
 
     #[tokio::test]
