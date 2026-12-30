@@ -18,8 +18,11 @@ const result = await frame.cmd("fileRemoveLocal", {files})
 Use paths relative to the Xite root. Omit the `cors-<address>/` prefix for
 the calling Xite. To read another Xite, obtain its `Cors:<address>`
 permission first and prefix every path. The command never grants access.
-It accepts 1 to 256 distinct optional files declared by one signed manifest,
-up to 256 MiB total. Pass the exact 64 lowercase hexadecimal characters
+A single signed optional file may have any supported length. The wrapper
+shows its size before removal and the node verifies the file in a streaming
+pass. Bulk requests for 2 to 256 distinct optional files declared by one
+signed manifest retain a combined budget of 256 MiB. Pass the exact 64
+lowercase hexadecimal characters
 from each signed `sha512` field.
 
 Only a page in the local, unrestricted wrapper can ask. The wrapper shows

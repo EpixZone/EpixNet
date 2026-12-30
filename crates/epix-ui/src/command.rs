@@ -5,6 +5,7 @@
 
 mod download_removal;
 pub(crate) mod file_join;
+mod file_upload;
 mod file_range;
 mod file_sharing;
 mod hybrid;
@@ -223,6 +224,7 @@ const WRITE_COMMANDS: &[&str] = &[
     "communityIndexVote",
     "fileWrite",
     file_join::COMMAND,
+    file_upload::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -242,6 +244,7 @@ const CORS_REFUSED_COMMANDS: &[&str] = &[
     "communityIndexVote",
     "fileWrite",
     file_join::COMMAND,
+    file_upload::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -627,7 +630,7 @@ impl CommandRegistry {
         {
             return Err(download_removal::SESSION.into());
         }
-        if cmd == file_join::COMMAND
+        if matches!(cmd, file_join::COMMAND | file_upload::COMMAND)
             && (restrict || (!session.wrapper && !session.trusted) || session.admin)
         {
             return Err("Joining files requires a local Xite session".into());
@@ -1021,6 +1024,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(FileWriteSign),
         Arc::new(FileDelete),
         Arc::new(file_join::FileJoin),
+        Arc::new(file_upload::FileUpload),
         Arc::new(FileRules),
         Arc::new(CorsPermission),
         Arc::new(XiteSetOwned),

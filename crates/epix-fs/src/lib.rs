@@ -3,6 +3,36 @@
 
 use std::{io, path::Path};
 
+/// Mark a writable handle sparse before extending it to a remote length.
+/// Unsupported Windows filesystems must fail without preallocating the file.
+#[cfg(windows)]
+pub fn mark_sparse(file: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+
+    let mut returned = 0;
+    // SAFETY: The borrowed file holds a valid synchronous handle throughout
+    // this call. FSCTL_SET_SPARSE takes no buffers. The result count points
+    // to a writable u32 on this stack.
+    let result = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn checked_relative_path(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty()

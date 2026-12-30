@@ -11,8 +11,16 @@ const DENIED: &str = "An owned Xite with a signed optional destination is requir
 const CHANGED: &str = "The source no longer matches the signed public file";
 const OCCUPIED: &str = "Choose a new destination for this file";
 
+pub(super) struct Draft {
+    pub(super) storage: epix_xite::XiteStorage,
+    pub(super) site: String,
+    _activation: tokio::sync::OwnedRwLockReadGuard<()>,
+    _manifest: tokio::sync::OwnedMutexGuard<()>,
+    _tree: tokio::sync::OwnedMutexGuard<()>,
+}
+
 impl AppState {
-    fn file_join_declared(&self, site: &str, path: &str) -> bool {
+    pub(super) fn file_join_declared(&self, site: &str, path: &str) -> bool {
         use VerifiedDeclarationSection::{File, Merged, Shard};
         [File, Merged, Shard].into_iter().any(|section| {
             self.verified_file_declaration(site, path, section)
@@ -52,13 +60,12 @@ impl AppState {
         Ok(())
     }
 
-    pub(crate) async fn join_public_file(
+    pub(super) async fn lock_optional_draft(
         &self,
         address: &str,
         identity: &str,
         destination: &str,
-        parts: Vec<VerifiedPart>,
-    ) -> Result<String, String> {
+    ) -> Result<Draft, String> {
         self.require_identity_for(address, identity, destination)
             .await?;
         let activation = self.activation_read_fresh().await;
@@ -86,23 +93,51 @@ impl AppState {
         {
             return Err(DENIED.into());
         }
+        // An upload rechecks policy for every block. Skip copying thousands
+        // of sibling declarations while holding the manifest read locks.
         let policy = self
-            .verified_manifest_content_locked(&site, &parent)
+            .with_verified_manifest(&site, &parent, |root| {
+                serde_json::json!({
+                    "optional": root.get("optional"),
+                    "ignore": root.get("ignore"),
+                })
+            })
             .ok_or(DENIED)?;
         let prefix = parent.strip_suffix("content.json").ok_or(DENIED)?;
         if !is_optional_path(&policy, destination.strip_prefix(prefix).ok_or(DENIED)?) {
             return Err(DENIED.into());
         }
+        Ok(Draft {
+            storage,
+            site,
+            _activation: activation,
+            _manifest: manifest,
+            _tree: tree,
+        })
+    }
+
+    pub(crate) async fn join_public_file(
+        &self,
+        address: &str,
+        identity: &str,
+        destination: &str,
+        parts: Vec<VerifiedPart>,
+    ) -> Result<String, String> {
+        let draft = self
+            .lock_optional_draft(address, identity, destination)
+            .await?;
+        let site = draft.site.clone();
         // Even evicted files retain their signed names. Do not detach a Store
         // object or replace a signed declaration to make room for this draft.
-        if self.file_join_declared(&site, destination) || storage.exists(destination) {
+        if self.file_join_declared(&site, destination) || draft.storage.exists(destination) {
             return Err(OCCUPIED.into());
         }
         self.check_join_sources(&site, &parts)?;
         let path = destination.to_string();
         let digest = tokio::task::spawn_blocking(move || {
-            let _locks = (activation, manifest, tree);
-            storage
+            let locked = draft;
+            locked
+                .storage
                 .join_new_verified(&path, &parts)
                 .map_err(|_| "Could not join these exact parts into a new file".to_string())
         })

@@ -34,7 +34,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::bitfield::{group_count, groups_for_bytes, GroupBits, GROUP_BYTES};
 use crate::verified::{self, outboard_size, OutboardBytes};
+use crate::partial::{set_sparse_len, MAX_DENSE_RESERVATION};
 use crate::{Ns, ObjId};
+
+mod staged_outboard;
+use staged_outboard::StagedOutboard;
 
 const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
 const SLABS: TableDefinition<u32, &[u8]> = TableDefinition::new("slabs");
@@ -65,24 +69,14 @@ const FEED_OWNERS: TableDefinition<&[u8], u8> = TableDefinition::new("feed_owner
 const SCHEMA_VERSION: u64 = 2;
 static STORE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Hard ceiling on a declared object size. [`Store::ensure_sparse`] takes
-/// the size from an untrusted publisher's manifest before any peer has
-/// proven the object exists, so the reservation it makes must be bounded.
-pub const MAX_OBJECT_BYTES: u64 = 64 << 30;
+/// The signed manifest and regular-file APIs use nonnegative i64 lengths.
+pub const MAX_OBJECT_BYTES: u64 = i64::MAX as u64;
 
-/// Ceiling on the store's outstanding reservation: the sum, over sparse
-/// records, of the declared bytes no peer has sent yet.
-///
-/// The quota charges held bytes, never the declared size, so one bogus
-/// manifest entry cannot wipe the cache. But [`Store::ensure_sparse`]
-/// pre-sizes the file pair with `set_len`, and that is a free hole only on
-/// filesystems that support one: on NTFS the clusters are really allocated,
-/// so unfilled reservations consume disk the quota cannot see. Bounding
-/// them keeps "enforce_quota bounds total disk" true there too. The floor is
-/// [`MAX_OBJECT_BYTES`]: anything lower would reclaim a single legal
-/// max-size fetch while it is still running. Reclaim is LRU, so a
-/// reservation that is making progress is the last one considered.
-pub const MAX_RESERVED_BYTES: u64 = 2 * MAX_OBJECT_BYTES;
+/// The outstanding reservation budget applies to disk that could actually
+/// be preallocated. For larger objects we require sparse backing and still
+/// charge one full reservation, so many stalled claims remain bounded.
+/// Verified bytes are charged in full by the ordinary cache quota.
+pub const MAX_RESERVED_BYTES: u64 = 2 * MAX_DENSE_RESERVATION;
 
 /// Where an object's bytes live.
 ///
@@ -693,25 +687,6 @@ impl Store {
         self.root.join("sparse").join(format!("{id}.obao"))
     }
 
-    fn install_outboard_atomic(&self, id: ObjId, data: &[u8]) -> io::Result<()> {
-        let destination = self.obao_path(id);
-        let temporary = store_temp_path(&destination, "outboard")?;
-        let result = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-            drop(file);
-            replace_file_atomic(&temporary, &destination)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
-    }
-
     /// The relative path recorded for an [`Loc::Extern`] object, if any.
     fn extern_rel(&self, id: ObjId) -> io::Result<Option<String>> {
         let txn = self.db.begin_read().map_err(db_err)?;
@@ -1056,7 +1031,7 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(&sparse)?;
-        data.set_len(size)?;
+        set_sparse_len(&data, size)?;
         data.sync_all()?;
         let obao = OpenOptions::new()
             .create(true)
@@ -1064,7 +1039,7 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(&outboard)?;
-        obao.set_len(outboard_size(size))?;
+        set_sparse_len(&obao, outboard_size(size))?;
         obao.sync_all()?;
         sync_directory_entry(self.root.join("sparse").as_path())
     }
@@ -1516,7 +1491,7 @@ impl Store {
         let source = self.open_xite_file(path)?;
         let meta = source.metadata()?;
         let size = meta.len();
-        let ob = OutboardBytes::from_reader(io::BufReader::new(source), size)?;
+        let ob = StagedOutboard::new(&self.obao_path(id), source, size)?;
         if ob.root != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1543,7 +1518,7 @@ impl Store {
             None
         };
         let outboard_existed = self.obao_path(id).exists();
-        self.install_outboard_atomic(id, &ob.data)?;
+        ob.install()?;
         match self.commit_extern(id, ns, size, &rel, now, Some(&meta)) {
             Ok(inserted) => {
                 if sparse_write.is_some() {
@@ -1600,14 +1575,14 @@ impl Store {
         // Re-verify the TREE copy against the object id before trusting it:
         // the sparse copy is the one we know verified, and the file may have
         // been edited since it was written.
-        let ob = OutboardBytes::from_reader(io::BufReader::new(source), rec.size)?;
+        let ob = StagedOutboard::new(&self.obao_path(id), source, rec.size)?;
         if ob.root != id {
             return Ok(0);
         }
         // The sparse record may be complete while its outboard is missing or
         // torn after a crash. The verified tree copy gives us an exact fresh
         // outboard. Install it durably before exposing the extern row.
-        self.install_outboard_atomic(id, &ob.data)?;
+        ob.install()?;
         let freed = rec.held();
         // Guarded like `materialize`: no delete path may unlink the sparse
         // file between the swap and our own removal of it.
@@ -1701,6 +1676,7 @@ impl Store {
             Some(&src),
             rec.size,
             id,
+            &self.obao_path(id),
         )
         .map_err(|error| {
             io::Error::new(
@@ -1712,7 +1688,7 @@ impl Store {
                 ),
             )
         })?;
-        self.install_outboard_atomic(id, &outboard.data)?;
+        outboard.install()?;
         if let Err(error) = self.commit_extern(id, u8_to_ns(rec.ns), rec.size, &rel, now, None) {
             // redb may have made the commit durable before reporting an I/O
             // error. Keep both verified copies so the idempotent retry can
@@ -1788,6 +1764,7 @@ impl Store {
                         None,
                         rec.size,
                         id,
+                        &self.obao_path(id),
                     )?;
                     return Ok(());
                 }
@@ -2232,8 +2209,7 @@ impl Store {
     ) -> io::Result<()> {
         let file = self.open_xite_file(path)?;
         let size = file.metadata()?.len();
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(file), size)?;
-        if outboard.root != id {
+        if ObjId::hash_reader(file, |_| {})? != (id, size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", path.display()),
@@ -2719,14 +2695,14 @@ impl Store {
                 return Err(error);
             }
         }
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(File::open(&sparse)?), rec.size)?;
+        let outboard = StagedOutboard::new(&self.obao_path(id), File::open(&sparse)?, rec.size)?;
         if outboard.root != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", sparse.display()),
             ));
         }
-        self.install_outboard_atomic(id, &outboard.data)?;
+        outboard.install()?;
 
         let txn = self.db.begin_write().map_err(db_err)?;
         {
@@ -3066,8 +3042,7 @@ impl Store {
                 ),
             ));
         }
-        let ob = OutboardBytes::from_reader(io::BufReader::new(file), size)?;
-        if ob.root != id {
+        if ObjId::hash_reader(file, |_| {})? != (id, size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", path.display()),
@@ -3089,14 +3064,14 @@ impl Store {
                 format!("{} has an unexpected size", path.display()),
             ));
         }
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(file), size)?;
+        let outboard = StagedOutboard::new(&self.obao_path(id), file, size)?;
         if outboard.root != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} does not hash to {id}", path.display()),
             ));
         }
-        self.install_outboard_atomic(id, &outboard.data)
+        outboard.install()
     }
 
     /// Commit the record + path row for an extern object in one txn, so a
@@ -4318,7 +4293,7 @@ impl Store {
                 let (k, v) = row.map_err(db_err)?;
                 let rec: ObjRecord = dec(v.value())?;
                 let Loc::Sparse = rec.loc else { continue };
-                let unfilled = rec.size.saturating_sub(rec.held());
+                let unfilled = rec.size.saturating_sub(rec.held()).min(MAX_DENSE_RESERVATION);
                 if unfilled == 0 {
                     continue;
                 }
@@ -4659,13 +4634,11 @@ impl Store {
             return Ok(GroupBits::new());
         }
         drop(writers);
-        let obao_bytes = fs::read(self.obao_path(id))?;
-        let data = File::open(self.sparse_path(id))?;
-        let ob = OutboardBytes { root: id, size: rec.size, data: obao_bytes,
-        };
-        let valid = match verified::valid_ranges(
-            &ob,
-            &data,
+        let valid = match verified::valid_ranges_from(
+            id,
+            rec.size,
+            File::open(self.obao_path(id))?,
+            File::open(self.sparse_path(id))?,
             &claimed.to_chunk_ranges_clamped(rec.size),
         ) {
             Ok(valid) => valid,
@@ -4732,10 +4705,9 @@ impl Store {
         }
         let all = GroupBits::complete(rec.size);
         let want = all.to_chunk_ranges_clamped(rec.size);
-        let valid_existing = match fs::read(self.obao_path(id)) {
-            Ok(data) => {
-                let ob = OutboardBytes { root: id, size: rec.size, data };
-                match verified::valid_ranges(&ob, &file.try_clone()?, &want) {
+        let valid_existing = match File::open(self.obao_path(id)) {
+            Ok(index) => {
+                match verified::valid_ranges_from(id, rec.size, index, &file.try_clone()?, &want) {
                     Ok(valid) => valid.is_superset(&want),
                     Err(error)
                         if matches!(
@@ -4759,11 +4731,11 @@ impl Store {
         // Legacy/crashed adopts can leave a valid canonical file with a
         // missing or torn outboard. Rebuild it from the exact source instead
         // of retiring a sound manifest object and forcing a refetch.
-        let rebuilt = OutboardBytes::from_reader(io::BufReader::new(file), rec.size)?;
+        let rebuilt = StagedOutboard::new(&self.obao_path(id), file, rec.size)?;
         if rebuilt.root != id {
             return Ok(false);
         }
-        self.install_outboard_atomic(id, &rebuilt.data)?;
+        rebuilt.install()?;
         self.record_extern_stamp(id, &meta);
         Ok(true)
     }
@@ -5139,7 +5111,8 @@ fn copy_regular_file_beneath(
     link_source: Option<&std::path::Path>,
     expected_size: u64,
     expected_id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     use std::io::{Seek, SeekFrom};
     use rustix::fs::{AtFlags, Mode, OFlags};
 
@@ -5147,7 +5120,7 @@ fn copy_regular_file_beneath(
         // Even if all remaining holes happen to be zero bytes in the
         // signed object, install the complete inode without its marker.
         Ok(file) if crate::partial::require_complete(&file).is_err() => true,
-        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
+        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id, outboard_path) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
             Err(error) => return Err(error),
@@ -5206,7 +5179,7 @@ fn copy_regular_file_beneath(
             Mode::from_bits_truncate(0o600),
         )?
     };
-    let result = (|| -> io::Result<OutboardBytes> {
+    let result = (|| -> io::Result<StagedOutboard> {
         if !linked {
             source.seek(SeekFrom::Start(0))?;
             let copied =
@@ -5221,8 +5194,7 @@ fn copy_regular_file_beneath(
             temporary.set_permissions(source_metadata.permissions())?;
         }
         temporary.seek(SeekFrom::Start(0))?;
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(&temporary), expected_size)?;
-        if outboard.root != expected_id {
+        if ObjId::hash_reader(&temporary, |_| {})? != (expected_id, expected_size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("materialized bytes do not hash to {expected_id}"),
@@ -5235,11 +5207,11 @@ fn copy_regular_file_beneath(
                 .map_err(io::Error::from)?;
             directory.sync_all()?;
             let installed = open_regular_beneath(root, relative)?;
-            return verify_open_file_complete(installed, expected_size, expected_id);
+            return verify_open_file_complete(installed, expected_size, expected_id, outboard_path);
         }
-        let verify_existing_and_drop_temporary = |directory: &File| -> io::Result<OutboardBytes> {
+        let verify_existing_and_drop_temporary = |directory: &File| -> io::Result<StagedOutboard> {
             let installed = open_regular_beneath(root, relative)?;
-            let outboard = verify_open_file_complete(installed, expected_size, expected_id)?;
+            let outboard = verify_open_file_complete(installed, expected_size, expected_id, outboard_path)?;
             rustix::fs::unlinkat(directory, &temporary_name, AtFlags::empty())
                 .map_err(io::Error::from)?;
             directory.sync_all()?;
@@ -5290,7 +5262,7 @@ fn copy_regular_file_beneath(
         }
         directory.sync_all()?;
         let installed = open_regular_beneath(root, relative)?;
-        verify_open_file_complete(installed, expected_size, expected_id)
+        verify_open_file_complete(installed, expected_size, expected_id, outboard_path)
     })();
     if result.is_err() {
         let _ = rustix::fs::unlinkat(&directory, &temporary_name, AtFlags::empty());
@@ -5307,10 +5279,11 @@ fn copy_regular_file_beneath(
     _link_source: Option<&std::path::Path>,
     expected_size: u64,
     expected_id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     use std::io::{Seek, SeekFrom};
     let replace_existing = match open_regular_beneath(root, relative) {
-        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
+        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id, outboard_path) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
             Err(error) => return Err(error),
@@ -5344,7 +5317,7 @@ fn copy_regular_file_beneath(
     options.create_new(true).read(true).write(true);
     let mut output = directory.open_with(&temporary, &options)?.into_std();
     let mut renamed = false;
-    let result = (|| -> io::Result<OutboardBytes> {
+    let result = (|| -> io::Result<StagedOutboard> {
         let copied = io::copy(&mut source.take(expected_size.saturating_add(1)), &mut output)?;
         if copied != expected_size {
             return Err(io::Error::new(
@@ -5355,8 +5328,7 @@ fn copy_regular_file_beneath(
         output.sync_all()?;
         output.set_permissions(source_metadata.permissions())?;
         output.seek(SeekFrom::Start(0))?;
-        let outboard = OutboardBytes::from_reader(io::BufReader::new(&output), expected_size)?;
-        if outboard.root != expected_id {
+        if ObjId::hash_reader(&output, |_| {})? != (expected_id, expected_size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("materialized bytes do not hash to {expected_id}"),
@@ -5373,7 +5345,7 @@ fn copy_regular_file_beneath(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let installed = open_regular_beneath(root, relative)?;
                 let outboard =
-                    verify_open_file_complete(installed, expected_size, expected_id)?;
+                    verify_open_file_complete(installed, expected_size, expected_id, outboard_path)?;
                 directory.remove_file(&temporary)?;
                 return Ok(outboard);
             }
@@ -5381,7 +5353,7 @@ fn copy_regular_file_beneath(
         }
         renamed = true;
         let installed = open_regular_beneath(root, relative)?;
-        verify_open_file_complete(installed, expected_size, expected_id)
+        verify_open_file_complete(installed, expected_size, expected_id, outboard_path)
     })();
     if result.is_err() {
         if renamed {
@@ -5400,10 +5372,11 @@ fn copy_regular_file_beneath(
     _link_source: Option<&std::path::Path>,
     expected_size: u64,
     expected_id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     use std::io::{Seek, SeekFrom};
     let replace_existing = match open_regular_beneath(root, relative) {
-        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id) {
+        Ok(installed) => match verify_open_file_complete(installed, expected_size, expected_id, outboard_path) {
             Ok(outboard) => return Ok(outboard),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => true,
             Err(error) => return Err(error),
@@ -5440,8 +5413,7 @@ fn copy_regular_file_beneath(
     output.sync_all()?;
     output.set_permissions(source_metadata.permissions())?;
     output.seek(SeekFrom::Start(0))?;
-    let outboard = OutboardBytes::from_reader(io::BufReader::new(&output), expected_size)?;
-    if outboard.root != expected_id {
+    if ObjId::hash_reader(&output, |_| {})? != (expected_id, expected_size) {
         let _ = fs::remove_file(&temporary);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -5465,7 +5437,7 @@ fn copy_regular_file_beneath(
         }
     }
     let installed = open_regular_beneath(root, relative)?;
-    verify_open_file_complete(installed, expected_size, expected_id)
+    verify_open_file_complete(installed, expected_size, expected_id, outboard_path)
 }
 
 /// Portable comparison key for an extern path. Windows treats Unicode case
@@ -5901,8 +5873,7 @@ fn verify_complete_file(
             ),
         ));
     }
-    let outboard = OutboardBytes::from_reader(io::BufReader::new(File::open(path)?), actual)?;
-    if outboard.root != id {
+    if ObjId::hash_reader(File::open(path)?, |_| {})? != (id, actual) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} does not hash to {id}", path.display()),
@@ -5917,7 +5888,8 @@ fn verify_open_file_complete(
     mut file: File,
     expected_size: u64,
     id: ObjId,
-) -> io::Result<OutboardBytes> {
+    outboard_path: &Path,
+) -> io::Result<StagedOutboard> {
     let actual = file.metadata()?.len();
     if actual != expected_size {
         return Err(io::Error::new(
@@ -5927,7 +5899,7 @@ fn verify_open_file_complete(
     }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
-    let outboard = OutboardBytes::from_reader(io::BufReader::new(file), actual)?;
+    let outboard = StagedOutboard::new(outboard_path, file, actual)?;
     if outboard.root != id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -6038,6 +6010,7 @@ mod tests {
             Some(&source_path),
             data.len() as u64,
             id,
+            &source_dir.path().join("index.obao"),
         )
         .unwrap();
         assert_eq!(outboard.root, id);
@@ -7163,6 +7136,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn large_sparse_objects_do_not_preallocate_or_evict_their_own_reservation() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = ObjId::of(b"over the old reservation budget");
+        let size = MAX_RESERVED_BYTES + 1;
+        store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+        let metadata = fs::metadata(store.sparse_path(id)).unwrap();
+        assert_eq!(metadata.len(), size);
+        assert!(metadata.blocks() * 512 < 1024 * 1024);
+        assert_eq!(store.enforce_quota(1024 * 1024).unwrap(), 0);
+        assert!(store.contains(id).unwrap());
+        assert_eq!(store.total_bytes().unwrap(), 0);
+        assert!(store.present_bits(id).unwrap().is_empty());
+    }
+
+    #[test]
     fn quota_charges_held_bytes_not_the_declared_size() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -7473,7 +7464,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
 
         // What a hostile manifest plus a colluding seeder can create: objects
-        // declared at the size cap that are fed exactly one group each, so
+        // using a full reservation but fed exactly one group each, so
         // drop_if_unfilled (which only drops records with no groups at all)
         // keeps them and the held-byte quota barely notices. The unfilled
         // part is real disk wherever a set_len'd file is really allocated, so
@@ -7486,7 +7477,7 @@ mod tests {
                 .put_record(
                     id,
                     &ObjRecord {
-                        size: MAX_OBJECT_BYTES,
+                        size: MAX_DENSE_RESERVATION,
                         ns: ns_to_u8(Ns::Plain),
                         loc: Loc::Sparse,
                         present: GroupBits::complete(GROUP_BYTES).to_wire(),
@@ -7507,7 +7498,7 @@ mod tests {
         store.enforce_quota(8 << 30).unwrap();
 
         let left = ids.iter().filter(|id| store.contains(**id).unwrap()).count() as u64;
-        assert!(left * MAX_OBJECT_BYTES <= MAX_RESERVED_BYTES, "{left} reservations left");
+        assert!(left * MAX_DENSE_RESERVATION <= MAX_RESERVED_BYTES, "{left} reservations left");
         assert!(!store.contains(ids[0]).unwrap(), "the LRU phantom goes first");
         assert!(store.contains(real_id).unwrap(), "the real cached object survives");
     }

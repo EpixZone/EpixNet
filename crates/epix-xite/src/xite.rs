@@ -238,27 +238,44 @@ fn reuse_cached(
     (c.size == size && c.mtime_ns == mtime_ns).then(|| c.clone())
 }
 
-/// Hash `bytes` into a manifest entry (`b3` is the EDX per-file BLAKE3 root,
-/// docs/edx-manifest.md; `sha512` stays alongside for the migration window),
-/// recording the result in `fresh` when the pre-read stat still describes
-/// these bytes.
-fn hash_entry(
+/// Hash one opened, non-bundled file in a single fixed-memory pass.
+fn hash_stream(
+    file: std::fs::File,
     rel: &str,
-    bytes: &[u8],
     stat: Option<(u64, i64)>,
     fresh: &mut SignCache,
-) -> Value {
-    let sha512 = XiteStorage::hash_bytes(bytes);
-    let b3 = epix_blob::ObjId::of(bytes).to_string();
-    if let Some((size, mtime_ns)) = stat {
-        if size == bytes.len() as u64 {
+) -> Result<Value> {
+    use sha2::{Digest, Sha512};
+    use std::io::Read;
+
+    let expected = file.metadata()?.len();
+    let mut sha = Sha512::new();
+    let (id, size) = epix_blob::ObjId::hash_reader(file.take(expected.saturating_add(1)), |block| {
+        sha.update(block);
+    })?;
+    if size != expected {
+        return Err(Error::Other("file size changed during signing".into()));
+    }
+    let sha512 = hex::encode(&sha.finalize()[..32]);
+    let b3 = id.to_string();
+    if let Some((before, mtime_ns)) = stat {
+        if size == before {
             fresh.insert(
                 rel.to_string(),
                 CachedHash { size, mtime_ns, sha512: sha512.clone(), b3: b3.clone() },
             );
         }
     }
-    json!({ "size": bytes.len(), "sha512": sha512, "b3": b3 })
+    Ok(json!({ "size": size, "sha512": sha512, "b3": b3 }))
+}
+
+/// Only an in-memory override or a small required bundle member comes here.
+fn hash_entry(bytes: &[u8]) -> Value {
+    json!({
+        "size": bytes.len(),
+        "sha512": XiteStorage::hash_bytes(bytes),
+        "b3": epix_blob::ObjId::of(bytes).to_string(),
+    })
 }
 
 /// Paths a sign never declares whatever the `ignore` pattern says: dotfiles
@@ -1768,12 +1785,16 @@ impl Xite {
                     fresh_cache.insert(rel.clone(), hit);
                     entry
                 }
+                None if override_bytes.is_none() && (is_optional
+                    || !stat.is_some_and(|(size, _)| epix_blob::bundle::is_bundleable(size))) => {
+                    hash_stream(self.storage.open_regular(&inner)?, &rel, stat, &mut fresh_cache)?
+                }
                 None => {
                     let bytes = match override_bytes {
                         Some(bytes) => bytes.clone(),
-                        None => self.storage.read(&inner)?,
+                        None => self.storage.read_bounded(&inner, epix_blob::bundle::BUNDLE_FILE_MAX - 1)?,
                     };
-                    let entry = hash_entry(&rel, &bytes, stat, &mut fresh_cache);
+                    let entry = hash_entry(&bytes);
                     // Only bundle-eligible required files are worth keeping:
                     // the bundle builder needs their bytes, and an
                     // optional-heavy xite must not pay for a cache nothing
@@ -2230,7 +2251,7 @@ impl Xite {
             }
             let bytes = match hashed_bytes.remove(path) {
                 Some(bytes) => bytes,
-                None => self.storage.read(path)?,
+                None => self.storage.read_bounded(path, epix_blob::bundle::BUNDLE_FILE_MAX - 1)?,
             };
             bundleable.insert(path.clone(), bytes);
         }
@@ -2445,7 +2466,7 @@ impl Xite {
             return Ok(false);
         }
         if epix_blob::bundle::is_bundleable(size) {
-            let Ok(bytes) = self.storage.read(path) else {
+            let Ok(bytes) = self.storage.read_bounded(path, size) else {
                 return Ok(false);
             };
             if bytes.len() as u64 != size || epix_blob::ObjId::of(&bytes) != id {
@@ -2594,7 +2615,7 @@ impl Xite {
     fn read_bundle_members(&self, paths: &[(u64, String)]) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         for (off, path) in paths {
-            let data = self.storage.read(path).ok()?;
+            let data = self.storage.read_bounded(path, epix_blob::bundle::BUNDLE_FILE_MAX - 1).ok()?;
             // A zero-byte member shares its `off` with the member that follows
             // it, so the (off, path) sort can put it after that member. It
             // contributes nothing either way; only its position is odd.
@@ -2940,7 +2961,7 @@ impl Xite {
                     relative, &[], &declared_optional, &declared_merged, &ignore, &optional,
                 ) == Some(false)
             {
-                let entry = hash_entry(relative, bytes, None, &mut SignCache::new());
+                let entry = hash_entry(bytes);
                 files.insert(relative.to_string(), entry);
             }
         }
@@ -4893,6 +4914,27 @@ mod tests {
         // A real gap still fails the bundle.
         let gap = vec![(0u64, "m.bin".to_string()), (9u64, "a.bin".to_string())];
         assert!(xite.read_bundle_members(&gap).is_none());
+    }
+
+    #[test]
+    fn signing_streams_dual_digests_for_large_and_optional_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pk = epix_crypt::new_seed();
+        let addr = epix_crypt::privatekey_to_address(&pk).unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let xite = Xite::new(Address::parse(addr).unwrap(), storage.clone());
+        let bytes = vec![42; 1_048_593];
+        storage.write("public.bin", &bytes).unwrap();
+        storage.write("large.bin", &bytes).unwrap();
+        let none = serde_json::Map::new();
+        let optional = Some(fancy_regex::Regex::new("public").unwrap());
+        let (files, optional, bundle, cache) =
+            xite.hash_unit_files("", &none, &none, &None, &optional, None, None).unwrap();
+        assert!(bundle.is_empty());
+        assert_eq!(files["large.bin"], hash_entry(&bytes));
+        assert_eq!(optional["public.bin"], files["large.bin"]);
+        assert_eq!(cache["public.bin"].sha512, XiteStorage::hash_bytes(&bytes));
+        assert_eq!(cache["large.bin"].b3, epix_blob::ObjId::of(&bytes).to_string());
     }
 
     #[test]

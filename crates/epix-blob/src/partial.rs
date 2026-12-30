@@ -6,6 +6,58 @@ use std::{fs::File, io, path::Path};
 
 pub const MARKER: &str = "user.epix.partial";
 
+/// Preserve the dense-file reservation budget. Larger logical files may
+/// only use holes, never preallocation based on a publisher's claim.
+pub(crate) const MAX_DENSE_RESERVATION: u64 = 64 << 30;
+
+/// Set the length of a private transfer file. Call only while no other
+/// writer can extend this handle or race the sparse capability check.
+pub fn set_sparse_len(file: &File, size: u64) -> io::Result<()> {
+    if size > i64::MAX as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file length"));
+    }
+    if size > MAX_DENSE_RESERVATION && size > file.metadata()?.len() {
+        require_sparse_growth(file, size)?;
+    }
+    file.set_len(size)
+}
+
+#[cfg(unix)]
+fn require_sparse_growth(file: &File, size: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Probe the actual inode. An unrelated mount may have different
+    // allocation semantics. Never try a huge truncate to detect support.
+    const PROBE: u64 = 1024 * 1024;
+    let before = file.metadata()?;
+    if size.saturating_sub(before.len()) < PROBE {
+        return Ok(());
+    }
+    file.set_len(before.len() + PROBE)?;
+    let blocks = file.metadata()?.blocks().saturating_sub(before.blocks());
+    file.set_len(before.len())?;
+    if blocks > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "large streaming downloads require a sparse filesystem",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn require_sparse_growth(file: &File, _size: u64) -> io::Result<()> {
+    epix_fs::mark_sparse(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn require_sparse_growth(_file: &File, _size: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "large streaming downloads require sparse file support",
+    ))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod platform {
     use super::*;

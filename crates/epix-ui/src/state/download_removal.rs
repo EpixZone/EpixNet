@@ -22,6 +22,12 @@ pub(crate) struct PreviewDownloads {
     local: Vec<(usize, i64)>,
 }
 
+impl PreviewDownloads {
+    pub(crate) fn bytes(&self) -> i64 {
+        self.local.iter().map(|(_, size)| size).sum()
+    }
+}
+
 impl AppState {
     // A person may have uploaded their own files to a Xite they don't own.
     fn check_download_owner(
@@ -122,7 +128,13 @@ impl AppState {
         }
         let mut governing = None;
         let mut local = Vec::new();
-        let mut remaining = 256 * 1024 * 1024i64;
+        // One arbitrarily large signed object is verified with a streaming
+        // hash. Keep the existing aggregate work bound for bulk cleanup.
+        let mut remaining = if files.len() == 1 {
+            i64::MAX
+        } else {
+            256 * 1024 * 1024
+        };
         for (index, (path, digest)) in files.iter().enumerate() {
             let local_folder =
                 crate::page_path::user_folder(path)
@@ -332,6 +344,9 @@ mod tests {
             "address": address, "inner_path": MANIFEST, "modified": 1, "files": {},
             "files_optional": {"first": entry(b"a"), "absent": entry(b"b"), "last": entry(PAYLOAD)},
         });
+        child["files_optional"]["large.bin"] = json!({
+            "size": (4_i64 << 30) + 1, "sha512": XiteStorage::hash_bytes(b"large")
+        });
         let mut root = json!({
             "address": address, "modified": 1, "includes": {(MANIFEST): {}},
             "files": {(REQUIRED): entry(b"r")},
@@ -357,6 +372,34 @@ mod tests {
             )
             .await;
         (address, storage)
+    }
+
+    #[tokio::test]
+    async fn single_large_signed_download_does_not_expand_the_bulk_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new("test");
+        let (address, storage) = install(&state, dir.path()).await;
+        let path = "child/large.bin";
+        let file = (path.to_owned(), XiteStorage::hash_bytes(b"large"));
+        let files = std::slice::from_ref(&file);
+        let missing = state.preview_downloads(&address, &address, files).await.unwrap();
+        assert_eq!(missing.count, 0);
+        #[cfg(target_os = "linux")]
+        {
+            let disk = std::fs::File::create(storage.path(path).unwrap()).unwrap();
+            let size = (4_i64 << 30) + 1;
+            disk.set_len(size as u64).unwrap();
+            let approved = state.preview_downloads(&address, &address, files).await.unwrap();
+            assert_eq!(approved.bytes(), size);
+            disk.set_len(1).unwrap();
+            assert!(state.remove_preview_downloads(&approved).await.is_err());
+            assert!(storage.exists(path));
+            disk.set_len(size as u64).unwrap();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = storage;
+        let batch = [file, chunks()[0].clone()];
+        assert!(state.preview_downloads(&address, &address, &batch).await.is_err());
     }
 
     #[tokio::test]

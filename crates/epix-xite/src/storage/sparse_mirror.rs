@@ -78,7 +78,7 @@ mod platform {
                 // A new signed revision starts empty even at the same size.
                 file.set_len(0)?;
             }
-            file.set_len(self.size)?;
+            epix_blob::partial::set_sparse_len(file, self.size)?;
             let flags = if new {
                 XattrFlags::CREATE
             } else {

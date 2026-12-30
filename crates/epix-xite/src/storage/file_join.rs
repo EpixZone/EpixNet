@@ -56,11 +56,96 @@ impl XiteStorage {
         if parts.is_empty() || !epix_content::verify::is_valid_relative_path(path) {
             return Err(Error::Other("Invalid file join".into()));
         }
-        self.install_join(path, parts)
+        self.install_join(path, self, parts)
+    }
+
+    /// Install a complete private upload at a new signed-optional destination.
+    /// The caller holds the stage and destination locks. Never expose a prefix.
+    pub fn install_upload(&self, path: &str, source: &Self, part: VerifiedPart) -> Result<String> {
+        super::refuse_vcs_control(path)?;
+        self.path(path)?;
+        if !epix_content::verify::is_valid_relative_path(path) {
+            return Err(Error::Other("Invalid upload destination".into()));
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{linkat, AtFlags};
+            let (src, input) = super::durable_parent(source.root(), &part.path)?;
+            let (dst, output) = super::durable_parent(self.root(), path)?;
+            if source.hash_file(&part.path)? != (part.size, part.sha512.clone()) {
+                return Err(Error::Other("Upload verification failed".into()));
+            }
+            // The private staging file is immutable once complete. Linking it
+            // allows publication at full disk capacity, without a second copy.
+            if linkat(&src, input, &dst, output, AtFlags::empty()).is_ok() {
+                dst.sync_all()?;
+                return Ok(part.sha512);
+            }
+        }
+        // Different mounts and filesystems without hard links use a verified
+        // streaming copy with the same exclusive install as fileJoin.
+        self.install_join(path, source, &[part])
+    }
+
+    /// Append to a node-private, single-link file. Only the acknowledged
+    /// prefix is durable. Overwrite a torn unacknowledged write on retry.
+    pub fn append_upload(&self, path: &str, offset: u64, bytes: &[u8]) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        self.path(path)?;
+        super::refuse_vcs_control(path)?;
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{openat, Mode, OFlags};
+            use std::os::unix::fs::MetadataExt;
+            let (parent, name) = super::durable_parent(self.root(), path)?;
+            let flags = OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            let fd = openat(&parent, name, flags, Mode::empty()).map_err(io::Error::from)?;
+            let file = File::from(fd);
+            if file.metadata()?.nlink() != 1 {
+                return Err(Error::Other("Linked upload file".into()));
+            }
+            file
+        };
+        #[cfg(windows)]
+        let mut file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            let _root = epix_fs::pin_windows_directory(self.root())?;
+            let mut directory = self.root().to_owned();
+            let mut pinned = Vec::new();
+            for component in std::path::Path::new(path)
+                .parent()
+                .unwrap_or(std::path::Path::new(""))
+                .components()
+            {
+                directory.push(component);
+                pinned.push(epix_fs::pin_windows_directory(&directory)?);
+            }
+            let file = File::options()
+                .write(true)
+                .custom_flags(0x00200000)
+                .open(self.path(path)?)?;
+            if file.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(Error::Other("Reparse point in private upload".into()));
+            }
+            file
+        };
+        #[cfg(not(any(unix, windows)))]
+        let mut file = File::options().write(true).open(self.path(path)?)?;
+        let info = file.metadata()?;
+        if !info.is_file() || info.len() < offset {
+            return Err(Error::Other("Invalid upload checkpoint".into()));
+        }
+        if info.len() > offset {
+            file.set_len(offset)?;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        Ok(())
     }
 
     #[cfg(unix)]
-    fn install_join(&self, path: &str, parts: &[VerifiedPart]) -> Result<String> {
+    fn install_join(&self, path: &str, source: &Self, parts: &[VerifiedPart]) -> Result<String> {
         use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
         use std::sync::atomic::Ordering;
 
@@ -76,7 +161,7 @@ impl XiteStorage {
             Mode::from_bits_truncate(0o600),
         )
         .map_err(io::Error::from)?;
-        let result = self
+        let result = source
             .stream_parts(&mut File::from(fd), parts)
             .and_then(|digest| {
                 install_exclusive(&parent, &temp, name)?;
@@ -90,7 +175,7 @@ impl XiteStorage {
     }
 
     #[cfg(windows)]
-    fn install_join(&self, path: &str, parts: &[VerifiedPart]) -> Result<String> {
+    fn install_join(&self, path: &str, source: &Self, parts: &[VerifiedPart]) -> Result<String> {
         let destination = self.path(path)?;
         let parent = destination
             .parent()
@@ -103,13 +188,13 @@ impl XiteStorage {
             pinned.push(epix_fs::pin_windows_directory(&dir)?);
         }
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        let digest = self.stream_parts(temp.as_file_mut(), parts)?;
+        let digest = source.stream_parts(temp.as_file_mut(), parts)?;
         epix_fs::install_file_write_through(temp.path(), &destination)?;
         Ok(digest)
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn install_join(&self, _: &str, _: &[VerifiedPart]) -> Result<String> {
+    fn install_join(&self, _: &str, _: &Self, _: &[VerifiedPart]) -> Result<String> {
         Err(Error::Other(
             "Joining files is unavailable on this platform".into(),
         ))

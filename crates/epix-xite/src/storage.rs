@@ -843,7 +843,7 @@ impl XiteStorage {
         }
     }
 
-    fn open_regular(&self, inner_path: &str) -> Result<std::fs::File> {
+    pub(crate) fn open_regular(&self, inner_path: &str) -> Result<std::fs::File> {
         refuse_vcs_control(inner_path)?;
         let relative = Path::new(inner_path);
         self.path(inner_path)?;

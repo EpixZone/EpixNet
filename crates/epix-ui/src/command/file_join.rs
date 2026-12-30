@@ -23,7 +23,7 @@ fn staging_id(path: &str) -> Option<&str> {
     (lower_hex(id, 32) && name == format!("{index}.bin")).then_some(id)
 }
 
-fn lower_hex(text: &str, size: usize) -> bool {
+pub(super) fn lower_hex(text: &str, size: usize) -> bool {
     text.len() == size
         && text
             .bytes()
@@ -45,8 +45,11 @@ pub(super) fn record_staged_write(session: &WsSession, target: &str, path: &str,
 }
 
 pub(crate) fn public_path(path: &str) -> bool {
-    if !path.starts_with("data/public/")
-        || path.len() > 2048
+    path.starts_with("data/public/") && passive_path(path)
+}
+
+pub(super) fn passive_path(path: &str) -> bool {
+    if path.len() > 2048
         || !epix_content::verify::is_valid_relative_path(path)
         || epix_content::verify::is_vcs_control_path(path)
         || path.split('/').any(|part| {
@@ -116,7 +119,7 @@ fn checked_parts(
 ) -> Result<Vec<VerifiedPart>, String> {
     let size = params["size"]
         .as_u64()
-        .filter(|n| (1..=PART_SIZE * MAX_PARTS as u64).contains(n))
+        .filter(|n| (1..=super::file_upload::MAX_EXACT_SIZE).contains(n))
         .ok_or(INVALID)?;
     let parts = params["parts"]
         .as_array()
@@ -241,6 +244,12 @@ mod tests {
         assert_eq!(result[0].size, PART_SIZE);
         assert_eq!(result[1].size, 1);
         assert!(checked_parts(&s, "other", &valid).is_err());
+        // A signed file copy has one source regardless of its byte length.
+        let copy = json!({"parts":[FILE],"size":5_u64 << 30,"sha512":"a".repeat(64)});
+        assert_eq!(
+            checked_parts(&s, "site", &copy).unwrap()[0].size,
+            5_u64 << 30
+        );
         for request in [
             json!({"parts":[PART, different], "size":size}),
             json!({"parts":[second, PART], "size":size}),
@@ -248,7 +257,7 @@ mod tests {
             json!({"parts":[PART], "size":size}),
             json!({"parts":[PART], "size":0}),
             json!({"parts":[PART], "size":1, "sha512":"a".repeat(64)}),
-            json!({"parts":[FILE], "size":256 * PART_SIZE + 1, "sha512":"a".repeat(64)}),
+            json!({"parts":[FILE], "size":1_u64 << 53, "sha512":"a".repeat(64)}),
             json!({"parts":[FILE], "size":42}),
         ] {
             assert!(checked_parts(&s, "site", &request).is_err(), "{request}");

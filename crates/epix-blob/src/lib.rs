@@ -56,9 +56,16 @@ impl ObjId {
     /// The returned size is the number of bytes actually hashed. Memory use
     /// stays fixed, including for multi-gigabyte files.
     pub fn of_file(path: &std::path::Path) -> std::io::Result<(Self, u64)> {
-        use std::io::Read as _;
+        Self::hash_reader(std::fs::File::open(path)?, |_| {})
+    }
 
-        let mut file = std::fs::File::open(path)?;
+    /// Hash a reader, handing the same blocks to the caller for any other
+    /// manifest digest. A single pass keeps both digests tied to the same
+    /// bytes even if a local application edits the source while signing.
+    pub fn hash_reader(
+        mut file: impl std::io::Read,
+        mut observe: impl FnMut(&[u8]),
+    ) -> std::io::Result<(Self, u64)> {
         let mut hasher = blake3::Hasher::new();
         let mut size = 0u64;
         let mut buffer = [0u8; 64 * 1024];
@@ -69,6 +76,7 @@ impl ObjId {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
+            observe(&buffer[..read]);
             hasher.update(&buffer[..read]);
             size = size.checked_add(read as u64).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "file size exceeds u64")

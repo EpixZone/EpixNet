@@ -69,10 +69,15 @@ impl Downloads {
         Ok(())
     }
 
-    fn question(&self, caller: &str, count: usize) -> String {
+    fn question(&self, caller: &str, count: usize, bytes: i64) -> String {
+        let total = if bytes >= 1024 * 1024 {
+            format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{bytes} bytes")
+        };
         let noun = if count == 1 { "download" } else { "downloads" };
         format!(
-            "<strong>Remove {count} local {noun}?</strong> <bdi>{}</bdi> asks to remove the downloaded files in this selection from <bdi>{}</bdi>.<br>{}<br>Only this device is affected. You may need a peer to download the files again.",
+            "<strong>Remove {count} local {noun}?</strong> <bdi>{}</bdi> asks to remove the downloaded files in this selection from <bdi>{}</bdi> ({total}).<br>{}<br>Only this device is affected. You may need a peer to download the files again.",
             html_escape(caller), html_escape(&self.selection.address), self.selection.file_list()
         )
     }
@@ -100,7 +105,7 @@ impl WsCommand for RemoveLocal {
         if approved.count == 0 {
             return Ok(json!({"removed": 0}));
         }
-        let body = request.question(caller, approved.count);
+        let body = request.question(caller, approved.count, approved.bytes());
         if !s
             .state
             .confirm_to(Some(s.id), caller, &body, "Remove downloads")

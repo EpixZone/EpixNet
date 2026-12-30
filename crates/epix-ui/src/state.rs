@@ -39,6 +39,7 @@ mod optional_pages;
 pub use optional_pages::is_optional_page;
 mod download_removal;
 mod file_join;
+pub(crate) mod file_upload;
 mod sparse_mirror;
 mod file_sharing;
 pub(crate) use file_sharing::FileSharing;
@@ -6648,6 +6649,7 @@ impl AppState {
         let dir = data_root.join("private");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(data_root.join("data"));
+        file_upload::prune_startup(&dir);
         let user_path = dir.join("users.json");
         let user = User::load_or_create(&user_path).unwrap_or_else(|_| User::generate());
         // The xite registry is `xites.json`. A node written by an older build
@@ -21545,6 +21547,7 @@ impl AppState {
             "user_settings": user_settings,
             "language": language,
         });
+        info["file_upload"] = json!(self.data_root.is_some() && !ui_restrict);
         info["xid_record_edits"] = Value::Bool(true);
         info["connected_peers"] = json!(self.live_peer_counts().await.total);
         info
@@ -26068,6 +26071,15 @@ impl AppState {
         canonical: &str,
         inner_path: &str,
     ) -> Option<Value> {
+        self.with_verified_manifest(canonical, inner_path, Value::clone)
+    }
+
+    fn with_verified_manifest<T>(
+        &self,
+        canonical: &str,
+        inner_path: &str,
+        select: impl FnOnce(&Value) -> T,
+    ) -> Option<T> {
         let chains = self
             .verified_manifest_chains
             .read()
@@ -26088,7 +26100,7 @@ impl AppState {
         if chain.iter().any(|path| !contents.contains_key(path)) {
             return None;
         }
-        contents.get(inner_path).cloned()
+        contents.get(inner_path).map(select)
     }
 
     fn verified_authority_contents(

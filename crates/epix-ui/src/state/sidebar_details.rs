@@ -225,7 +225,7 @@ fn summarize_database(db: &Database, root: &std::path::Path, schema: Option<&DbS
     json!({"path": path, "bytes": bytes, "feeds": schema.map(|schema| schema.feeds.len())})
 }
 
-fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
+pub(super) fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
     #[cfg(unix)]
     {
         rustix::fs::statvfs(path)

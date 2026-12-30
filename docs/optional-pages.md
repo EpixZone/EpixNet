@@ -53,7 +53,61 @@ in bytes, `age` is in seconds and `map` summarizes up to 100 intervals.
 `h` means full coverage, `p` partial and `.` absent. A missing report
 means unknown. Polling reads local telemetry and sends no probes.
 
-## Publishing a named file
+## Resumable uploads
+
+Check `serverInfo.file_upload` on a disk-backed node. Any Xite can call
+`fileUpload` for its own passive optional files, including opaque binary
+objects. An authorized merged manager can use its usual merged path.
+A cross-Xite read grant never allows writing. The node checks the owner,
+active identity, write permissions and signed optional policy on each
+request. Use a fresh path such as `video/film.mp4`. Under the reserved
+`data/` tree, only `data/public/` is eligible.
+
+Keep a stable 32-character lowercase hex `upload_id` per upload and include
+it and the same `inner_path` on every call. The node binds a checkpoint to
+the user, selected identity, calling Xite, target Xite and destination.
+All sizes and offsets count stored bytes. For encrypted files send only
+ciphertext and include the authentication overhead in the byte count.
+
+```js
+const upload = (action, fields = {}) => frame.cmd("fileUpload", {
+  inner_path: "video/film.mp4", upload_id: uploadId, action, ...fields
+});
+const state = await upload("begin", { size: file.size });
+```
+
+1. `begin` creates or resumes a private draft. Supply a positive `size`
+   up to JavaScript's largest safe integer. The optional `metadata` string
+   is limited to 512 KiB. Seal sensitive metadata before sending it.
+   The reply gives the original `metadata`, `size`, acknowledged `offset`
+   and, if already installed, `sha512`.
+2. On resume, verify the selected source against the stored prefix with
+   `read` using `offset` and `length` in windows of 1 to 2,097,152 bytes.
+   It returns `content_base64`. Rebuild the running digest from the stored
+   bytes. Verify encrypted chunks before comparing the plaintext.
+3. Send `append` with the acknowledged `offset` and `content_base64`
+   for up to 2 MiB of new bytes. The node flushes data before advancing
+   the checkpoint. After an interruption call `begin` again.
+4. Send `finish` with `sha512`, the first 64 lowercase hex digits of
+   SHA-512 over the full stored file. The node verifies the bytes before
+   installing a new file. It never replaces an existing file. Retry
+   with the same digest if the reply was lost. Verify the returned
+   `size`, `offset` and `sha512` before signing the page and updating the
+   catalog and root pin.
+5. After committing, call `cancel` to drop the private receipt. It returns
+   `ok`. Before completion this discards the draft. It never removes an
+   installed file.
+
+Private staging lives outside signed trees. The node expires checkpoints
+after seven days of inactivity and reclaims abandoned sessions on startup
+and when starting uploads. Each target Xite can have 128 live sessions,
+including pending receipts. Leave at least 16 MiB free while appending.
+Filesystems without hard links or on separate volumes need room for a
+second copy during installation. Very large partial downloads require
+sparse file support. File sizes remain subject to available storage,
+filesystem limits and node policy.
+
+## Legacy staging and signed copies
 
 On one local owner connection, use `fileWrite` to stage contiguous 1 MiB
 parts starting at `data/staging/<32 lowercase hex digits>/0.bin`. The
@@ -61,7 +115,8 @@ last part can be smaller. Exclude staging from the signed tree with the
 root's `ignore` rule. Pass `fileJoin` a destination `inner_path` under
 `data/public/`, an ordered `parts` array of relative paths inside the
 same Xite, and a total `size` up to 256 MiB. For a copy, pass one signed
-public source path and its exact `sha512` instead of staged parts.
+public source path and its exact `sha512` instead of staged parts. The
+256 MiB staging limit does not apply to signed copies.
 
 The destination must use a supported passive extension. The command
 checks each input and refuses to replace an existing path. It returns

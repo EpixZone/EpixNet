@@ -23,9 +23,9 @@ const CHUNKS_PER_GROUP: u64 = GROUP_BYTES / 1024;
 /// Bytes per native BLAKE3 chunk (1 KiB).
 const CHUNK_BYTES: u64 = GROUP_BYTES / CHUNKS_PER_GROUP;
 
-/// Safety cap on total groups a peer-supplied bitfield may describe
-/// (2^26 groups = 1 TiB object) so unpacking can't allocate unboundedly.
-pub const MAX_GROUPS: u64 = 1 << 26;
+/// A signed file length fits a nonnegative i64. Runs encode contiguous
+/// groups in constant space, so bound allocations by run count separately.
+pub const MAX_GROUPS: u64 = (i64::MAX as u64).div_ceil(GROUP_BYTES);
 
 /// Safety cap on the number of alternating runs a wire bitfield may
 /// contain. The EDX frame cap already bounds this well below the limit
@@ -375,6 +375,8 @@ mod tests {
             bits(&[0..1, 2..3, 10..20]),
             bits(&[7..8]),
             GroupBits::complete(1_000_000),
+            GroupBits::complete((2_u64 << 40) + 17),
+            bits(&[MAX_GROUPS - 1..MAX_GROUPS]),
         ] {
             let wire = b.to_wire();
             assert_eq!(GroupBits::from_wire(&wire), Some(b.clone()), "wire {wire:?}");

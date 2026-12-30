@@ -187,3 +187,54 @@ fn edx_register_populates_the_store_without_refetch() {
     let (again, skipped2) = xite.edx_register(&store, 3).unwrap();
     assert_eq!((again, skipped2), (5, 0), "second pass is all dedup hits, no errors");
 }
+
+#[test]
+#[ignore = "hashes 257 MiB and opens two stores"]
+fn signed_large_optional_file_streams_and_reseeds_only_the_requested_tail() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let address = epix_crypt::privatekey_to_address(PRIVKEY).unwrap();
+    let root = dir.path().join(&address);
+    let mut xite = Xite::new(Address::parse(address).unwrap(), XiteStorage::new(&root));
+    xite.content = Some(serde_json::json!({"optional": "data/public/.*"}));
+
+    let path = "data/public/test.bin";
+    let tail = b"abcde0123456789xz";
+    let start = 257_u64 << 20;
+    let size = start + tail.len() as u64;
+    std::fs::create_dir_all(root.join("data/public")).unwrap();
+    let mut file = std::fs::File::create(root.join(path)).unwrap();
+    file.seek(SeekFrom::Start(start)).unwrap();
+    file.write_all(tail).unwrap();
+    drop(file);
+
+    xite.sign(PRIVKEY, 1.0).unwrap();
+    let content = signed_content(&xite);
+    let entry = &content["files_optional"][path];
+    assert_eq!(entry["size"].as_u64(), Some(size));
+    let id = ObjId::from_hex(entry["b3"].as_str().unwrap()).unwrap();
+    let seed = Store::open_with(
+        dir.path().join("seed"),
+        epix_blob::store::StoreConfig {
+            xite_root: Some(dir.path().to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(xite.edx_register(&seed, 1).unwrap(), (1, 0));
+    assert!(seed.is_extern(id).unwrap());
+
+    let range = start..size;
+    let ranges = std::slice::from_ref(&range);
+    let mut encoded = Vec::new();
+    seed.encode_slice(id, ranges, &mut encoded, 2).unwrap();
+    let reader = Store::open(dir.path().join("reader")).unwrap();
+    reader.ensure_sparse(id, epix_blob::Ns::Plain, size, 3).unwrap();
+    reader.write_slice(id, ranges, encoded.as_slice(), 4).unwrap();
+    assert!(!reader.is_complete(id).unwrap());
+    assert_eq!(reader.read_verified_range(id, size, range.clone(), 5).unwrap(), tail);
+    let mut relayed = Vec::new();
+    reader.encode_slice(id, ranges, &mut relayed, 6).unwrap();
+    assert_eq!(relayed, encoded);
+}
