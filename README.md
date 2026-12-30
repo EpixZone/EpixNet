@@ -302,6 +302,31 @@ On Windows:
 
 To move your data for good without any option, use **Config > Storage > Data directory**. That choice is saved in `epixnet.conf` in the default folder, and every launch follows it, including Open at Login.
 
+### Finding the data folder from a script
+
+Ask EpixNet with `--print-data-dir`. It prints the data folder in use, then exits. It starts nothing and creates nothing.
+
+```sh
+EPIX_DATA="$(epix-server --print-data-dir)"
+ls "$EPIX_DATA/data"                           # your xites, one folder per address
+```
+
+On Windows:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8     # the path is printed as UTF-8
+$data = & "$env:LOCALAPPDATA\Epix\epix-browser.exe" --print-data-dir | Select-Object -First 1
+Get-ChildItem -LiteralPath "$data\data"
+```
+
+- `epix-browser --print-data-dir` gives the same answer as `epix-server`. Use it where only the desktop app is installed, such as on Windows and in EpixNet Portable.
+- The answer follows the rules of a launch: `--data-dir`, then `EPIX_DATA_DIR`, then a portable copy's `Data` folder, then a folder saved on the Config page, then the default.
+- If you start EpixNet with `--data-dir` or `EPIX_DATA_DIR`, give the same one here.
+- The path is absolute, on one line, in the system's own form. In Git Bash on Windows, `cygpath -u "$EPIX_DATA"` turns it into a `/c/...` path.
+- In PowerShell, keep the pipe shown above. The desktop app has no console of its own, and PowerShell waits for it only when its output is piped. Without the encoding line, a folder name with accented or non-Latin letters is read wrong.
+- A move chosen on the Config page shows here after the restart that applies it. Until then the answer is the folder still in use.
+- With the Linux AppImage, ask the AppImage itself: `./EpixNet.AppImage --print-data-dir`.
+
 ### Keeping everything in one folder on Linux
 
 `--data-dir` moves your xites, keys, settings and browser profile. The EpixNet Browser still writes two small files to `~/.mozilla`: its local certificate and the wallet's native host entry. Firefox also keeps caches under `~/.cache` and `~/.config`.
