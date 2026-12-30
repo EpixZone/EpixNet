@@ -270,11 +270,16 @@ fn verify_private_acl(file: &File, expected_sid: &str, directory: bool) -> io::R
     {
         return Err(io::Error::last_os_error());
     }
-    // A single current-user allow ACE excludes inherited Everyone/Users access.
-    // Directories must also block future broad ACL propagation from the target.
-    if information.AceCount != 1 || (directory && control & SE_DACL_PROTECTED == 0) {
+    // Directories must block future broad ACL propagation from the target.
+    if directory && control & SE_DACL_PROTECTED == 0 {
         return Err(not_private(
             "Private storage inherited permissions from its destination",
+        ));
+    }
+    // A single current-user allow ACE excludes inherited Everyone/Users access.
+    if information.AceCount != 1 {
+        return Err(not_private(
+            "Private storage does not hold exactly one access entry",
         ));
     }
     let used = information.AclBytesInUse as usize;
@@ -1083,6 +1088,7 @@ mod tests {
     fn only_a_device_that_is_not_remote_counts_as_a_local_drive() {
         const LOCAL_DISK: u32 = 0x0022_0020;
         const STATUS_INVALID_HANDLE: NTSTATUS = 0xC000_0008_u32 as NTSTATUS;
+        assert_eq!(FILE_REMOTE_DEVICE, 0x10);
         assert!(judged_local(0, LOCAL_DISK, false));
         assert!(judged_local(0, 0, false));
         // A share says so twice. Either answer alone is enough.
@@ -1353,6 +1359,35 @@ mod tests {
         set("nested", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         moved.repair().unwrap();
         moved.assert_private();
+    }
+
+    #[test]
+    fn the_check_names_what_is_wrong_with_the_permissions() {
+        let moved = Moved::new();
+        let _ = moved.owned_by(&moved.sid);
+        let found = || {
+            let error = verify_private_directory(&moved.pinned(), &moved.folder).unwrap_err();
+            assert!(is_not_private(&error), "{error}");
+            error.to_string()
+        };
+        let found_with = |descriptor: &str| {
+            let folder = open_security(&moved.folder, WRITE_DAC).unwrap();
+            store_descriptor(&folder, DACL_SECURITY_INFORMATION, descriptor).unwrap();
+            found()
+        };
+        let sid = &moved.sid;
+        // Open to what the folder above hands down, as a move leaves it.
+        let message = found();
+        assert!(message.contains("inherited permissions"), "{message}");
+        // Inheritance is off, and there is an entry too many.
+        let message = found_with(&format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;WD)"));
+        assert!(message.contains("exactly one access entry"), "{message}");
+        // One entry that is not handed on to what is created inside.
+        let message = found_with(&format!("D:P(A;;FA;;;{sid})"));
+        assert!(message.contains("unexpected access entry"), "{message}");
+        // One entry, for everyone.
+        let message = found_with("D:P(A;OICI;FA;;;WD)");
+        assert!(message.contains("beyond the current Windows user"), "{message}");
     }
 
     /// A repair with `entries` to spend and no patience.
