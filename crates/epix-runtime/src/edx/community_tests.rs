@@ -1,0 +1,213 @@
+use super::*;
+use epix_transport::TcpTransport;
+use epix_ui::{CommandRegistry, WsSession, XiteEntry};
+use epix_xite::XiteStorage;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+struct Node {
+    state: Arc<AppState>,
+    peer: PeerAddr,
+    listener: tokio::task::JoinHandle<()>,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+impl Node {
+    async fn start(name: &str, index: &str, root: &Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir(name, dir.path());
+        state.config_set("log_level", json!("DEBUG")).await;
+        let storage = XiteStorage::new(dir.path().join("data").join(index));
+        storage
+            .write("content.json", &serde_json::to_vec(root).unwrap())
+            .unwrap();
+        state
+            .add_xite(
+                index,
+                XiteEntry {
+                    storage,
+                    content: Some(root.clone()),
+                },
+            )
+            .await;
+        let store = Arc::new(Store::open(dir.path().join("objects")).unwrap());
+        let secret = epix_crypt::new_seed();
+        state.set_edx_store(store.clone()).await.unwrap();
+        state.set_transport(Arc::new(TcpTransport)).await;
+        state
+            .set_edx_fetcher(Arc::new(RuntimeEdxFetcher::new(
+                state.clone(),
+                secret.clone(),
+                None,
+            )))
+            .await;
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = PeerAddr::Ip(socket.local_addr().unwrap());
+        let service = epix_protocol::PeerServer::new(edx_hook(
+            state.clone(),
+            store,
+            secret,
+            None,
+            ControlHandles::detached(),
+            false,
+            None,
+        ));
+        let listener = tokio::spawn(async move {
+            let _ = service.serve(socket).await;
+        });
+        Self {
+            state,
+            peer,
+            listener,
+            dir,
+        }
+    }
+
+    async fn select(&self, index: &str, name: &str) {
+        let signer = self.state.test_support_link_identity(name).await;
+        self.state
+            .identity_select(index, Some(&signer))
+            .await
+            .unwrap();
+    }
+
+    async fn run(&self, index: &str, cmd: &str, args: Value) -> Value {
+        let session = WsSession::new(self.state.clone(), Some(index.to_owned()));
+        CommandRegistry::with_defaults()
+            .dispatch(&session, cmd, &args, 1)
+            .await
+            .unwrap()
+    }
+}
+
+fn fixture() -> (Value, String, String) {
+    let private = epix_crypt::new_seed();
+    let index = epix_crypt::privatekey_to_address(&private).unwrap();
+    let target = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
+    let mut root = json!({"address":index,"modified":1,"files":{},
+        "settings":{"communityIndex":{"version":1,"minimum":10,"percent":75,"submissions":"xid"}}});
+    epix_content::sign(&mut root, &private).unwrap();
+    (root, index, target)
+}
+
+#[tokio::test]
+async fn community_listing_and_withdrawal_cross_real_edx_sessions() {
+    assert_eq!(signed_limit(true, COMMUNITY_INDEX_PATH), MAX_SIGNED_BYTES);
+    let (root, index, target) = fixture();
+    let writer = Node::start("writer", &index, &root).await;
+    let reader = Node::start("reader", &index, &root).await;
+    writer.select(&index, "directorysender").await;
+    let put = |value: Value| json!({"address":target,"slot":"listing","value":value});
+    writer
+        .run(
+            &index,
+            "communityIndexPut",
+            put(json!({"name":"Directory example"})),
+        )
+        .await;
+
+    // The first list after discovery fetches the live snapshot without a
+    // manifest change or signing access to the index owner's private key.
+    reader.state.add_peers(&index, [writer.peer.clone()]).await;
+    let view = reader.run(&index, "communityIndexList", json!({})).await;
+    assert_eq!(view["entries"][0]["address"], target);
+
+    // No further list command or periodic sync. The sender can only dial
+    // out and the receiver has to pull the new snapshot on that same link.
+    writer.listener.abort();
+    writer.state.add_peers(&index, [reader.peer.clone()]).await;
+    for revision in 1..=4 {
+        writer
+            .run(
+                &index,
+                "communityIndexPut",
+                put(json!({"revision":revision})),
+            )
+            .await;
+    }
+    writer
+        .run(&index, "communityIndexPut", put(Value::Null))
+        .await;
+    let withdrawn = writer.state.community_export(&index).await.unwrap();
+    let text = std::str::from_utf8(&withdrawn).unwrap();
+    assert!(!text.contains(&target) && !text.contains("Directory example"));
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        while reader.state.community_export(&index).await.unwrap() != withdrawn {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if result.is_err() {
+        panic!(
+            "EDX hint did not propagate withdrawal. Writer logs {}. Reader logs {}.",
+            writer.state.console_log_read("").await,
+            reader.state.console_log_read("").await
+        );
+    }
+    assert!(!reader
+        .dir
+        .path()
+        .join("data")
+        .join(&index)
+        .join(COMMUNITY_INDEX_PATH)
+        .exists());
+    reader.state.set_serving(&index, false).await;
+    assert!(reader.state.edx_community_index(&index).await.is_none());
+}
+
+#[tokio::test]
+async fn community_background_sweep_pulls_only_removal_proof_after_discovery() {
+    let (root, index, target) = fixture();
+    let reader = Node::start("reader", &index, &root).await;
+    let first = reader.run(&index, "communityIndexList", json!({})).await;
+    assert_eq!(first["entries"], json!([]));
+
+    let writer = Node::start("writer", &index, &root).await;
+    writer.select(&index, "directoryposter").await;
+    let listing = json!({"address":target,"slot":"listing","value":{"name":"Removed listing"}});
+    writer
+        .run(&index, "communityIndexPut", listing.clone())
+        .await;
+    for n in 0..10 {
+        writer.select(&index, &format!("edxvoter{n}")).await;
+        writer
+            .run(
+                &index,
+                "communityIndexVote",
+                json!({"address":target,"reason":"abuse"}),
+            )
+            .await;
+    }
+
+    // This is the normal periodic sweep. No tab or index owner is running.
+    reader.state.add_peers(&index, [writer.peer.clone()]).await;
+    let generation = reader
+        .state
+        .xite_membership_generation(&index)
+        .await
+        .unwrap();
+    let outcome = reader
+        .state
+        .resync_merge_files_for_registration(&index, generation)
+        .await;
+    assert_eq!(outcome, epix_ui::UpdateOutcome::Applied);
+    let raw = reader.state.community_export(&index).await.unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    assert!(!text.contains(&target) && !text.contains("Removed listing"));
+    let proof: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(proof["votes"].as_array().unwrap().len(), 10);
+    assert_eq!(proof["entries"], json!([]));
+
+    reader.select(&index, "directorylater").await;
+    let session = WsSession::new(reader.state.clone(), Some(index));
+    let result = CommandRegistry::with_defaults()
+        .dispatch(&session, "communityIndexPut", &listing, 1)
+        .await;
+    assert!(result.is_err(), "a new peer re-added a blocked address");
+}

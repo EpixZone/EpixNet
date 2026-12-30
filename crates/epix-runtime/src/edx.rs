@@ -14,7 +14,7 @@ use epix_blob::{Ns, ObjId};
 use epix_core::{AttemptError, DeferredAttempt, PeerAddr};
 use epix_edx::choke::{Choker, Reach};
 use epix_edx::conn::{Conn, Incoming};
-use epix_edx::msg::{caps, Hello, Req};
+use epix_edx::msg::{caps, Hello, Req, COMMUNITY_INDEX_PATH};
 use epix_edx::sched::{needed_groups, Deadline, PeerHandle, Swarm};
 use epix_edx::server::{
     serve, serve_authenticated_observed, ControlProvider, PeerIdentity, ServeCtx,
@@ -38,6 +38,8 @@ mod peer_budget;
 mod reconnect;
 mod recovery;
 #[cfg(test)]
+mod community_tests;
+#[cfg(test)]
 mod evx_connect_tests;
 #[cfg(test)]
 mod evx_ping_tests;
@@ -53,6 +55,7 @@ const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
     | caps::USER_PAGE
     | caps::BINARY_HELLO
     | caps::COMPACT_HELLO
+    | caps::COMMUNITY_INDEX
     | caps::CONDITIONAL_ROOT;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
@@ -1186,6 +1189,9 @@ impl SignedProvider for AppStateProvider {
         if !safe_inner_path(inner_path) {
             return None;
         }
+        if inner_path == COMMUNITY_INDEX_PATH {
+            return self.state.edx_community_index(xite).await;
+        }
         // Anonymous envelope pool shards self-verify per-record and are
         // sanitized (re-admitted) on the way out; they are not part of the
         // verified-authority signed set.
@@ -1260,6 +1266,21 @@ impl SignedProvider for AppStateProvider {
         sender_peers: &[String],
         source: UpdateSource,
     ) -> Result<bool, String> {
+        // Never route a directory hint to manifest, diff or object ingestion.
+        // Its only effect is a bounded pull from this authenticated session.
+        if inner_path == COMMUNITY_INDEX_PATH {
+            if !caps::supports(source.identity.caps, caps::COMMUNITY_INDEX)
+                || !inline.is_empty() || !diffs.is_empty()
+            {
+                return Err("Invalid community index update".into());
+            }
+            let live = LiveUpdateSource {
+                state: self.state.clone(),
+                address: xite.to_owned(),
+                source,
+            };
+            return self.state.receive_community_hint(xite, signed, &live).await;
+        }
         // Refuse an unsolicited directory entry before decoding deltas or
         // pulling dependencies. Even Ok(false) is a durable receipt on EDX.
         if !self.state.accepts_user_manifest(xite, inner_path).await {
@@ -3001,6 +3022,9 @@ impl RuntimeEdxFetcher {
         let progress = root.then(|| self.state.watch_update_request(address, &peer)).flatten();
         let purpose = if root { XiteUse::RootProbe } else { XiteUse::Request };
         let (permit, (conn, identity, reg, activity)) = self.xite_link(address, &peer, purpose).await?;
+        if inner_path == COMMUNITY_INDEX_PATH && !caps::supports(identity.caps, caps::COMMUNITY_INDEX) {
+            return Ok(None);
+        }
         if let Some(request) = &progress { request.authenticated(); }
         let limit = signed_limit(self.state.uses_user_sync(address).await, inner_path) as usize;
         let conditional = local.filter(|v| root && v.bytes().len() <= limit
@@ -6620,6 +6644,9 @@ impl EdxFetcher for RuntimeEdxFetcher {
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         let supports_inline = caps::supports(identity.caps, caps::INLINE_MERGE);
+        if inner_path == COMMUNITY_INDEX_PATH && !caps::supports(identity.caps, caps::COMMUNITY_INDEX) {
+            return Err(EdxPushError::Refused("Peer lacks community index support".into()));
+        }
         if !payload.merge_objects.is_empty() {
             return Err(EdxPushError::Refused(
                 "outbound update contains unresolved merge object references".into(),

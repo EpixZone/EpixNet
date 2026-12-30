@@ -32,6 +32,12 @@ are maintained by the signer. Feature-specific fields, such as `merged_type`
 or clone bookkeeping, are added only when those features need them. Downloaded
 manifests and child manifests are not backfilled with root authoring defaults.
 
+## Community directories
+
+Use [community indexes](community-index.md) to opt into signed xID listings,
+votes and automatic removal through the root's `settings.communityIndex`
+policy. Keep public listing data out of the root and signed files.
+
 ## Delegated addresses
 
 Drag the floating icon left and open **Manage → Delegated addresses**.

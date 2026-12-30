@@ -14,6 +14,8 @@ pub use connection_progress::UpdateRequest;
 mod live_catchup;
 pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
+pub(crate) mod community;
+mod community_sync;
 mod evx_ping;
 mod evx_connect;
 mod xite_export;
@@ -4578,6 +4580,8 @@ pub struct AppState {
     /// pool machinery has no knowledge of its consumers.
     pub(crate) pool_events: tokio::sync::broadcast::Sender<crate::pool::PoolDelta>,
     pub(crate) private_channel_changes: tokio::sync::watch::Sender<()>,
+    community_syncs: community_sync::Syncs,
+    community_indexes: community::Indexes,
     /// Per-shard sweep backoff, keyed by "address\0inner_path": how many
     /// consecutive sweeps found nothing new there, and the earliest time to ask
     /// again. Most shard paths are permanently empty (a pool fans out over 16
@@ -6467,6 +6471,8 @@ impl AppState {
             pool_sweep_backoff: std::sync::Mutex::new(HashMap::new()),
             pool_events: tokio::sync::broadcast::channel(1024).0,
             private_channel_changes: tokio::sync::watch::channel(()).0,
+            community_syncs: Default::default(),
+            community_indexes: Default::default(),
             pool_admission: RwLock::new(None),
             capabilities: std::sync::RwLock::new(HashMap::new()),
             evx_grant_summary_source: std::sync::RwLock::new(None),
@@ -29929,12 +29935,17 @@ impl AppState {
         }
         shuffle_peers(&mut peers);
         let peers = self.merge_sweep_peers(peers, budget.is_some()).await;
+        // Directory records can change without a manifest bump. This stage
+        // also runs on nodes whose owner never opens a browser.
+        let index_changed = self.community_sweep(address, generation, &peers).await;
         let network = self.dial_network();
         let Some(paths) = self.merge_sweep_paths(address).await else {
             return UpdateOutcome::NoChange;
         };
         let sweep = MergeSweep::new(budget);
-        let mut tally = MergeSweepTally { declared: paths.len(), ..Default::default() };
+        let mut tally = MergeSweepTally {
+            declared: paths.len(), changed: index_changed, ..Default::default()
+        };
         for mpath in &paths {
             if !self.xite_update_is_current(address, generation).await {
                 return UpdateOutcome::NoChange;
@@ -37064,6 +37075,7 @@ impl AppState {
         canonical: &str,
         keys: &[String],
     ) -> Result<(), String> {
+        self.forget_community(canonical)?;
         let _metadata = self.metadata_persistence_lock.lock().await;
         let mut remove = keys.iter().cloned().collect::<std::collections::HashSet<_>>();
         remove.insert(canonical.to_string());

@@ -219,6 +219,8 @@ const DELETE_XITE_COMMANDS: &[&str] = &["siteDelete", "mergerSiteDelete"];
 /// just the wrapper's elevated id - otherwise any visitor could rewrite or
 /// delete files on a xite the gateway only serves.
 const WRITE_COMMANDS: &[&str] = &[
+    "communityIndexPut",
+    "communityIndexVote",
     "fileWrite",
     file_join::COMMAND,
     "fileWriteSign",
@@ -236,6 +238,8 @@ const WRITE_COMMANDS: &[&str] = &[
 /// them accepts a `cors-<address>/` path: the Cors permission only lets a
 /// xite read another's files (see [`CommandRegistry::dispatch`]).
 const CORS_REFUSED_COMMANDS: &[&str] = &[
+    "communityIndexPut",
+    "communityIndexVote",
     "fileWrite",
     file_join::COMMAND,
     "fileWriteSign",
@@ -1150,6 +1154,9 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(WrapperNonce),
         Arc::new(FileGet),
         Arc::new(manifest_get::ManifestGetVerified),
+        Arc::new(crate::state::community::Command::List),
+        Arc::new(crate::state::community::Command::Put),
+        Arc::new(crate::state::community::Command::Vote),
         Arc::new(file_range::FileReadRange),
         // Identities: link, list and select xIDs, plus the legacy cert*
         // wrappers older xites still call.

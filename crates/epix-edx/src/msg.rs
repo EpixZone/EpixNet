@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 /// Network identifier — connections to another net are refused.
 pub const NET_ID: &str = "epixnet-edx-2";
 
+/// Reserved virtual GetSigned path for individually signed directory records.
+/// Update carries a small hint here, never a manifest or a disk path.
+pub const COMMUNITY_INDEX_PATH: &str = "@community/index-v1.json";
+
 /// Maximum signed user manifest hints per directory page.
 pub const USER_PAGE_LIMIT: usize = 512;
 /// Original name used by xID-only clients.
@@ -90,6 +94,8 @@ pub mod caps {
     /// A tagged binary Hello can also request omission of the responder's
     /// public ML-DSA key when the dialer has the same key on hand.
     pub const COMPACT_HELLO: u32 = 1 << 11;
+    /// Serves signed directory records and supports a reverse pull on Update.
+    pub const COMMUNITY_INDEX: u32 = 1 << 12;
     /// Original name for the same negotiated bit.
     pub use USER_PAGE as XID_PAGE;
 
@@ -502,6 +508,7 @@ mod tests {
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
             caps::USER_PAGE, caps::BINARY_HELLO, caps::CONDITIONAL_ROOT, caps::COMPACT_HELLO,
+            caps::COMMUNITY_INDEX,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -513,6 +520,7 @@ mod tests {
         assert!(caps::supports(combined, caps::INLINE_MERGE));
         assert_eq!(caps::CONDITIONAL_ROOT, 1 << 10);
         assert_eq!(caps::COMPACT_HELLO, 1 << 11);
+        assert_eq!(caps::COMMUNITY_INDEX, 1 << 12);
         assert!(caps::supports(combined, caps::MESH | caps::INLINE_MERGE));
         assert!(!caps::supports(caps::MESH, caps::INLINE_MERGE));
     }
