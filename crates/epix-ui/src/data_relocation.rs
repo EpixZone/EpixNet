@@ -914,7 +914,7 @@ impl Directory {
     fn require_private(&self, existing: bool) -> io::Result<()> {
         match windows_permissions::verify_private_directory(&self.file, &self.path) {
             Err(error) if existing && windows_permissions::is_not_private(&error) => {
-                windows_permissions::repair_private_directory(&self.file, &self.path)?;
+                windows_permissions::repair_private_directory(&self.file, &self.path, &error)?;
                 eprintln!(
                     "[WARN] Made {} owner-only again. A folder that is moved or copied by \
                      hand takes the permissions of the folder it lands in.",

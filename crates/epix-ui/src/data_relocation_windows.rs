@@ -671,9 +671,19 @@ fn folder_under_repair(sid: &str) -> String {
 /// What listing a folder and opening its entries beneath it takes.
 const LIST: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE;
 
+const FILE_REMOTE_DEVICE: u32 = 0x10;
+
+/// The rule of `on_a_local_drive`. `status` and `characteristics` are what
+/// asking the device returned, `protocol` is whether the remote protocol
+/// query was answered.
+fn judged_local(status: NTSTATUS, characteristics: u32, protocol: bool) -> bool {
+    status >= 0 && characteristics & FILE_REMOTE_DEVICE == 0 && !protocol
+}
+
 /// Whether `file` is on a drive this PC reads itself, and not on a network
 /// share. A share's device carries the remote flag, and only a share answers
-/// the protocol query. A failed query counts as a share.
+/// the protocol query. If the device cannot be asked, the folder counts as
+/// on a share.
 ///
 /// The repair depends on it. A share's server looks an entry up by path even
 /// when it is named from a folder's handle, so a folder that is turned into
@@ -681,7 +691,6 @@ const LIST: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE;
 /// file a handle on a share is open on from what it remembers of the name, so
 /// the repair could not tell that it was led elsewhere.
 fn on_a_local_drive(file: &File) -> bool {
-    const FILE_REMOTE_DEVICE: u32 = 0x10;
     // FILE_FS_DEVICE_INFORMATION: the device type, then its characteristics.
     let mut device = [0u32; 2];
     // SAFETY: an all-zero status block is a valid output value.
@@ -696,17 +705,19 @@ fn on_a_local_drive(file: &File) -> bool {
             FileFsDeviceInformation,
         )
     };
-    status >= 0 && device[1] & FILE_REMOTE_DEVICE == 0 && !epix_fs::is_remote(file)
+    judged_local(status, device[1], epix_fs::is_remote(file))
 }
 
-fn not_repaired_on_a_share() -> io::Error {
-    denied(
+/// `found` is what the check said about the folder.
+fn not_repaired_on_a_share(found: &io::Error) -> io::Error {
+    denied(&format!(
         "Private storage on a network share is not owner-only any more, as happens when the \
          data folder is moved or copied by hand. EpixNet does not change permissions on a \
-         share. Remove the inherited permissions from this folder and from everything in it, \
-         so that only your account has access, or keep the EpixNet data folder on a local \
-         drive.",
-    )
+         share. On this folder and on each folder inside it, turn inheritance off and leave \
+         one entry: full control for the account you connect to the share with, applying to \
+         this folder, subfolders and files. That account must own them. Or keep the EpixNet \
+         data folder on a local drive. The check found: {found}"
+    ))
 }
 
 /// Give `folder` and everything in it the permissions they would have had if
@@ -793,8 +804,9 @@ fn make_private(
 /// and takes the permissions of wherever it lands. Nothing is lost in that:
 /// the files are intact, and this account still owns them.
 ///
-/// `pinned` is the handle the folder failed the check through. The repair
-/// reopens the path for the permission change and requires the same folder.
+/// `pinned` is the handle the folder failed the check through, and `found`
+/// is what the check said. The repair reopens the path for the permission
+/// change and requires the same folder.
 ///
 /// Only a folder on a local drive is repaired. One on a network share is
 /// refused as it is, with what to do about it: see `on_a_local_drive`.
@@ -808,11 +820,19 @@ fn make_private(
 /// again. And an entry created in a file system transaction that is still
 /// open shows up only when the transaction commits, as it was created. The
 /// rest of the data folder was never private and is no different.
-pub(super) fn repair_private_directory(pinned: &File, path: &Path) -> io::Result<()> {
+pub(super) fn repair_private_directory(
+    pinned: &File,
+    path: &Path,
+    found: &io::Error,
+) -> io::Result<()> {
     let named = |error| super::context(error, "Make private", path);
     require_private_acls(pinned)?;
     if !on_a_local_drive(pinned) {
-        return Err(super::context(not_repaired_on_a_share(), "Open", path));
+        return Err(super::context(
+            not_repaired_on_a_share(found),
+            "Open",
+            path,
+        ));
     }
     let user = volume_user(pinned, path)?;
     let open = |access| open_security(path, access);
@@ -1042,8 +1062,10 @@ mod tests {
                 [&private_path, &nested, &files[0], &files[1]].map(|path| stored_dacl(path))
             };
             let loose = read();
-            let error = repair_private_directory(&private, &private_path).unwrap_err();
-            assert!(error.to_string().contains("on a network share"), "{error}");
+            let error = repair_private_directory(&private, &private_path, &error).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("on a network share"), "{message}");
+            assert!(message.contains("The check found: Private storage"), "{message}");
             assert_eq!(read(), loose);
             let error = verify_private_directory(&private, &private_path).unwrap_err();
             assert!(is_not_private(&error), "{error}");
@@ -1055,6 +1077,31 @@ mod tests {
         });
         std::fs::remove_dir_all(&root).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn only_a_device_that_is_not_remote_counts_as_a_local_drive() {
+        const LOCAL_DISK: u32 = 0x0022_0020;
+        const STATUS_INVALID_HANDLE: NTSTATUS = 0xC000_0008_u32 as NTSTATUS;
+        assert!(judged_local(0, LOCAL_DISK, false));
+        assert!(judged_local(0, 0, false));
+        // A share says so twice. Either answer alone is enough.
+        assert!(!judged_local(0, FILE_REMOTE_DEVICE, true));
+        assert!(!judged_local(0, FILE_REMOTE_DEVICE, false));
+        assert!(!judged_local(0, LOCAL_DISK | FILE_REMOTE_DEVICE, false));
+        assert!(!judged_local(0, LOCAL_DISK, true));
+        // A device that cannot be asked is not known to be local.
+        assert!(!judged_local(STATUS_INVALID_HANDLE, LOCAL_DISK, false));
+        assert!(!judged_local(STATUS_INVALID_HANDLE, 0, false));
+    }
+
+    #[test]
+    fn a_folder_on_a_share_is_told_what_the_check_requires() {
+        let message = not_repaired_on_a_share(&not_private("fixture reason")).to_string();
+        assert!(message.contains("on a network share"), "{message}");
+        assert!(message.contains("turn inheritance off"), "{message}");
+        assert!(message.contains("must own them"), "{message}");
+        assert!(message.ends_with("The check found: fixture reason"), "{message}");
     }
 
     #[test]
@@ -1153,7 +1200,7 @@ mod tests {
         }
 
         fn repair(&self) -> io::Result<()> {
-            repair_private_directory(&self.pinned(), &self.folder)
+            repair_private_directory(&self.pinned(), &self.folder, &not_private("fixture"))
         }
 
         /// Name `owner` as the owner of the moved folder and of everything
@@ -1220,7 +1267,7 @@ mod tests {
         let landing = stored_dacl(&moved.landing);
         moved.assert_fails_the_check();
 
-        repair_private_directory(&pinned, &moved.folder).unwrap();
+        repair_private_directory(&pinned, &moved.folder, &not_private("fixture")).unwrap();
         verify_private_directory(&pinned, &moved.folder).unwrap();
         moved.assert_private();
         // In place: the same folder with the same bytes, and the folder it
@@ -1341,8 +1388,11 @@ mod tests {
         };
 
         let held = mark();
+        let started = std::time::Instant::now();
         let error = moved.repair().unwrap_err();
         assert!(error.to_string().contains("being deleted"), "{error}");
+        // A repair waits for such an entry before it gives up.
+        assert!(started.elapsed() >= Duration::from_millis(500));
         moved.assert_left_under_repair();
         drop(held);
 
@@ -1523,7 +1573,7 @@ mod tests {
         let pinned = moved.pinned();
         assert_eq!(owner_sid(&pinned).unwrap(), ADMINISTRATORS);
         moved.assert_fails_the_check();
-        repair_private_directory(&pinned, &moved.folder).unwrap();
+        repair_private_directory(&pinned, &moved.folder, &not_private("fixture")).unwrap();
         moved.assert_private();
     }
 
