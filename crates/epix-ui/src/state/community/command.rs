@@ -6,6 +6,7 @@ pub(crate) enum Command {
     List,
     Put,
     Vote,
+    SetModeration,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +88,9 @@ fn can_vote(
     key: &str,
     xid: &str,
 ) -> Result<(), String> {
+    if !policy.moderation {
+        return Err("Community voting is off for this directory".into());
+    }
     allowed(&local.blocked(policy), listing, key)?;
     if !local.listed_for_vote(listing, key) {
         return Err(BLOCKED.into());
@@ -218,6 +222,7 @@ impl WsCommand for Command {
         match self {
             Self::List => "communityIndexList",
             Self::Vote => "communityIndexVote",
+            Self::SetModeration => "communityIndexSetModeration",
             Self::Put => "communityIndexPut",
         }
     }
@@ -242,13 +247,18 @@ impl WsCommand for Command {
                 return Err(CHANGED.into());
             }
             let own = state.identity_for(caller).await.map(|id| id.xid());
-            return Ok(state
+            let mut view = state
                 .index_snapshot(&a)
                 .await?
-                .view(&a.policy, own.as_deref()));
+                .view(&a.policy, own.as_deref());
+            view["canSetModeration"] = json!(moderation::can_change(s, &a).await);
+            return Ok(view);
         }
         if !s.trusted && state.ui_restrict().await {
             return Err(DENIED.into());
+        }
+        if matches!(self, Self::SetModeration) {
+            return moderation::change(s, path, a, Value::Object(args)).await;
         }
         let identity = state
             .identity_for(caller)
@@ -278,7 +288,7 @@ impl WsCommand for Command {
                 )
                 .await?
             }
-            Self::List => unreachable!(),
+            Self::List | Self::SetModeration => unreachable!(),
         };
         if scope(s, path).await? != a
             || state.identity_for(caller).await.as_ref() != Some(&identity)

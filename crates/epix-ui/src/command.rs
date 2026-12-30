@@ -222,6 +222,7 @@ const DELETE_XITE_COMMANDS: &[&str] = &["siteDelete", "mergerSiteDelete"];
 const WRITE_COMMANDS: &[&str] = &[
     "communityIndexPut",
     "communityIndexVote",
+    "communityIndexSetModeration",
     "fileWrite",
     file_join::COMMAND,
     file_upload::COMMAND,
@@ -242,6 +243,7 @@ const WRITE_COMMANDS: &[&str] = &[
 const CORS_REFUSED_COMMANDS: &[&str] = &[
     "communityIndexPut",
     "communityIndexVote",
+    "communityIndexSetModeration",
     "fileWrite",
     file_join::COMMAND,
     file_upload::COMMAND,
@@ -1161,6 +1163,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(crate::state::community::Command::List),
         Arc::new(crate::state::community::Command::Put),
         Arc::new(crate::state::community::Command::Vote),
+        Arc::new(crate::state::community::Command::SetModeration),
         Arc::new(file_range::FileReadRange),
         // Identities: link, list and select xIDs, plus the legacy cert*
         // wrappers older xites still call.

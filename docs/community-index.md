@@ -26,7 +26,12 @@ The minimum is 1 through 2,048 distinct removal voters per target. The
 percentage is an integer from 51 through 100. The example accepts 12 remove
 and 4 keep. It leaves a listing with 10 remove and 4 keep visible.
 
-Three policy fields are optional.
+Four policy fields are optional.
+
+* `moderation` defaults to true. Set it to false to pause new removal and
+  keep votes on addresses and items. Submissions, edits, withdrawals and
+  existing blocks still work. Use the owner command below to carry forward
+  known removals when publishing a change.
 
 * `itemListings` enables direct item submissions when explicitly set to
   `true`. It defaults to false. Keep it absent for an address directory
@@ -67,6 +72,10 @@ await frame.cmd("communityIndexPut", { address, slot: "listing", value: null })
   and `own` (the selected xID's choice or null). A listing with no votes
   may have no count. Refresh on a `setSiteInfo` event named `community_index`.
   If the command is missing or fails, avoid displaying an unverified list.
+  `moderation` reports whether voting is enabled. `itemVotes` still indicates
+  support for item decisions, including earlier removals. Only offer a
+  setting when `canSetModeration` is true. For older nodes, default to voting
+  on and no settings control.
 * `communityIndexPut` takes a canonical lowercase Epix Xite address, a slot
   and a JSON object of at most 16 KiB. Slots contain 1 to 24 lowercase ASCII
   letters, digits or underscores. Use `listing` to submit a target and other
@@ -79,6 +88,39 @@ await frame.cmd("communityIndexPut", { address, slot: "listing", value: null })
   the user the target and public nature of the action before submitting.
   Each xID has one vote per target in this index across all linked devices.
   A conflicting keep wins when merging unsettled votes.
+
+## Let the directory owner pause voting
+
+A page of the directory, or its signed manager with a matching merger grant,
+can ask the local owner to change the policy. The node must own the directory,
+hold its signing key and be able to sign the verified root alone. Changing this
+setting does not require an xID. Show the address and ask the owner to confirm
+before calling the command.
+
+```js
+const state = await frame.cmd("communityIndexList", {})
+if (state.canSetModeration && state.moderation) {
+  const saved = await frame.cmd("communityIndexSetModeration", {
+    enabled: false, expected: true
+  })
+  if (saved === "ok") {
+    await frame.cmd("sitePublish", {inner_path: "content.json", sign: false})
+  }
+}
+```
+
+Pass the same merged `inner_path` to all three commands when using a manager.
+Reverse the two booleans to turn voting back on. A stale expected value or an
+unsigned root edit stops the change. The command signs the policy locally
+and returns `"ok"`. If publication fails, retry publication without signing
+another change. Peers apply the policy as their verified root updates.
+
+While paused, nodes reject direct vote requests and ignore incoming ballots.
+The owner command preserves accepted removals in `blocked` as opaque keys
+so newly joined peers can filter stale listings even while voting is off.
+Existing votes are retained. Once voting resumes, valid votes from other
+peers can sync again. A new clone starts with voting on and inherits policy
+blocks. Upgrading an existing directory preserves its own setting.
 
 ## Vote on an item in a listed Xite
 

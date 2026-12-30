@@ -3,6 +3,7 @@
 //! live values and address-free evidence, never a log of replaced values.
 mod ballots;
 mod command;
+mod moderation;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -87,6 +88,10 @@ fn item_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D:
     String::deserialize(de).map(Some)
 }
 
+fn default_moderation() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -94,6 +99,8 @@ struct Policy {
     minimum: usize,
     percent: usize,
     submissions: String,
+    #[serde(default = "default_moderation")]
+    moderation: bool,
     #[serde(default, rename = "itemListings")]
     item_listings: bool,
     #[serde(default)]
@@ -402,7 +409,7 @@ impl Snapshot {
         let incoming = update
             .votes
             .into_iter()
-            .filter(|v| !frozen.contains(&v.key));
+            .filter(|v| policy.moderation && !frozen.contains(&v.key));
         let mut votes = BTreeMap::new();
         for vote in self.votes.drain(..).chain(incoming) {
             let id = (vote.key.clone(), vote.xid.clone());
@@ -454,6 +461,7 @@ impl Snapshot {
             })
             .collect();
         json!({"version":1,"itemVotes":true,"itemListings":policy.item_listings,
+            "moderation":policy.moderation,
             "entries":entries,"counts":counts,"minimum":policy.minimum,"percent":policy.percent})
     }
 }

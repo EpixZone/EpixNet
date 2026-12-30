@@ -701,3 +701,4 @@ async fn item_decisions_survive_replay_restart_fresh_peers_and_source_removal() 
 }
 
 mod listings;
+mod moderation_policy;

@@ -23,7 +23,7 @@ fn file(index: &str) -> String {
 }
 
 impl AppState {
-    fn directory(&self) -> Result<ProtectedDirectory, String> {
+    pub(super) fn directory(&self) -> Result<ProtectedDirectory, String> {
         let root = self.data_root_path().ok_or(UNAVAILABLE)?;
         ProtectedDirectory::open_child(&root.join("private"), DIRECTORY)
             .map_err(|_| UNAVAILABLE.into())
@@ -89,7 +89,7 @@ impl AppState {
 
     // Re-check the accepted policy and membership under the same locks as
     // the commit. Never hold these locks while contacting peers or the chain.
-    async fn current_index(&self, a: &Authority) -> Result<(), String> {
+    pub(super) async fn current_index(&self, a: &Authority) -> Result<(), String> {
         let sites = self.xites.read().await;
         let site = sites.get(&a.index).ok_or(UNAVAILABLE)?;
         let root = site.content.as_ref().ok_or(UNAVAILABLE)?;
@@ -117,7 +117,7 @@ impl AppState {
         Ok(())
     }
 
-    async fn read_snapshot(
+    pub(super) async fn read_snapshot(
         &self,
         a: &Authority,
         dir: &ProtectedDirectory,
@@ -253,7 +253,7 @@ impl AppState {
         let known: BTreeSet<_> = local.votes.iter().cloned().collect();
         delta
             .votes
-            .retain(|v| !blocked.contains(&v.key) && !known.contains(v));
+            .retain(|v| a.policy.moderation && !blocked.contains(&v.key) && !known.contains(v));
         let entries: BTreeMap<_, _> = local.entries.iter().map(|e| (e.id(), e)).collect();
         delta.entries.retain(|e| {
             e.record.permitted(&a.policy)

@@ -11657,6 +11657,15 @@ impl AppState {
             ] {
                 map.remove(key);
             }
+            // A new directory starts moderated even if its source paused voting.
+            // Keep thresholds and existing blocks. An upgrade keeps the owner's choice.
+            if let Some(policy) = map.get_mut("settings")
+                .and_then(|settings| settings.get_mut("communityIndex"))
+                .and_then(Value::as_object_mut)
+                .filter(|policy| policy.get("version").and_then(Value::as_u64) == Some(1))
+            {
+                policy.remove("moderation");
+            }
             // A `template-*` clone root is a blank starter, so it gets a generic
             // title rather than "My <source title>" (EpixNet's `Site.clone`).
             let new_title = if root.starts_with("template-") {
