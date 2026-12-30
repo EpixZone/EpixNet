@@ -7,6 +7,7 @@
 //! background runtime loops, and - when enabled - in-process Tor).
 
 pub mod mobile_sync;
+pub mod script;
 mod user_sync;
 
 use epix_core::{Address, PeerAddr};
@@ -20,7 +21,7 @@ use std::sync::Arc;
 /// direct `epix-ui` dependency.
 pub use epix_ui::{
     new_nmh_nonce, nmh_request_mac, nmh_request_mac_valid, nmh_response_mac,
-    nmh_response_mac_valid, AppState, NMH_RESOLVE_PATH, NMH_STATUS_PATH,
+    nmh_response_mac_valid, node_client, AppState, NMH_RESOLVE_PATH, NMH_STATUS_PATH,
 };
 
 /// The default Epix bootstrap announcers (re-exported from epix-core; the

@@ -60,14 +60,19 @@ fn print_help() {
     println!("Usage: epix-server [options] [xite address | name.epix | epix://link]");
     println!("       epix-server [--data-dir <folder>] <action> [args...]");
     println!("       epix-server [--data-dir <folder>] --print-data-dir");
+    println!("       epix-server [--data-dir <folder>] --resolve <name.epix>");
+    println!("       epix-server [--data-dir <folder>] --export-xite <xite> <file.zip>");
     println!();
     println!("Options:");
     use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
+    let [resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys and settings"),
             print_data_dir_help(),
+            resolve_help,
+            export_help,
             help_option(
                 "--browser epix|system",
                 &[
@@ -94,7 +99,31 @@ fn print_help() {
     println!("A saved open_browser=false setting also stops automatic opening.");
 }
 
+/// Whether the command line is a launch: no action, no help and no version.
+fn is_launch(args: &[std::ffi::OsString]) -> bool {
+    let first = args.first().and_then(|arg| arg.to_str());
+    !first.is_some_and(|arg| {
+        actions::is_action(arg) || matches!(arg, "-h" | "--help" | "help" | "-V" | "--version")
+    })
+}
+
 async fn run(args: Vec<std::ffi::OsString>) {
+    // A script asks the running node for an address or an archive. This
+    // starts no node and takes no lock, so it works beside the running app.
+    // It is read before the arguments are required to be Unicode: the file
+    // to write is a path, and a path need not be.
+    if is_launch(&args) {
+        match epix_node::script::take_request(&args) {
+            Ok(None) => {}
+            Ok(Some(request)) => {
+                std::process::exit(epix_node::script::run(request, &platform::data_root()).await)
+            }
+            Err(error) => {
+                eprintln!("{error}. Use epix-server --help for usage.");
+                std::process::exit(2);
+            }
+        }
+    }
     // CLI actions (siteCreate, siteSign, peerPing, ...) run and exit; the
     // action name is the first argument, Python-CLI style. Anything else is
     // a xite target and starts the node. argv[0] is skipped, never trusted.

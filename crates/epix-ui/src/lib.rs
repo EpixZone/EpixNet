@@ -31,6 +31,7 @@ pub mod ios_listener;
 pub mod local_feed;
 mod nmh_auth;
 mod nmh_status;
+pub mod node_client;
 mod page_path;
 pub mod paths;
 pub mod pool;
