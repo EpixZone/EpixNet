@@ -8,12 +8,22 @@ const OTHER: &str = "epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs";
 const TITLE: &str = "uniquely sensitive listing title";
 
 fn root(manager: Option<&str>) -> Value {
-    let private = epix_crypt::new_seed();
-    let index = epix_crypt::privatekey_to_address(&private).unwrap();
+    signed_root(manager, false)
+}
+
+fn signed_root(manager: Option<&str>, item_listings: bool) -> Value {
+    signed_root_for(&epix_crypt::new_seed(), manager, item_listings)
+}
+
+fn signed_root_for(private: &str, manager: Option<&str>, item_listings: bool) -> Value {
+    let index = epix_crypt::privatekey_to_address(private).unwrap();
     let mut root = json!({"address":index,"modified":1,"files":{},"merged_type":"PublicIndex",
         "settings":{"communityIndex":{"version":1,"minimum":10,"percent":75,
         "submissions":"xid","manager":manager}}});
-    epix_content::sign(&mut root, &private).unwrap();
+    if item_listings {
+        root["settings"]["communityIndex"]["itemListings"] = json!(true);
+    }
+    epix_content::sign(&mut root, private).unwrap();
     root
 }
 
@@ -72,6 +82,7 @@ fn compatible_commitments_and_strict_threshold_policy() {
         ("percent", json!(101)),
         ("minimum", json!(0)),
         ("version", json!(2)),
+        ("itemListings", json!("true")),
     ] {
         let original = manifest["settings"]["communityIndex"][key].clone();
         manifest["settings"]["communityIndex"][key] = value;
@@ -404,6 +415,7 @@ fn item_reference_scrubbing_keeps_unrelated_links() {
             slot: "listing".into(),
             clock: 1,
             address: Some(OTHER.into()),
+            item_id: None,
             value,
         }
         .references_block(&blocked)
@@ -687,3 +699,5 @@ async fn item_decisions_survive_replay_restart_fresh_peers_and_source_removal() 
     assert!(offline.community_import(index, &final_proof).await.unwrap());
     assert_eq!(offline.community_export(index).await.unwrap(), final_proof);
 }
+
+mod listings;

@@ -256,7 +256,9 @@ impl AppState {
             .retain(|v| !blocked.contains(&v.key) && !known.contains(v));
         let entries: BTreeMap<_, _> = local.entries.iter().map(|e| (e.id(), e)).collect();
         delta.entries.retain(|e| {
-            !blocked.contains(&e.record.key) && entries.get(&e.id()).copied() != Some(e)
+            e.record.permitted(&a.policy)
+                && !e.record.suppressed(&blocked)
+                && entries.get(&e.id()).copied() != Some(e)
         });
         let proofs = delta
             .entries

@@ -12,6 +12,8 @@ pub(crate) enum Command {
 #[serde(deny_unknown_fields)]
 struct Put {
     address: String,
+    #[serde(default, rename = "itemId", deserialize_with = "item_id")]
+    item_id: Option<String>,
     slot: String,
     value: Value,
 }
@@ -25,17 +27,11 @@ struct Vote {
     item_id: Option<String>,
 }
 
-// Missing means an address vote. An explicit null must never turn an
-// intended item vote into a vote against the whole source.
-fn item_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(de).map(Some)
-}
-
-// The parent digest is needed during the local commit only. The persisted
-// V1 ballot format stays identical for address and item votes.
+// Retain the source digest across signing, including for withdrawals
+// whose public records intentionally contain no address or item ID.
 pub(super) enum Change {
     Vote { listing: String, ballot: Ballot },
-    Put(Entry),
+    Put { source: String, entry: Entry },
 }
 
 const DENIED: &str = "This Xite cannot use that directory";
@@ -62,11 +58,26 @@ async fn scope(session: &WsSession, path: &str) -> Result<Authority, String> {
     Ok(a)
 }
 
-fn allowed(local: &Snapshot, policy: &Policy, key: &str) -> Result<(), String> {
-    if local.blocked(policy).contains(key) {
+fn allowed(blocked: &BTreeSet<String>, source: &str, key: &str) -> Result<(), String> {
+    if blocked.contains(source) {
         return Err(BLOCKED.into());
     }
+    if blocked.contains(key) {
+        return Err("This item was removed from the directory".into());
+    }
     Ok(())
+}
+
+fn can_put(
+    policy: &Policy,
+    blocked: &BTreeSet<String>,
+    source: &str,
+    key: &str,
+) -> Result<(), String> {
+    if key != source && !policy.item_listings {
+        return Err("This directory does not allow item listings".into());
+    }
+    allowed(blocked, source, key)
 }
 
 fn can_vote(
@@ -76,12 +87,9 @@ fn can_vote(
     key: &str,
     xid: &str,
 ) -> Result<(), String> {
-    let blocked = local.blocked(policy);
-    if blocked.contains(listing) || !local.listed(listing) {
+    allowed(&local.blocked(policy), listing, key)?;
+    if !local.listed_for_vote(listing, key) {
         return Err(BLOCKED.into());
-    }
-    if blocked.contains(key) {
-        return Err("This item was removed from the directory".into());
     }
     if local.votes.iter().any(|v| v.key == key && v.xid == xid) {
         let subject = if key == listing { "listing" } else { "item" };
@@ -124,8 +132,14 @@ async fn put(
     request: Put,
     xid: &str,
 ) -> Result<Change, String> {
-    let key = target_key(&request.address)?;
-    allowed(local, &a.policy, &key)?;
+    let key = record_key(&request.address, &request.slot, request.item_id.as_deref())?;
+    let source = if request.item_id.is_some() {
+        target_key(&request.address)?
+    } else {
+        key.clone()
+    };
+    let blocked = local.blocked(&a.policy);
+    can_put(&a.policy, &blocked, &source, &key)?;
     let previous = local
         .entries
         .iter()
@@ -141,20 +155,27 @@ async fn put(
         slot: request.slot,
         clock: now_ms().max(previous.map_or(0, |e| e.record.clock + 1)),
         address: (!request.value.is_null()).then_some(request.address),
+        item_id: request.item_id.filter(|_| !request.value.is_null()),
         value: request.value,
     };
     let data = record.encoded()?;
+    if record.references_block(&blocked) {
+        return Err(BLOCKED.into());
+    }
     let (name, auth, signature) =
         ballots::sign_entry(&session.state, session.address()?, &a.index, &data).await?;
     if name != xid {
         return Err(CHANGED.into());
     }
-    Ok(Change::Put(Entry {
-        xid: name,
-        auth,
-        signature,
-        record,
-    }))
+    Ok(Change::Put {
+        source,
+        entry: Entry {
+            xid: name,
+            auth,
+            signature,
+            record,
+        },
+    })
 }
 
 impl Change {
@@ -171,9 +192,10 @@ impl Change {
                 can_vote(current, policy, &listing, &ballot.key, &ballot.xid)?;
                 delta.votes.push(ballot);
             }
-            Change::Put(e) => {
-                allowed(current, policy, &e.record.key)?;
-                if e.record.references_block(&current.blocked(policy)) {
+            Change::Put { source, entry: e } => {
+                let blocked = current.blocked(policy);
+                can_put(policy, &blocked, &source, &e.record.key)?;
+                if e.record.references_block(&blocked) {
                     return Err(BLOCKED.into());
                 }
                 if current

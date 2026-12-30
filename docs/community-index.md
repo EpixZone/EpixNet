@@ -26,8 +26,11 @@ The minimum is 1 through 2,048 distinct removal voters per target. The
 percentage is an integer from 51 through 100. The example accepts 12 remove
 and 4 keep. It leaves a listing with 10 remove and 4 keep visible.
 
-Two policy fields are optional.
+Three policy fields are optional.
 
+* `itemListings` enables direct item submissions when explicitly set to
+  `true`. It defaults to false. Keep it absent for an address directory
+  that only needs votes on items in a source catalog.
 * `manager` names a single canonical Xite address that can access this
   directory through a merge. The user must also grant it the matching
   `Merger:<type>` permission. The index must be installed and serving.
@@ -69,7 +72,7 @@ await frame.cmd("communityIndexPut", { address, slot: "listing", value: null })
   letters, digits or underscores. Use `listing` to submit a target and other
   slots for data such as ratings or claims. Treat all metadata as untrusted.
   A verified submission identifies its author. Verify ownership claims
-  separately. Keep one current value per address, slot and xID. Null
+  separately. Keep one current value per target, slot and xID. Null
   withdraws that author's submission and leaves a signed digest and clock.
 * `communityIndexVote` takes a listed address and one of `keep`, `malware`,
   `abuse` or `scam`. All choices except keep count towards removal. Show
@@ -87,7 +90,8 @@ Never retry a failed item vote as an address vote.
 const itemId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const key = RemovalRegistry.targetKey("epix-xite-removal-v1", "item", { address, itemId })
 const result = await frame.cmd("communityIndexList", {})
-const listed = result.entries.some(entry => entry.address === address && entry.slot === "listing")
+const listed = result.entries.some(entry => entry.address === address &&
+  entry.slot === "listing" && (entry.itemId === undefined || entry.itemId === itemId))
 const ballot = result.counts[key]
 if (result.itemVotes === true && listed && !ballot?.removed && !ballot?.own) {
   // Only after the user confirms the item and choice.
@@ -101,19 +105,55 @@ Slash-separated components cannot be empty, `.` or `..`. Omit `itemId` entirely
 for a vote on an address. An explicit null or malformed ID fails.
 
 The same minimum and percentage apply independently to each item, its source
-and its siblings. EpixNet checks the source listing before signing and again
+and its siblings. EpixNet checks listing eligibility before signing and again
 before saving. It never fetches the item. The client must verify membership
-against the source's signed data, check that the parent listing is visible
+against the source's signed data, check that the target is listed
 and exclude removed items before search, paging, totals and opening links.
 Refresh these decisions when the source or index changes.
 
 Compute item keys using the encoding below with the fields
 `epix-removal-v1`, `epix-xite-removal-v1`, `item`, the canonical source
 address and the item ID. The index stores the same signed digest ballots
-for both kinds of target. It needs no item listings. Keep names, file IDs,
-paths, thumbnails and links in the source catalog. Anyone who knows the
+for both kinds of target. For a directory of addresses, keep all item
+metadata in the source catalog. Anyone who knows the
 address and ID can test the digest. Item removal hides that ID in this
 index even after a rename or move. A new ID or source is a separate target.
+
+## Publish individual items
+
+A directory such as [Epix Discover](https://github.com/EpixZone/EpixDiscover-Xite)
+can opt in to searchable item metadata by signing its root with
+`settings.communityIndex.itemListings` set to `true`. Each clone has a
+separate address. Records, votes, removals and withdrawals are signed for
+one address and live outside the cloned Xite tree. No manager is needed
+when the directory calls the commands on itself.
+
+Check that `communityIndexList` returns `itemListings: true` and
+`itemVotes: true` before allowing submissions. Older nodes cannot serve the
+new policy. Never retry without the item ID.
+
+```js
+const target = { address, itemId, slot: "listing" }
+await frame.cmd("communityIndexPut", { ...target, value: { title: "Field notes" } })
+const current = await frame.cmd("communityIndexList", {})
+const rows = current.entries.filter(row => row.address === address && row.itemId === itemId)
+// Withdraw only this xID's submission after confirmation.
+await frame.cmd("communityIndexPut", { ...target, value: null })
+```
+
+The ID rules and key encoding above apply. Only the `listing` slot accepts
+`itemId`. A live entry includes the source address, item ID, item key and
+public metadata. The node verifies the publisher's xID and signature. It
+does not verify source ownership or metadata. Validate the source and
+reviewed revision in the application before publication and opening.
+Never publish private links, keys, access lists or encrypted metadata.
+
+A visible item enables votes on that item and its source. Siblings require
+their own listing or a listed source catalog. Item removal drops all authors'
+submissions for the same source and ID. Source removal also drops all live
+items under that source, even if the directory never listed the address
+separately. A withdrawal leaves a signed key and clock without an address,
+item ID or value. Voting evidence remains an opaque digest and choice.
 
 ## Verification, replication and privacy
 

@@ -56,7 +56,7 @@ fn target_key(address: &str) -> Result<String, String> {
 }
 
 // RemovalRegistry item IDs are case-sensitive opaque names, never paths
-// to open locally. Only their source-scoped commitments enter the index.
+// to open locally. Only live, explicitly published listings include IDs.
 fn valid_item_id(id: &str) -> bool {
     id.len() <= 256
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
@@ -73,6 +73,20 @@ fn item_key(address: &str, id: &str) -> Result<String, String> {
     Ok(commitment(&["item", address, id]))
 }
 
+fn record_key(address: &str, slot: &str, item: Option<&str>) -> Result<String, String> {
+    match item {
+        Some(id) if slot == "listing" => item_key(address, id),
+        Some(_) => Err(INVALID.into()),
+        None => target_key(address),
+    }
+}
+
+// Absence means an address operation. A null itemId must never sign a
+// submission, withdrawal or vote for the whole source.
+fn item_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -80,6 +94,8 @@ struct Policy {
     minimum: usize,
     percent: usize,
     submissions: String,
+    #[serde(default, rename = "itemListings")]
+    item_listings: bool,
     #[serde(default)]
     manager: Option<String>,
     #[serde(default)]
@@ -119,6 +135,14 @@ struct Record {
     clock: u64,
     // A withdrawal supersedes a value using only its key.
     address: Option<String>,
+    // Omission preserves the exact signed bytes of pre-existing V1 records.
+    #[serde(
+        default,
+        rename = "itemId",
+        deserialize_with = "item_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    item_id: Option<String>,
     value: Value,
 }
 
@@ -152,13 +176,36 @@ fn references_item(address: &str, suffix: &str, blocked: &BTreeSet<String>) -> b
 }
 
 impl Record {
+    // A source decision covers all its items. An item decision covers
+    // only records under that exact source-scoped commitment.
+    fn any_target(&self, matches: impl Fn(&str) -> bool) -> bool {
+        matches(&self.key)
+            || (self.item_id.is_some()
+                && self
+                    .address
+                    .as_deref()
+                    .is_some_and(|a| matches(&commitment(&["address", a]))))
+    }
+
+    fn permitted(&self, policy: &Policy) -> bool {
+        self.item_id.is_none() || policy.item_listings
+    }
+
+    fn suppressed(&self, blocked: &BTreeSet<String>) -> bool {
+        !blocked.is_empty() && self.any_target(|key| blocked.contains(key))
+    }
+
     // A comment, URL or object key on another listing can repeat an
     // address. Drop the signed record as a unit rather than editing it.
     fn references_block(&self, blocked: &BTreeSet<String>) -> bool {
         if blocked.is_empty() || self.value.is_null() {
             return false;
         }
-        let raw = self.value.to_string();
+        let mut raw = self.value.to_string();
+        if let Some(id) = &self.item_id {
+            raw.push(' ');
+            raw.push_str(id);
+        }
         let text = raw.to_ascii_lowercase();
         text.match_indices("epix1").any(|(start, _)| {
             [43, 63].into_iter().any(|len| {
@@ -186,12 +233,15 @@ impl Record {
         {
             return Err(INVALID.into());
         }
-        match &self.address {
-            Some(addr)
-                if self.value.is_object()
-                    && self.key == target_key(addr)?
-                    && self.value.to_string().len() <= MAX_VALUE => {}
-            None if self.value.is_null() => {}
+        match (&self.address, &self.item_id) {
+            (Some(address), item)
+                if self.value.is_object() && self.value.to_string().len() <= MAX_VALUE =>
+            {
+                if self.key != record_key(address, &self.slot, item.as_deref())? {
+                    return Err(INVALID.into());
+                }
+            }
+            (None, None) if self.value.is_null() => {}
             _ => return Err(INVALID.into()),
         }
         serde_json::to_string(self).map_err(|_| INVALID.into())
@@ -320,12 +370,27 @@ impl Snapshot {
             .collect();
         self.votes.retain(|v| !uncertain.contains(&v.key));
         self.entries
-            .retain(|e| !inactive.contains(&e.xid) && !uncertain.contains(&e.record.key));
+            .retain(|e| !inactive.contains(&e.xid) && !e.record.suppressed(&uncertain));
     }
 
     fn listed(&self, key: &str) -> bool {
         self.entries.iter().any(|e| {
             e.record.key == key && e.record.slot == "listing" && e.record.address.is_some()
+        })
+    }
+
+    // A direct item listing admits votes on itself and its source, not
+    // arbitrary siblings. An address listing also covers the source's
+    // signed catalog without publishing those items in this directory.
+    fn listed_for_vote(&self, source: &str, target: &str) -> bool {
+        if target != source {
+            return self.listed(target) || self.listed(source);
+        }
+        self.entries.iter().any(|entry| {
+            let record = &entry.record;
+            record.slot == "listing"
+                && record.address.is_some()
+                && record.any_target(|key| key == source)
         })
     }
 
@@ -352,7 +417,10 @@ impl Snapshot {
         let blocked = self.blocked(policy);
         let mut latest = BTreeMap::new();
         for entry in self.entries.drain(..).chain(update.entries) {
-            if blocked.contains(&entry.record.key) || entry.record.references_block(&blocked) {
+            if !entry.record.permitted(policy)
+                || entry.record.suppressed(&blocked)
+                || entry.record.references_block(&blocked)
+            {
                 continue;
             }
             let winner = latest.entry(entry.id()).or_insert_with(|| entry.clone());
@@ -371,13 +439,21 @@ impl Snapshot {
             .filter_map(|entry| {
                 let r = &entry.record;
                 let address = r.address.as_ref()?;
-                if counts.get(&r.key).is_some_and(|count| count.removed) {
+                if !r.permitted(policy)
+                    || (!counts.is_empty()
+                        && r.any_target(|key| counts.get(key).is_some_and(|count| count.removed)))
+                {
                     return None;
                 }
-                Some(json!({"address":address,"key":r.key,"xid":entry.xid,
-              "slot":r.slot,"value":r.value,"clock":r.clock}))
+                let mut row = json!({"address":address,"key":r.key,"xid":entry.xid,
+                    "slot":r.slot,"value":r.value,"clock":r.clock});
+                if let Some(id) = &r.item_id {
+                    row["itemId"] = json!(id);
+                }
+                Some(row)
             })
             .collect();
-        json!({"version":1,"itemVotes":true,"entries":entries,"counts":counts,"minimum":policy.minimum,"percent":policy.percent})
+        json!({"version":1,"itemVotes":true,"itemListings":policy.item_listings,
+            "entries":entries,"counts":counts,"minimum":policy.minimum,"percent":policy.percent})
     }
 }

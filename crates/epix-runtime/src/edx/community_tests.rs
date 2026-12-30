@@ -86,12 +86,15 @@ impl Node {
     }
 }
 
-fn fixture() -> (Value, String, String) {
+fn fixture(item_listings: bool) -> (Value, String, String) {
     let private = epix_crypt::new_seed();
     let index = epix_crypt::privatekey_to_address(&private).unwrap();
     let target = epix_crypt::privatekey_to_address(&epix_crypt::new_seed()).unwrap();
     let mut root = json!({"address":index,"modified":1,"files":{},
         "settings":{"communityIndex":{"version":1,"minimum":10,"percent":75,"submissions":"xid"}}});
+    if item_listings {
+        root["settings"]["communityIndex"]["itemListings"] = json!(true);
+    }
     epix_content::sign(&mut root, &private).unwrap();
     (root, index, target)
 }
@@ -99,7 +102,7 @@ fn fixture() -> (Value, String, String) {
 #[tokio::test]
 async fn community_listing_and_withdrawal_cross_real_edx_sessions() {
     assert_eq!(signed_limit(true, COMMUNITY_INDEX_PATH), MAX_SIGNED_BYTES);
-    let (root, index, target) = fixture();
+    let (root, index, target) = fixture(false);
     let writer = Node::start("writer", &index, &root).await;
     let reader = Node::start("reader", &index, &root).await;
     writer.select(&index, "directorysender").await;
@@ -163,7 +166,7 @@ async fn community_listing_and_withdrawal_cross_real_edx_sessions() {
 
 #[tokio::test]
 async fn community_background_sweep_pulls_only_removal_proof_after_discovery() {
-    let (root, index, target) = fixture();
+    let (root, index, target) = fixture(false);
     let reader = Node::start("reader", &index, &root).await;
     let first = reader.run(&index, "communityIndexList", json!({})).await;
     assert_eq!(first["entries"], json!([]));
@@ -214,7 +217,7 @@ async fn community_background_sweep_pulls_only_removal_proof_after_discovery() {
 
 #[tokio::test]
 async fn community_item_removal_crosses_edx_without_publishing_item_metadata() {
-    let (root, index, source) = fixture();
+    let (root, index, source) = fixture(false);
     let writer = Node::start("writer", &index, &root).await;
     let item_id = "4a3ddc10b52a3988c98f381cb05d1bf3";
     writer.select(&index, "edxitemauthor").await;
@@ -251,6 +254,7 @@ async fn community_item_removal_crosses_edx_without_publishing_item_metadata() {
     reader.state.add_peers(&index, [writer.peer.clone()]).await;
     let view = reader.run(&index, "communityIndexList", json!({})).await;
     assert_eq!(view["itemVotes"], true);
+    assert_eq!(view["itemListings"], false);
     assert_eq!(view["entries"].as_array().unwrap().len(), 1);
     assert_eq!(view["entries"][0]["address"], source);
     let counts = view["counts"].as_object().unwrap();
@@ -264,5 +268,50 @@ async fn community_item_removal_crosses_edx_without_publishing_item_metadata() {
     for term in [item_id, "private example.mp4", "itemId", "itemVotes"] {
         assert!(!text.contains(term));
     }
+    assert_eq!(raw, writer.state.community_export(&index).await.unwrap());
+}
+
+#[tokio::test]
+async fn community_item_listings_only_replicate_live_siblings_after_removal() {
+    let (root, index, source) = fixture(true);
+    let writer = Node::start("writer", &index, &root).await;
+    writer.select(&index, "edxlistingauthor").await;
+    let removed = "episode-one.mp4";
+    let visible = "episode-two.mp4";
+    for (id, title) in [(removed, "Removed title"), (visible, "Live title")] {
+        writer
+            .run(
+                &index,
+                "communityIndexPut",
+                json!({"address":source,"itemId":id,"slot":"listing","value":{"title":title}}),
+            )
+            .await;
+    }
+    for n in 0..10 {
+        writer.select(&index, &format!("edxlistingvoter{n}")).await;
+        writer
+            .run(
+                &index,
+                "communityIndexVote",
+                json!({"address":source,"itemId":removed,"reason":"abuse"}),
+            )
+            .await;
+    }
+
+    let reader = Node::start("reader", &index, &root).await;
+    reader.state.add_peers(&index, [writer.peer.clone()]).await;
+    let view = reader.run(&index, "communityIndexList", json!({})).await;
+    assert_eq!(view["itemListings"], true);
+    assert_eq!(view["itemVotes"], true);
+    assert_eq!(view["entries"].as_array().unwrap().len(), 1);
+    let entry = &view["entries"][0];
+    assert_eq!(entry["address"], source);
+    assert_eq!(entry["itemId"], visible);
+    assert_eq!(entry["value"]["title"], "Live title");
+    assert_eq!(entry["key"].as_str().unwrap().len(), 64);
+    let raw = reader.state.community_export(&index).await.unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    assert!(text.contains(visible) && text.contains("Live title"));
+    assert!(!text.contains(removed) && !text.contains("Removed title"));
     assert_eq!(raw, writer.state.community_export(&index).await.unwrap());
 }
