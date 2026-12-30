@@ -263,10 +263,12 @@ pub fn wants_data_dir(args: &[String]) -> bool {
 /// written byte for byte, so a name that is not Unicode stays usable.
 pub fn write_data_dir(out: &mut impl std::io::Write, folder: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    out.write_all(std::os::unix::ffi::OsStrExt::as_bytes(folder.as_os_str()))?;
+    let mut line = std::os::unix::ffi::OsStrExt::as_bytes(folder.as_os_str()).to_vec();
     #[cfg(not(unix))]
-    write!(out, "{}", folder.display())?;
-    out.write_all(b"\n")?;
+    let mut line = folder.display().to_string().into_bytes();
+    line.push(b'\n');
+    // One write, so a reader never gets half a line.
+    out.write_all(&line)?;
     out.flush()
 }
 
@@ -284,17 +286,37 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
             rooted.then(|| rest.to_string())?
         }
     };
-    // Only the prefixed form can name a long path, or a part that ends in a
-    // dot or a space.
-    let exact = plain.len() < 248
-        && !plain.split('\\').any(|part| part.ends_with(['.', ' ']));
+    // Only the prefixed form can name a long path, a part that ends in a dot
+    // or a space, or a part Windows would read as a device. Windows counts
+    // the length in UTF-16 units.
+    let exact = plain.encode_utf16().count() < 248
+        && !plain.split('\\').any(|part| part.ends_with(['.', ' ']) || is_device_name(part));
     exact.then_some(plain)
+}
+
+/// Whether Windows reads `part` as a device, such as `NUL` or `COM1.txt`,
+/// in a path without the `\\?\` prefix.
+#[cfg(any(windows, test))]
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split(['.', ':']).next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.ends_with(|last: char| last.is_ascii_digit());
+    numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
 }
 
 /// The data folder as a script should get it: absolute, and on Windows in
 /// the form every shell takes.
 fn printable(folder: PathBuf) -> std::io::Result<PathBuf> {
     let folder = std::path::absolute(folder)?;
+    // The answer is one line. A shell drops a line break at the end, and a
+    // line reader stops at one in the middle: both would name another folder.
+    if folder.to_string_lossy().contains(['\n', '\r']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "its name has a line break and does not fit on one line",
+        ));
+    }
     #[cfg(windows)]
     if let Some(plain) = folder.to_str().and_then(without_verbatim_prefix) {
         return Ok(PathBuf::from(plain));
@@ -302,14 +324,19 @@ fn printable(folder: PathBuf) -> std::io::Result<PathBuf> {
     Ok(folder)
 }
 
+/// Write the folder this launch keeps its data in to the standard output.
+/// [`print_data_dir`] reports a failure and turns it into an exit code.
+pub fn write_launch_data_dir() -> std::io::Result<()> {
+    let folder = printable(data_root())?;
+    write_data_dir(&mut std::io::stdout().lock(), &folder)
+}
+
 /// Print the folder this launch keeps its data in and return the exit code.
 /// Call it after [`apply_launch_data_dir`]. It only reads: no folder is
 /// created, and a move queued on the Config page is not applied, so the
 /// folder printed is the one in use until the next start.
 pub fn print_data_dir() -> i32 {
-    let written = printable(data_root())
-        .and_then(|folder| write_data_dir(&mut std::io::stdout().lock(), &folder));
-    match written {
+    match write_launch_data_dir() {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("Cannot print the data folder: {error}");
@@ -486,12 +513,33 @@ mod tests {
             r"\\?\D:",
             r"\\?\D:\ends in a dot.\Epix",
             r"\\?\D:\ends in a space \Epix",
+            r"\\?\D:\Epix\NUL",
+            r"\\?\D:\Epix\com1.txt",
+            r"\\?\D:\aux\Epix",
             "/home/me/.local/share/EpixNet",
         ] {
             assert_eq!(plain(kept), None, "{kept}");
         }
+        // A name that only looks like a device stays plain.
+        assert_eq!(plain(r"\\?\D:\console\nullable").as_deref(), Some(r"D:\console\nullable"));
         let long = format!(r"\\?\D:\{}", "x".repeat(260));
         assert_eq!(plain(&long), None);
+        // Windows counts UTF-16 units: 90 letters here are 270 bytes of UTF-8.
+        let letters = "\u{6570}".repeat(90);
+        assert_eq!(
+            plain(&format!(r"\\?\D:\{letters}")),
+            Some(format!(r"D:\{letters}"))
+        );
+    }
+
+    #[test]
+    fn a_folder_name_with_a_line_break_is_refused_not_printed() {
+        let base = std::env::temp_dir();
+        assert_eq!(printable(base.join("Epix Net")).unwrap(), base.join("Epix Net"));
+        for name in ["epix\n", "epix\nnode", "epix\rnode"] {
+            let error = printable(base.join(name)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
+        }
     }
 
     #[test]

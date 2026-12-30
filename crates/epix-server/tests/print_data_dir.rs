@@ -211,3 +211,18 @@ fn a_folder_name_that_is_not_unicode_is_printed_byte_for_byte() {
     assert_eq!(chosen.stdout, line, "{chosen:?}");
     fixture.assert_only(&[]);
 }
+
+#[test]
+fn a_folder_name_with_a_line_break_is_an_error_not_two_lines() {
+    let fixture = Fixture::new();
+    for name in ["node\n", "node\nmore"] {
+        let output = run(fixture
+            .command()
+            .env("EPIX_DATA_DIR", fixture.home().join(name))
+            .arg("--print-data-dir"));
+        assert_eq!(output.status.code(), Some(1), "{name:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("line break"), "{output:?}");
+    }
+    fixture.assert_only(&[]);
+}

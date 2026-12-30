@@ -768,7 +768,7 @@ fn apply_legacy_conf(
 /// layout: the operator is in explicit control, and it keeps tests off the
 /// machine's real conf.
 fn migrate_legacy_conf(data_root: &std::path::Path) {
-    if std::env::var("EPIX_DATA_DIR").ok().filter(|s| !s.is_empty()).is_some() {
+    if std::env::var_os("EPIX_DATA_DIR").is_some_and(|v| !v.is_empty()) {
         return;
     }
     let conf_path = epix_ui::paths::default_conf_path();
@@ -5229,7 +5229,8 @@ async fn serve(
     // user-relocatable desktop one (not pinned by EPIX_DATA_DIR or set
     // programmatically by an embedding shell). The choice persists as
     // `data_dir` in the default location's epixnet.conf, Python-style.
-    let env_pinned = std::env::var("EPIX_DATA_DIR").map(|v| !v.is_empty()).unwrap_or(false);
+    // Read as an OS string, like the launch: a folder name need not be Unicode.
+    let env_pinned = std::env::var_os("EPIX_DATA_DIR").is_some_and(|v| !v.is_empty());
     if !env_pinned && epix_ui::paths::data_root().canonicalize().ok().as_ref() == Some(&opts.data_root) {
         state.set_data_dir_conf(epix_ui::paths::default_data_root().join("epixnet.conf"));
     }
