@@ -176,7 +176,7 @@ production wrapper.
 
 Keep a normal file input for compatibility. If the authenticated
 `wrapperOpenedWebsocket` message advertises `filePicker: true`, the
-focused Xite can ask the top-level window to open a single-file picker.
+focused Xite can ask the top-level window to open a file picker.
 Send the request during a user click. This works when an embedded browser
 cannot open the native chooser inside the isolated frame.
 
@@ -187,6 +187,12 @@ selection returns `{file: File}`, cancellation returns `{file: null}`,
 and `{error: "unavailable"}` means to use the native input instead.
 Discard the reply if the form has closed or the user started another
 selection.
+
+When the same message advertises `multipleFiles: true`, a Xite can add
+`multiple: true` to its `wrapperPickFile` request. The picker returns
+`{files: File[]}` in selection order or `{files: []}` on cancellation.
+Omit the flag to keep the original single-file response. Older wrappers
+can use a normal `<input type="file" multiple>` for batch selection.
 
 The wrapper checks the sender, isolated origin, frame focus and active
 user gesture. Restricted gateways and opaque frames use their own input.

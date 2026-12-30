@@ -226,6 +226,34 @@ test("the file picker replies only on the requesting port, even after navigation
   assert.equal(f.port.closed, true);
 });
 
+test("multi-file selection stays on the original port and requires a literal opt-in", () => {
+  const request = multiple => {
+    const f = pickerFixture();
+    f.pick(A, {data: {cmd: "wrapperPickFile", wrapper_nonce: "fixtureNonce", multiple}});
+    return f;
+  };
+  const files = [{name:"first.txt"}, {name:"second.txt"}];
+  for (const flag of [true, false, "true", 1]) {
+    const f = request(flag);
+    const [input] = f.inputs;
+    assert.equal(input.multiple, flag === true);
+    f.frame.src = B;
+    input.files = files;
+    input.onchange();
+    const reply = f.replies[0];
+    if (flag === true) assert.deepEqual([...reply.files], files);
+    else assert.deepEqual(reply, {file: files[0]});
+    assert.equal(f.replies.length, 1);
+    assert.equal(f.port.closed, true);
+    assert.equal(input.removed, true);
+    assert.deepEqual(f.outgoing, []);
+  }
+  const f = request(true);
+  f.inputs[0].oncancel();
+  assert.equal(f.replies[0].files.length, 0);
+  assert.equal(f.port.closed, true);
+});
+
 test("cancel and browser refusal release the picker and close the port", () => {
   const cancel = pickerFixture();
   cancel.pick();

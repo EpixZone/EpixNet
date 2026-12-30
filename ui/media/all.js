@@ -2264,7 +2264,7 @@ if (window.getComputedStyle(document.body).transform) {
         typeof input.showPicker === "function" && "oncancel" in input);
     };
 
-    Wrapper.prototype.actionPickFile = function (port) {
+    Wrapper.prototype.actionPickFile = function (port, multiple) {
       var input;
       function finish(result) {
         if (input) {
@@ -2288,8 +2288,11 @@ if (window.getComputedStyle(document.body).transform) {
       input = document.createElement("input");
       input.type = "file";
       input.hidden = true;
-      input.onchange = function () { finish({file: input.files[0] || null}); };
-      input.oncancel = function () { finish({file: null}); };
+      input.multiple = multiple;
+      input.onchange = function () {
+        finish(multiple ? {files: Array.from(input.files)} : {file: input.files[0] || null});
+      };
+      input.oncancel = function () { finish(multiple ? {files: []} : {file: null}); };
       document.body.append(input);
       try {
         input.showPicker();
@@ -2569,7 +2572,7 @@ if (window.getComputedStyle(document.body).transform) {
       if (message.cmd.startsWith("wrapperPicker")) return false;
       if (message.cmd === "wrapperPickFile") {
         if (!e.ports || e.ports.length !== 1) return false;
-        return this.actionPickFile(e.ports[0]);
+        return this.actionPickFile(e.ports[0], message.multiple === true);
       }
       return this.handleMessage(message);
     };
@@ -5127,6 +5130,7 @@ if (window.getComputedStyle(document.body).transform) {
         return this.sendInner({
           cmd: "wrapperOpenedWebsocket",
           filePicker: this.canPickFile(),
+          multipleFiles: this.canPickFile(),
           xitePicker: !!this.xitePickerMode()
         });
       }
