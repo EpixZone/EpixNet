@@ -534,7 +534,8 @@ mod tests {
 
     #[test]
     fn a_folder_name_with_a_line_break_is_refused_not_printed() {
-        let base = std::env::temp_dir();
+        let folder = tempfile::tempdir().unwrap();
+        let base = folder.path();
         assert_eq!(printable(base.join("Epix Net")).unwrap(), base.join("Epix Net"));
         for name in ["epix\n", "epix\nnode", "epix\rnode"] {
             let error = printable(base.join(name)).unwrap_err();
