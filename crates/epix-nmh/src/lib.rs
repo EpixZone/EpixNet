@@ -107,81 +107,12 @@ impl Settings {
 /// this returns a future.
 mod status;
 
+/// Resolve through the node's own resolver. The command line shares this
+/// client, so both prove the node the same way.
 async fn node_resolve(endpoint: std::net::SocketAddr, token: &str, name: &str) -> Result<String, String> {
-    let url = format!("http://{endpoint}{}", epix_node::NMH_RESOLVE_PATH);
-    let nonce = epix_node::new_nmh_nonce()?;
-    let request_mac = epix_node::nmh_request_mac(token, &nonce, name)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build().map_err(|error| error.to_string())?;
-    let mut response = client
-        .post(url)
-        .json(&json!({
-            "name": name,
-            "nonce": nonce,
-            "mac": request_mac,
-        }))
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
+    epix_node::node_client::resolve(endpoint, token, name)
         .await
-        .map_err(|e| format!("node resolve endpoint unavailable: {e}"))?;
-    let status = response.status();
-    // Enforce the size cap DURING the read, not after: a stale or hostile
-    // process squatting the loopback UI port could otherwise stream an
-    // unbounded body that `bytes()` buffers entirely into memory before any
-    // check. Reject an oversized Content-Length up front, then accumulate
-    // chunk-by-chunk and bail the instant the running total exceeds the cap.
-    const MAX_BODY: usize = 16 * 1024;
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_BODY as u64)
-    {
-        return Err("invalid node resolve response: body is too large".to_string());
-    }
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("invalid node resolve response: {e}"))?
-    {
-        if bytes.len() + chunk.len() > MAX_BODY {
-            return Err("invalid node resolve response: body is too large".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid node resolve response: {e}"))?;
-    let response_nonce = body
-        .get("nonce")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if response_nonce != nonce {
-        return Err("node resolve response authentication failed".to_string());
-    }
-    let address = body.get("address").and_then(Value::as_str);
-    let error = body.get("error").and_then(Value::as_str);
-    let response_mac = body.get("mac").and_then(Value::as_str).unwrap_or_default();
-    if !epix_node::nmh_response_mac_valid(
-        token,
-        &nonce,
-        name,
-        status.as_u16(),
-        address,
-        error,
-        response_mac,
-    ) {
-        return Err("node resolve response authentication failed".to_string());
-    }
-    if !status.is_success() {
-        return Err(error
-            .unwrap_or("node rejected the resolve request")
-            .to_string());
-    }
-    address
-        .filter(|address| !address.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "node resolve response has no address".to_string())
+        .map_err(|failure| failure.to_string())
 }
 
 pub async fn handle(req: &Value, settings: &Settings, ui_port: u16) -> Value {

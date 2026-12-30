@@ -137,7 +137,8 @@ It excludes private encrypted files, unsigned edits, and node settings or keys.
 If a required file is missing or changed, the download reports an error. Finish
 downloading or signing the xite before retrying. Exports run one at a time and
 use temporary disk space, with limits of 8 GiB per file and 16 GiB of file data
-per archive.
+per archive. A script gets the same archive with `--export-xite`, see
+[Asking a running EpixNet from a script](#asking-a-running-epixnet-from-a-script).
 
 Xite authors can use [local profiles](docs/local-profiles.md) for signed public
 messages and encrypted private groups without requiring xID. Users grant access
@@ -326,6 +327,24 @@ Get-ChildItem -LiteralPath "$data\data"
 - In PowerShell, keep the pipe shown above. The desktop app has no console of its own, and PowerShell waits for it only when its output is piped. Without the encoding line, a folder name with accented or non-Latin letters is read wrong.
 - A move chosen on the Config page shows here after the restart that applies it. Until then the answer is the folder still in use.
 - With the Linux AppImage, ask the AppImage itself: `./EpixNet.AppImage --print-data-dir`.
+
+### Asking a running EpixNet from a script
+
+Two more options answer through the EpixNet that already runs. Like `--print-data-dir`, they print their answer and exit, and they start nothing.
+
+```sh
+epix-server --resolve talk.epix                  # prints the xite address of a name
+epix-server --export-xite talk.epix talk.zip     # saves the xite's signed public files
+```
+
+- `--resolve` prints the `epix1...` address on one line. EpixNet checks the name against the name registry, as it does for the browser. Nothing is downloaded.
+- `--export-xite` writes the same archive as the sidebar's **Save as .zip**. EpixNet checks every file in it. Use it to copy a xite. Do not copy the xite's folder: it also holds caches, old files and unsigned edits.
+- Both take an address, an `<address>.epix` alias, a name or an `epix://` link. For an address, `--resolve` needs no running EpixNet and tells you if it is mistyped.
+- EpixNet must be running for the same data folder. If you start it with `--data-dir` or `EPIX_DATA_DIR`, give the same one here.
+- Exit code 0 is an answer. 1 means there is none, with the reason on the standard error. 2 is a command line that is not complete.
+- `epix-browser` takes both options too. Use it where only the desktop app is installed.
+
+[EpixNet for script authors](docs/scripting.md) has the address and name rules, the status check and what a xite folder holds.
 
 ### Keeping everything in one folder on Linux
 

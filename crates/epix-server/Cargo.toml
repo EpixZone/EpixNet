@@ -24,6 +24,8 @@ libc = "0.2"
 [dev-dependencies]
 epix-blob = { path = "../epix-blob" }
 tempfile = "3"
+# tests/script_options.rs serves a node for the real program to ask.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [features]
 # Desktop bundles the auth/login plugins that a mobile build leaves off (the

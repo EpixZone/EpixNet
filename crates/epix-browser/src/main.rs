@@ -107,14 +107,19 @@ fn print_help() {
     println!("Usage: epix-browser [options] [xite address | name.epix | epix://link]");
     println!("       epix-browser --quit");
     println!("       epix-browser [--data-dir <folder>] --print-data-dir");
+    println!("       epix-browser [--data-dir <folder>] --resolve <name.epix>");
+    println!("       epix-browser [--data-dir <folder>] --export-xite <xite> <file.zip>");
     println!();
     println!("Options:");
     use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
+    let [resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys, settings and the browser profile"),
             print_data_dir_help(),
+            resolve_help,
+            export_help,
             help_option(
                 "--background",
                 &["Start the node and tray without opening a window."],
@@ -170,6 +175,19 @@ fn main() {
             }
         };
         std::process::exit(code);
+    }
+    // A script asks the running node for an address or an archive. Like the
+    // folder above, this starts nothing: the answer comes from the node that
+    // already owns the data folder.
+    let script = epix_node::script::take_request(&raw_args);
+    if !matches!(script, Ok(None)) {
+        let usage = |error: String| (2, format!("{error}. Use epix-browser --help for usage."));
+        let outcome = match (&data_dir, script) {
+            (Err(error), _) => Err(usage(error.clone())),
+            (Ok(_), Err(error)) => Err(usage(error)),
+            (Ok(_), Ok(request)) => answer_script(request),
+        };
+        std::process::exit(report_script(outcome));
     }
     // Must run before anything prints: as a windows-subsystem app we have no
     // console; adopt the parent's (dev runs from a terminal) or log to a file.
@@ -335,17 +353,72 @@ fn answer_data_dir() -> i32 {
     epix_ui::paths::print_data_dir()
 }
 
+/// Ask the running node on a small runtime of its own. The failure carries
+/// the exit code with its message.
+fn answer_script(
+    request: Option<epix_node::script::Request>,
+) -> Result<Option<String>, (i32, String)> {
+    let Some(request) = request else { return Ok(None) };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| (1, format!("Cannot start the async runtime: {error}.")))?;
+    runtime
+        .block_on(epix_node::script::answer(request, &epix_node::data_root()))
+        .map_err(|error| (1, format!("{error}.")))
+}
+
+/// Print a script's answer or its error and return the exit code. On Windows
+/// an output that already leads somewhere is used as it is, and the terminal
+/// is adopted only for an output that leads nowhere (see `answer_data_dir`).
+fn report_script(outcome: Result<Option<String>, (i32, String)>) -> i32 {
+    let print = |line: &str| epix_node::script::write_line(&mut std::io::stdout().lock(), line);
+    match outcome {
+        Ok(None) => 0,
+        Ok(Some(line)) => {
+            #[cfg(windows)]
+            {
+                if stdout_is_open() && print(&line).is_ok() {
+                    return 0;
+                }
+                attach_parent_console();
+            }
+            match print(&line) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Cannot print the answer: {error}");
+                    1
+                }
+            }
+        }
+        Err((code, message)) => {
+            #[cfg(windows)]
+            if !std_handle_is_open(windows_sys::Win32::System::Console::STD_ERROR_HANDLE) {
+                attach_parent_console();
+            }
+            eprintln!("{message}");
+            code
+        }
+    }
+}
+
 /// Whether the standard output is a file, a pipe or a console. A launcher
 /// started from a terminal without a redirect has none until it adopts the
 /// terminal, and Rust then drops what is printed without an error.
 #[cfg(windows)]
 fn stdout_is_open() -> bool {
+    std_handle_is_open(windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE)
+}
+
+/// Whether a standard handle leads to a file, a pipe or a console.
+#[cfg(windows)]
+fn std_handle_is_open(which: windows_sys::Win32::System::Console::STD_HANDLE) -> bool {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Console::GetStdHandle;
     // SAFETY: both calls take a constant or a handle by value and only query.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let handle = unsafe { GetStdHandle(which) };
     !handle.is_null()
         && handle != INVALID_HANDLE_VALUE
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

@@ -60,14 +60,19 @@ fn print_help() {
     println!("Usage: epix-server [options] [xite address | name.epix | epix://link]");
     println!("       epix-server [--data-dir <folder>] <action> [args...]");
     println!("       epix-server [--data-dir <folder>] --print-data-dir");
+    println!("       epix-server [--data-dir <folder>] --resolve <name.epix>");
+    println!("       epix-server [--data-dir <folder>] --export-xite <xite> <file.zip>");
     println!();
     println!("Options:");
     use epix_ui::paths::{data_dir_help, help_option, help_table, print_data_dir_help};
+    let [resolve_help, export_help] = epix_node::script::help_rows();
     print!(
         "{}",
         help_table(&[
             data_dir_help("xites, keys and settings"),
             print_data_dir_help(),
+            resolve_help,
+            export_help,
             help_option(
                 "--browser epix|system",
                 &[
@@ -156,6 +161,19 @@ async fn run(args: Vec<std::ffi::OsString>) {
             std::process::exit(2);
         }
         std::process::exit(epix_ui::paths::print_data_dir());
+    }
+    // A script asks the running node for an address or an archive. This
+    // starts no node and takes no lock, so it works beside the running app.
+    let script: Vec<std::ffi::OsString> = cli.iter().map(std::ffi::OsString::from).collect();
+    match epix_node::script::take_request(&script) {
+        Ok(None) => {}
+        Ok(Some(request)) => {
+            std::process::exit(epix_node::script::run(request, &platform::data_root()).await)
+        }
+        Err(error) => {
+            eprintln!("{error}. Use epix-server --help for usage.");
+            std::process::exit(2);
+        }
     }
 
     // Accept a raw `epix1…` address, a `.epix` name, or an `epix://…` deep link
