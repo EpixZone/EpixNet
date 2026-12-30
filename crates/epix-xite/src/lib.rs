@@ -3,6 +3,7 @@
 pub mod announcer;
 pub mod hashfield;
 pub mod settings;
+pub mod optional_page;
 pub mod piecefield;
 pub mod piecemap;
 pub mod xite;

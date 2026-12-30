@@ -36,6 +36,7 @@ mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
 mod optional_pages;
+mod retirement;
 pub use optional_pages::is_optional_page;
 mod download_removal;
 mod file_join;
@@ -4436,6 +4437,7 @@ pub enum BrowserHost {
 pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
     file_sharing: std::sync::RwLock<Option<file_sharing::Policy>>,
+    retirements: retirement::Retirements,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
     addon_profiles: std::sync::Mutex<crate::addons::Profiles>,
     /// Weak self-reference used only to detach cancellation-safe completion
@@ -6411,6 +6413,7 @@ impl AppState {
         let state = Arc::new(Self {
             avatar_cache: avatar_cache::AvatarCache::default(),
             file_sharing: std::sync::RwLock::new(file_sharing::load(persist.data_root.as_deref())),
+            retirements: retirement::Retirements::default(),
             local_profile_lock: Arc::new(tokio::sync::Mutex::new(())),
             addon_profiles: std::sync::Mutex::new(crate::addons::Profiles::default()),
             self_weak: std::sync::OnceLock::new(),
@@ -13490,7 +13493,10 @@ impl AppState {
                         (key, (generation, canonical, built))
                     })
                     .collect::<HashMap<_, _>>();
-                Ok((commit_xite, prepared, archive_targets, archive_prune_dirs, databases))
+                let withdrawals = retirement::root_changes(
+                    &previous_archive_contents, &protected_archive_contents,
+                );
+                Ok((commit_xite, prepared, archive_targets, archive_prune_dirs, databases, withdrawals))
             })();
             (tree, result)
         })
@@ -13503,7 +13509,7 @@ impl AppState {
                 return false;
             }
         };
-        let (mut commit_xite, prepared, archive_targets, archive_prune_dirs, mut databases) =
+        let (mut commit_xite, prepared, archive_targets, archive_prune_dirs, mut databases, withdrawals) =
             match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -13551,6 +13557,7 @@ impl AppState {
                 {
                     return Err("root candidate membership changed during preflight".into());
                 }
+                self.queue_retirements(canonical, storage, withdrawals)?;
                 if transaction.lease.stages_files() {
                     let governing_path = storage
                         .path("content.json")
@@ -13953,6 +13960,7 @@ impl AppState {
                 let exact = (entry.id, entry.path.clone());
                 if !entry.path.starts_with(&storage_root)
                     || current_exact_paths.contains(&exact)
+                    || (!shared_ids.contains(&entry.id) && worker_state.retirements.contains(&entry.id))
                 {
                     continue;
                 }
@@ -14664,6 +14672,12 @@ impl AppState {
                 &parent_chain,
                 &xid_map,
             )?;
+            // Local authoring signs the page before signing its new root pin.
+            // Incoming updates must match the currently locked root.
+            if before_promotion.is_none() {
+                let root = verified_contents.get("content.json").ok_or("missing verified root")?;
+                epix_xite::optional_page::verify_pin(root, inner_path, bytes)?;
+            }
             let verified_context = VerifiedAuthorityContext {
                 canonical: &lease.canonical,
                 contents: &verified_contents,
@@ -14708,6 +14722,10 @@ impl AppState {
             if let Some(check) = before_promotion {
                 check()?;
             }
+            let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
+                retirement::changes(inner_path, old, Some(&lease.content))
+            }).unwrap_or_default();
+            self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
             let mut promotion = Self::begin_staged_promotion(
                 &xite.storage,
                 transaction,
@@ -22808,6 +22826,10 @@ impl AppState {
         let mut authorized = std::collections::HashSet::new();
         let mut desired_manifest_ids = std::collections::HashSet::new();
         for candidate in &active {
+            // Workers wait behind the activation writer until the new indexes
+            // and Store are exposed together.
+            self.restore_retirements(&candidate.canonical, &candidate.storage)?;
+            self.protect_pending_externs(&candidate.canonical, &candidate.storage, &mut authorized);
             let index = match self
                 .verified_xite_index(
                     &candidate.accounting_key,
@@ -23859,6 +23881,8 @@ impl AppState {
                 .map_err(|error| error.to_string())?;
             authorized.insert((declaration.id, path));
         }
+        self.restore_retirements(&candidate.canonical, &candidate.storage)?;
+        self.protect_pending_externs(&candidate.canonical, &candidate.storage, &mut authorized);
         let address = Address::parse(candidate.canonical.clone())
             .map_err(|error| error.to_string())?;
         let storage = candidate.storage.clone();
@@ -30537,6 +30561,11 @@ impl AppState {
         }
 
         for id in old.difference(desired) {
+            // A replaced page can retain some members. The retirement worker
+            // releases the rest after verifying the new signed listing.
+            if self.retirements.contains(id) {
+                continue;
+            }
             if let Err(error) = store.release_manifest_and_delete_unowned(*id) {
                 warnings.push(format!(
                     "could not release and clean revoked manifest object {id}: {error}"
@@ -33172,6 +33201,18 @@ impl AppState {
                 "{}A newer root candidate is already pending",
                 epix_edx::server::RETRYABLE_UPDATE_PREFIX
             ));
+        }
+        if !is_root {
+            if let Some(root) = self.content(&key).await {
+                epix_xite::optional_page::verify_pin(&root, inner_path, &bytes)?;
+                // The exact root pin determines the revision, including when
+                // two edits have the same timestamp or an old page is restored.
+                if is_optional_page(&root, inner_path)
+                    && self.verified_manifest_content_locked(&lock_address, inner_path).is_none()
+                {
+                    current_modified = 0.0;
+                }
+            }
         }
         if new_modified <= current_modified
             && !is_root
@@ -38540,6 +38581,9 @@ fn declared_files_under(
     }) {
         let Ok(bytes) = storage.read(&child) else { continue;
         };
+        if content.is_some_and(|root| epix_xite::optional_page::verify_pin(root, &child, &bytes).is_err()) {
+            continue;
+        }
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { continue;
         };
         let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -38695,6 +38739,9 @@ fn compute_optional_state(
         }
         let Ok(raw) = storage.read(&child) else { continue;
         };
+        if content.is_some_and(|root| epix_xite::optional_page::verify_pin(root, &child, &raw).is_err()) {
+            continue;
+        }
         let Ok(json) = serde_json::from_slice::<Value>(&raw) else { continue;
         };
         let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -38874,6 +38921,7 @@ mod tests {
     include!("state/merger_index_tests.rs");
     include!("state/merger_cache_tests.rs");
     include!("state/child_promotion_tests.rs");
+    include!("state/optional_page_tests.rs");
 
     /// The xID xite asks for an identity's RLN commitment before the chain
     /// link exists, so a minted address not linked yet counts as held.
@@ -44294,6 +44342,9 @@ mod tests {
     /// a canned reply.
     #[derive(Default)]
     struct HardeningFetcher {
+        page_requests: Option<tokio::sync::mpsc::UnboundedSender<(
+            Vec<String>, tokio::sync::oneshot::Sender<HashMap<String, Vec<u8>>>,
+        )>>,
         tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
         stall: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<tokio::sync::Notify>,
@@ -44333,11 +44384,13 @@ mod tests {
         async fn fetch_signed_many(
             &self,
             _: &str,
-            _: Vec<String>,
+            paths: Vec<String>,
             _: Vec<PeerAddr>,
             _: Option<EdxSignedProgress>,
         ) -> HashMap<String, Vec<u8>> {
-            unreachable!()
+            let (reply, response) = tokio::sync::oneshot::channel();
+            self.page_requests.as_ref().unwrap().send((paths, reply)).unwrap();
+            response.await.unwrap()
         }
         async fn fetch_range(
             &self,

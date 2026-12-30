@@ -59,7 +59,7 @@ impl AppState {
 
     // Peers advertise a 16-bit prefix. Retain a removed prefix if another
     // downloaded path still uses it, including under a different manifest.
-    fn restore_matching_hashes(
+    pub(super) fn restore_matching_hashes(
         &self,
         address: &str,
         target: &mut ManagedXite,

@@ -2,6 +2,7 @@
 
 use epix_core::{Error, Result};
 mod file_join;
+mod retired_optional;
 mod sparse_mirror;
 pub use file_join::VerifiedPart;
 use sha2::{Digest, Sha512};
@@ -99,6 +100,18 @@ fn open_xite_root(root: &Path, create: bool) -> std::io::Result<std::fs::File> {
 
 #[cfg(unix)]
 fn open_regular_file_beneath(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    let (_, _, file) = open_regular_entry_beneath(root, relative)?;
+    epix_blob::partial::require_complete(&file)?;
+    Ok(file)
+}
+
+/// Keep the parent descriptor for an operation on this same directory entry.
+/// Callers must check the partial marker before trusting the opened file.
+#[cfg(unix)]
+fn open_regular_entry_beneath<'a>(
+    root: &Path,
+    relative: &'a Path,
+) -> std::io::Result<(std::fs::File, &'a std::ffi::OsStr, std::fs::File)> {
     use rustix::fs::{Mode, OFlags};
 
     let mut directory = open_xite_root(root, false)?;
@@ -140,8 +153,7 @@ fn open_regular_file_beneath(root: &Path, relative: &Path) -> std::io::Result<st
             "xite read target is not a regular file",
         ));
     }
-    epix_blob::partial::require_complete(&file)?;
-    Ok(file)
+    Ok((directory, final_name, file))
 }
 
 #[cfg(unix)]
@@ -997,12 +1009,12 @@ impl XiteStorage {
         let relative = Path::new(inner_path);
         self.path(inner_path)?;
         #[cfg(unix)]
-        let mut file = open_regular_file_beneath(&self.root, relative).map_err(Error::Io)?;
+        let file = open_regular_file_beneath(&self.root, relative).map_err(Error::Io)?;
         #[cfg(windows)]
-        let mut file = epix_fs::open_regular_file_beneath(&self.root, relative)
+        let file = epix_fs::open_regular_file_beneath(&self.root, relative)
             .map_err(Error::Io)?;
         #[cfg(not(any(unix, windows)))]
-        let mut file = {
+        let file = {
             let path = self.root.join(relative);
             let metadata = std::fs::symlink_metadata(&path).map_err(Error::Io)?;
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -1013,6 +1025,10 @@ impl XiteStorage {
             }
             std::fs::File::open(path).map_err(Error::Io)?
         };
+        Self::hash_open_file(file).map_err(Error::Io)
+    }
+
+    fn hash_open_file(mut file: impl Read) -> std::io::Result<(u64, String)> {
         let mut hasher = Sha512::new();
         let mut size = 0u64;
         let mut buffer = [0u8; 64 * 1024];
@@ -1021,12 +1037,12 @@ impl XiteStorage {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(Error::Io(error)),
+                Err(error) => return Err(error),
             };
             hasher.update(&buffer[..read]);
             size = size
                 .checked_add(read as u64)
-                .ok_or_else(|| Error::Other("stored file size exceeds u64".to_string()))?;
+                .ok_or_else(|| std::io::Error::other("stored file size exceeds u64"))?;
         }
         let digest = hasher.finalize();
         Ok((size, hex::encode(&digest[..32])))

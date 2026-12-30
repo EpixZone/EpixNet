@@ -420,8 +420,8 @@ pub struct Store {
     /// completing `enforce_quota` could evict the bytes another just spent
     /// an hour fetching. In-memory deliberately: a crash drops every hold,
     /// the object is ordinary cache again, and the file re-checks as
-    /// missing and refetches. Only eviction consults this; an explicit
-    /// `remove` (the user deleting content) still proceeds.
+    /// missing and refetches. Manifest cleanup also waits for active
+    /// transfers. An explicit `remove` (the user deleting content) still proceeds.
     evict_holds: Mutex<HashMap<ObjId, usize>>,
     /// Narrow per-object serialization for source-preserving location
     /// transitions. Weak entries disappear once the final caller drops its
@@ -469,12 +469,21 @@ impl Drop for SparseWriteGuard<'_> {
 /// One live hold keeping an object out of eviction while it lives (see
 /// `Store::evict_holds`). Counted, so overlapping fetches of the same object
 /// each hold independently. Releases on drop, error paths included.
-pub struct EvictionHold<'a> {
-    store: &'a Store,
+pub struct EvictionGuard<S: std::ops::Deref<Target = Store>> {
+    store: S,
     id: ObjId,
 }
 
-impl Drop for EvictionHold<'_> {
+pub type EvictionHold<'a> = EvictionGuard<&'a Store>;
+
+impl<S: std::ops::Deref<Target = Store>> EvictionGuard<S> {
+    fn new(store: S, id: ObjId) -> Self {
+        *store.evict_holds.lock().expect("evict_holds").entry(id).or_insert(0) += 1;
+        Self { store, id }
+    }
+}
+
+impl<S: std::ops::Deref<Target = Store>> Drop for EvictionGuard<S> {
     fn drop(&mut self) {
         let mut holds = self.store.evict_holds.lock().expect("evict_holds");
         if let Some(n) = holds.get_mut(&self.id) {
@@ -3813,6 +3822,20 @@ impl Store {
     /// `WouldBlock`, so an authority reconciliation can retry without losing
     /// its durable cleanup receipt.
     pub fn release_manifest_and_delete_unowned(&self, id: ObjId) -> io::Result<bool> {
+        self.delete_unowned_inner(id, true)
+    }
+
+    /// Retire a cached object after its final declaration disappears. This
+    /// includes partial downloads that never acquired a manifest claim.
+    /// Returns false for an absent or referenced object and never releases
+    /// an owner. A live writer or eviction hold returns `WouldBlock` for retry.
+    /// The caller owns any Xite file backing an extern row and must decide
+    /// separately whether that path is safe to unlink.
+    pub fn delete_unowned(&self, id: ObjId) -> io::Result<bool> {
+        self.delete_unowned_inner(id, false)
+    }
+
+    fn delete_unowned_inner(&self, id: ObjId, release_manifest: bool) -> io::Result<bool> {
         let _externs = self.extern_mutation_gate.read().expect("extern mutation");
         let object_lock = self.object_mutation_lock(id);
         let _object = object_lock.lock().expect("object mutation");
@@ -3831,93 +3854,105 @@ impl Store {
             ));
         }
 
+        // The row must disappear before its files do. Retry both names even
+        // when a previous pass committed the deletion but failed to unlink.
+        // Keep the object and writer guards through both filesystem calls.
+        let unlink = || {
+            let data = remove_file_durable(&self.sparse_path(id));
+            let proof = remove_file_durable(&self.obao_path(id));
+            data.and(proof)
+        };
         let txn = self.db.begin_write().map_err(db_err)?;
         let deleted = {
             let mut owners = txn.open_table(MANIFEST_OWNERS).map_err(db_err)?;
-            if owners
+            let manifest_owned = owners.get(id.0.as_slice()).map_err(db_err)?.is_some();
+            // A late range completion must never release a fresh claim.
+            if manifest_owned && !release_manifest {
+                return Ok(false);
+            }
+            let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
+            let record = objects
                 .get(id.0.as_slice())
                 .map_err(db_err)?
-                .is_none()
-            {
-                None
-            } else {
-                let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
-                let record = objects
-                    .get(id.0.as_slice())
-                    .map_err(db_err)?
-                    .map(|guard| dec::<ObjRecord>(guard.value()))
-                    .transpose()?;
-                let Some(mut record) = record else {
+                .map(|guard| dec::<ObjRecord>(guard.value()))
+                .transpose()?;
+            let Some(mut record) = record else {
+                drop(objects);
+                if manifest_owned {
                     owners.remove(id.0.as_slice()).map_err(db_err)?;
-                    drop(objects);
                     drop(owners);
                     txn.commit().map_err(db_err)?;
+                } else {
+                    drop(owners);
+                    drop(txn);
+                }
+                unlink()?;
+                return Ok(false);
+            };
+            if release_manifest {
+                // Never apply an old release to a newly downloaded object.
+                if !manifest_owned {
                     return Ok(false);
-                };
-                if record.refcount == 0 {
-                    return Err(io::Error::new(
+                }
+                record.refcount = record.refcount.checked_sub(1).ok_or_else(|| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("manifest-owned object {id} has zero references"),
+                    )
+                })?;
+                owners.remove(id.0.as_slice()).map_err(db_err)?;
+            } else if record.refcount != 0 {
+                return Ok(false);
+            }
+            let feed_owned = txn
+                .open_table(FEED_OWNERS)
+                .map_err(db_err)?
+                .get(id.0.as_slice())
+                .map_err(db_err)?
+                .is_some();
+            if record.refcount == 0 {
+                if feed_owned {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("feed-owned object {id} would lose its final reference"),
                     ));
                 }
-                record.refcount -= 1;
-                let feed_owned = txn
-                    .open_table(FEED_OWNERS)
-                    .map_err(db_err)?
-                    .get(id.0.as_slice())
-                    .map_err(db_err)?
-                    .is_some();
-                if record.refcount == 0 {
-                    if feed_owned {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("feed-owned object {id} would lose its final reference"),
-                        ));
+                objects.remove(id.0.as_slice()).map_err(db_err)?;
+                if let Loc::Slab { slab, .. } = record.loc {
+                    let mut slabs = txn.open_table(SLABS).map_err(db_err)?;
+                    let meta = slabs
+                        .get(slab)
+                        .map_err(db_err)?
+                        .map(|guard| dec::<SlabMeta>(guard.value()))
+                        .transpose()?;
+                    if let Some(mut meta) = meta {
+                        meta.dead = meta.dead.saturating_add(record.size);
+                        slabs
+                            .insert(slab, enc(&meta).as_slice())
+                            .map_err(db_err)?;
                     }
-                    objects.remove(id.0.as_slice()).map_err(db_err)?;
-                    if let Loc::Slab { slab, .. } = record.loc {
-                        let mut slabs = txn.open_table(SLABS).map_err(db_err)?;
-                        let meta = slabs
-                            .get(slab)
-                            .map_err(db_err)?
-                            .map(|guard| dec::<SlabMeta>(guard.value()))
-                            .transpose()?;
-                        if let Some(mut meta) = meta {
-                            meta.dead = meta.dead.saturating_add(record.size);
-                            slabs
-                                .insert(slab, enc(&meta).as_slice())
-                                .map_err(db_err)?;
-                        }
-                    }
-                    if matches!(record.loc, Loc::Extern) {
-                        Self::put_extern_in(&txn, id, None)?;
-                    }
-                    owners.remove(id.0.as_slice()).map_err(db_err)?;
-                    Some(record)
-                } else {
-                    objects
-                        .insert(id.0.as_slice(), enc(&record).as_slice())
-                        .map_err(db_err)?;
-                    owners.remove(id.0.as_slice()).map_err(db_err)?;
-                    None
                 }
+                if matches!(record.loc, Loc::Extern) {
+                    Self::put_extern_in(&txn, id, None)?;
+                }
+                Some(record.loc)
+            } else {
+                objects
+                    .insert(id.0.as_slice(), enc(&record).as_slice())
+                    .map_err(db_err)?;
+                None
             }
         };
         txn.commit().map_err(db_err)?;
-        if let Some(record) = deleted {
-            match record.loc {
-                Loc::Sparse => {
-                    let _ = remove_file_durable(&self.sparse_path(id));
-                    let _ = remove_file_durable(&self.obao_path(id));
-                }
-                Loc::Extern => {
-                    let _ = remove_file_durable(&self.obao_path(id));
-                }
-                Loc::Slab { .. } => {}
-            }
-            return Ok(true);
+        // Externs have only a proof sidecar. Slab members share their
+        // backing file and are reclaimed by compaction.
+        match deleted {
+            Some(Loc::Sparse) => unlink()?,
+            Some(Loc::Extern) => remove_file_durable(&self.obao_path(id))?,
+            Some(Loc::Slab { .. }) => (),
+            None => return Ok(false),
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// IDs currently carrying this Store's accepted-manifest reference.
@@ -4241,8 +4276,12 @@ impl Store {
     /// it protects a completed download only for as long as the process is
     /// still on its way to materializing it.
     pub fn hold_eviction(&self, id: ObjId) -> EvictionHold<'_> {
-        *self.evict_holds.lock().expect("evict_holds").entry(id).or_insert(0) += 1;
-        EvictionHold { store: self, id }
+        EvictionGuard::new(self, id)
+    }
+
+    /// Keep queued work protected even if the task awaiting it is cancelled.
+    pub fn hold_eviction_owned(self: &Arc<Self>, id: ObjId) -> EvictionGuard<Arc<Self>> {
+        EvictionGuard::new(self.clone(), id)
     }
 
     /// Pin an object so eviction never reclaims it (the node's own content).
@@ -6947,6 +6986,118 @@ mod tests {
     }
 
     #[test]
+    fn delete_unowned_retires_partial_bytes_and_proofs_after_the_last_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let ranges = [GROUP_BYTES..2 * GROUP_BYTES];
+        let (id, size, slice) = slice_for(&data, &ranges);
+        store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+        store.write_slice(id, &ranges, &slice[..], 2).unwrap();
+        assert!(!store.is_complete(id).unwrap());
+        let hold = store.hold_eviction(id);
+        assert_eq!(store.delete_unowned(id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(store.sparse_path(id).exists());
+        assert!(store.obao_path(id).exists());
+        drop(hold);
+
+        assert!(store.delete_unowned(id).unwrap());
+        assert!(!store.contains(id).unwrap());
+        assert!(!store.sparse_path(id).exists());
+        assert!(!store.obao_path(id).exists());
+        assert!(!store.delete_unowned(id).unwrap());
+    }
+
+    #[test]
+    fn delete_unowned_retries_failed_unlinks_after_the_row_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let ranges = [GROUP_BYTES..2 * GROUP_BYTES];
+        let (id, size, slice) = slice_for(&data, &ranges);
+        for blocked in [store.sparse_path(id), store.obao_path(id)] {
+            store.ensure_sparse(id, Ns::Plain, size, 1).unwrap();
+            store.write_slice(id, &ranges, &slice[..], 2).unwrap();
+            // A directory cannot be unlinked as a file, even as root.
+            let saved = dir.path().join("saved");
+            fs::rename(&blocked, &saved).unwrap();
+            fs::create_dir(&blocked).unwrap();
+            assert!(store.delete_unowned(id).is_err());
+            assert!(!store.contains(id).unwrap());
+            fs::remove_dir(&blocked).unwrap();
+            fs::rename(&saved, &blocked).unwrap();
+
+            let hold = store.hold_eviction(id);
+            assert_eq!(store.delete_unowned(id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(blocked.exists());
+            drop(hold);
+            assert!(!store.delete_unowned(id).unwrap());
+            assert!(!store.sparse_path(id).exists());
+            assert!(!store.obao_path(id).exists());
+        }
+    }
+
+    #[test]
+    fn delete_unowned_keeps_manifest_feed_and_independent_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(32_000);
+        let id = ObjId::of(&data);
+        store.insert_bytes(id, Ns::Plain, &data, 1).unwrap();
+        store.claim_manifest(id).unwrap();
+        store.claim_feed(id).unwrap();
+        assert!(!store.delete_unowned(id).unwrap());
+        assert_eq!(store.required(id).unwrap().refcount, 2);
+        assert!(store.release_manifest(id).unwrap());
+        assert!(!store.delete_unowned(id).unwrap());
+        assert_eq!(store.required(id).unwrap().refcount, 1);
+        assert!(store.release_feed(id).unwrap());
+        store.pin(id).unwrap();
+        assert!(!store.delete_unowned(id).unwrap());
+        assert_eq!(store.required(id).unwrap().refcount, 1);
+        assert_eq!(store.read_bytes(id, 2).unwrap(), data);
+    }
+
+    #[test]
+    fn delete_unowned_keeps_the_xite_file_after_retiring_an_extern() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let store = rooted_store(&dir, &tree);
+        let data = test_data(120_000);
+        let id = ObjId::of(&data);
+        let path = tree.path().join("site/asset.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        store.adopt_extern(id, Ns::Plain, &path, 1).unwrap();
+        assert!(store.delete_unowned(id).unwrap());
+        assert!(!store.contains(id).unwrap());
+        assert!(store.complete_extern_owner_at(&path).unwrap().is_none());
+        assert!(!store.obao_path(id).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn delete_unowned_cannot_be_undone_by_a_read_finishing_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let data = test_data(200_000);
+        let id = ObjId::of(&data);
+        store.insert_bytes(id, Ns::Plain, &data, 1).unwrap();
+        let mut retired = false;
+        let mut result = Vec::new();
+        store.copy_verified_range(id, 0..32, &mut result, 2, || {
+            if !retired {
+                retired = store.delete_unowned(id)?;
+            }
+            Ok(())
+        }).unwrap();
+        assert!(retired);
+        assert_eq!(result, data[..32]);
+        assert!(!store.contains(id).unwrap());
+        assert_eq!(store.read_range(id, 0, 32, 3).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn insert_bytes_replaces_an_incomplete_record() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -7406,6 +7557,7 @@ mod tests {
         // The decode is registered and parked on its first read: a remove
         // now must leave the record (and its files) alone.
         started_rx.recv().unwrap();
+        assert_eq!(store.delete_unowned(id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         store.remove(id).unwrap();
         assert!(store.contains(id).unwrap(), "the record survives an in-flight decode");
 

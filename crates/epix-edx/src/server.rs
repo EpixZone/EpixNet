@@ -1417,6 +1417,9 @@ async fn serve_range(
     let now = (ctx.now)();
     let writer_conn = conn.clone();
     let res = tokio::task::spawn_blocking(move || {
+        // Keep a withdrawal visible to the frame checks for as long as
+        // the encoder might still have the old file open.
+        let _hold = writer_ctx.store.hold_eviction(obj);
         let mut sink = FrameSink::new(writer_conn, stream, bulk, writer_ctx.provider.as_ref(), obj);
         sink.check_sharing()?;
         writer_ctx.store.encode_slice(obj, &byte_ranges, &mut sink, now)?;
@@ -1654,6 +1657,9 @@ fn read_and_frame_many(
         }
         Ok(())
     };
+    // A buffered item may outlive its disk read. Keep pending withdrawals
+    // visible to the final policy check until we send or discard the batch.
+    let _holds: Vec<_> = servable.iter().map(|(id, _)| ctx.store.hold_eviction(*id)).collect();
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
     for (obj, _) in servable {

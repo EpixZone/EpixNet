@@ -2,55 +2,10 @@
 //! The root pins the exact page revision. Child signatures and the normal
 //! inbound verifier still control which files the page can declare.
 use super::{AppState, UpdatePayload, XiteStorage};
-use serde_json::Value;
 use std::sync::Arc;
 
-const MAX_PAGE: usize = 8 << 20;
-
-pub fn is_optional_page(root: &Value, path: &str) -> bool {
-    page_digest(root, path).is_some()
-}
-
-fn page_digest<'a>(root: &'a Value, path: &str) -> Option<&'a str> {
-    let rules = root.get("includes")?.get(path)?;
-    let digest = rules.get("page_sha512")?.as_str()?;
-    (rules["optional_page"] == true
-        && rules["includes_allowed"] == false
-        && rules["files_allowed"] == "^$"
-        && epix_content::verify::is_child_manifest_path(path)
-        && digest.len() == 64
-        && digest
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
-    .then_some(digest)
-}
-
-fn validate_page(bytes: &[u8], digest: &str, limit: usize) -> Result<(), String> {
-    if bytes.len() > limit || XiteStorage::hash_bytes(bytes) != digest {
-        return Err("Optional page exceeds the limit or has changed".into());
-    }
-    let page: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    validate_listing(&page)
-}
-
-fn validate_listing(page: &Value) -> Result<(), String> {
-    if page["files"]
-        .as_object()
-        .is_none_or(|files| !files.is_empty())
-        || [
-            "includes",
-            "user_contents",
-            "files_merged",
-            "files_shard",
-            "archived",
-        ]
-        .iter()
-        .any(|key| page.get(*key).is_some())
-    {
-        return Err("Optional pages may only list optional files".into());
-    }
-    Ok(())
-}
+pub use epix_xite::optional_page::is_optional_page;
+use epix_xite::optional_page::{page_digest, validate_listing, validate_page, MAX_PAGE};
 
 impl AppState {
     fn installed_page(&self, address: &str, path: &str, digest: &str, limit: usize) -> bool {
@@ -87,7 +42,7 @@ impl AppState {
         )
     }
 
-    async fn pull_page(
+    pub(super) async fn pull_page(
         self: &Arc<Self>,
         address: &str,
         canonical: &str,

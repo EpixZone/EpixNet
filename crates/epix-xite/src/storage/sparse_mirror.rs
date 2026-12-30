@@ -55,17 +55,22 @@ mod platform {
     }
 
     impl Mirror<'_> {
-        fn prepare(&self, file: &File, new: bool) -> io::Result<()> {
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(io::Error::other("unsafe sparse file"));
-            }
+        fn marker(&self, meta: &std::fs::Metadata) -> (String, String) {
             // Do not follow a copied marker to another inode, Xite or name.
             let binding =
                 XiteStorage::hash_bytes(self.storage.root().as_os_str().as_encoded_bytes());
             let location = XiteStorage::hash_bytes(self.path.as_bytes());
             let key = format!("v1:{binding}:{location}:{}:{}:", meta.dev(), meta.ino());
             let stamp = format!("{key}{}:{}", self.revision, self.size);
+            (key, stamp)
+        }
+
+        fn prepare(&self, file: &File, new: bool) -> io::Result<()> {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(io::Error::other("unsafe sparse file"));
+            }
+            let (key, stamp) = self.marker(&meta);
             if !new {
                 let mut current = [0_u8; 320];
                 let len = fs::fgetxattr(file, MARKER, &mut current[..])?;
@@ -117,6 +122,26 @@ mod platform {
             let _ = fs::unlinkat(parent, temp.as_str(), AtFlags::empty());
             result?;
             parent.sync_all()
+        }
+    }
+
+    impl XiteStorage {
+        pub(in crate::storage) fn matches_partial(
+            &self,
+            file: &File,
+            path: &str,
+            revision: &str,
+            size: u64,
+        ) -> io::Result<bool> {
+            let meta = file.metadata()?;
+            if !path.starts_with("data/public/") || meta.nlink() != 1 || meta.len() != size {
+                return Ok(false);
+            }
+            let spec = Mirror { storage: self, path, revision, size };
+            let (_, stamp) = spec.marker(&meta);
+            let mut current = [0_u8; 320];
+            let len = fs::fgetxattr(file, MARKER, &mut current[..])?;
+            Ok(&current[..len] == stamp.as_bytes())
         }
     }
 

@@ -126,7 +126,7 @@ impl FileSharing {
 impl AppState {
     /// Legacy payloads without a content ID cannot be filtered selectively.
     pub fn object_sharing_unrestricted(&self) -> bool {
-        self.file_sharing.read().is_ok_and(|guard| {
+        self.retirements.is_empty() && self.file_sharing.read().is_ok_and(|guard| {
             guard
                 .as_ref()
                 .is_some_and(|policy| policy.disabled.is_empty() && policy.bundles.is_empty())
@@ -135,6 +135,11 @@ impl AppState {
 
     /// Synchronous EDX serving check without disk or Xite lookups.
     pub fn object_sharing_allowed(&self, id: &ObjId) -> bool {
+        if self.retirements.contains(id)
+            && !self.edx_paths.read().is_ok_and(|paths| paths.contains_key(id))
+        {
+            return false;
+        }
         self.file_sharing
             .read()
             .is_ok_and(|policy| policy.as_ref().is_some_and(|policy| policy.allows(id)))

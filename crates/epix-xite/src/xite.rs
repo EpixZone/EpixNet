@@ -1287,6 +1287,9 @@ impl Xite {
             ))
         })?;
         let bytes = self.storage.read(&inner_path)?;
+        if let Some(root) = walk.verified_contents.get("content.json") {
+            crate::optional_page::verify_pin(root, &inner_path, &bytes).map_err(Error::Crypt)?;
+        }
         let content: Value = serde_json::from_slice(&bytes)?;
         let ctx = VerifiedWalkCtx {
             address: self.address.as_str(),

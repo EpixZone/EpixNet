@@ -3525,6 +3525,35 @@ impl RuntimeEdxFetcher {
         Ok(self.state.edx_resolve(address, inner_path).await)
     }
 
+    async fn check_revision(
+        &self,
+        address: &str,
+        inner_path: &str,
+        id: ObjId,
+        size: u64,
+    ) -> Result<(), String> {
+        if self.resolve(address, inner_path).await? != Some((id, size)) {
+            return Err("File revision changed".into());
+        }
+        Ok(())
+    }
+
+    /// Hold before resolving. If cleanup already ran, the signed path no
+    /// longer names this object. If the revision changes later, cleanup
+    /// retries after the last in-flight writer releases its hold.
+    async fn hold_current<'a>(
+        &self,
+        store: &'a Store,
+        address: &str,
+        inner_path: &str,
+        id: ObjId,
+        size: u64,
+    ) -> Result<epix_blob::store::EvictionHold<'a>, String> {
+        let hold = store.hold_eviction(id);
+        self.check_revision(address, inner_path, id, size).await?;
+        Ok(hold)
+    }
+
     async fn session_candidates(&self, address: &str, id: ObjId) -> Vec<PeerAddr> {
         let mut peers = self.state.fetch_session_peers(address, usize::MAX).await;
         let mut searches = self.peer_search.lock().expect("peer search");
@@ -4100,8 +4129,8 @@ impl RuntimeEdxFetcher {
         let this = self.clone();
         tokio::spawn(async move {
             // Tail first (the moov metadata that gates playback), then the head.
-            this.run_readahead(&key.0, id, size, tail).await;
-            this.run_readahead(&key.0, id, size, head).await;
+            this.run_readahead(&key.0, &key.1, id, size, tail).await;
+            this.run_readahead(&key.0, &key.1, id, size, head).await;
         });
     }
 
@@ -4248,6 +4277,11 @@ impl RuntimeEdxFetcher {
             let Ok((handles, node_pks)) = self.peers_for(address, id, size, &needed).await else {
                 return;
             };
+            // Never hold a retired object through the idle wait. Check the
+            // signed binding afresh for every batch, after peer discovery.
+            let Ok(_hold) = self.hold_current(&store, address, inner_path, id, size).await else {
+                return;
+            };
             // Reserve only once a holder is known (see `run_readahead`); the
             // claim keeps this pass and the concurrent serves of the same
             // object from dropping the record out from under each other.
@@ -4273,6 +4307,9 @@ impl RuntimeEdxFetcher {
                 // The head batch landed nothing; those groups may just not be
                 // held anywhere right now. Sweep the full remaining set once
                 // before concluding no dialable peer has anything left.
+                if self.check_revision(address, inner_path, id, size).await.is_err() {
+                    return;
+                }
                 let Ok(rest) = swarm.fetch(&needed, &handles, Deadline::background(), now).await
                 else {
                     return;
@@ -4331,7 +4368,7 @@ impl RuntimeEdxFetcher {
         tokio::spawn(async move {
             let mut window = window;
             loop {
-                this.run_readahead(&key.0, id, size, window).await;
+                this.run_readahead(&key.0, &key.1, id, size, window).await;
                 let next = {
                     let mut s = this.streaming.lock().expect("streaming");
                     match s.queued.remove(&key) {
@@ -4354,7 +4391,14 @@ impl RuntimeEdxFetcher {
     /// competing with the tight-deadline range the user is watching), skipping
     /// groups already present. Silent on any failure: read-ahead only warms the
     /// cache and must never surface an error to the range response.
-    async fn run_readahead(&self, address: &str, id: ObjId, size: u64, window: Range<u64>) {
+    async fn run_readahead(
+        &self,
+        address: &str,
+        inner_path: &str,
+        id: ObjId,
+        size: u64,
+        window: Range<u64>,
+    ) {
         let Some(store) = self.state.edx_store().await else { return };
         let now = now_secs();
         // Only the groups of the window the store is still missing, so a
@@ -4365,6 +4409,9 @@ impl RuntimeEdxFetcher {
             return; // already warm
         }
         let Ok((handles, node_pks)) = self.peers_for(address, id, size, &needed).await else { return };
+        let Ok(hold) = self.hold_current(&store, address, inner_path, id, size).await else {
+            return;
+        };
         // Reserve only once a holder is known: reserving before the dial lets
         // an unobtainable owner-declared size sit in the store for bytes that
         // never arrive. This runs concurrently with the serve of the same
@@ -4383,6 +4430,7 @@ impl RuntimeEdxFetcher {
             self.credit(address, &report, &node_pks, now).await;
         }
         self.xfer.note_readahead(id, address, now_secs(), None);
+        drop(hold);
         let _ = store.enforce_quota(store_quota());
     }
 
@@ -4500,6 +4548,21 @@ impl RuntimeEdxFetcher {
         Session { peers: links, growth: watch_rx }
     }
 
+    /// A committed path may have changed while the session dialed or the
+    /// file waited in a tier. Staged manifests and store-only prefetches
+    /// have their own authority and may precede the committed declaration.
+    async fn hold_batch_file<'a>(
+        &self,
+        store: &'a Store,
+        address: &str,
+        file: &Res,
+    ) -> Result<Option<epix_blob::store::EvictionHold<'a>>, String> {
+        if file.store_only || file.authority.is_some() {
+            return Ok(None);
+        }
+        self.hold_current(store, address, &file.path, file.id, file.size).await.map(Some)
+    }
+
     /// Fetch one order-policy tier over the open session: the GetMany fast path
     /// for small objects, then the swarm for the rest, materializing each file
     /// into `batch` as it lands. `deadline` is the tier's urgency (tight for
@@ -4557,6 +4620,10 @@ impl RuntimeEdxFetcher {
             let last_file = last_rx.clone();
             let address = address.to_string();
             fetching.spawn(async move {
+                // Check again even for small objects falling back from GetMany.
+                let Ok(_hold) = this.hold_batch_file(&store, &address, &r).await else {
+                    return (r, false);
+                };
                 let complete = this
                     .fetch_one_over_session(
                         &address, &store, r.id, r.size, &session, deadline, now, &serving, last_file,
@@ -4616,6 +4683,21 @@ impl RuntimeEdxFetcher {
         batch: &mut EdxBatch,
         now: u64,
     ) -> Vec<Res> {
+        // Validate each path before deduplication. Another path may still
+        // legitimately request the same bytes. Keep the holds through all
+        // parallel requests and their retries, then release before the swarm.
+        let mut holds = Vec::new();
+        let mut current = Vec::with_capacity(small.len());
+        for file in small {
+            match self.hold_batch_file(store, address, &file).await {
+                Ok(hold) => {
+                    holds.extend(hold);
+                    current.push(file);
+                }
+                Err(_) => batch.missed.push(file.path),
+            }
+        }
+        let small = current;
         let (ids, by_id) = dedup_obj_ids(&small);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ObjId>();
         let fetch = async {
@@ -5098,8 +5180,11 @@ impl RuntimeEdxFetcher {
         let this = self.clone();
         let address = address.to_string();
         let inner_path = inner_path.to_string();
+        let store = store.clone();
         tokio::spawn(async move {
             let _claim = claim;
+            // edx_materialize_object verifies the signed path under its manifest permit.
+            let _hold = store.hold_eviction(id);
             if let Err(e) = this
                 .state
                 .edx_materialize_object(&address, &inner_path, id, None)
@@ -5168,6 +5253,9 @@ impl RuntimeEdxFetcher {
         // whole life. It also hands a retry of this file a warm session
         // instead of a redial.
         self.cache_peers(id, &handles, &node_pks);
+        // Protect the sparse writes and the gap between completion and
+        // materialization, including the await in credit.
+        let _hold = self.hold_current(&store, address, inner_path, id, size).await?;
         // Reserve the sparse record only now that a peer can serve it, and drop
         // it again if nothing lands (see `ObjClaim`): a manifest entry a
         // visitor touches once must not leave an index row and a sparse/.obao
@@ -5193,13 +5281,6 @@ impl RuntimeEdxFetcher {
                 return Err(e);
             }
         };
-        // Hold the (possibly just-completed) object against quota eviction
-        // NOW, not in materialize_gated: `credit` awaits first (choker +
-        // xites locks), and a sibling pooled file completing in that gap
-        // runs `enforce_quota` - at quota its LRU pass could take exactly
-        // the bytes this fetch just spent an hour landing. Holds are
-        // counted, so the one materialize_gated takes simply overlaps.
-        let _hold = store.hold_eviction(id);
         let pks = node_pks.lock().expect("node pks").clone();
         self.credit(address, &report, &pks, now).await;
         if !store.is_complete(id).unwrap_or(false) {
@@ -6462,10 +6543,8 @@ impl EdxFetcher for RuntimeEdxFetcher {
         if range.is_empty() || range.end > size || range.end - range.start > 1024 * 1024 {
             return Err("Invalid EDX file range".into());
         }
-        if self.resolve(address, inner_path).await? != Some((id, size)) {
-            return Err("File revision changed".into());
-        }
         let store = self.state.edx_store().await.ok_or("EDX unavailable")?;
+        let hold = self.hold_current(&store, address, inner_path, id, size).await?;
         let now = now_secs();
         // Request only missing proof groups. A range inside an archive, for
         // example, must not warm or complete unrelated parts of the file.
@@ -6475,6 +6554,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
             if let Some(error) = self.fetch_missing(address, &store, id, size, &needed, now).await {
                 return Err(error);
             }
+            self.check_revision(address, inner_path, id, size).await?;
         }
         let bytes = store.read_verified_range(id, size, range.clone(), now)
             .map_err(|_| "Verified range unavailable")?;
@@ -6490,6 +6570,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
         {
             self.materialize(address, inner_path, id, size, &store, None).await?;
         }
+        drop(hold);
         let _ = store.enforce_quota(store_quota());
         Ok(bytes)
     }
@@ -6511,6 +6592,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
             return Ok(Some(Vec::new()));
         }
         let served = start..end;
+        let _hold = self.hold_current(&store, address, inner_path, id, size).await?;
 
         // Warm the moov head/tail once on the first touch of a large file, so
         // the browser's metadata tail-fetch does not stall the start. Pure
@@ -6582,6 +6664,7 @@ impl EdxFetcher for RuntimeEdxFetcher {
                 self.xfer.note_error(id, address, now, &e);
                 return Err(e);
             }
+            self.check_revision(address, inner_path, id, size).await?;
             let bytes = match store.read_range(id, start, got, now) {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -8784,6 +8867,68 @@ mod tests {
         // ...so the one after starts clean and actually restores the file.
         assert!(state.edx_fetch_file(&address, "movie.bin", false).await.unwrap().unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), movie, "refetched, byte-for-byte");
+    }
+
+    #[tokio::test]
+    async fn stale_bulk_jobs_skip_both_get_many_and_swarm_writes() {
+        let (address, cb, content, _, addr, _) = spawn_seeder_declaring(serde_json::json!({
+            "optional": ".*", "autodownloadoptional_default": false,
+        })).await;
+        let (state, _dir) = client_for(&address, &cb, &content, addr).await;
+        let store = state.edx_store().await.unwrap();
+        let fetcher = RuntimeEdxFetcher::new(state, epix_crypt::new_seed(), None);
+        let session = fetcher.open_session(&address, vec![PeerAddr::Ip(addr)], 1).await;
+        assert!(!session.is_empty());
+
+        // Model the queue after dialing: the old peer still serves both
+        // objects, but the two paths in the original batch are gone.
+        let mut batch = EdxBatch { done: vec![], missed: vec![], bytes: 0 };
+        let old = ["index.html", "movie.bin"].map(|path| {
+            let file = epix_blob::manifest::edx_entry(&content, path).unwrap();
+            Res {
+                path: format!("removed/{path}"),
+                id: file.b3,
+                size: file.size,
+                authority: None,
+                store_only: false,
+            }
+        });
+        assert!(old[0].size <= epix_edx::server::MAX_MANY_ITEM_BYTES);
+        assert!(old[1].size > epix_edx::server::MAX_MANY_ITEM_BYTES);
+        let ids = [old[0].id, old[1].id];
+        fetcher.fetch_tier(
+            &address, &store, &session, Vec::from(old), Deadline::background(),
+            &BatchProgress::new(None), &mut batch, now_secs(),
+        ).await;
+        assert!(batch.done.is_empty());
+        assert_eq!(batch.missed, ["removed/index.html", "removed/movie.bin"]);
+        for id in ids {
+            assert!(!store.contains(id).unwrap());
+            assert!(!store.delete_unowned(id).unwrap(), "batch released its holds");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_stream_jobs_cannot_recreate_an_object_after_cleanup() {
+        let (address, cb, content, movie, addr, _pk) = spawn_seeder().await;
+        let (state, _dir) = client_for(&address, &cb, &content, addr).await;
+        let store = state.edx_store().await.unwrap();
+        let fetcher = RuntimeEdxFetcher::new(state, epix_crypt::new_seed(), None);
+        let id = epix_blob::manifest::edx_entry(&content, "movie.bin").unwrap().b3;
+        let size = movie.len() as u64;
+
+        // Cleanup must retry even before a writer has reserved its sparse row.
+        let hold = fetcher.hold_current(&store, &address, "movie.bin", id, size).await.unwrap();
+        assert_eq!(store.delete_unowned(id).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(hold);
+        assert!(!store.delete_unowned(id).unwrap());
+
+        // The seeder still has the object, but these jobs were queued for
+        // paths that are now absent or bound to another revision.
+        fetcher.run_readahead(&address, "removed.bin", id, size, 0..4096).await;
+        fetcher.run_completion(&address, "index.html", id, size).await;
+        assert!(!store.contains(id).unwrap());
+        assert!(!store.delete_unowned(id).unwrap(), "stale jobs release their holds");
     }
 
     /// Same recovery on the STREAMING path: a range serve against a deleted
