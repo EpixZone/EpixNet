@@ -126,6 +126,11 @@ pub trait SignedProvider: Send + Sync + 'static {
     async fn evx_connect(&self, _packet: crate::evx::Packet) -> Option<Vec<u8>> {
         None
     }
+    /// Only the owner can attest to the current signed root. A peer with
+    /// cached content can still answer ordinary CheckRoot requests.
+    async fn root_freshness(&self, _xite: &str, _nonce: [u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
     /// A challenge for the consenting xite owner's live guest. Seeding the
     /// same content does not qualify a peer to answer on the owner's behalf.
     async fn evx_ping(&self, _xite: &str, _nonce: [u8; 32]) -> Option<Vec<u8>> {
@@ -904,6 +909,17 @@ async fn handle(
         }
         Req::HasXite { xite } => {
             serve_xite_summary(conn, ctx, stream, xite).await;
+        }
+        Req::RootFreshness { xite, nonce } => {
+            let reply = if !caps::supports(ctx.caps & identity.caps, caps::ROOT_FRESHNESS) {
+                Resp::Err { code: err::UNSUPPORTED, msg: "root freshness not negotiated".into() }
+            } else {
+                match ctx.provider.root_freshness(&xite, nonce).await {
+                    Some(bytes) if bytes.len() == crate::proof::LEN => Resp::Payload { bytes },
+                    _ => Resp::Err { code: err::NOT_FOUND, msg: "no current publisher proof".into() },
+                }
+            };
+            let _ = conn.respond(stream, reply).await;
         }
         Req::EvxPing { xite, nonce } => {
             let reply = match ctx.provider.evx_ping(&xite, nonce).await {
@@ -1814,6 +1830,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SignedProvider for Fixture {
+        async fn root_freshness(&self, xite: &str, nonce: [u8; 32]) -> Option<Vec<u8>> {
+            if xite == "forum" && nonce == [9; 32] {
+                self.signed.clone()
+            } else {
+                None
+            }
+        }
+
         async fn get_signed(&self, _xite: &str, _inner_path: &str) -> Option<Vec<u8>> {
             if self.block {
                 std::future::pending::<()>().await;
@@ -1958,6 +1982,37 @@ mod tests {
 
     fn ctx_for(store: Arc<Store>, provider: Fixture) -> ServeCtx {
         ServeCtx { now: || 0, ..ServeCtx::new(store, Arc::new(provider), TEST_KEY.into()) }
+    }
+
+    #[tokio::test]
+    async fn root_freshness_requires_negotiation_and_a_full_provider_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let cap = caps::ROOT_FRESHNESS;
+        let len = crate::proof::LEN;
+        for (local, remote, size) in [(0, cap, len), (cap, 0, len), (cap, cap, len + 1), (cap, cap, len)] {
+            let signed = Some(vec![7; size]);
+            let mut ctx = ctx_for(store.clone(), Fixture { signed, block: false });
+            ctx.caps = local;
+            let (a, b) = tokio::io::duplex(4096);
+            let (client, _incoming) = Conn::start(a, true);
+            let (server, incoming) = Conn::start(b, false);
+            let identity = PeerIdentity { caps: remote, ..(*peer()).clone() };
+            let task = tokio::spawn(serve_authenticated(
+                server, incoming, Arc::new(ctx), identity, Reach::Overlay,
+            ));
+            let req = Req::RootFreshness { xite: "forum".into(), nonce: [9; 32] };
+            let reply = client.request(req).await.unwrap();
+            if local & remote == 0 {
+                assert!(matches!(reply, Resp::Err { code: err::UNSUPPORTED, .. }));
+            } else if size != len {
+                assert!(matches!(reply, Resp::Err { code: err::NOT_FOUND, .. }));
+            } else {
+                assert_eq!(reply, Resp::Payload { bytes: vec![7; len] });
+                assert_eq!(crate::fetch::root_freshness(&client, "forum", [8; 32]).await, None);
+            }
+            task.abort();
+        }
     }
 
     #[tokio::test]

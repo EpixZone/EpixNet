@@ -56,7 +56,8 @@ const RUNTIME_CAPS: u32 = caps::INLINE_MERGE
     | caps::BINARY_HELLO
     | caps::COMPACT_HELLO
     | caps::COMMUNITY_INDEX
-    | caps::CONDITIONAL_ROOT;
+    | caps::CONDITIONAL_ROOT
+    | caps::ROOT_FRESHNESS;
 
 /// The peer's EDX Hello, in the shape the diagnostics Stats page renders. Only
 /// `version` and the node key are real over EDX; `rev`, `fileserver_port` and
@@ -95,6 +96,7 @@ fn req_kind(req: &Req) -> &'static str {
         Req::Hello(_) => "Hello",
         Req::GetSigned { .. } => "GetSigned",
         Req::CheckRoot { .. } => "CheckRoot",
+        Req::RootFreshness { .. } => "RootFreshness",
         Req::ListSigned { .. } => "ListSigned",
         Req::ListXid { .. } => "ListXid",
         Req::GetRange { .. } => "GetRange",
@@ -120,6 +122,7 @@ fn req_xite(req: &Req) -> Option<&str> {
     match req {
         Req::GetSigned { xite, .. }
         | Req::CheckRoot { xite, .. }
+        | Req::RootFreshness { xite, .. }
         | Req::ListSigned { xite, .. }
         | Req::ListXid { xite, .. }
         | Req::HasXite { xite }
@@ -1169,6 +1172,10 @@ impl SignedProvider for AppStateProvider {
 
     async fn evx_connect(&self, packet: epix_edx::evx::Packet) -> Option<Vec<u8>> {
         self.state.answer_evx_connect(packet).await
+    }
+
+    async fn root_freshness(&self, xite: &str, nonce: [u8; 32]) -> Option<Vec<u8>> {
+        self.state.answer_root_freshness(xite, nonce).await
     }
 
     async fn evx_ping(&self, xite: &str, nonce: [u8; 32]) -> Option<Vec<u8>> {
@@ -6445,6 +6452,23 @@ impl EdxFetcher for RuntimeEdxFetcher {
             Some(SignedReply::Unchanged) => unreachable!("unconditional request"),
             None => Ok(None),
         }
+    }
+
+    async fn root_freshness(
+        &self,
+        peer: PeerAddr,
+        address: &str,
+        nonce: [u8; 32],
+    ) -> Option<epix_ui::state::PublisherReply> {
+        let (_permit, (conn, identity, reg, _activity)) =
+            self.xite_link(address, &peer, XiteUse::RootProbe).await.ok()?;
+        if !caps::supports(identity.caps, caps::ROOT_FRESHNESS) {
+            return None;
+        }
+        reg.note_cmd_sent("RootFreshness", Some(address));
+        let proof = epix_edx::fetch::root_freshness(&conn, address, nonce);
+        let proof = tokio::time::timeout(EDX_FETCH_TIMEOUT, proof).await.ok()??;
+        Some(epix_ui::state::PublisherReply { proof, connected: conn.liveness() })
     }
 
     async fn check_root_attempt(

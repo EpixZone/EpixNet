@@ -245,6 +245,8 @@ impl NodeRuntime {
         if self.config.offline {
             return Ok(());
         }
+        // Arm before any listener or outbound peer session can serve data.
+        self.state.hold_cached_files_until_sync().await;
         // The loops wait for the routed transport. Reject early manual and
         // on-demand dials too, even if an embedder supplied a TCP transport.
         #[cfg(feature = "tor")]

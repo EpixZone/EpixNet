@@ -230,6 +230,12 @@ impl Conn {
         self.shared.closed.load(Ordering::Relaxed)
     }
 
+    /// Observe closure without keeping the pooled connection open.
+    pub fn liveness(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let weak = Arc::downgrade(&self.shared);
+        Arc::new(move || weak.upgrade().is_some_and(|s| !s.closed.load(Ordering::Relaxed)))
+    }
+
     /// Whether two handles belong to the exact same underlying connection.
     pub fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)

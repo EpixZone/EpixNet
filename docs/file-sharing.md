@@ -46,6 +46,30 @@ requires local bytes and a working network. Use `fileTransferStats` to show
 transfer activity. Hide the control if the command fails or the node lacks
 support.
 
+## When a replica can share
+
+At startup the node holds cached payloads while it checks the signed root.
+A matching peer or an accepted newer root lets the replica share required
+site assets. Optional files and bundles containing them also need a
+[recent publisher confirmation](edx-hybrid.md#publisher-confirmation-for-optional-files).
+This applies to public and encrypted optional files across Xites.
+
+If the publisher is unreachable or runs older software, a replica may
+still read its local files and exchange signed manifests. It withholds
+optional uploads when the connection closes or confirmation expires.
+Two replicas with the same outdated manifest cannot renew each other.
+A remaining independent declaration may still authorize identical bytes.
+A partial download with no current declaration cannot supply ranges,
+even if the local store still has verified chunks after a restart.
+Complete standalone pool objects remain available. The user's sharing
+preference applies across all declarations.
+
+Receiving a verified replacement stops the old approval. The node refreshes
+previously installed [optional pages](optional-pages.md), then removes
+superseded downloads and unreferenced partial chunks and proofs. It keeps
+unchanged files and local edits. This is cooperative cache cleanup. It
+cannot recall exported copies or force an offline peer to learn an update.
+
 ## Changing a preference
 
 Send a boolean `sharing` to apply one choice to the entire selection. The

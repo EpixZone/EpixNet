@@ -135,6 +135,12 @@ impl AppState {
     pub async fn set_owned_checked(&self, address: &str, owned: bool) -> Result<(), String> {
         self.change_sidebar_settings(address, |settings| settings.own = owned)
             .await?;
+        {
+            let xites = self.xites.read().await;
+            if let Some(xite) = xites.get(address) {
+                self.register_seeding(&super::canonical_address(xite.content.as_ref(), address), &xites);
+            }
+        }
         self.push_xite_info(address).await;
         Ok(())
     }
