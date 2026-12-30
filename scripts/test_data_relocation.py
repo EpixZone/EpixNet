@@ -39,7 +39,7 @@ def main():
                   "[target.'cfg(unix)'.dependencies]",
                   f'rustix={{version={quoted(version("rustix", "1.1."))},features=["fs"]}}',
                   "[target.'cfg(windows)'.dependencies]",
-                  f'windows-sys={{version={quoted(version("windows-sys", "0.61."))},features=["Win32_Storage_FileSystem","Win32_Foundation","Win32_Security","Win32_Security_Authorization","Win32_System_Threading", "Win32_System_SystemServices"]}}',
+                  f'windows-sys={{version={quoted(version("windows-sys", "0.61."))},features=["Wdk_Foundation","Wdk_Storage_FileSystem","Win32_Storage_FileSystem","Win32_Foundation","Win32_Security","Win32_Security_Authorization","Win32_System_IO","Win32_System_Threading", "Win32_System_SystemServices"]}}',
                   "[dev-dependencies]",
                   f'tempfile={quoted(version("tempfile", "3."))}',
                   f'rusqlite={{version={quoted(version("rusqlite", "0.37."))},path={quoted(root / "vendor/rusqlite")},features=["bundled"]}}']

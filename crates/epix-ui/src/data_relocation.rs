@@ -640,7 +640,14 @@ struct Directory {
 
 /// Scoped private storage for native credentials and addon receipts. The parent
 /// is selected by native code, never a page request. Every leaf stays relative
-/// to a pinned directory, and existing directories must already be private.
+/// to a pinned directory. A new directory is created private. An existing one
+/// that is not private is how the data folder looks after it was moved or
+/// copied by hand. It is made private again where that is safe: on Unix where
+/// this account owns it and nobody else could write to it, on Windows where
+/// it is on a local drive and neither it nor anything in it belongs to
+/// another account or is a link. What Administrators or SYSTEM own there is
+/// repaired too, where this account may change it. Any other folder that is
+/// not private is refused, one on a Windows network share among them.
 #[derive(Debug)]
 pub(crate) struct ProtectedDirectory(Directory);
 
@@ -685,27 +692,17 @@ impl ProtectedDirectory {
 
     fn child_of(parent: &Directory, name: &str) -> io::Result<Self> {
         parent.assert_bound()?;
-        let child = match parent.create_child(name.as_ref()) {
-            Ok(child) => child,
+        let (child, existing) = match parent.create_child(name.as_ref()) {
+            Ok(child) => (child, false),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                parent.child(name.as_ref(), false)?
+                let child = parent
+                    .child(name.as_ref(), false)
+                    .map_err(|error| context(error, "Open", &parent.path.join(name)))?;
+                (child, true)
             }
             Err(error) => return Err(error),
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = child.file.metadata()?;
-            // SAFETY: geteuid takes no arguments and cannot fail.
-            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Native storage must be owner-only",
-                ));
-            }
-        }
-        #[cfg(windows)]
-        windows_permissions::verify_private_directory(&child.file, &child.path)?;
+        child.require_private(existing)?;
         parent.assert_bound()?;
         child.assert_bound()?;
         Ok(Self(child))
@@ -849,6 +846,84 @@ impl ProtectedDirectory {
         }
         self.0.assert_bound()?;
         Ok(total)
+    }
+}
+
+impl Directory {
+    /// Private storage is owner-only. A folder that was moved or copied by
+    /// hand, to another drive or out of an archive, can come back with wider
+    /// permissions. An `existing` folder that this account owns is made
+    /// owner-only again. Any other mismatch is an error.
+    ///
+    /// Unix repairs only a folder that nobody else could write to. Where
+    /// others could, what is inside may be theirs, and a mode cannot tell.
+    #[cfg(unix)]
+    fn require_private(&self, existing: bool) -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        let mut meta = self.file.metadata()?;
+        let mut repaired = None;
+        if existing && meta.uid() == user && meta.mode() & 0o077 != 0 && meta.mode() & 0o022 == 0
+        {
+            repaired = Some(meta.mode() & 0o7777);
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| context(error, "Make private", &self.path))?;
+            meta = self.file.metadata()?;
+        }
+        let mode = meta.mode() & 0o7777;
+        let problem = if meta.uid() != user {
+            Some("Native storage belongs to another user".to_string())
+        } else if mode & 0o077 == 0 {
+            None
+        } else if existing && repaired.is_none() {
+            Some(format!(
+                "Native storage must be owner-only. Others can write to this folder (mode \
+                 {mode:o}), so it is left as it is. If everything in it is yours, run chmod -R \
+                 go-rwx on it. If the mode stays the same after that, this file system does not \
+                 keep permissions, and the data folder has to live on one that does"
+            ))
+        } else {
+            // A mode that was just set did not read back: some file systems
+            // accept a mode and keep none.
+            Some(
+                "Native storage must be owner-only, and this file system does not keep \
+                 permissions"
+                    .to_string(),
+            )
+        };
+        if let Some(problem) = problem {
+            return Err(context(
+                io::Error::new(io::ErrorKind::PermissionDenied, problem),
+                "Open",
+                &self.path,
+            ));
+        }
+        if let Some(mode) = repaired {
+            eprintln!(
+                "[WARN] Made {} owner-only again (was mode {mode:o}). A folder that is moved \
+                 or copied by hand can lose its permissions.",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn require_private(&self, existing: bool) -> io::Result<()> {
+        match windows_permissions::verify_private_directory(&self.file, &self.path) {
+            Err(error) if existing && windows_permissions::is_not_private(&error) => {
+                windows_permissions::repair_private_directory(&self.file, &self.path, &error)?;
+                eprintln!(
+                    "[WARN] Made {} owner-only again. A folder that is moved or copied by \
+                     hand takes the permissions of the folder it lands in.",
+                    self.path.display()
+                );
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
 
@@ -1416,6 +1491,29 @@ impl Directory {
     }
 }
 
+/// Copy a tree the way a file manager does when it crosses drives: every
+/// entry is created anew. On Windows nothing of the old permissions comes
+/// along. On Unix every folder gets mode 0755, which is what a copy under the
+/// usual umask leaves after a trip through a file system that stores none.
+#[cfg(test)]
+pub(crate) fn copy_by_hand(source: &Path, target: &Path) {
+    std::fs::create_dir(target).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let copy = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_by_hand(&entry.path(), &copy);
+        } else {
+            std::fs::copy(entry.path(), &copy).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1458,6 +1556,81 @@ mod tests {
         }
         fn configured(&self) -> PathBuf {
             crate::paths::read_conf_data_dir(&self.conf).unwrap_or_else(|| self.default.clone())
+        }
+    }
+
+    #[test]
+    fn private_storage_survives_a_data_folder_moved_by_hand() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let first = base.join("first");
+        std::fs::create_dir(&first).unwrap();
+        let profile = "ab".repeat(32);
+        {
+            let addons = ProtectedDirectory::open_child(&first, "addons").unwrap();
+            addons.write("mirror.json", b"mirror").unwrap();
+            let nested = addons.addon_profile(&profile).unwrap();
+            nested.write("receipts.json", b"receipts").unwrap();
+        }
+        let moved = base.join("moved");
+        copy_by_hand(&first, &moved);
+
+        let open = || {
+            let addons = ProtectedDirectory::open_child(&moved, "addons")?;
+            let nested = addons.addon_profile(&profile)?;
+            Ok::<_, io::Error>((addons, nested))
+        };
+        let (addons, nested) = open().unwrap();
+        assert_eq!(
+            addons.read("mirror.json", 64).unwrap().as_deref(),
+            Some(&b"mirror"[..])
+        );
+        assert_eq!(
+            nested.read("receipts.json", 64).unwrap().as_deref(),
+            Some(&b"receipts"[..])
+        );
+        assert_eq!(addons.addon_spool_bytes().unwrap(), 0);
+        nested.write("receipts.json", b"updated").unwrap();
+        #[cfg(unix)]
+        for folder in [moved.join("addons"), moved.join("addons").join(&profile)] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o700, "{}", folder.display());
+        }
+        // The next open finds private folders and changes nothing.
+        drop((addons, nested));
+        let (_, nested) = open().unwrap();
+        assert_eq!(
+            nested.read("receipts.json", 64).unwrap().as_deref(),
+            Some(&b"updated"[..])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_folder_others_could_write_to_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        drop(ProtectedDirectory::open_child(&base, "addons").unwrap());
+        let folder = base.join("addons");
+        let set = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+        let mode = || std::fs::metadata(&folder).unwrap().permissions().mode() & 0o7777;
+
+        // Group or others could have put anything in it. It is left as found.
+        for writable in [0o777, 0o775, 0o702] {
+            set(writable).unwrap();
+            let error = ProtectedDirectory::open_child(&base, "addons").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            assert!(error.to_string().contains("addons"), "{error}");
+            assert!(error.to_string().contains("chmod -R go-rwx"), "{error}");
+            assert_eq!(mode(), writable);
+        }
+        // Readable is repaired: nobody else could have put anything in it.
+        for readable in [0o755, 0o750, 0o705] {
+            set(readable).unwrap();
+            drop(ProtectedDirectory::open_child(&base, "addons").unwrap());
+            assert_eq!(mode(), 0o700);
         }
     }
 
