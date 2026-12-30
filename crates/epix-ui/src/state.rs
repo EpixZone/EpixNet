@@ -10102,6 +10102,61 @@ impl AppState {
             .collect()
     }
 
+    /// Read only a manifest already admitted by signature verification.
+    /// Match every ancestor on disk against that accepted chain under the
+    /// mutation lock. Unlike EDX serving, a local lookup never resolves xIDs
+    /// on the network. Only an absent, unregistered child returns None.
+    pub(crate) async fn local_verified_manifest(
+        &self,
+        address: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<String>, ()> {
+        const ROOT: &str = "content.json";
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        let (storage, canonical) = {
+            let xites = self.xites.read().await;
+            let entry = xites.get(address).ok_or(())?;
+            (entry.storage.clone(), canonical_address(entry.content.as_ref(), address))
+        };
+        let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
+        let chain = {
+            let chains = self.verified_manifest_chains.read().map_err(|_| ())?;
+            let paths = chains.get(&canonical).ok_or(())?;
+            if !paths.get(ROOT).ok_or(())?.is_empty() {
+                return Err(());
+            }
+            paths.get(path).cloned()
+        };
+        let missing = chain.is_none();
+        let chain = chain.unwrap_or_default();
+        if !missing && chain.last().map_or(ROOT, String::as_str) != path {
+            return Err(());
+        }
+        let accepted = self.verified_chain_contents(&canonical, &chain).ok_or(())?;
+        let current = self.xites.read().await;
+        let entry = current.get(address).ok_or(())?;
+        if entry.storage.root() != storage.root() || entry.content.as_ref() != accepted.get(ROOT) {
+            return Err(());
+        }
+        drop(current);
+        for name in std::iter::once(ROOT).chain(chain.iter().map(String::as_str)) {
+            let limit = if name == path { max_bytes } else { epix_edx::fetch::MAX_SIGNED_BYTES as u64 };
+            let bytes = read_regular_xite_file_bounded(&storage, name, limit).map_err(|_| ())?;
+            let parsed = serde_json::from_slice::<Value>(&bytes).map_err(|_| ())?;
+            if accepted.get(name) != Some(&parsed) {
+                return Err(());
+            }
+            if name == path {
+                return String::from_utf8(bytes).map(Some).map_err(|_| ());
+            }
+        }
+        match storage.regular_file_size(path) {
+            Ok(None) if missing => Ok(None),
+            _ => Err(()),
+        }
+    }
+
     /// Read one accepted signed manifest or merge file while retaining its
     /// activation, exact governing-manifest, tree, and merge authority through
     /// the bounded regular-file read.

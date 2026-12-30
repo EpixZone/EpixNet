@@ -8,6 +8,7 @@ pub(crate) mod file_join;
 mod file_range;
 mod file_sharing;
 mod hybrid;
+mod manifest_get;
 mod prerequisite;
 pub(super) mod public_file;
 mod user_sync;
@@ -1148,6 +1149,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(UserSetGlobalSettings),
         Arc::new(WrapperNonce),
         Arc::new(FileGet),
+        Arc::new(manifest_get::ManifestGetVerified),
         Arc::new(file_range::FileReadRange),
         // Identities: link, list and select xIDs, plus the legacy cert*
         // wrappers older xites still call.

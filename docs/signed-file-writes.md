@@ -52,3 +52,28 @@ Older nodes may return `null` or an unknown-command error. Clients must report t
 EpixNet update is required instead of falling back to a draft write followed by
 signing. The runtime clone fix and `fileWriteSign` support are both required for
 the updated EpixTalk admin flow.
+
+## Reading an accepted manifest
+
+Use `manifestGetVerified` to read a local root or child manifest before
+interpreting its settings or editing a required file.
+
+```json
+{"inner_path":"data/admin/content.json","max_bytes":262144}
+```
+
+Supply both fields. The limit is 1 to 8,388,608 bytes. The result is the
+original UTF-8 JSON text. The node compares the stored manifest and its
+ancestors with the previously verified versions. It makes no network
+requests. Direct reads and permitted `merged-<type>/<address>/` and
+`cors-<address>/` paths are supported. Use a concrete Xite address.
+
+A missing, unregistered child returns `null`. A draft, an unavailable
+accepted manifest, an oversized read or a missing grant fails the request.
+Older nodes may return `null` for unknown commands. Require a successful
+root read before treating an absent child as new.
+
+For a required file, read its bytes with a bounded `fileGet` and compare
+its size and truncated SHA-512 digest against the manifest's `files` entry.
+Use those exact bytes for `expected_base64` when editing. A plain `fileGet`
+of the manifest itself can return a local draft.
