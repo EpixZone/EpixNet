@@ -138,6 +138,19 @@ five-minute check can reuse it. Pool limits, eviction and connection
 closure still apply. Other accepted links keep the usual 300-second idle
 deadline. No extra keepalive messages are required.
 
+## Relaying signed roots
+
+A peer can learn a newer root through a push, a scheduled check or a
+retry that completes a previously staged update. Once the signed root
+and required files have been verified and committed, the peer can pass
+the original signed bytes on to other peers. The publisher can be offline.
+
+Root announcements use the existing Update message. A relay targets a
+bounded sample of outbound peers and interested readers on live return
+connections. A peer that already has the revision does not forward it
+again. A missed push can be recovered through an `UpdatesSince` hint or
+a later root check. Hints trigger checks and never authorize content.
+
 ## EVX activation
 
 For program execution, verified inspection of a complete Xite also records

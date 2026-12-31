@@ -19,6 +19,8 @@
 //! - `inst` is 16 random bytes that stay the same across generations and change
 //!   only when the device lost its sessions.
 
+pub mod recipient;
+
 use crate::crypto::kdf;
 use crate::{curve, pq};
 use base64::Engine as _;

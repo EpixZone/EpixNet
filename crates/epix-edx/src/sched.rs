@@ -30,6 +30,7 @@
 //! (`choke.rs`) governs the upload side.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -405,6 +406,52 @@ impl Roster {
     }
 }
 
+/// Intersect a single interval with a compressed bitmap, skipping its prefix.
+fn within(bits: &GroupBits, span: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+    let runs = bits.ranges();
+    let first = runs.partition_point(|r| r.end <= span.start);
+    runs[first..]
+        .iter()
+        .take_while(move |r| r.start < span.end)
+        .map(move |r| span.start.max(r.start)..span.end.min(r.end))
+}
+
+/// The number of holders changes only at advertised interval boundaries.
+/// Walk those boundaries once, keeping runs compressed through scheduling.
+/// A peer advertising a complete multi-terabyte file contributes two events.
+fn ordered_runs<P: std::borrow::Borrow<PeerHandle>>(
+    needed: &GroupBits,
+    peers: &[P],
+    sequential: bool,
+) -> Vec<Range<u64>> {
+    let Some(first) = needed.ranges().first() else { return Vec::new() };
+    let last = needed.ranges().last().expect("nonempty request");
+    let mut events = Vec::new();
+    for peer in peers {
+        for span in within(&peer.borrow().bits, first.start..last.end) {
+            events.push((span.start, 1_i64));
+            events.push((span.end, -1_i64));
+        }
+    }
+    events.sort_unstable();
+    let mut runs = Vec::new();
+    let mut start = first.start;
+    let mut holders = 0;
+    for (boundary, delta) in events {
+        if holders > 0 && start < boundary {
+            for run in within(needed, start..boundary) {
+                runs.push((holders, run));
+            }
+        }
+        start = boundary;
+        holders += delta;
+    }
+    if !sequential {
+        runs.sort_unstable_by_key(|(holders, run)| (*holders, run.start));
+    }
+    runs.into_iter().map(|(_, run)| run).collect()
+}
+
 /// Order missing groups rarest-first: for each needed group, count how
 /// many peers hold it; schedule the least-held groups first. Returns
 /// group indices in scheduling order (only groups at least one peer has).
@@ -412,17 +459,7 @@ pub fn rarest_first_order<P: std::borrow::Borrow<PeerHandle>>(
     needed: &GroupBits,
     peers: &[P],
 ) -> Vec<u64> {
-    let mut counts: Vec<(u64, u64)> = Vec::new(); // (holders, group)
-    for run in needed.ranges() {
-        for g in run.clone() {
-            let holders = peers.iter().filter(|p| p.borrow().bits.contains(g)).count() as u64;
-            if holders > 0 {
-                counts.push((holders, g));
-            }
-        }
-    }
-    counts.sort();
-    counts.into_iter().map(|(_, g)| g).collect()
+    ordered_runs(needed, peers, false).into_iter().flatten().collect()
 }
 
 /// Order missing groups in play order: lowest index first, skipping any no
@@ -443,16 +480,7 @@ pub fn sequential_order<P: std::borrow::Borrow<PeerHandle>>(
     needed: &GroupBits,
     peers: &[P],
 ) -> Vec<u64> {
-    let mut out = Vec::new();
-    for run in needed.ranges() {
-        for g in run.clone() {
-            if peers.iter().any(|p| p.borrow().bits.contains(g)) {
-                out.push(g);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
+    ordered_runs(needed, peers, true).into_iter().flatten().collect()
 }
 
 /// Group a sorted list of group indices into contiguous request-sized
@@ -540,22 +568,27 @@ fn split_by_holder(
 /// `inflight`, so it holds the cursor and is rescheduled, exactly as a
 /// full recompute would.
 fn next_unassigned(
-    full_order: &[u64],
+    full_order: &[Range<u64>],
     cursor: &mut usize,
     remaining: &GroupBits,
     inflight: &GroupBits,
     window: usize,
 ) -> Vec<u64> {
-    while *cursor < full_order.len() && !remaining.contains(full_order[*cursor]) {
-        *cursor += 1;
-    }
     let mut order = Vec::new();
-    for &g in &full_order[*cursor..] {
-        if order.len() >= window {
-            break;
+    for (index, span) in full_order.iter().enumerate().skip(*cursor) {
+        let mut pending = within(remaining, span.clone()).peekable();
+        if index == *cursor && pending.peek().is_none() {
+            *cursor += 1;
+            continue;
         }
-        if remaining.contains(g) && !inflight.contains(g) {
-            order.push(g);
+        // Expand only enough group numbers to fill the free transfer slots.
+        for group in pending.flatten() {
+            if order.len() == window {
+                return order;
+            }
+            if !inflight.contains(group) {
+                order.push(group);
+            }
         }
     }
     order
@@ -578,20 +611,19 @@ fn admit_joiner(
     handle: PeerHandle,
     roster: &Roster,
     window: &mut Window<'_>,
-    full_order: &mut Vec<u64>,
+    full_order: &mut Vec<Range<u64>>,
     remaining: &GroupBits,
     batch_groups: &mut u64,
 ) {
     if handle.conn.is_closed() {
         return; // a link that died while queued would only eat strikes
     }
-    let peers = roster.snapshot();
-    for run in remaining.ranges() {
-        for g in run.clone() {
-            if handle.bits.contains(g) && !peers.iter().any(|p| p.bits.contains(g)) {
-                full_order.push(g);
-            }
-        }
+    let mut uncovered = remaining.clone();
+    for peer in roster.snapshot() {
+        uncovered = peer.bits.added_in(&uncovered);
+    }
+    for span in uncovered.ranges() {
+        full_order.extend(within(&handle.bits, span.clone()));
     }
     *batch_groups = (*batch_groups).max(groups_per_request(handle.class));
     window.grow(handle.class);
@@ -920,7 +952,7 @@ impl<'a> Window<'a> {
     fn refill(
         &mut self,
         swarm: &'a Swarm,
-        full_order: &[u64],
+        full_order: &[Range<u64>],
         cursor: &mut usize,
         remaining: &GroupBits,
         peers: &[Arc<PeerHandle>],
@@ -1145,7 +1177,7 @@ impl Swarm {
         // join does not rebuild it either - a joiner serves the existing
         // order through pick_peer, and only the groups no earlier peer
         // held (excluded as unschedulable) are appended (`admit_joiner`).
-        let mut full_order = initial_order(deadline, needed, &entry_peers);
+        let mut full_order = ordered_runs(needed, &entry_peers, deadline.is_streaming());
         // One CUT size at a time (batches are cut before a peer is
         // picked): the coarsest class present, trimmed to the picked
         // peer's own request size in `Window::schedule`. Re-derived when a
@@ -1717,25 +1749,6 @@ fn frozen_env(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-/// Wait, with nothing in flight, for whichever comes first: the earliest
-/// cooldown expiry (`None`) or join-channel activity (`Some(joiner)`, or
-/// `Some(None)` = closed). At least one arm can always fire - the caller
-/// breaks out before waiting when neither could.
-/// The scheduling order for a fetch's entry set: a player needs
-/// contiguity (see `sequential_order`); a bulk transfer needs swarm
-/// health (see `rarest_first_order`).
-fn initial_order(
-    deadline: Deadline,
-    needed: &GroupBits,
-    peers: &[Arc<PeerHandle>],
-) -> Vec<u64> {
-    if deadline.is_streaming() {
-        sequential_order(needed, peers)
-    } else {
-        rarest_first_order(needed, peers)
-    }
-}
-
 /// What the fetch loop does after an idle wait: give up, or go around.
 enum IdleStep {
     Abort,
@@ -1749,7 +1762,7 @@ struct IdleCtx<'w, 'p> {
     joining: &'w mut bool,
     window: &'w mut Window<'p>,
     roster: &'w Roster,
-    full_order: &'w mut Vec<u64>,
+    full_order: &'w mut Vec<Range<u64>>,
     remaining: &'w GroupBits,
     batch_groups: &'w mut u64,
     sat_waits: &'w mut u32,
@@ -2338,7 +2351,7 @@ mod tests {
 
         let mut needed = GroupBits::new();
         needed.add(0..total_groups);
-        let full_order = rarest_first_order(&needed, &peers);
+        let full_order = ordered_runs(&needed, &peers, false);
         let batch_groups = batch_groups_for(&peers);
         let mut window = Window::new(&peers);
         let mut cursor = 0usize;
@@ -2377,9 +2390,38 @@ mod tests {
         assert!(ranges.len() >= 3, "a run longer than a request must split");
     }
 
+    #[tokio::test]
+    async fn huge_files_only_expand_the_active_scheduler_window() {
+        let size = (2_u64 << 40) + 17;
+        let end = group_count(size);
+        let mut needed = GroupBits::complete(size);
+        let mut prefix = GroupBits::new();
+        prefix.add(0..end - 2);
+        let peers = [
+            PeerHandle {
+                conn: dummy_conn(),
+                class: Class::Tor,
+                bits: needed.clone(),
+                label: "all".into(),
+            },
+            PeerHandle { conn: dummy_conn(), class: Class::Tor, bits: prefix, label: "head".into() },
+        ];
+        let plan = ordered_runs(&needed, &peers, false);
+        assert_eq!(plan, [end - 2..end, 0..end - 2]);
+        let mut cursor = 0;
+        let idle = GroupBits::new();
+        let first = next_unassigned(&plan, &mut cursor, &needed, &idle, 4);
+        assert_eq!(first, [end - 2, end - 1, 0, 1]);
+        needed.remove(end - 2..end);
+        needed.remove(0..end - 4);
+        let last = next_unassigned(&plan, &mut cursor, &needed, &idle, 4);
+        assert_eq!(last, [end - 4, end - 3]);
+        assert_eq!(cursor, 1);
+    }
+
     #[test]
     fn next_unassigned_skips_inflight_but_reschedules_failed() {
-        let full_order: Vec<u64> = (0..6).collect();
+        let full_order = [0..6];
         let mut remaining = GroupBits::new();
         remaining.add(1..6); // group 0 already fetched
         let mut inflight = GroupBits::new();
@@ -3335,8 +3377,8 @@ mod tests {
         let entry_peers = roster.snapshot();
         let mut needed = GroupBits::new();
         needed.add(0..4);
-        let mut full_order = rarest_first_order(&needed, &entry_peers);
-        assert_eq!(full_order.len(), 2, "zero-holder groups are excluded at entry");
+        let mut full_order = ordered_runs(&needed, &entry_peers, false);
+        assert_eq!(full_order, [0..2], "zero-holder groups are excluded at entry");
         let mut batch_groups = batch_groups_for(&entry_peers);
         assert_eq!(batch_groups, GROUPS_PER_REQUEST_OVERLAY);
         let mut window = Window::new(&entry_peers);
@@ -3356,7 +3398,7 @@ mod tests {
             &needed,
             &mut batch_groups,
         );
-        assert_eq!(&full_order[2..], &[2, 3], "the joiner's sole-holder groups are appended");
+        assert_eq!(&full_order[1..], &[2..4], "the joiner's sole-holder groups are appended");
         assert_eq!(
             batch_groups, GROUPS_PER_REQUEST,
             "the cut is re-derived at the coarsest class present"
@@ -3376,7 +3418,7 @@ mod tests {
             &needed,
             &mut batch_groups,
         );
-        assert_eq!(full_order.len(), 4, "groups already ordered are never appended again");
+        assert_eq!(full_order, [0..2, 2..4], "groups already ordered are never appended again");
         assert_eq!(window.load.len(), 3);
         assert_eq!(
             batch_groups, GROUPS_PER_REQUEST,

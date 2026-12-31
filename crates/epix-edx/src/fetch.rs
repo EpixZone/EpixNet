@@ -677,8 +677,12 @@ async fn store_many_items(
         }
         // insert_bytes re-verifies BLAKE3(bytes) == id; a lying
         // peer's blob fails here and is not counted.
+        // A timeout can drop this future while a blocking insert is still
+        // queued. Keep cleanup pending until the insert itself has finished.
+        let hold = store.hold_eviction_owned(id);
         let store = store.clone();
         let ok = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
             // A whole-blob insert must stay in the namespace the object was
             // reserved under: a shard pull that lands as one blob would
             // otherwise re-file its ciphertext as Plain, and the volunteer
@@ -777,6 +781,9 @@ pub async fn fetch_bitfield(conn: &Conn, obj: ObjId) -> std::io::Result<(u64, Gr
         Resp::Bitfield { size, runs } => {
             let bits = GroupBits::from_wire(&runs)
                 .ok_or_else(|| proto_err("malformed bitfield runs"))?;
+            if bits.ranges().last().is_some_and(|run| run.end > epix_blob::bitfield::group_count(size)) {
+                return Err(proto_err("bitfield exceeds object size"));
+            }
             Ok((size, bits))
         }
         Resp::Err { code, msg } => Err(remote_err(code, &msg)),
@@ -1094,6 +1101,46 @@ mod tests {
         let err = fetch_ranges(&client, &store, obj, size, &want, 0, 1).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
         drop(server);
+    }
+
+    #[test]
+    fn cancelled_get_many_holds_queued_insert_until_it_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let data = test_data(1024);
+        let id = ObjId::of(&data);
+        runtime.block_on(async {
+            // Occupy the only worker so the insert cannot start before cancellation.
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || wait.recv());
+            let want = [id].into_iter().collect();
+            let mut got = Default::default();
+            let mut received = 0;
+            let mut insert = Box::pin(store_many_items(
+                &store, &want, vec![(id, data)], 1, &mut received, 1024, &mut got, None,
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut insert => panic!("insert completed while the worker was busy"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(insert);
+            assert!(!store.contains(id).unwrap());
+            assert_eq!(
+                store.delete_unowned(id).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // Drain the single worker past the detached insert.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+        });
+        assert!(store.delete_unowned(id).unwrap());
+        assert!(!store.contains(id).unwrap());
     }
 
     /// A GetMany answer may only carry blobs we asked for. An unrequested

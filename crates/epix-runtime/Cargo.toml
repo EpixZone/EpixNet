@@ -74,6 +74,7 @@ mesh = ["dep:epix-reticulum"]
 bittorrent = ["dep:epix-bt", "epix-discovery/bittorrent", "epix-xite/bittorrent"]
 
 [dev-dependencies]
+epix-ui = { path = "../epix-ui", features = ["test-support"] }
 base64 = "0.23"
 serde_json = "1"
 tempfile = "3"

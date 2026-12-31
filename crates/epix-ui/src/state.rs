@@ -14,6 +14,8 @@ pub use connection_progress::UpdateRequest;
 mod live_catchup;
 pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
+pub(crate) mod community;
+mod community_sync;
 mod evx_ping;
 mod evx_connect;
 mod xite_export;
@@ -33,11 +35,25 @@ mod xite_removal_transaction;
 mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
+mod optional_pages;
+mod retirement;
+mod seeding;
+pub use optional_pages::is_optional_page;
+mod download_removal;
+mod file_join;
+pub(crate) mod file_upload;
+mod sparse_mirror;
+mod file_sharing;
+pub(crate) use file_sharing::FileSharing;
 mod sidebar_details;
 mod sidebar_peers;
 mod merger_index;
+pub(crate) mod merger_setting;
+pub(crate) mod xid_box;
+pub(crate) mod xid_secret;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;
+pub(crate) mod shared_asset;
 pub(crate) mod local_profile;
 pub(crate) mod mobile_notifications;
 pub mod native_radio;
@@ -180,6 +196,9 @@ pub struct ResolvedHost {
 /// heart: served under `dashboard.epix` from the saved copy while the chain is
 /// unreachable, and the only xite granted ADMIN without a prompt.
 pub const DASHBOARD_XITE_ADDRESS: &str = "epix1dashanwfts3qcflekhmkvcz66ss4kxz2tr2k6g";
+
+/// Default public profile image service. This pin never grants Cors or write access.
+pub(crate) const PUBLIC_IMAGE_STORE: &str = "epix1da5w4e578naeam55ww0uz4mfm0qplh9khr0vdff4et43ag0rykaqaza802";
 
 /// The Epix chain's xID xite: where identities are linked on chain, and (as
 /// the channel hub) where identities publish their key bundles. EpixNet's
@@ -480,6 +499,18 @@ pub trait EdxFetcher: Send + Sync {
         len: u64,
     ) -> Result<Option<Vec<u8>>, String>;
 
+    /// Fetch only the groups covering this pinned object range. Never fall
+    /// back to HTTP streaming, which can start a full background download.
+    async fn fetch_exact_range(
+        &self,
+        _address: &str,
+        _inner_path: &str,
+        _object: EdxObjectRef,
+        _range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        Err("Exact range transfer unavailable".into())
+    }
+
     /// Push a signed update to a single `peer` over EDX (the `Req::Update`
     /// message: the content.json `signed` body, `modified` version, per-file
     /// update `payload` (regular-file diffs plus inline merge-record deltas),
@@ -593,6 +624,11 @@ pub trait EdxFetcher: Send + Sync {
         peer: PeerAddr,
         after: u64,
     ) -> Result<(Vec<(String, i64)>, u64), String>;
+
+    /// A verified local range returned without calling the network fetcher.
+    fn note_cached_range(
+        &self, _address: &str, _path: &str, _object: EdxObjectRef, _range: std::ops::Range<u64>,
+    ) {}
 
     /// Live transfer telemetry for one file: which peers are serving it,
     /// at what rate, what is in flight and what failed. `Value::Null` when
@@ -1013,6 +1049,7 @@ struct StagedPromotion {
 
 #[derive(Clone)]
 struct ObjectDeclarationCandidate {
+    optional: bool,
     id: epix_blob::ObjId,
     kind: ObjectDeclarationKind,
     accounting_key: String,
@@ -1190,7 +1227,7 @@ struct AcceptedDbSnapshot {
 }
 
 enum AcceptedDbInput {
-    Immutable(Value),
+    Immutable { entry: Value, optional: bool },
     Merged(VerifiedFileDeclaration),
 }
 
@@ -1253,9 +1290,12 @@ const MAX_REHOME_OBJECTS: usize = 128;
 const MAX_REHOME_CANDIDATES_PER_OBJECT: usize = 8;
 const MAX_REHOME_CANDIDATES_TOTAL: usize = 512;
 const MAX_VERIFIED_MANIFESTS_PER_XITE: usize = 100_000;
-const MAX_VERIFIED_WALK_ENTRIES_PER_XITE: usize = 100_000;
+const MAX_VERIFIED_WALK_ENTRIES_PER_XITE: usize = XiteStorage::MAX_WALK_ENTRIES;
 const MAX_VERIFIED_DECLARATIONS_PER_MANIFEST: usize = 100_000;
-const MAX_VERIFIED_DECLARATIONS_PER_XITE: usize = 100_000;
+// A declaration is a physical chunk. Allow multiple chunks per logical
+// object and room for old and new generations during key rotation. Each
+// signed unit still has its original declaration and transfer limits.
+const MAX_VERIFIED_DECLARATIONS_PER_XITE: usize = 512_000;
 const MAX_DB_SCHEMA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DB_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_XITE_REMOVAL_INTENTS: usize = 100_000;
@@ -4090,7 +4130,8 @@ impl OptionalProgress {
             } else {
                 0.0
             },
-            "files": self.files.iter().map(|f| json!({
+            // Keep exact counters without serializing 100k rows for every update.
+            "files": self.files.iter().take(256).map(|f| json!({
                 "path": f.path,
                 "size": f.size,
                 "state": f.state.as_str(),
@@ -4397,6 +4438,10 @@ pub enum BrowserHost {
 
 pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
+    file_sharing: std::sync::RwLock<Option<file_sharing::Policy>>,
+    retirements: retirement::Retirements,
+    /// Cached replicas waiting for their startup check or a verified replacement.
+    seeding: std::sync::RwLock<seeding::Seeding>,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
     addon_profiles: std::sync::Mutex<crate::addons::Profiles>,
     /// Weak self-reference used only to detach cancellation-safe completion
@@ -4542,6 +4587,8 @@ pub struct AppState {
     /// pool machinery has no knowledge of its consumers.
     pub(crate) pool_events: tokio::sync::broadcast::Sender<crate::pool::PoolDelta>,
     pub(crate) private_channel_changes: tokio::sync::watch::Sender<()>,
+    community_syncs: community_sync::Syncs,
+    community_indexes: community::Indexes,
     /// Per-shard sweep backoff, keyed by "address\0inner_path": how many
     /// consecutive sweeps found nothing new there, and the earliest time to ask
     /// again. Most shard paths are permanently empty (a pool fans out over 16
@@ -5146,6 +5193,14 @@ struct ChildSigningDraft<'a> {
     replacements: &'a std::collections::BTreeMap<String, Vec<u8>>,
 }
 
+/// One direct child of a linked identity's signed directory. An absent
+/// expected value means the filename must still be vacant at commit time.
+pub struct IdentityFileWrite {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub expected: Option<Vec<u8>>,
+}
+
 struct SignedFileWrite {
     inner_path: String,
     bytes: Vec<u8>,
@@ -5172,16 +5227,6 @@ impl SignedFileWrite {
             || ["files_optional", "files_merged", "files_shard"].into_iter().any(declared)
         {
             return Err("signed writes require an existing required hashed file".into());
-        }
-        // A signed folder can arrive before its device files. Rebuilding it
-        // from incomplete or stale disk contents would drop a sibling or
-        // mistake its primary slot for a vacant one.
-        if self.identity_publication {
-            for file in AppState::signed_child_required_files(manifest_path, content)? {
-                if !storage.verify(&file.inner_path, &file.sha512) {
-                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
-                }
-            }
         }
         let current = match storage.read(&self.inner_path) {
             Ok(bytes) => Some(bytes),
@@ -6371,6 +6416,9 @@ impl AppState {
             .map(|directory| crate::deletion_reserve::DeletionReserve::new(directory.to_path_buf()));
         let state = Arc::new(Self {
             avatar_cache: avatar_cache::AvatarCache::default(),
+            file_sharing: std::sync::RwLock::new(file_sharing::load(persist.data_root.as_deref())),
+            retirements: retirement::Retirements::default(),
+            seeding: Default::default(),
             local_profile_lock: Arc::new(tokio::sync::Mutex::new(())),
             addon_profiles: std::sync::Mutex::new(crate::addons::Profiles::default()),
             self_weak: std::sync::OnceLock::new(),
@@ -6432,6 +6480,8 @@ impl AppState {
             pool_sweep_backoff: std::sync::Mutex::new(HashMap::new()),
             pool_events: tokio::sync::broadcast::channel(1024).0,
             private_channel_changes: tokio::sync::watch::channel(()).0,
+            community_syncs: Default::default(),
+            community_indexes: Default::default(),
             pool_admission: RwLock::new(None),
             capabilities: std::sync::RwLock::new(HashMap::new()),
             evx_grant_summary_source: std::sync::RwLock::new(None),
@@ -6607,6 +6657,7 @@ impl AppState {
         let dir = data_root.join("private");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(data_root.join("data"));
+        file_upload::prune_startup(&dir);
         let user_path = dir.join("users.json");
         let user = User::load_or_create(&user_path).unwrap_or_else(|_| User::generate());
         // The xite registry is `xites.json`. A node written by an older build
@@ -7972,11 +8023,9 @@ impl AppState {
                 settings.ajax_key = prev.ajax_key;
             }
             None => {
-                // Default OFF. This is not "seed what you have" - a node
-                // already serves every chunk it holds, with no toggle. This
-                // one PREFETCHES the entire optional set, so defaulting it on
-                // meant opening a multi-GB xite silently pulled all of it over
-                // Tor. Fetch on demand; seed what that leaves behind.
+                // Default OFF. Bulk prefetch would download an entire optional
+                // collection just by opening a Xite. Fetch on demand and share
+                // held chunks unless the user opted out for those objects.
                 //
                 // A xite can opt its visitors out of prefetch-by-default with
                 // `"autodownloadoptional_default": false` in its content.json
@@ -8181,6 +8230,7 @@ impl AppState {
                 merge_sweep_barren: Default::default(),
             },
         );
+            self.register_seeding(&canonical, &xites);
         }
         match verified_index {
             Some(index) => self.install_verified_xite_index(&canonical, index),
@@ -9803,7 +9853,7 @@ impl AppState {
         self.add_peers(xite, got).await;
 
         let mut reply = self.pex_peers(xite, need, &exclude).await;
-        if self.selective_user_sync(xite).await {
+        if !self.advertise_user_store(xite).await {
             return reply;
         }
 
@@ -10069,6 +10119,61 @@ impl AppState {
             .collect()
     }
 
+    /// Read only a manifest already admitted by signature verification.
+    /// Match every ancestor on disk against that accepted chain under the
+    /// mutation lock. Unlike EDX serving, a local lookup never resolves xIDs
+    /// on the network. Only an absent, unregistered child returns None.
+    pub(crate) async fn local_verified_manifest(
+        &self,
+        address: &str,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<String>, ()> {
+        const ROOT: &str = "content.json";
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        let (storage, canonical) = {
+            let xites = self.xites.read().await;
+            let entry = xites.get(address).ok_or(())?;
+            (entry.storage.clone(), canonical_address(entry.content.as_ref(), address))
+        };
+        let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
+        let chain = {
+            let chains = self.verified_manifest_chains.read().map_err(|_| ())?;
+            let paths = chains.get(&canonical).ok_or(())?;
+            if !paths.get(ROOT).ok_or(())?.is_empty() {
+                return Err(());
+            }
+            paths.get(path).cloned()
+        };
+        let missing = chain.is_none();
+        let chain = chain.unwrap_or_default();
+        if !missing && chain.last().map_or(ROOT, String::as_str) != path {
+            return Err(());
+        }
+        let accepted = self.verified_chain_contents(&canonical, &chain).ok_or(())?;
+        let current = self.xites.read().await;
+        let entry = current.get(address).ok_or(())?;
+        if entry.storage.root() != storage.root() || entry.content.as_ref() != accepted.get(ROOT) {
+            return Err(());
+        }
+        drop(current);
+        for name in std::iter::once(ROOT).chain(chain.iter().map(String::as_str)) {
+            let limit = if name == path { max_bytes } else { epix_edx::fetch::MAX_SIGNED_BYTES as u64 };
+            let bytes = read_regular_xite_file_bounded(&storage, name, limit).map_err(|_| ())?;
+            let parsed = serde_json::from_slice::<Value>(&bytes).map_err(|_| ())?;
+            if accepted.get(name) != Some(&parsed) {
+                return Err(());
+            }
+            if name == path {
+                return String::from_utf8(bytes).map(Some).map_err(|_| ());
+            }
+        }
+        match storage.regular_file_size(path) {
+            Ok(None) if missing => Ok(None),
+            _ => Err(()),
+        }
+    }
+
     /// Read one accepted signed manifest or merge file while retaining its
     /// activation, exact governing-manifest, tree, and merge authority through
     /// the bounded regular-file read.
@@ -10078,7 +10183,7 @@ impl AppState {
         inner_path: &str,
         max_bytes: u64,
     ) -> Option<Vec<u8>> {
-        if !self.accepts_user_manifest(address, inner_path).await {
+        if !self.serves_user_manifest(address, inner_path).await {
             return None;
         }
         let is_manifest = inner_path == "content.json"
@@ -10657,7 +10762,7 @@ impl AppState {
             }
         };
         let mut advert = self.self_advert().await;
-        if !can_advertise || self.selective_user_sync(&key).await {
+        if !can_advertise || !self.advertise_user_store(&key).await {
             // Empty clones still discover peers, but cannot serve even the
             // signed root. Advertising them would crowd actual holders out of
             // the tracker reply. A verified partial copy remains useful: it
@@ -11561,6 +11666,15 @@ impl AppState {
             ] {
                 map.remove(key);
             }
+            // A new directory starts moderated even if its source paused voting.
+            // Keep thresholds and existing blocks. An upgrade keeps the owner's choice.
+            if let Some(policy) = map.get_mut("settings")
+                .and_then(|settings| settings.get_mut("communityIndex"))
+                .and_then(Value::as_object_mut)
+                .filter(|policy| policy.get("version").and_then(Value::as_u64) == Some(1))
+            {
+                policy.remove("moderation");
+            }
             // A `template-*` clone root is a blank starter, so it gets a generic
             // title rather than "My <source title>" (EpixNet's `Site.clone`).
             let new_title = if root.starts_with("template-") {
@@ -12187,7 +12301,7 @@ impl AppState {
 
     /// A stored file's (size, mtime-in-nanos), or `None` if it is absent.
     fn file_size_mtime(storage: &XiteStorage, rel: &str) -> Option<(u64, i64)> {
-        let meta = storage.path(rel).ok().and_then(|p| std::fs::metadata(p).ok())?;
+        let meta = storage.complete_metadata(rel)?;
         let mtime = meta
             .modified()
             .ok()
@@ -13150,6 +13264,7 @@ impl AppState {
             )
             .await
         } else {
+            self.remember_deferred_revision(update.canonical, update.transaction.lease.modified).await;
             self.defer_root_update(
                 update.keys,
                 update.canonical,
@@ -13159,6 +13274,18 @@ impl AppState {
             ).await;
             false
         }
+    }
+
+    /// Pulls and deferred downloads have no live sender to forward their
+    /// update. Announce the committed bytes just as for a received push.
+    async fn finalize_synced_root(self: &Arc<Self>, update: RootFinalize<'_>) -> bool {
+        let key = update.keys.first().map(String::as_str).unwrap_or(update.canonical);
+        let lease = &update.transaction.lease;
+        if !self.finalize_root_update(update).await {
+            return false;
+        }
+        self.announce_manifest(key, lease, &UpdatePayload::default(), &self.live_announcements).await;
+        true
     }
 
     /// The commit half of [`Self::finalize_root_update`]: atomic-rename the
@@ -13388,7 +13515,10 @@ impl AppState {
                         (key, (generation, canonical, built))
                     })
                     .collect::<HashMap<_, _>>();
-                Ok((commit_xite, prepared, archive_targets, archive_prune_dirs, databases))
+                let withdrawals = retirement::root_changes(
+                    &previous_archive_contents, &protected_archive_contents,
+                );
+                Ok((commit_xite, prepared, archive_targets, archive_prune_dirs, databases, withdrawals))
             })();
             (tree, result)
         })
@@ -13401,7 +13531,7 @@ impl AppState {
                 return false;
             }
         };
-        let (mut commit_xite, prepared, archive_targets, archive_prune_dirs, mut databases) =
+        let (mut commit_xite, prepared, archive_targets, archive_prune_dirs, mut databases, withdrawals) =
             match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -13449,6 +13579,7 @@ impl AppState {
                 {
                     return Err("root candidate membership changed during preflight".into());
                 }
+                self.queue_retirements(canonical, storage, withdrawals)?;
                 if transaction.lease.stages_files() {
                     let governing_path = storage
                         .path("content.json")
@@ -13510,11 +13641,13 @@ impl AppState {
         let mut author_optout = false;
         let mut is_merger = false;
         let mut was_merged_source = false;
-        if commit_result.is_ok() {
+        if let Ok((_, _, _, previous)) = &commit_result {
+            self.withhold_replaced_files(canonical, previous, &verified_index.declarations);
             self.install_verified_xite_index(canonical, verified_index);
             let db_verified_epoch = self.verified_index_epoch(canonical);
             let db_source_epoch = self.db_source_epoch(canonical);
             self.clear_pending_root_through(canonical, modified, digest);
+            let mut still_pending = false;
             for (key, xite) in xites.iter_mut() {
                 if xite.storage.root() != storage.root()
                     || (!keys.contains(key)
@@ -13529,6 +13662,12 @@ impl AppState {
                     .and_then(Value::as_str)
                     .is_some();
                 xite.settings.cache.bad_files.clear();
+                let pending = &mut xite.settings.cache.pending_seed_revision;
+                if pending.is_some_and(|rev| rev > modified) {
+                    still_pending = true;
+                } else {
+                    *pending = None;
+                }
                 xite.settings.apply_content_stats(&content_stats(&content));
                 if xite.content.is_none()
                     && !xite.settings.own
@@ -13556,6 +13695,10 @@ impl AppState {
                 xite.db_generation = self.next_db_generation();
                 xite.db_filter_epoch = db_filter_epoch;
             }
+            // The replacement index and pending retirements now govern every
+            // alias. Never release on staging, a disk rename, or a failed commit.
+            let owner = xites.values().any(|x| x.storage.root() == storage.root() && x.settings.own);
+            self.committed_seed_root(canonical, owner, still_pending);
         }
         drop(xites);
         drop(tree);
@@ -13851,6 +13994,7 @@ impl AppState {
                 let exact = (entry.id, entry.path.clone());
                 if !entry.path.starts_with(&storage_root)
                     || current_exact_paths.contains(&exact)
+                    || (!shared_ids.contains(&entry.id) && worker_state.retirements.contains(&entry.id))
                 {
                     continue;
                 }
@@ -14068,7 +14212,7 @@ impl AppState {
             .iter()
             .map(|f| f.inner_path.clone())
             .collect();
-        self.finalize_root_update(RootFinalize {
+        self.finalize_synced_root(RootFinalize {
             keys,
             canonical,
             storage: &view.storage,
@@ -14562,6 +14706,12 @@ impl AppState {
                 &parent_chain,
                 &xid_map,
             )?;
+            // Local authoring signs the page before signing its new root pin.
+            // Incoming updates must match the currently locked root.
+            if before_promotion.is_none() {
+                let root = verified_contents.get("content.json").ok_or("missing verified root")?;
+                epix_xite::optional_page::verify_pin(root, inner_path, bytes)?;
+            }
             let verified_context = VerifiedAuthorityContext {
                 canonical: &lease.canonical,
                 contents: &verified_contents,
@@ -14606,6 +14756,10 @@ impl AppState {
             if let Some(check) = before_promotion {
                 check()?;
             }
+            let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
+                retirement::changes(inner_path, old, Some(&lease.content))
+            }).unwrap_or_default();
+            self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
             let mut promotion = Self::begin_staged_promotion(
                 &xite.storage,
                 transaction,
@@ -14811,7 +14965,7 @@ impl AppState {
     /// Waiting for another hop's receipt here can chain every downstream
     /// timeout back to the author. Leave a hint even when all relay slots
     /// are busy, without queuing unbounded payloads on mobile.
-    async fn announce_child(
+    async fn announce_manifest(
         self: &Arc<Self>,
         key: &str,
         lease: &ManifestLease,
@@ -14837,7 +14991,11 @@ impl AppState {
             {
                 return;
             }
-            if let Some(root) = &xite.content {
+            if lease.governing == "content.json" {
+                if xite.content.as_ref() != Some(&lease.content) {
+                    return;
+                }
+            } else if let Some(root) = &xite.content {
                 if directory_delegates::verify_publication(root, &lease.governing, &lease.signed).is_err() {
                     return;
                 }
@@ -14869,7 +15027,7 @@ impl AppState {
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        self.announce_child(&pending.keys[0], lease, &relay, &self.child_announcements).await;
+        self.announce_manifest(&pending.keys[0], lease, &relay, &self.child_announcements).await;
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
         for key in &pending.keys {
@@ -15174,9 +15332,12 @@ impl AppState {
         let (_, peer_limit) = self.xite_peer_limit(address).await;
         let peers = self.root_update_candidate_peers(address, peer_limit.max(10)).await;
         if peers.is_empty() {
+            self.finish_cached_seed_check(address, generation).await;
             return Err("no known peers to ask".into());
         }
         let view = self.xite_view(address).await?;
+        let canonical = canonical_address(view.content.as_ref(), address);
+        let verification_key = if address.ends_with(".epix") { &canonical } else { address };
         // Never resync a local working copy: a stored content.json that does
         // not verify for the address it is served under (authored here,
         // edited, or signed for a different address and not re-signed yet) is
@@ -15188,7 +15349,7 @@ impl AppState {
         // what heals it.
         let local = if view.storage.exists("content.json") {
             let mut probe = Xite::new(
-                Address::parse(address.to_string()).map_err(|e| e.to_string())?,
+                Address::parse(verification_key.to_string()).map_err(|e| e.to_string())?,
                 view.storage.clone(),
             );
             // Verify the very bytes used in the conditional request. A
@@ -15199,7 +15360,7 @@ impl AppState {
             }
             probe.content.as_ref()
                 .filter(|root| Some(*root) == view.content.as_ref()
-                    && root.get("address").and_then(Value::as_str) == Some(address))
+                    && root.get("address").and_then(Value::as_str) == Some(verification_key))
                 .and_then(LivePeerCounts::fingerprint)
                 .map(|fingerprint| Arc::new(VerifiedRoot { bytes, fingerprint }))
         } else {
@@ -15217,13 +15378,13 @@ impl AppState {
             .and_then(|c| c.get("modified"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        // Peers key files by the signed content address, so fetch/verify under
-        // that even when serving under a `.epix` alias.
-        let canonical = canonical_address(view.content.as_ref(), address);
 
         // A single unreachable candidate should not block a healthy one.
         // Keep the per-peer deadlines and limit simultaneous dials per site.
         self.set_check_progress(address, 0, peers.len()).await;
+        let startup = self.awaiting_seed_check(&canonical);
+        let mut newest = None;
+        let mut newest_modified = local_modified;
         let mut remaining = update_sync::ProbeQueue::new(&peers, peer_limit);
         // Progress updates also take the Xite lock. A probe queued ahead of
         // us on that lock must keep running while we report progress.
@@ -15252,19 +15413,51 @@ impl AppState {
             self.set_check_progress(address, probed, peers.len()).await;
             let Some(reply) = result else { continue };
             answered = true;
-            // A matching peer can be behind another source. Continue
-            // checking the full candidate set until a newer root arrives.
-            let RootProbe::Newer(bytes, source) = reply else { continue };
-            probes.shutdown().await;
+            match reply {
+                RootProbe::NoUpdate => {}
+                RootProbe::Newer(bytes, source, modified) if modified > newest_modified => {
+                    // An invalid high timestamp must never cancel a slower
+                    // peer's signed update. Repeat verification against the
+                    // current root under the transaction guard before use.
+                    let mut candidate = Xite::new(
+                        Address::parse(canonical.clone()).map_err(|e| e.to_string())?,
+                        view.storage.clone(),
+                    );
+                    if candidate.stage_content(&bytes).is_err() {
+                        continue;
+                    }
+                    newest = Some((bytes, source));
+                    newest_modified = modified;
+                    if !startup {
+                        probes.shutdown().await;
+                        break;
+                    }
+                }
+                RootProbe::Newer(..) => {}
+            }
+        }
+        if let Some((bytes, source)) = newest {
             // The only peer with the new files may have been an exploratory
             // contact outside the first download batch. Keep it in that batch.
             let mut peers = peers;
             if let Some(index) = peers.iter().position(|p| *p == source) {
                 peers[..=index].rotate_right(1);
             }
-            return self
+            let more_sources = probed < peers.len();
+            let changed = self
                 .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
-                .await;
+                .await?;
+            // A live update should not wait for stalled peers. An earlier
+            // reply can still be one version behind another source.
+            if changed && more_sources {
+                self.queue_registered_update(address, generation);
+            }
+            return Ok(changed);
+        }
+        // No newer signed candidate. Serving the verified local version
+        // does not turn an unsuccessful network check into a successful one.
+        if startup && local.is_some() {
+            self.finish_cached_seed_check(address, generation).await;
         }
         if !answered {
             return Err("no peer could serve content.json (none reachable)".into());
@@ -15319,8 +15512,9 @@ impl AppState {
             return None;
         };
         score(epix_worker::PeerOutcome::ConnectOk).await;
-        if new.get("modified").and_then(Value::as_f64).unwrap_or(0.0) > local_modified {
-            Some(RootProbe::Newer(bytes, peer.clone()))
+        let modified = new.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
+        if modified > local_modified {
+            Some(RootProbe::Newer(bytes, peer.clone(), modified))
         } else {
             Some(RootProbe::NoUpdate)
         }
@@ -15394,8 +15588,13 @@ impl AppState {
         );
         let limit = self.size_limit_bytes(address).await;
         xite.stage_content_limited(&bytes, limit).map_err(|e| e.to_string())?;
-        self.check_root_download_size(address, xite.content.as_ref(), bytes.len())
-            .await?;
+        // A local download quota can delay the replacement, but must
+        // never extend permission to serve the superseded version.
+        self.suspend_optional_seeding(canonical);
+        if let Err(error) = self.check_root_download_size(address, xite.content.as_ref(), bytes.len()).await {
+            self.remember_deferred_revision(canonical, candidate_modified).await;
+            return Err(error);
+        }
         let transaction = Self::bind_manifest_transaction(
             storage,
             canonical,
@@ -15444,7 +15643,7 @@ impl AppState {
         let Some(content) = xite.content else { return Ok(false);
         };
         let committed = self
-            .finalize_root_update(RootFinalize {
+            .finalize_synced_root(RootFinalize {
                 keys: &keys,
                 canonical,
                 storage,
@@ -18140,7 +18339,7 @@ impl AppState {
     /// root-only lookup misses). Returns `(entry, dir, optional)` where `dir`
     /// is the declaring content.json's directory (`""` for the root) - paths
     /// inside the entry (e.g. a bigfile's `piecemap`) are relative to it.
-    async fn declared_entry(&self, address: &str, inner_path: &str,
+    pub(crate) async fn declared_entry(&self, address: &str, inner_path: &str,
     ) -> Option<(Value, String, bool)> {
         let canonical = {
             let xites = self.xites.read().await;
@@ -18438,12 +18637,8 @@ impl AppState {
                 // Presence by stat, never by hash: one Files-tab render over
                 // a media xite must not re-read gigabytes. A corrupt file at
                 // the right size is the verify command's job to flag.
-                let is_downloaded = optional_file_present(
-                    &xite.storage,
-                    &stats,
-                    &f.inner_path,
-                    f.size,
-                    f.bigfile);
+                let stat = stats.get(&f.inner_path);
+                let is_downloaded = f.present(&xite.storage, stat);
                 if optional_row_excluded(
                     &f,
                     is_downloaded,
@@ -18453,32 +18648,17 @@ impl AppState {
                 ) {
                     return None;
                 }
-                let stat = stats.get(&f.inner_path);
-                // Seeders: peers whose hashfield advertises the file, plus us.
-                let peer = peer_fields.iter().filter(|hf| hf.has_hash(&f.sha512)).count()
-                    + is_downloaded as usize;
-                let mut row = json!({
-                    "inner_path": f.inner_path,
-                    "size": f.size,
-                    "sha512": f.sha512,
-                    "is_downloaded": is_downloaded,
-                    "is_pinned": pinned.contains(&f.inner_path),
-                    "uploaded": stat.map(|s| s.uploaded).unwrap_or(0),
-                    "peer": peer,
-                    "time_downloaded": optional_time_downloaded(
-                        &xite.storage,
-                        stat.map(|s| s.time_downloaded),
-                        is_downloaded,
-                        &f.inner_path,
-                    ),
-                });
+                let peers = peer_fields.iter().filter(|hf| hf.has_hash(&f.sha512)).count();
+                let mut row = f.row(
+                    &xite.storage, stat, is_downloaded, pinned.contains(&f.inner_path), peers,
+                );
                 // A partial bigfile reports the piece size it wants live
                 // progress for, filled in after the sort+trim below so a
                 // Files-tab render never walks transfer rows for files it
                 // won't show.
-                if let Some(piece_size) =
-                    add_bigfile_row_fields(&mut row, &f, is_downloaded, &downloading)
-                {
+                if let Some(piece_size) = add_bigfile_row_fields(
+                    &mut row, &f, is_downloaded, downloading.contains(&f.inner_path),
+                ) {
                     bigfile_piece_sizes.insert(f.inner_path.clone(), piece_size);
                 }
                 Some(row)
@@ -18514,57 +18694,52 @@ impl AppState {
         }
     }
 
-    /// Info for one optional file, or null. `optionalFileInfo`. For a big file
-    /// (>1MB with a `piecemap`) it also carries the piece layout (Bigfile).
-    pub async fn optional_file_info(&self, address: &str, inner_path: &str,
+    /// Resolve one verified root or child declaration. Media players call
+    /// this once per chunk, so never list or stat the rest of the Xite here.
+    pub async fn optional_file_info(
+        &self,
+        address: &str,
+        inner_path: &str,
     ) -> Result<Value, String> {
-        let mut info = self
-            .optional_file_list(address, "all", "", 0)
-            .await?
-            .into_iter()
-            .find(|f| f["inner_path"] == inner_path)
-            .unwrap_or(Value::Null);
-        if info.is_null() {
-            info = self.child_optional_info(address, inner_path).await?;
+        let Some((entry, dir, true)) = self.declared_entry(address, inner_path).await else {
+            if !self.has_any_alias(address).await {
+                return Err("unknown xite".into());
+            }
+            return Ok(Value::Null);
+        };
+        let f = DeclaredOptional::from_entry(inner_path.to_string(), &entry);
+        let (storage, stat, pinned, downloading) = {
+            let xites = self.xites.read().await;
+            let x = self.resolve_xite(&xites, address).ok_or("unknown xite")?;
+            let downloading = f.bigfile
+                && x.optional_progress.as_ref().is_some_and(|p| {
+                    p.files.iter().any(|f| f.path == inner_path && f.state == OptFileState::Active)
+                });
+            (
+                x.storage.clone(),
+                x.settings.cache.optional_stats.get(inner_path).cloned(),
+                x.pinned.contains(inner_path),
+                downloading,
+            )
+        };
+        let downloaded = f.present(&storage, stat.as_ref());
+        // The single-file API counts just this node, unlike the dashboard list.
+        let mut info = f.row(&storage, stat.as_ref(), downloaded, pinned, 0);
+        if let Some(piece_size) = add_bigfile_row_fields(&mut info, &f, downloaded, downloading) {
+            let sizes = HashMap::from([(f.inner_path, piece_size)]);
+            self.fill_bigfile_piece_progress(address, std::slice::from_mut(&mut info), &sizes).await;
         }
         if let Value::Object(map) = &mut info {
-            // Cosmetic parity with EpixNet's file_optional db row: count
-            // ourselves as the one known peer once the file is downloaded.
-            let downloaded = map.get("is_downloaded").and_then(|v| v.as_bool()).unwrap_or(false);
-            map.insert("peer".into(), json!(u8::from(downloaded)));
-            self.add_bigfile_fields(address, inner_path, map).await;
+            Self::add_bigfile_fields(&entry, &dir, map);
         }
         Ok(info)
     }
 
-    /// Optional-file info from the governing child content.json, for the files
-    /// the root scan misses: user content declares its optional files in
-    /// `data/users/<auth>/content.json`. Null when undeclared or not optional.
-    async fn child_optional_info(&self, address: &str, inner_path: &str) -> Result<Value, String> {
-        let Some((f, true)) = self.file_info_any(address, inner_path).await else {
-            return Ok(Value::Null);
-        };
-        let (storage, is_pinned) = {
-            let xites = self.xites.read().await;
-            let x = xites.get(address).ok_or("unknown xite")?;
-            (x.storage.clone(), x.pinned.contains(inner_path))
-        };
-        Ok(json!({
-            "inner_path": f.inner_path,
-            "size": f.size,
-            "sha512": f.sha512,
-            // Stat, not hash: display info, same reasoning as the list.
-            "is_downloaded": f.size >= 0 && storage.present_at_size(inner_path, f.size as u64),
-            "is_pinned": is_pinned,
-        }))
-    }
-
     /// Add the Bigfile piece layout to an optional-file info object when the
     /// entry is >1MB and declared with a `piecemap`.
-    async fn add_bigfile_fields(
-        &self,
-        address: &str,
-        inner_path: &str,
+    fn add_bigfile_fields(
+        entry: &Value,
+        dir: &str,
         map: &mut serde_json::Map<String, Value>,
     ) {
         let size = map
@@ -18574,9 +18749,6 @@ impl AppState {
         if size <= 1024 * 1024 {
             return;
         }
-        let Some((entry, dir, _)) = self.declared_entry(address, inner_path).await else {
-            return;
-        };
         let piece_size = entry
             .get("piece_size")
             .and_then(epix_content::verify::exact_nonnegative_size)
@@ -18597,8 +18769,7 @@ impl AppState {
     /// On-disk size of a xite file (for HTTP Range / Content-Range).
     pub async fn file_size(&self, address: &str, inner_path: &str) -> Option<u64> {
         let storage = self.xites.read().await.get(address)?.storage.clone();
-        let path = storage.path(inner_path).ok()?;
-        std::fs::metadata(path).ok().map(|m| m.len())
+        storage.complete_metadata(inner_path).map(|m| m.len())
     }
 
     /// The declared size of a big file (an entry carrying a `piecemap`), or
@@ -19093,6 +19264,47 @@ impl AppState {
         storage.read_range(inner_path, offset, length).ok()
     }
 
+    /// The caller holds the manifest and tree locks and settles every prepared
+    /// Store mutation after releasing both locks, including after a failed unlink.
+    fn delete_optional_locked(
+        &self,
+        store: Option<Arc<epix_blob::store::Store>>,
+        canonical: &str,
+        storage: &XiteStorage,
+        governing: &str,
+        inner_path: &str,
+        settlements: &mut Vec<(LocalStoreMutation, bool, String)>,
+    ) -> Result<(), String> {
+        let mutation = self.prepare_local_store_mutation(
+            store,
+            canonical,
+            storage,
+            governing,
+            inner_path,
+        )?;
+        let remove_result = match storage.delete_durable(inner_path) {
+            Ok(()) => Ok(()),
+            Err(epix_core::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        if remove_result.is_ok() {
+            self.bump_db_source_epoch(canonical);
+        }
+        settlements.push((
+            mutation,
+            remove_result.is_ok(),
+            format!("Store transition for optional {canonical}/{inner_path}"),
+        ));
+        remove_result
+    }
+
+    fn forget_optional_download(xite: &mut ManagedXite, path: &str, size: i64) {
+        xite.settings.optional_downloaded = (xite.settings.optional_downloaded - size).max(0);
+        // A fresh download gets a new completion timestamp and upload counter.
+        xite.settings.cache.optional_stats.remove(path);
+    }
+
     /// Delete a downloaded optional file. `optionalFileDelete`.
     pub async fn optional_file_delete(&self, address: &str, inner_path: &str,
     ) -> Result<Value, String> {
@@ -19124,43 +19336,27 @@ impl AppState {
                 "the manifest governing {inner_path} changed while waiting to delete"
             ));
         }
-        let mutation = self.prepare_local_store_mutation(
+        let mut settlements = Vec::new();
+        let remove_result = self.delete_optional_locked(
             self.edx_store().await,
             &canonical,
             &storage,
             &governing,
             inner_path,
-        )?;
-        let remove_result = match storage.delete_durable(inner_path) {
-            Ok(()) => Ok(()),
-            Err(epix_core::Error::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.to_string()),
-        };
-        if remove_result.is_ok() {
-            self.bump_db_source_epoch(&canonical);
-        }
+            &mut settlements,
+        );
         drop(tree);
         drop(manifest_guard);
         let _activation = self
             .settle_local_store_mutations(
-                vec![(
-                    mutation,
-                    remove_result.is_ok(),
-                    format!("Store transition for optional {canonical}/{inner_path}"),
-                )],
+                settlements,
                 StoreActivationGuard::Read(_activation),
             )
             .await?;
         remove_result?;
         let mut changed_pin = false;
         if let Some(x) = self.xites.write().await.get_mut(address) {
-            if optional {
-                x.settings.optional_downloaded = (x.settings.optional_downloaded - info.size).max(0);
-                // Drop the per-file counters so a re-download restamps
-                // "Finished" (uploaded restarts too, like EpixNet).
-                x.settings.cache.optional_stats.remove(inner_path);
-            }
+            Self::forget_optional_download(x, inner_path, info.size);
             changed_pin = x.pinned.remove(inner_path);
         }
         if changed_pin {
@@ -19242,7 +19438,7 @@ impl AppState {
         let size = metadata
             .get("size")
             .and_then(epix_content::verify::exact_nonnegative_size)?;
-        let disk = std::fs::metadata(xite.storage.path(inner_path).ok()?).ok()?;
+        let disk = xite.storage.complete_metadata(inner_path)?;
         if disk.len() != size as u64 || policy.wants_complete(inner_path) {
             return None;
         }
@@ -19676,9 +19872,9 @@ impl AppState {
         let mut known: std::collections::HashSet<String> =
             ours.iter().map(|p| p.to_string()).collect();
         let mut learned: Vec<PeerAddr> = Vec::new();
-        let selective = self.selective_user_sync(address).await;
+        let advertise = self.advertise_user_store(address).await;
         for peer in ours.iter().take(max_peers) {
-            let have = if selective {
+            let have = if !advertise {
                 ours.iter().filter(|p| !p.is_private()).cloned().collect()
             } else {
                 self.pex_have_addrs(&ours, peer).await
@@ -21458,6 +21654,7 @@ impl AppState {
             "user_settings": user_settings,
             "language": language,
         });
+        info["file_upload"] = json!(self.data_root.is_some() && !ui_restrict);
         info["xid_record_edits"] = Value::Bool(true);
         info["connected_peers"] = json!(self.live_peer_counts().await.total);
         info
@@ -22709,6 +22906,10 @@ impl AppState {
         let mut authorized = std::collections::HashSet::new();
         let mut desired_manifest_ids = std::collections::HashSet::new();
         for candidate in &active {
+            // Workers wait behind the activation writer until the new indexes
+            // and Store are exposed together.
+            self.restore_retirements(&candidate.canonical, &candidate.storage)?;
+            self.protect_pending_externs(&candidate.canonical, &candidate.storage, &mut authorized);
             let index = match self
                 .verified_xite_index(
                     &candidate.accounting_key,
@@ -23007,6 +23208,25 @@ impl AppState {
     ) -> Option<Result<Option<Vec<u8>>, String>> {
         let fetcher = self.edx_fetcher.read().await.clone()?;
         Some(fetcher.fetch_range(address, inner_path, start, len).await)
+    }
+
+    pub(crate) async fn edx_fetch_exact_range(
+        &self,
+        address: &str,
+        inner_path: &str,
+        object: EdxObjectRef,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, String> {
+        let fetcher = self.edx_fetcher.read().await.clone().ok_or("EDX unavailable")?;
+        fetcher.fetch_exact_range(address, inner_path, object, range).await
+    }
+
+    pub(crate) async fn edx_note_cached_range(
+        &self, address: &str, path: &str, object: EdxObjectRef, range: std::ops::Range<u64>,
+    ) {
+        if let Some(fetcher) = self.edx_fetcher.read().await.as_ref() {
+            fetcher.note_cached_range(address, path, object, range);
+        }
     }
 
     /// Live EDX transfer telemetry for one file (the player's stats panel).
@@ -23397,9 +23617,19 @@ impl AppState {
         if epix_blob::ObjId::of(bytes) != id {
             return Err(format!("EDX bytes for {address}/{inner_path} do not match {id}"));
         }
-        let (canonical, storage, manifest_permit) = self
+        let permit = self
             .edx_materialize_permit(address, inner_path, id, authority)
             .await?;
+        self.install_permitted_bytes(address, inner_path, bytes, permit).await
+    }
+
+    async fn install_permitted_bytes(
+        &self,
+        address: &str,
+        inner_path: &str,
+        bytes: &[u8],
+        (canonical, storage, manifest_permit): (String, XiteStorage, MaterializePermit),
+    ) -> Result<(), String> {
         let staged = manifest_permit.is_staged();
         let (destination, destination_inner) =
             manifest_permit.destination(&storage, inner_path);
@@ -23429,9 +23659,19 @@ impl AppState {
         id: epix_blob::ObjId,
         authority: Option<&EdxMaterializeAuthority>,
     ) -> Result<(), String> {
-        let (canonical, storage, mut manifest_permit) = self
+        let permit = self
             .edx_materialize_permit(address, inner_path, id, authority)
             .await?;
+        self.install_permitted_object(address, inner_path, id, permit).await
+    }
+
+    async fn install_permitted_object(
+        &self,
+        address: &str,
+        inner_path: &str,
+        id: epix_blob::ObjId,
+        (canonical, storage, mut manifest_permit): (String, XiteStorage, MaterializePermit),
+    ) -> Result<(), String> {
         let store = self.edx_store().await.ok_or("no EDX store")?;
         if let MaterializePermit::Staged { lease, staged_inner } = &mut manifest_permit {
             *staged_inner = lease.register_staged(
@@ -23721,6 +23961,8 @@ impl AppState {
                 .map_err(|error| error.to_string())?;
             authorized.insert((declaration.id, path));
         }
+        self.restore_retirements(&candidate.canonical, &candidate.storage)?;
+        self.protect_pending_externs(&candidate.canonical, &candidate.storage, &mut authorized);
         let address = Address::parse(candidate.canonical.clone())
             .map_err(|error| error.to_string())?;
         let storage = candidate.storage.clone();
@@ -23857,10 +24099,10 @@ impl AppState {
             .verified_manifest_chains
             .write()
             .expect("verified_manifest_chains") = chains;
-        *self
-            .verified_manifest_contents
-            .write()
-            .expect("verified_manifest_contents") = contents;
+        let mut installed = self.verified_manifest_contents.write().expect("verified_manifest_contents");
+        *installed = contents;
+        self.remember_sharing_bundles(installed.values().flat_map(HashMap::values));
+        drop(installed);
         for canonical in changed {
             self.bump_verified_index_epoch(&canonical);
         }
@@ -24124,6 +24366,7 @@ impl AppState {
                     .collect(),
             );
         }
+        self.remember_sharing_bundles(manifests.iter().map(|manifest| &manifest.content));
         drop(map);
         self.bump_verified_index_epoch(canonical);
     }
@@ -24159,6 +24402,9 @@ impl AppState {
         )?;
         if self.new_xid_slot(canonical, governing) {
             self.insert_xid_slot(canonical, governing, authority_chain, content, &declarations);
+            if content.get("bundles").is_some() {
+                self.remember_sharing_bundles(std::iter::once(content));
+            }
             return Ok(declarations);
         }
         let revoked = {
@@ -24187,6 +24433,7 @@ impl AppState {
             let canonical_contents = contents.entry(canonical.to_string()).or_default();
             canonical_contents.retain(|path, _| !revoked.contains(path));
             canonical_contents.insert(governing.to_string(), content.clone());
+            self.remember_sharing_bundles(std::iter::once(content));
         }
         if !revoked.is_empty() {
             // The dropped descendants were verified under the old `governing`;
@@ -25057,6 +25304,7 @@ impl AppState {
         {
             return Err(format!("too many verified object declarations in {governing}"));
         }
+        let mut optional_bundles = std::collections::HashSet::new();
         for section in ["files", "files_optional"] {
             let Some(entries) = content.get(section).and_then(Value::as_object) else { continue };
             for (relative, entry) in entries {
@@ -25067,11 +25315,19 @@ impl AppState {
                 else {
                     continue;
                 };
+                if section == "files_optional" {
+                    if let Some(bundle) = entry.get("bundle").and_then(Value::as_str)
+                        .and_then(epix_blob::ObjId::from_hex)
+                    {
+                        optional_bundles.insert(bundle);
+                    }
+                }
                 let inner_path = format!("{directory}{relative}");
                 if storage.path(&inner_path).is_ok() {
                     declarations.push(ObjectDeclarationCandidate {
                         id,
                         kind: ObjectDeclarationKind::File,
+                        optional: section == "files_optional",
                         accounting_key: accounting_key.to_string(),
                         canonical: canonical.to_string(),
                         storage: storage.clone(),
@@ -25086,6 +25342,7 @@ impl AppState {
             declarations.push(ObjectDeclarationCandidate {
                 id: *id,
                 kind: ObjectDeclarationKind::Bundle,
+                optional: optional_bundles.contains(id),
                 accounting_key: accounting_key.to_string(),
                 canonical: canonical.to_string(),
                 storage: storage.clone(),
@@ -25107,6 +25364,7 @@ impl AppState {
                     declarations.push(ObjectDeclarationCandidate {
                         id: chunk.cipher_addr,
                         kind: ObjectDeclarationKind::Shard,
+                        optional: false,
                         accounting_key: accounting_key.to_string(),
                         canonical: canonical.to_string(),
                         storage: storage.clone(),
@@ -25121,14 +25379,7 @@ impl AppState {
     }
 
     fn stored_manifest_paths_bounded(storage: &XiteStorage) -> Result<Vec<String>, String> {
-        let mut manifests = storage
-            .list_files_checked(MAX_VERIFIED_WALK_ENTRIES_PER_XITE)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|inner_path| {
-                inner_path != "content.json" && inner_path.ends_with("/content.json")
-            })
-            .collect::<Vec<_>>();
+        let mut manifests = storage.list_child_manifests().map_err(|error| error.to_string())?;
         if manifests.len().saturating_add(1) > MAX_VERIFIED_MANIFESTS_PER_XITE {
             return Err(format!(
                 "stored manifest walk exceeds {} manifests",
@@ -25474,6 +25725,7 @@ impl AppState {
             .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
             .collect::<HashMap<_, _>>();
         let mut inputs = Self::collect_db_inputs(authority)?;
+        let full_snapshot = selected.is_none();
         if let Some(selected) = selected {
             inputs.retain(|path, _| path == selected);
         }
@@ -25510,7 +25762,15 @@ impl AppState {
                     AcceptedDbInput::Merged(declaration) => Self::merged_db_value(
                         &canonical, &declaration, &contents, &xid_map, &edit_devices, &source, now,
                     )?,
-                    AcceptedDbInput::Immutable(entry) => Self::immutable_db_value(&entry, &source)?,
+                    AcceptedDbInput::Immutable { entry, optional } => {
+                        // Optional files are fetched on demand. A cached copy may
+                        // belong to the previous manifest while the new root commits.
+                        let cached = optional && full_snapshot && staged_source.is_none();
+                        let Some(value) = Self::immutable_db_value(&entry, &source, cached)? else {
+                            continue;
+                        };
+                        value
+                    }
                 };
                 values.insert(full, value);
             }
@@ -25564,7 +25824,11 @@ impl AppState {
             for (relative, entry) in entries {
                 let full = format!("{directory}{relative}");
                 if full.ends_with(".json") && !manifest_paths.contains(full.as_str()) {
-                    inputs.insert(full, AcceptedDbInput::Immutable(entry.clone()));
+                    let input = AcceptedDbInput::Immutable {
+                        entry: entry.clone(),
+                        optional: section == "files_optional",
+                    };
+                    inputs.insert(full, input);
                 }
             }
         }
@@ -25672,7 +25936,11 @@ impl AppState {
         }))
     }
 
-    fn immutable_db_value(entry: &Value, source: &DbInputSource<'_>) -> Result<Value, String> {
+    fn immutable_db_value(
+        entry: &Value,
+        source: &DbInputSource<'_>,
+        cached_optional: bool,
+    ) -> Result<Option<Value>, String> {
         let full = source.full;
         let expected_size = entry
             .get("size")
@@ -25687,9 +25955,6 @@ impl AppState {
             .map_err(|error| {
                 format!("could not read verified database input {full}: {error}")
             })?;
-        if bytes.len() as i64 != expected_size {
-            return Err(format!("database input size mismatch: {full}"));
-        }
         let expected_sha = entry.get("sha512").and_then(Value::as_str);
         let expected_b3 = entry
             .get("b3")
@@ -25698,12 +25963,23 @@ impl AppState {
         if expected_sha.is_none() && expected_b3.is_none() {
             return Err(format!("database input has no verified digest: {full}"));
         }
-        if expected_sha.is_some_and(|expected| XiteStorage::hash_bytes(&bytes) != expected)
+        let mismatch = if bytes.len() as i64 != expected_size {
+            Some("size")
+        } else if expected_sha.is_some_and(|expected| XiteStorage::hash_bytes(&bytes) != expected)
             || expected_b3.is_some_and(|expected| epix_blob::ObjId::of(&bytes) != expected)
         {
-            return Err(format!("database input digest mismatch: {full}"));
+            Some("digest")
+        } else {
+            None
+        };
+        if let Some(reason) = mismatch {
+            if cached_optional {
+                return Ok(None);
+            }
+            return Err(format!("database input {reason} mismatch: {full}"));
         }
         serde_json::from_slice::<Value>(&bytes)
+            .map(Some)
             .map_err(|error| format!("database input is not JSON ({full}): {error}"))
     }
 
@@ -25919,6 +26195,15 @@ impl AppState {
         canonical: &str,
         inner_path: &str,
     ) -> Option<Value> {
+        self.with_verified_manifest(canonical, inner_path, Value::clone)
+    }
+
+    fn with_verified_manifest<T>(
+        &self,
+        canonical: &str,
+        inner_path: &str,
+        select: impl FnOnce(&Value) -> T,
+    ) -> Option<T> {
         let chains = self
             .verified_manifest_chains
             .read()
@@ -25939,7 +26224,7 @@ impl AppState {
         if chain.iter().any(|path| !contents.contains_key(path)) {
             return None;
         }
-        contents.get(inner_path).cloned()
+        contents.get(inner_path).map(select)
     }
 
     fn verified_authority_contents(
@@ -29786,12 +30071,17 @@ impl AppState {
         }
         shuffle_peers(&mut peers);
         let peers = self.merge_sweep_peers(peers, budget.is_some()).await;
+        // Directory records can change without a manifest bump. This stage
+        // also runs on nodes whose owner never opens a browser.
+        let index_changed = self.community_sweep(address, generation, &peers).await;
         let network = self.dial_network();
         let Some(paths) = self.merge_sweep_paths(address).await else {
             return UpdateOutcome::NoChange;
         };
         let sweep = MergeSweep::new(budget);
-        let mut tally = MergeSweepTally { declared: paths.len(), ..Default::default() };
+        let mut tally = MergeSweepTally {
+            declared: paths.len(), changed: index_changed, ..Default::default()
+        };
         for mpath in &paths {
             if !self.xite_update_is_current(address, generation).await {
                 return UpdateOutcome::NoChange;
@@ -30362,6 +30652,11 @@ impl AppState {
         }
 
         for id in old.difference(desired) {
+            // A replaced page can retain some members. The retirement worker
+            // releases the rest after verifying the new signed listing.
+            if self.retirements.contains(id) {
+                continue;
+            }
             if let Err(error) = store.release_manifest_and_delete_unowned(*id) {
                 warnings.push(format!(
                     "could not release and clean revoked manifest object {id}: {error}"
@@ -30740,6 +31035,36 @@ impl AppState {
         }
     }
 
+    // New files have no exact declaration yet. Walk just their ancestors
+    // instead of copying and sorting every accepted page for each write.
+    fn accepted_file_parent(&self, canonical: &str, path: &str) -> Option<String> {
+        let chains = self.verified_manifest_chains.read().expect("verified_manifest_chains");
+        let contents = self.verified_manifest_contents.read().expect("verified_manifest_contents");
+        let chains = chains.get(canonical)?;
+        let contents = contents.get(canonical)?;
+        if !chains.get("content.json")?.is_empty() || !contents.contains_key("content.json") {
+            return None;
+        }
+        let prefixes = path.rmatch_indices('/').map(|(i, _)| i + 1).chain([0]);
+        for end in prefixes {
+            let candidate = format!("{}content.json", &path[..end]);
+            let Some(content) = contents.get(&candidate) else { continue };
+            let Some(chain) = chains.get(&candidate) else { continue };
+            if end != 0 && (chain.last() != Some(&candidate)
+                || !chain.iter().all(|parent| contents.contains_key(parent)))
+            {
+                continue;
+            }
+            if content.get("user_contents").is_some() {
+                if let Some((user, _)) = path[end..].split_once('/') {
+                    return Some(format!("{}{user}/content.json", &path[..end]));
+                }
+            }
+            return Some(candidate);
+        }
+        None
+    }
+
     pub async fn content_inner_path(&self, address: &str, inner_path: &str) -> String {
         if inner_path == "content.json" || inner_path.ends_with("/content.json") {
             return inner_path.to_string();
@@ -30770,68 +31095,8 @@ impl AppState {
             }
         }
 
-        let chains = self
-            .verified_manifest_chains
-            .read()
-            .expect("verified_manifest_chains")
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let contents = self
-            .verified_manifest_contents
-            .read()
-            .expect("verified_manifest_contents")
-            .get(&canonical)
-            .cloned()
-            .unwrap_or_default();
-        let accepted_root = chains
-            .get("content.json")
-            .is_some_and(Vec::is_empty)
-            && contents.contains_key("content.json");
-        if accepted_root {
-            let mut manifests = contents.keys().cloned().collect::<Vec<_>>();
-            manifests.sort_by(|left, right| {
-                right
-                    .matches('/')
-                    .count()
-                    .cmp(&left.matches('/').count())
-                    .then_with(|| right.cmp(left))
-            });
-            for governing in manifests {
-                let valid_chain = chains.get(&governing).is_some_and(|chain| {
-                    if governing == "content.json" {
-                        chain.is_empty()
-                    } else {
-                        chain.last() == Some(&governing)
-                            && chain.iter().all(|path| contents.contains_key(path))
-                    }
-                });
-                if !valid_chain {
-                    continue;
-                }
-                let directory = governing
-                    .strip_suffix("/content.json")
-                    .unwrap_or("");
-                let relative = if directory.is_empty() {
-                    Some(inner_path)
-                } else {
-                    inner_path.strip_prefix(&format!("{directory}/"))
-                };
-                let Some(relative) = relative else { continue };
-                let content = &contents[&governing];
-                if content.get("user_contents").is_some() {
-                    if let Some((user_segment, _)) = relative.split_once('/') {
-                        let prefix = if directory.is_empty() {
-                            user_segment.to_string()
-                        } else {
-                            format!("{directory}/{user_segment}")
-                        };
-                        return format!("{prefix}/content.json");
-                    }
-                }
-                return governing;
-            }
-            return "content.json".to_string();
+        if let Some(path) = self.accepted_file_parent(&canonical, inner_path) {
+            return path;
         }
 
         // Before any root has been accepted, retain the local draft behavior
@@ -31070,20 +31335,33 @@ impl AppState {
         bytes: &[u8],
         expected: Option<Vec<u8>>,
     ) -> Result<(), String> {
+        let file = IdentityFileWrite { filename: filename.to_owned(), bytes: bytes.to_vec(), expected };
+        self.write_identity_files_signed(address, identity, vec![file]).await
+    }
+
+    /// Check every slot and the combined size against one candidate manifest.
+    /// Only node code can stage multiple files for a linked identity.
+    pub async fn write_identity_files_signed(
+        &self,
+        address: &str,
+        identity: &epix_user::Identity,
+        files: Vec<IdentityFileWrite>,
+    ) -> Result<(), String> {
         let xid = identity.xid();
-        let directory = format!("data/users/{xid}");
-        let inner_path = format!("{directory}/{filename}");
-        if xid.contains('/') || filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
-            || !epix_content::verify::is_valid_relative_path(&inner_path)
-        {
+        if files.is_empty() || xid.contains('/') {
             return Err("identity writes require a direct user data file".into());
         }
-        let replacement = SignedFileWrite {
-            inner_path,
-            bytes: bytes.to_vec(),
-            expected,
-            identity_publication: true,
-        };
+        let directory = format!("data/users/{xid}");
+        let mut edits = Vec::with_capacity(files.len());
+        for IdentityFileWrite { filename, bytes, expected } in files {
+            let inner_path = format!("{directory}/{filename}");
+            if filename.contains('/') || filename.eq_ignore_ascii_case("content.json")
+                || !epix_content::verify::is_valid_relative_path(&inner_path)
+            {
+                return Err("identity writes require a direct user data file".into());
+            }
+            edits.push(SignedFileWrite { inner_path, bytes, expected, identity_publication: true });
+        }
         let state = self.owned_state();
         let address = address.to_string();
         let signer = UserContentSigner::for_identity(identity);
@@ -31093,7 +31371,7 @@ impl AppState {
                 &format!("{directory}/content.json"),
                 Some(ChildApproval::User(signer)),
                 None,
-                Some(replacement),
+                edits,
                 &address,
             ).await
         })
@@ -31163,7 +31441,7 @@ impl AppState {
                     &governing,
                     privatekey.map(UserContentSigner::raw_key).map(ChildApproval::User),
                     origin,
-                    Some(replacement),
+                    vec![replacement],
                     &identity_xite,
                 )
                 .await
@@ -31191,7 +31469,7 @@ impl AppState {
                     &content_inner_path,
                     signer,
                     origin,
-                    None,
+                    Vec::new(),
                     &identity_xite,
                 )
                 .await
@@ -31288,7 +31566,7 @@ impl AppState {
         content_inner_path: &str,
         signer: Option<ChildApproval>,
         origin: Option<u64>,
-        replacement: Option<SignedFileWrite>,
+        edits: Vec<SignedFileWrite>,
         identity_xite: &str,
     ) -> Result<(), String> {
         let activation = self.xite_activation_gate.clone().read_owned().await;
@@ -31348,14 +31626,26 @@ impl AppState {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .unwrap_or_else(|| json!({}));
+        // A signed folder can arrive before its device files. Rebuilding it
+        // from incomplete or stale disk contents would drop a sibling or
+        // mistake its primary slot for a vacant one.
+        if edits.iter().any(|edit| edit.identity_publication) {
+            for file in Self::signed_child_required_files(content_inner_path, &current_content)? {
+                if !storage.verify(&file.inner_path, &file.sha512) {
+                    return Err(format!("Waiting for signed identity file {}", file.inner_path));
+                }
+            }
+        }
         let mut replacements = std::collections::BTreeMap::new();
-        if let Some(replacement) = &replacement {
+        for replacement in &edits {
             let path = &replacement.inner_path;
             if self.content_inner_path(address, path).await != content_inner_path {
                 return Err("the governing manifest changed before the signed write".into());
             }
             replacement.check(&storage, content_inner_path, &current_content)?;
-            replacements.insert(path.clone(), replacement.bytes.clone());
+            if replacements.insert(path.clone(), replacement.bytes.clone()).is_some() {
+                return Err("duplicate path in signed write".into());
+            }
         }
         let rules = Self::child_rules_from_authority(
             &authority,
@@ -31409,9 +31699,11 @@ impl AppState {
                 .write_atomic_durable(&staged_inner, bytes)
                 .map_err(|error| error.to_string())?;
         }
-        if let Some((edit, expected)) = replacement.as_ref()
-            .and_then(|edit| edit.expected.as_deref().map(|bytes| (edit, bytes)))
-        {
+        for edit in &edits {
+            let Some(expected) = edit.expected.as_deref() else { continue };
+            if expected == edit.bytes {
+                continue;
+            }
             // Preserve the first JSON version until the existing inline diff
             // publisher consumes it. The snapshot is committed with the edit,
             // so a rejected signature cannot leave even a transient draft.
@@ -31446,7 +31738,7 @@ impl AppState {
         .await?;
         let store_result = self.verify_current_store_xite_activated(address, &canonical, &storage)
             .await;
-        if replacement.is_some() {
+        if !edits.is_empty() {
             // The data and signature are already durably committed. A Store
             // maintenance failure must not masquerade as a rejected edit or
             // cause a client to roll back a later writer's accepted update.
@@ -31932,7 +32224,7 @@ impl AppState {
             .ok_or("publishing requires EDX (it is disabled)")?;
         let mut options = options;
         let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
-        let pool = if inner_path.ends_with("/content.json") {
+        let pool = if inner_path == "content.json" || inner_path.ends_with("/content.json") {
             // Reach interested readers in the first batch without consuming
             // the three onward dials that spread a relay to other nodes.
             let mut readers = self.live_readers(address, modified).await;
@@ -32569,7 +32861,7 @@ impl AppState {
         if !progress.relay_deltas.is_empty() {
             relay.merge_deltas = progress.relay_deltas;
         }
-        self.announce_child(key, lease, &relay, &self.live_announcements).await;
+        self.announce_manifest(key, lease, &relay, &self.live_announcements).await;
         InboundUpdate::Applied
     }
 
@@ -33001,6 +33293,18 @@ impl AppState {
                 epix_edx::server::RETRYABLE_UPDATE_PREFIX
             ));
         }
+        if !is_root {
+            if let Some(root) = self.content(&key).await {
+                epix_xite::optional_page::verify_pin(&root, inner_path, &bytes)?;
+                // The exact root pin determines the revision, including when
+                // two edits have the same timestamp or an old page is restored.
+                if is_optional_page(&root, inner_path)
+                    && self.verified_manifest_content_locked(&lock_address, inner_path).is_none()
+                {
+                    current_modified = 0.0;
+                }
+            }
+        }
         if new_modified <= current_modified
             && !is_root
             && (!payload.merge_deltas.is_empty() || !payload.merge_objects.is_empty())
@@ -33078,10 +33382,12 @@ impl AppState {
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(format!("File {inner_path} invalid: {e}"));
             }
+            self.suspend_optional_seeding(&lock_address);
             if let Err(e) = self
                 .check_root_download_size(&key, xite.content.as_ref(), bytes.len())
                 .await
             {
+                self.remember_deferred_revision(&lock_address, new_modified).await;
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(e);
             }
@@ -33739,7 +34045,7 @@ impl AppState {
             missing_child,
         };
         if outcome.relay_ready && finish.child_files.is_some() {
-            self.announce_child(
+            self.announce_manifest(
                 &key, &finish.transaction.lease, &finish.payload, &self.live_announcements,
             ).await;
         } else {
@@ -34134,13 +34440,10 @@ impl AppState {
             }
         };
         tally(content.as_ref().and_then(|c| c.get("files_optional")), "");
-        for child in storage.list_files().unwrap_or_else(|e| {
+        for child in storage.list_child_manifests().unwrap_or_else(|e| {
             eprintln!("optional tally: xite file walk failed: {e}");
             Vec::new()
         }) {
-            if !child.ends_with("/content.json") {
-                continue; // the root's was tallied from memory above
-            }
             let Ok(bytes) = storage.read(&child) else { continue;
             };
             let Ok(child_json) = serde_json::from_slice::<Value>(&bytes) else {
@@ -34356,6 +34659,18 @@ impl AppState {
         size: i64,
         asker: Option<u64>,
     ) {
+        self.prompt_optional_access(address, inner_path, size, asker, true);
+    }
+
+    /// Range readers retry after consent and never enqueue a full-file job.
+    pub(crate) fn prompt_optional_access(
+        self: &Arc<Self>,
+        address: &str,
+        inner_path: &str,
+        size: i64,
+        asker: Option<u64>,
+        request_file: bool,
+    ) {
         if !self.optional_prompts.lock().unwrap().insert(address.to_string()) {
             return;
         }
@@ -34381,10 +34696,7 @@ impl AppState {
                 )
             };
             if state.confirm_to(asker, &address, &body, "Download").await {
-                // The prompt was raised by ONE file; enable the toggle but fetch
-                // just that file here (trigger_download = false), not the whole
-                // optional set.
-                if state.set_download_optional(&address, true, false).await {
+                if state.set_download_optional(&address, true, false).await && request_file {
                     let _ = state.request_optional_file(&address, &inner_path).await;
                 }
                 state.push_xite_info(&address).await;
@@ -34652,7 +34964,8 @@ impl AppState {
     /// under two of them is still one download.
     async fn optional_scope_owed(&self, address: &str, dirs: &Option<Vec<String>>) -> usize {
         match dirs {
-            None => self.missing_optional_files(address, None).await.len(),
+            None => self.missing_optional_files(address, None).await.len()
+                + self.missing_optional_pages(address, None).await.len(),
             Some(dirs) => {
                 let mut paths = std::collections::HashSet::new();
                 for d in dirs {
@@ -35623,9 +35936,10 @@ impl AppState {
             key: address.to_string(),
         };
 
+        let page_failures = self.fetch_optional_pages(address, directory).await;
         let todo = self.missing_optional_files(address, directory).await;
         if todo.is_empty() {
-            return (0, 0, false);
+            return (0, page_failures, false);
         }
         let total = todo.len();
         self.log("INFO", format!("Downloading {total} optional file(s) for {address}"),
@@ -35646,7 +35960,7 @@ impl AppState {
         // have the files) and retries only the failures. Bounded so the pass
         // always terminates; the startup resume remains the restart-level retry.
         const ROUNDS: usize = 3;
-        let (mut fetched, mut failed) = (0usize, 0usize);
+        let (mut fetched, mut failed) = (0usize, page_failures);
         let mut bytes_done: u64 = 0;
         let mut cancelled = false;
         // (snapshot index, path, size) - indices stay stable across rounds so
@@ -35841,7 +36155,7 @@ impl AppState {
             .filter(|f| {
                 directory.map(|p| f.inner_path.starts_with(p)).unwrap_or(true)
             })
-            .filter(|f| !optional_file_present(&storage, &stats, &f.inner_path, f.size, f.bigfile))
+            .filter(|f| !f.present(&storage, stats.get(&f.inner_path)))
             .map(|f| (f.inner_path, f.size.max(0) as u64))
             .collect()
     }
@@ -35922,10 +36236,7 @@ impl AppState {
         // missing would re-plan it forever.
         for f in declared_files_under(&storage, Some(&content), "files") {
             let size = f.size.max(0) as u64;
-            let at_size = match storage.path(&f.inner_path) {
-                Ok(p) => tokio::fs::metadata(p).await.map(|m| m.len() as i64 == f.size).unwrap_or(false),
-                Err(_) => false,
-            };
+            let at_size = storage.present_at_size(&f.inner_path, size);
             if at_size {
                 present = present.saturating_add(size);
             } else {
@@ -35935,7 +36246,7 @@ impl AppState {
         let file_limit = self.optional_file_limit_bytes(address).await;
         for f in declared_files_under(&storage, Some(&content), "files_optional") {
             let size = f.size.max(0) as u64;
-            if optional_file_present(&storage, &stats, &f.inner_path, f.size, f.bigfile) {
+            if f.present(&storage, stats.get(&f.inner_path)) {
                 // Already-held files still consume the storage budget, even
                 // when a newly lowered automatic limit would not fetch them.
                 present = present.saturating_add(size);
@@ -36919,6 +37230,7 @@ impl AppState {
         canonical: &str,
         keys: &[String],
     ) -> Result<(), String> {
+        self.forget_community(canonical)?;
         let _metadata = self.metadata_persistence_lock.lock().await;
         let mut remove = keys.iter().cloned().collect::<std::collections::HashSet<_>>();
         remove.insert(canonical.to_string());
@@ -38211,6 +38523,44 @@ struct DeclaredOptional {
     piece_size: i64,
 }
 
+impl DeclaredOptional {
+    fn from_entry(inner_path: String, entry: &Value) -> Self {
+        Self {
+            inner_path,
+            size: entry.get("size").and_then(epix_content::verify::exact_nonnegative_size).unwrap_or(0),
+            sha512: entry.get("sha512").and_then(Value::as_str).unwrap_or_default().to_string(),
+            bigfile: entry.get("piecemap").is_some(),
+            piece_size: entry.get("piece_size").and_then(Value::as_i64).unwrap_or(1024 * 1024),
+        }
+    }
+
+    fn present(&self, storage: &XiteStorage, stat: Option<&epix_xite::OptionalFileStat>) -> bool {
+        optional_file_present(storage, stat, &self.inner_path, self.size, self.bigfile)
+    }
+
+    fn row(
+        &self,
+        storage: &XiteStorage,
+        stat: Option<&epix_xite::OptionalFileStat>,
+        downloaded: bool,
+        pinned: bool,
+        peers: usize,
+    ) -> Value {
+        json!({
+            "inner_path": self.inner_path,
+            "size": self.size,
+            "sha512": self.sha512,
+            "is_downloaded": downloaded,
+            "is_pinned": pinned,
+            "uploaded": stat.map(|s| s.uploaded).unwrap_or(0),
+            "peer": peers + usize::from(downloaded),
+            "time_downloaded": optional_time_downloaded(
+                storage, stat.map(|s| s.time_downloaded), downloaded, &self.inner_path,
+            ),
+        })
+    }
+}
+
 /// Whether `optionalFileList`'s filters drop this file: the `downloaded` and
 /// `bigfile` filter words, and the search box's `filter_inner_path` LIKE
 /// pattern.
@@ -38242,11 +38592,11 @@ fn optional_time_downloaded(
     is_downloaded: bool,
     inner_path: &str,
 ) -> i64 {
-    if let Some(t) = recorded.filter(|t| *t > 0) {
-        return t;
-    }
     if !is_downloaded {
         return 0;
+    }
+    if let Some(t) = recorded.filter(|t| *t > 0) {
+        return t;
     }
     storage
         .path(inner_path)
@@ -38267,19 +38617,18 @@ fn add_bigfile_row_fields(
     row: &mut Value,
     f: &DeclaredOptional,
     is_downloaded: bool,
-    downloading: &std::collections::HashSet<String>,
+    downloading: bool,
 ) -> Option<i64> {
     if !f.bigfile {
         return None;
     }
     let piece_size = f.piece_size.max(1);
-    let pieces = (f.size + piece_size - 1) / piece_size;
+    let pieces = f.size / piece_size + i64::from(f.size % piece_size != 0);
     if let Value::Object(o) = row {
         o.insert("pieces".into(), json!(pieces));
         o.insert("pieces_downloaded".into(), json!(if is_downloaded { pieces } else { 0 }),
         );
-        o.insert("is_downloading".into(), json!(downloading.contains(&f.inner_path)),
-        );
+        o.insert("is_downloading".into(), json!(downloading));
     }
     if is_downloaded {
         None
@@ -38315,35 +38664,19 @@ fn declared_files_under(
         for (rel, info) in files {
             let inner_path =
                 if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") };
-            out.push(DeclaredOptional {
-                inner_path,
-                size: info
-                    .get("size")
-                    .and_then(epix_content::verify::exact_nonnegative_size)
-                    .unwrap_or(0),
-                sha512: info
-                    .get("sha512")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                bigfile: info.get("piecemap").is_some(),
-                piece_size: info
-                    .get("piece_size")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(1024 * 1024),
-            });
+            out.push(DeclaredOptional::from_entry(inner_path, info));
         }
     };
     scan(content.and_then(|c| c.get(key)), "");
-    for child in storage.list_files().unwrap_or_else(|e| {
+    for child in storage.list_child_manifests().unwrap_or_else(|e| {
         eprintln!("optional scan: xite file walk failed: {e}");
         Vec::new()
     }) {
-        if !child.ends_with("/content.json") || child == "content.json" {
-            continue;
-        }
         let Ok(bytes) = storage.read(&child) else { continue;
         };
+        if content.is_some_and(|root| epix_xite::optional_page::verify_pin(root, &child, &bytes).is_err()) {
+            continue;
+        }
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else { continue;
         };
         let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -38392,14 +38725,14 @@ fn sql_like(pattern: &str, text: &str) -> bool {
 /// files forever.
 fn optional_file_present(
     storage: &XiteStorage,
-    stats: &HashMap<String, epix_xite::OptionalFileStat>,
+    stat: Option<&epix_xite::OptionalFileStat>,
     path: &str,
     size: i64,
     bigfile: bool,
 ) -> bool {
     let at_size = size >= 0 && storage.present_at_size(path, size as u64);
     if bigfile {
-        at_size && stats.get(path).map(|s| s.time_downloaded > 0).unwrap_or(false)
+        at_size && stat.is_some_and(|s| s.time_downloaded > 0)
     } else {
         at_size
     }
@@ -38486,7 +38819,7 @@ fn compute_optional_state(
             // hash: this runs for every xite at every startup, and re-hashing
             // a media xite's gigabytes each boot pinned the disk for minutes.
             let bigfile = info.get("piecemap").is_some();
-            if optional_file_present(storage, stats, &path, size, bigfile) {
+            if optional_file_present(storage, stats.get(&path), &path, size, bigfile) {
                 hf.add_hash(sha512);
                 bytes = bytes.saturating_add(size);
             }
@@ -38499,6 +38832,9 @@ fn compute_optional_state(
         }
         let Ok(raw) = storage.read(&child) else { continue;
         };
+        if content.is_some_and(|root| epix_xite::optional_page::verify_pin(root, &child, &raw).is_err()) {
+            continue;
+        }
         let Ok(json) = serde_json::from_slice::<Value>(&raw) else { continue;
         };
         let dir = child.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -38678,6 +39014,8 @@ mod tests {
     include!("state/merger_index_tests.rs");
     include!("state/merger_cache_tests.rs");
     include!("state/child_promotion_tests.rs");
+    include!("state/optional_page_tests.rs");
+    include!("state/startup_seeding_tests.rs");
 
     /// The xID xite asks for an identity's RLN commitment before the chain
     /// link exists, so a minted address not linked yet counts as held.
@@ -42657,6 +42995,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_optional_db_input_waits_for_current_bytes() {
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let path = "data/folders/page.json";
+        let current = br#"{"revision":2}"#;
+        let entry = json!({
+            "size": current.len(),
+            "sha512": XiteStorage::hash_bytes(current),
+        });
+        let authority = |section: &str| VerifiedDbAuthority {
+            manifests: vec![VerifiedManifestUnit {
+                inner_path: "content.json".into(),
+                content: json!({ (section): { (path): entry } }),
+            }],
+            manifest_chains: HashMap::from([("content.json".into(), vec![])]),
+        };
+        let optional = authority("files_optional");
+        let required = authority("files");
+        for stale in [br#"{}"#.as_slice(), br#"{"revision":1}"#.as_slice()] {
+            storage.write(path, stale).unwrap();
+            let snapshot = AppState::db_snapshot_from_authority("test", &storage, &optional)
+                .await
+                .unwrap();
+            assert!(snapshot.paths.iter().any(|name| name == path));
+            assert!(!snapshot.values.iter().any(|(name, _)| name == path));
+            // An explicit ingest still has to verify the requested file.
+            assert!(AppState::db_snapshot_from_authority_selected(
+                "test", &storage, &optional, None, Some(path),
+            )
+            .await
+            .is_err());
+            assert!(AppState::db_snapshot_from_authority("test", &storage, &required)
+                .await
+                .is_err());
+        }
+        storage.write(path, current).unwrap();
+        let refreshed = AppState::db_snapshot_from_authority("test", &storage, &optional)
+            .await
+            .unwrap();
+        assert!(refreshed.values.contains(&(path.into(), json!({"revision": 2}))));
+    }
+
+    #[tokio::test]
     async fn staged_root_update_with_changed_db_input_commits() {
         // A resync stages a changed .json data file (a database input) in the
         // transaction's stage root; the live tree still holds the previous
@@ -44055,6 +44436,10 @@ mod tests {
     /// a canned reply.
     #[derive(Default)]
     struct HardeningFetcher {
+        root_pushes: Option<tokio::sync::mpsc::UnboundedSender<(PeerAddr, String, Arc<Vec<u8>>)>>,
+        page_requests: Option<tokio::sync::mpsc::UnboundedSender<(
+            Vec<String>, tokio::sync::oneshot::Sender<HashMap<String, Vec<u8>>>,
+        )>>,
         tried: Arc<std::sync::Mutex<Vec<PeerAddr>>>,
         stall: Arc<std::sync::atomic::AtomicBool>,
         release: Arc<tokio::sync::Notify>,
@@ -44094,11 +44479,13 @@ mod tests {
         async fn fetch_signed_many(
             &self,
             _: &str,
-            _: Vec<String>,
+            paths: Vec<String>,
             _: Vec<PeerAddr>,
             _: Option<EdxSignedProgress>,
         ) -> HashMap<String, Vec<u8>> {
-            unreachable!()
+            let (reply, response) = tokio::sync::oneshot::channel();
+            self.page_requests.as_ref().unwrap().send((paths, reply)).unwrap();
+            response.await.unwrap()
         }
         async fn fetch_range(
             &self,
@@ -44111,15 +44498,19 @@ mod tests {
         }
         async fn push_update(
             &self,
-            _: PeerAddr,
-            _: &str,
-            _: &str,
-            _: Arc<Vec<u8>>,
+            peer: PeerAddr,
+            site: &str,
+            path: &str,
+            bytes: Arc<Vec<u8>>,
             _: f64,
             _: Arc<UpdatePayload>,
             _: Arc<Vec<String>>,
             _: Arc<EdxPushProgress>,
         ) -> Result<bool, EdxPushError> {
+            if let Some(pushes) = &self.root_pushes {
+                assert_eq!(path, "content.json");
+                let _ = pushes.send((peer, site.to_string(), bytes));
+            }
             Ok(false)
         }
         // A root update asks for its changed files in one batch, even when
@@ -50496,6 +50887,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_file_info_reads_only_the_verified_child_and_one_stat() {
+        const CHILD: &str = "media/af/content.json";
+        const PATH: &str = "media/af/10/photo.bin";
+        let dir = tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path());
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut child = json!({
+            "address": address, "inner_path": CHILD, "modified": 1.0, "files": {},
+            "files_optional": {
+                "10/photo.bin": { "size": 3, "sha512": XiteStorage::hash_bytes(b"png") },
+                "10/movie.bin": {
+                    "size": 2097153, "sha512": "aa".repeat(32),
+                    "piece_size": 1048576, "piecemap": "10/movie.map"
+                }
+            }
+        });
+        epix_content::sign(&mut child, &key).unwrap();
+        storage.write(CHILD, &serde_json::to_vec(&child).unwrap()).unwrap();
+        let mut root = json!({
+            "address": address, "modified": 1.0, "files": {},
+            "includes": { (CHILD): {} }
+        });
+        epix_content::sign(&mut root, &key).unwrap();
+        storage.write("content.json", &serde_json::to_vec(&root).unwrap()).unwrap();
+        let state = AppState::new("test");
+        state.add_xite(&address, XiteEntry { storage: storage.clone(), content: Some(root) }).await;
+        let missing = state.optional_file_info(&address, PATH).await.unwrap();
+        assert_eq!(missing["is_downloaded"], false);
+        assert_eq!(missing["peer"], 0);
+        let movie = state.optional_file_info(&address, "media/af/10/movie.bin").await.unwrap();
+        assert_eq!(movie["piecemap"], "media/af/10/movie.map");
+        assert_eq!(movie["pieces"], 3);
+        assert_eq!(movie["pieces_downloaded"], 0);
+
+        storage.write(PATH, b"png").unwrap();
+        state.set_pin(&address, PATH, true).await;
+        {
+            let mut xites = state.xites.write().await;
+            let xite = xites.get_mut(&address).unwrap();
+            let stat = xite.settings.cache.optional_stats.entry(PATH.into()).or_default();
+            stat.uploaded = 42;
+            stat.time_downloaded = 123;
+        }
+        // A scan of every on-disk child would pick up this unsigned edit.
+        child["files_optional"]["10/photo.bin"]["size"] = json!(10);
+        storage.write(CHILD, &serde_json::to_vec(&child).unwrap()).unwrap();
+        let info = state.optional_file_info(&address, PATH).await.unwrap();
+        assert_eq!(info, json!({
+            "inner_path": PATH, "size": 3, "sha512": XiteStorage::hash_bytes(b"png"),
+            "is_downloaded": true, "peer": 1, "is_pinned": true, "uploaded": 42,
+            "time_downloaded": 123
+        }));
+        assert!(state.optional_file_info(&address, "other").await.unwrap().is_null());
+    }
+
+    #[tokio::test]
     async fn optional_file_lifecycle() {
         let dir = tempdir().unwrap();
         let storage = XiteStorage::new(dir.path());
@@ -56242,6 +56690,7 @@ mod tests {
         let candidate = ObjectDeclarationCandidate {
             id,
             kind: ObjectDeclarationKind::File,
+            optional: false,
             accounting_key: address.clone(),
             canonical: address,
             storage: storage.clone(),
@@ -56381,6 +56830,7 @@ mod tests {
             declarations.push(ObjectDeclarationCandidate {
                 id,
                 kind: ObjectDeclarationKind::File,
+                optional: false,
                 accounting_key: address.clone(),
                 canonical: address.clone(),
                 storage: storage.clone(),
@@ -56462,6 +56912,7 @@ mod tests {
             vec![ObjectDeclarationCandidate {
                 id,
                 kind: ObjectDeclarationKind::File,
+                optional: false,
                 accounting_key: canonical.to_string(),
                 canonical: canonical.to_string(),
                 storage: storage.clone(),
@@ -56564,6 +57015,41 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.governing, parent);
         assert_eq!(fallback.entry["b3"], ancestor_id.to_string());
+    }
+
+    #[test]
+    fn verified_inventory_accepts_100k_objects_across_child_manifests() {
+        let root = tempdir().unwrap();
+        let storage = XiteStorage::new(root.path());
+        let mut entries = Vec::new();
+        let digest = epix_blob::ObjId::of(b"same bytes under distinct paths").to_string();
+        let page = json!({ "files_optional": {
+            "objects.json": { "b3": digest }
+        } });
+        AppState::append_object_declarations(
+            "site", "site", &storage, "content.json", &[], &page, &mut entries,
+        ).unwrap();
+        for bucket in 0..256 {
+            let mut files = serde_json::Map::new();
+            for number in (bucket..100_000).step_by(256) {
+                let key = format!("{:02x}/{number:032x}/0.bin", (number / 256) % 256);
+                files.insert(key, json!({ "b3": digest }));
+            }
+            let manifest = json!({ "files_optional": files });
+            AppState::append_object_declarations(
+                "site", "site", &storage, &format!("objects/{bucket:02x}/content.json"),
+                &["content.json".into()], &manifest, &mut entries,
+            ).unwrap();
+        }
+        assert_eq!(entries.len(), 100_001);
+        assert!(entries.last().unwrap().inner_path.starts_with("objects/ff/"));
+        // The independent single-unit bound remains in force.
+        let excessive = json!({"files_shard": {
+            "file": {"chunks": vec![Value::Null; MAX_VERIFIED_DECLARATIONS_PER_MANIFEST + 1]}
+        }});
+        assert!(AppState::append_object_declarations(
+            "site", "site", &storage, "objects/aa/content.json", &[], &excessive, &mut entries,
+        ).is_err());
     }
 
     #[cfg(unix)]

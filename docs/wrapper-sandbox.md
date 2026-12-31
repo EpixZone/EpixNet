@@ -172,6 +172,94 @@ production wrapper.
 - Fonts and ES modules load from the xite's own files. Fetching another
   xite's files needs `Cors:<address>`, requested through the wrapper.
 
+## Selecting a local file
+
+Keep a normal file input for compatibility. If the authenticated
+`wrapperOpenedWebsocket` message advertises `filePicker: true`, the
+focused Xite can ask the top-level window to open a file picker.
+Send the request during a user click. This works when an embedded browser
+cannot open the native chooser inside the isolated frame.
+
+Send `{cmd: "wrapperPickFile", wrapper_nonce}` to the verified parent
+origin with one fresh `MessageChannel` port in the transfer list.
+Listen on the other port for one reply and close it. A successful
+selection returns `{file: File}`, cancellation returns `{file: null}`,
+and `{error: "unavailable"}` means to use the native input instead.
+Discard the reply if the form has closed or the user started another
+selection.
+
+When the same message advertises `multipleFiles: true`, a Xite can add
+`multiple: true` to its `wrapperPickFile` request. The picker returns
+`{files: File[]}` in selection order or `{files: []}` on cancellation.
+Omit the flag to keep the original single-file response. Older wrappers
+can use a normal `<input type="file" multiple>` for batch selection.
+
+The wrapper checks the sender, isolated origin, frame focus and active
+user gesture. Restricted gateways and opaque frames use their own input.
+The selection stays in the browser. The Xite decides when to upload it.
+
+## Opening another Xite as a picker
+
+An authenticated `wrapperOpenedWebsocket` with `xitePicker: true` means
+that the focused Xite can open another Xite in a separate browser window.
+This requires isolated content on a local loopback node or an HTTPS
+`.epix` wrapper. Keep a manual fallback for other browsers and gateways.
+
+During a click or paste with active user activation, create one fresh
+channel and send the destination's canonical, checksum-valid address.
+Use the exact verified parent origin and the current frame nonce.
+
+```js
+const {port1, port2} = new MessageChannel()
+port1.onmessage = event => handlePickerMessage(event.data)
+parent.postMessage({
+  cmd: "wrapperOpenPicker", wrapper_nonce, address: providerAddress
+}, wrapperOrigin, [port2])
+```
+
+The wrapper opens the provider's normal root with `?pick=1`, without
+an opener. The provider should install its listener after the wrapper
+handshake and signal readiness. Check the actual parent and origin before
+using the port. A query parameter alone never establishes a session.
+
+```js
+function receivePicker(event) {
+  if (event.source !== parent || event.origin !== wrapperOrigin ||
+      event.data?.cmd !== "wrapperPicker" || event.ports.length !== 1) return
+  window.removeEventListener("message", receivePicker)
+  const port = event.ports[0]
+  const callerAddress = event.data.address
+  port.onmessage = event => handleRequest(callerAddress, event.data)
+  port.postMessage({type: "ready"})
+}
+window.addEventListener("message", receivePicker)
+parent.postMessage({cmd: "wrapperPickerReady", wrapper_nonce}, wrapperOrigin)
+```
+
+The two wrappers check origins, windows and addresses. The caller's
+address comes from its wrapper. No permission is granted, no picker
+message is forwarded over the node socket and no file data goes in URLs.
+Only share files with a provider the user expects. Show the caller's
+address before releasing a selection. The provider decides whether and
+how to upload files. Each Xite retains its own permissions.
+
+Wait for the provider's first port message (`ready` in this example)
+before sending requests. Send browser `File` objects directly on the
+port. Both Xites must agree on the message format and validate received
+data. Keep one session per wrapper and reuse it for subsequent batches in
+the same draft. Additional transferred ports are rejected.
+
+| Port message | Behavior |
+| --- | --- |
+| `{type: "focus"}` | A fresh user gesture in the calling frame can refocus the existing picker. |
+| `{type: "done"}` | Either end can finish the session and close the popup. |
+| `{type: "cancel"}` | Either end can abort. Closing the popup also cancels the caller's session. |
+| `{type: "unavailable"}` | Setup failed, the popup was blocked, or the provider did not connect within 90 seconds. Offer the manual fallback. |
+
+Close your local port after a terminal message. Send `cancel` before
+discarding the draft. Keep the popup open between selections and send
+`done` only after the final result has reached the caller.
+
 ## Shared xID avatar thumbnails
 
 A xite can vendor the node's [avatar helper](../ui/media/epix-avatar.js) in

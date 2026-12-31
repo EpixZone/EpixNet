@@ -3,12 +3,22 @@
 //! This is the seam the plugin system extends - each command is a [`WsCommand`],
 //! and plugins register additional commands into the [`CommandRegistry`].
 
+mod download_removal;
+pub(crate) mod file_join;
+mod file_upload;
+mod file_range;
+mod file_sharing;
 mod hybrid;
+mod manifest_get;
+mod prerequisite;
+pub(super) mod public_file;
 mod user_sync;
 
 use crate::state::{AppState, PRIVATE_CHANNELS};
 use crate::state::avatar_cache::AvatarCommand;
+use crate::state::shared_asset;
 use crate::state::local_profile::LocalProfileCommand;
+use crate::state::{merger_setting, xid_box, xid_secret};
 use crate::state::mobile_notifications::MobileNotificationCommand;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -210,7 +220,12 @@ const DELETE_XITE_COMMANDS: &[&str] = &["siteDelete", "mergerSiteDelete"];
 /// just the wrapper's elevated id - otherwise any visitor could rewrite or
 /// delete files on a xite the gateway only serves.
 const WRITE_COMMANDS: &[&str] = &[
+    "communityIndexPut",
+    "communityIndexVote",
+    "communityIndexSetModeration",
     "fileWrite",
+    file_join::COMMAND,
+    file_upload::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -226,7 +241,12 @@ const WRITE_COMMANDS: &[&str] = &[
 /// them accepts a `cors-<address>/` path: the Cors permission only lets a
 /// xite read another's files (see [`CommandRegistry::dispatch`]).
 const CORS_REFUSED_COMMANDS: &[&str] = &[
+    "communityIndexPut",
+    "communityIndexVote",
+    "communityIndexSetModeration",
     "fileWrite",
+    file_join::COMMAND,
+    file_upload::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -314,10 +334,15 @@ pub struct WsSession {
     pub(crate) browser_proxy: bool,
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
+    staging: std::sync::Mutex<file_join::Receipts>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
     pub(crate) local_profile_scope: std::sync::OnceLock<String>,
+    /// One signer-scoped setting on one owned merged Xite for this connection.
+    pub(crate) merger_setting: tokio::sync::Mutex<Option<merger_setting::Approval>>,
+    /// A single revocable decryption scope, independent of the setting grant.
+    pub(crate) xid_box: std::sync::Mutex<xid_box::BoxSession>,
     /// The session was rebound through `as` by a caller whose own bound
     /// xite holds ADMIN. It passes the admin gate the way the caller would
     /// have, and nothing more: it is a page-level session with the page's
@@ -358,8 +383,11 @@ impl WsSession {
             wrapper,
             browser_proxy: false,
             signer_prompt: Default::default(),
+            staging: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
+            merger_setting: Default::default(),
+            xid_box: Default::default(),
             admin: false,
         }
     }
@@ -589,6 +617,36 @@ impl CommandRegistry {
         {
             return Err("Avatar cache requires local wrapper authority".into());
         }
+        if (xid_secret::COMMANDS.contains(&cmd) || xid_box::COMMANDS.contains(&cmd))
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(xid_secret::UNAVAILABLE.into());
+        }
+        if cmd == merger_setting::COMMAND
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(merger_setting::UNAVAILABLE.into());
+        }
+        if cmd == download_removal::COMMAND
+            && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
+        {
+            return Err(download_removal::SESSION.into());
+        }
+        if matches!(cmd, file_join::COMMAND | file_upload::COMMAND)
+            && (restrict || (!session.wrapper && !session.trusted) || session.admin)
+        {
+            return Err("Joining files requires a local Xite session".into());
+        }
+        if cmd == shared_asset::COMMAND
+            && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
+        {
+            return Err(shared_asset::UNAVAILABLE.into());
+        }
+        if public_file::COMMANDS.contains(&cmd)
+            && (restrict || (!session.wrapper && !session.trusted) || session.xite.is_none())
+        {
+            return Err("Public files require a local Xite session".into());
+        }
         if cmd == "networkRetry" && params.get("address").is_none() && !session.trusted {
             let admin = session.admin
                 || match session.xite.as_deref() {
@@ -815,7 +873,27 @@ impl CommandRegistry {
             if LocalProfileCommand::is_command(&inner_cmd) {
                 return Err("Local profiles cannot be accessed through as".into());
             }
-            if inner_cmd == user_sync::COMMAND {
+            if xid_secret::COMMANDS.contains(&inner_cmd.as_str())
+                || xid_box::COMMANDS.contains(&inner_cmd.as_str())
+            {
+                return Err(xid_secret::UNAVAILABLE.into());
+            }
+            if inner_cmd == merger_setting::COMMAND {
+                return Err(merger_setting::UNAVAILABLE.into());
+            }
+            if inner_cmd == download_removal::COMMAND {
+                return Err(download_removal::SESSION.into());
+            }
+            if file_sharing::COMMANDS.contains(&inner_cmd.as_str()) {
+                return Err("File sharing cannot be accessed through as".into());
+            }
+            if inner_cmd == prerequisite::COMMAND {
+                return Err("Xite prerequisites cannot be requested through as".into());
+            }
+            if inner_cmd == shared_asset::COMMAND {
+                return Err(shared_asset::UNAVAILABLE.into());
+            }
+            if inner_cmd == user_sync::COMMAND || public_file::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("User directories cannot be synced through as".into());
             }
             if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) {
@@ -892,8 +970,23 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
     #[allow(unused_mut)]
     let mut cmds: Vec<Arc<dyn WsCommand>> = vec![
         Arc::new(Ping),
+        Arc::new(shared_asset::SharedAssetGet),
+        Arc::new(download_removal::RemoveLocal::default()),
+        Arc::new(file_sharing::SharingCommand::Get),
+        Arc::new(file_sharing::SharingCommand::Set(Default::default())),
+        Arc::new(prerequisite::XitePrerequisite::default()),
+        Arc::new(public_file::PublicFile::Get),
+        Arc::new(public_file::PublicFile::GetLocal),
+        Arc::new(public_file::PublicFile::Publish),
         Arc::new(AvatarCommand::Get),
         Arc::new(AvatarCommand::Put),
+        Arc::new(merger_setting::MergerSetting),
+        Arc::new(xid_secret::XidSecret::Seal),
+        Arc::new(xid_secret::XidSecret::Open),
+        Arc::new(xid_box::XidBox::Unlock),
+        Arc::new(xid_box::XidBox::Lock),
+        Arc::new(xid_box::XidBox::Open),
+        Arc::new(xid_box::XidBox::Seal),
         Arc::new(LocalProfileCommand::Info),
         Arc::new(LocalProfileCommand::Create),
         Arc::new(LocalProfileCommand::PublicPost),
@@ -932,6 +1025,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(FileWrite),
         Arc::new(FileWriteSign),
         Arc::new(FileDelete),
+        Arc::new(file_join::FileJoin),
+        Arc::new(file_upload::FileUpload),
         Arc::new(FileRules),
         Arc::new(CorsPermission),
         Arc::new(XiteSetOwned),
@@ -1064,6 +1159,12 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(UserSetGlobalSettings),
         Arc::new(WrapperNonce),
         Arc::new(FileGet),
+        Arc::new(manifest_get::ManifestGetVerified),
+        Arc::new(crate::state::community::Command::List),
+        Arc::new(crate::state::community::Command::Put),
+        Arc::new(crate::state::community::Command::Vote),
+        Arc::new(crate::state::community::Command::SetModeration),
+        Arc::new(file_range::FileReadRange),
         // Identities: link, list and select xIDs, plus the legacy cert*
         // wrappers older xites still call.
         Arc::new(IdentityList),
@@ -1167,7 +1268,31 @@ impl WsCommand for FileGet {
             .to_string();
         // Route `cors-…` (Cors permission) and `merged-…` (MergerSite) paths.
         let (target, inner) = s.resolve_target(&inner_path).await?;
-        let mut bytes = s.state.read_file(&target, &inner).await;
+        // A grant alone must not fetch anything. Load the root on the
+        // first explicit, permitted cross-Xite read, including cold nodes.
+        let limit = public_file::read_limit(p)?;
+        if required && inner == "content.json" && inner_path.starts_with("cors-")
+            && (!s.state.has_xite(&target).await || !s.state.xite_core_complete(&target).await)
+        {
+            if (!s.wrapper && !s.trusted) || (!s.trusted && s.state.ui_restrict().await)
+                || !epix_crypt::is_xite_address(&target)
+                || !s.state.ensure_xite(&target).await
+            {
+                return Err("Requested Xite unavailable".into());
+            }
+            // The user may have revoked access during the network request.
+            s.cors_target(&inner_path).await?;
+        }
+        if let Some(max) = limit {
+            if inner_path.starts_with("cors-") && inner == "content.json" {
+                let bytes = s.state.edx_read_verified_signed(&target, &inner, max).await
+                    .ok_or("Signed manifest unavailable")?;
+                s.cors_target(&inner_path).await?;
+                return Ok(file_result(&bytes, &format));
+            }
+        }
+        let read = || public_file::read_local(&s.state, &target, &inner, limit);
+        let mut bytes = read().await?;
         if bytes.is_none() && required {
             // EpixNet's needFile blocks (up to `timeout`, default 300s) until
             // the file arrives. Our command handling is serial per connection,
@@ -1183,16 +1308,23 @@ impl WsCommand for FileGet {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                bytes = s.state.read_file(&target, &inner).await;
+                bytes = read().await?;
             }
         }
         match bytes {
             // base64 is how xites read binary files (git packs, images) over
             // the WS; lossy text corrupts them.
-            Some(b) if format == "base64" => Ok(Value::from(b64_encode(&b))),
-            Some(b) => Ok(Value::from(String::from_utf8_lossy(&b).into_owned())),
+            Some(b) => Ok(file_result(&b, &format)),
             None => Ok(Value::Null),
         }
+    }
+}
+
+fn file_result(bytes: &[u8], format: &str) -> Value {
+    if format == "base64" {
+        Value::from(b64_encode(bytes))
+    } else {
+        Value::from(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -2372,6 +2504,7 @@ impl WsCommand for FileWrite {
         s.state
             .write_file_as(&target, &inner, &bytes, &identity_xite)
             .await?;
+        file_join::record_staged_write(s, &target, &inner, &bytes);
         // Offer written data files to the xite's database ingest (like
         // EpixNet's storage.onUpdated). Indexing is gated on accepted input:
         // on a xite with an accepted (signed) db authority a file is indexed
@@ -3881,6 +4014,21 @@ impl WsCommand for FileNeed {
     async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
         let inner_path = arg_str(p, "inner_path", 0).ok_or("fileNeed: inner_path required")?;
         let (address, inner_path) = s.resolve_target(inner_path).await?;
+        if epix_content::verify::is_child_manifest_path(&inner_path) {
+            let limit = public_file::read_limit(p)?;
+            let asker = s.state.dialog_conn(s.id);
+            if let Some(result) = s.state.need_optional_page(&address, &inner_path, limit, asker).await {
+                result?;
+                return Ok(Value::from("ok"));
+            }
+        }
+        if let Some(max) = public_file::read_limit(p)? {
+            let (entry, _) = s.state.file_info_any(&address, &inner_path).await
+                .ok_or("File has no signed declaration")?;
+            if u64::try_from(entry.size).map_or(true, |size| size > max) {
+                return Err("File exceeds max_bytes".into());
+            }
+        }
         // Optional files are opt-in: a page can't bypass the user's toggle by
         // calling fileNeed directly - same prompt-once flow as the media path.
         // Already-present files pass (file_need just verifies them).

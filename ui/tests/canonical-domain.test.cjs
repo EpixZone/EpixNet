@@ -106,3 +106,13 @@ for (const domain of [null, "", "https://talk.epix", "talk.com", "talk.epix/path
     assert.equal(f.navigation.length + f.history.length, 0);
   });
 }
+
+test("a picker retains the exact canonical address and origin during its handshake", () => {
+  for (const url of [`https://${ADDRESS}.epix/?pick=1`, `http://127.0.0.1:42222/${ADDRESS}/?pick=1`]) {
+    const f = fixture(url);
+    f.info({ canonical_domain: "talk.epix" });
+    assert.equal(f.url(), url);
+    assert.deepEqual(f.navigation, []);
+    assert.deepEqual(f.history, []);
+  }
+});

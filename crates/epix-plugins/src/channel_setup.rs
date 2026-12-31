@@ -29,7 +29,7 @@
 //! serves every channel.
 
 use crate::channel::prekeys::{self, OwnSlot, HOLD_OTHER_COMPUTER, HOLD_RETIRED};
-use crate::channel::siblings;
+use crate::channel::{recipient, siblings};
 use crate::channel::{
     channels_enabled, deliver_identity_event, device_bundle_file, ensure_identity_bundle,
     ensure_identity_row, identity_ctx_for, norm_xid, now_ms, own_committed_bundle,
@@ -37,7 +37,7 @@ use crate::channel::{
 };
 use async_trait::async_trait;
 use epix_channel::{IdentityRow, IdentitySetup};
-use epix_ui::state::{AppState, IdentityEvent, IdentityStatusProvider};
+use epix_ui::state::{AppState, IdentityEvent, IdentityFileWrite, IdentityStatusProvider};
 use epix_ui::{WsCommand, WsSession};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -487,7 +487,10 @@ async fn needs_publish(
         STATE_FAILED => false,
         STATE_PENDING if row.setup.next_ms > now => false,
         STATE_PUBLISHED => match own_slot(state, ms, identity, row.identity_id).await {
-            OwnSlot::Newest => sibling_nudge(state, ms, identity, row.identity_id, now).await,
+            OwnSlot::Newest => {
+                !recipient::current(state, ms, identity, row).await
+                    || sibling_nudge(state, ms, identity, row.identity_id, now).await
+            }
             OwnSlot::Missing | OwnSlot::Older | OwnSlot::Outranked(_) => true,
             OwnSlot::OtherComputer(_) => {
                 hold_for_other_computer(state, ms, identity, row.identity_id).await;
@@ -598,7 +601,6 @@ async fn publish_identity_bundle(
     }
     let bundle = ensure_identity_bundle(ms, &ctx, &identity.auth_privatekey, at_least, now_ms())
         .map_err(SetupError::Definite)?;
-    drop(ctx.secret);
     let auth = ctx.auth.as_str();
     let xid = ctx.xid;
 
@@ -622,15 +624,19 @@ async fn publish_identity_bundle(
     };
     let path = format!("{dir}/{filename}");
 
+    let bytes = serde_json::to_vec(&bundle).map_err(|e| SetupError::Definite(e.to_string()))?;
+    let device = IdentityFileWrite { filename, bytes, expected };
+    let credential = recipient::prepare_write(state, ms, identity, &ctx.secret.seed, &bundle)
+        .await
+        .map_err(classify)?;
+    drop(ctx.secret);
     if !channels_enabled(state).await {
         return Err(SetupError::Disabled);
     }
-    let bytes = serde_json::to_vec(&bundle).map_err(|e| SetupError::Definite(e.to_string()))?;
-    // The limit covers the signed manifest and all devices of this name.
-    // Stage the larger bundle and validate the exact candidate before replacing
-    // either file. A sibling update racing slot selection must also retry.
+    // The size limit covers all devices and their signed manifest. Commit
+    // both slots together so a conflict or full directory leaves both intact.
     state
-        .write_identity_file_signed(&ms.directory, identity, &filename, &bytes, expected)
+        .write_identity_files_signed(&ms.directory, identity, vec![device, credential])
         .await
         .map_err(classify)?;
     let content_path = format!("{dir}/content.json");

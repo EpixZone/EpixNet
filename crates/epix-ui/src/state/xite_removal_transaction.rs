@@ -407,6 +407,7 @@ impl AppState {
         self.private_channel_changes.send_replace(());
         self.optional_requests.changed.send_replace(());
         self.replace_verified_object_paths(&target.canonical, Vec::new());
+        self.forget_seeding(&target.canonical);
         self.replace_verified_manifest_chains(&target.canonical, HashMap::new());
         self.replace_verified_manifest_contents(&target.canonical, &[]);
         let mut warnings = Vec::new();

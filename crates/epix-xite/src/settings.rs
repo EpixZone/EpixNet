@@ -10,6 +10,10 @@ use std::collections::HashMap;
 /// Transient per-xite cache persisted with settings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Cache {
+    /// A verified newer root was deferred. Do not resume optional uploads
+    /// from an older root just because the node restarted without peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_seed_revision: Option<f64>,
     /// inner_path -> retry count for files that failed to download/verify.
     #[serde(default)]
     pub bad_files: HashMap<String, i64>,

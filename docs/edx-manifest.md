@@ -9,6 +9,9 @@ signed payload and accepted).
 For on-demand signed user directories, see
 [EDX Selective User Sync](edx-user-sync.md).
 
+For lazy file listings and range playback, see
+[Signed optional pages](optional-pages.md).
+
 ## Per-file fields (inside `files` / `files_optional` entries)
 
 | Field | Meaning |

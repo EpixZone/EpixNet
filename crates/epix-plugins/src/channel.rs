@@ -19,6 +19,7 @@
 mod cutover;
 mod directory;
 mod ratchet_control;
+pub(crate) mod recipient;
 mod rescan;
 mod registry;
 pub(crate) use registry::{
@@ -2001,6 +2002,7 @@ impl Plugin for ChannelPlugin {
             Arc::new(ChannelSessionInfo),
             Arc::new(ChannelKeyBundlePublish),
             Arc::new(ChannelKeyLookup),
+            Arc::new(recipient::Lookup),
             Arc::new(directory::ChannelVerifySender),
             Arc::new(ChannelContacts),
             Arc::new(ChannelSend),

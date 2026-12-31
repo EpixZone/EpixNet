@@ -49,7 +49,7 @@ function fixture({ opaque = false, nonceSecurity = true, src = `${A}/index.html?
     wrapper.onMessageInner(Object.assign({ source: inner, origin, data: message }, overrides));
     return message;
   }
-  return { wrapper, window, frame, inner, accepted, directCommands, outgoing, send };
+  return { wrapper, window, document, frame, inner, accepted, directCommands, outgoing, send };
 }
 
 test("another xite in the same WindowProxy cannot reuse the wrapper nonce", () => {
@@ -167,4 +167,301 @@ test("missing and non-HTTP configured origins cannot receive responses", () => {
     f.wrapper.sendInner({ cmd: "response", to: 7, result: "private fixture" });
     assert.equal(f.outgoing.length, 0, String(src));
   }
+});
+
+function pickerFixture(options) {
+  const f = fixture(options);
+  const inputs = [], replies = [];
+  class Input {
+    showPicker() { this.shown = true; }
+    remove() { this.removed = true; }
+  }
+  Input.prototype.oncancel = null;
+  Object.assign(f.window, {
+    isSecureContext: true, ui_restrict: false, HTMLInputElement: Input,
+    navigator: { userActivation: { isActive: true } },
+  });
+  f.document.activeElement = f.frame;
+  f.document.createElement = tag => {
+    assert.equal(tag, "input");
+    return new Input();
+  };
+  f.document.body = { append(input) { inputs.push(input); } };
+  const port = {
+    postMessage(reply) { replies.push({ ...reply }); },
+    close() { this.closed = true; },
+  };
+  function pick(origin = A, overrides = {}) {
+    const data = { cmd: "wrapperPickFile", wrapper_nonce: "fixtureNonce" };
+    f.send(origin, { data, ports: [port], ...overrides });
+    assert.deepEqual(f.accepted, [], "picker commands must stay out of the node command path");
+    assert.deepEqual(f.directCommands, []);
+  }
+  function expectUnavailable(origin) {
+    pick(origin);
+    assert.deepEqual(inputs, []);
+    assert.deepEqual(replies, [{ error: "unavailable" }]);
+    assert.equal(port.closed, true);
+  }
+  return { ...f, inputs, port, replies, pick, expectUnavailable };
+}
+
+test("the file picker replies only on the requesting port, even after navigation", () => {
+  const f = pickerFixture();
+  assert.equal(f.wrapper.canPickFile(), true);
+  f.pick();
+  assert.equal(f.inputs.length, 1);
+  const [input] = f.inputs;
+  assert.equal(input.type, "file");
+  assert.equal(input.hidden, true);
+  assert.equal(input.shown, true);
+  assert.deepEqual(f.replies, []);
+  f.frame.src = B;
+  const file = { name: "sample.txt" };
+  input.files = [file];
+  input.onchange();
+  assert.deepEqual(f.replies, [{ file }]);
+  assert.deepEqual(f.outgoing, []);
+  assert.equal(input.removed, true);
+  assert.equal(f.port.closed, true);
+});
+
+test("multi-file selection stays on the original port and requires a literal opt-in", () => {
+  const request = multiple => {
+    const f = pickerFixture();
+    f.pick(A, {data: {cmd: "wrapperPickFile", wrapper_nonce: "fixtureNonce", multiple}});
+    return f;
+  };
+  const files = [{name:"first.txt"}, {name:"second.txt"}];
+  for (const flag of [true, false, "true", 1]) {
+    const f = request(flag);
+    const [input] = f.inputs;
+    assert.equal(input.multiple, flag === true);
+    f.frame.src = B;
+    input.files = files;
+    input.onchange();
+    const reply = f.replies[0];
+    if (flag === true) assert.deepEqual([...reply.files], files);
+    else assert.deepEqual(reply, {file: files[0]});
+    assert.equal(f.replies.length, 1);
+    assert.equal(f.port.closed, true);
+    assert.equal(input.removed, true);
+    assert.deepEqual(f.outgoing, []);
+  }
+  const f = request(true);
+  f.inputs[0].oncancel();
+  assert.equal(f.replies[0].files.length, 0);
+  assert.equal(f.port.closed, true);
+});
+
+test("cancel and browser refusal release the picker and close the port", () => {
+  const cancel = pickerFixture();
+  cancel.pick();
+  cancel.inputs[0].oncancel();
+  assert.deepEqual(cancel.replies, [{ file: null }]);
+  const refused = pickerFixture();
+  refused.window.HTMLInputElement.prototype.showPicker = () => { throw new Error("refused"); };
+  refused.pick();
+  assert.deepEqual(refused.replies, [{ error: "unavailable" }]);
+  for (const f of [cancel, refused]) {
+    assert.equal(f.inputs[0].removed, true);
+    assert.equal(f.port.closed, true);
+  }
+});
+
+test("file selection requires an authenticated sender and exactly one reply port", () => {
+  const f = pickerFixture();
+  f.pick(B);
+  f.pick(A, { source: {} });
+  f.pick(A, { data: { cmd: "wrapperPickFile", wrapper_nonce: "wrong" } });
+  // A page-supplied ID must not turn a malformed picker request into a node command.
+  const data = { cmd: "wrapperPickFile", wrapper_nonce: "fixtureNonce", id: 7 };
+  for (const ports of [undefined, [], [f.port, pickerFixture().port]]) f.pick(A, { data, ports });
+  assert.deepEqual(f.inputs, []);
+  assert.deepEqual(f.replies, []);
+});
+
+test("file selection requires a secure, isolated frame and browser picker support", () => {
+  for (const [options, origin] of [[{ opaque: true }, "null"], [{ src: "/index.html" }, NODE]]) {
+    const f = pickerFixture(options);
+    assert.equal(f.wrapper.canPickFile(), false, origin);
+    f.expectUnavailable(origin);
+  }
+  for (const disable of [
+    w => { w.ui_restrict = true; },
+    w => { w.isSecureContext = false; },
+    w => { delete w.HTMLInputElement.prototype.showPicker; },
+    w => { delete w.HTMLInputElement.prototype.oncancel; },
+    w => { delete w.navigator.userActivation; },
+  ]) {
+    const f = pickerFixture();
+    disable(f.window);
+    assert.equal(f.wrapper.canPickFile(), false, disable.toString());
+    f.expectUnavailable();
+  }
+});
+
+test("the requesting frame must have focus and a current user gesture", () => {
+  for (const invalidate of [
+    f => { f.document.activeElement = f.document.body; },
+    f => { f.window.navigator.userActivation.isActive = false; },
+  ]) {
+    const f = pickerFixture();
+    invalidate(f);
+    f.expectUnavailable();
+  }
+});
+
+const caller = "epix1talk58lw26c0cyrtuu8axptne2p6zf33s7xxwu";
+const provider = "epix1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sam286y";
+const providerUrl = NODE + "/" + provider + "/?pick=1";
+
+function xitePicker(options) {
+  const f = pickerFixture(options);
+  const sent = [], listeners = new Map();
+  const popup = {
+    opener: f.window,
+    location: { replace(url) { popup.url = url; } },
+    postMessage(message, origin) { sent.push({ ...message, origin }); },
+    close() { this.closed = true; },
+    focus() { this.focused = true; },
+  };
+  f.document.hasFocus = () => true;
+  Object.assign(f.window, {
+    address: caller, top: f.window, MessageChannel: class {},
+    open() { popup.opened = true; return popup; },
+    addEventListener(name, handler) { listeners.set(name, handler); },
+    removeEventListener(name) { listeners.delete(name); },
+    setInterval(fn) { popup.check = fn; },
+    setTimeout(fn) { popup.timeout = fn; },
+    clearInterval() {}, clearTimeout() {},
+  });
+  const data = { cmd: "wrapperOpenPicker", wrapper_nonce: "fixtureNonce", address: provider };
+  const open = (overrides = {}, origin = A) => f.pick(origin, { data, ...overrides });
+  return { ...f, popup, sent, listeners, open, data };
+}
+
+test("cross-Xite picker refuses aliases, invalid checksums and forged frame requests", () => {
+  const f = xitePicker();
+  f.open({}, B);
+  f.open({ source: {} });
+  f.open({ data: { ...f.data, wrapper_nonce: "stale" } });
+  for (const ports of [undefined, [], [f.port, {}]]) f.open({ ports });
+  assert.equal(f.popup.opened, undefined);
+  assert.deepEqual(f.replies, []);
+  for (const address of [123, "talk.epix", provider + "/../", provider.toUpperCase(),
+    provider.slice(0, -1) + "t", "https://foreign.invalid/"]) {
+    const attempt = xitePicker();
+    attempt.open({ data: { ...attempt.data, address } });
+    assert.equal(attempt.popup.opened, undefined);
+    assert.deepEqual(attempt.replies, [{ type: "unavailable" }]);
+    assert.equal(attempt.port.closed, true);
+  }
+});
+
+test("cross-Xite picker requires a focused secure isolated local frame and a gesture", () => {
+  for (const block of [
+    f => { f.document.hasFocus = () => false; },
+    f => { f.document.activeElement = null; },
+    f => { f.frame.contentWindow = {}; },
+    f => { f.window.navigator.userActivation.isActive = false; },
+    f => { f.window.isSecureContext = false; },
+    f => { f.window.ui_restrict = true; },
+    f => { f.window.top = {}; },
+    f => { f.window.location = new URL("https://gateway.invalid/"); },
+    f => { f.window.address = provider; },
+    f => { f.window.open = () => null; },
+  ]) {
+    const f = xitePicker();
+    block(f);
+    f.open();
+    assert.equal(f.popup.opened, undefined, block.toString());
+    assert.deepEqual(f.replies, [{ type: "unavailable" }]);
+    assert.equal(f.port.closed, true);
+  }
+  for (const [options, origin] of [[{ opaque: true }, "null"], [{ src: "/index.html" }, NODE]]) {
+    const f = xitePicker(options);
+    f.open({}, origin);
+    assert.equal(f.popup.opened, undefined);
+  }
+});
+
+test("cross-Xite picker rejects a stale nonce even without site-wide nonce enforcement", () => {
+  const f = xitePicker({ nonceSecurity: false });
+  f.open({ data: { ...f.data, wrapper_nonce: "stale" } });
+  assert.equal(f.popup.opened, undefined);
+  assert.deepEqual(f.replies, [{ type: "unavailable" }]);
+});
+
+test("only the opened wrapper, expected origin, target address and one port can connect", () => {
+  const f = xitePicker();
+  f.open();
+  assert.equal(f.popup.url, providerUrl);
+  assert.equal(f.popup.opener, null);
+  f.popup.check();
+  assert.deepEqual(f.sent, [{ cmd: "wrapperPickerOffer", address: provider, caller, origin: NODE }]);
+  const remote = { close() { this.closed = true; } };
+  const data = { cmd: "wrapperPickerConnected", address: provider };
+  const receive = f.listeners.get("message");
+  const connect = overrides => receive({ source: f.popup, origin: NODE, data, ports: [remote], ...overrides });
+  for (const invalid of [{ source: {} }, { origin: A }, { origin: NODE + "1" },
+    { data: { ...data, address: caller } }, { ports: [] }, { ports: [remote, remote] }]) {
+    connect(invalid);
+    assert.equal(remote.onmessage, undefined);
+  }
+  connect({});
+  assert.equal(typeof remote.onmessage, "function");
+  f.window.navigator.userActivation.isActive = false;
+  const focus = () => f.port.onmessage({ data: { type: "focus" }, ports: [] });
+  focus();
+  assert.equal(f.popup.focused, undefined);
+  f.window.navigator.userActivation.isActive = true;
+  focus();
+  assert.equal(f.popup.focused, true);
+  f.wrapper.newInnerDocument();
+  assert.deepEqual(f.replies, [{ type: "cancel" }]);
+  assert.equal(f.port.closed && remote.closed, true);
+  assert.equal(f.listeners.size, 0);
+});
+
+test("timeouts, closed windows and replaced caller frames cancel without forwarding requests", () => {
+  for (const [change, type] of [
+    [f => f.popup.timeout(), "unavailable"],
+    [f => { f.popup.closed = true; f.popup.check(); }, "cancel"],
+    [f => { f.frame.contentWindow = {}; f.popup.check(); }, "cancel"],
+    [f => { f.window.wrapper_nonce = "replacement"; f.popup.check(); }, "cancel"],
+  ]) {
+    const f = xitePicker();
+    f.open();
+    change(f);
+    assert.deepEqual(f.replies, [{ type }]);
+    assert.equal(f.listeners.size, 0);
+    assert.equal(f.port.closed, true);
+  }
+});
+
+test("a provider binds only an exact local wrapper and the authenticated ready document", () => {
+  const f = xitePicker();
+  f.window.location = new URL(NODE + "/" + caller + "/?pick=1");
+  f.window.MessageChannel = class { port1 = {}; port2 = {}; };
+  const ready = { cmd: "wrapperPickerReady", wrapper_nonce: "fixtureNonce" };
+  const data = { cmd: "wrapperPickerOffer", address: caller, caller: provider };
+  const source = { postMessage() {} };
+  source.top = source;
+  const offer = overrides => f.wrapper.onMessageInner({ source, origin: NODE, ports: [], data, ...overrides });
+  f.send(B, {data:ready, ports:[]});
+  offer({origin: A});
+  assert.equal(f.outgoing.length, 0);
+  f.send(A, {data: ready, ports:[]});
+  for (const invalid of [{ source: {top: source} }, {origin: "null"}, {origin: B},
+    {origin: NODE + "1"}, {data: {...data, address:provider}}, {data: {...data, caller:"foo.epix"}}]) {
+    offer(invalid);
+    assert.equal(f.outgoing.length, 0);
+  }
+  offer({});
+  assert.equal(f.outgoing.length, 1);
+  assert.equal(f.outgoing[0].targetOrigin, A);
+  assert.deepEqual({...f.outgoing[0].message}, {cmd:"wrapperPicker", address:provider});
+  offer({});
+  assert.equal(f.outgoing.length, 1);
 });

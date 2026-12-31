@@ -11,7 +11,7 @@
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
-use bao_tree::io::outboard::PreOrderOutboard;
+use bao_tree::io::outboard::{EmptyOutboard, PreOrderOutboard};
 use bao_tree::io::sync::{
     decode_ranges as bao_decode_ranges, encode_ranges_validated, outboard as bao_outboard,
     valid_ranges as bao_valid_ranges,
@@ -62,6 +62,18 @@ impl OutboardBytes {
     }
 }
 
+/// Emit exactly the same pre-order bytes as `OutboardBytes::from_reader`
+/// directly into a random-access file. The caller verifies the returned root.
+pub(crate) fn write_outboard(data: impl Read, size: u64, sink: impl WriteAt) -> io::Result<ObjId> {
+    let tree = BaoTree::new(size, BLOCK_SIZE);
+    let ob = PreOrderOutboard {
+        tree,
+        root: blake3::Hash::from_bytes([0; 32]),
+        data: sink,
+    };
+    Ok(ObjId(*bao_outboard(data, tree, ob)?.as_bytes()))
+}
+
 /// Convert requested byte ranges to the chunk ranges actually transferred.
 ///
 /// Requests are rounded outward to 16 KiB CHUNK-GROUP boundaries (not
@@ -103,8 +115,8 @@ pub fn encode_slice(
 }
 
 /// Decode a verified slice, writing verified chunk-group bytes into
-/// `target` at their file offsets and captured interior hashes into a
-/// fresh outboard. Fails on the FIRST unverifiable byte — nothing
+/// `target` at their file offsets. Discard verified interior hashes on
+/// this read-only path. Fails on the FIRST unverifiable byte, so nothing
 /// unverified ever reaches `target`.
 ///
 /// `root` + `size` come from the signed manifest, `byte_ranges` must be
@@ -118,10 +130,9 @@ pub fn decode_slice(
 ) -> io::Result<()> {
     let ranges = chunk_ranges(byte_ranges);
     let tree = BaoTree::new(size, BLOCK_SIZE);
-    let ob = PreOrderOutboard::<Vec<u8>> {
+    let ob = EmptyOutboard {
         tree,
         root: blake3::Hash::from_bytes(root.0),
-        data: vec![0; tree.outboard_size() as usize],
     };
     bao_decode_ranges(encoded, &ranges, target, ob).map_err(io::Error::from)
 }
@@ -187,7 +198,22 @@ pub fn valid_ranges(
     data: impl ReadAt,
     within: &ChunkRanges,
 ) -> io::Result<ChunkRanges> {
-    let ob = outboard.as_pre_order();
+    valid_ranges_from(outboard.root, outboard.size, outboard.data.as_slice(), data, within)
+}
+
+/// Check only the requested groups using the on-disk hash index.
+pub(crate) fn valid_ranges_from(
+    root: ObjId,
+    size: u64,
+    index: impl ReadAt,
+    data: impl ReadAt,
+    within: &ChunkRanges,
+) -> io::Result<ChunkRanges> {
+    let ob = PreOrderOutboard {
+        tree: BaoTree::new(size, BLOCK_SIZE),
+        root: blake3::Hash::from_bytes(root.0),
+        data: index,
+    };
     let mut out = ChunkRanges::empty();
     for r in bao_valid_ranges(&ob, data, within) {
         let r = r?;

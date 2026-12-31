@@ -245,6 +245,8 @@ impl NodeRuntime {
         if self.config.offline {
             return Ok(());
         }
+        // Arm before any listener or outbound peer session can serve data.
+        self.state.hold_cached_files_until_sync().await;
         // The loops wait for the routed transport. Reject early manual and
         // on-demand dials too, even if an embedder supplied a TCP transport.
         #[cfg(feature = "tor")]
@@ -785,9 +787,9 @@ async fn dht_announce_xite(
     address: String,
 ) -> usize {
     let key = epix_dht::xite_key(&address);
-    // Directory readers still discover replicas. Claiming the directory for
-    // every partial cache would crowd real replicas out of the peer set.
-    if !claims.is_empty() && !state.selective_user_sync(&address).await {
+    // Directory readers always discover peers. Only announce replicas
+    // and public caches that can answer exact requests.
+    if !claims.is_empty() && state.advertise_user_store(&address).await {
         dht.announce_all(key, claims.as_slice(), rpc.as_ref()).await;
     }
     let mut peers = dht.get_peers(key, rpc.as_ref()).await;
@@ -1368,6 +1370,9 @@ async fn update_xite(
     // a signed update even if it knows no other peers for this xite.
     let ready = nearby_profile || state.has_update_candidate(&address).await;
     if !request.periodic && !ready {
+        // An isolated replica may be the only seed left. There is no
+        // network pass below to finish its startup check in this case.
+        state.finish_cached_seed_check(&address, request.generation).await;
         return None;
     }
     // An OS-only sweep may be cancelled. A manual request that arrived

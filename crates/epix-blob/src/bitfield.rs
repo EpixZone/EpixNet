@@ -23,9 +23,9 @@ const CHUNKS_PER_GROUP: u64 = GROUP_BYTES / 1024;
 /// Bytes per native BLAKE3 chunk (1 KiB).
 const CHUNK_BYTES: u64 = GROUP_BYTES / CHUNKS_PER_GROUP;
 
-/// Safety cap on total groups a peer-supplied bitfield may describe
-/// (2^26 groups = 1 TiB object) so unpacking can't allocate unboundedly.
-pub const MAX_GROUPS: u64 = 1 << 26;
+/// A signed file length fits a nonnegative i64. Runs encode contiguous
+/// groups in constant space, so bound allocations by run count separately.
+pub const MAX_GROUPS: u64 = (i64::MAX as u64).div_ceil(GROUP_BYTES);
 
 /// Safety cap on the number of alternating runs a wire bitfield may
 /// contain. The EDX frame cap already bounds this well below the limit
@@ -212,9 +212,26 @@ impl GroupBits {
     /// Groups present in `other` but not in `self` (the delta a peer
     /// needs after a `HaveRanges` push).
     pub fn added_in(&self, other: &Self) -> Self {
-        let mut out = other.clone();
-        for r in &self.runs {
-            out.remove(r.clone());
+        // A fragmented peer may advertise thousands of runs. Walk the two
+        // sorted lists once instead of rebuilding the result for each run.
+        let mut out = Self::new();
+        let mut present = self.runs.iter().peekable();
+        for wanted in &other.runs {
+            let mut cursor = wanted.start;
+            while let Some(run) = present.peek() {
+                if run.start >= wanted.end {
+                    break;
+                }
+                if cursor < run.start {
+                    out.add(cursor..run.start);
+                }
+                cursor = cursor.max(run.end);
+                if cursor >= wanted.end {
+                    break;
+                }
+                present.next();
+            }
+            out.add(cursor..wanted.end);
         }
         out
     }
@@ -358,6 +375,8 @@ mod tests {
             bits(&[0..1, 2..3, 10..20]),
             bits(&[7..8]),
             GroupBits::complete(1_000_000),
+            GroupBits::complete((2_u64 << 40) + 17),
+            bits(&[MAX_GROUPS - 1..MAX_GROUPS]),
         ] {
             let wire = b.to_wire();
             assert_eq!(GroupBits::from_wire(&wire), Some(b.clone()), "wire {wire:?}");
@@ -420,6 +439,10 @@ mod tests {
         let old = bits(&[0..4]);
         let new = bits(&[0..6, 10..12]);
         assert_eq!(old.added_in(&new).ranges(), &[4..6, 10..12]);
+        let wanted = bits(&[0..2, 4..8, 9..18, 25..28]);
+        let held = bits(&[1..6, 7..10, 13..14, 15..16, 17..24, 26..28]);
+        assert_eq!(held.added_in(&wanted).ranges(), &[0..1, 6..7, 10..13, 14..15, 16..17, 25..26]);
+        assert!(wanted.added_in(&wanted).is_empty());
     }
 
     #[test]

@@ -1914,6 +1914,115 @@ if (window.getComputedStyle(document.body).transform) {
     }
   }
 
+  // Only the node's session-scoped event can update these cards. A page's
+  // request ID, response or notification never identifies a download.
+  class PrerequisiteDownloads {
+    constructor() {
+      this.entries = new Map();
+    }
+
+    create({address, title, required}) {
+      const card = document.createElement("aside");
+      card.className = "notification notification-info prerequisite-download";
+      card.innerHTML = `
+        <div class="sync-heading"><strong></strong><span class="sync-count"></span></div>
+        <bdi></bdi>
+        <div class="sync-track" aria-hidden="true"><i></i><i></i><i></i></div>
+        <progress hidden></progress>
+        <div class="sync-detail"><span role="status"></span><span class="counts"></span></div>
+        <button type="button" aria-label="Hide download status" title="Hide download status">×</button>`;
+      const name = title.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+      card.querySelector("strong").textContent = required ? "Required Xite" : "Optional Xite";
+      card.querySelector("bdi").textContent = name || address;
+      const id = card.querySelector(".sync-count");
+      id.textContent = address.slice(0, 10) + "…" + address.slice(-6);
+      id.title = address;
+      card.querySelector("progress").setAttribute("aria-label", "Files downloaded for " + (name || address));
+      const entry = { card };
+      card.querySelector("button").onclick = () => {
+        card.remove();
+        entry.card = null; // Keep the dismissal across polling updates.
+      };
+      document.querySelector(".notifications").appendChild(card);
+      this.entries.set(address, entry);
+      return entry;
+    }
+
+    update(data) {
+      if (!data || typeof data.address !== "string" || typeof data.title !== "string" ||
+          typeof data.required !== "boolean") return;
+      const {address, status} = data;
+      let entry = this.entries.get(address);
+      if (!entry && status !== "downloading") return;
+      if (!entry) entry = this.create(data);
+      const remove = () => {
+        if (entry.card) entry.card.remove();
+        this.entries.delete(address);
+      };
+      const ready = status === "ready";
+      if (ready && entry.ready) return;
+      entry.ready = ready;
+      clearTimeout(entry.timer);
+      if (!ready && status !== "downloading") return remove();
+      // Polling stops if the requesting page goes away or its wait expires.
+      entry.timer = setTimeout(remove, ready ? 2500 : 15000);
+      if (!entry.card) return;
+      const info = data.clone_status || {};
+      const [stage, label] = this.stage(info, ready);
+      const card = entry.card;
+      card.classList.toggle("notification-done", ready);
+      const text = card.querySelector('[role="status"]');
+      if (text.textContent !== label) text.textContent = label;
+      const track = card.querySelector(".sync-track");
+      Array.from(track.children).forEach((bar, index) => {
+        bar.className = index < stage ? "done" : index === stage ? "active" : "";
+      });
+      this.transfer(card, track, info, ready);
+    }
+
+    stage(info, ready) {
+      if (ready) return [3, "Ready"];
+      if (info.state === "paused") return [0, info.reason === "offline_policy" ? "Offline mode" : "Download paused"];
+      if (info.state === "waiting") {
+        if (info.reason === "files_unavailable") return [2, "Waiting for remaining files"];
+        if (info.reason === "content_unverified") return [1, "Verification failed. Retrying"];
+        if (["tor_bootstrapping", "private_bootstrapping", "private_unavailable"].includes(info.reason)) {
+          return [0, "Waiting for a private connection"];
+        }
+        return [0, "Waiting for a peer"];
+      }
+      if (info.state === "complete") return [2, "Finishing download"];
+      if (info.state === "downloading") return [2, "Downloading"];
+      if (info.peers > 0) return [1, "Requesting Xite information"];
+      return [0, info.state === "discovering" ? "Finding peers" : "Preparing download"];
+    }
+
+    transfer(card, track, info, ready) {
+      const progress = card.querySelector("progress");
+      const counts = [];
+      const total = info.started_task_num;
+      const left = Math.max(info.tasks, info.bad_files || 0);
+      const measured = !ready && Number.isSafeInteger(total) && total > 0 &&
+        Number.isSafeInteger(info.tasks) && left >= 0 && left <= total;
+      progress.hidden = !measured;
+      track.hidden = measured;
+      if (measured) {
+        progress.max = total;
+        progress.value = total - left;
+        counts.push(progress.value + " of " + total + (total === 1 ? " file" : " files"));
+      }
+      const peers = info.peers_serving;
+      if (info.state === "downloading" && Number.isSafeInteger(peers) && peers > 0) {
+        counts.push(peers + (peers === 1 ? " peer" : " peers"));
+      }
+      if (info.state === "waiting" && Number.isSafeInteger(info.next_retry_at)) {
+        const seconds = Math.ceil(info.next_retry_at - Date.now() / 1000);
+        if (seconds > 0) counts.push("Retry in " + seconds + "s");
+      }
+      card.querySelector(".counts").textContent = counts.length ? " · " + counts.join(" · ") : "";
+    }
+  }
+
   Wrapper = (function () {
     function Wrapper(ws_url) {
       this.reloadIframe = bind(this.reloadIframe, this);
@@ -2091,6 +2200,9 @@ if (window.getComputedStyle(document.body).transform) {
           this.renderSyncStatus();
         }
         return;
+      } else if (cmd === "setPrerequisite") {
+        if (!this.prerequisites) this.prerequisites = new PrerequisiteDownloads();
+        return this.prerequisites.update(message.params);
       } else if (cmd === "setSyncStep") {
         if (this.sync_info && message.params.address === (this.address || window.address) &&
             this.sync_info.address === message.params.address) {
@@ -2177,8 +2289,253 @@ if (window.getComputedStyle(document.body).transform) {
       }
     };
 
+    // A user click inside an isolated frame also activates its parent. Let
+    // the top-level browser own the native chooser on hosts which cannot
+    // open it inside a subframe. The File stays in the browser.
+    Wrapper.prototype.canPickFile = function () {
+      var input = window.HTMLInputElement && window.HTMLInputElement.prototype;
+      var origin = this.expectedInnerOrigin();
+      return !!(window.isSecureContext && !window.ui_restrict && origin && origin !== "null" &&
+        origin !== window.location.origin &&
+        window.navigator && window.navigator.userActivation && input &&
+        typeof input.showPicker === "function" && "oncancel" in input);
+    };
+
+    Wrapper.prototype.actionPickFile = function (port, multiple) {
+      var input;
+      function finish(result) {
+        if (input) {
+          input.onchange = input.oncancel = null;
+          input.remove();
+        }
+        try {
+          port.postMessage(result);
+        } finally {
+          port.close();
+        }
+      }
+
+      // A port is scoped to the requesting document. A later navigation
+      // cannot receive the selection through the iframe's WindowProxy.
+      var frame = document.getElementById("inner-iframe");
+      if (!this.canPickFile() || !window.navigator.userActivation.isActive ||
+          !frame || document.activeElement !== frame) {
+        return finish({error: "unavailable"});
+      }
+      input = document.createElement("input");
+      input.type = "file";
+      input.hidden = true;
+      input.multiple = multiple;
+      input.onchange = function () {
+        finish(multiple ? {files: Array.from(input.files)} : {file: input.files[0] || null});
+      };
+      input.oncancel = function () { finish(multiple ? {files: []} : {file: null}); };
+      document.body.append(input);
+      try {
+        input.showPicker();
+      } catch (error) {
+        finish({error: "unavailable"});
+      }
+    };
+
+    // Only wrapper chrome may introduce a caller to another Xite. Each
+    // side derives its own identity from the node's initial render.
+    function pickerAddress(address) {
+      return typeof address === "string" && (address.length === 43 || address.length === 63) &&
+        Wrapper.prototype.xiteOrigin(address) === address + ".epix";
+    }
+
+    function pickerHost(url) {
+      return url.protocol === "https:" && url.hostname !== "content.epix" &&
+        /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.epix$/.test(url.hostname);
+    }
+
+    Wrapper.prototype.xitePickerMode = function () {
+      if (!window.isSecureContext || window.ui_restrict || window.top !== window ||
+          !window.MessageChannel || !window.navigator.userActivation ||
+          !window.wrapper_nonce || !pickerAddress(window.address)) return null;
+      const frame = document.getElementById("inner-iframe");
+      if (!frame || frame.contentWindow !== this.inner) return null;
+      const url = new URL(window.location.href);
+      if (["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+        // Native addresses already fill a DNS label.
+        const prefix = window.address.length === 63 ? "" : "epix-";
+        url.hostname = prefix + window.address + ".localhost";
+        return this.expectedInnerOrigin() === url.origin ? "loopback" : null;
+      }
+      if (!pickerHost(url)) return null;
+      url.hostname = url.hostname.replace(/\.epix$/, ".content.epix");
+      return this.expectedInnerOrigin() === url.origin ? "host" : null;
+    };
+
+    function pickerUrl(mode, address) {
+      const url = new URL("/", window.location.origin);
+      if (mode === "host") url.hostname = address + ".epix";
+      else url.pathname = "/" + address + "/";
+      url.search = "?pick=1";
+      return url;
+    }
+
+    function pickerPage(mode) {
+      if (!mode) return false;
+      const url = pickerUrl(mode, window.address);
+      const page = window.location;
+      return url.origin === page.origin && url.pathname === page.pathname && url.search === page.search;
+    }
+
+    function pickerGesture() {
+      return window.navigator.userActivation.isActive && document.hasFocus() &&
+        document.activeElement === document.getElementById("inner-iframe");
+    }
+
+    function pickerFailure(port) {
+      port.postMessage({type: "unavailable"});
+      port.close();
+    }
+
+    Wrapper.prototype.actionOpenXitePicker = function (message, port) {
+      const mode = this.xitePickerMode();
+      const address = message.address;
+      if (!mode || this.releasePicker || message.wrapper_nonce !== window.wrapper_nonce ||
+          !pickerAddress(address) || !pickerGesture()) return pickerFailure(port);
+
+      // Sever the opener before any provider code can run. This wrapper
+      // retains the fresh proxy and always uses its exact destination origin.
+      const url = pickerUrl(mode, address);
+      let popup;
+      try {
+        popup = window.open("", "_blank", "popup,width=900,height=760");
+        if (!popup) return pickerFailure(port);
+        popup.opener = null;
+        popup.location.replace(url.href);
+      } catch (_) {
+        if (popup) popup.close();
+        return pickerFailure(port);
+      }
+      connectPicker(this, port, popup, url, address);
+    };
+
+    // A relay keeps cancellation bound to the requesting document, even
+    // when the user closes the popup without the provider sending a result.
+    function connectPicker(wrapper, caller, popup, url, address) {
+      const offer = {cmd: "wrapperPickerOffer", address, caller: window.address};
+      const nonce = window.wrapper_nonce;
+      const current = () => nonce === window.wrapper_nonce &&
+        offer.caller === window.address && wrapper.xitePickerMode();
+      let provider;
+      const stop = (type = "cancel") => {
+        if (wrapper.releasePicker !== stop) return;
+        wrapper.releasePicker = null;
+        window.clearTimeout(timeout);
+        window.clearInterval(watch);
+        window.removeEventListener("message", receive);
+        window.removeEventListener("pagehide", leave);
+        if (type) caller.postMessage({type});
+        caller.close();
+        if (provider) provider.close();
+        if (!popup.closed) {
+          // With no opener a cross-origin tab must close itself. Only
+          // the same provider wrapper can receive this control message.
+          popup.postMessage({cmd: "wrapperPickerFinish", address}, url.origin);
+          if (!provider && url.origin === window.location.origin) popup.close();
+        }
+      };
+      const leave = () => stop();
+      function check() {
+        if (!current() || popup.closed) return stop();
+        if (!provider) popup.postMessage(offer, url.origin);
+      }
+      function receive(event) {
+        if (event.source !== popup || event.origin !== url.origin ||
+            !event.data || event.data.address !== address) return;
+        if (!current() || event.data.cmd === "wrapperPickerClosed") return stop();
+        if (provider || event.data.cmd !== "wrapperPickerConnected" ||
+            event.ports.length !== 1) return;
+        provider = event.ports[0];
+        provider.onmessage = event => {
+          // A navigated content frame may never receive its port. Only
+          // a message from the endpoint proves the handoff succeeded.
+          window.clearTimeout(timeout);
+          relay(event, caller);
+        };
+        provider.onmessageerror = leave;
+      }
+      function relay(event, destination) {
+        if (!current()) return stop();
+        const type = event.data && event.data.type;
+        if (event.ports.length) return stop("unavailable");
+        if (type === "focus" && destination !== caller) {
+          if (pickerGesture()) popup.focus();
+          return;
+        }
+        try {
+          if (destination) destination.postMessage(event.data);
+        } catch (_) {
+          return stop("unavailable");
+        }
+        if (type === "cancel" || type === "done" || type === "unavailable") stop(null);
+        else if (!destination) stop("unavailable");
+      }
+
+      wrapper.releasePicker = stop;
+      const timeout = window.setTimeout(() => stop("unavailable"), 90000);
+      const watch = window.setInterval(check, 400);
+      window.addEventListener("message", receive);
+      window.addEventListener("pagehide", leave);
+      caller.onmessage = event => relay(event, provider);
+      caller.onmessageerror = leave;
+    }
+
+    function trustedPickerCaller(event, mode) {
+      if (!event.source || event.source === window || event.source !== event.source.top ||
+          event.ports.length || !pickerAddress(event.data.caller)) return false;
+      if (mode === "loopback") return event.origin === window.location.origin;
+      if (mode !== "host" || typeof event.origin !== "string" ||
+          !event.origin.startsWith("https://")) return false;
+      let url;
+      try { url = new URL(event.origin); } catch (_) { return false; }
+      if (url.origin !== event.origin || !pickerHost(url) || url.port !== window.location.port) return false;
+      const label = url.hostname.slice(0, -5);
+      return !pickerAddress(label) || label === event.data.caller;
+    }
+
+    Wrapper.prototype.acceptXitePicker = function (event) {
+      const mode = this.xitePickerMode();
+      if (!mode || window.opener || event.data.address !== window.address) return;
+      const {source, origin} = event;
+      if (this.pickerSource && (source !== this.pickerSource.window ||
+          origin !== this.pickerSource.origin)) return;
+      if (event.data.cmd === "wrapperPickerFinish") {
+        if (this.pickerSource) window.close();
+        return;
+      }
+      // An already connected app can change its route while the user
+      // browses. Only the initial offer needs the exact picker URL.
+      if (!pickerPage(mode) || !trustedPickerCaller(event, mode)) return;
+      if (this.pickerSource && this.pickerSource.caller !== event.data.caller) return;
+      this.pickerSource = {window: source, origin, caller: event.data.caller};
+      if (this.pickerReady !== window.wrapper_nonce || this.releasePicker) return;
+      this.pickerReady = null;
+      const address = window.address;
+      const channel = new window.MessageChannel();
+      this.inner.postMessage({cmd: "wrapperPicker", address: event.data.caller},
+        this.expectedInnerOrigin(), [channel.port1]);
+      source.postMessage({cmd: "wrapperPickerConnected", address}, origin, [channel.port2]);
+      const release = () => {
+        window.removeEventListener("pagehide", release);
+        this.releasePicker = null;
+        source.postMessage({cmd: "wrapperPickerClosed", address}, origin);
+      };
+      this.releasePicker = release;
+      window.addEventListener("pagehide", release);
+    };
+
     Wrapper.prototype.onMessageInner = function (e) {
       var message;
+      if (e.source !== this.inner && e.data &&
+          (e.data.cmd === "wrapperPickerOffer" || e.data.cmd === "wrapperPickerFinish")) {
+        return this.acceptXitePicker(e);
+      }
       if (!window.postmessage_nonce_security && this.opener_tested === false) {
         if (window.opener && window.opener !== window) {
           this.log("Opener present", window.opener);
@@ -2239,6 +2596,20 @@ if (window.getComputedStyle(document.body).transform) {
       if (message.id !== undefined && !(Number.isSafeInteger(message.id) && message.id >= 0 && message.id < 1000000)) {
         this.log("Invalid inner message id");
         return false;
+      }
+      if (message.cmd === "wrapperOpenPicker") {
+        if (!e.ports || e.ports.length !== 1) return false;
+        return this.actionOpenXitePicker(message, e.ports[0]);
+      }
+      if (message.cmd === "wrapperPickerReady") {
+        if (message.wrapper_nonce === window.wrapper_nonce && e.ports && !e.ports.length &&
+            pickerPage(this.xitePickerMode())) this.pickerReady = window.wrapper_nonce;
+        return;
+      }
+      if (message.cmd.startsWith("wrapperPicker")) return false;
+      if (message.cmd === "wrapperPickFile") {
+        if (!e.ports || e.ports.length !== 1) return false;
+        return this.actionPickFile(e.ports[0], message.multiple === true);
       }
       return this.handleMessage(message);
     };
@@ -4552,40 +4923,42 @@ if (window.getComputedStyle(document.body).transform) {
       return this.loading.showResolveStatus(status);
     };
 
+    Wrapper.prototype.xiteOrigin = function (reference) {
+      var dotted = /\.epix$/i.test(reference);
+      var label = dotted ? reference.slice(0, -5) : reference;
+      var folded = label.toLowerCase();
+      var charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+      // Legacy addresses allow uniform case. The 32-byte Bech32m format
+      // is lowercase with four zero padding bits in its final data word.
+      var native = label.length === 63;
+      var canonicalCase = label === folded || (!native && label === label.toUpperCase());
+      if ((native || label.length === 43) && canonicalCase &&
+          /^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i.test(label) &&
+          (!native || "qs".includes(label.at(-7)))) {
+        var values = [3, 3, 3, 3, 0, 5, 16, 9, 24];
+        for (var i = 5; i < folded.length; i++) values.push(charset.indexOf(folded[i]));
+        var checksum = 1;
+        var generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        for (var value of values) {
+          var high = checksum >>> 25;
+          checksum = ((checksum & 0x1ffffff) << 5) ^ value;
+          for (var bit = 0; bit < 5; bit++) {
+            if ((high >>> bit) & 1) checksum ^= generators[bit];
+          }
+        }
+        if (checksum === (native ? 0x2bc830a3 : 1)) return folded + ".epix";
+      }
+      // Address-shaped labels are never xID names, including bad checksums.
+      if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}$/.test(folded)) return null;
+      if (dotted && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(folded)) return folded + ".epix";
+      return null;
+    };
+
     // Legacy path-form xite links already redirect when followed. Give native
     // hover, copy and open-in-new-tab actions that same destination beforehand.
     // The server still validates navigation and enforces origin permissions.
     Wrapper.prototype.canonicalXiteLink = function (href, base, documentUrl, target) {
-      function xiteOrigin(reference) {
-        var dotted = /\.epix$/i.test(reference);
-        var label = dotted ? reference.slice(0, -5) : reference;
-        var folded = label.toLowerCase();
-        var charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-        // Legacy addresses allow uniform case. The 32-byte Bech32m format
-        // is lowercase with four zero padding bits in its final data word.
-        var native = label.length === 63;
-        var canonicalCase = label === folded || (!native && label === label.toUpperCase());
-        if ((native || label.length === 43) && canonicalCase &&
-            /^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i.test(label) &&
-            (!native || "qs".includes(label.at(-7)))) {
-          var values = [3, 3, 3, 3, 0, 5, 16, 9, 24];
-          for (var i = 5; i < folded.length; i++) values.push(charset.indexOf(folded[i]));
-          var checksum = 1;
-          var generators = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-          for (var value of values) {
-            var high = checksum >>> 25;
-            checksum = ((checksum & 0x1ffffff) << 5) ^ value;
-            for (var bit = 0; bit < 5; bit++) {
-              if ((high >>> bit) & 1) checksum ^= generators[bit];
-            }
-          }
-          if (checksum === (native ? 0x2bc830a3 : 1)) return folded + ".epix";
-        }
-        // Address-shaped labels are never xID names, including bad checksums.
-        if (/^epix1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}$/.test(folded)) return null;
-        if (dotted && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(folded)) return folded + ".epix";
-        return null;
-      }
+      const xiteOrigin = Wrapper.prototype.xiteOrigin;
       if (typeof href !== "string" || !href || href !== href.trim() ||
           /^[?#]/.test(href) || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href) ||
           /[\x00-\x1f\x7f\\]/.test(href)) return null;
@@ -4729,6 +5102,8 @@ if (window.getComputedStyle(document.body).transform) {
     // recovery was the old document's: released, so its late reply cannot
     // navigate the new one.
     Wrapper.prototype.newInnerDocument = function () {
+      if (this.releasePicker) this.releasePicker();
+      this.pickerReady = null;
       this.inner_generation = (this.inner_generation || 0) + 1;
       this.inner_ready = false;
       this.wrapperWsInited = false;
@@ -4789,7 +5164,12 @@ if (window.getComputedStyle(document.body).transform) {
         // Marked before posting: a page that answers the announcement with
         // another innerReady is not announced to twice.
         this.wrapperWsInited = true;
-        return this.sendInner({ "cmd": "wrapperOpenedWebsocket" });
+        return this.sendInner({
+          cmd: "wrapperOpenedWebsocket",
+          filePicker: this.canPickFile(),
+          multipleFiles: this.canPickFile(),
+          xitePicker: !!this.xitePickerMode()
+        });
       }
     };
 
@@ -5054,6 +5434,8 @@ if (window.getComputedStyle(document.body).transform) {
           !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.epix$/.test(domain)) return;
       var url = new URL(window.location.href);
       if (url.protocol !== "http:" && url.protocol !== "https:") return;
+      // Keep the exact origin and address path the picker caller pinned.
+      if (url.search === "?pick=1") return;
       if (url.hostname === address || url.hostname === address + ".epix") {
         // Different origins cannot use replaceState. Replace this history
         // entry once; the new wrapper joins the same node download.
