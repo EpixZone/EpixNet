@@ -41,6 +41,47 @@ The response lists all changes under `modified_files`, with additions
 and removals also identified by `new_files` and `deleted_files`.
 Page requests without the flag see changes to declared root files only.
 
+## Confirm publication to a peer
+
+**Sign** saves the revision on this device. **Publish** succeeds after a
+peer confirms delivery. If no peer confirms, keep the signed files and
+choose **Retry publish** when another peer is online. You can retry the
+same revision without signing it again.
+
+For a root update, EpixNet checks that the accepting peer serves the
+exact signed `content.json`. A peer still fetching required files may
+need time to finish. An earlier or conflicting revision cannot confirm
+the update. Ordinary child manifests also require the signed bytes.
+For inline merge records, a capable peer must acknowledge applying the
+records. It can do so under a newer child manifest.
+
+Optional files remain on demand. Confirmation of a root tells you
+that a peer serves its manifest. It gives no guarantee that anyone
+else has downloaded or retained the optional files.
+
+### WebSocket API
+
+By default, `sitePublish` returns `"ok"` only after confirmation. A
+local save without confirmation returns an error. To get the delivery
+count and digest for an already signed revision, send
+
+```json
+{"inner_path":"content.json","sign":false,"publish_receipt":true}
+```
+
+The response includes `published`, `peers` and `sha512`. The digest uses
+the same 64 hexadecimal characters as a Xite file declaration and covers
+the exact signed manifest offered to peers. The command can return
+after the first confirmation, so `peers` counts confirmations received
+so far. With no confirmation, `published` is false and `peers` is zero.
+Signing and validation errors still fail the command.
+
+For inbox cleanup, publish the root with `publish_receipt` enabled.
+EpixNet records the confirmed target and digest on the current socket.
+The next root publish attempt clears that receipt, even if it fails.
+After reconnecting or changing the root, request a new receipt. A
+digest supplied by the page cannot authorize cleanup.
+
 ## Back up the publishing keys
 
 Keep a secure backup of the publishing profile's master seed, the Xite

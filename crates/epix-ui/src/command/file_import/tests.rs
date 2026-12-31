@@ -277,3 +277,204 @@ async fn partial_previews_stay_visible_and_cannot_be_imported() {
     assert_eq!(entry["name"], "movie.mp4");
     assert!(client.send(json!({"action":"hash","source":"public","inner_path":PUBLIC,"name":"movie.mp4","revision":entry["revision"]})).await.is_err());
 }
+
+const STORED: &str = "data/public/objects/sealed.bin";
+const SEALED: &[u8] = b"ciphertext";
+const PLAIN: &[u8] = b"local input";
+
+impl Client {
+    async fn signed_inbox(
+        temp: &tempfile::TempDir,
+    ) -> (Self, std::path::PathBuf, std::path::PathBuf) {
+        let client = Self::owner(temp).await;
+        let site = client.page.address().unwrap();
+        let state = &client.page.state;
+        let key = state.xite_privatekey(site).await.unwrap();
+        let mut root = state.content(site).await.unwrap();
+        root["optional"] = json!("^data/public/.*");
+        state
+            .write_file(site, "content.json", &serde_json::to_vec(&root).unwrap())
+            .await
+            .unwrap();
+        state.write_file(site, STORED, SEALED).await.unwrap();
+        state.sign_xite(site, &key).await.unwrap();
+        let stored = state.xite_dir(site).unwrap().join(STORED);
+        let inbox = client.prepare("inbox", INBOX).await;
+        let input = temp
+            .path()
+            .join(inbox["directory"].as_str().unwrap())
+            .join("input.txt");
+        fs::write(&input, PLAIN).unwrap();
+        (client, input, stored)
+    }
+
+    async fn publication(&self) {
+        let site = self.page.address().unwrap();
+        let bytes = self
+            .page
+            .state
+            .read_file(site, "content.json")
+            .await
+            .unwrap();
+        self.page.record_test_publication(site, &bytes).await;
+    }
+
+    async fn consume_request(&self) -> Value {
+        let list = self.list("inbox", INBOX).await.unwrap();
+        let file = &list["files"][0];
+        json!({"source":"inbox", "action":"consume", "inner_path":INBOX,
+            "directory_id":list["directory_id"], "name":file["name"], "revision":file["revision"],
+            "sha512":XiteStorage::hash_bytes(PLAIN), "stored_path":STORED,
+            "stored_sha512":XiteStorage::hash_bytes(SEALED)})
+    }
+}
+
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+))]
+#[tokio::test]
+async fn consume_needs_the_current_publication_in_this_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let (client, input, stored) = Client::signed_inbox(&temp).await;
+    let request = client.consume_request().await;
+    assert!(client.send(request.clone()).await.is_err());
+    client.publication().await;
+    let state = &client.page.state;
+    let site = client.page.address().unwrap();
+    let other = Client::for_site(state.clone(), site);
+    assert!(other.send(request.clone()).await.is_err());
+    let key = state.xite_privatekey(site).await.unwrap();
+    state
+        .write_file(site, "changed.txt", b"other changes")
+        .await
+        .unwrap();
+    state.sign_xite(site, &key).await.unwrap();
+    assert!(client.send(request.clone()).await.is_err());
+    client.publication().await;
+    let root = state.xite_dir(site).unwrap().join("content.json");
+    let signed = fs::read(&root).unwrap();
+    fs::write(&root, b"{}").unwrap();
+    assert!(client.send(request.clone()).await.is_err());
+    fs::write(&root, signed).unwrap();
+    assert_eq!(fs::read(&input).unwrap(), PLAIN);
+    assert_eq!(
+        client.send(request.clone()).await.unwrap(),
+        json!({"consumed":true})
+    );
+    assert!(!input.exists());
+    assert_eq!(fs::read(&stored).unwrap(), SEALED);
+    assert!(client.send(request).await.is_err());
+    assert_eq!(fs::read_dir(input.parent().unwrap()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn consume_rejects_wrong_source_content_and_missing_or_unsigned_copies() {
+    let temp = tempfile::tempdir().unwrap();
+    let (client, input, stored) = Client::signed_inbox(&temp).await;
+    client.publication().await;
+    for (field, value) in [
+        ("source", json!("public")),
+        ("inner_path", json!(PUBLIC)),
+        ("name", json!("../input.txt")),
+        ("name", json!("content.json")),
+        ("revision", json!("a".repeat(64))),
+        ("directory_id", json!("f".repeat(64))),
+        ("sha512", json!("0".repeat(64))),
+        ("stored_path", json!("cors-x/objects/copy.bin")),
+        ("stored_path", json!("merged-x/objects/copy.bin")),
+        ("stored_path", json!("data/users/secret.bin")),
+        ("stored_path", json!("data/public/../private.bin")),
+        ("stored_sha512", json!("0".repeat(64))),
+        ("offset", json!(0)),
+        ("unexpected", json!(true)),
+    ] {
+        let mut request = client.consume_request().await;
+        request[field] = value;
+        assert!(client.send(request).await.is_err(), "{field}");
+        assert_eq!(fs::read(&input).unwrap(), PLAIN);
+    }
+    let request = client.consume_request().await;
+    fs::remove_file(&stored).unwrap();
+    assert!(client.send(request.clone()).await.is_err());
+    fs::write(&stored, b"other data").unwrap();
+    assert!(client.send(request.clone()).await.is_err());
+    let mut unsigned = request;
+    unsigned["stored_sha512"] = json!(XiteStorage::hash_bytes(b"other data"));
+    assert!(client.send(unsigned).await.is_err());
+    assert_eq!(fs::read(&input).unwrap(), PLAIN);
+    fs::write(&stored, SEALED).unwrap();
+    let request = client.consume_request().await;
+    fs::rename(&input, temp.path().join("saved.txt")).unwrap();
+    fs::write(&input, PLAIN).unwrap();
+    assert!(client.send(request.clone()).await.is_err());
+    let directory = input.parent().unwrap();
+    fs::rename(directory, temp.path().join("moved")).unwrap();
+    fs::create_dir(directory).unwrap();
+    fs::write(&input, PLAIN).unwrap();
+    assert!(client.send(request).await.is_err());
+    assert_eq!(fs::read(&input).unwrap(), PLAIN);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn isolate_does_not_unlink_an_explorer_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("inbox");
+    fs::create_dir(&folder).unwrap();
+    let open = || Directory::open(temp.path(), "inbox", false).unwrap();
+    let input = folder.join("input.txt");
+    fs::write(&input, PLAIN).unwrap();
+    let before = File::open(&input).unwrap();
+    fs::rename(&input, temp.path().join("old")).unwrap();
+    fs::write(&input, b"replacement").unwrap();
+    assert!(directory::Isolation::begin(open(), "input.txt".into(), before).is_err());
+    assert_eq!(fs::read(&input).unwrap(), b"replacement");
+    let isolate = || {
+        directory::Isolation::begin(open(), "input.txt".into(), File::open(&input).unwrap())
+            .unwrap()
+    };
+    let pending = isolate();
+    fs::write(&input, b"new input").unwrap();
+    pending.remove().unwrap();
+    assert_eq!(fs::read(&input).unwrap(), b"new input");
+    let pending = isolate();
+    fs::write(&input, b"arrived later").unwrap();
+    drop(pending);
+    assert_eq!(fs::read(&input).unwrap(), b"arrived later");
+    assert!(open().names(true).is_err());
+    assert_eq!(open().names(false).unwrap(), ["input.txt"]);
+    let recovery = fs::read_dir(&folder)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().is_dir())
+        .unwrap();
+    assert_eq!(
+        fs::read(recovery.path().join("input.txt")).unwrap(),
+        b"new input"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[tokio::test]
+async fn consume_rejects_links_and_marked_partial_objects() {
+    use rustix::fs::{fsetxattr, XattrFlags};
+    let temp = tempfile::tempdir().unwrap();
+    let (client, input, stored) = Client::signed_inbox(&temp).await;
+    client.publication().await;
+    let link = temp.path().join("linked");
+    for path in [&stored, &input] {
+        let request = client.consume_request().await;
+        fs::hard_link(path, &link).unwrap();
+        assert!(client.send(request).await.is_err());
+        fs::remove_file(&link).unwrap();
+        let file = File::open(path).unwrap();
+        if fsetxattr(&file, epix_blob::partial::MARKER, b"1", XattrFlags::CREATE).is_ok() {
+            assert!(client.send(client.consume_request().await).await.is_err());
+            rustix::fs::fremovexattr(&file, epix_blob::partial::MARKER).unwrap();
+        }
+        assert_eq!(fs::read(&input).unwrap(), PLAIN);
+    }
+}

@@ -116,6 +116,48 @@ impl AppState {
         })
     }
 
+    /// Keep the verified declaration, active profile and destination stable
+    /// while the caller checks its root receipt and retires an inbox file.
+    #[cfg(any(unix, windows))]
+    pub(crate) async fn lock_published_import(
+        &self,
+        address: &str,
+        caller: &str,
+        stored_path: &str,
+        stored_sha512: &str,
+        size: u64,
+    ) -> Result<impl Send + 'static, String> {
+        const INVALID: &str = "The signed root no longer confirms this stored file";
+        let draft = self.lock_optional_draft(address, caller, stored_path).await?;
+        let file = self
+            .verified_file_declaration(&draft.site, stored_path, VerifiedDeclarationSection::File)
+            .ok_or(INVALID)?;
+        if !file.optional
+            || file.entry["sha512"] != stored_sha512
+            || file.entry["size"].as_u64() != Some(size)
+            || file.entry.get("piecemap").is_some()
+        {
+            return Err(INVALID.into());
+        }
+        // A normal include may change independently of the confirmed root.
+        // Only a digest-pinned optional page can extend that receipt.
+        if file.governing != "content.json" {
+            let pin = self
+                .with_verified_manifest(&draft.site, "content.json", |root| {
+                    epix_xite::optional_page::page_digest(root, &file.governing).map(str::to_owned)
+                })
+                .flatten()
+                .ok_or(INVALID)?;
+            let matches = self.with_verified_manifest(&draft.site, &file.governing, |page| {
+                epix_xite::XiteStorage::hash_bytes(epix_content::dumps_content(page).as_bytes()) == pin
+            });
+            if matches != Some(true) {
+                return Err(INVALID.into());
+            }
+        }
+        Ok(draft)
+    }
+
     pub(crate) async fn join_public_file(
         &self,
         address: &str,

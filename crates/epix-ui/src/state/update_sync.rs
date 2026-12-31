@@ -9,7 +9,7 @@ use std::time::Duration;
 /// The exact bytes verified at the start of this pass and the identity
 /// of the parsed manifest used by the live host monitor.
 pub struct VerifiedRoot {
-    pub(super) bytes: Vec<u8>,
+    pub(super) bytes: Arc<Vec<u8>>,
     pub(super) fingerprint: epix_blob::ObjId,
 }
 

@@ -5792,6 +5792,7 @@ fn now_secs() -> i64 {
 /// actually started (the progress denominator), `done` counts completed
 /// dials, `published` counts acceptors. `origin` is the progress routing
 /// (None = silent re-broadcast).
+#[derive(Default)]
 struct PublishRun {
     origin: Option<Option<u64>>,
     published: usize,
@@ -5819,6 +5820,9 @@ impl PublishRun {
 }
 
 pub(crate) struct PublishOptions {
+    /// An author needs evidence of delivery. Background relays and pool
+    /// offers keep their own acknowledgement rules.
+    confirm: bool,
     pub(crate) limit: usize,
     pub(crate) exhaustive: bool,
     pub(crate) expected_modified: Option<f64>,
@@ -5827,6 +5831,7 @@ pub(crate) struct PublishOptions {
 
 #[derive(Clone)]
 struct PublishJob {
+    confirmation: Confirmation,
     address: String,
     wire_address: String,
     inner_path: String,
@@ -5835,6 +5840,55 @@ struct PublishJob {
     payload: Arc<UpdatePayload>,
     sender_peers: Arc<Vec<String>>,
     edx: Arc<dyn EdxFetcher>,
+}
+
+#[derive(Clone)]
+enum Confirmation {
+    Ack,
+    Root(Arc<VerifiedRoot>),
+    Child,
+}
+
+impl PublishJob {
+    /// Update acknowledges a staged root, a duplicate and a newer version
+    /// identically. Require the same peer to serve our exact signed snapshot.
+    /// CheckRoot uses a fresh challenge, falling back to GetSigned on older
+    /// peers. Wait briefly for the receiver to commit its required files.
+    async fn confirms_publication(&self, peer: &PeerAddr) -> bool {
+        match &self.confirmation {
+            Confirmation::Ack => true,
+            Confirmation::Child => matches!(
+                self.edx.fetch_signed_attempt(peer.clone(), &self.wire_address, &self.inner_path).await,
+                Ok(Some(bytes)) if bytes == *self.body
+            ),
+            Confirmation::Root(root) => {
+                for wait_ms in [0, 150, 450, 1200, 3000, 5000] {
+                    if wait_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    }
+                    let reply = self.edx.check_root_attempt(
+                        peer.clone(), &self.wire_address, Some(root),
+                    ).await;
+                    match reply {
+                        Ok(Some(SignedReply::Unchanged)) => return true,
+                        Ok(Some(SignedReply::Bytes(bytes))) if bytes == *self.body => return true,
+                        Ok(Some(SignedReply::Bytes(bytes))) => {
+                            // Rechecking cannot help if a different revision
+                            // already won at this timestamp or a newer one.
+                            let version = serde_json::from_slice::<Value>(&bytes).ok()
+                                .and_then(|root| root["modified"].as_f64());
+                            if version.is_none_or(|modified| modified >= self.modified) {
+                                return false;
+                            }
+                        }
+                        Ok(None) | Err(AttemptError::Deferred(_)) => continue,
+                        Err(AttemptError::Failed(_)) => return false,
+                    }
+                }
+                false
+            }
+        }
+    }
 }
 
 struct PushAttempt {
@@ -6040,8 +6094,7 @@ impl<T> Drop for AbortOnDropJoin<T> {
 /// rode that push; migrating the propagation-hint layer to EDX is separate,
 /// and the re-broadcast flood + beacon + periodic resync still spread updates.)
 async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
-    let PushAttempt { job,
-    peer } = attempt;
+    let PushAttempt { job, peer } = attempt;
     // A child ACK is an availability receipt: the receiver holds the Update
     // open while it pulls required files over this same session, so a child
     // or payload-bearing push gets a second file budget on top of the dial.
@@ -6062,30 +6115,31 @@ async fn push_update_to_peer(attempt: PushAttempt) -> PushOutcome {
     // The push owns any reverse-transfer holds. Run it independently so the
     // UI deadline can return without cancelling an in-flight receiver pull.
     let mut push = AbortOnDropJoin::new(tokio::spawn(async move {
-            match job
-            .edx
-                .push_update(
-                    peer.clone(),
-                    &job.wire_address,
-                    &job.inner_path,
-                job.body,
-                job.modified,
-                job.payload,
-                // Only our addresses of this peer's transport class.
-                Arc::new(AppState::fitting_self_addrs(&job.sender_peers, &peer)),
-                push_progress,
-                )
-                .await
-            {
-                Ok(payload_aware) => PushOutcome::Accepted(peer, payload_aware),
-                Err(EdxPushError::Refused(e)) => PushOutcome::Refused(peer, e),
-                Err(EdxPushError::Busy {
-                message,
-                retry_after,
-            }) => PushOutcome::Deferred(peer, message, retry_after),
-                Err(EdxPushError::Unreachable(_)) => PushOutcome::Unreachable(peer),
+        let result = job.edx.push_update(
+            peer.clone(),
+            &job.wire_address,
+            &job.inner_path,
+            job.body.clone(),
+            job.modified,
+            job.payload.clone(),
+            Arc::new(AppState::fitting_self_addrs(&job.sender_peers, &peer)),
+            push_progress,
+        ).await;
+        match result {
+            Ok(payload_aware) => {
+                if job.confirms_publication(&peer).await {
+                    PushOutcome::Accepted(peer, payload_aware)
+                } else {
+                    PushOutcome::Deferred(peer, "signed revision not confirmed".into(), None)
+                }
             }
-        }));
+            Err(EdxPushError::Refused(e)) => PushOutcome::Refused(peer, e),
+            Err(EdxPushError::Busy { message, retry_after }) => {
+                PushOutcome::Deferred(peer, message, retry_after)
+            }
+            Err(EdxPushError::Unreachable(_)) => PushOutcome::Unreachable(peer),
+        }
+    }));
     match tokio::time::timeout(deadline, push.handle_mut()).await {
         Ok(Ok(outcome)) => {
             drop(push.disarm());
@@ -14893,6 +14947,7 @@ impl AppState {
                 return;
             }
             let _ = state.publish_body_to(&key, &path, Arc::unwrap_or_clone(signed), payload, PublishOptions {
+                confirm: false,
                 limit: 3,
                 exhaustive: false,
                 expected_modified: Some(modified),
@@ -15242,7 +15297,7 @@ impl AppState {
                 .filter(|root| Some(*root) == view.content.as_ref()
                     && root.get("address").and_then(Value::as_str) == Some(verification_key))
                 .and_then(LivePeerCounts::fingerprint)
-                .map(|fingerprint| Arc::new(VerifiedRoot { bytes, fingerprint }))
+                .map(|fingerprint| Arc::new(VerifiedRoot { bytes: Arc::new(bytes), fingerprint }))
         } else {
             None
         };
@@ -31942,6 +31997,18 @@ impl AppState {
         origin: Option<u64>,
         exhaustive: bool,
     ) -> Result<usize, String> {
+        self.publish_with_receipt(address, inner_path, origin, exhaustive)
+            .await
+            .map(|(peers, _)| peers)
+    }
+
+    pub(crate) async fn publish_with_receipt(
+        self: &Arc<Self>,
+        address: &str,
+        inner_path: &str,
+        origin: Option<u64>,
+        exhaustive: bool,
+    ) -> Result<(usize, String), String> {
         let (merge_deltas, merge_receipts) = self.merge_deltas(address, inner_path).await?;
         let payload = UpdatePayload {
             diffs: self.take_diffs(address, inner_path).await,
@@ -31950,12 +32017,13 @@ impl AppState {
             require_merge_delivery: false,
             defer_required_fetch: false,
         };
-        let result = self
+        let (result, digest) = self
             .publish_to(
                 address,
                 inner_path,
                 payload,
                 PublishOptions {
+                    confirm: true,
                     limit: 20,
                     exhaustive,
                     expected_modified: None,
@@ -31966,7 +32034,7 @@ impl AppState {
         if result.payload_aware > 0 {
             self.acknowledge_merge_snapshots(address, merge_receipts).await;
         }
-        Ok(result.delivered())
+        Ok((result.delivered(), digest))
     }
 
     /// Publish to at most `limit` connectable peers per batch. The
@@ -31990,7 +32058,7 @@ impl AppState {
         inner_path: &str,
         payload: UpdatePayload,
         options: PublishOptions,
-    ) -> Result<PublishResult, String> {
+    ) -> Result<(PublishResult, String), String> {
         let body = {
             let xites = self.xites.read().await;
             let xite = xites.get(address).ok_or("nothing to publish")?;
@@ -32005,13 +32073,16 @@ impl AppState {
                         || root.get(epix_content::publisher::POLICY).is_some()
                         || epix_content::signers::required(root) != Ok(1)
                 });
-                if protected {
+                if protected || options.confirm {
                     if stored.as_ref() != active {
                         return Err("Sign or revert content.json edits before publishing".into());
                     }
                     // A local draft may have been adopted without validating
                     // its signatures. Peer publication always needs the proof.
                     let canonical = canonical_address(active, address);
+                    if !address.ends_with(".epix") && address != canonical {
+                        return Err("The signed root belongs to a different Xite".into());
+                    }
                     let addr = Address::parse(canonical).map_err(|e| e.to_string())?;
                     Xite::new(addr, xite.storage.clone())
                         .stage_content(&body)
@@ -32022,14 +32093,18 @@ impl AppState {
             }
             body
         };
+        // Capture the digest before handing off the immutable bytes. A
+        // concurrent sign may replace content.json during the network call.
+        let digest = if options.confirm { XiteStorage::hash_bytes(&body) } else { String::new() };
         let run = self
             .publish_body_to(address, inner_path, body, payload, options)
             .await?;
-        Ok(PublishResult {
+        let result = PublishResult {
             published: run.published,
             payload_aware: run.payload_aware,
             requires_payload_ack: run.requires_payload_ack,
-        })
+        };
+        Ok((result, digest))
     }
 
     /// Publish an immutable caller-captured file snapshot. Pool outbox delivery
@@ -32059,6 +32134,7 @@ impl AppState {
                     ..UpdatePayload::default()
                 },
                 PublishOptions {
+                    confirm: false,
                     limit,
                     exhaustive,
                     expected_modified: None,
@@ -32088,10 +32164,17 @@ impl AppState {
         const MAX_PUBLISH_DIALS: usize = 100;
         // The version we're publishing: sent with the update so receivers can
         // short-circuit, and used for the offline-peer propagation hint.
-        let modified = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|c| c.get("modified").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
+        let (modified, fingerprint) = {
+            let parsed = serde_json::from_slice::<Value>(&body).ok();
+            let modified = parsed.as_ref().and_then(|c| c["modified"].as_f64()).unwrap_or(0.0);
+            let fingerprint = if options.confirm && inner_path == "content.json" {
+                Some(parsed.as_ref().and_then(LivePeerCounts::fingerprint)
+                    .ok_or("Could not fingerprint the signed root")?)
+            } else {
+                None
+            };
+            (modified, fingerprint)
+        };
         if options.expected_modified.is_some_and(|expected| expected != modified) {
             return Ok(PublishRun {
                 origin: None,
@@ -32120,12 +32203,14 @@ impl AppState {
         // EDX is the sole propagation transport now; without it there is no
         // push path (the msgpack update was retired). EPIX_EDX=0 therefore
         // disables publishing, which is the intended clean-cut behavior.
-        let edx = self
-            .edx_fetcher
-            .read()
-            .await
-            .clone()
-            .ok_or("publishing requires EDX (it is disabled)")?;
+        let Some(edx) = self.edx_fetcher.read().await.clone() else {
+            if options.confirm {
+                let run = PublishRun { origin: options.progress, ..PublishRun::default() };
+                self.publish_progress(address, &run, None);
+                return Ok(run);
+            }
+            return Err("publishing requires EDX (it is disabled)".into());
+        };
         let mut options = options;
         let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
         let pool = if inner_path == "content.json" || inner_path.ends_with("/content.json") {
@@ -32166,7 +32251,17 @@ impl AppState {
             attempted: 0,
             refusals: Vec::new(),
         };
+        let confirmation = if let Some(fingerprint) = fingerprint {
+            Confirmation::Root(Arc::new(VerifiedRoot { bytes: body.clone(), fingerprint }))
+        } else if options.confirm && !requires_payload_ack {
+            Confirmation::Child
+        } else {
+            // A merge ACK proves delivery of the actual inline records, which
+            // can legitimately be applied against a newer child manifest.
+            Confirmation::Ack
+        };
         let job = PublishJob {
+            confirmation,
             address: address.to_string(),
             wire_address: if address.ends_with(".epix") { hint_key } else { address.to_string() },
             inner_path: inner_path.to_string(),
@@ -32176,11 +32271,9 @@ impl AppState {
             sender_peers,
             edx,
         };
-        self.publish_progress(address, &run, total.min(options.limit.max(1)));
+        self.publish_progress(address, &run, Some(total.min(options.limit.max(1))));
         self.run_publish_pool(&job, &pool, &options, &mut run).await;
-        // Close the bar against what was actually attempted (idempotent when
-        // the loop already emitted this exact event on its last candidate).
-        self.publish_progress(address, &run, run.done);
+        self.publish_progress(address, &run, None);
         Ok(run)
     }
 
@@ -32250,27 +32343,19 @@ impl AppState {
             .collect()
     }
 
-    /// Emit a publish progress event ("Content published to X/Y peers.").
-    /// `target` is what has actually been dialed (the batches entered so
-    /// far), NOT the whole candidate pool - a successful publish must read
-    /// "5/20 peers", not "5/100" against candidates that were never dialed.
-    fn publish_progress(&self, address: &str, run: &PublishRun, target: usize) {
+    /// The wrapper displays a success checkmark at 100 percent. Finishing
+    /// an unsuccessful batch can still leave more candidates to try.
+    fn publish_progress(&self, address: &str, run: &PublishRun, target: Option<usize>) {
         let Some(origin) = run.origin else { return };
-        if target == 0 {
-            return;
-        }
-        // No dial counters: how many of the first batch answered is plumbing,
-        // not progress the author cares about. One acceptance means the
-        // network has the update (acceptors that commit re-gossip it), so
-        // the message flips to done at the first success.
-        let message = if run.delivered() {
-            "Changes published to the network."
-        } else {
-            "Publishing changes to the network..."
+        let (message, percent) = match target {
+            _ if run.delivered() => ("Changes published to the network.", 100),
+            None => ("No peer confirmed this publication.", -1),
+            Some(0) => return,
+            Some(count) => ("Publishing changes to the network...", (100 * run.done / count).min(99) as i64),
         };
         self.push_event_routed(
             "progress",
-            json!(["publish", message, (100 * run.done / target) as i64]),
+            json!(["publish", message, percent]),
             None,
             Some(address.to_string()),
             None,
@@ -32308,7 +32393,7 @@ impl AppState {
                     &mut accepted, &mut failed,
                 );
             }
-            self.publish_progress(&job.address, run, run.attempted);
+            self.publish_progress(&job.address, run, Some(run.attempted));
             // For a regular update one acceptance is enough. A merge update
             // needs an explicit payload-aware acceptance before the remaining
             // dials can leave the author's critical path.
@@ -33873,6 +33958,7 @@ impl AppState {
                 &finish.inner_path,
                 relay,
                 PublishOptions {
+                    confirm: false,
                     limit: 3,
                     exhaustive: false,
                     expected_modified: Some(finish.expected_modified),
@@ -38920,6 +39006,8 @@ mod tests {
     include!("state/child_promotion_tests.rs");
     include!("state/optional_page_tests.rs");
     include!("state/startup_seeding_tests.rs");
+    #[cfg(any(unix, windows))]
+    include!("state/tests/publish_receipt.rs");
 
     /// The xID xite asks for an identity's RLN commitment before the chain
     /// link exists, so a minted address not linked yet counts as held.
@@ -44078,6 +44166,7 @@ mod tests {
         async fn run(mode: u8, peer: PeerAddr) -> PushOutcome {
             push_update_to_peer(PushAttempt {
                 job: PublishJob {
+                    confirmation: Confirmation::Ack,
                     address: "1Site".into(),
                     wire_address: "1Site".into(),
                     inner_path: "content.json".into(),
@@ -44115,6 +44204,7 @@ mod tests {
         let released = Arc::new(tokio::sync::Notify::new());
         let cancelled = tokio::spawn(push_update_to_peer(PushAttempt {
             job: PublishJob {
+                confirmation: Confirmation::Ack,
                 address: "1Site".into(),
                 wire_address: "1Site".into(),
                 inner_path: "content.json".into(),

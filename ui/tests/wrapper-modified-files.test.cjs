@@ -61,6 +61,8 @@ test("Explorer changes are listed without signing until the owner chooses Sign &
   requests[1].reply("ok");
   assert.equal(requests[2].cmd, "sitePublish");
   assert.equal(requests[2].params.sign, false);
+  assert.equal(panel.label, "Publishing…");
+  requests[2].reply("ok");
   advance(5000);
   wrapper.pollModifiedFiles();
   requests[3].reply({modified_files: []});
@@ -105,4 +107,21 @@ test("closed notices stay collapsed and stale actions cannot sign after ownershi
   wrapper.xite_info.settings.own = false;
   panel.submit();
   assert.equal(requests.length, 1);
+});
+
+test("a local signature stays retryable until a peer confirms it", () => {
+  const {wrapper, requests, panel} = fixture();
+  wrapper.sitePublish("content.json");
+  panel.submit();
+  assert.equal(requests.length, 1);
+  wrapper.renderModifiedFiles({modified_files: []});
+  assert.equal(panel.title, "Waiting for a peer");
+  requests[0].reply({error: "No peer confirmed"});
+  wrapper.renderModifiedFiles({modified_files: []});
+  assert.equal(panel.label, "Retry publish");
+  panel.submit();
+  assert.equal(requests[1].cmd, "sitePublish");
+  assert.equal(requests[1].params.sign, false);
+  requests[1].reply("ok");
+  assert.equal(panel.visible, false);
 });

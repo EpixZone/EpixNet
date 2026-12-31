@@ -308,6 +308,14 @@ const GATEWAY_READ_COMMANDS: &[&str] = &[
     "siteList",
 ];
 
+/// Only the most recent root publication on this socket can authorize a
+/// follow-up operation. Do not let an older in-flight push restore a receipt.
+#[derive(Default)]
+struct Publication {
+    attempt: u64,
+    confirmed: Option<(String, String)>,
+}
+
 /// Per-connection context handed to every command.
 pub struct WsSession {
     pub state: Arc<AppState>,
@@ -341,6 +349,7 @@ pub struct WsSession {
     /// The latest wallet signing prompt belongs to this wrapper socket.
     signer_prompt: std::sync::Mutex<Option<crate::state::xite_signers::WalletPrompt>>,
     staging: std::sync::Mutex<file_join::Receipts>,
+    publication: Arc<tokio::sync::Mutex<Publication>>,
     /// Bind an in-flight thumbnail fill to the user who looked it up.
     pub(crate) avatar_user: std::sync::OnceLock<String>,
     /// Bind native profile commands to the original local user and canonical xite.
@@ -390,12 +399,35 @@ impl WsSession {
             browser_proxy: false,
             signer_prompt: Default::default(),
             staging: Default::default(),
+            publication: Default::default(),
             avatar_user: Default::default(),
             local_profile_scope: Default::default(),
             merger_setting: Default::default(),
             xid_box: Default::default(),
             admin: false,
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) async fn publication_guard(
+        &self,
+        address: &str,
+        root_bytes: &[u8],
+    ) -> Result<impl Send + 'static, String> {
+        let digest = epix_xite::XiteStorage::hash_bytes(root_bytes);
+        let publication = self.publication.clone().lock_owned().await;
+        if !publication.confirmed.as_ref().is_some_and(|(site, hash)| {
+            site == address && hash == &digest
+        }) {
+            return Err("Publish this signed root to a peer before removing the import".into());
+        }
+        Ok(publication)
+    }
+
+    #[cfg(all(test, any(unix, windows)))]
+    async fn record_test_publication(&self, address: &str, root_bytes: &[u8]) {
+        let digest = epix_xite::XiteStorage::hash_bytes(root_bytes);
+        self.publication.lock().await.confirmed = Some((address.to_owned(), digest));
     }
 
     pub(crate) fn direct_desktop(&self) -> bool {
@@ -2921,22 +2953,31 @@ impl WsCommand for XitePublish {
         let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
         let sign = p.get("sign").and_then(|v| v.as_bool()).unwrap_or(true);
         let inner_path = s.state.content_inner_path(&address, &inner_path).await;
+        let receipt = p.get("publish_receipt").and_then(Value::as_bool) == Some(true);
+        let attempt = if inner_path == "content.json" {
+            let mut publication = s.publication.lock().await;
+            publication.confirmed = None;
+            publication.attempt = publication.attempt.wrapping_add(1);
+            Some(publication.attempt)
+        } else {
+            None
+        };
+        let progress = |message: &str, percent: i64| {
+            s.state.push_event_routed(
+                "progress",
+                json!(["publish", message, percent]),
+                None,
+                Some(address.clone()),
+                None,
+                Some(s.id),
+            );
+        };
         if sign {
             // Signing re-registers the xite's objects and rebuilds its
             // database, a second or two on a big xite, and the page hears
             // nothing until the publish starts. Open the publish toast now,
             // under the key publish_progress uses, so its "Publishing"
             // message replaces this one in place.
-            let progress = |message: &str, percent: i64| {
-                s.state.push_event_routed(
-                    "progress",
-                    json!(["publish", message, percent]),
-                    None,
-                    Some(address.clone()),
-                    None,
-                    Some(s.id),
-                );
-            };
             progress("Signing changes...", 0);
             let signed: Result<(), String> = async {
                 // `"stored"` = use the xite key saved in users.json (see sign_for).
@@ -2982,31 +3023,35 @@ impl WsCommand for XitePublish {
         }
         // Exhaustive: a user is watching this publish fail, so walk past the
         // first batch of dead candidates instead of giving up at 20.
-        let published = s.state.publish(&address, &inner_path, Some(s.id), true).await?;
-        // Fresh siteInfo so the page re-renders post-publish (the sidebar's
-        // sign/publish panel and modified-files list reset) - EpixNet's
-        // `xite.updateWebsocket()` at the end of cbSitePublish.
+        let result = s.state.publish_with_receipt(&address, &inner_path, Some(s.id), true).await;
         s.state.push_xite_info(&address).await;
-        // The page checks for the literal "ok" (EpixNet's actionSitePublish
-        // responds "ok"; the peer count arrives as a notification - to the
-        // publishing page only, like EpixNet's self.cmd).
-        if published > 0 {
-            // One acceptance means the network has it: the acceptor
-            // re-gossips on commit and the periodic sync covers the rest,
-            // while the remaining dials of the batch finish in the
-            // background. A peer count here would just be dial plumbing.
-            // No "it will spread" note either - the progress line that lands
-            // just before this already says it reached the network.
+        let (peers, sha512) = result.inspect_err(|_| {
+            if sign {
+                progress("Publication failed.", -1);
+            }
+        })?;
+        let published = peers > 0;
+        const UNCONFIRMED: &str = "Saved locally. No peer confirmed this publication. Retry publishing.";
+        if published {
+            if let Some(attempt) = attempt.filter(|_| receipt) {
+                let target = s.state.canonical_key(&address).await;
+                let mut publication = s.publication.lock().await;
+                if publication.attempt != attempt {
+                    return Err("A newer publish has replaced this receipt".into());
+                }
+                publication.confirmed = Some((target, sha512.clone()));
+            }
             s.state.push_notification_to(s.id, "done", "Changes published.", 5000);
         } else {
-            s.state.push_notification_to(
-                s.id,
-                "info",
-                "Content publish failed: no peers reachable right now. It will spread on the next sync.",
-                7000,
-            );
+            s.state.push_notification_to(s.id, "error", UNCONFIRMED, 7000);
         }
-        Ok(Value::from("ok"))
+        if receipt {
+            Ok(json!({ "published": published, "peers": peers, "sha512": sha512 }))
+        } else if published {
+            Ok(Value::from("ok"))
+        } else {
+            Err(UNCONFIRMED.into())
+        }
     }
 }
 

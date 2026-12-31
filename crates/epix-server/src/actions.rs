@@ -231,11 +231,12 @@ async fn dispatch(
             // admin socket. `sign:false` - the CLI signs via `siteSign`, so this
             // publishes the already-signed content.json as-is (CLI semantics).
             let live_params =
-                serde_json::json!({ "inner_path": inner_path, "sign": false });
-            if let Some(_reply) =
+                serde_json::json!({ "inner_path": inner_path, "sign": false, "publish_receipt": true });
+            if let Some(reply) =
                 admin_call(data_root, "sitePublish", Some(address), live_params).await?
             {
-                println!("{inner_path} published via the running node [live]");
+                let count = confirmed_peers(&reply)?;
+                println!("{inner_path} published to {count} peer(s) via the running node [live]");
                 return Ok(());
             }
             // Offline path: no node running, so this command drives the publish.
@@ -252,7 +253,7 @@ async fn dispatch(
             // `publish()` pushes over. The long-running node installs it during
             // fileserver boot (ensure_edx_serve); this one-shot command boots no
             // fileserver, so we must open the object store + fetcher ourselves,
-            // or publish() fails with "publishing requires EDX (it is disabled)".
+            // or publish() cannot confirm delivery.
             // No choker: an offline publish needs no reciprocity accounting.
             if let Some(dir) = state.data_root_path() {
                 let node_key = epix_runtime::edx::node_key(&state).await;
@@ -269,8 +270,7 @@ async fn dispatch(
             let content_path = state.content_inner_path(address, &inner_path).await;
             let published = state.publish(address, &content_path, None, true).await?;
             if published == 0 {
-                return Err("no peers reachable right now - the update spreads on the next sync"
-                    .into());
+                return Err("Saved locally. No peer confirmed this publication. Retry publishing.".into());
             }
             println!("{content_path} published to {published} peer(s)");
             Ok(())
@@ -599,6 +599,18 @@ async fn admin_call(
     Ok(Some(result))
 }
 
+// An older running node also returned "ok" on a local-only publish.
+// Require the explicit peer count so a mixed-version CLI cannot report a false success.
+fn confirmed_peers(reply: &serde_json::Value) -> Result<u64, String> {
+    if reply == "ok" {
+        return Err("The running node cannot confirm delivery. Update the node and retry.".into());
+    }
+    reply["peers"]
+        .as_u64()
+        .filter(|count| *count > 0 && reply["published"] == true)
+        .ok_or_else(|| "No peer confirmed this publication. Retry publishing.".into())
+}
+
 /// Open the node state offline: data dir + user + the served-xite registry.
 async fn open_state(version: &str) -> Result<Arc<AppState>, String> {
     // The root captured for live admin dispatch can become stale if a move
@@ -648,6 +660,21 @@ async fn connect(ip: &str, port: &str) -> Result<epix_edx::conn::Conn, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_publish_requires_confirmed_peers() {
+        use serde_json::json;
+        for reply in [
+            json!("ok"),
+            json!(null),
+            json!({"published": true, "peers": 0}),
+            json!({"published": false, "peers": 1}),
+            json!({"published": true, "peers": "1"}),
+        ] {
+            assert!(confirmed_peers(&reply).is_err());
+        }
+        assert_eq!(confirmed_peers(&json!({"published":true, "peers":1})), Ok(1));
+    }
 
     async fn open_fixture_state(root: &std::path::Path) -> Result<Arc<AppState>, String> {
         let lease = epix_ui::data_relocation::DataRootLease::acquire(root)

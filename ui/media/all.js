@@ -4829,6 +4829,8 @@ if (window.getComputedStyle(document.body).transform) {
       var pending = this.pending_socket_close = {};
       this.modified_scan = null;
       this.modified_scan_due = 0;
+      if (this.publishing_root) this.retry_root = true;
+      this.publishing_root = null;
       this.connection_probe = null;
       if (this.sync_panel) this.sync_panel.hidden = true;
       this.wrapperWsInited = false;
@@ -5634,6 +5636,8 @@ if (window.getComputedStyle(document.body).transform) {
         this.updateModifiedPanel();
       } else if (!now_own && was_own) {
         this.modified_scan = null;
+        this.publishing_root = null;
+        this.retry_root = false;
         this.infopanel.hide();
       }
       if (this.loading.screen_visible && xite_info.settings.size > xite_info.size_limit * 1024 * 1024) {
@@ -5699,10 +5703,17 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.sitePublish = function (inner_path) {
-      return this.ws.cmd("sitePublish", {
-        "inner_path": inner_path,
-        "sign": false
+      if (this.publishing_root || window.ui_restrict || !this.xite_info.settings.own) return false;
+      const request = this.publishing_root = {};
+      this.renderModifiedFiles({modified_files: []});
+      this.ws.cmd("sitePublish", {inner_path, sign: false}, result => {
+        if (this.publishing_root !== request) return;
+        this.publishing_root = null;
+        this.retry_root = result !== "ok";
+        this.renderModifiedFiles({modified_files: []});
+        this.modified_scan_due = 0;
       });
+      return false;
     };
 
     // Reuse the five-second status timer. One request at a time, with
@@ -5730,6 +5741,18 @@ if (window.getComputedStyle(document.body).transform) {
 
     Wrapper.prototype.renderModifiedFiles = function (result) {
       const files = result.modified_files;
+      // Signing clears the on-disk diff. Keep the signed update visible
+      // until a peer confirms it, and retry without asking for another key.
+      if (this.publishing_root || (!files.length && this.retry_root)) {
+        const waiting = !!this.publishing_root;
+        this.infopanel.setTitle(waiting ? "Waiting for a peer" : "Publication unconfirmed",
+          "Changes are signed and saved on this device.");
+        this.infopanel.setClosedNum("…");
+        this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+        this.infopanel.setAction(waiting ? "Publishing…" : "Retry publish",
+          () => waiting ? false : this.sitePublish("content.json"));
+        return;
+      }
       if (!files.length) return this.infopanel.hide();
       const added = new Set(result.new_files || []);
       const deleted = new Set(result.deleted_files || []);
@@ -5754,10 +5777,7 @@ if (window.getComputedStyle(document.body).transform) {
           return false;
         }
         this.siteSign("content.json", ok => {
-          if (ok) {
-            this.notifications.add("sign", "done", "content.json Signed!", 5000);
-            this.sitePublish("content.json");
-          }
+          if (ok) this.sitePublish("content.json");
         });
         return false;
       });

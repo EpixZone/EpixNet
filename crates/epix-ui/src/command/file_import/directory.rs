@@ -40,7 +40,7 @@ impl Directory {
         &self.0
     }
 
-    pub(super) fn names(&self) -> io::Result<Vec<String>> {
+    pub(super) fn names(&self, inbox: bool) -> io::Result<Vec<String>> {
         use rustix::fs::{statat, AtFlags, Dir, FileType};
         let mut names = Vec::new();
         for (index, entry) in Dir::read_from(&self.0)?.enumerate() {
@@ -54,6 +54,11 @@ impl Directory {
             }
             let stat = statat(&self.0, raw, AtFlags::SYMLINK_NOFOLLOW)?;
             let kind = FileType::from_raw_mode(stat.st_mode);
+            if inbox && kind.is_dir() && raw.to_bytes().starts_with(b".epix-import-") {
+                // A verification may have temporarily moved the file. Do
+                // not report a removal, including after an interrupted move.
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             if kind.is_file() {
                 names.push(
                     raw.to_str()
@@ -129,7 +134,7 @@ impl Directory {
         self.pins.last().expect("nonempty import path")
     }
 
-    pub(super) fn names(&self) -> io::Result<Vec<String>> {
+    pub(super) fn names(&self, _inbox: bool) -> io::Result<Vec<String>> {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         let mut names = Vec::new();
@@ -187,4 +192,173 @@ pub(super) fn identity(file: &File) -> io::Result<String> {
         info.ftCreationTime.dwHighDateTime,
         info.ftCreationTime.dwLowDateTime
     ))
+}
+
+/// A private holding directory prevents a second Explorer copy to the
+/// original name from being unlinked. Keep the original handle alive and
+/// compare inodes after the rename, which itself changes ctime.
+#[cfg(unix)]
+pub(super) struct Isolation {
+    pub(super) file: File,
+    inbox: Directory,
+    name: String,
+    private: File,
+    private_name: String,
+    pending: bool,
+}
+
+#[cfg(unix)]
+fn move_exclusive(from: &File, to: &File, name: &str) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags};
+        renameat_with(from, name, to, name, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (from, to, name);
+        Err(io::Error::other("Exclusive rename unavailable"))
+    }
+}
+
+#[cfg(unix)]
+impl Isolation {
+    pub(super) fn begin(inbox: Directory, name: String, file: File) -> io::Result<Self> {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags};
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| io::Error::other(UNSAFE))?;
+        let private_name = format!(".epix-import-{}", hex::encode(nonce));
+        mkdirat(inbox.handle(), private_name.as_str(), Mode::RWXU)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let private = openat(inbox.handle(), private_name.as_str(), flags, Mode::empty())?;
+        let private = File::from(private);
+        use std::os::unix::fs::MetadataExt;
+        if private.metadata()?.mode() & 0o077 != 0 {
+            return Err(io::Error::other(UNSAFE));
+        }
+        let mut held = Self {
+            inbox,
+            name,
+            file,
+            private,
+            private_name,
+            pending: false,
+        };
+        if !held.owns_directory()? {
+            return Err(io::Error::other(UNSAFE));
+        }
+        move_exclusive(held.inbox.handle(), &held.private, &held.name)?;
+        held.pending = true;
+        held.check()?;
+        Ok(held)
+    }
+
+    fn owns_directory(&self) -> io::Result<bool> {
+        use rustix::fs::{fstat, statat, AtFlags};
+        let held = fstat(&self.private)?;
+        let current = statat(
+            self.inbox.handle(),
+            self.private_name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        Ok((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino))
+    }
+
+    fn check(&self) -> io::Result<()> {
+        use rustix::fs::{fstat, statat, AtFlags};
+        let opened = fstat(&self.file)?;
+        let moved = statat(&self.private, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if !self.owns_directory()?
+            || opened.st_dev != moved.st_dev
+            || opened.st_ino != moved.st_ino
+            || opened.st_nlink != 1
+        {
+            return Err(io::Error::other(UNSAFE));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(mut self) -> io::Result<()> {
+        use rustix::fs::{unlinkat, AtFlags};
+        self.check()?;
+        unlinkat(&self.private, self.name.as_str(), AtFlags::empty())?;
+        self.pending = false;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Isolation {
+    fn drop(&mut self) {
+        use rustix::fs::{unlinkat, AtFlags};
+        // On error, including cancellation, restore without overwriting a
+        // concurrent copy. If the name is taken, preserve both for review.
+        if self.pending && move_exclusive(&self.private, self.inbox.handle(), &self.name).is_err() {
+            return;
+        }
+        if !self.owns_directory().unwrap_or(false) {
+            return;
+        }
+        let _ = unlinkat(
+            self.inbox.handle(),
+            self.private_name.as_str(),
+            AtFlags::REMOVEDIR,
+        );
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct Isolation {
+    pub(super) file: File,
+    _inbox: Directory,
+}
+
+#[cfg(windows)]
+impl Isolation {
+    pub(super) fn begin(inbox: Directory, name: String, original: File) -> io::Result<Self> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+        };
+        // The read-only opener denies DELETE sharing. Reopen for disposition
+        // and require the caller to check the revision again on this handle.
+        drop(original);
+        let file = File::options()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(inbox.path.join(name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(UNSAFE));
+        }
+        Ok(Self {
+            file,
+            _inbox: inbox,
+        })
+    }
+
+    pub(super) fn remove(self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: The verified handle has DELETE access and stays open for
+        // the call. The information class, pointer and byte count agree.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                self.file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }

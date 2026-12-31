@@ -171,8 +171,8 @@ async fn sidebar_publish_only_and_sign_publish_reach_a_real_peer() {
             .await,
         "ok"
     );
-    // Root push acknowledgement follows staging; wait for its actual commit.
-    let received = wait_for_title(&receiver, "Published").await;
+    // The caller must not see success while the peer is still staging.
+    let received: Value = serde_json::from_slice(&receiver.storage.read("content.json").unwrap()).unwrap();
     assert_eq!(received["title"], "Published");
     assert!(epix_content::verify_signer(&received, &sender.address));
 
@@ -312,12 +312,14 @@ async fn directory_developer_delivers_signed_html_to_the_owner_over_edx() {
 async fn sidebar_zero_peer_publish_reports_failure_without_success() {
     let node = Node::start(&manifest(100, "No peers", json!({})), &[]).await;
     let mut events = node.state.subscribe_events();
-    // Legacy callers expect an acknowledgement; the notification carries the
-    // actual peer outcome and must never advertise a successful publication.
-    assert_eq!(
-        node.command("sitePublish", json!({"sign":false})).await,
-        "ok"
-    );
+    let registry = CommandRegistry::with_defaults();
+    let session = WsSession::new_wrapper(node.state.clone(), Some(node.address.clone()));
+    let error = registry.dispatch(&session, "sitePublish", &json!({"sign":false}), 1_000_001)
+        .await.unwrap_err();
+    assert!(error.contains("No peer confirmed"), "{error}");
+    let receipt = node.command("sitePublish", json!({"sign":false, "publish_receipt":true})).await;
+    assert_eq!(receipt["published"], false);
+    assert_eq!(receipt["peers"], 0);
     let mut failed = false;
     while let Ok(event) = events.try_recv() {
         let value: Value = serde_json::from_str(&event.payload).unwrap();
@@ -325,7 +327,7 @@ async fn sidebar_zero_peer_publish_reports_failure_without_success() {
             assert_ne!(value["params"][0], "done");
             failed |= value["params"][1]
                 .as_str()
-                .is_some_and(|text| text.contains("no peers reachable"));
+                .is_some_and(|text| text.contains("No peer confirmed"));
         }
     }
     assert!(
