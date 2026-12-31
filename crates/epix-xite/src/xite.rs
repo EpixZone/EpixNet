@@ -2400,64 +2400,90 @@ impl Xite {
         // durable index commit per file. Bound the outstanding eviction holds
         // and never keep a write transaction open across file IO.
         const CLAIM_BATCH: usize = 128;
+        let mut small = store.small_manifest_batch(now);
         let mut pending = Vec::new();
         let mut holds = Vec::new();
         let mut registered = 0usize;
         let mut skipped = 0usize;
-        for key in ["files", "files_optional"] {
-            let Some(entries) = content.get(key).and_then(Value::as_object) else { continue };
-            for (rel, e) in entries {
-                let path = format!("{dir_prefix}{rel}");
-                if epix_content::verify::is_vcs_control_path(&path) {
-                    continue; // never stored, so never served
-                }
-                let Some(id) =
-                    e.get("b3").and_then(Value::as_str).and_then(epix_blob::ObjId::from_hex)
-                else {
-                    continue; // pre-EDX entry: nothing to register
-                };
-                let Some(size) = e
-                    .get("size")
-                    .and_then(epix_content::verify::exact_nonnegative_size)
-                    .and_then(|size| u64::try_from(size).ok())
-                else {
-                    skipped += 1;
-                    continue;
-                };
+        let entries = ["files", "files_optional"]
+            .into_iter()
+            .filter_map(|key| content.get(key).and_then(Value::as_object))
+            .flatten();
+        for (rel, entry) in entries {
+            let path = format!("{dir_prefix}{rel}");
+            if epix_content::verify::is_vcs_control_path(&path) {
+                continue; // never stored, so never served
+            }
+            let Some(id) = entry
+                .get("b3")
+                .and_then(Value::as_str)
+                .and_then(epix_blob::ObjId::from_hex)
+            else {
+                continue; // pre-EDX entry: nothing to register
+            };
+            let Some(size) = entry
+                .get("size")
+                .and_then(epix_content::verify::exact_nonnegative_size)
+                .and_then(|size| u64::try_from(size).ok())
+            else {
+                skipped += 1;
+                continue;
+            };
+            let result = if epix_blob::bundle::is_bundleable(size) {
+                self.register_small_entry(&mut small, id, &path, size)
+            } else {
                 let hold = store.hold_eviction(id);
-                match self.register_entry(store, id, &path, size, now) {
-                    Ok(true) => {
-                        registered += 1;
-                        pending.push(id);
-                        holds.push(hold);
-                    }
-                    Ok(false) => skipped += 1,
-                    Err(error) => {
-                        // Keep ownership of the entries that succeeded before
-                        // the error, just as with individual claims.
-                        store.claim_manifests(&pending).map_err(Error::Io)?;
-                        return Err(error);
-                    }
+                let result = self.register_large_entry(store, id, &path, size, now);
+                if matches!(result, Ok(true)) {
+                    pending.push(id);
+                    holds.push(hold);
                 }
-                if pending.len() == CLAIM_BATCH {
-                    store.claim_manifests(&pending).map_err(Error::Io)?;
-                    holds.clear();
-                    pending.clear();
+                result
+            };
+            match result {
+                Ok(true) => registered += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => {
+                    // Keep ownership of the entries that succeeded before
+                    // the error, just as with individual claims.
+                    store.claim_manifests(&pending)?;
+                    small.finish()?;
+                    return Err(error);
                 }
             }
+            if pending.len() == CLAIM_BATCH {
+                store.claim_manifests(&pending)?;
+                holds.clear();
+                pending.clear();
+            }
         }
-        store.claim_manifests(&pending).map_err(Error::Io)?;
+        store.claim_manifests(&pending)?;
+        small.finish()?;
         Ok((registered, skipped))
     }
 
-    /// Register one local file as the object `id`. The caller holds it out
-    /// of eviction until the group's manifest claims commit. Small files
-    /// insert into slabs, files >= the bundle cutoff are adopted where they
+    fn register_small_entry(
+        &self,
+        batch: &mut epix_blob::store::SmallManifestBatch<'_>,
+        id: epix_blob::ObjId,
+        path: &str,
+        size: u64,
+    ) -> Result<bool> {
+        // The bounded read checks the marker and file type on the open
+        // descriptor. Avoid a redundant path stat.
+        let Ok(bytes) = self.storage.read_bounded(path, size) else {
+            return Ok(false);
+        };
+        Ok(bytes.len() as u64 == size && batch.add(id, bytes)?)
+    }
+
+    /// The caller holds this object out of eviction until the group's
+    /// manifest claims commit. Large files are adopted where they
     /// lie (the file in the xite tree IS the object's bytes - nothing is
     /// copied or linked). Returns whether it was registered - a `false` is a
     /// missing/mismatched local file, which simply stays fetchable from the
     /// swarm instead.
-    fn register_entry(
+    fn register_large_entry(
         &self,
         store: &epix_blob::store::Store,
         id: epix_blob::ObjId,
@@ -2468,62 +2494,50 @@ impl Xite {
         if !self.storage.exists(path) {
             return Ok(false);
         }
-        if epix_blob::bundle::is_bundleable(size) {
-            let Ok(bytes) = self.storage.read_bounded(path, size) else {
-                return Ok(false);
-            };
-            if bytes.len() as u64 != size || epix_blob::ObjId::of(&bytes) != id {
-                return Ok(false);
-            }
-            store
-                .insert_bytes(id, epix_blob::Ns::Plain, &bytes, now)
-                .map_err(Error::Io)?;
-        } else {
-            let Ok(path) = self.storage.path(path) else {
-                return Ok(false);
-            };
-            // Already adopted as this exact file, and revalidate has just
-            // re-proven it. `of_file` below hashes the whole file only to
-            // rediscover an id we are holding right here, so on a node with a
-            // large xite that is a second full read of the tree at every
-            // startup - on top of revalidate's. Skip straight to the claim.
-            // Any doubt (different path, incomplete, not extern) answers
-            // false and falls through to the full check.
-            if store.is_extern_at(id, &path).unwrap_or(false) {
-                return Ok(true);
-            }
-            // A fresh adopt hashes the whole file and refuses one that does
-            // not hash to `id` (the root covers the length too), so it is the
-            // only read a new file needs. Hashing it with `of_file` first, as
-            // this used to, read every newly signed file twice.
-            let file_matches = || {
-                matches!(epix_blob::ObjId::of_file(&path),
-                    Ok((actual, actual_size)) if actual == id && actual_size == size)
-            };
-            match store.adopt_extern(id, epix_blob::Ns::Plain, &path, now) {
-                Ok(true) => {}
-                Ok(false) => {
-                    // A record already existed, so the adopt returned without
-                    // reading this file. Check it here before claiming.
-                    if !file_matches() {
-                        return Ok(false);
-                    }
-                    // If the record is a store-side copy of this same file,
-                    // hand the space back and read through to the tree
-                    // instead. No-op for anything else.
-                    store.reclaim_duplicate(id, &path, now).map_err(Error::Io)?;
+        let Ok(path) = self.storage.path(path) else {
+            return Ok(false);
+        };
+        // Already adopted as this exact file, and revalidate has just
+        // re-proven it. `of_file` below hashes the whole file only to
+        // rediscover an id we are holding right here, so on a node with a
+        // large xite that is a second full read of the tree at every
+        // startup - on top of revalidate's. Skip straight to the claim.
+        // Any doubt (different path, incomplete, not extern) answers
+        // false and falls through to the full check.
+        if store.is_extern_at(id, &path).unwrap_or(false) {
+            return Ok(true);
+        }
+        // A fresh adopt hashes the whole file and refuses one that does
+        // not hash to `id` (the root covers the length too), so it is the
+        // only read a new file needs. Hashing it with `of_file` first, as
+        // this used to, read every newly signed file twice.
+        let file_matches = || {
+            matches!(epix_blob::ObjId::of_file(&path),
+                Ok((actual, actual_size)) if actual == id && actual_size == size)
+        };
+        match store.adopt_extern(id, epix_blob::Ns::Plain, &path, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A record already existed, so the adopt returned without
+                // reading this file. Check it here before claiming.
+                if !file_matches() {
+                    return Ok(false);
                 }
-                // Keep the old outcome for every failure: a file that is not
-                // `id` is a stale or missing local copy (fetch it from the
-                // swarm), while a matching file that still failed to adopt is
-                // a real error. The adopt can fail before hashing, e.g. when
-                // the previous version's object still claims this path.
-                Err(error) => {
-                    if !file_matches() {
-                        return Ok(false);
-                    }
-                    return Err(Error::Io(error));
+                // If the record is a store-side copy of this same file,
+                // hand the space back and read through to the tree
+                // instead. No-op for anything else.
+                store.reclaim_duplicate(id, &path, now).map_err(Error::Io)?;
+            }
+            // Keep the old outcome for every failure: a file that is not
+            // `id` is a stale or missing local copy (fetch it from the
+            // swarm), while a matching file that still failed to adopt is
+            // a real error. The adopt can fail before hashing, e.g. when
+            // the previous version's object still claims this path.
+            Err(error) => {
+                if !file_matches() {
+                    return Ok(false);
                 }
+                return Err(Error::Io(error));
             }
         }
         Ok(true)

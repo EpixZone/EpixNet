@@ -238,3 +238,41 @@ fn signed_large_optional_file_streams_and_reseeds_only_the_requested_tail() {
     reader.encode_slice(id, ranges, &mut relayed, 6).unwrap();
     assert_eq!(relayed, encoded);
 }
+
+#[test]
+fn signed_optional_files_cross_batches_and_recheck_sources_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = epix_crypt::privatekey_to_address(PRIVKEY).unwrap();
+    let root = dir.path().join(&address);
+    let mut xite = Xite::new(Address::parse(address).unwrap(), XiteStorage::new(&root));
+    xite.content = Some(serde_json::json!({"optional": "data/public/.*"}));
+    std::fs::create_dir_all(root.join("data/public")).unwrap();
+    let path = |n| format!("data/public/report{n:04}.txt");
+    let data = |n| format!("Report {n:04}");
+    for n in 0..520 {
+        std::fs::write(root.join(path(n)), data(n)).unwrap();
+    }
+    xite.sign(PRIVKEY, 1.0).unwrap();
+    let content = signed_content(&xite);
+    assert_eq!(content["files_optional"].as_object().unwrap().len(), 520);
+    let register = |store: &Store, now| {
+        xite.edx_register_verified_manifest(store, "content.json", &content, now).unwrap()
+    };
+    let store = Store::open(dir.path().join("store")).unwrap();
+    assert_eq!(register(&store, 1), (520, 0));
+    drop(store);
+
+    // Even a cache hit cannot make a local draft count as verified.
+    std::fs::write(root.join(path(2)), b"not trusted").unwrap();
+    std::fs::remove_file(root.join(path(501))).unwrap();
+    let reopened = Store::open(dir.path().join("store")).unwrap();
+    assert_eq!(register(&reopened, 2), (518, 2));
+    assert!(!reopened.contains(ObjId::of(b"not trusted")).unwrap());
+    assert_eq!(reopened.manifest_owned_ids().unwrap().len(), 520);
+    for n in [0, 2, 255, 256, 501, 519] {
+        let bytes = data(n).into_bytes();
+        let id = ObjId::of(&bytes);
+        assert_eq!(reopened.read_bytes(id, 3).unwrap(), bytes);
+        assert!(reopened.release_manifest_and_delete_unowned(id).unwrap());
+    }
+}

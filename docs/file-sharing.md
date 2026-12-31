@@ -76,6 +76,22 @@ group of peers can continue serving an old version until one of them
 receives the newer signed manifest. There is no fixed time limit on that
 delay. Cache cleanup cannot recall copies saved elsewhere.
 
+## Registering local files at startup
+
+After checking the signed manifests, the node registers small files
+in groups of up to 256 distinct objects or 2 MiB, whichever comes first.
+This applies to required and optional files across Xites. Each local file
+must match its declared size and BLAKE3 ID, even if another path has the
+same ID. Missing or mismatched files stay eligible for download.
+
+On a cold import the node syncs each group of appended bytes before
+committing the corresponding index rows together. A crash before commit
+leaves an unindexed tail that the store truncates when reopening. On a
+warm start it compares the stored bytes with the verified local copy.
+It repairs damaged records and leaves valid, pinned entries alone.
+Scanning a pinned file does not count as reading it for cache eviction.
+The normal seeding checks and individual sharing preferences still apply.
+
 ## Changing a preference
 
 Send a boolean `sharing` to apply one choice to the entire selection. The

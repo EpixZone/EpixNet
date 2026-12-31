@@ -1192,6 +1192,8 @@ struct VerifiedXiteIndex {
     stale: bool,
 }
 
+type VerifiedStoreIndexes = Vec<(String, VerifiedXiteIndex)>;
+
 /// The outcome of resolving a verification pass's xID names: the map the
 /// verifier gets, plus the names whose absence is "could not ask" rather than
 /// "the chain said no" (see [`AppState::resolve_xid_names_deferrable`]).
@@ -22901,7 +22903,6 @@ impl AppState {
         // The activation write guard waits for every in-flight manifest/tree
         // mutation and prevents new membership or filesystem changes until
         // the verified indexes and Store are exposed together.
-        let mut verified = Vec::with_capacity(active.len());
         let mut registrations = Vec::with_capacity(active.len());
         let mut authorized = std::collections::HashSet::new();
         let mut desired_manifest_ids = std::collections::HashSet::new();
@@ -22961,10 +22962,9 @@ impl AppState {
                 Address::parse(candidate.canonical.clone())
                     .map_err(|error| error.to_string())?,
                 candidate.storage.clone(),
-                index.manifests.clone(),
+                index,
             ));
             tally.xites = tally.xites.saturating_add(1);
-            verified.push((candidate.canonical.clone(), index));
         }
         // Retained removal roots are deliberately absent from the serving
         // registry. Their authenticated Extern rows may still be the only
@@ -22984,7 +22984,7 @@ impl AppState {
             }
             removal_roots.extend(roots);
         }
-        let (registered, skipped) = Self::reconcile_and_register_verified_store(
+        let (registered, skipped, verified) = Self::reconcile_and_register_verified_store(
             store.clone(),
             authorized,
             registrations,
@@ -23833,10 +23833,10 @@ impl AppState {
     async fn reconcile_and_register_verified_store(
         store: Arc<epix_blob::store::Store>,
         authorized: std::collections::HashSet<(epix_blob::ObjId, PathBuf)>,
-        registrations: Vec<(Address, XiteStorage, Vec<VerifiedManifestUnit>)>,
+        registrations: Vec<(Address, XiteStorage, VerifiedXiteIndex)>,
         removal_roots: Vec<PathBuf>,
-    ) -> Result<(usize, usize), String> {
-        tokio::task::spawn_blocking(move || -> Result<(usize, usize), String> {
+    ) -> Result<(usize, usize, VerifiedStoreIndexes), String> {
+        tokio::task::spawn_blocking(move || {
             let entries = store.extern_entries().map_err(|error| error.to_string())?;
             for entry in entries {
                 store
@@ -23861,9 +23861,14 @@ impl AppState {
             let now = now_secs().max(0) as u64;
             let mut registered = 0usize;
             let mut skipped = 0usize;
-            for (address, storage, manifests) in registrations {
+            // Pass ownership of the verified indexes through this worker.
+            // Avoid a second deep copy of every signed declaration
+            // while the activation gate is held.
+            let mut verified = Vec::with_capacity(registrations.len());
+            for (address, storage, index) in registrations {
+                let canonical = address.to_string();
                 let xite = Xite::new(address, storage);
-                for manifest in manifests {
+                for manifest in &index.manifests {
                     // A single manifest that cannot register (a malformed
                     // declared path, an unregisterable entry) skips with a
                     // warning: its files stay on the xite tree and simply
@@ -23890,8 +23895,9 @@ impl AppState {
                         }
                     }
                 }
+                verified.push((canonical, index));
             }
-            Ok((registered, skipped))
+            Ok((registered, skipped, verified))
         })
         .await
         .map_err(|error| format!("Store reconciliation task failed: {error}"))?
@@ -24039,7 +24045,7 @@ impl AppState {
 
     fn install_verified_store_indexes(
         &self,
-        indexes: Vec<(String, VerifiedXiteIndex)>,
+        indexes: VerifiedStoreIndexes,
     ) {
         let mut paths: HashMap<epix_blob::ObjId, Vec<ObjectDeclarationCandidate>> =
             HashMap::new();
@@ -24060,8 +24066,8 @@ impl AppState {
                 canonical.clone(),
                 index
                     .manifests
-                    .iter()
-                    .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
+                    .into_iter()
+                    .map(|manifest| (manifest.inner_path, manifest.content))
                     .collect(),
             );
             chains.insert(canonical, index.manifest_chains.into_iter().collect());
