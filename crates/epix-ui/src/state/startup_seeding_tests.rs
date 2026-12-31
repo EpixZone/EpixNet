@@ -4,8 +4,8 @@ mod startup_seeding {
         store::{Store, StoreConfig},
         ObjId,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tokio::sync::mpsc;
 
     const OLD: &[u8] = b"cached video";
     const KEEP: &[u8] = b"unchanged audio";
@@ -24,6 +24,9 @@ mod startup_seeding {
         key: String,
         storage: XiteStorage,
         dir: tempfile::TempDir,
+        hints: Arc<tokio::sync::Mutex<epix_propagation::PropagationStore>>,
+        pushes: mpsc::UnboundedSender<(PeerAddr, String, Arc<Vec<u8>>)>,
+        sent: mpsc::UnboundedReceiver<(PeerAddr, String, Arc<Vec<u8>>)>,
     }
 
     impl Replica {
@@ -32,8 +35,16 @@ mod startup_seeding {
             let key = epix_crypt::new_seed();
             let site = epix_crypt::privatekey_to_address(&key).unwrap();
             let storage = XiteStorage::new(dir.path().join("data").join(&site));
-            let state = AppState::new("test");
+            let state = AppState::with_data_dir("test", dir.path());
+            let hints = Arc::new(tokio::sync::Mutex::new(
+                epix_propagation::PropagationStore::new(),
+            ));
+            state.set_prop_store(hints.clone());
+            let (pushes, sent) = mpsc::unbounded_channel();
             let replica = Self {
+                hints,
+                pushes,
+                sent,
                 state,
                 site,
                 key,
@@ -81,20 +92,12 @@ mod startup_seeding {
             &self,
             answers: Vec<Result<Option<Vec<u8>>, String>>,
         ) -> Result<bool, String> {
-            self.probe(answers, None).await
-        }
-
-        async fn probe(
-            &self,
-            answers: Vec<Result<Option<Vec<u8>>, String>>,
-            proof: Option<(Vec<u8>, Arc<AtomicBool>)>,
-        ) -> Result<bool, String> {
             let peers = (1..=5).map(|i| PeerAddr::parse(&format!("203.0.113.{i}:26552")).unwrap());
             let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
             self.state
                 .set_edx_fetcher(Arc::new(HardeningFetcher {
                     signed_requests: Some(send),
-                    publisher: proof.map(|(bytes, connected)| (bytes, self.key.clone(), connected)),
+                    root_pushes: Some(self.pushes.clone()),
                     ..Default::default()
                 }))
                 .await;
@@ -105,6 +108,7 @@ mod startup_seeding {
             self.state
                 .add_peers(&self.site, peers.take(answers.len()))
                 .await;
+            let held = !self.state.object_sharing_allowed(&ObjId::of(OLD));
             let respond = async {
                 for (i, answer) in answers.into_iter().enumerate() {
                     let (_, path, reply) = requests.recv().await.unwrap();
@@ -114,7 +118,9 @@ mod startup_seeding {
                     while self.state.xites.read().await[&self.site].check_peers.0 < i {
                         tokio::task::yield_now().await;
                     }
-                    assert!(!self.state.object_sharing_allowed(&ObjId::of(OLD)));
+                    if held {
+                        assert!(!self.state.object_sharing_allowed(&ObjId::of(OLD)));
+                    }
                     reply.send(answer).unwrap();
                 }
             };
@@ -128,64 +134,136 @@ mod startup_seeding {
     }
 
     #[tokio::test]
-    async fn two_matching_stale_replicas_cannot_release_each_other() {
-        let r = Replica::new().await;
-        assert!(r.state.resync_xite(&r.site).await.is_err());
-        assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
-        let current = r.storage.read("content.json").unwrap();
-        assert_eq!(
-            r.check(vec![Ok(Some(current.clone())), Ok(Some(current.clone()))])
-                .await,
-            Ok(false)
-        );
-        assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
-        assert!(!r.state.object_sharing_allowed(&ObjId::of(KEEP)));
-        assert_eq!(r.storage.read("old.bin").unwrap(), OLD);
-    }
-
-    #[tokio::test]
-    async fn publisher_confirmation_is_bound_to_the_root_and_the_live_connection() {
+    async fn a_matching_replica_allows_optional_seeding_without_a_publisher() {
         let r = Replica::new().await;
         let current = r.storage.read("content.json").unwrap();
-        let connected = Arc::new(AtomicBool::new(true));
-        let newer = r.signed(3, json!({"keep.bin":entry(KEEP)}));
-        assert_eq!(
-            r.probe(
-                vec![Ok(Some(current.clone()))],
-                Some((newer, connected.clone()))
-            )
-            .await,
-            Ok(false)
-        );
-        assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
-        assert_eq!(
-            r.probe(
-                vec![Ok(Some(current.clone()))],
-                Some((current, connected.clone()))
-            )
-            .await,
-            Ok(false)
-        );
+        assert_eq!(r.check(vec![Ok(Some(current))]).await, Ok(false));
+        r.state
+            .set_transport(Arc::new(epix_transport::TcpTransport))
+            .await;
         assert!(r.state.object_sharing_allowed(&ObjId::of(OLD)));
         assert!(r.state.object_sharing_allowed(&ObjId::of(KEEP)));
-        connected.store(false, Ordering::Relaxed);
+        assert!(r.hints.lock().await.since(0).0.is_empty());
+        let selection = r
+            .state
+            .file_sharing(&r.site, &r.site, &["old.bin".into()], false)
+            .await
+            .unwrap();
+        r.state.set_file_sharing(&selection, false).await.unwrap();
         assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        assert!(r.state.object_sharing_allowed(&ObjId::of(KEEP)));
     }
 
     #[tokio::test]
-    async fn unreachable_older_or_invalid_replies_cannot_release_cached_files() {
+    async fn a_sole_seeder_can_restart_with_an_empty_peer_list() {
         let r = Replica::new().await;
+        let generation = r.state.xite_membership_generation(&r.site).await.unwrap();
+        r.state
+            .finish_cached_seed_check(&r.site, generation + 1)
+            .await;
+        assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        assert!(r.check(vec![]).await.is_err());
+        assert!(r.state.object_sharing_allowed(&ObjId::of(OLD)));
+    }
+
+    #[tokio::test]
+    async fn exhausted_unreachable_peers_leave_the_verified_copy_available() {
+        let r = Replica::new().await;
+        assert!(r.check(vec![Err("offline".into())]).await.is_err());
+        assert!(r.state.object_sharing_allowed(&ObjId::of(KEEP)));
+    }
+
+    #[tokio::test]
+    async fn older_or_invalid_replies_do_not_replace_or_silence_the_verified_copy() {
+        let mut r = Replica::new().await;
+        let current = r.storage.read("content.json").unwrap();
         let result = r
             .check(vec![
-                Err("offline".into()),
                 Ok(Some(r.signed(1, json!({})))),
-                Ok(Some(br#"{"modified":2}"#.to_vec())),
+                Ok(Some(br#"{"modified":999}"#.to_vec())),
                 Ok(Some(b"invalid".to_vec())),
             ])
             .await;
-        assert!(result.is_err());
+        assert_eq!(result, Ok(false));
+        assert_eq!(r.storage.read("content.json").unwrap(), current);
+        assert!(r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        assert!(r.hints.lock().await.since(0).0.is_empty());
+        assert!(r.sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pulled_root_is_relayed_verbatim_to_another_peer_and_recorded_for_late_readers() {
+        let mut r = Replica::new().await;
+        let current = r.storage.read("content.json").unwrap();
+        let replacement = r.signed(3, json!({"keep.bin": entry(KEEP)}));
+        assert_eq!(
+            r.check(vec![Ok(Some(current)), Ok(Some(replacement.clone()))])
+                .await,
+            Ok(true)
+        );
+        let mut destinations = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let (peer, address, bytes) =
+                tokio::time::timeout(Duration::from_secs(5), r.sent.recv())
+                    .await
+                    .expect("missing relay")
+                    .unwrap();
+            assert_eq!(address, r.site);
+            assert_eq!(&*bytes, &replacement);
+            destinations.insert(peer);
+        }
+        assert_eq!(destinations.len(), 2);
+        let hints = r.hints.lock().await.since(0).0;
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].xite, r.site);
+        assert_eq!(hints[0].modified, 3);
+    }
+
+    #[tokio::test]
+    async fn a_fake_high_timestamp_cannot_mask_a_live_revocation_after_startup() {
+        let r = Replica::new().await;
+        assert!(r.check(vec![]).await.is_err());
+        assert!(r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        let forged = br#"{"modified":999,"files":{}}"#.to_vec();
+        let current = r.signed(3, json!({"keep.bin":entry(KEEP)}));
+        assert_eq!(
+            r.check(vec![Ok(Some(forged)), Ok(Some(current))]).await,
+            Ok(true)
+        );
         assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
-        assert!(r.storage.exists("old.bin"));
+        assert!(r.state.object_sharing_allowed(&ObjId::of(KEEP)));
+    }
+
+    #[tokio::test]
+    async fn a_local_download_quota_cannot_extend_a_revoked_grant() {
+        let r = Replica::new().await;
+        assert!(r.check(vec![]).await.is_err());
+        r.state.set_size_limit(&r.site, 1).await;
+        assert!(r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        let mut replacement = json!({
+            "address": r.site, "modified": 3,
+            "files": {"large.bin":entry(&vec![1; 1024*1024])}
+        });
+        epix_content::sign(&mut replacement, &r.key).unwrap();
+        let bytes = epix_content::dumps_content(&replacement).into_bytes();
+        let error = r.check(vec![Ok(Some(bytes))]).await.unwrap_err();
+        assert!(error.contains("Content too large"), "{error}");
+        assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        assert!(r.hints.lock().await.since(0).0.is_empty());
+
+        // A restart with no newer peers must not forget that the old
+        // version was withdrawn while we were short of disk space.
+        let Replica {
+            state, dir, site, ..
+        } = r;
+        drop(state);
+        let restarted = AppState::with_data_dir("restart", dir.path());
+        assert_eq!(restarted.restore_xites().await, 1);
+        restarted.hold_cached_files_until_sync().await;
+        let generation = restarted.xite_membership_generation(&site).await.unwrap();
+        restarted.finish_cached_seed_check(&site, generation).await;
+        assert!(!restarted.awaiting_seed_check(&site));
+        assert!(!restarted.object_sharing_allowed(&ObjId::of(OLD)));
     }
 
     #[tokio::test]
@@ -206,6 +284,11 @@ mod startup_seeding {
             .contains_key(&r.site));
         let _ = r.check(vec![Ok(Some(current))]).await;
         assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
+        assert!(r.hints.lock().await.since(0).0.is_empty());
+        r.storage.write("missing.bin", b"missing").unwrap();
+        r.state.retry_pending_updates().await;
+        assert_eq!(r.hints.lock().await.since(0).0[0].modified, 3);
+        assert!(!r.state.object_sharing_allowed(&ObjId::of(OLD)));
     }
 
     #[tokio::test]
@@ -214,11 +297,7 @@ mod startup_seeding {
         let current = r.storage.read("content.json").unwrap();
         let newer = r.signed(3, json!({"keep.bin":entry(KEEP)}));
         assert_eq!(
-            r.probe(
-                vec![Ok(Some(current)), Ok(Some(newer.clone()))],
-                Some((newer, Arc::new(AtomicBool::new(true))))
-            )
-            .await,
+            r.check(vec![Ok(Some(current)), Ok(Some(newer))]).await,
             Ok(true)
         );
         assert!(r.state.object_sharing_allowed(&ObjId::of(KEEP)));
@@ -241,10 +320,11 @@ mod startup_seeding {
         let current = r.signed(4, json!({"keep.bin":entry(KEEP)}));
         let forged = br#"{"modified":999,"files":{}}"#.to_vec();
         let result = r
-            .probe(
-                vec![Ok(Some(stale)), Ok(Some(forged)), Ok(Some(current.clone()))],
-                Some((current.clone(), Arc::new(AtomicBool::new(true)))),
-            )
+            .check(vec![
+                Ok(Some(stale)),
+                Ok(Some(forged)),
+                Ok(Some(current.clone())),
+            ])
             .await;
         assert_eq!(result, Ok(true));
         assert_eq!(r.storage.read("content.json").unwrap(), current);

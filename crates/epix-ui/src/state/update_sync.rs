@@ -31,7 +31,6 @@ pub enum SignedReply {
 }
 
 pub(super) enum RootProbe {
-    Matched,
     NoUpdate,
     Newer(Vec<u8>, PeerAddr, f64),
 }

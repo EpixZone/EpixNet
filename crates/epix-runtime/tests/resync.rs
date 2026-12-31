@@ -432,3 +432,93 @@ async fn prompt_resync(trigger: &str) {
     let _ = server_task.await;
     assert!(updated.is_ok(), "{trigger} must apply the verified root and file before the hourly tick");
 }
+
+/// No tracker, periodic update loop or publisher route on the reader. The
+/// only way it can learn the new root is a push from the middle node.
+#[tokio::test]
+async fn a_restarted_seeder_serves_offline_then_relays_a_pulled_removal() {
+    const FILE: &str = "sample.bin";
+    const DATA: &[u8] = b"optional data held by the middle peer";
+    let key = epix_crypt::new_seed();
+    let address = epix_crypt::privatekey_to_address(&key).unwrap();
+    let mut original = json!({
+        "address": address, "modified": 100, "files": {},
+        "files_optional": { (FILE): {
+            "size": DATA.len(), "sha512": XiteStorage::hash_bytes(DATA),
+            "b3": ObjId::of(DATA).to_string(),
+        } }
+    });
+    epix_content::sign(&mut original, &key).unwrap();
+    let old = serde_json::to_vec(&original).unwrap();
+    let new = signed_content(&key, &address, 200.0, json!({}));
+
+    let mut servers = tokio::task::JoinSet::new();
+    let mut nodes = Vec::new();
+    for name in ["relay", "reader"] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path().join("data").join(&address));
+        storage.write("content.json", &old).unwrap();
+        if name == "relay" {
+            storage.write(FILE, DATA).unwrap();
+        }
+        let state = AppState::with_data_dir(name, dir.path());
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: storage.clone(),
+                    content: Some(original.clone()),
+                },
+            )
+            .await;
+        state.set_transport(Arc::new(TcpTransport)).await;
+        let identity = epix_crypt::new_seed();
+        let store = epix_runtime::edx::enable_serving(&state, dir.path(), identity.clone(), None)
+            .await
+            .unwrap();
+        state.hold_cached_files_until_sync().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = PeerAddr::Ip(listener.local_addr().unwrap());
+        let server = PeerServer::new(edx_hook(
+            state.clone(),
+            store,
+            identity,
+            None,
+            epix_runtime::edx::ControlHandles::detached(),
+            false,
+            None,
+        ));
+        servers.spawn(server.serve(listener));
+        nodes.push((state, peer, storage, dir));
+    }
+    let (relay, relay_addr, relay_files, _relay_dir) = nodes.remove(0);
+    let (reader, reader_addr, reader_files, _reader_dir) = nodes.remove(0);
+    assert!(relay.resync_xite(&address).await.is_err());
+    reader.add_peers(&address, [relay_addr]).await;
+    assert!(!reader.resync_xite(&address).await.unwrap());
+    let fetched = reader
+        .edx_fetch_range(&address, FILE, 0, DATA.len() as u64)
+        .await;
+    assert_eq!(fetched, Some(Ok(Some(DATA.to_vec()))));
+
+    // Bring the owner online only now. One pull must be enough to advance
+    // both replicas without any further request from the reader.
+    let owner_dir = tempfile::tempdir().unwrap();
+    let owner = XiteStorage::new(owner_dir.path());
+    owner.write("content.json", &new).unwrap();
+    let (owner_addr, _store) = spawn_edx_seeder(&address, owner).await;
+    relay
+        .add_peers(&address, [reader_addr, PeerAddr::Ip(owner_addr)])
+        .await;
+    assert!(relay.resync_xite(&address).await.unwrap());
+    timeout(Duration::from_secs(10), async {
+        while reader_files.read("content.json").unwrap() != new || relay_files.exists(FILE) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("reader did not receive the committed update or the relay kept the old file");
+    assert!(reader.edx_resolve(&address, FILE).await.is_none());
+    assert!(relay.edx_resolve(&address, FILE).await.is_none());
+    servers.shutdown().await;
+}

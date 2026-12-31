@@ -1370,6 +1370,9 @@ async fn update_xite(
     // a signed update even if it knows no other peers for this xite.
     let ready = nearby_profile || state.has_update_candidate(&address).await;
     if !request.periodic && !ready {
+        // An isolated replica may be the only seed left. There is no
+        // network pass below to finish its startup check in this case.
+        state.finish_cached_seed_check(&address, request.generation).await;
         return None;
     }
     // An OS-only sweep may be cancelled. A manual request that arrived

@@ -48,27 +48,33 @@ support.
 
 ## When a replica can share
 
-At startup the node holds cached payloads while it checks the signed root.
-A matching peer or an accepted newer root lets the replica share required
-site assets. Optional files and bundles containing them also need a
-[recent publisher confirmation](edx-hybrid.md#publisher-confirmation-for-optional-files).
-This applies to public and encrypted optional files across Xites.
+A seeding peer can share public and encrypted files while the publisher
+is offline. It uses its latest verified signed manifest and the local
+sharing preference. A reader still needs the relevant key to decrypt
+encrypted bytes.
 
-If the publisher is unreachable or runs older software, a replica may
-still read its local files and exchange signed manifests. It withholds
-optional uploads when the connection closes or confirmation expires.
-Two replicas with the same outdated manifest cannot renew each other.
-A remaining independent declaration may still authorize identical bytes.
-A partial download with no current declaration cannot supply ranges,
-even if the local store still has verified chunks after a restart.
-Complete standalone pool objects remain available. The user's sharing
-preference applies across all declarations.
+After a restart, the peer checks available sources before serving cached
+files. It considers the whole startup sample, so a fast reply matching the
+cached version cannot hide a newer signed version from another source.
+If there are no candidates or nobody answers, the peer can still seed its
+verified copy. A failed network check remains visible as a failed check.
 
-Receiving a verified replacement stops the old approval. The node refreshes
-previously installed [optional pages](optional-pages.md), then removes
-superseded downloads and unreferenced partial chunks and proofs. It keeps
-unchanged files and local edits. This is cooperative cache cleanup. It
-cannot recall exported copies or force an offline peer to learn an update.
+A verified newer root pauses optional transfers from the old version while
+the node fetches required changes. If a required file is missing or a
+local size limit blocks the download, the node remembers the newer
+revision in its private Xite settings. Restarting offline does not
+clear that hold. After committing the update the node
+[relays the signed manifest](edx-hybrid.md#relaying-signed-roots), refreshes
+previously installed [optional pages](optional-pages.md) and retires
+superseded files, partial chunks and proofs. It keeps unchanged files and
+local edits. Another current signed declaration can still authorize
+identical bytes. Undeclared partial downloads cannot supply ranges.
+Complete standalone pool objects remain available.
+
+Revocation reaches each peer when it learns the update. A disconnected
+group of peers can continue serving an old version until one of them
+receives the newer signed manifest. There is no fixed time limit on that
+delay. Cache cleanup cannot recall copies saved elsewhere.
 
 ## Changing a preference
 

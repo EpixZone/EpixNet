@@ -37,9 +37,7 @@ mod sidebar_mutations;
 mod optional_requests;
 mod optional_pages;
 mod retirement;
-mod root_freshness;
 mod seeding;
-pub use seeding::PublisherReply;
 pub use optional_pages::is_optional_page;
 mod download_removal;
 mod file_join;
@@ -456,13 +454,6 @@ pub trait EdxFetcher: Send + Sync {
         inner_path: &str,
     ) -> Result<Option<Vec<u8>>, AttemptError<String>> {
         self.fetch_signed(peer, address, inner_path).await.map_err(AttemptError::Failed)
-    }
-
-    /// A matching cached root from another replica is not publisher confirmation.
-    async fn root_freshness(
-        &self, _peer: PeerAddr, _address: &str, _nonce: [u8; 32],
-    ) -> Option<PublisherReply> {
-        None
     }
 
     /// Probe only the signed root. Older fetchers can always supply the
@@ -4449,7 +4440,7 @@ pub struct AppState {
     avatar_cache: avatar_cache::AvatarCache,
     file_sharing: std::sync::RwLock<Option<file_sharing::Policy>>,
     retirements: retirement::Retirements,
-    /// Startup checks and live publisher confirmations. Never persisted.
+    /// Cached replicas waiting for their startup check or a verified replacement.
     seeding: std::sync::RwLock<seeding::Seeding>,
     local_profile_lock: Arc<tokio::sync::Mutex<()>>,
     addon_profiles: std::sync::Mutex<crate::addons::Profiles>,
@@ -13270,6 +13261,7 @@ impl AppState {
             )
             .await
         } else {
+            self.remember_deferred_revision(update.canonical, update.transaction.lease.modified).await;
             self.defer_root_update(
                 update.keys,
                 update.canonical,
@@ -13279,6 +13271,18 @@ impl AppState {
             ).await;
             false
         }
+    }
+
+    /// Pulls and deferred downloads have no live sender to forward their
+    /// update. Announce the committed bytes just as for a received push.
+    async fn finalize_synced_root(self: &Arc<Self>, update: RootFinalize<'_>) -> bool {
+        let key = update.keys.first().map(String::as_str).unwrap_or(update.canonical);
+        let lease = &update.transaction.lease;
+        if !self.finalize_root_update(update).await {
+            return false;
+        }
+        self.announce_manifest(key, lease, &UpdatePayload::default(), &self.live_announcements).await;
+        true
     }
 
     /// The commit half of [`Self::finalize_root_update`]: atomic-rename the
@@ -13640,6 +13644,7 @@ impl AppState {
             let db_verified_epoch = self.verified_index_epoch(canonical);
             let db_source_epoch = self.db_source_epoch(canonical);
             self.clear_pending_root_through(canonical, modified, digest);
+            let mut still_pending = false;
             for (key, xite) in xites.iter_mut() {
                 if xite.storage.root() != storage.root()
                     || (!keys.contains(key)
@@ -13654,6 +13659,12 @@ impl AppState {
                     .and_then(Value::as_str)
                     .is_some();
                 xite.settings.cache.bad_files.clear();
+                let pending = &mut xite.settings.cache.pending_seed_revision;
+                if pending.is_some_and(|rev| rev > modified) {
+                    still_pending = true;
+                } else {
+                    *pending = None;
+                }
                 xite.settings.apply_content_stats(&content_stats(&content));
                 if xite.content.is_none()
                     && !xite.settings.own
@@ -13684,7 +13695,7 @@ impl AppState {
             // The replacement index and pending retirements now govern every
             // alias. Never release on staging, a disk rename, or a failed commit.
             let owner = xites.values().any(|x| x.storage.root() == storage.root() && x.settings.own);
-            self.committed_seed_root(canonical, owner);
+            self.committed_seed_root(canonical, owner, still_pending);
         }
         drop(xites);
         drop(tree);
@@ -14198,7 +14209,7 @@ impl AppState {
             .iter()
             .map(|f| f.inner_path.clone())
             .collect();
-        self.finalize_root_update(RootFinalize {
+        self.finalize_synced_root(RootFinalize {
             keys,
             canonical,
             storage: &view.storage,
@@ -14951,7 +14962,7 @@ impl AppState {
     /// Waiting for another hop's receipt here can chain every downstream
     /// timeout back to the author. Leave a hint even when all relay slots
     /// are busy, without queuing unbounded payloads on mobile.
-    async fn announce_child(
+    async fn announce_manifest(
         self: &Arc<Self>,
         key: &str,
         lease: &ManifestLease,
@@ -14977,7 +14988,11 @@ impl AppState {
             {
                 return;
             }
-            if let Some(root) = &xite.content {
+            if lease.governing == "content.json" {
+                if xite.content.as_ref() != Some(&lease.content) {
+                    return;
+                }
+            } else if let Some(root) = &xite.content {
                 if directory_delegates::verify_publication(root, &lease.governing, &lease.signed).is_err() {
                     return;
                 }
@@ -15009,7 +15024,7 @@ impl AppState {
         pending: &PendingChildRelay,
         relay: UpdatePayload,
     ) {
-        self.announce_child(&pending.keys[0], lease, &relay, &self.child_announcements).await;
+        self.announce_manifest(&pending.keys[0], lease, &relay, &self.child_announcements).await;
         self.mark_optional_dirty(&pending.keys[0]);
         self.refresh_optional_owed(&pending.keys[0]).await;
         for key in &pending.keys {
@@ -15314,9 +15329,12 @@ impl AppState {
         let (_, peer_limit) = self.xite_peer_limit(address).await;
         let peers = self.root_update_candidate_peers(address, peer_limit.max(10)).await;
         if peers.is_empty() {
+            self.finish_cached_seed_check(address, generation).await;
             return Err("no known peers to ask".into());
         }
         let view = self.xite_view(address).await?;
+        let canonical = canonical_address(view.content.as_ref(), address);
+        let verification_key = if address.ends_with(".epix") { &canonical } else { address };
         // Never resync a local working copy: a stored content.json that does
         // not verify for the address it is served under (authored here,
         // edited, or signed for a different address and not re-signed yet) is
@@ -15328,7 +15346,7 @@ impl AppState {
         // what heals it.
         let local = if view.storage.exists("content.json") {
             let mut probe = Xite::new(
-                Address::parse(address.to_string()).map_err(|e| e.to_string())?,
+                Address::parse(verification_key.to_string()).map_err(|e| e.to_string())?,
                 view.storage.clone(),
             );
             // Verify the very bytes used in the conditional request. A
@@ -15339,7 +15357,7 @@ impl AppState {
             }
             probe.content.as_ref()
                 .filter(|root| Some(*root) == view.content.as_ref()
-                    && root.get("address").and_then(Value::as_str) == Some(address))
+                    && root.get("address").and_then(Value::as_str) == Some(verification_key))
                 .and_then(LivePeerCounts::fingerprint)
                 .map(|fingerprint| Arc::new(VerifiedRoot { bytes, fingerprint }))
         } else {
@@ -15351,17 +15369,12 @@ impl AppState {
         // peer was unreachable (a seeder whose onion descriptor is still
         // republishing after a restart is exactly this case, for 1-3 minutes).
         let mut answered = false;
-        let mut matched = false;
-        let mut responders = Vec::new();
         let local_modified = view
             .content
             .as_ref()
             .and_then(|c| c.get("modified"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        // Peers key files by the signed content address, so fetch/verify under
-        // that even when serving under a `.epix` alias.
-        let canonical = canonical_address(view.content.as_ref(), address);
 
         // A single unreachable candidate should not block a healthy one.
         // Keep the per-peer deadlines and limit simultaneous dials per site.
@@ -15387,31 +15400,28 @@ impl AppState {
                     let result = state.resync_probe_peer(
                         &address, &key, &peer, local.as_deref(), local_modified,
                     ).await;
-                    (network, peer, result)
+                    (network, result)
                 });
             }
             let Some(joined) = probes.join_next().await else { break };
-            let (network, peer, result) = joined.map_err(|err| format!("root probe failed: {err}"))?;
+            let (network, result) = joined.map_err(|err| format!("root probe failed: {err}"))?;
             remaining.finish(network);
             probed += 1;
             self.set_check_progress(address, probed, peers.len()).await;
             let Some(reply) = result else { continue };
             answered = true;
-            responders.push(peer);
             match reply {
-                RootProbe::Matched => matched = true,
                 RootProbe::NoUpdate => {}
                 RootProbe::Newer(bytes, source, modified) if modified > newest_modified => {
-                    // Another source may already have revoked a file in this
-                    // version. Finish the startup pass before choosing a root.
-                    if startup {
-                        let mut candidate = Xite::new(
-                            Address::parse(canonical.clone()).map_err(|e| e.to_string())?,
-                            view.storage.clone(),
-                        );
-                        if candidate.stage_content(&bytes).is_err() {
-                            continue;
-                        }
+                    // An invalid high timestamp must never cancel a slower
+                    // peer's signed update. Repeat verification against the
+                    // current root under the transaction guard before use.
+                    let mut candidate = Xite::new(
+                        Address::parse(canonical.clone()).map_err(|e| e.to_string())?,
+                        view.storage.clone(),
+                    );
+                    if candidate.stage_content(&bytes).is_err() {
+                        continue;
                     }
                     newest = Some((bytes, source));
                     newest_modified = modified;
@@ -15430,36 +15440,24 @@ impl AppState {
             if let Some(index) = peers.iter().position(|p| *p == source) {
                 peers[..=index].rotate_right(1);
             }
+            let more_sources = probed < peers.len();
             let changed = self
                 .resync_apply_newer(address, generation, &canonical, &view.storage, bytes, peers)
                 .await?;
-            if changed {
-                self.confirm_seed_root(address, generation, &canonical, responders).await;
+            // A live update should not wait for stalled peers. An earlier
+            // reply can still be one version behind another source.
+            if changed && more_sources {
+                self.queue_registered_update(address, generation);
             }
             return Ok(changed);
         }
+        // No newer signed candidate. Serving the verified local version
+        // does not turn an unsuccessful network check into a successful one.
+        if startup && local.is_some() {
+            self.finish_cached_seed_check(address, generation).await;
+        }
         if !answered {
             return Err("no peer could serve content.json (none reachable)".into());
-        }
-        // A late reply can supersede an earlier match. Only release after
-        // exhausting this pass, and only for the verified registration probed.
-        if startup && self.awaiting_seed_check(&canonical) {
-            let Some(root) = local.filter(|_| matched) else {
-                return Err("no peer confirmed the cached content.json".into());
-            };
-            let xites = self.xites.read().await;
-            if xites.get(address).is_some_and(|xite| {
-                xite.settings.serving && xite.membership_generation == generation
-                    && xite.content == view.content
-            }) {
-                if self.pending_root_blocks(&canonical, local_modified, epix_blob::ObjId::of(root.bytes())) {
-                    return Err("Newer content is pending verification".into());
-                }
-                self.matched_seed_root(&canonical);
-            }
-        }
-        if matched {
-            self.confirm_seed_root(address, generation, &canonical, responders).await;
         }
         Ok(false)
     }
@@ -15489,7 +15487,7 @@ impl AppState {
         let bytes = match fetched {
             Ok(Some(Ok(Some(SignedReply::Unchanged)))) if local.is_some() => {
                 score(epix_worker::PeerOutcome::ConnectOk).await;
-                return Some(RootProbe::Matched);
+                return Some(RootProbe::NoUpdate);
             }
             Ok(Some(Ok(Some(SignedReply::Bytes(bytes))))) => bytes,
             Ok(Some(Err(AttemptError::Deferred(_)))) => return None,
@@ -15512,9 +15510,7 @@ impl AppState {
         };
         score(epix_worker::PeerOutcome::ConnectOk).await;
         let modified = new.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
-        if local.is_some_and(|root| root.bytes() == bytes) {
-            Some(RootProbe::Matched)
-        } else if modified > local_modified {
+        if modified > local_modified {
             Some(RootProbe::Newer(bytes, peer.clone(), modified))
         } else {
             Some(RootProbe::NoUpdate)
@@ -15589,9 +15585,13 @@ impl AppState {
         );
         let limit = self.size_limit_bytes(address).await;
         xite.stage_content_limited(&bytes, limit).map_err(|e| e.to_string())?;
-        self.check_root_download_size(address, xite.content.as_ref(), bytes.len())
-            .await?;
+        // A local download quota can delay the replacement, but must
+        // never extend permission to serve the superseded version.
         self.suspend_optional_seeding(canonical);
+        if let Err(error) = self.check_root_download_size(address, xite.content.as_ref(), bytes.len()).await {
+            self.remember_deferred_revision(canonical, candidate_modified).await;
+            return Err(error);
+        }
         let transaction = Self::bind_manifest_transaction(
             storage,
             canonical,
@@ -15640,7 +15640,7 @@ impl AppState {
         let Some(content) = xite.content else { return Ok(false);
         };
         let committed = self
-            .finalize_root_update(RootFinalize {
+            .finalize_synced_root(RootFinalize {
                 keys: &keys,
                 canonical,
                 storage,
@@ -32220,7 +32220,7 @@ impl AppState {
             .ok_or("publishing requires EDX (it is disabled)")?;
         let mut options = options;
         let limit = if options.exhaustive { MAX_PUBLISH_DIALS } else { options.limit };
-        let pool = if inner_path.ends_with("/content.json") {
+        let pool = if inner_path == "content.json" || inner_path.ends_with("/content.json") {
             // Reach interested readers in the first batch without consuming
             // the three onward dials that spread a relay to other nodes.
             let mut readers = self.live_readers(address, modified).await;
@@ -32857,7 +32857,7 @@ impl AppState {
         if !progress.relay_deltas.is_empty() {
             relay.merge_deltas = progress.relay_deltas;
         }
-        self.announce_child(key, lease, &relay, &self.live_announcements).await;
+        self.announce_manifest(key, lease, &relay, &self.live_announcements).await;
         InboundUpdate::Applied
     }
 
@@ -33378,14 +33378,15 @@ impl AppState {
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(format!("File {inner_path} invalid: {e}"));
             }
+            self.suspend_optional_seeding(&lock_address);
             if let Err(e) = self
                 .check_root_download_size(&key, xite.content.as_ref(), bytes.len())
                 .await
             {
+                self.remember_deferred_revision(&lock_address, new_modified).await;
                 self.updates_in_flight.lock().unwrap().remove(&uri);
                 return Err(e);
             }
-            self.suspend_optional_seeding(&lock_address);
         } else {
             // An include / user content.json: verify only against the exact
             // accepted parent chain. A stale closer manifest left on disk is
@@ -34040,7 +34041,7 @@ impl AppState {
             missing_child,
         };
         if outcome.relay_ready && finish.child_files.is_some() {
-            self.announce_child(
+            self.announce_manifest(
                 &key, &finish.transaction.lease, &finish.payload, &self.live_announcements,
             ).await;
         } else {
@@ -44431,7 +44432,7 @@ mod tests {
     /// a canned reply.
     #[derive(Default)]
     struct HardeningFetcher {
-        publisher: Option<(Vec<u8>, String, Arc<std::sync::atomic::AtomicBool>)>,
+        root_pushes: Option<tokio::sync::mpsc::UnboundedSender<(PeerAddr, String, Arc<Vec<u8>>)>>,
         page_requests: Option<tokio::sync::mpsc::UnboundedSender<(
             Vec<String>, tokio::sync::oneshot::Sender<HashMap<String, Vec<u8>>>,
         )>>,
@@ -44443,15 +44444,6 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl EdxFetcher for HardeningFetcher {
-        async fn root_freshness(&self, _: PeerAddr, site: &str, nonce: [u8;32]) -> Option<PublisherReply> {
-            let (bytes, key, live) = self.publisher.as_ref()?;
-            let live = live.clone();
-            let proof = root_freshness::test_proof(site, bytes, nonce, key, &[5;32]);
-            Some(PublisherReply {
-                proof, connected: Arc::new(move || live.load(std::sync::atomic::Ordering::Relaxed)),
-            })
-        }
-
         fn live_record_source(&self, peer: &PeerAddr) -> Option<Arc<dyn LiveRecordSource>> {
             Some(Arc::new(TestRecordSource(peer.clone(), self.signed_requests.clone()?)))
         }
@@ -44502,15 +44494,19 @@ mod tests {
         }
         async fn push_update(
             &self,
-            _: PeerAddr,
-            _: &str,
-            _: &str,
-            _: Arc<Vec<u8>>,
+            peer: PeerAddr,
+            site: &str,
+            path: &str,
+            bytes: Arc<Vec<u8>>,
             _: f64,
             _: Arc<UpdatePayload>,
             _: Arc<Vec<String>>,
             _: Arc<EdxPushProgress>,
         ) -> Result<bool, EdxPushError> {
+            if let Some(pushes) = &self.root_pushes {
+                assert_eq!(path, "content.json");
+                let _ = pushes.send((peer, site.to_string(), bytes));
+            }
             Ok(false)
         }
         // A root update asks for its changed files in one batch, even when

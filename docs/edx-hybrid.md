@@ -138,31 +138,18 @@ five-minute check can reuse it. Pool limits, eviction and connection
 closure still apply. Other accepted links keep the usual 300-second idle
 deadline. No extra keepalive messages are required.
 
-## Publisher confirmation for optional files
+## Relaying signed roots
 
-A replica can answer `CheckRoot` with a cached copy. Before sharing optional
-files, a replica requests `RootFreshness` (request 19) from peers that
-answered the root check. Both endpoints must advertise `ROOT_FRESHNESS`
-(bit 13). Older peers can still exchange signed manifests.
+A peer can learn a newer root through a push, a scheduled check or a
+retry that completes a previously staged update. Once the signed root
+and required files have been verified and committed, the peer can pass
+the original signed bytes on to other peers. The publisher can be offline.
 
-The request contains the canonical Xite address and a new 32-byte random
-nonce. Only a serving owner with the matching signing credentials answers.
-The owner reads its verified `content.json` and computes the BLAKE3 digest
-of the exact signed bytes. The requester cannot supply a digest to sign.
-
-One terminal `Payload` frame contains the standard dual-signature possession
-proof. The challenge consists of four lines joined by LF without a final LF.
-
-1. `EpixNet/EDX/ROOT-FRESHNESS/v1`
-2. The canonical Xite address
-3. The nonce in lowercase hexadecimal
-4. The signed root digest in lowercase hexadecimal
-
-The receiver verifies the proof against its own accepted root and publisher
-keys. A changed root, different registration or closed connection invalidates
-the confirmation. It expires 60 seconds after the challenge began even if
-the connection appears open. Active requests can trigger renewal during
-the final 20 seconds. The node never saves confirmations to disk.
+Root announcements use the existing Update message. A relay targets a
+bounded sample of outbound peers and interested readers on live return
+connections. A peer that already has the revision does not forward it
+again. A missed push can be recovered through an `UpdatesSince` hint or
+a later root check. Hints trigger checks and never authorize content.
 
 ## EVX activation
 

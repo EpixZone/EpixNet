@@ -490,18 +490,6 @@ pub async fn fetch_signed_bounded(
         .ok_or_else(|| proto_err("expected Signed body"))
 }
 
-/// Fetch a publisher proof on a link with negotiated ROOT_FRESHNESS.
-/// The caller verifies it against the nonce, Xite and exact signed root.
-pub async fn root_freshness(conn: &Conn, xite: &str, nonce: [u8; 32]) -> Option<Vec<u8>> {
-    let req = Req::RootFreshness { xite: xite.into(), nonce };
-    let mut rx = conn.request_stream(req).await.ok()?;
-    match rx.recv().await? {
-        FrameBody::Resp { last: true, resp: Resp::Payload { bytes } }
-            if bytes.len() == crate::proof::LEN => Some(bytes),
-        _ => None,
-    }
-}
-
 /// Check an already verified root on a link with negotiated CONDITIONAL_ROOT.
 /// Only a valid proof returns None. A different body comes back in the same
 /// request and still needs the caller's ordinary signature verification.
@@ -1317,26 +1305,6 @@ mod tests {
         let got = fetch_signed(&client, "1Abc", "content.json").await.unwrap();
         assert_eq!(got, expect, "every chunk survives reassembly");
         drop(server);
-    }
-
-    #[tokio::test]
-    async fn root_freshness_accepts_only_one_terminal_proof() {
-        let (a, b) = tokio::io::duplex(4096);
-        let (client, _incoming) = Conn::start(a, true);
-        let (server, mut incoming) = Conn::start(b, false);
-        let len = crate::proof::LEN;
-        for (last, size) in [(true, len), (true, len - 1), (true, len + 1), (false, len)] {
-            let send = async {
-                let inc = incoming.recv().await.unwrap();
-                assert_eq!(inc.req, Req::RootFreshness { xite: "forum".into(), nonce: [8; 32] });
-                let resp = Resp::Payload { bytes: vec![7; size] };
-                let body = FrameBody::Resp { last, resp };
-                server.send(Frame { stream: inc.stream, body }).await.unwrap();
-            };
-            let fetch = root_freshness(&client, "forum", [8; 32]);
-            let (proof, ()) = tokio::join!(fetch, send);
-            assert_eq!(proof, (last && size == len).then(|| vec![7; len]));
-        }
     }
 
     #[tokio::test]

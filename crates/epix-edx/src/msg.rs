@@ -96,9 +96,6 @@ pub mod caps {
     pub const COMPACT_HELLO: u32 = 1 << 11;
     /// Serves signed directory records and supports a reverse pull on Update.
     pub const COMMUNITY_INDEX: u32 = 1 << 12;
-    /// Understands a live publisher challenge for a signed root.
-    /// This bit alone does not say that the peer owns any Xite.
-    pub const ROOT_FRESHNESS: u32 = 1 << 13;
     /// Original name for the same negotiated bit.
     pub use USER_PAGE as XID_PAGE;
 
@@ -243,9 +240,6 @@ pub enum Req {
     /// Requires `caps::CONDITIONAL_ROOT` on both sides. Return a proof of an
     /// exact match or stream the current root as ordinary Signed frames.
     CheckRoot { xite: String, nonce: [u8; 32], check: [u8; 32] },
-    /// The owner signs its own current root with this fresh challenge.
-    /// Requires ROOT_FRESHNESS on both sides. Answered by one Payload.
-    RootFreshness { xite: String, nonce: [u8; 32] },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -514,7 +508,7 @@ mod tests {
             caps::SHARDS, caps::MESH, caps::CONTROL, caps::RETRY_AFTER,
             caps::INLINE_MERGE, caps::POOL_OBJECT, caps::EVX_PING, caps::EVX_CONNECT,
             caps::USER_PAGE, caps::BINARY_HELLO, caps::CONDITIONAL_ROOT, caps::COMPACT_HELLO,
-            caps::COMMUNITY_INDEX, caps::ROOT_FRESHNESS,
+            caps::COMMUNITY_INDEX,
         ];
         let mut combined = 0;
         for bit in bits {
@@ -527,7 +521,6 @@ mod tests {
         assert_eq!(caps::CONDITIONAL_ROOT, 1 << 10);
         assert_eq!(caps::COMPACT_HELLO, 1 << 11);
         assert_eq!(caps::COMMUNITY_INDEX, 1 << 12);
-        assert_eq!(caps::ROOT_FRESHNESS, 1 << 13);
         assert!(caps::supports(combined, caps::MESH | caps::INLINE_MERGE));
         assert!(!caps::supports(caps::MESH, caps::INLINE_MERGE));
     }
@@ -591,7 +584,6 @@ mod tests {
             (Req::EvxConnect(crate::evx::Packet::Open { target: String::new(), hello: vec![0; 1600] }), 16),
             (Req::ListXid { xite: String::new(), after: String::new() }, 17),
             (Req::CheckRoot { xite: String::new(), nonce: [0; 32], check: [0; 32] }, 18),
-            (Req::RootFreshness { xite: String::new(), nonce: [0; 32] }, 19),
         ];
         for (req, disc) in reqs {
             let bytes =
