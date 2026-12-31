@@ -1039,6 +1039,109 @@ struct PromotedArchive {
     externs: Vec<epix_blob::store::ExternPrefixEntry>,
 }
 
+/// Portable path comparisons must detect a match in either case mapping.
+#[derive(Default)]
+struct PortablePaths {
+    lower: HashMap<String, String>,
+    upper: HashMap<String, String>,
+}
+
+impl PortablePaths {
+    fn get(&self, keys: &(String, String)) -> Option<&str> {
+        self.lower.get(&keys.0).or_else(|| self.upper.get(&keys.1)).map(String::as_str)
+    }
+
+    fn insert(&mut self, keys: (String, String), path: String) {
+        self.lower.insert(keys.0, path.clone());
+        self.upper.insert(keys.1, path);
+    }
+}
+
+struct PromotionPaths {
+    governing: (String, String),
+    candidates: PortablePaths,
+    claimed: PortablePaths,
+}
+
+impl PromotionPaths {
+    fn new(lease: &ManifestLease) -> Result<Self, String> {
+        let destination_prefix = lease
+            .governing
+            .strip_suffix("content.json")
+            .ok_or_else(|| format!("unsafe governing manifest: {}", lease.governing))?;
+        let mut candidates = PortablePaths::default();
+        // A sharded file leaves files entirely. An archive must still preserve it.
+        for section in ["files", "files_optional", "files_merged", "includes", "files_shard"] {
+            let Some(entries) = lease.content.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            for relative in entries.keys() {
+                let full = format!("{destination_prefix}{relative}");
+                let keys = epix_content::verify::portable_path_case_keys(&full);
+                if let Some(previous) = candidates.get(&keys) {
+                    return Err(format!(
+                        "case-insensitive candidate destination collision: {previous} and {full}"
+                    ));
+                }
+                candidates.insert(keys, full);
+            }
+        }
+        Ok(Self {
+            governing: epix_content::verify::portable_path_case_keys(&lease.governing),
+            candidates,
+            claimed: PortablePaths::default(),
+        })
+    }
+
+    fn aliases_manifest(&self, keys: &(String, String)) -> bool {
+        keys.0 == self.governing.0 || keys.1 == self.governing.1
+    }
+
+    fn claim_staged(&mut self, path: &str) -> Result<(), String> {
+        let keys = epix_content::verify::portable_path_case_keys(path);
+        if self.aliases_manifest(&keys) {
+            return Err(format!("staged path aliases governing manifest: {path}"));
+        }
+        if let Some(candidate) = self.candidates.get(&keys) {
+            if candidate != path {
+                return Err(format!(
+                    "staged path case-aliases candidate destination: {path} and {candidate}"
+                ));
+            }
+        }
+        if let Some(previous) = self.claimed.get(&keys) {
+            return Err(format!("case-insensitive staged path collision: {previous} and {path}"));
+        }
+        self.claimed.insert(keys, path.to_owned());
+        Ok(())
+    }
+
+    /// A candidate or previously claimed destination wins over an archive
+    /// directive for the exact same path. Reject case aliases in either set.
+    fn claim_archive(&mut self, path: &str) -> Result<bool, String> {
+        let keys = epix_content::verify::portable_path_case_keys(path);
+        if self.aliases_manifest(&keys) {
+            return Err(format!("archive target aliases governing manifest: {path}"));
+        }
+        if let Some(candidate) = self.candidates.get(&keys) {
+            if candidate != path {
+                return Err(format!(
+                    "archive target case-aliases candidate destination: {path} and {candidate}"
+                ));
+            }
+            return Ok(false);
+        }
+        if let Some(previous) = self.claimed.get(&keys) {
+            if previous == path {
+                return Ok(false);
+            }
+            return Err(format!("case-insensitive promotion path collision: {previous} and {path}"));
+        }
+        self.claimed.insert(keys, path.to_owned());
+        Ok(true)
+    }
+}
+
 struct StagedPromotion {
     stage_root: PathBuf,
     journal_path: PathBuf,
@@ -2282,6 +2385,71 @@ fn discover_promotion_stage_roots(
     Ok(stage_roots)
 }
 
+// Files and archives share one set of destinations. Both spelling and
+// resolved path must be unique, including on case-insensitive filesystems.
+struct RecoveryDestinations<'a> {
+    governing_path: &'a Path,
+    governing_lower: String,
+    governing_upper: String,
+    lower: std::collections::HashSet<String>,
+    upper: std::collections::HashSet<String>,
+    paths: std::collections::HashSet<PathBuf>,
+}
+
+impl<'a> RecoveryDestinations<'a> {
+    fn new(governing: &str, governing_path: &'a Path) -> Self {
+        let (governing_lower, governing_upper) =
+            epix_content::verify::portable_path_case_keys(governing);
+        Self {
+            governing_path,
+            governing_lower,
+            governing_upper,
+            lower: Default::default(),
+            upper: Default::default(),
+            paths: Default::default(),
+        }
+    }
+
+    fn claim(&mut self, kind: &str, inner_path: &str, path: &Path) -> Result<(), String> {
+        let (lower, upper) = epix_content::verify::portable_path_case_keys(inner_path);
+        if lower == self.governing_lower || upper == self.governing_upper || path == self.governing_path {
+            return Err(format!("promotion {kind} aliases governing manifest: {inner_path}"));
+        }
+        if !self.lower.insert(lower) || !self.upper.insert(upper) || !self.paths.insert(path.to_owned()) {
+            return Err(format!("duplicate promotion destination: {inner_path}"));
+        }
+        Ok(())
+    }
+}
+
+fn recovery_prune_dirs(
+    storage: &XiteStorage,
+    destination_prefix: &str,
+    directories: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let mut archive_prune_dirs = Vec::with_capacity(directories.len());
+    for inner_path in directories {
+        validate_recovery_inner_path(inner_path, "archive prune directory")?;
+        if !destination_prefix.is_empty() {
+            let unit_dir = destination_prefix.trim_end_matches('/');
+            let nested_prefix = format!("{unit_dir}/");
+            if inner_path != unit_dir && !inner_path.starts_with(&nested_prefix) {
+                return Err(format!(
+                    "promotion prune directory escaped governing unit: {inner_path}"
+                ));
+            }
+        }
+        let path = storage.path(inner_path).map_err(|error| error.to_string())?;
+        if path == storage.root() {
+            return Err("promotion journal tried to prune the storage root".into());
+        }
+        validate_recovery_path(storage.root(), &path)?;
+        validate_recovery_directory_endpoint(&path, "archive prune path")?;
+        archive_prune_dirs.push(path);
+    }
+    Ok(archive_prune_dirs)
+}
+
 fn load_promotion_recovery_plan(
     canonical: &str,
     storage: &XiteStorage,
@@ -2364,27 +2532,21 @@ fn load_promotion_recovery_plan(
         .governing
         .strip_suffix("content.json")
         .ok_or_else(|| format!("unsafe governing manifest: {}", journal.governing))?;
-    let (governing_lower, governing_upper) =
-        epix_content::verify::portable_path_case_keys(&journal.governing);
-    let mut claimed_lower = std::collections::HashSet::new();
-    let mut claimed_upper = std::collections::HashSet::new();
-    let mut claimed_paths = std::collections::HashSet::new();
+    let mut destinations = RecoveryDestinations::new(&journal.governing, &governing_path);
     let mut files = Vec::with_capacity(journal.files.len());
     for file in &journal.files {
         validate_recovery_inner_path(&file.inner_path, "file destination")?;
         validate_recovery_inner_path(&file.staged_inner, "staged file")?;
         validate_recovery_inner_path(&file.backup_inner, "file backup")?;
         let final_path = storage.path(&file.inner_path).map_err(|error| error.to_string())?;
-        let expected_prefix = format!("{destination_prefix}");
-        if !expected_prefix.is_empty() && !file.inner_path.starts_with(&expected_prefix) {
+        if !destination_prefix.is_empty() && !file.inner_path.starts_with(destination_prefix) {
             return Err(format!("promotion file escaped governing unit: {}", file.inner_path));
         }
-        let new_id = match file.new_id.as_deref() {
-            Some(id) => {
-                Some(parse_journal_object_id(id, "new object id")?)
-            }
-            None => None,
-        };
+        let new_id = file
+            .new_id
+            .as_deref()
+            .map(|id| parse_journal_object_id(id, "new object id"))
+            .transpose()?;
         let expected_staged = match new_id {
             Some(id) => format!("objects/{id}/{}", file.inner_path),
             None => format!("files/{}", file.inner_path),
@@ -2411,19 +2573,7 @@ fn load_promotion_recovery_plan(
         validate_recovery_file_endpoint(&final_path, "file destination")?;
         validate_recovery_file_endpoint(&staged_path, "staged file")?;
         validate_recovery_file_endpoint(&backup_path, "file backup")?;
-        let (lower, upper) = epix_content::verify::portable_path_case_keys(&file.inner_path);
-        if lower == governing_lower || upper == governing_upper || final_path == governing_path {
-            return Err(format!(
-                "promotion file aliases governing manifest: {}",
-                file.inner_path
-            ));
-        }
-        if !claimed_lower.insert(lower)
-            || !claimed_upper.insert(upper)
-            || !claimed_paths.insert(final_path.clone())
-        {
-            return Err(format!("duplicate promotion destination: {}", file.inner_path));
-        }
+        destinations.claim("file", &file.inner_path, &final_path)?;
         files.push(PromotionRecoveryFile {
             inner_path: file.inner_path.clone(),
             new_id,
@@ -2455,45 +2605,15 @@ fn load_promotion_recovery_plan(
         validate_recovery_path(stage_root, &backup_path)?;
         validate_recovery_file_endpoint(&final_path, "archive destination")?;
         validate_recovery_file_endpoint(&backup_path, "archive backup")?;
-        let (lower, upper) = epix_content::verify::portable_path_case_keys(&archive.inner_path);
-        if lower == governing_lower || upper == governing_upper || final_path == governing_path {
-            return Err(format!(
-                "promotion archive aliases governing manifest: {}",
-                archive.inner_path
-            ));
-        }
-        if !claimed_lower.insert(lower)
-            || !claimed_upper.insert(upper)
-            || !claimed_paths.insert(final_path.clone())
-        {
-            return Err(format!("duplicate promotion destination: {}", archive.inner_path));
-        }
+        destinations.claim("archive", &archive.inner_path, &final_path)?;
         archives.push(PromotionRecoveryArchive {
             final_path,
             backup_path,
             had_final: archive.had_final,
         });
     }
-    let mut archive_prune_dirs = Vec::with_capacity(journal.archive_prune_dirs.len());
-    for inner_path in &journal.archive_prune_dirs {
-        validate_recovery_inner_path(inner_path, "archive prune directory")?;
-        if !destination_prefix.is_empty() {
-            let unit_dir = destination_prefix.trim_end_matches('/');
-            let nested_prefix = format!("{unit_dir}/");
-            if inner_path != unit_dir && !inner_path.starts_with(&nested_prefix) {
-                return Err(format!(
-                    "promotion prune directory escaped governing unit: {inner_path}"
-                ));
-            }
-        }
-        let path = storage.path(inner_path).map_err(|error| error.to_string())?;
-        if path == storage.root() {
-            return Err("promotion journal tried to prune the storage root".into());
-        }
-        validate_recovery_path(storage.root(), &path)?;
-        validate_recovery_directory_endpoint(&path, "archive prune path")?;
-        archive_prune_dirs.push(path);
-    }
+    let archive_prune_dirs =
+        recovery_prune_dirs(storage, destination_prefix, &journal.archive_prune_dirs)?;
     Ok(Some(PromotionRecoveryPlan {
         stage_root: stage_root.to_path_buf(),
         journal_path,
@@ -2507,6 +2627,27 @@ fn load_promotion_recovery_plan(
         archives,
         archive_prune_dirs,
     }))
+}
+
+async fn read_recovery_verification_file(
+    storage: &XiteStorage,
+    plan: &PromotionRecoveryPlan,
+    inner_path: &str,
+    expected: &str,
+    checking_old: bool,
+) -> Result<Vec<u8>, String> {
+    if checking_old {
+        if let Some(file) = plan.files.iter().find(|file| file.inner_path == inner_path) {
+            if recovery_path_exists(&file.backup_path)? {
+                return tokio::fs::read(&file.backup_path).await.map_err(|error| error.to_string());
+            }
+        }
+    }
+    if !storage.verify(inner_path, expected) {
+        let version = if checking_old { "old" } else { "candidate" };
+        return Err(format!("{version} recovery data is unavailable for {inner_path}"));
+    }
+    storage.read(inner_path).map_err(|error| error.to_string())
 }
 
 async fn verified_parent_still_authorizes(
@@ -2598,27 +2739,9 @@ async fn verified_parent_still_authorizes(
                 .get("sha512")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("trusted child has no hash for {inner_path}"))?;
-            let bytes = if checking_old {
-                if let Some(file) = plan.files.iter().find(|file| file.inner_path == inner_path) {
-                    if recovery_path_exists(&file.backup_path)? {
-                        tokio::fs::read(&file.backup_path).await.map_err(|error| error.to_string())?
-                    } else if storage.verify(&inner_path, expected) {
-                        storage.read(&inner_path).map_err(|error| error.to_string())?
-                    } else {
-                        return Err(format!(
-                            "old recovery data is unavailable for {inner_path}"
-                        ));
-                    }
-                } else if storage.verify(&inner_path, expected) {
-                    storage.read(&inner_path).map_err(|error| error.to_string())?
-                } else {
-                    return Err(format!("old recovery data is unavailable for {inner_path}"));
-                }
-            } else if storage.verify(&inner_path, expected) {
-                storage.read(&inner_path).map_err(|error| error.to_string())?
-            } else {
-                return Err(format!("candidate recovery data is unavailable for {inner_path}"));
-            };
+            let bytes = read_recovery_verification_file(
+                storage, plan, &inner_path, expected, checking_old,
+            ).await?;
             if XiteStorage::hash_bytes(&bytes) != expected {
                 return Err(format!("recovery data failed verification for {inner_path}"));
             }
@@ -3069,6 +3192,156 @@ fn cleanup_orphan_stage_root(stage_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+impl PromotedFile {
+    fn same_object(&self) -> bool {
+        matches!(
+            (&self.old_object, &self.new_object),
+            (Some((_, old_id)), Some((_, new_id))) if old_id == new_id
+        )
+    }
+
+    fn backup_destination(&mut self) -> Result<(), String> {
+        if !self.journal.had_final {
+            if self.final_path.exists() {
+                return Err(format!(
+                    "promotion destination appeared after preflight: {}",
+                    self.final_path.display()
+                ));
+            }
+            return Ok(());
+        }
+        let parent = self
+            .backup_path
+            .parent()
+            .ok_or_else(|| "promotion backup has no parent".to_string())?;
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        if let Some((store, id)) = &self.old_object {
+            if store.is_extern(*id).map_err(|error| error.to_string())? {
+                let relocation = store
+                    .move_and_relocate_extern(
+                        *id,
+                        &self.final_path,
+                        &self.final_path,
+                        &self.backup_path,
+                        rename_recovery_path_io,
+                    )
+                    .map_err(|error| error.to_string())?;
+                self.old_relocated = matches!(relocation, epix_blob::store::ExternRelocation::Relocated);
+                return Ok(());
+            }
+        }
+        rename_recovery_path(&self.final_path, &self.backup_path)
+    }
+
+    fn install_staged(&mut self) -> Result<(), String> {
+        if let Some(parent) = self.final_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if let Some((store, id)) = &self.new_object {
+            // When the same object moves twice, its canonical path is
+            // already the backup, even though the source is the stage.
+            let retarget = self.same_object() && self.old_relocated;
+            let canonical = if retarget {
+                &self.backup_path
+            } else {
+                if !store.is_extern(*id).map_err(|error| error.to_string())? {
+                    return Err(format!("staged object {id} stopped being extern"));
+                }
+                &self.staged_path
+            };
+            let relocation = match store.move_and_relocate_extern(
+                *id,
+                canonical,
+                &self.staged_path,
+                &self.final_path,
+                rename_recovery_path_io,
+            ) {
+                Ok(relocation) => relocation,
+                Err(error) => {
+                    self.staged_moved = self.final_path.exists() && !self.staged_path.exists();
+                    return Err(error.to_string());
+                }
+            };
+            // The move succeeded even if another copy now owns the Store row.
+            // Rollback must put the staged bytes back before restoring the backup.
+            self.staged_moved = true;
+            let relocated = matches!(relocation, epix_blob::store::ExternRelocation::Relocated);
+            if retarget {
+                if !relocated {
+                    return Err(format!("same object {id} lost its owned Store row"));
+                }
+                self.old_relocated = false;
+                self.same_object_retargeted = true;
+            }
+            self.new_relocated = relocated;
+        } else {
+            let result = rename_recovery_path(&self.staged_path, &self.final_path);
+            self.staged_moved = result.is_ok() || (self.final_path.exists() && !self.staged_path.exists());
+            result?;
+        }
+        Ok(())
+    }
+
+    fn restore_path(
+        object: Option<&(Arc<epix_blob::store::Store>, epix_blob::ObjId)>,
+        canonical: &Path,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<(), String> {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if let Some((store, id)) = object {
+            if store.is_extern(*id).map_err(|error| error.to_string())? {
+                return store
+                    .move_and_relocate_extern(
+                        *id,
+                        canonical,
+                        source,
+                        destination,
+                        rename_recovery_path_io,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+            }
+        }
+        rename_recovery_path(source, destination)
+    }
+
+    fn rollback(&mut self) -> Result<(), String> {
+        if self.staged_moved {
+            Self::restore_path(
+                self.new_object.as_ref(),
+                &self.final_path,
+                &self.final_path,
+                &self.staged_path,
+            )?;
+            if self.new_object.is_some() {
+                self.new_relocated = false;
+            }
+            self.staged_moved = false;
+        }
+        if self.journal.had_final && self.backup_path.is_file() {
+            let canonical = if self.same_object() && self.same_object_retargeted {
+                &self.staged_path
+            } else {
+                &self.backup_path
+            };
+            Self::restore_path(
+                self.old_object.as_ref(),
+                canonical,
+                &self.backup_path,
+                &self.final_path,
+            )?;
+            if self.old_object.is_some() {
+                self.old_relocated = false;
+                self.same_object_retargeted = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl StagedPromotion {
     fn persist_phase(&mut self, phase: PromotionJournalPhase) -> Result<(), String> {
         self.journal.phase = phase;
@@ -3152,103 +3425,8 @@ impl StagedPromotion {
 
     fn apply(&mut self) -> Result<(), String> {
         for file in &mut self.files {
-            if file.journal.had_final {
-                let parent = file
-                    .backup_path
-                    .parent()
-                    .ok_or_else(|| "promotion backup has no parent".to_string())?;
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                let mut moved_by_store = false;
-                if let Some((store, id)) = &file.old_object {
-                    if store.is_extern(*id).map_err(|error| error.to_string())? {
-                        file.old_relocated = matches!(
-                            store
-                                .move_and_relocate_extern(
-                                    *id,
-                                    &file.final_path,
-                                    &file.final_path,
-                                    &file.backup_path,
-                                    rename_recovery_path_io,
-                                )
-                                .map_err(|error| error.to_string())?,
-                            epix_blob::store::ExternRelocation::Relocated
-                        );
-                        moved_by_store = true;
-                    }
-                }
-                if !moved_by_store {
-                    rename_recovery_path(&file.final_path, &file.backup_path)?;
-                }
-            } else if file.final_path.exists() {
-                return Err(format!(
-                    "promotion destination appeared after preflight: {}",
-                    file.final_path.display()
-                ));
-            }
-            if let Some(parent) = file.final_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-            }
-            let same_object = match (&file.old_object, &file.new_object) {
-                (Some((_, old_id)), Some((_, new_id))) => old_id == new_id,
-                _ => false,
-            };
-            if same_object && file.old_relocated {
-                let (store, id) = file
-                    .new_object
-                    .as_ref()
-                    .expect("same object has a new Store entry");
-                let relocation = store.move_and_relocate_extern(
-                    *id,
-                    &file.backup_path,
-                    &file.staged_path,
-                    &file.final_path,
-                    rename_recovery_path_io,
-                );
-                let relocation = match relocation {
-                    Ok(relocation) => relocation,
-                    Err(error) => {
-                        file.staged_moved =
-                            file.final_path.exists() && !file.staged_path.exists();
-                        return Err(error.to_string());
-                    }
-                };
-                if !matches!(relocation, epix_blob::store::ExternRelocation::Relocated) {
-                    return Err(format!("same object {id} lost its owned Store row"));
-                }
-                file.old_relocated = false;
-                file.new_relocated = true;
-                file.same_object_retargeted = true;
-                file.staged_moved = true;
-                continue;
-            }
-            if let Some((store, id)) = &file.new_object {
-                if !store.is_extern(*id).map_err(|error| error.to_string())? {
-                    return Err(format!("staged object {id} stopped being extern"));
-                }
-                match store.move_and_relocate_extern(
-                    *id,
-                    &file.staged_path,
-                    &file.staged_path,
-                    &file.final_path,
-                    rename_recovery_path_io,
-                ) {
-                    Ok(relocation) => {
-                        file.new_relocated = matches!(
-                            relocation,
-                            epix_blob::store::ExternRelocation::Relocated
-                        );
-                    }
-                    Err(error) => {
-                        file.staged_moved =
-                            file.final_path.exists() && !file.staged_path.exists();
-                        return Err(error.to_string());
-                    }
-                }
-            } else if let Err(error) = rename_recovery_path(&file.staged_path, &file.final_path) {
-                file.staged_moved = file.final_path.exists() && !file.staged_path.exists();
-                return Err(error);
-            }
-            file.staged_moved = true;
+            file.backup_destination()?;
+            file.install_staged()?;
         }
 
         for target in &mut self.archives {
@@ -3313,137 +3491,29 @@ impl StagedPromotion {
         }
 
         for file in self.files.iter_mut().rev() {
-            if file.staged_moved {
-                if let Some(parent) = file.staged_path.parent() {
-                    if let Err(error) = std::fs::create_dir_all(parent) {
-                        errors.push(error.to_string());
-                        continue;
-                    }
-                }
-                if let Some((store, id)) = &file.new_object {
-                    let is_extern = match store.is_extern(*id) {
-                        Ok(is_extern) => is_extern,
-                        Err(error) => {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    };
-                    if is_extern {
-                        if let Err(error) = store.move_and_relocate_extern(
-                            *id,
-                            &file.final_path,
-                            &file.final_path,
-                            &file.staged_path,
-                            rename_recovery_path_io,
-                        ) {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    } else if let Err(error) =
-                        rename_recovery_path(&file.final_path, &file.staged_path)
-                    {
-                        errors.push(error);
-                        continue;
-                    }
-                    file.new_relocated = false;
-                } else if let Err(error) =
-                    rename_recovery_path(&file.final_path, &file.staged_path)
-                {
-                    errors.push(error);
-                    continue;
-                }
-                file.staged_moved = false;
+            if let Err(error) = file.rollback() {
+                errors.push(error);
             }
-            if file.journal.had_final && file.backup_path.is_file() {
-                if let Some(parent) = file.final_path.parent() {
-                    if let Err(error) = std::fs::create_dir_all(parent) {
-                        errors.push(error.to_string());
-                        continue;
-                    }
-                }
-                let same_object = match (&file.old_object, &file.new_object) {
-                    (Some((_, old_id)), Some((_, new_id))) => old_id == new_id,
-                    _ => false,
-                };
-                if let Some((store, id)) = &file.old_object {
-                    let canonical_old = if same_object && file.same_object_retargeted {
-                        &file.staged_path
-                    } else {
-                        &file.backup_path
-                    };
-                    let is_extern = match store.is_extern(*id) {
-                        Ok(is_extern) => is_extern,
-                        Err(error) => {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    };
-                    if is_extern {
-                        if let Err(error) = store.move_and_relocate_extern(
-                            *id,
-                            canonical_old,
-                            &file.backup_path,
-                            &file.final_path,
-                            rename_recovery_path_io,
-                        ) {
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    } else if let Err(error) =
-                        rename_recovery_path(&file.backup_path, &file.final_path)
-                    {
-                        errors.push(error);
-                        continue;
-                    }
-                    file.old_relocated = false;
-                    file.same_object_retargeted = false;
-                } else if let Err(error) =
-                    rename_recovery_path(&file.backup_path, &file.final_path)
-                {
-                    errors.push(error);
-                    continue;
-                }
-            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
 
-        let mut manifest_changed = false;
-        if errors.is_empty() {
-            if self.old_manifest_backup.is_file() {
-                match std::fs::read(&self.old_manifest_backup) {
-                    Ok(bytes) => {
-                        if let Err(error) = storage.write_atomic_durable(governing, &bytes) {
-                            errors.push(error.to_string());
-                        } else {
-                            manifest_changed = true;
-                        }
-                    }
-                    Err(error) => errors.push(error.to_string()),
-                }
-            } else {
-                if let Err(error) = storage.delete_durable(governing) {
-                    errors.push(error.to_string());
-                } else {
-                    manifest_changed = true;
-                }
-            }
+        // Restore the manifest only after all files and archives are back.
+        // Keep both recovery markers if the write or parent sync fails.
+        if self.old_manifest_backup.is_file() {
+            let bytes = std::fs::read(&self.old_manifest_backup).map_err(|error| error.to_string())?;
+            storage.write_atomic_durable(governing, &bytes).map_err(|error| error.to_string())?;
+        } else {
+            storage.delete_durable(governing).map_err(|error| error.to_string())?;
         }
-        if errors.is_empty() && manifest_changed {
-            match storage.path(governing) {
-                Ok(path) => {
-                    if let Err(error) = sync_rollback_manifest_parent(&path) {
-                        errors.push(error);
-                    }
-                }
-                Err(error) => errors.push(error.to_string()),
-            }
-        }
-        if errors.is_empty() {
-            Self::remove_cleanup_file(
-                &self.old_manifest_backup,
-                "old-manifest backup",
-                &mut errors,
-            );
-        }
+        let path = storage.path(governing).map_err(|error| error.to_string())?;
+        sync_rollback_manifest_parent(&path)?;
+        Self::remove_cleanup_file(
+            &self.old_manifest_backup,
+            "old-manifest backup",
+            &mut errors,
+        );
         if errors.is_empty() {
             Self::remove_cleanup_file(
                 &self.journal_path,
@@ -3469,10 +3539,7 @@ impl StagedPromotion {
             if !file.journal.had_final || !file.backup_path.is_file() {
                 continue;
             }
-            let same_object = match (&file.old_object, &file.new_object) {
-                (Some((_, old_id)), Some((_, new_id))) => old_id == new_id,
-                _ => false,
-            };
+            let same_object = file.same_object();
             let safe_to_remove = match &file.old_object {
                 Some((_, _)) if same_object => true,
                 Some((store, id)) => self.retire_owned_extern(
@@ -4171,6 +4238,42 @@ impl PendingUpdate {
     }
 }
 
+/// All aliases sharing this root must still match the preflight snapshot
+/// when the transaction publishes the signed bytes.
+struct RootCommit<'a> {
+    keys: &'a [String],
+    canonical: &'a str,
+    storage: &'a XiteStorage,
+    transaction: &'a ManifestTransaction,
+}
+
+impl RootCommit<'_> {
+    fn includes(&self, key: &str, xite: &ManagedXite) -> bool {
+        xite.storage.root() == self.storage.root()
+            && (self.keys.iter().any(|alias| alias == key)
+                || canonical_address(xite.content.as_ref(), key) == self.canonical)
+    }
+}
+
+struct RootArchive {
+    prepared: epix_xite::xite::PreparedArchiveUpdate,
+    targets: Vec<String>,
+    prune_dirs: Vec<String>,
+    withdrawals: std::collections::BTreeSet<retirement::Revision>,
+}
+
+struct RootAliasDatabase {
+    generation: u64,
+    canonical: String,
+    built: Option<(Database, DbSchema)>,
+}
+
+#[derive(Default)]
+struct RootAdoption {
+    author_optout: bool,
+    rebuild_mergers: bool,
+}
+
 struct RootFinalize<'a> {
     keys: &'a [String],
     canonical: &'a str,
@@ -4207,6 +4310,17 @@ struct PendingChildRelay {
 struct PendingChildRetention {
     retained: bool,
     removed: Vec<PendingChildRelay>,
+}
+
+/// Keep the signed child bytes, required files and their lease together
+/// across the handoff to the commit worker.
+struct ChildCandidate<'a> {
+    key: &'a str,
+    xite: &'a Xite,
+    inner_path: &'a str,
+    bytes: &'a [u8],
+    files: &'a [FileEntry],
+    transaction: &'a ManifestTransaction,
 }
 
 struct ChildMergeStage<'a> {
@@ -7931,21 +8045,15 @@ impl AppState {
         }
     }
 
-    async fn add_xite_owned(&self, address: String, mut entry: XiteEntry) {
-        let _activation = self.acquire_activation_write().await;
-        let mut settings = XiteSettings::new(now_secs());
-        // A xite starts with no permissions. ADMIN (and other permissions) are
-        // granted only when the xite requests one and the user approves the
-        // wrapper's grant prompt; those grants are restored here from disk.
-        // Grants are keyed by the signed content address so a xite served under
-        // both its raw address and a `.epix` alias shares one grant.
-        let canonical = canonical_address(entry.content.as_ref(), &address);
-        let candidate_root = match Self::absolute_removal_root(entry.storage.root()) {
+    // The caller holds the activation write guard across these checks and
+    // registration. A pending removal must retain exclusive use of its roots.
+    async fn registration_root_available(&self, canonical: &str, storage: &XiteStorage) -> bool {
+        let candidate_root = match Self::absolute_removal_root(storage.root()) {
             Ok(root) => root,
             Err(error) => {
                 self.log("ERROR", format!("Could not add {canonical}: {error}"))
                     .await;
-                return;
+                return false;
             }
         };
         let live_root_overlap = {
@@ -7966,14 +8074,14 @@ impl AppState {
                 ),
             )
             .await;
-            return;
+            return false;
         }
         if self.xites_path.is_some() {
             let pending = {
                 let _registry = self.xite_registry_lock.lock().await;
                 self.read_xite_removal_intents().and_then(|intents| {
                     for (removed, intent) in &intents {
-                        if removed == &canonical {
+                        if removed == canonical {
                             return Ok(Some(removed.clone()));
                         }
                         let roots = self.validated_removal_roots(removed, intent)?;
@@ -7996,7 +8104,7 @@ impl AppState {
                         ),
                     )
                     .await;
-                    return;
+                    return false;
                 }
                 Err(error) => {
                     self.log(
@@ -8004,48 +8112,44 @@ impl AppState {
                         format!("Could not inspect pending xite removals: {error}"),
                     )
                     .await;
-                    return;
+                    return false;
                 }
             }
         }
-        let recovery = match self
-            .normalize_xite_promotions(&address, &canonical, &entry.storage)
+        true
+    }
+
+    async fn recover_registration(
+        &self,
+        address: &str,
+        canonical: &str,
+        entry: &mut XiteEntry,
+    ) -> Result<PromotionRecoveryBatch, String> {
+        let recovery = self
+            .normalize_xite_promotions(address, canonical, &entry.storage)
             .await
-        {
-            Ok(recovery) => recovery,
-            Err(error) => {
-                self.log(
-                    "ERROR",
-                    format!("promotion recovery failed for {canonical}: {error}"),
-                )
-                .await;
-                return;
-            }
-        };
+            .map_err(|error| format!("promotion recovery failed for {canonical}: {error}"))?;
         if !recovery.plans.is_empty() {
             entry.content = match entry.storage.read("content.json") {
-                Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(content) => Some(content),
-                    Err(error) => {
-                        self.log(
-                            "ERROR",
-                            format!("recovered root is invalid for {canonical}: {error}"),
-                        )
-                        .await;
-                        return;
-                    }
-                },
+                Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| {
+                    format!("recovered root is invalid for {canonical}: {error}")
+                })?),
                 Err(error) if entry.storage.exists("content.json") => {
-                    self.log(
-                        "ERROR",
-                        format!("could not read recovered root for {canonical}: {error}"),
-                    )
-                    .await;
-                    return;
+                    return Err(format!("could not read recovered root for {canonical}: {error}"));
                 }
                 Err(_) => None,
             };
         }
+        Ok(recovery)
+    }
+
+    async fn restore_registration_settings(
+        &self,
+        address: &str,
+        canonical: &str,
+        entry: &XiteEntry,
+        settings: &mut XiteSettings,
+    ) {
         // A xite we've served before keeps its SAVED per-xite state - add_xite
         // re-runs for the launch xite every boot and for every restored xite,
         // and rebuilding settings from scratch silently undid the user's
@@ -8059,11 +8163,11 @@ impl AppState {
         let prev = {
             let xites = self.xites.read().await;
             xites
-                .get(&address)
-                .or_else(|| xites.get(&canonical))
+                .get(address)
+                .or_else(|| xites.get(canonical))
                 .map(|x| x.settings.clone())
         };
-        match prev.or_else(|| self.saved_settings(&canonical)) {
+        match prev.or_else(|| self.saved_settings(canonical)) {
             Some(prev) => {
                 settings.own = prev.own;
                 settings.serving = prev.serving;
@@ -8126,8 +8230,8 @@ impl AppState {
         // seeder's originals could be deleted out from under it.
         if !settings.own {
             let user = self.user.read().await;
-            if user.xite_privatekey(&canonical).is_some()
-                || (address != canonical && user.xite_privatekey(&address).is_some())
+            if user.xite_privatekey(canonical).is_some()
+                || (address != canonical && user.xite_privatekey(address).is_some())
             {
                 settings.own = true;
             }
@@ -8139,6 +8243,47 @@ impl AppState {
             // can't push content for xites we never voluntarily fetched.
             settings.downloaded = Some(now_secs());
         }
+    }
+
+    fn registration_peers(&self, canonical: &str) -> Peers {
+        // Restore any peers persisted by the PeerDb plugin, keyed by the signed
+        // content address - including their learned reputation/error state, so
+        // a restart doesn't flatten selection back to a blind lottery.
+        let mut peers = Peers::new();
+        let mut saved_peers = self.load_persisted_peers(canonical);
+        if saved_peers.len() > epix_peer::MAX_PEERS {
+            // A table persisted before the cap existed (or a flooded one):
+            // keep the peers that proved themselves, drop the overflow here
+            // instead of evicting it one insert at a time.
+            saved_peers.sort_by_key(|p| p.time_response == 0 && p.time_data == 0);
+            saved_peers.truncate(epix_peer::MAX_PEERS);
+        }
+        for saved in saved_peers {
+            peers.restore(saved);
+        }
+        peers
+    }
+
+    async fn add_xite_owned(&self, address: String, mut entry: XiteEntry) {
+        let _activation = self.acquire_activation_write().await;
+        let mut settings = XiteSettings::new(now_secs());
+        // A xite starts with no permissions. ADMIN (and other permissions) are
+        // granted only when the xite requests one and the user approves the
+        // wrapper's grant prompt; those grants are restored here from disk.
+        // Grants are keyed by the signed content address so a xite served under
+        // both its raw address and a `.epix` alias shares one grant.
+        let canonical = canonical_address(entry.content.as_ref(), &address);
+        if !self.registration_root_available(&canonical, &entry.storage).await {
+            return;
+        }
+        let recovery = match self.recover_registration(&address, &canonical, &mut entry).await {
+            Ok(recovery) => recovery,
+            Err(error) => {
+                self.log("ERROR", error).await;
+                return;
+            }
+        };
+        self.restore_registration_settings(&address, &canonical, &entry, &mut settings).await;
         // The optional-file inventory is a disk walk that needs nothing from
         // the verified index, and nothing below changes the files it reads.
         // Start it now so it overlaps the index and database work.
@@ -8212,21 +8357,7 @@ impl AppState {
             Some((db, schema)) => (if schema.version == 3 { None } else { Some(db) }, Some(schema)),
             None => (None, None),
         };
-        // Restore any peers persisted by the PeerDb plugin, keyed by the signed
-        // content address - including their learned reputation/error state, so
-        // a restart doesn't flatten selection back to a blind lottery.
-        let mut peers = Peers::new();
-        let mut saved_peers = self.load_persisted_peers(&canonical);
-        if saved_peers.len() > epix_peer::MAX_PEERS {
-            // A table persisted before the cap existed (or a flooded one):
-            // keep the peers that proved themselves, drop the overflow here
-            // instead of evicting it one insert at a time.
-            saved_peers.sort_by_key(|p| p.time_response == 0 && p.time_data == 0);
-            saved_peers.truncate(epix_peer::MAX_PEERS);
-        }
-        for saved in saved_peers {
-            peers.restore(saved);
-        }
+        let peers = self.registration_peers(&canonical);
         // Restore optional-file pins persisted by OptionalManager.
         let pinned = self.load_persisted_pins(&canonical);
         // Seed the optional-file hashfield from what's already on disk, so we
@@ -9291,6 +9422,91 @@ impl AppState {
         true
     }
 
+    // Checkpoint each cleanup phase before the next one can delete data.
+    // A recoverable failure defers this Xite while others can still proceed.
+    async fn settle_pending_removal(
+        &self,
+        canonical: &str,
+        roots: &[PathBuf],
+        store: &Arc<epix_blob::store::Store>,
+        current: &mut XiteRemovalIntent,
+        intents: &mut std::collections::BTreeMap<String, XiteRemovalIntent>,
+        failures: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        if current.store_cleanup_required {
+            let warnings = self.release_xite_removal_ownership(
+                canonical, current, store,
+            ).await;
+            if !warnings.is_empty() {
+                failures.extend(warnings);
+                return Ok(false);
+            }
+            let entries = store.extern_entries().map_err(|error| {
+                format!("could not inspect pending Store cleanup: {error}")
+            })?;
+            let mut settled = true;
+            let mut rehome_ids = Self::removal_rehome_ids(current)?;
+            for entry in entries
+                .into_iter()
+                .filter(|entry| {
+                    Self::removal_entry_is_under_roots(&entry.path, roots)
+                })
+            {
+                if let Err(error) = store.internalize_extern_at(entry.id, &entry.path) {
+                    settled = false;
+                    failures.push(format!(
+                        "could not preserve {} before deleting {canonical}: {error}",
+                        entry.id
+                    ));
+                } else if self
+                    .edx_paths
+                    .read()
+                    .expect("edx_paths")
+                    .get(&entry.id)
+                    .is_some_and(|entries| {
+                        entries.iter().any(Self::declaration_is_rehomeable)
+                    })
+                {
+                    rehome_ids.push(entry.id);
+                }
+            }
+            if !settled {
+                return Ok(false);
+            }
+            rehome_ids.sort_by_key(|id| id.0);
+            rehome_ids.dedup();
+            current.store_cleanup_required = false;
+            current.owner_cleanup_required = true;
+            current.rehome_ids = rehome_ids.iter().map(ToString::to_string).collect();
+            intents.insert(canonical.to_owned(), current.clone());
+            if let Err(error) = self.write_xite_removal_intents(intents) {
+                failures.push(format!(
+                    "could not persist Store cleanup for {canonical}: {error}"
+                ));
+                return Ok(false);
+            }
+        }
+        if current.owner_cleanup_required {
+            let warnings = self
+                .settle_xite_removal_owners(canonical, current, store.clone())
+                .await;
+            if !warnings.is_empty() {
+                failures.extend(warnings);
+                return Ok(false);
+            }
+            current.owner_cleanup_required = false;
+            current.rehome_ids.clear();
+            intents.insert(canonical.to_owned(), current.clone());
+            if let Err(error) = self.write_xite_removal_intents(intents) {
+                failures.push(format!(
+                    "could not persist owner cleanup for {canonical}: {error}"
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Finish removal intents whose tree may still back Store objects. The
     /// activation write gate is held, and the accepted indexes describe the
     /// remaining verified memberships before ownership is reconciled here.
@@ -9348,77 +9564,16 @@ impl AppState {
                 ));
                 continue;
             }
-            let mut current = intent.clone();
-            if current.store_cleanup_required {
-                let warnings = self.release_xite_removal_ownership(
-                    &canonical, &current, &store,
-                ).await;
-                if !warnings.is_empty() {
-                    failures.extend(warnings);
-                    continue;
-                }
-                let entries = store.extern_entries().map_err(|error| {
-                    format!("could not inspect pending Store cleanup: {error}")
-                })?;
-                let mut settled = true;
-                let mut rehome_ids = Self::removal_rehome_ids(&current)?;
-                for entry in entries
-                    .into_iter()
-                    .filter(|entry| {
-                        Self::removal_entry_is_under_roots(&entry.path, &roots)
-                    })
-                {
-                    if let Err(error) = store.internalize_extern_at(entry.id, &entry.path) {
-                        settled = false;
-                        failures.push(format!(
-                            "could not preserve {} before deleting {canonical}: {error}",
-                            entry.id
-                        ));
-                    } else if self
-                        .edx_paths
-                        .read()
-                        .expect("edx_paths")
-                        .get(&entry.id)
-                        .is_some_and(|entries| {
-                            entries.iter().any(Self::declaration_is_rehomeable)
-                        })
-                    {
-                        rehome_ids.push(entry.id);
-                    }
-                }
-                if !settled {
-                    continue;
-                }
-                rehome_ids.sort_by_key(|id| id.0);
-                rehome_ids.dedup();
-                current.store_cleanup_required = false;
-                current.owner_cleanup_required = true;
-                current.rehome_ids = rehome_ids.iter().map(ToString::to_string).collect();
-                intents.insert(canonical.clone(), current.clone());
-                if let Err(error) = self.write_xite_removal_intents(&intents) {
-                    failures.push(format!(
-                        "could not persist Store cleanup for {canonical}: {error}"
-                    ));
-                    continue;
-                }
-            }
-            if current.owner_cleanup_required {
-                let warnings = self
-                    .settle_xite_removal_owners(&canonical, &current, store.clone())
-                    .await;
-                if !warnings.is_empty() {
-                    failures.extend(warnings);
-                    continue;
-                }
-                current.owner_cleanup_required = false;
-                current.rehome_ids.clear();
-                intents.insert(canonical.clone(), current.clone());
-                if let Err(error) = self.write_xite_removal_intents(&intents) {
-                    failures.push(format!(
-                        "could not persist owner cleanup for {canonical}: {error}"
-                    ));
-                    continue;
-                }
+            let mut current = intent;
+            if !self.settle_pending_removal(
+                &canonical,
+                &roots,
+                &store,
+                &mut current,
+                &mut intents,
+                &mut failures,
+            ).await? {
+                continue;
             }
             let mut roots_removed = true;
             for root in &roots {
@@ -10935,16 +11090,8 @@ impl AppState {
             self.record_tracker_backoff(&tracker, xite_key, result.is_ok()).await;
             match result {
                 Ok(peers) => {
-                    // Use a healthy tracker's answer immediately. A stalled
-                    // tracker must not hold these peers until its timeout.
                     if let Some((address, generation)) = registration {
-                        let _activation = self.xite_activation_gate.clone().read_owned().await;
-                        if self.xite_membership_generation(address).await == Some(generation) {
-                            self.add_peers(address, peers.iter().cloned()).await;
-                            if let epix_xite::Tracker::Epix(peer) = &tracker {
-                                self.announce_seed_ready(address, generation, peer).await;
-                            }
-                        }
+                        self.register_announced_peers(address, generation, &tracker, &peers).await;
                     }
                     // AnnounceShare: remember a tracker that answered - even
                     // with zero peers; small peer-trackers usually know nobody
@@ -10968,6 +11115,24 @@ impl AppState {
             }
         }
         all
+    }
+
+    /// Register peers as each tracker answers, while the same Xite is still active.
+    async fn register_announced_peers(
+        &self,
+        address: &str,
+        generation: u64,
+        tracker: &epix_xite::Tracker,
+        peers: &[PeerAddr],
+    ) {
+        let _activation = self.xite_activation_gate.clone().read_owned().await;
+        if self.xite_membership_generation(address).await != Some(generation) {
+            return;
+        }
+        self.add_peers(address, peers.iter().cloned()).await;
+        if let epix_xite::Tracker::Epix(peer) = tracker {
+            self.announce_seed_ready(address, generation, peer).await;
+        }
     }
 
     /// Record a completed announce to `tracker`. Reachability, not peer count,
@@ -13308,7 +13473,7 @@ impl AppState {
             transitions.push(self.pool_rule_transaction(key).await);
         }
         let modified = content.get("modified").and_then(Value::as_f64).unwrap_or(0.0);
-        let merged_source = content.get("merged_type").and_then(Value::as_str).is_some();
+        let root = RootCommit { keys, canonical, storage, transaction };
         let digest = epix_blob::ObjId::of(bytes);
         if transaction.lease.canonical != canonical
             || transaction.lease.storage_root != storage.root()
@@ -13408,11 +13573,7 @@ impl AppState {
             let xites = self.xites.read().await;
             xites
                 .iter()
-                .filter(|(key, xite)| {
-                    xite.storage.root() == storage.root()
-                        && (keys.contains(key)
-                            || canonical_address(xite.content.as_ref(), key) == canonical)
-                })
+                .filter(|(key, xite)| root.includes(key, xite))
                 .map(|(key, xite)| {
                     (
                         key.clone(),
@@ -13468,13 +13629,19 @@ impl AppState {
                             &accepted_db_snapshot.paths,
                             Some(&accepted_db_snapshot.values),
                         );
-                        (key, (generation, canonical, built))
+                        (key, RootAliasDatabase { generation, canonical, built })
                     })
                     .collect::<HashMap<_, _>>();
                 let withdrawals = retirement::root_changes(
                     &previous_archive_contents, &protected_archive_contents,
                 );
-                Ok((commit_xite, prepared, archive_targets, archive_prune_dirs, databases, withdrawals))
+                let archive = RootArchive {
+                    prepared,
+                    targets: archive_targets,
+                    prune_dirs: archive_prune_dirs,
+                    withdrawals,
+                };
+                Ok((commit_xite, archive, databases))
             })();
             (tree, result)
         })
@@ -13487,178 +13654,35 @@ impl AppState {
                 return false;
             }
         };
-        let (mut commit_xite, prepared, archive_targets, archive_prune_dirs, mut databases, withdrawals) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    drop(tree);
-                    self.log("ERROR", format!("Root preflight failed for {canonical}: {error}"))
-                        .await;
-                    return false;
-                }
-            };
+        let (mut commit_xite, archive, mut databases) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(tree);
+                self.log("ERROR", format!("Root preflight failed for {canonical}: {error}"))
+                    .await;
+                return false;
+            }
+        };
         // Every await that can cancel the caller is complete before the first
         // governing-manifest write. From here through the disk commit, index
         // swap, pending-version update, and in-memory root adoption is one
         // synchronous critical section under the tree and registry guards.
         let mut xites = self.xites.write().await;
         let previous_declarations = self.verified_object_declarations_for(canonical);
-        let commit_result = {
-            (|| -> Result<
-                (
-                    Vec<String>,
-                    Vec<String>,
-                    Vec<epix_blob::ObjId>,
-                    Vec<ObjectDeclarationCandidate>,
-                ),
-                String,
-            > {
-                if self.pending_root_blocks(canonical, modified, digest) {
-                    return Err(format!("root candidate was superseded: {canonical}@{modified}"));
-                }
-                let matching_rows = xites
-                    .iter()
-                    .filter(|(key, xite)| {
-                        xite.storage.root() == storage.root()
-                            && (keys.contains(key)
-                                || canonical_address(xite.content.as_ref(), key) == canonical)
-                    })
-                    .count();
-                if matching_rows != databases.len()
-                    || databases.iter().any(|(key, (generation, bound_canonical, _))| {
-                        xites.get(key).is_none_or(|xite| {
-                            xite.storage.root() != storage.root()
-                                || xite.membership_generation != *generation
-                                || canonical_address(xite.content.as_ref(), key) != *bound_canonical
-                        })
-                    })
-                {
-                    return Err("root candidate membership changed during preflight".into());
-                }
-                self.queue_retirements(canonical, storage, withdrawals)?;
-                if transaction.lease.stages_files() {
-                    let governing_path = storage
-                        .path("content.json")
-                        .map_err(|error| error.to_string())?;
-                    let mut promotion = Self::begin_staged_promotion(
-                        storage,
-                        transaction,
-                        &archive_targets,
-                        &archive_prune_dirs,
-                        store.clone(),
-                    )?;
-                    if let Err(error) = promotion.apply() {
-                        let rollback = promotion.rollback(storage, "content.json");
-                        return Err(match rollback {
-                            Ok(()) => error,
-                            Err(rollback) => {
-                                format!("{error}; promotion rollback also failed: {rollback}")
-                            }
-                        });
-                    }
-                    if let Err(error) = commit_xite.commit_prepared_archive_update(prepared) {
-                        let rollback = promotion.rollback(storage, "content.json");
-                        return Err(match rollback {
-                            Ok(()) => error.to_string(),
-                            Err(rollback) => format!(
-                                "{error}; committed-root rollback also failed: {rollback}"
-                            ),
-                        });
-                    }
-                    if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
-                        let rollback = promotion.rollback(storage, "content.json");
-                        return Err(match rollback {
-                            Ok(()) => format!(
-                                "could not persist committed promotion phase: {error}"
-                            ),
-                            Err(rollback) => format!(
-                                "could not persist committed promotion phase: {error}; rollback also failed: {rollback}"
-                            ),
-                        });
-                    }
-                    let (promoted, warnings, retired) = promotion.finish(transaction);
-                    Ok((promoted, warnings, retired, previous_declarations))
-                } else {
-                    if !archive_targets.is_empty() {
-                        return Err("direct root commit unexpectedly planned archive targets".into());
-                    }
-                    commit_xite
-                        .commit_prepared_archive_update(prepared)
-                        .map_err(|error| error.to_string())?;
-                    Ok((
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        previous_declarations,
-                    ))
-                }
-            })()
-        };
-        let mut author_optout = false;
-        let mut is_merger = false;
-        let mut was_merged_source = false;
-        if let Ok((_, _, _, previous)) = &commit_result {
-            self.withhold_replaced_files(canonical, previous, &verified_index.declarations);
+        let commit_result = self.promote_root_locked(
+            &root, &xites, &databases, &mut commit_xite, archive, store.as_ref(),
+        );
+        let mut adoption = RootAdoption::default();
+        if commit_result.is_ok() {
+            self.withhold_replaced_files(canonical, &previous_declarations, &verified_index.declarations);
             self.install_verified_xite_index(canonical, verified_index);
-            let db_verified_epoch = self.verified_index_epoch(canonical);
-            let db_source_epoch = self.db_source_epoch(canonical);
-            self.clear_pending_root_through(canonical, modified, digest);
-            let mut still_pending = false;
-            for (key, xite) in xites.iter_mut() {
-                if xite.storage.root() != storage.root()
-                    || (!keys.contains(key)
-                        && canonical_address(xite.content.as_ref(), key) != canonical)
-                {
-                    continue;
-                }
-                was_merged_source |= xite
-                    .content
-                    .as_ref()
-                    .and_then(|root| root.get("merged_type"))
-                    .and_then(Value::as_str)
-                    .is_some();
-                xite.settings.cache.bad_files.clear();
-                let pending = &mut xite.settings.cache.pending_seed_revision;
-                if pending.is_some_and(|rev| rev > modified) {
-                    still_pending = true;
-                } else {
-                    *pending = None;
-                }
-                xite.settings.apply_content_stats(&content_stats(&content));
-                if xite.content.is_none()
-                    && !xite.settings.own
-                    && xite.settings.autodownloadoptional
-                    && content
-                        .get("autodownloadoptional_default")
-                        .and_then(Value::as_bool)
-                        == Some(false)
-                {
-                    xite.settings.autodownloadoptional = false;
-                    author_optout = true;
-                }
-                xite.content = Some(content.clone());
-                let (_, _, built) = databases.remove(key).expect("preflight membership checked");
-                let (db, schema) = match built {
-                    Some((db, schema)) => (Some(db), Some(schema)),
-                    None => (None, None),
-                };
-                is_merger |= schema.as_ref().is_some_and(|schema| schema.version == 3);
-                xite.db = db;
-                xite.db_schema = schema;
-                xite.db_verified_epoch = db_verified_epoch;
-                xite.db_source_epoch = db_source_epoch;
-                xite.db_merger_epoch = self.db_merger_epoch();
-                xite.db_generation = self.next_db_generation();
-                xite.db_filter_epoch = db_filter_epoch;
-            }
-            // The replacement index and pending retirements now govern every
-            // alias. Never release on staging, a disk rename, or a failed commit.
-            let owner = xites.values().any(|x| x.storage.root() == storage.root() && x.settings.own);
-            self.committed_seed_root(canonical, owner, still_pending);
+            adoption = self.adopt_root_aliases(
+                &root, &mut xites, &mut databases, &content, db_filter_epoch,
+            );
         }
         drop(xites);
         drop(tree);
-        let (promoted, cleanup_warnings, retired, previous_declarations) = match commit_result {
+        let (promoted, cleanup_warnings, retired) = match commit_result {
             Ok(result) => result,
             Err(error) => {
                 self.log(
@@ -13674,7 +13698,7 @@ impl AppState {
             self.log("WARN", format!("Promotion cleanup for {canonical} deferred: {warning}"))
                 .await;
         }
-        if author_optout {
+        if adoption.author_optout {
             self.log(
                 "INFO",
                 format!("{canonical}: content.json opts out of prefetch-by-default; Pre-download everything stays off"),
@@ -13682,7 +13706,7 @@ impl AppState {
             .await;
             self.persist_xites().await;
         }
-        if is_merger || merged_source || was_merged_source {
+        if adoption.rebuild_mergers {
             self.rebuild_merger_dbs().await;
         }
         if promoted.iter().any(|path| {
@@ -13727,6 +13751,158 @@ impl AppState {
         )
         .await;
         true
+    }
+
+    /// Complete all fallible disk operations under the tree and registry
+    /// guards, before changing the live verified index or any served alias.
+    fn promote_root_locked(
+        &self,
+        root: &RootCommit<'_>,
+        xites: &HashMap<String, ManagedXite>,
+        databases: &HashMap<String, RootAliasDatabase>,
+        commit_xite: &mut Xite,
+        archive: RootArchive,
+        store: Option<&Arc<epix_blob::store::Store>>,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<epix_blob::ObjId>), String> {
+        let canonical = root.canonical;
+        let storage = root.storage;
+        let transaction = root.transaction;
+        let modified = transaction.lease.modified;
+        if self.pending_root_blocks(canonical, modified, transaction.lease.digest) {
+            return Err(format!("root candidate was superseded: {canonical}@{modified}"));
+        }
+        let matching_rows = xites.iter().filter(|(key, xite)| root.includes(key, xite)).count();
+        if matching_rows != databases.len()
+            || databases.iter().any(|(key, db)| {
+                xites.get(key).is_none_or(|xite| {
+                    xite.storage.root() != storage.root()
+                        || xite.membership_generation != db.generation
+                        || canonical_address(xite.content.as_ref(), key) != db.canonical
+                })
+            })
+        {
+            return Err("root candidate membership changed during preflight".into());
+        }
+        self.queue_retirements(canonical, storage, archive.withdrawals)?;
+        if !transaction.lease.stages_files() {
+            if !archive.targets.is_empty() {
+                return Err("direct root commit unexpectedly planned archive targets".into());
+            }
+            commit_xite
+                .commit_prepared_archive_update(archive.prepared)
+                .map_err(|error| error.to_string())?;
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let governing_path = storage
+            .path("content.json")
+            .map_err(|error| error.to_string())?;
+        let mut promotion = Self::begin_staged_promotion(
+            storage,
+            transaction,
+            &archive.targets,
+            &archive.prune_dirs,
+            store.cloned(),
+        )?;
+        if let Err(error) = promotion.apply() {
+            let rollback = promotion.rollback(storage, "content.json");
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => {
+                    format!("{error}; promotion rollback also failed: {rollback}")
+                }
+            });
+        }
+        if let Err(error) = commit_xite.commit_prepared_archive_update(archive.prepared) {
+            let rollback = promotion.rollback(storage, "content.json");
+            return Err(match rollback {
+                Ok(()) => error.to_string(),
+                Err(rollback) => format!(
+                    "{error}; committed-root rollback also failed: {rollback}"
+                ),
+            });
+        }
+        if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
+            let rollback = promotion.rollback(storage, "content.json");
+            return Err(match rollback {
+                Ok(()) => format!(
+                    "could not persist committed promotion phase: {error}"
+                ),
+                Err(rollback) => format!(
+                    "could not persist committed promotion phase: {error}; rollback also failed: {rollback}"
+                ),
+            });
+        }
+        Ok(promotion.finish(transaction))
+    }
+
+    /// This step cannot suspend or fail after the root has committed.
+    fn adopt_root_aliases(
+        &self,
+        root: &RootCommit<'_>,
+        xites: &mut HashMap<String, ManagedXite>,
+        databases: &mut HashMap<String, RootAliasDatabase>,
+        content: &Value,
+        db_filter_epoch: u64,
+    ) -> RootAdoption {
+        let canonical = root.canonical;
+        let storage = root.storage;
+        let modified = root.transaction.lease.modified;
+        let digest = root.transaction.lease.digest;
+        let mut author_optout = false;
+        let mut rebuild_mergers = content.get("merged_type").and_then(Value::as_str).is_some();
+        let db_verified_epoch = self.verified_index_epoch(canonical);
+        let db_source_epoch = self.db_source_epoch(canonical);
+        self.clear_pending_root_through(canonical, modified, digest);
+        let mut still_pending = false;
+        for (key, xite) in xites.iter_mut() {
+            if !root.includes(key, xite) {
+                continue;
+            }
+            rebuild_mergers |= xite
+                .content
+                .as_ref()
+                .and_then(|root| root.get("merged_type"))
+                .and_then(Value::as_str)
+                .is_some();
+            xite.settings.cache.bad_files.clear();
+            let pending = &mut xite.settings.cache.pending_seed_revision;
+            if pending.is_some_and(|rev| rev > modified) {
+                still_pending = true;
+            } else {
+                *pending = None;
+            }
+            xite.settings.apply_content_stats(&content_stats(content));
+            if xite.content.is_none()
+                && !xite.settings.own
+                && xite.settings.autodownloadoptional
+                && content
+                    .get("autodownloadoptional_default")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            {
+                xite.settings.autodownloadoptional = false;
+                author_optout = true;
+            }
+            xite.content = Some(content.clone());
+            let db = databases.remove(key).expect("preflight membership checked");
+            let (db, schema) = match db.built {
+                Some((db, schema)) => (Some(db), Some(schema)),
+                None => (None, None),
+            };
+            rebuild_mergers |= schema.as_ref().is_some_and(|schema| schema.version == 3);
+            xite.db = db;
+            xite.db_schema = schema;
+            xite.db_verified_epoch = db_verified_epoch;
+            xite.db_source_epoch = db_source_epoch;
+            xite.db_merger_epoch = self.db_merger_epoch();
+            xite.db_generation = self.next_db_generation();
+            xite.db_filter_epoch = db_filter_epoch;
+        }
+        // The replacement index and pending retirements now govern every
+        // alias. Never release on staging, a disk rename, or a failed commit.
+        let owner = xites.values().any(|x| x.storage.root() == storage.root() && x.settings.own);
+        self.committed_seed_root(canonical, owner, still_pending);
+        RootAdoption { author_optout, rebuild_mergers }
     }
 
     /// A pending newer root is part of the version barrier even though it is
@@ -13808,6 +13984,48 @@ impl AppState {
             )
             .await;
         }
+    }
+
+    /// Retire old ownership only after every accepted manifest registered
+    /// successfully. A failed registration leaves shared objects intact.
+    fn reconcile_manifest_externs(
+        &self,
+        store: &epix_blob::store::Store,
+        storage_root: &Path,
+        current_exact_paths: &std::collections::HashSet<(epix_blob::ObjId, PathBuf)>,
+        shared_ids: &std::collections::HashSet<epix_blob::ObjId>,
+    ) -> Result<(Vec<epix_blob::ObjId>, Vec<String>), String> {
+        let mut retired = Vec::new();
+        let mut warnings = Vec::new();
+        for entry in store
+            .extern_entries()
+            .map_err(|error| error.to_string())?
+        {
+            let exact = (entry.id, entry.path.clone());
+            if !entry.path.starts_with(storage_root)
+                || current_exact_paths.contains(&exact)
+                || (!shared_ids.contains(&entry.id) && self.retirements.contains(&entry.id))
+            {
+                continue;
+            }
+            match store.internalize_extern_at(entry.id, &entry.path) {
+                Ok(epix_blob::store::ExternInternalization::Internalized) => {
+                    if shared_ids.contains(&entry.id) {
+                        retired.push(entry.id);
+                    }
+                }
+                Ok(epix_blob::store::ExternInternalization::CanonicalElsewhere) => {}
+                Err(error) => warnings.push(format!(
+                    "could not preserve revoked extern {} at {}: {error}",
+                    entry.id,
+                    entry.path.display(),
+                )),
+            }
+        }
+        warnings.extend(self.reconcile_manifest_object_owners(store));
+        retired.sort_by_key(|id| id.0);
+        retired.dedup();
+        Ok((retired, warnings))
     }
 
     async fn register_new_manifest_objects_owned(
@@ -13916,14 +14134,11 @@ impl AppState {
         let storage = storage.clone();
         let storage_root = storage.root().to_path_buf();
         let worker_store = store.clone();
-        let shared_ids = current_ids.clone();
         let worker_state = self.owned_state();
         let result = tokio::task::spawn_blocking(move || -> Result<
             (usize, usize, Vec<epix_blob::ObjId>, Vec<String>),
             String,
         > {
-            let mut retired = Vec::new();
-            let mut warnings = Vec::new();
             let xite = Xite::new(address, storage);
             let now = now_secs().max(0) as u64;
             let mut registered = 0usize;
@@ -13940,37 +14155,9 @@ impl AppState {
                 registered = registered.saturating_add(added);
                 skipped = skipped.saturating_add(missed);
             }
-            // Only after every accepted manifest registration call succeeds
-            // may this generation retire old ownership. A registration error
-            // therefore leaves existing shared objects intact for retry.
-            for entry in worker_store
-                .extern_entries()
-                .map_err(|error| error.to_string())?
-            {
-                let exact = (entry.id, entry.path.clone());
-                if !entry.path.starts_with(&storage_root)
-                    || current_exact_paths.contains(&exact)
-                    || (!shared_ids.contains(&entry.id) && worker_state.retirements.contains(&entry.id))
-                {
-                    continue;
-                }
-                match worker_store.internalize_extern_at(entry.id, &entry.path) {
-                    Ok(epix_blob::store::ExternInternalization::Internalized) => {
-                        if shared_ids.contains(&entry.id) {
-                            retired.push(entry.id);
-                        }
-                    }
-                    Ok(epix_blob::store::ExternInternalization::CanonicalElsewhere) => {}
-                    Err(error) => warnings.push(format!(
-                        "could not preserve revoked extern {} at {}: {error}",
-                        entry.id,
-                        entry.path.display(),
-                    )),
-                }
-            }
-            warnings.extend(worker_state.reconcile_manifest_object_owners(&worker_store));
-            retired.sort_by_key(|id| id.0);
-            retired.dedup();
+            let (retired, warnings) = worker_state.reconcile_manifest_externs(
+                &worker_store, &storage_root, &current_exact_paths, &current_ids,
+            )?;
             Ok((registered, skipped, retired, warnings))
         })
         .await;
@@ -14510,14 +14697,10 @@ impl AppState {
 
     async fn commit_child_candidate(
         &self,
-        key: &str,
-        xite: &Xite,
-        inner_path: &str,
-        bytes: &[u8],
-        files: &[epix_xite::FileEntry],
-        transaction: &ManifestTransaction,
+        candidate: ChildCandidate<'_>,
         payload: &mut UpdatePayload,
     ) -> Result<Vec<String>, String> {
+        let ChildCandidate { key, xite, inner_path, bytes, files, transaction } = candidate;
         let state = self.owned_state();
         let key = key.to_string();
         let mut owned_xite = Xite::new(xite.address.clone(), xite.storage.clone());
@@ -14533,12 +14716,14 @@ impl AppState {
         match tokio::spawn(async move {
             let result = state
                 .commit_child_candidate_owned(
-                    &key,
-                    &owned_xite,
-                    &inner_path,
-                    &bytes,
-                    &files,
-                    &transaction,
+                    ChildCandidate {
+                        key: &key,
+                        xite: &owned_xite,
+                        inner_path: &inner_path,
+                        bytes: &bytes,
+                        files: &files,
+                        transaction: &transaction,
+                    },
                     &mut owned_payload,
                     None,
                 )
@@ -14560,15 +14745,11 @@ impl AppState {
 
     async fn commit_child_candidate_owned(
         &self,
-        key: &str,
-        xite: &Xite,
-        inner_path: &str,
-        bytes: &[u8],
-        files: &[epix_xite::FileEntry],
-        transaction: &ManifestTransaction,
+        candidate: ChildCandidate<'_>,
         payload: &mut UpdatePayload,
         before_promotion: Option<&(dyn Fn() -> Result<(), String> + Send + Sync)>,
     ) -> Result<Vec<String>, String> {
+        let ChildCandidate { key, xite, inner_path, bytes, files, transaction } = candidate;
         let lease = &transaction.lease;
         if lease.governing != inner_path || epix_blob::ObjId::of(bytes) != lease.digest {
             return Err("child commit transaction does not match the signed candidate".into());
@@ -14762,8 +14943,7 @@ impl AppState {
                 &lease.canonical,
                 &xite.storage,
                 inner_path,
-                &parent_path,
-                &parent_chain,
+                (&parent_path, &parent_chain),
                 &lease.content,
             ) {
                 let rollback = promotion.rollback(&xite.storage, inner_path);
@@ -14862,12 +15042,14 @@ impl AppState {
         let xite = self.xite_view(&pending.keys[0]).await.ok()?;
         if let Err(error) = self
             .commit_child_candidate(
-                &pending.keys[0],
-                &xite,
-                &pending.inner_path,
-                bytes,
-                &pending.files,
-                transaction,
+                ChildCandidate {
+                    key: &pending.keys[0],
+                    xite: &xite,
+                    inner_path: &pending.inner_path,
+                    bytes,
+                    files: &pending.files,
+                    transaction,
+                },
                 &mut relay_payload,
             )
             .await
@@ -18884,6 +19066,30 @@ impl AppState {
             .map_err(|error| format!("Bigfile upload completion failed: {error}"))?
     }
 
+    /// Restore verified paths and Store ownership only after the old files are
+    /// back on disk. The caller retains both write guards through rollback.
+    async fn rollback_bigfile_upload(
+        &self,
+        promotion: &mut StagedPromotion,
+        storage: &XiteStorage,
+        canonical: &str,
+        store: Option<&epix_blob::store::Store>,
+        detached: Vec<ObjectDeclarationCandidate>,
+        error: String,
+    ) -> String {
+        if let Err(rollback) = promotion.rollback(storage, "content.json") {
+            return format!("{error}; bigfile promotion rollback also failed: {rollback}");
+        }
+        self.insert_verified_object_paths(detached);
+        if let Some(store) = store {
+            for warning in self.reconcile_manifest_object_owners(store) {
+                self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
+                    .await;
+            }
+        }
+        error
+    }
+
     async fn bigfile_upload_finish_owned(
         &self,
         upload: BigfileUpload,
@@ -19041,22 +19247,9 @@ impl AppState {
             Ok(())
         })();
         if let Err(error) = commit_result {
-            let rollback = promotion.rollback(&storage, "content.json");
-            if rollback.is_ok() {
-                self.insert_verified_object_paths(detached);
-                if let Some(store) = store.as_ref() {
-                    for warning in self.reconcile_manifest_object_owners(store) {
-                        self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
-                            .await;
-                    }
-                }
-            }
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => {
-                    format!("{error}; bigfile promotion rollback also failed: {rollback}")
-                }
-            });
+            return Err(self.rollback_bigfile_upload(
+                &mut promotion, &storage, &canonical, store.as_deref(), detached, error,
+            ).await);
         }
 
         #[cfg(test)]
@@ -19082,22 +19275,9 @@ impl AppState {
             )),
         };
         if let Some(error) = recheck_error {
-            let rollback = promotion.rollback(&storage, "content.json");
-            if rollback.is_ok() {
-                self.insert_verified_object_paths(detached);
-                if let Some(store) = store.as_ref() {
-                    for warning in self.reconcile_manifest_object_owners(store) {
-                        self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
-                            .await;
-                    }
-                }
-            }
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => {
-                    format!("{error}; bigfile promotion rollback also failed: {rollback}")
-                }
-            });
+            return Err(self.rollback_bigfile_upload(
+                &mut promotion, &storage, &canonical, store.as_deref(), detached, error,
+            ).await);
         }
         self.bump_db_source_epoch(&canonical);
         let Some(effects) = self
@@ -19105,22 +19285,9 @@ impl AppState {
             .await
         else {
             let error = "Bigfile xite changed before Managed adoption".to_string();
-            let rollback = promotion.rollback(&storage, "content.json");
-            if rollback.is_ok() {
-                self.insert_verified_object_paths(detached);
-                if let Some(store) = store.as_ref() {
-                    for warning in self.reconcile_manifest_object_owners(store) {
-                        self.log("WARN", format!("Bigfile rollback for {canonical}: {warning}"))
-                            .await;
-                    }
-                }
-            }
-            return Err(match rollback {
-                Ok(()) => error,
-                Err(rollback) => {
-                    format!("{error}; bigfile promotion rollback also failed: {rollback}")
-                }
-            });
+            return Err(self.rollback_bigfile_upload(
+                &mut promotion, &storage, &canonical, store.as_deref(), detached, error,
+            ).await);
         };
         let (_, cleanup_warnings, retired) = promotion.finish(&transaction);
         transaction.lease.release_manifest_mutex();
@@ -22705,16 +22872,15 @@ impl AppState {
         .map_err(|error| format!("Store activation completion failed: {error}"))?
     }
 
-    async fn set_edx_store_activated(
+    async fn prepare_store_recovery(
         &self,
-        store: Arc<epix_blob::store::Store>,
-    ) -> Result<RegisterTally, String> {
-        let previous_store = self.edx_store.read().await.clone();
+        previous_store: Option<&Arc<epix_blob::store::Store>>,
+    ) -> Result<Vec<(StoreXiteCandidate, bool)>, String> {
         // A removal receipt is bound to the Store whose Extern rows still
         // reference the retained roots. Settle it against the outgoing Store
         // before considering a different incoming Store. An empty replacement
         // cannot falsely prove another Store's cleanup complete.
-        if let Some(previous) = previous_store.as_ref() {
+        if let Some(previous) = previous_store {
             self.finish_store_xite_removals(previous.clone()).await?;
         }
         let recovery_candidates = self.store_xite_candidates().await?;
@@ -22722,7 +22888,7 @@ impl AppState {
             .iter()
             .map(|candidate| candidate.storage.root().to_path_buf())
             .collect::<Vec<_>>();
-        if let Some(previous) = previous_store.as_ref() {
+        if let Some(previous) = previous_store {
             let previous = previous.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let entries = previous
@@ -22755,17 +22921,15 @@ impl AppState {
             .is_empty();
             recovery_candidates_with_state.push((candidate, pending));
         }
-        // No xite path may mutate against either Store while activation is in
-        // progress. A store-wide error keeps mutation blocked until a later
-        // activation completes; a single xite that fails verification is
-        // quarantined (skipped with a warning) so it cannot take the rest of
-        // the node down with it.
-        self.store_mutation_blocked.store(true, Ordering::Release);
-        *self.edx_store.write().await = None;
-        self.clear_all_feed_caches().await;
-        let mut tally = RegisterTally::default();
+        Ok(recovery_candidates_with_state)
+    }
+
+    async fn recover_store_promotions(
+        &self,
+        candidates: Vec<(StoreXiteCandidate, bool)>,
+    ) -> Vec<PromotionRecoveryBatch> {
         let mut recovery_batches = Vec::new();
-        for (candidate, pending) in recovery_candidates_with_state {
+        for (candidate, pending) in candidates {
             if pending {
                 self.clear_verified_xite_generation(&candidate.canonical)
                     .await;
@@ -22839,6 +23003,51 @@ impl AppState {
                 recovery_batches.push(batch);
             }
         }
+        recovery_batches
+    }
+
+    async fn pending_store_removal_roots(
+        &self,
+        store: &epix_blob::store::Store,
+    ) -> Result<Vec<PathBuf>, String> {
+        // Retained removal roots are deliberately absent from the serving
+        // registry. Their authenticated Extern rows may still be the only
+        // backing for another owner. Preserve them through reconciliation;
+        // removal will release obsolete owners before copying survivors.
+        let mut removal_roots = Vec::new();
+        for (canonical, intent) in self.read_xite_removal_intents()? {
+            if !intent.store_cleanup_required
+                || !self.removal_intent_matches_store(&intent, store)
+                || self.has_any_alias(&canonical).await
+            {
+                continue;
+            }
+            let roots = self.validated_removal_roots(&canonical, &intent)?;
+            if self.removal_root_is_reused(&canonical, &roots).await {
+                return Err(format!("pending removal {canonical} shares a storage root with a served xite"));
+            }
+            removal_roots.extend(roots);
+        }
+        Ok(removal_roots)
+    }
+
+    async fn set_edx_store_activated(
+        &self,
+        store: Arc<epix_blob::store::Store>,
+    ) -> Result<RegisterTally, String> {
+        let previous_store = self.edx_store.read().await.clone();
+        let recovery = self.prepare_store_recovery(previous_store.as_ref()).await?;
+
+        // No xite path may mutate against either Store while activation is in
+        // progress. A store-wide error keeps mutation blocked until a later
+        // activation completes; a single xite that fails verification is
+        // quarantined (skipped with a warning) so it cannot take the rest of
+        // the node down with it.
+        self.store_mutation_blocked.store(true, Ordering::Release);
+        *self.edx_store.write().await = None;
+        self.clear_all_feed_caches().await;
+        let mut tally = RegisterTally::default();
+        let recovery_batches = self.recover_store_promotions(recovery).await;
         let candidates = self.store_xite_candidates().await?;
         // Derived feeds are process-local. Drain the currently exposed
         // cache's typed Store references, then clear any persisted feed owner
@@ -22924,24 +23133,7 @@ impl AppState {
             ));
             tally.xites = tally.xites.saturating_add(1);
         }
-        // Retained removal roots are deliberately absent from the serving
-        // registry. Their authenticated Extern rows may still be the only
-        // backing for another owner. Preserve them through reconciliation;
-        // removal will release obsolete owners before copying survivors.
-        let mut removal_roots = Vec::new();
-        for (canonical, intent) in self.read_xite_removal_intents()? {
-            if !intent.store_cleanup_required
-                || !self.removal_intent_matches_store(&intent, &store)
-                || self.has_any_alias(&canonical).await
-            {
-                continue;
-            }
-            let roots = self.validated_removal_roots(&canonical, &intent)?;
-            if self.removal_root_is_reused(&canonical, &roots).await {
-                return Err(format!("pending removal {canonical} shares a storage root with a served xite"));
-            }
-            removal_roots.extend(roots);
-        }
+        let removal_roots = self.pending_store_removal_roots(&store).await?;
         let (registered, skipped, verified) = Self::reconcile_and_register_verified_store(
             store.clone(),
             authorized,
@@ -24341,10 +24533,10 @@ impl AppState {
         canonical: &str,
         storage: &XiteStorage,
         governing: &str,
-        parent_path: &str,
-        parent_chain: &[String],
+        parent: (&str, &[String]),
         content: &Value,
     ) -> Result<Vec<ObjectDeclarationCandidate>, String> {
+        let (parent_path, parent_chain) = parent;
         if parent_path == "content.json" {
             if !parent_chain.is_empty() {
                 return Err("root parent carried a child authority chain".into());
@@ -27719,70 +27911,13 @@ impl AppState {
         }
         storage.path(&lease.governing).map_err(|error| error.to_string())?;
         let stage_storage = XiteStorage::new(lease.stage_root.clone());
-        let destination_prefix = lease
-            .governing
-            .strip_suffix("content.json")
-            .ok_or_else(|| format!("unsafe governing manifest: {}", lease.governing))?;
-        let mut candidate_lower = std::collections::HashMap::new();
-        let mut candidate_upper = std::collections::HashMap::new();
-        // files_shard destinations count too: a sharded file leaves `files`
-        // entirely, and an archive directive must not delete a path the new
-        // candidate still declares as a shard.
-        for section in ["files", "files_optional", "files_merged", "includes", "files_shard"] {
-            for relative in lease
-                .content
-                .get(section)
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|entries| entries.keys())
-            {
-                let full = format!("{destination_prefix}{relative}");
-                let (lower, upper) = epix_content::verify::portable_path_case_keys(&full);
-                let previous = candidate_lower
-                    .get(&lower)
-                    .or_else(|| candidate_upper.get(&upper));
-                if let Some(previous) = previous {
-                    return Err(format!(
-                        "case-insensitive candidate destination collision: {previous} and {full}"
-                    ));
-                }
-                candidate_lower.insert(lower, full.clone());
-                candidate_upper.insert(upper, full);
-            }
-        }
+        let mut paths = PromotionPaths::new(lease)?;
         let mut staged = lease.staged_files();
         staged.sort_by(|left, right| left.inner_path.cmp(&right.inner_path));
-        let mut claimed_lower = std::collections::HashMap::new();
-        let mut claimed_upper = std::collections::HashMap::new();
         let mut files = Vec::with_capacity(staged.len());
         for entry in staged {
             Self::verify_staged_materialization(transaction, &entry)?;
-            let (lower, upper) =
-                epix_content::verify::portable_path_case_keys(&entry.inner_path);
-            let (governing_lower, governing_upper) =
-                epix_content::verify::portable_path_case_keys(&lease.governing);
-            if lower == governing_lower || upper == governing_upper {
-                return Err(format!("staged path aliases governing manifest: {}", entry.inner_path));
-            }
-            if let Some(candidate) = candidate_lower.get(&lower).or_else(|| candidate_upper.get(&upper)) {
-                if candidate != &entry.inner_path {
-                    return Err(format!(
-                        "staged path case-aliases candidate destination: {} and {candidate}",
-                        entry.inner_path
-                    ));
-                }
-            }
-            let previous = claimed_lower
-                .get(&lower)
-                .or_else(|| claimed_upper.get(&upper));
-            if let Some(previous) = previous {
-                return Err(format!(
-                    "case-insensitive staged path collision: {previous} and {}",
-                    entry.inner_path
-                ));
-            }
-            claimed_lower.insert(lower, entry.inner_path.clone());
-            claimed_upper.insert(upper, entry.inner_path.clone());
+            paths.claim_staged(&entry.inner_path)?;
             let final_path = storage.path(&entry.inner_path).map_err(|error| error.to_string())?;
             if !final_path.starts_with(storage.root()) {
                 return Err(format!("promotion path escaped storage: {}", entry.inner_path));
@@ -27838,39 +27973,9 @@ impl AppState {
 
         let mut archives = Vec::with_capacity(archive_targets.len());
         for inner_path in archive_targets {
-            let (lower, upper) = epix_content::verify::portable_path_case_keys(inner_path);
-            let (governing_lower, governing_upper) =
-                epix_content::verify::portable_path_case_keys(&lease.governing);
-            if lower == governing_lower || upper == governing_upper {
-                return Err(format!("archive target aliases governing manifest: {inner_path}"));
-            }
-            if let Some(candidate) = candidate_lower
-                .get(&lower)
-                .or_else(|| candidate_upper.get(&upper))
-            {
-                if candidate != inner_path {
-                    return Err(format!(
-                        "archive target case-aliases candidate destination: {inner_path} and {candidate}"
-                    ));
-                }
-                // The new signed unit still declares this exact xite-relative
-                // path. Its candidate bytes win over an archive directive for
-                // the replaced child rather than being renamed twice.
+            if !paths.claim_archive(inner_path)? {
                 continue;
             }
-            if let Some(previous) = claimed_lower
-                .get(&lower)
-                .or_else(|| claimed_upper.get(&upper))
-            {
-                if previous == inner_path {
-                    continue;
-                }
-                return Err(format!(
-                    "case-insensitive promotion path collision: {previous} and {inner_path}"
-                ));
-            }
-            claimed_lower.insert(lower, inner_path.clone());
-            claimed_upper.insert(upper, inner_path.clone());
             let final_path = storage.path(inner_path).map_err(|error| error.to_string())?;
             let backup_inner = format!("backups/archived/{inner_path}");
             let backup_path = stage_storage.path(&backup_inner).map_err(|error| error.to_string())?;
@@ -28336,6 +28441,87 @@ impl AppState {
         Ok(())
     }
 
+    fn check_root_draft(bytes: &[u8], canonical: &str) -> Result<Option<Value>, String> {
+        let draft = serde_json::from_slice::<Value>(bytes).ok();
+        if let Some(root) = &draft {
+            Xite::require_single_signer(root)?;
+            if root.get("address").and_then(Value::as_str).is_some_and(|value| value != canonical) {
+                return Err(format!("content.json must keep the address {canonical}"));
+            }
+        }
+        Ok(draft)
+    }
+
+    fn write_with_publish_snapshot(
+        storage: &XiteStorage,
+        inner_path: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        // Keep the previous version as `<file>-old` (EpixNet's actionFileWrite):
+        // the next publish diffs old vs new so peers patch their copies instead
+        // of fetching the file back - which they often can't, when the
+        // publisher is unreachable from outside (NAT, port taken).
+        let snapshot =
+            Self::has_publish_snapshot(inner_path).then(|| format!("{inner_path}-old"));
+        let snapshot_taken = snapshot.as_ref().is_some_and(|old_path| {
+            storage.exists(inner_path)
+                && !storage.exists(old_path)
+                && storage
+                    .read(inner_path)
+                    .is_ok_and(|old| storage.write(old_path, &old).is_ok())
+        });
+        let result = if inner_path == "content.json" {
+            storage.write_atomic_durable(inner_path, bytes)
+        } else {
+            storage.write_atomic(inner_path, bytes)
+        }
+        .map_err(|e| e.to_string());
+        // The snapshot is the version peers were last sent. A write that
+        // failed, or one that put exactly that version back (a page
+        // rolling back a write the node refused to sign), leaves nothing
+        // to diff: drop it instead of leaving `<file>-old` behind.
+        if let Some(old_path) = &snapshot {
+            let back_to_snapshot =
+                result.is_ok() && storage.read(old_path).is_ok_and(|old| old == bytes);
+            if back_to_snapshot || (result.is_err() && snapshot_taken) {
+                let _ = storage.delete(old_path);
+            }
+        }
+        result
+    }
+
+    async fn adopt_written_root(
+        &self,
+        address: &str,
+        canonical: &str,
+        storage: &XiteStorage,
+        bytes: &[u8],
+        content: Value,
+    ) -> Result<(), String> {
+        // Store settlement can yield after the draft write. A signer
+        // may commit a newer root during that interval. Reacquire the
+        // root authorities and adopt this draft only if its exact
+        // bytes are still authoritative on disk.
+        let _manifest = self
+            .acquire_manifest_mutex(canonical, "content.json")
+            .await?;
+        let _tree = self.tree_mutation_lock(canonical).lock_owned().await;
+        let current = storage
+            .read("content.json")
+            .map_err(|error| format!("could not recheck written content.json: {error}"))?;
+        let effects = if current == bytes {
+            self.update_content_core(address, Some(content)).await
+        } else {
+            None
+        };
+        drop(_tree);
+        drop(_manifest);
+        if let Some(effects) = effects {
+            self.finish_content_update(address, effects).await;
+        }
+        Ok(())
+    }
+
     async fn write_file_owned(
         &self,
         address: &str,
@@ -28366,20 +28552,12 @@ impl AppState {
                 canonical_address(xite.content.as_ref(), address),
             )
         };
-        // A root draft is adopted as the managed manifest below, and its
-        // `address` is what permission grants, the registry and the verified
-        // index are keyed by. A draft naming another xite would make this one
-        // inherit that xite's later grants, so it must keep its own address.
-        if inner_path == "content.json" {
-            let draft = serde_json::from_slice::<Value>(bytes).ok();
-            if let Some(root) = draft.as_ref() {
-                Xite::require_single_signer(root)?;
-            }
-            let claimed = draft.as_ref().and_then(|root| root.get("address")).and_then(Value::as_str);
-            if claimed.is_some_and(|claimed| claimed != canonical) {
-                return Err(format!("content.json must keep the address {canonical}"));
-            }
-        }
+        // Grants and the verified index are keyed by the root address.
+        let root_draft = if inner_path == "content.json" {
+            Self::check_root_draft(bytes, &canonical)?
+        } else {
+            None
+        };
         let governing = self.content_inner_path(address, inner_path).await;
         let manifest_guard = self.acquire_manifest_mutex(&canonical, &governing).await?;
         let tree = self.tree_mutation_lock(&canonical).lock_owned().await;
@@ -28423,7 +28601,6 @@ impl AppState {
         // pre-edit snapshot until a peer accepts the publish. The publisher
         // derives a compact record delta from it, so the new post can ride in
         // the update push without sending the whole ever-growing merge file.
-        let mut written_root = None;
         let mutation;
         let result = if let Some(incoming) = incoming {
             let merge_lock = self.merge_path_lock(&canonical, inner_path);
@@ -28451,40 +28628,7 @@ impl AppState {
                 })
         } else {
             mutation = prepare()?;
-            // Keep the previous version as `<file>-old` (EpixNet's actionFileWrite):
-            // the next publish diffs old vs new so peers patch their copies instead
-            // of fetching the file back - which they often can't, when the
-            // publisher is unreachable from outside (NAT, port taken).
-            let snapshot =
-                Self::has_publish_snapshot(inner_path).then(|| format!("{inner_path}-old"));
-            let snapshot_taken = snapshot.as_ref().is_some_and(|old_path| {
-                storage.exists(inner_path)
-                    && !storage.exists(old_path)
-                    && storage
-                        .read(inner_path)
-                        .is_ok_and(|old| storage.write(old_path, &old).is_ok())
-            });
-            let result = if inner_path == "content.json" {
-                storage.write_atomic_durable(inner_path, bytes)
-            } else {
-                storage.write_atomic(inner_path, bytes)
-            }
-            .map_err(|e| e.to_string());
-            if result.is_ok() && inner_path == "content.json" {
-                written_root = serde_json::from_slice::<Value>(bytes).ok();
-            }
-            // The snapshot is the version peers were last sent. A write that
-            // failed, or one that put exactly that version back (a page
-            // rolling back a write the node refused to sign), leaves nothing
-            // to diff: drop it instead of leaving `<file>-old` behind.
-            if let Some(old_path) = &snapshot {
-                let back_to_snapshot =
-                    result.is_ok() && storage.read(old_path).is_ok_and(|old| old == bytes);
-                if back_to_snapshot || (result.is_err() && snapshot_taken) {
-                    let _ = storage.delete(old_path);
-                }
-            }
-            result
+            Self::write_with_publish_snapshot(&storage, inner_path, bytes)
         };
         if result.is_ok() {
             if merge_file {
@@ -28505,32 +28649,13 @@ impl AppState {
                 StoreActivationGuard::Read(_activation),
             )
             .await?;
-        if result.is_ok() {
-            if let Some(content) = written_root {
-                // Store settlement can yield after the draft write. A signer
-                // may commit a newer root during that interval. Reacquire the
-                // root authorities and adopt this draft only if its exact
-                // bytes are still authoritative on disk.
-                let _manifest = self
-                    .acquire_manifest_mutex(&canonical, "content.json")
-                    .await?;
-                let _tree = self.tree_mutation_lock(&canonical).lock_owned().await;
-                let current = storage
-                    .read("content.json")
-                    .map_err(|error| format!("could not recheck written content.json: {error}"))?;
-                let effects = if current == bytes {
-                    self.update_content_core(address, Some(content)).await
-                } else {
-                    None
-                };
-                drop(_tree);
-                drop(_manifest);
-                if let Some(effects) = effects {
-                    self.finish_content_update(address, effects).await;
-                }
+        result?;
+        if !merge_file {
+            if let Some(content) = root_draft {
+                self.adopt_written_root(address, &canonical, &storage, bytes, content).await?;
             }
         }
-        result
+        Ok(())
     }
 
     /// Delete a file from a xite's storage (`fileDelete`). If the file is an
@@ -28558,6 +28683,24 @@ impl AppState {
         identity_xite: &str,
     ) -> Result<(), String> {
         self.delete_optional_or_file(address, inner_path, origin, identity_xite, false).await
+    }
+
+    /// A local draft can declare a new optional file before the next signature.
+    fn local_optional_entry(
+        storage: &XiteStorage,
+        governing: &str,
+        relative_path: &str,
+    ) -> Result<bool, String> {
+        let bytes = match storage.read(governing) {
+            Ok(bytes) => bytes,
+            Err(epix_core::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(format!("Could not read {governing}: {error}")),
+        };
+        let content = serde_json::from_slice::<Value>(&bytes)
+            .map_err(|error| format!("Could not parse {governing}: {error}"))?;
+        Ok(content.get("files_optional").and_then(|files| files.get(relative_path)).is_some())
     }
 
     // When reconciling a deletion in a file manager, remove only the
@@ -28620,23 +28763,8 @@ impl AppState {
                 && declaration.relative_path == relative_path
                 && declaration.optional
         });
-        let local_optional = if verified_optional {
-            false
-        } else {
-            match storage.read(&governing) {
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|error| format!("Could not parse {governing}: {error}"))?
-                    .get("files_optional")
-                    .and_then(|files| files.get(&relative_path))
-                    .is_some(),
-                Err(epix_core::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    return Err(format!("Could not read {governing}: {error}"));
-                }
-            }
-        };
-        let is_optional = verified_optional || local_optional;
+        let is_optional = verified_optional
+            || Self::local_optional_entry(&storage, &governing, &relative_path)?;
         if only_if_missing && (!is_optional || storage.exists(inner_path)) {
             return Err("Expected a missing optional file. Review the directory again.".into());
         }
@@ -29710,13 +29838,10 @@ impl AppState {
     /// or touching local state.
     async fn merge_object_records(
         &self,
-        address: &str,
+        context: &CurrentMergeContext<'_>,
         inner_path: &str,
-        signers: &[String],
         max_size: Option<u64>,
         object: EdxObjectRef,
-        source: Option<&Arc<dyn InboundEdxSource>>,
-        transaction: &ManifestTransaction,
     ) -> Result<MergeRecordsResult, String> {
         if object.size == 0 || object.size > MAX_MERGE_DELTA_OBJECT_BYTES {
             return Err(format!(
@@ -29724,7 +29849,7 @@ impl AppState {
                 object.size
             ));
         }
-        let source = source.ok_or_else(|| format!("Merge delta object for {inner_path} has no live source"))?;
+        let source = context.source.ok_or_else(|| format!("Merge delta object for {inner_path} has no live source"))?;
         let bytes = source
             .fetch_object(object.id, object.size)
             .await
@@ -29741,12 +29866,12 @@ impl AppState {
             ));
         }
         self.merge_inline_records(
-            address,
+            context.key,
             inner_path,
-            signers,
+            context.signers,
             &bytes,
             max_size,
-            transaction,
+            context.transaction,
         )
             .await?
             .ok_or_else(|| format!("Merge delta object for {inner_path} contains no valid records"))
@@ -31709,12 +31834,14 @@ impl AppState {
             Ok(())
         };
         self.commit_child_candidate_owned(
-            address,
-            &xite,
-            content_inner_path,
-            &signed_bytes,
-            &files,
-            &transaction,
+            ChildCandidate {
+                key: address,
+                xite: &xite,
+                inner_path: content_inner_path,
+                bytes: &signed_bytes,
+                files: &files,
+                transaction: &transaction,
+            },
             &mut UpdatePayload::default(),
             Some(&check),
         )
@@ -32571,15 +32698,7 @@ impl AppState {
             }
             CurrentMergeItem::Object(object) => {
                 let merged = self
-                    .merge_object_records(
-                        context.key,
-                        full_path,
-                        context.signers,
-                        max_size,
-                        object,
-                        context.source,
-                        context.transaction,
-                    )
+                    .merge_object_records(context, full_path, max_size, object)
                     .await?;
                 Ok(CurrentMergeAttempt {
                     handled: true,
@@ -33866,12 +33985,14 @@ impl AppState {
                 }
                 match self
                     .commit_child_candidate(
-                        &finish.keys[0],
-                        &finish.xite,
-                        &finish.inner_path,
-                        bytes,
-                        finish.child_files.as_deref().unwrap_or_default(),
-                        &finish.transaction,
+                        ChildCandidate {
+                            key: &finish.keys[0],
+                            xite: &finish.xite,
+                            inner_path: &finish.inner_path,
+                            bytes,
+                            files: finish.child_files.as_deref().unwrap_or_default(),
+                            transaction: &finish.transaction,
+                        },
                         &mut finish.payload,
                     )
                     .await
@@ -41310,6 +41431,54 @@ mod tests {
             };
             assert!(error.contains("case-insensitive candidate destination collision"));
         }
+    }
+
+    #[test]
+    fn rollback_restores_the_stage_when_a_duplicate_becomes_the_store_owner() {
+        use epix_blob::store::{Store, StoreConfig};
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(Store::open_with(
+            dir.path().join("store"),
+            StoreConfig {
+                xite_root: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        ).unwrap());
+        let bytes = vec![0x51; 64 * 1024];
+        let id = epix_blob::ObjId::of(&bytes);
+        let mut file = PromotedFile {
+            journal: PromotionJournalFile {
+                inner_path: "asset.bin".into(),
+                staged_inner: "staged.bin".into(),
+                backup_inner: "backup.bin".into(),
+                had_final: true,
+                new_id: Some(id.to_string()),
+                old_id: Some(id.to_string()),
+            },
+            staged_path: dir.path().join("staged.bin"),
+            final_path: dir.path().join("asset.bin"),
+            backup_path: dir.path().join("backup.bin"),
+            new_object: Some((store.clone(), id)),
+            old_object: Some((store.clone(), id)),
+            staged_moved: false,
+            old_relocated: false,
+            new_relocated: false,
+            same_object_retargeted: false,
+        };
+        let other = dir.path().join("other.bin");
+        for path in [&file.staged_path, &file.final_path, &other] {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        store.adopt_extern(id, epix_blob::Ns::Plain, &file.final_path, 1).unwrap();
+        file.backup_destination().unwrap();
+        store.relocate_extern(id, &file.backup_path, &other).unwrap();
+        assert!(file.install_staged().unwrap_err().contains("lost its owned Store row"));
+        file.rollback().unwrap();
+        assert_eq!(std::fs::read(&file.staged_path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&file.final_path).unwrap(), bytes);
+        assert!(!file.backup_path.exists());
+        assert!(store.is_extern_at(id, &other).unwrap());
     }
 
     #[tokio::test]
@@ -56963,8 +57132,7 @@ mod tests {
                 canonical,
                 &storage,
                 parent,
-                "content.json",
-                &[],
+                ("content.json", &[]),
                 &json!({ "files": {} }),
             )
             .unwrap();

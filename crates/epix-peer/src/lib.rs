@@ -41,7 +41,7 @@ fn interleave<T>(items: &mut Vec<T>, network: impl Fn(&T) -> PeerNetwork) -> usi
     }
     let groups = by_network(items.drain(..), network);
     let mut queues: Vec<_> = groups.into_iter().map(Vec::into_iter).collect();
-    let rounds = queues.iter().map(|q| q.len()).max().unwrap_or(0);
+    let rounds = queues.iter().map(ExactSizeIterator::len).max().unwrap_or(0);
     for _ in 0..rounds {
         items.extend(queues.iter_mut().filter_map(Iterator::next));
     }

@@ -581,6 +581,25 @@ struct Entry {
     kind: Kind,
 }
 
+fn validate_includes(
+    content: &Value,
+    prefix: &str,
+    manifests: &HashSet<&str>,
+) -> Result<(), String> {
+    let Some(includes) = section(content, "includes")? else {
+        return Ok(());
+    };
+    for relative in includes.keys() {
+        validate_path(relative)?;
+        let full = format!("{prefix}{relative}");
+        validate_path(&full)?;
+        if !manifests.contains(full.as_str()) {
+            return Err(unavailable(format!("missing required manifest {full}")));
+        }
+    }
+    Ok(())
+}
+
 fn plan(input: &ExportInput, cancelled: &AtomicBool) -> Result<Vec<Entry>, String> {
     let mut paths = Paths::default();
     let mut entries = Vec::new();
@@ -605,16 +624,7 @@ fn plan(input: &ExportInput, cancelled: &AtomicBool) -> Result<Vec<Entry>, Strin
         let prefix = path
             .strip_suffix("content.json")
             .expect("checked manifest suffix");
-        if let Some(includes) = section(content, "includes")? {
-            for relative in includes.keys() {
-                validate_path(relative)?;
-                let full = format!("{prefix}{relative}");
-                validate_path(&full)?;
-                if !manifests.contains(full.as_str()) {
-                    return Err(unavailable(format!("missing required manifest {full}")));
-                }
-            }
-        }
+        validate_includes(content, prefix, &manifests)?;
         for name in ["files", "files_optional", "files_shard", "files_merged"] {
             let Some(files) = section(content, name)? else {
                 continue;
@@ -755,6 +765,75 @@ impl Source {
         let mut extra = [0];
         if file.read(&mut extra).map_err(unavailable)? != 0 {
             return Err(unavailable("file grew during export"));
+        }
+        Ok(())
+    }
+}
+
+impl Shards {
+    fn copy(
+        &self,
+        root: &Root,
+        path: &str,
+        store: Option<&Store>,
+        output: &mut impl Write,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        // Public maps sign every plaintext chunk hash. A local public
+        // file can be checked directly without re-encrypting it or
+        // requiring a Store. Mode-1 never reaches this branch.
+        match root.file(path) {
+            Ok(mut file) => {
+                if file.metadata().map_err(unavailable)?.len() != self.size {
+                    return Err(unavailable("public shard plaintext changed size"));
+                }
+                let mut buffer = vec![0; epix_selfenc::CHUNK_SIZE];
+                for chunk in &self.chunks {
+                    check_cancelled(cancelled).map_err(unavailable)?;
+                    let bytes = &mut buffer[..chunk.len as usize];
+                    file.read_exact(bytes).map_err(unavailable)?;
+                    if blake3::hash(bytes).as_bytes() != &chunk.plain_hash {
+                        return Err(unavailable("public shard plaintext changed hash"));
+                    }
+                    for part in bytes.chunks(IO_CHUNK) {
+                        output.write_all(part).map_err(unavailable)?;
+                    }
+                }
+                let mut extra = [0];
+                if file.read(&mut extra).map_err(unavailable)? != 0 {
+                    return Err(unavailable("public shard plaintext grew during export"));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unavailable(format!("{path}: {error}"))),
+        }
+        let store = store
+            .ok_or_else(|| unavailable("missing public shard Store"))?;
+        let written = epix_selfenc::decrypt_into(
+            epix_selfenc::Mode::SaltedConvergent,
+            &self.chunks,
+            &self.salt,
+            |address| {
+                check_cancelled(cancelled)?;
+                let size = self.cipher_sizes[address];
+                let id = ObjId(*address);
+                if !complete(store, id, size).map_err(io::Error::other)? {
+                    return Err(io::Error::other(
+                        "missing or incomplete public ciphertext",
+                    ));
+                }
+                let bytes = store.read_range(id, 0, size, 0)?;
+                if bytes.len() as u64 != size {
+                    return Err(io::Error::other("ciphertext size changed"));
+                }
+                Ok(bytes)
+            },
+            output,
+        )
+        .map_err(unavailable)?;
+        if written != self.size {
+            return Err(unavailable("decrypted file size changed"));
         }
         Ok(())
     }
@@ -952,65 +1031,13 @@ pub(crate) fn build(input: ExportInput, cancelled: Arc<AtomicBool>) -> Result<Fi
             }
             Kind::Shards(shards) => {
                 let mut output = start(&mut zip, &entry.path, shards.size, &mut total)?;
-                // Public maps sign every plaintext chunk hash. A local public
-                // file can be checked directly without re-encrypting it or
-                // requiring a Store. Mode-1 never reaches this branch.
-                match root.file(&entry.path) {
-                    Ok(mut file) => {
-                        if file.metadata().map_err(unavailable)?.len() != shards.size {
-                            return Err(unavailable("public shard plaintext changed size"));
-                        }
-                        let mut buffer = vec![0; epix_selfenc::CHUNK_SIZE];
-                        for chunk in &shards.chunks {
-                            check_cancelled(&cancelled).map_err(unavailable)?;
-                            let bytes = &mut buffer[..chunk.len as usize];
-                            file.read_exact(bytes).map_err(unavailable)?;
-                            if blake3::hash(bytes).as_bytes() != &chunk.plain_hash {
-                                return Err(unavailable("public shard plaintext changed hash"));
-                            }
-                            for part in bytes.chunks(IO_CHUNK) {
-                                output.write_all(part).map_err(unavailable)?;
-                            }
-                        }
-                        let mut extra = [0];
-                        if file.read(&mut extra).map_err(unavailable)? != 0 {
-                            return Err(unavailable("public shard plaintext grew during export"));
-                        }
-                        output.finish(&Hashes::default())?;
-                        continue;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(unavailable(format!("{}: {error}", entry.path))),
-                }
-                let store = input
-                    .store
-                    .as_ref()
-                    .ok_or_else(|| unavailable("missing public shard Store"))?;
-                let written = epix_selfenc::decrypt_into(
-                    epix_selfenc::Mode::SaltedConvergent,
-                    &shards.chunks,
-                    &shards.salt,
-                    |address| {
-                        check_cancelled(&cancelled)?;
-                        let size = shards.cipher_sizes[address];
-                        let id = ObjId(*address);
-                        if !complete(store, id, size).map_err(io::Error::other)? {
-                            return Err(io::Error::other(
-                                "missing or incomplete public ciphertext",
-                            ));
-                        }
-                        let bytes = store.read_range(id, 0, size, 0)?;
-                        if bytes.len() as u64 != size {
-                            return Err(io::Error::other("ciphertext size changed"));
-                        }
-                        Ok(bytes)
-                    },
+                shards.copy(
+                    &root,
+                    &entry.path,
+                    input.store.as_deref(),
                     &mut output,
-                )
-                .map_err(unavailable)?;
-                if written != shards.size {
-                    return Err(unavailable("decrypted file size changed"));
-                }
+                    &cancelled,
+                )?;
                 output.finish(&Hashes::default())?;
             }
         }

@@ -40,7 +40,7 @@ impl XiteStorage {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod platform {
-    use super::*;
+    use super::{io, XiteStorage};
     use epix_blob::partial::{require_complete, MARKER};
     use rustix::fs::{self, AtFlags, Mode, OFlags, XattrFlags};
     use std::fs::File;

@@ -1,5 +1,5 @@
 //! Read a synced contribution using its signed version and chain-backed xID.
-use super::*;
+use super::{now_secs, read_regular_xite_file_bounded, AppState};
 use epix_xite::XiteStorage;
 
 const MAX_LIST: u64 = 64 * 1024;

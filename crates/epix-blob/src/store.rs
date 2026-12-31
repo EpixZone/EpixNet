@@ -1290,6 +1290,38 @@ impl Store {
         Ok(metadata.len())
     }
 
+    fn missing_or_damaged_backing(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+        )
+    }
+
+    fn can_reuse_for_adoption(&self, id: ObjId, rec: &ObjRecord) -> io::Result<bool> {
+        if !rec.is_complete() {
+            return Ok(false);
+        }
+        match rec.loc {
+            Loc::Slab { slab, off } => match self.read_slab(slab, off, rec.size) {
+                Ok(stored) => Ok(verified::verify_whole(&stored, id)),
+                Err(error) if Self::missing_or_damaged_backing(&error) => Ok(false),
+                Err(error) => Err(error),
+            },
+            Loc::Sparse => {
+                let path = self.sparse_path(id);
+                match verify_complete_file(id, rec.size, &path) {
+                    Ok(()) => {
+                        self.install_outboard_from_path(id, rec.size, &path)?;
+                        Ok(true)
+                    }
+                    Err(error) if Self::missing_or_damaged_backing(&error) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Loc::Extern => self.extern_still_matches(id, rec),
+        }
+    }
+
     /// Adopt a COMPLETE file already in the xite tree as this object: the
     /// file stays exactly where it is and becomes the object's canonical
     /// bytes, and the store keeps only the outboard computed by streaming
@@ -1321,51 +1353,7 @@ impl Store {
         let rel = self.rel_of(path)?;
         let existing = self.get_record(id)?;
         if let Some(rec) = existing.as_ref() {
-            let valid = if rec.is_complete() {
-                match rec.loc {
-                    Loc::Slab { slab, off } => match self.read_slab(slab, off, rec.size) {
-                        Ok(stored) => verified::verify_whole(&stored, id),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound
-                                    | io::ErrorKind::UnexpectedEof
-                                    | io::ErrorKind::InvalidData
-                            ) =>
-                        {
-                            false
-                        }
-                        Err(error) => return Err(error),
-                    },
-                    Loc::Sparse => {
-                        match verify_complete_file(id, rec.size, &self.sparse_path(id)) {
-                            Ok(()) => {
-                                self.install_outboard_from_path(
-                                    id,
-                                    rec.size,
-                                    &self.sparse_path(id),
-                                )?;
-                                true
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::NotFound
-                                        | io::ErrorKind::UnexpectedEof
-                                        | io::ErrorKind::InvalidData
-                                ) =>
-                            {
-                                false
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    Loc::Extern => self.extern_still_matches(id, rec)?,
-                }
-            } else {
-                false
-            };
-            if valid {
+            if self.can_reuse_for_adoption(id, rec)? {
                 if matches!(rec.loc, Loc::Extern) {
                     self.cleanup_sparse_duplicate_after_extern(id)?;
                 }
@@ -2717,6 +2705,24 @@ impl Store {
         Ok(ExternRetirement::Retired)
     }
 
+    // A crash can leave a sparse copy beside the staged source, or as
+    // the only copy after a legacy rename. Check it before either retry.
+    fn rollback_sparse_is_valid(
+        &self,
+        id: ObjId,
+        rec: &ObjRecord,
+        sparse: &Path,
+    ) -> io::Result<bool> {
+        if !sparse.is_file() {
+            return Ok(false);
+        }
+        match self.verify_extern_bytes_at(id, rec, sparse) {
+            Ok(()) => Ok(true),
+            Err(error) if Self::missing_or_damaged_backing(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Roll an owned staged extern back into the sparse store.
     ///
     /// The staged source stays intact until the sparse row commits. A hard
@@ -2739,24 +2745,7 @@ impl Store {
         let rec = self.required(id)?;
         if matches!(rec.loc, Loc::Sparse) {
             let sparse = self.sparse_path(id);
-            let sparse_valid = if sparse.is_file() {
-                match self.verify_extern_bytes_at(id, &rec, &sparse) {
-                    Ok(()) => true,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::InvalidData
-                                | io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        false
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                false
-            };
+            let sparse_valid = self.rollback_sparse_is_valid(id, &rec, &sparse)?;
             if !sparse_valid && self.xite_file_exists(staged)? {
                 self.verify_extern_bytes_at(id, &rec, staged)?;
                 if let Some(parent) = sparse.parent() {
@@ -2802,27 +2791,7 @@ impl Store {
             ));
         }
         let sparse = self.sparse_path(id);
-        let prepared_sparse = if sparse.is_file() {
-            // A crash can leave this copy beside the staged source with the
-            // old source-preserving order, or as the only copy after the
-            // legacy rename order. Both are the same pending DB transition.
-            match self.verify_extern_bytes_at(id, &rec, &sparse) {
-                Ok(()) => true,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::InvalidData
-                            | io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    false
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
-        };
+        let prepared_sparse = self.rollback_sparse_is_valid(id, &rec, &sparse)?;
         if !prepared_sparse {
             self.verify_extern_bytes_at(id, &rec, staged)?;
         }
@@ -3088,76 +3057,7 @@ impl Store {
                 }
                 return Ok(());
             }
-            let claimed = rec.bits();
-            let writers = self.sparse_writers.lock().expect("sparse_writers");
-            let writer_active = writers.contains_key(&id);
-            if rec.size != size || rec.ns != requested_ns {
-                if writer_active {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "sparse object {id} has size/namespace {}/{}, requested {size}/{requested_ns}, while it is being written",
-                            rec.size, rec.ns,
-                        ),
-                    ));
-                }
-                // An unfinished record's size and namespace came from whichever
-                // manifest reserved it first, possibly another xite's hostile
-                // one. Until the root verifies they prove nothing, so they must
-                // not lock out a different reservation of the same object.
-                if !claimed.is_empty() && rec.size == size {
-                    // Same size, so the verified groups stay valid. The
-                    // namespace is accounting, and a Plain reader takes
-                    // precedence; the backing checks below still run.
-                    if ns == Ns::Plain {
-                        self.update_record(id, |current| current.ns = requested_ns)?;
-                    }
-                } else {
-                    if !claimed.is_empty() {
-                        // Another size is another tree. Drop the groups first,
-                        // so a crash in between leaves an empty row to repair.
-                        self.update_record(id, |current| current.present.clear())?;
-                    }
-                    self.prepare_empty_sparse_backing(id, size)?;
-                    self.update_record(id, |current| {
-                        current.size = size;
-                        current.ns = requested_ns;
-                        current.present.clear();
-                        current.last_access = current.last_access.max(now);
-                    })?;
-                    return Ok(());
-                }
-            }
-            let backing_exact = backing_length(&self.sparse_path(id))? == Some(size)
-                && backing_length(&self.obao_path(id))? == Some(outboard_size(size));
-            if claimed.is_empty() {
-                if writer_active {
-                    return Ok(());
-                }
-                self.prepare_empty_sparse_backing(id, size)?;
-                if rec.last_access < now {
-                    self.touch(id, now)?;
-                }
-                return Ok(());
-            }
-            if backing_exact {
-                return Ok(());
-            }
-            if writer_active {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("sparse object {id} is being written while its backing is repaired"),
-                ));
-            }
-            // Claimed groups backed by a missing or wrong-length file pair
-            // cannot be trusted. Reset the backing and present set in place,
-            // preserving typed manifest/feed ownership and its reference.
-            self.update_record(id, |current| {
-                current.present.clear();
-                current.last_access = current.last_access.max(now);
-            })?;
-            self.prepare_empty_sparse_backing(id, size)?;
-            return Ok(());
+            return self.ensure_existing_sparse(id, &rec, ns, size, now);
         }
         let writers = self.sparse_writers.lock().expect("sparse_writers");
         if writers.contains_key(&id) {
@@ -3168,6 +3068,89 @@ impl Store {
         }
         self.prepare_empty_sparse_backing(id, size)?;
         self.insert_empty_sparse_record_if_absent(id, requested_ns, size, now)
+    }
+
+    // The caller holds the object's mutation lock. Keep the writers lock
+    // through both the reservation change and the backing-file checks.
+    fn ensure_existing_sparse(
+        &self,
+        id: ObjId,
+        rec: &ObjRecord,
+        ns: Ns,
+        size: u64,
+        now: u64,
+    ) -> io::Result<()> {
+        let requested_ns = ns_to_u8(ns);
+        let claimed = rec.bits();
+        let writers = self.sparse_writers.lock().expect("sparse_writers");
+        let writer_active = writers.contains_key(&id);
+        if rec.size != size || rec.ns != requested_ns {
+            if writer_active {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "sparse object {id} has size/namespace {}/{}, requested {size}/{requested_ns}, while it is being written",
+                        rec.size, rec.ns,
+                    ),
+                ));
+            }
+            // An unfinished record's size and namespace came from whichever
+            // manifest reserved it first, possibly another xite's hostile
+            // one. Until the root verifies they prove nothing, so they must
+            // not lock out a different reservation of the same object.
+            if !claimed.is_empty() && rec.size == size {
+                // Same size, so the verified groups stay valid. The
+                // namespace is accounting, and a Plain reader takes
+                // precedence; the backing checks below still run.
+                if ns == Ns::Plain {
+                    self.update_record(id, |current| current.ns = requested_ns)?;
+                }
+            } else {
+                if !claimed.is_empty() {
+                    // Another size is another tree. Drop the groups first,
+                    // so a crash in between leaves an empty row to repair.
+                    self.update_record(id, |current| current.present.clear())?;
+                }
+                self.prepare_empty_sparse_backing(id, size)?;
+                self.update_record(id, |current| {
+                    current.size = size;
+                    current.ns = requested_ns;
+                    current.present.clear();
+                    current.last_access = current.last_access.max(now);
+                })?;
+                return Ok(());
+            }
+        }
+        let backing_exact = backing_length(&self.sparse_path(id))? == Some(size)
+            && backing_length(&self.obao_path(id))? == Some(outboard_size(size));
+        if claimed.is_empty() {
+            if writer_active {
+                return Ok(());
+            }
+            self.prepare_empty_sparse_backing(id, size)?;
+            if rec.last_access < now {
+                self.touch(id, now)?;
+            }
+            return Ok(());
+        }
+        if backing_exact {
+            return Ok(());
+        }
+        if writer_active {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("sparse object {id} is being written while its backing is repaired"),
+            ));
+        }
+        // Claimed groups backed by a missing or wrong-length file pair
+        // cannot be trusted. Reset the backing and present set in place,
+        // preserving typed manifest/feed ownership and its reference.
+        self.update_record(id, |current| {
+            current.present.clear();
+            current.last_access = current.last_access.max(now);
+        })?;
+        self.prepare_empty_sparse_backing(id, size)?;
+        Ok(())
     }
 
     /// Decode a verified slice into a sparse object: data lands at its
@@ -4298,6 +4281,38 @@ impl Store {
         Ok(())
     }
 
+    // The caller holds the open slab lock through commit and recovery.
+    fn recover_failed_compact_append(
+        &self,
+        id: ObjId,
+        open: &mut (u32, u64),
+        next_open: (u32, u64),
+        file: &File,
+        bytes: u64,
+    ) -> io::Result<()> {
+        let (slab, off) = *open;
+        match self.get_record(id) {
+            Ok(Some(record)) if record.loc == (Loc::Slab { slab, off }) => {
+                // The move is visible but its durability is unknown.
+                // Preserve the victim slab and report the commit error.
+                *open = next_open;
+            }
+            Ok(_) => {
+                if file.set_len(off).and_then(|()| file.sync_data()).is_err() {
+                    let recovery = self.book_dead_slab_append(slab, off + bytes, bytes);
+                    *open = next_open;
+                    recovery?;
+                }
+            }
+            Err(_) => {
+                // Do not truncate on an unknown outcome. Reconcile the
+                // physical tail when the store opens again.
+                *open = (slab.saturating_add(1), 0);
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrite a sealed slab's live objects into the open slab, then
     /// delete the slab file. Object ids and refcounts are preserved.
     fn compact_slab(&self, victim: u32) -> io::Result<()> {
@@ -4388,33 +4403,12 @@ impl Store {
                 (slab, new_len)
             };
             if let Err(commit_error) = txn.commit().map_err(db_err) {
-                match self.get_record(id) {
-                    Ok(Some(record))
-                        if record.loc == (Loc::Slab { slab, off: new_off }) =>
-                    {
-                        // The move is visible but its durability is unknown.
-                        // Preserve the victim slab and report the commit error.
-                        *open = next_open;
-                    }
-                    Ok(_) => {
-                        if f.set_len(new_off).and_then(|()| f.sync_data()).is_err() {
-                            let recovery =
-                                self.book_dead_slab_append(slab, new_len, bytes.len() as u64);
-                            *open = next_open;
-                            if let Err(recovery_error) = recovery {
-                                return Err(io::Error::other(format!(
-                                    "{commit_error}; could not record failed compact append: {recovery_error}"
-                                )));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // Do not truncate on an unknown outcome. Leave this
-                        // slab behind and let open-time reconciliation settle
-                        // any unindexed physical tail after a restart.
-                        *open = (slab.saturating_add(1), 0);
-                    }
-                }
+                self.recover_failed_compact_append(id, &mut open, next_open, &f, bytes.len() as u64)
+                    .map_err(|recovery_error| {
+                        io::Error::other(format!(
+                            "{commit_error}; could not record failed compact append: {recovery_error}"
+                        ))
+                    })?;
                 return Err(commit_error);
             }
             *open = next_open;

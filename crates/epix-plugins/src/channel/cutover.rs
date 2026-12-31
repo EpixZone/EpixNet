@@ -93,6 +93,24 @@ pub(super) async fn migrate_files(state: &Arc<AppState>, mail: &str) -> Result<(
     Ok(())
 }
 
+/// Keep the old pool next to the private file that holds its sessions.
+async fn park_pool_dirs(private: &Path, pool_dirs: &[PathBuf]) -> Result<(), String> {
+    let parked = private.join("channels").join("old-pool");
+    for (i, dir) in pool_dirs.iter().enumerate() {
+        // The historical pool is always first. Give any other
+        // declared folders their own stable destination on retries.
+        let target = if i == 0 {
+            parked.join("directory")
+        } else {
+            use sha2::{Digest, Sha256};
+            let key = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+            parked.join(format!("directory-{}", hex::encode(key)))
+        };
+        park_dir(dir.clone(), target).await?;
+    }
+    Ok(())
+}
+
 /// The steps after the files, and the two things every start does. Runs
 /// before any worker of the plugin starts.
 pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(), String> {
@@ -118,19 +136,7 @@ pub(super) async fn finish(state: &Arc<AppState>, ms: &ChannelState) -> Result<(
         // Park the old pool once; the copy of the old private file beside it
         // holds the sessions that could still open its records.
         if let Some(private) = &private {
-            let parked = private.join("channels").join("old-pool");
-            for (i, dir) in pool_dirs.iter().enumerate() {
-                // The historical pool is always first. Give any other
-                // declared folders their own stable destination on retries.
-                let target = if i == 0 {
-                    parked.join("directory")
-                } else {
-                    use sha2::{Digest, Sha256};
-                    let key = Sha256::digest(dir.as_os_str().as_encoded_bytes());
-                    parked.join(format!("directory-{}", hex::encode(key)))
-                };
-                park_dir(dir.clone(), target).await?;
-            }
+            park_pool_dirs(private, &pool_dirs).await?;
         }
         ms.identity_db
             .set_cutover_step(CutoverStep::Keys)

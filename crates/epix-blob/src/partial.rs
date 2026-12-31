@@ -60,7 +60,7 @@ fn require_sparse_growth(_file: &File, _size: u64) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod platform {
-    use super::*;
+    use super::{io, File, Path, MARKER};
     use rustix::{fs, io::Errno};
 
     fn marked_result(result: rustix::io::Result<usize>) -> bool {
@@ -91,7 +91,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 mod platform {
-    use super::*;
+    use super::{io, File, Path};
 
     pub fn marked(_: &Path) -> bool {
         false

@@ -353,14 +353,39 @@ impl PeerBudget {
                 }
             }
         }
+        let victim = self.rotation_victim(address, can_swap, &busy, &sources)?;
+        let retired = self.endpoints.remove(&victim).unwrap();
+        links.retain(|(peer, _), link| {
+            if *peer != victim {
+                return true;
+            }
+            if !peer.is_session() {
+                return false;
+            }
+            link.activity
+                .roots
+                .lock()
+                .expect("link roots")
+                .retain(|address, _| !retired.contains_key(address));
+            true
+        });
+        Some(())
+    }
+
+    fn rotation_victim(
+        &self,
+        address: &str,
+        can_swap: bool,
+        busy: &HashSet<&PeerAddr>,
+        sources: &HashMap<&str, Option<&PeerAddr>>,
+    ) -> Option<PeerAddr> {
         // Include pending dials here so a batch cannot take several other
         // Xites' last hosts while its first connection is still opening.
         let admitted = self
             .endpoints
             .values()
             .any(|leases| leases.contains_key(address));
-        let victim = self
-            .endpoints
+        self.endpoints
             .iter()
             .filter_map(|(peer, leases)| {
                 let own = leases.contains_key(address);
@@ -383,23 +408,7 @@ impl PeerBudget {
                 Some(((displaced, own, leases.len(), last), peer))
             })
             .min_by_key(|(rank, _)| *rank)
-            .map(|(_, peer)| peer.clone())?;
-        let retired = self.endpoints.remove(&victim).unwrap();
-        links.retain(|(peer, _), link| {
-            if *peer != victim {
-                return true;
-            }
-            if !peer.is_session() {
-                return false;
-            }
-            link.activity
-                .roots
-                .lock()
-                .expect("link roots")
-                .retain(|address, _| !retired.contains_key(address));
-            true
-        });
-        Some(())
+            .map(|(_, peer)| peer.clone())
     }
 }
 

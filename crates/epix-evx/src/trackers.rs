@@ -299,17 +299,29 @@ pub(crate) fn set_test_feeds(app: &AppState, feeds: std::collections::BTreeMap<S
     app.install_capability("evx-test-tracker-feeds", Arc::new(feeds));
 }
 
+/// Signed configuration and consent bound to a single tracker refresh.
+pub(crate) struct RefreshScope<'a> {
+    pub xite: &'a str,
+    pub auth_address: &'a str,
+    pub declaration_digest: &'a str,
+    pub approved_urls: &'a BTreeSet<String>,
+    pub require_exact_scope: bool,
+}
+
 pub(crate) async fn refresh(
     app: &Arc<AppState>,
-    xite: &str,
-    auth_address: &str,
-    declaration_digest: &str,
-    approved_urls: &BTreeSet<String>,
-    require_exact_scope: bool,
+    scope: RefreshScope<'_>,
     deadline: Instant,
     authorized: impl Fn() -> Result<(), String> + Send + Sync,
 ) -> Result<String, RefreshError> {
     use RefreshError::{Denied, EffectUnknown, Failed};
+    let RefreshScope {
+        xite,
+        auth_address,
+        declaration_digest,
+        approved_urls,
+        require_exact_scope,
+    } = scope;
     let check = || {
         authorized()?;
         if app.offline_by_policy() || Instant::now() >= deadline {

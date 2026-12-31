@@ -2984,41 +2984,7 @@ impl WsCommand for XitePublish {
             // under the key publish_progress uses, so its "Publishing"
             // message replaces this one in place.
             progress("Signing changes...", 0);
-            let signed: Result<(), String> = async {
-                // `"stored"` = use the xite key saved in users.json (see sign_for).
-                let privatekey = match sign_privatekey(p) {
-                    Some(pk) if pk == "stored" => Some(
-                        s.state
-                            .xite_privatekey(&address)
-                            .await
-                            .ok_or("Xite sign failed: Private key not found in users.json")?,
-                    ),
-                    other => other,
-                };
-                if inner_path == "content.json" {
-                    // Root: sign with the given key or the saved xite key; with
-                    // neither, the file is assumed already signed.
-                    let key = match privatekey {
-                        Some(pk) => Some(pk),
-                        None => s.state.xite_privatekey(&address).await,
-                    };
-                    if let Some(pk) = key {
-                        s.state.sign_xite(&address, &pk).await?;
-                    }
-                } else {
-                    s.state
-                        .sign_user_content_for(
-                            &address,
-                            &inner_path,
-                            privatekey,
-                            Some(s.id),
-                            &identity_xite,
-                        )
-                        .await?;
-                }
-                Ok(())
-            }
-            .await;
+            let signed = sign_before_publish(s, &address, &inner_path, &identity_xite, sign_privatekey(p)).await;
             if let Err(error) = signed {
                 // A negative percent closes the toast as a failure; the
                 // command's error reaches the page as well.
@@ -3151,6 +3117,32 @@ async fn sign_for(
             .await?;
     }
     Ok(content_path)
+}
+
+/// A root may already be signed, so publishing it without a key is valid.
+/// Included content still needs the caller's linked identity.
+async fn sign_before_publish(
+    s: &WsSession,
+    address: &str,
+    inner_path: &str,
+    identity_xite: &str,
+    privatekey: Option<String>,
+) -> Result<(), String> {
+    let privatekey = resolve_signing_privatekey(s, address, privatekey).await?;
+    if inner_path == "content.json" {
+        let key = match privatekey {
+            Some(key) => Some(key),
+            None => s.state.xite_privatekey(address).await,
+        };
+        if let Some(key) = key {
+            s.state.sign_xite(address, &key).await?;
+        }
+    } else {
+        s.state
+            .sign_user_content_for(address, inner_path, privatekey, Some(s.id), identity_xite)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn resolve_signing_privatekey(

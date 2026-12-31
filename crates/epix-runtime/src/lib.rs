@@ -586,6 +586,20 @@ async fn await_peer_route(state: &AppState, private: bool, shutdown: &Notify) ->
     }
 }
 
+#[cfg(feature = "bittorrent")]
+async fn announce_bittorrent_trackers(state: &AppState) {
+    let Some(trackers) = state.config_get("bt_trackers").await else { return };
+    let Some(urls) = trackers.as_array() else { return };
+    for url in urls.iter().filter_map(serde_json::Value::as_str) {
+        for address in state.xite_addresses().await {
+            let Ok(peers) = epix_discovery::announce_bittorrent(url, &address, 0).await else { continue };
+            if !peers.is_empty() {
+                state.add_peers(&address, peers).await;
+            }
+        }
+    }
+}
+
 async fn announce_loop(
     state: Arc<AppState>,
     trackers: Vec<epix_xite::Tracker>,
@@ -624,17 +638,7 @@ async fn announce_loop(
         // trackers and fold their peers in.
         #[cfg(feature = "bittorrent")]
         if !tor_always {
-            if let Some(bt) = state.config_get("bt_trackers").await.and_then(|v| v.as_array().cloned()) {
-                for url in bt.iter().filter_map(|v| v.as_str()) {
-                    for address in state.xite_addresses().await {
-                        if let Ok(peers) = epix_discovery::announce_bittorrent(url, &address, 0).await {
-                            if !peers.is_empty() {
-                                state.add_peers(&address, peers).await;
-                            }
-                        }
-                    }
-                }
-            }
+            announce_bittorrent_trackers(&state).await;
         }
         // Persist the freshly discovered peers so they survive a restart.
         state.persist_peers().await;
