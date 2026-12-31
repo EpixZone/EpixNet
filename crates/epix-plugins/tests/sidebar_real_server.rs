@@ -130,6 +130,78 @@ async fn only_the_local_sidebar_can_see_and_cancel_a_persisted_download() {
     assert!(saved[&other]["requested_optional"][path].is_string());
 }
 
+async fn serve_sidebar(
+    state: &Arc<AppState>,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let mut plugins = PluginRegistry::new();
+    plugins.register(Arc::new(SidebarPlugin));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = listener.local_addr().unwrap();
+    state.set_ui_port(socket.port()).await;
+    state.set_ui_loopback(true).await;
+    let server = UiServer::with_registry_and_media(
+        state.clone(),
+        plugins.command_registry(),
+        plugins.media_bundle(),
+    );
+    let task = tokio::spawn(server.serve_on(listener));
+    (socket, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Node, Playwright and EPIX_BROWSER_TEST_TOOLS"]
+async fn file_list_opens_properties_without_loading_the_redirecting_xite() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::with_data_dir("file-list-browser-test", root.path());
+    state
+        .set_plugins(vec!["Sidebar".into(), "UiFileManager".into()])
+        .await;
+    let home = state.create_xite().await.unwrap().0;
+    state.set_homepage(&home);
+
+    let (address, key) = state.create_xite().await.unwrap();
+    let storage = XiteStorage::new(state.xite_dir(&address).unwrap());
+    storage
+        .write(
+            "index.html",
+            br#"<!doctype html><meta http-equiv="refresh" content="0;url=redirected.html">"#,
+        )
+        .unwrap();
+    storage
+        .write(
+            "redirected.html",
+            b"<!doctype html><h1>Redirect destination</h1>",
+        )
+        .unwrap();
+    storage.write("docs/notes.txt", b"Test note").unwrap();
+    state.sign_xite(&address, &key).await.unwrap();
+
+    let (socket, task) = serve_sidebar(&state).await;
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/tests/file-list-browser.cjs");
+    let target = address.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .arg(script)
+            .arg(socket.port().to_string())
+            .arg(target)
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(status.success(), "file-list browser regression failed");
+    assert_eq!(
+        state.xite_info(&address).await["settings"]["favorite"],
+        true
+    );
+    assert_eq!(state.xite_info(&home).await["settings"]["favorite"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Node, Playwright and EPIX_BROWSER_TEST_TOOLS"]
 async fn sidebar_actions_use_the_real_server_and_persist() {
@@ -275,21 +347,10 @@ async fn sidebar_actions_use_the_real_server_and_persist() {
     if let Some(geo) = epix_ui::geoip::GeoIp::ensure(&geo_bytes, root.path().join("test.mmdb")) {
         state.set_geoip(geo).await;
     }
-    let mut plugins = PluginRegistry::new();
-    plugins.register(Arc::new(SidebarPlugin));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socket = listener.local_addr().unwrap();
-    state.set_ui_port(socket.port()).await;
-    state.set_ui_loopback(true).await;
     // A running node records its launch homepage. Keep it distinct from the
     // temporary xites exercised by the destructive-action checks.
     state.set_homepage(&address);
-    let server = UiServer::with_registry_and_media(
-        state.clone(),
-        plugins.command_registry(),
-        plugins.media_bundle(),
-    );
-    let task = tokio::spawn(server.serve_on(listener));
+    let (socket, task) = serve_sidebar(&state).await;
     let manifest = json!({"url":format!("http://{socket}/{address}/"),"address":address,"key":key,"identity":identity,"deletion":deletion,"kept":kept,
         "root":root.path(),"xite_dir":storage.root(),"output":output,"test_opener":cfg!(target_os="linux")});
     let manifest_path = root.path().join("browser.json");
