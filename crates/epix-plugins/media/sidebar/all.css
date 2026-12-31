@@ -461,7 +461,7 @@ body.theme-dark .menu-item:hover { background-color: #2E2E32; }
 body.theme-dark .menu-item:active, body.theme-dark .menu-item:focus { background-color: #8A4BDB; color: #FEFEFE; }
 body.theme-dark .menu-item-separator { border-top-color: #404045; }
 
-.controls-compact-menu .menu { left: unset !important; right: 20px; }
+.controls-compact-menu .menu { left: auto; right: 20px; }
 
 /* ---- Scrollbable.css ---- */
 
@@ -497,8 +497,6 @@ body.theme-dark .menu-item-separator { border-top-color: #404045; }
     top: 0px;
     left: 411px;
     transition: top .08s;
-}
-.scroller {
     -webkit-user-select: none;
     user-select: none;
 }
@@ -506,10 +504,6 @@ body.theme-dark .menu-item-separator { border-top-color: #404045; }
 
 /* ---- Sidebar.css ---- */
 
-
-.menu {
-    z-index: 999;
-}
 
 .drag-bg { width: 100%; height: 100%; position: absolute; pointer-events: auto; touch-action: none; }
 .fixbutton.dragging { cursor: grabbing; }

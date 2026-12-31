@@ -478,20 +478,19 @@
     }
 
     Menu.prototype.show = function() {
-      var button_pos, left;
       if (window.visible_menu && window.visible_menu.button[0] === this.button[0]) {
         window.visible_menu.hide();
         return this.hide();
       } else {
-        button_pos = this.chrome.position(this.button[0]);
-        left = button_pos.left;
+        const compact = this.chrome.element.classList.contains("controls-compact-menu");
+        const position = this.chrome.position(this.button[0]);
         this.elem.css({
-          "top": button_pos.top + this.button.outerHeight(),
-          "left": left
+          "top": position.top + this.button.outerHeight(),
+          "left": compact ? "" : position.left
         });
         this.button.addClass("menu-active");
         this.elem.addClass("visible");
-        if (this.chrome.position(this.elem[0]).left + this.elem.width() + 20 > this.chrome.width) {
+        if (!compact && this.chrome.position(this.elem[0]).left + this.elem.width() + 20 > this.chrome.width) {
           this.elem.css("left", this.chrome.width - this.elem.width() - 20);
         }
         if (window.visible_menu) {
