@@ -3825,26 +3825,8 @@ impl OnDemand {
                 return true;
             }
             if private {
-                if let Some(address) = clone {
-                    // The runtime publishes Starting before launching the
-                    // router. A Tor failure must not cut that startup short.
-                    let starting = status == "Failed"
-                        && self.state.i2p_status().await["phase"]
-                            .as_str()
-                            .is_some_and(|phase| phase.starts_with("Starting"));
-                    if self.state.dialable_networks().await.i2p {
-                        return true;
-                    }
-                    if status == "Failed" && !starting {
-                        return false;
-                    }
-                    if tick == 0 {
-                        self.state.set_clone_status(
-                            address, "waiting", Some("private_bootstrapping"), None,
-                        );
-                    }
-                } else if status == "Failed" {
-                    return false;
+                if let Some(ready) = self.private_route_status(clone, &status, tick).await {
+                    return ready;
                 }
             } else if let Some(address) = clone {
                 // Direct-capable nodes can finish a clone from the LAN
@@ -3870,6 +3852,32 @@ impl OnDemand {
             }
         }
         !private
+    }
+
+    /// Called while Tor is unavailable. A pending route needs another poll.
+    async fn private_route_status(&self, clone: Option<&str>, tor: &str, tick: usize) -> Option<bool> {
+        let Some(address) = clone else {
+            // A chain lookup cannot fall back to I2P.
+            return (tor == "Failed").then_some(false);
+        };
+        // The runtime publishes Starting before launching the router.
+        // A Tor failure must not cut that startup short.
+        let starting = tor == "Failed"
+            && self.state.i2p_status().await["phase"]
+                .as_str()
+                .is_some_and(|phase| phase.starts_with("Starting"));
+        if self.state.dialable_networks().await.i2p {
+            return Some(true);
+        }
+        if tor == "Failed" && !starting {
+            return Some(false);
+        }
+        if tick == 0 {
+            self.state.set_clone_status(
+                address, "waiting", Some("private_bootstrapping"), None,
+            );
+        }
+        None
     }
 
     /// Preserve the optional Tor progress events on direct-capable nodes.

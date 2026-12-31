@@ -1,7 +1,11 @@
 //! Atomic tracker contributions. An EVX grant can update precisely one file
 //! under its selected identity. The owner key is never involved.
 
-use super::*;
+use super::{now_secs, AppState, UpdatePayload};
+use epix_core::Address;
+use epix_xite::{Xite, XiteStorage};
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::Arc};
 
 const CHILD_LIMIT: u64 = 131_072;
 const TRACKER_LIMIT: u64 = 65_536;
@@ -156,12 +160,14 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         let files = Self::signed_child_required_files(&manifest_path, &child)?;
         self.commit_child_candidate_owned(
-            xite,
-            &Xite::new(addr, storage.clone()),
-            &manifest_path,
-            &signed,
-            &files,
-            &transaction,
+            super::ChildCandidate {
+                key: xite,
+                xite: &Xite::new(addr, storage.clone()),
+                inner_path: &manifest_path,
+                bytes: &signed,
+                files: &files,
+                transaction: &transaction,
+            },
             &mut UpdatePayload::default(),
             Some(&check),
         )
@@ -225,7 +231,9 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{json, now_secs, AppState, Value, XiteStorage};
+    use crate::XiteEntry;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn tracker_contributions_create_only_the_granted_child_and_preserve_drafts() {

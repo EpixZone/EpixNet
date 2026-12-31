@@ -317,6 +317,26 @@ fn first_day_of(first_week: Option<i64>) -> Option<i64> {
     first_week.map(|week| week.saturating_mul(7))
 }
 
+/// Find the legs and sessions opened by records that can no longer be published.
+fn failed_openers(
+    tx: &Transaction<'_>,
+    expired: &BTreeSet<i64>,
+) -> Result<(BTreeSet<Leg>, BTreeSet<i64>)> {
+    let mut dead_legs: BTreeSet<Leg> = BTreeSet::new();
+    let mut dead_sessions: BTreeSet<i64> = BTreeSet::new();
+    for outbox_id in expired {
+        let row = queued_row(tx, *outbox_id)?;
+        for leg in row.legs {
+            let sessions = opened_sessions(tx, &leg, row.created_ms)?;
+            if !sessions.is_empty() {
+                dead_sessions.extend(sessions);
+                dead_legs.insert(leg);
+            }
+        }
+    }
+    Ok((dead_legs, dead_sessions))
+}
+
 impl ChannelDb {
     /// Whether [`Self::fail_unpublishable`] has anything to do. A read that
     /// takes no lock of the node, for the pass that runs every few seconds.
@@ -378,19 +398,7 @@ impl ChannelDb {
             return Ok(FailedOpeners::default());
         }
 
-        // The legs whose thread never began, and their sessions.
-        let mut dead_legs: BTreeSet<Leg> = BTreeSet::new();
-        let mut dead_sessions: BTreeSet<i64> = BTreeSet::new();
-        for outbox_id in &expired {
-            let row = queued_row(&tx, *outbox_id)?;
-            for leg in row.legs {
-                let sessions = opened_sessions(&tx, &leg, row.created_ms)?;
-                if !sessions.is_empty() {
-                    dead_sessions.extend(sessions);
-                    dead_legs.insert(leg);
-                }
-            }
-        }
+        let (dead_legs, dead_sessions) = failed_openers(&tx, &expired)?;
 
         // Every queued record with a slot on a dead leg, and the expired ones.
         let mut affected = expired.clone();

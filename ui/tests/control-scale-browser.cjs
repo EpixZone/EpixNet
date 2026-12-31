@@ -461,6 +461,10 @@ wss.on("connection", (ws) => {
         assert.ok(record.menu.menu, 'real drawer menu opens after global wrapper deletion');
         near('scale ' + scale + ' menu stays fully visible', record.menu.menu.visibleWidth, record.menu.menu.width);
         equal('menu uses controls layer', await page.evaluate(() => visible_menu.elem[0].parentElement.id), 'wrapper-controls');
+        if (record.menu.chrome.width <= 800) {
+          const gap = await page.locator('.menu.visible').evaluate(el => getComputedStyle(el).right);
+          equal('compact menus keep their right inset', gap, '20px');
+        }
         await page.evaluate(() => visible_menu.hide());
         await closeButton(page);
         await page.evaluate(() => sidebar.console.open()); await settle(page);

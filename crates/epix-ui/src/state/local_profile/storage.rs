@@ -426,12 +426,14 @@ impl AppState {
             storage.clone(),
         );
         self.commit_child_candidate(
-            address,
-            &xite,
-            &path,
-            &signed_bytes,
-            &files,
-            &transaction,
+            crate::state::ChildCandidate {
+                key: address,
+                xite: &xite,
+                inner_path: &path,
+                bytes: &signed_bytes,
+                files: &files,
+                transaction: &transaction,
+            },
             &mut UpdatePayload::default(),
         )
         .await?;

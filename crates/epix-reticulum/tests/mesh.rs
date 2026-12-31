@@ -105,9 +105,9 @@ async fn run() {
     let out_events = client_tp.lock().await.out_link_events();
     let desc = timeout(Duration::from_secs(15), async {
         let ann = announces.recv().await.expect("client announce recv");
-        // Bound so the guard drops before `ann` does.
-        let desc = ann.destination.lock().await.desc;
-        desc
+        // Bind the guard so it drops before `ann` does.
+        let destination = ann.destination.lock().await;
+        destination.desc
     })
     .await
     .expect("client learns server destination");

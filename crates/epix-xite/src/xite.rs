@@ -416,6 +416,19 @@ pub fn ignores_paths<'a>(manifest: &Value, paths: impl IntoIterator<Item = &'a s
     paths.into_iter().all(|path| skip_hashing(path) || pattern_matches(&ignore, path))
 }
 
+/// Compile both path filters once per signed unit.
+#[derive(Default)]
+struct UnitPatterns {
+    ignore: Option<fancy_regex::Regex>,
+    optional: Option<fancy_regex::Regex>,
+}
+
+impl UnitPatterns {
+    fn compile(ignore: Option<&Value>, optional: Option<&Value>) -> Self {
+        Self { ignore: path_pattern(ignore), optional: path_pattern(optional) }
+    }
+}
+
 /// How `hash_unit_files` treats one dir-relative path: `None` skips it
 /// (content.json units, transient files, ignored paths, nested units, and
 /// declared-optional entries whose stored metadata must survive), otherwise
@@ -425,13 +438,12 @@ fn unit_file_class(
     nested_dirs: &[String],
     declared_optional: &serde_json::Map<String, Value>,
     declared_merged: &serde_json::Map<String, Value>,
-    ignore: &Option<fancy_regex::Regex>,
-    optional: &Option<fancy_regex::Regex>,
+    patterns: &UnitPatterns,
 ) -> Option<bool> {
     if rel == "content.json" || rel.ends_with("/content.json") {
         return None;
     }
-    if skip_hashing(rel) || pattern_matches(ignore, rel) {
+    if skip_hashing(rel) || pattern_matches(&patterns.ignore, rel) {
         return None;
     }
     // A declared merge file (posts.json) is verified per-record, NEVER hashed
@@ -442,7 +454,7 @@ fn unit_file_class(
     if nested_dirs.iter().any(|d| rel.starts_with(d.as_str())) {
         return None;
     }
-    let is_optional = pattern_matches(optional, rel);
+    let is_optional = pattern_matches(&patterns.optional, rel);
     if !is_optional && declared_optional.contains_key(rel) {
         return None;
     }
@@ -484,10 +496,9 @@ pub fn root_signing_files(storage: &XiteStorage, root: &Value) -> Result<Vec<Str
     let empty = serde_json::Map::new();
     let declared_optional = root.get("files_optional").and_then(Value::as_object).unwrap_or(&empty);
     let declared_merged = root.get("files_merged").and_then(Value::as_object).unwrap_or(&empty);
-    let ignore = path_pattern(root.get("ignore"));
-    let optional = path_pattern(root.get("optional"));
+    let patterns = UnitPatterns::compile(root.get("ignore"), root.get("optional"));
     paths.retain(|rel| {
-        unit_file_class(rel, &nested, declared_optional, declared_merged, &ignore, &optional).is_some()
+        unit_file_class(rel, &nested, declared_optional, declared_merged, &patterns).is_some()
     });
     Ok(paths)
 }
@@ -1803,8 +1814,7 @@ impl Xite {
         dir: &str,
         declared_optional: &serde_json::Map<String, Value>,
         declared_merged: &serde_json::Map<String, Value>,
-        ignore: &Option<fancy_regex::Regex>,
-        optional: &Option<fancy_regex::Regex>,
+        patterns: &UnitPatterns,
         cache: Option<&SignCache>,
         overrides: Option<&std::collections::BTreeMap<String, Vec<u8>>>,
     ) -> Result<(
@@ -1828,8 +1838,7 @@ impl Xite {
                 &nested_dirs,
                 declared_optional,
                 declared_merged,
-                ignore,
-                optional,
+                patterns,
             ) else {
                 continue;
             };
@@ -2072,8 +2081,7 @@ impl Xite {
             .cloned()
             .unwrap_or_default();
 
-        let ignore = path_pattern(content.get("ignore"));
-        let optional = path_pattern(content.get("optional"));
+        let patterns = UnitPatterns::compile(content.get("ignore"), content.get("optional"));
         // Files matching the `shard` pattern are self-encrypted (private).
         let shard = path_pattern(content.get("shard"));
         let sign_cache = self.load_sign_cache(opts.full);
@@ -2082,8 +2090,7 @@ impl Xite {
                 "",
                 &declared_optional,
                 &declared_merged,
-                &ignore,
-                &optional,
+                &patterns,
                 Some(&sign_cache),
                 None,
             )?;
@@ -3008,15 +3015,13 @@ impl Xite {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        let ignore = path_pattern(map.get("ignore"));
-        let optional = path_pattern(map.get("optional"));
+        let patterns = UnitPatterns::compile(map.get("ignore"), map.get("optional"));
         // Child units are not EDX-bundled, so the hashed bytes are dropped.
         let (mut files, mut files_optional, _, _) = self.hash_unit_files(
             dir,
             &declared_optional,
             &declared_merged,
-            &ignore,
-            &optional,
+            &patterns,
             None,
             Some(&pruned_files),
         )?;
@@ -3028,7 +3033,7 @@ impl Xite {
             if user_folder && !relative.contains('/')
                 && !files.contains_key(relative) && !self.storage.exists(path)
                 && unit_file_class(
-                    relative, &[], &declared_optional, &declared_merged, &ignore, &optional,
+                    relative, &[], &declared_optional, &declared_merged, &patterns,
                 ) == Some(false)
             {
                 let entry = hash_entry(bytes);
@@ -4997,9 +5002,9 @@ mod tests {
         storage.write("public.bin", &bytes).unwrap();
         storage.write("large.bin", &bytes).unwrap();
         let none = serde_json::Map::new();
-        let optional = Some(fancy_regex::Regex::new("public").unwrap());
+        let patterns = UnitPatterns::compile(None, Some(&json!("public")));
         let (files, optional, bundle, cache) =
-            xite.hash_unit_files("", &none, &none, &None, &optional, None, None).unwrap();
+            xite.hash_unit_files("", &none, &none, &patterns, None, None).unwrap();
         assert!(bundle.is_empty());
         assert_eq!(files["large.bin"], hash_entry(&bytes));
         assert_eq!(optional["public.bin"], files["large.bin"]);
@@ -5024,7 +5029,7 @@ mod tests {
         storage.write("big.bin", &vec![7u8; 200_000]).unwrap();
         let none = serde_json::Map::new();
         let (files, _optional, hashed, _cache) =
-            xite.hash_unit_files("", &none, &none, &None, &None, None, None).unwrap();
+            xite.hash_unit_files("", &none, &none, &UnitPatterns::default(), None, None).unwrap();
 
         assert_eq!(hashed.get("small.txt").map(|b| b.as_slice()), Some(&b"small"[..]));
         assert!(!hashed.contains_key("big.bin"), "over the bundle cutoff: never bundled");
@@ -5048,7 +5053,7 @@ mod tests {
         storage.write("small.txt", b"small").unwrap();
         let none = serde_json::Map::new();
         let (files, _optional, hashed, _cache) =
-            xite.hash_unit_files("", &none, &none, &None, &None, None, None).unwrap();
+            xite.hash_unit_files("", &none, &none, &UnitPatterns::default(), None, None).unwrap();
 
         // Rewrite between the two passes, keeping the length identical.
         storage.write("small.txt", b"DIRTY").unwrap();

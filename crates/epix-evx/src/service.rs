@@ -422,6 +422,51 @@ impl Inspection {
             .collect())
     }
 
+    fn grant_authority(
+        &self,
+        grant: &XiteGrant,
+        trigger: Trigger,
+        program: &str,
+        declared: &evx_declaration::Program,
+        tracker_signer: Option<&str>,
+        requested_urls: Option<&BTreeSet<String>>,
+    ) -> Result<Authority, String> {
+        let xite = &self.xite;
+        let authority = match trigger {
+            Trigger::Once => {
+                if !grant.allow_run_once {
+                    return Err(format!("the grant for {xite} does not allow run-once"));
+                }
+                Authority::Grant
+            }
+            Trigger::Job | Trigger::ManualJob => {
+                if !grant.allow_background {
+                    return Err(format!("the grant for {xite} does not allow background runs"));
+                }
+                Authority::Scheduled
+            }
+        };
+        if tracker_signer.is_some() && tracker_signer != grant.tracker_signer.as_deref() {
+            return Err("select the identity that granted tracker updates or grant again".into());
+        }
+        if let Some(requested) = requested_urls {
+            if !grant.tracker_urls.as_ref().is_some_and(|approved| requested.is_subset(approved)) {
+                return Err("Tracker feed URLs need fresh consent".into());
+            }
+        }
+        if declared.capabilities.iter().any(|cap| cap.is_network())
+            && grant.network_digest.as_ref() != Some(&self.digest) {
+            return Err("Network destinations need fresh consent".into());
+        }
+        if !declared.capabilities.is_subset(&grant.capabilities) {
+            return Err(format!("program {program} asks for capabilities beyond the grant"));
+        }
+        if !grant.runtime_profiles.contains(&declared.runtime_profile) {
+            return Err(format!("program {program} asks for a runtime profile beyond the grant"));
+        }
+        Ok(authority)
+    }
+
     fn tracker_consent_covers(&self, grant: &XiteGrant) -> bool {
         let (Some(Ok(groups)), Some(approved)) = (&self.tracker_feeds, &grant.tracker_urls) else {
             return false;
@@ -2073,6 +2118,45 @@ impl EvxService {
         Ok(())
     }
 
+    // Recheck live authority before each network or publication step. The
+    // worker can finish well before the last tracker request does.
+    fn check_tracker_refresh(
+        &self,
+        xite: &str,
+        admitted: &Admitted,
+        limits_generation: Option<u64>,
+        plugin_changes: &tokio::sync::watch::Receiver<()>,
+        plugin_interrupted: &AtomicBool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        #[cfg(mobile_evx)]
+        if !self.mobile.valid(admitted.epoch) {
+            plugin_interrupted.store(true, Ordering::Release);
+            return Err("EVX background allowance expired".into());
+        }
+        let _policy = self.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
+        if self.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true) {
+            plugin_interrupted.store(true, Ordering::Release);
+            return Err("plugin configuration changed during tracker refresh".into());
+        }
+        let stored = self.authority_stands(xite, admitted)?;
+        if stored.as_ref().map(|(_, g)| g.limits_generation) != limits_generation {
+            return Err("limits changed during tracker refresh".into());
+        }
+        if let Some((grant, _)) = stored {
+            let allowed = match admitted.authority {
+                Authority::Once => true,
+                Authority::Grant => grant.allow_run_once,
+                Authority::Scheduled => grant.allow_background,
+            };
+            if !allowed { return Err("tracker refresh permission changed".into()); }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("tracker refresh deadline exceeded".into());
+        }
+        Ok(())
+    }
+
     async fn execute_inner(
         self: &Arc<Self>,
         app: &Arc<AppState>,
@@ -2182,38 +2266,14 @@ impl EvxService {
                 let (grant, generations) = inspection
                     .live_grant(now)
                     .ok_or_else(|| format!("no enabled EVX grant for {xite}"))?;
-                let authority = match trigger {
-                    Trigger::Once => {
-                        if !grant.allow_run_once {
-                            return Err(format!("the grant for {xite} does not allow run-once"));
-                        }
-                        Authority::Grant
-                    }
-                    Trigger::Job | Trigger::ManualJob => {
-                        if !grant.allow_background {
-                            return Err(format!("the grant for {xite} does not allow background runs"));
-                        }
-                        Authority::Scheduled
-                    }
-                };
-                if tracker_signer.is_some() && tracker_signer != grant.tracker_signer {
-                    return Err("select the identity that granted tracker updates or grant again".into());
-                }
-                if let Some(requested) = &requested_urls {
-                    if !grant.tracker_urls.as_ref().is_some_and(|approved| requested.is_subset(approved)) {
-                        return Err("Tracker feed URLs need fresh consent".into());
-                    }
-                }
-                if declared.capabilities.iter().any(|cap| cap.is_network())
-                    && grant.network_digest.as_ref() != Some(&inspection.digest) {
-                    return Err("Network destinations need fresh consent".into());
-                }
-                if !declared.capabilities.is_subset(&grant.capabilities) {
-                    return Err(format!("program {program} asks for capabilities beyond the grant"));
-                }
-                if !grant.runtime_profiles.contains(&declared.runtime_profile) {
-                    return Err(format!("program {program} asks for a runtime profile beyond the grant"));
-                }
+                let authority = inspection.grant_authority(
+                    grant,
+                    trigger,
+                    program,
+                    &declared,
+                    tracker_signer.as_deref(),
+                    requested_urls.as_ref(),
+                )?;
                 // A grant covers a Xite. Each worker receives only its own
                 // capabilities, so a sibling can't inherit terminal budgets.
                 let limits = approved_limits(&grant.limits, &declared.capabilities)?;
@@ -2259,9 +2319,13 @@ impl EvxService {
         if outcome.result.tracker_refresh_requested {
             let signer = tracker_signer.as_deref().ok_or("tracker refresh without a signing identity")?;
             let urls = approved_urls.as_ref().ok_or("tracker refresh without approved URLs")?;
-            let require_exact_scope = admitted.authority == Authority::Once;
-            let service = Arc::clone(self);
-            let target = xite.to_owned();
+            let scope = crate::trackers::RefreshScope {
+                xite,
+                auth_address: signer,
+                declaration_digest: &digest,
+                approved_urls: urls,
+                require_exact_scope: admitted.authority == Authority::Once,
+            };
             let limits_generation = inspection.grant.as_ref().map(|(_, g)| g.limits_generation);
             // The broker call only queues the intent. The subsequent node work
             // shares the original invocation's remaining wall-clock budget.
@@ -2269,38 +2333,18 @@ impl EvxService {
             let deadline = started_instant + std::time::Duration::from_secs_f64(wall);
             #[cfg(mobile_evx)]
             let deadline = self.mobile.deadline(deadline);
-            let authorized = move || {
-                #[cfg(mobile_evx)]
-                if !service.mobile.valid(admitted.epoch) {
-                    plugin_interrupted.store(true, Ordering::Release);
-                    return Err("EVX background allowance expired".into());
-                }
-                let _policy = service.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
-                if service.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true) {
-                    plugin_interrupted.store(true, Ordering::Release);
-                    return Err("plugin configuration changed during tracker refresh".into());
-                }
-                let stored = service.authority_stands(&target, &admitted)?;
-                if stored.as_ref().map(|(_, g)| g.limits_generation) != limits_generation {
-                    return Err("limits changed during tracker refresh".into());
-                }
-                if let Some((grant, _)) = stored {
-                    let allowed = match admitted.authority {
-                        Authority::Once => true,
-                        Authority::Grant => grant.allow_run_once,
-                        Authority::Scheduled => grant.allow_background,
-                    };
-                    if !allowed { return Err("tracker refresh permission changed".into()); }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err("tracker refresh deadline exceeded".into());
-                }
-                Ok(())
+            let authorized = || {
+                self.check_tracker_refresh(
+                    xite,
+                    &admitted,
+                    limits_generation,
+                    &plugin_changes,
+                    &plugin_interrupted,
+                    deadline,
+                )
             };
             let refreshed = match authorized() {
-                Ok(()) => crate::trackers::refresh(
-                    app, xite, signer, &digest, urls, require_exact_scope, deadline, authorized,
-                ).await,
+                Ok(()) => crate::trackers::refresh(app, scope, deadline, authorized).await,
                 Err(error) => Err(crate::trackers::RefreshError::Denied(error)),
             };
             match refreshed {

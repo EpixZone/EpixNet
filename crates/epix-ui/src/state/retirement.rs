@@ -316,6 +316,30 @@ impl AppState {
         });
     }
 
+    fn withdraw_retired_files(
+        &self,
+        canonical: &str,
+        disk: &XiteStorage,
+        removed: &[(Revision, bool)],
+        affected: &Hashfield,
+    ) {
+        // Withdraw stale prefixes while waiting for a page or writer.
+        // Restore live siblings and collisions after each page arrives.
+        for xite in self
+            .xites
+            .blocking_write()
+            .values_mut()
+            .filter(|x| x.storage.root() == disk.root())
+        {
+            for (file, complete) in removed {
+                let bytes = if *complete { file.size as i64 } else { 0 };
+                Self::forget_optional_download(xite, &file.path, bytes);
+            }
+            xite.hashfield.remove_all(affected);
+            self.restore_matching_hashes(canonical, xite, affected);
+        }
+    }
+
     async fn retire_pass(
         self: &Arc<Self>,
         site: &str,
@@ -394,21 +418,7 @@ impl AppState {
             if !removed.is_empty() {
                 state.bump_db_source_epoch(&canonical);
             }
-            // Withdraw stale prefixes while waiting for a page or writer.
-            // Restore live siblings and collisions after each page arrives.
-            for xite in state
-                .xites
-                .blocking_write()
-                .values_mut()
-                .filter(|x| x.storage.root() == disk.root())
-            {
-                for (file, complete) in &removed {
-                    let bytes = if *complete { file.size as i64 } else { 0 };
-                    Self::forget_optional_download(xite, &file.path, bytes);
-                }
-                xite.hashfield.remove_all(&affected);
-                state.restore_matching_hashes(&canonical, xite, &affected);
-            }
+            state.withdraw_retired_files(&canonical, &disk, &removed, &affected);
             let mut pending = state.retirements.0.write().expect("retirements");
             let done = retry.is_empty();
             if done {

@@ -154,10 +154,8 @@ pub fn apply(conn: &Connection, schema: &DbSchema) -> Result<()> {
     crate::atomic(conn, || apply_inner(conn, schema))
 }
 
-fn apply_inner(conn: &Connection, schema: &DbSchema) -> Result<()> {
-    let db = |e: rusqlite::Error| Error::Db(e.to_string());
-
-    // Validate every table name up front (used in interpolated DDL below).
+/// Check identifiers before any DDL or population query uses them.
+fn validate_identifiers(schema: &DbSchema) -> Result<()> {
     for name in schema.tables.keys() {
         safe_identifier(name)?;
         if crate::internal_identifier(name) {
@@ -197,6 +195,12 @@ fn apply_inner(conn: &Connection, schema: &DbSchema) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn apply_inner(conn: &Connection, schema: &DbSchema) -> Result<()> {
+    validate_identifiers(schema)?;
+    let db = |e: rusqlite::Error| Error::Db(e.to_string());
 
     // The keyvalue meta-table must exist before we can read the stored version.
     conn.execute_batch(
