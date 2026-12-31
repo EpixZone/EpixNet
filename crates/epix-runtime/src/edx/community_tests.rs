@@ -38,6 +38,9 @@ impl Node {
             .await;
         let store = Arc::new(Store::open(dir.path().join("objects")).unwrap());
         let secret = epix_crypt::new_seed();
+        // Match the daemon. A virtual index must work while the file
+        // seeding guard is active and no snapshot is in the blob store.
+        state.hold_cached_files_until_sync().await;
         state.set_edx_store(store.clone()).await.unwrap();
         state.set_transport(Arc::new(TcpTransport)).await;
         state
@@ -114,6 +117,13 @@ async fn community_listing_and_withdrawal_cross_real_edx_sessions() {
             put(json!({"name":"Directory example"})),
         )
         .await;
+
+    let snapshot = writer.state.community_export(&index).await.unwrap();
+    assert!(!writer.state.object_sharing_allowed(&ObjId::of(&snapshot)));
+    assert_eq!(
+        writer.state.edx_community_index(&index).await,
+        Some(snapshot)
+    );
 
     // The first list after discovery fetches the live snapshot without a
     // manifest change or signing access to the index owner's private key.

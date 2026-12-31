@@ -135,10 +135,15 @@ impl AppState {
     }
 
     pub fn object_sharing_allowed(&self, id: &ObjId) -> bool {
+        self.sharing_policy_allows(id) && self.sharing_permitted(id)
+    }
+
+    /// Check local opt-outs for both stored objects and virtual responses.
+    /// A stored object must also pass the seeding and retirement checks above.
+    pub(super) fn sharing_policy_allows(&self, id: &ObjId) -> bool {
         self.file_sharing
             .read()
             .is_ok_and(|policy| policy.as_ref().is_some_and(|policy| policy.allows(id)))
-            && self.sharing_permitted(id)
     }
 
     /// Called when installing a verified manifest. A later signed Xite

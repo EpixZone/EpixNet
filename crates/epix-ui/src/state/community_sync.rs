@@ -128,10 +128,13 @@ impl AppState {
     pub async fn edx_community_index(&self, address: &str) -> Option<Vec<u8>> {
         let _permit = SERVES.try_acquire().ok()?;
         let generation = self.community_generation(address).await?;
+        // The signed directory policy authorizes this live snapshot.
+        // It has no file declaration or stored blob. Storing one would
+        // make historical listings retrievable after removal.
         let bytes = self.community_export(address).await?;
         if bytes.is_empty()
             || bytes.len() > MAX_SIGNED_BYTES
-            || !self.object_sharing_allowed(&ObjId::of(&bytes))
+            || !self.sharing_policy_allows(&ObjId::of(&bytes))
             || !self.xite_update_is_current(address, generation).await
         {
             return None;
