@@ -1,5 +1,6 @@
 use super::*;
-use epix_chain::XidIdentityAuth;
+use crate::state::linked_signer::active;
+use epix_chain::{XidIdentityAuth, XidIdentitySnapshot, XidIdentityStatus};
 use std::slice::from_ref;
 
 const CALLER: &str = "epix1x8g58j92atv2qt8g3akakh6vufu95ps2v9vvfs";

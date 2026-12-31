@@ -18,6 +18,7 @@ mod live_catchup;
 pub use live_catchup::{LiveCatchup, LiveRecordSource};
 mod directory_delegates;
 pub(crate) mod community;
+pub(crate) mod linked_signer;
 mod community_sync;
 mod evx_ping;
 mod evx_connect;

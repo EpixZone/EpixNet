@@ -34,7 +34,7 @@ function fixture({ opaque = false, nonceSecurity = true, src = `${A}/index.html?
     baseURI: `${NODE}/alpha.epix/`,
     getElementById: id => id === "inner-iframe" ? frame : null,
   };
-  const context = vm.createContext({ window, document, URL, console });
+  const context = vm.createContext({ window, document, URL, console, TextEncoder });
   vm.runInContext(`var Wrapper, indexOf = [].indexOf, slice = [].slice;
     var bind = function(fn, self) { return function() { return fn.apply(self, arguments); }; };
     ${wrapperClass}`, context);
@@ -464,4 +464,172 @@ test("a provider binds only an exact local wrapper and the authenticated ready d
   assert.deepEqual({...f.outgoing[0].message}, {cmd:"wrapperPicker", address:provider});
   offer({});
   assert.equal(f.outgoing.length, 1);
+});
+
+const subject = {source: provider, scope: "example.item", id: "item-1", revision: "ba".repeat(32)};
+const walletRequest = {kind: "wallet", subject};
+const xidRequest = {kind: "xid", xid: "alice.epix", author: caller, subject};
+const account = "0x" + "ab".repeat(20);
+const signature = "0x" + "cd".repeat(65);
+const payload = [
+  "EpixNet creator proof v2", "Source: " + provider, "Scope: example.item", "Item: item-1",
+  "Revision SHA-256: " + subject.revision, "Wallet: " + account
+].join("\n");
+
+function creatorFixture(options) {
+  const f = fixture(options);
+  delete f.wrapper.handleMessage; // Exercise the real dispatcher.
+  f.window.top = f.window;
+  f.wrapper.xite_info = {address: caller};
+  f.prompts = [];
+  f.wrapper.displayChoice = (id, body, choices, answer) => f.prompts.push({body, choices, answer});
+  f.walletCalls = [];
+  f.window.ethereum = {request: async call => {
+    f.walletCalls.push(call);
+    if (call.method !== "personal_sign") return [account.toUpperCase()];
+    return signature;
+  }};
+  f.prepared = {account, identity: caller, payload};
+  f.verified = true;
+  f.xidProof = {v: 2, kind: "xid", author: caller, xid: "alice.epix", signature: "signed"};
+  f.wrapper.ws = {
+    connected: true, ws: Object.assign(new EventTarget(), {readyState: 1}),
+    cmd(command, params, done) {
+      f.directCommands.push({command, params: structuredClone(params)});
+      done({creatorPrepare: f.prepared, creatorVerify: f.verified, creatorSign: f.xidProof}[command]);
+    }
+  };
+  f.start = (params = walletRequest, event = {}) => f.wrapper.onMessageInner({
+    origin: A, source: f.inner,
+    data: {cmd: "wrapperCreatorSign", id: 21, wrapper_nonce: "fixtureNonce", params}, ...event
+  });
+  f.result = () => structuredClone(f.outgoing.at(-1)?.message.result);
+  return f;
+}
+
+test("creator signing requires a trusted origin, active frame and well-formed revision", async () => {
+  const f = creatorFixture();
+  await f.start(walletRequest, {origin: B});
+  await f.start(walletRequest, {source: {}});
+  for (const field of [{scope: "<b>test"}, {id: ["text"]}, {source: "x.epix"}, {revision: "a"}]) {
+    await f.start({kind: "wallet", subject: {...subject, ...field}});
+  }
+  f.window.ui_restrict = true;
+  await f.start();
+  assert.equal(f.prompts.length, 0);
+  const opaque = creatorFixture({opaque: true});
+  await opaque.start(walletRequest, {origin: "null"});
+  assert.equal(opaque.prompts.length, 0);
+  assert.equal(opaque.walletCalls.length, 0);
+});
+
+test("the wrapper asks before wallet access, cancels safely and allows only one request", async () => {
+  for (const answer of [null, "cancel"]) {
+    const f = creatorFixture();
+    const pending = f.start();
+    await f.start();
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.prompts[0].choices[0].safe, true);
+    f.prompts[0].answer(answer);
+    await pending;
+    assert.equal(f.result().error, "cancelled");
+    assert.equal(f.walletCalls.length, 0);
+    assert.equal(f.directCommands.length, 0);
+  }
+});
+
+test("a selected xID signs only after approval, bound to the source even across Xites", async () => {
+  const f = creatorFixture();
+  Object.assign(f.wrapper.xite_info, {auth_address: caller, xid_directory: "alice.epix"});
+  const pending = f.start(xidRequest);
+  for (const field of [caller, provider, subject.scope, subject.id, subject.revision, "alice.epix"]) {
+    assert.ok(f.prompts[0].body.includes(field));
+  }
+  assert.equal(f.directCommands.length, 0);
+  f.prompts[0].answer("sign");
+  await pending;
+  assert.deepEqual(f.directCommands, [{command: "creatorSign", params: xidRequest}]);
+  assert.deepEqual(f.result(), f.xidProof);
+  assert.equal(f.walletCalls.length, 0);
+  const changed = f.start(xidRequest);
+  f.wrapper.xite_info.xid_directory = "bob.epix";
+  f.prompts[1].answer("sign");
+  await changed;
+  assert.ok(f.result().error);
+  assert.equal(f.directCommands.length, 1);
+});
+
+test("without an xID, personal_sign signs only the exact prepared revision and returns a verified proof", async () => {
+  const f = creatorFixture({nonceSecurity: false});
+  const pending = f.start({...walletRequest, account: "other", payload: "ignored"});
+  f.prompts[0].answer("sign");
+  await pending;
+  const proof = {v: 2, kind: "wallet", account, signature};
+  assert.deepEqual(f.result(), proof);
+  assert.equal(f.outgoing[0].targetOrigin, A);
+  assert.equal(f.outgoing[0].message.to, 21);
+  assert.deepEqual(f.walletCalls.map(call => call.method), [
+    "eth_requestAccounts", "eth_accounts", "personal_sign", "eth_accounts"
+  ]);
+  assert.deepEqual(Array.from(f.walletCalls[2].params), ["0x" + Buffer.from(payload).toString("hex"), account]);
+  assert.deepEqual(f.directCommands, [
+    {command: "creatorPrepare", params: {kind: "wallet", account, subject}},
+    {command: "creatorVerify", params: {subject, proof}}
+  ]);
+});
+
+test("Epix Wallet signs the same bytes with its matching account", async () => {
+  const f = creatorFixture();
+  f.window.keplr = {
+    enable(chain) { assert.equal(chain, "epix_1916-1"); },
+    getKey() { return {address: Buffer.from(account.slice(2), "hex"), bech32Address: caller}; },
+    signEthereum(chain, identity, bytes, type) {
+      assert.deepEqual([chain, identity, Buffer.from(bytes).toString(), type], ["epix_1916-1", caller, payload, "message"]);
+      return Buffer.from(signature.slice(2), "hex");
+    }
+  };
+  const pending = f.start();
+  f.prompts[0].answer("sign");
+  await pending;
+  assert.deepEqual(f.result(), {v: 2, kind: "wallet", account, signature});
+  assert.equal(f.walletCalls.length, 0);
+});
+
+test("wallet denial, a changed account, altered payload or failed verification never returns a proof", async () => {
+  for (const failure of ["deny", "before", "after", "payload", "verify"]) {
+    const f = creatorFixture();
+    const request = f.window.ethereum.request;
+    f.window.ethereum.request = call => {
+      if (failure === "deny") throw {code: 4001, message: "private"};
+      if (call.method === "eth_accounts" && (failure === "before" || (failure === "after" && f.walletCalls.length === 3))) {
+        return ["0x" + "12".repeat(20)];
+      }
+      return request(call);
+    };
+    if (failure === "payload") f.prepared.payload += " altered";
+    if (failure === "verify") f.verified = false;
+    const pending = f.start();
+    f.prompts[0].answer("sign");
+    await pending;
+    assert.ok(f.result().error, failure);
+    if (failure === "deny") assert.equal(f.result().error, "cancelled");
+    assert.equal(f.walletCalls.some(call => call.method === "personal_sign"), ["after", "verify"].includes(failure));
+    assert.equal(f.directCommands.some(call => call.command === "creatorVerify"), failure === "verify");
+  }
+});
+
+test("navigation or reconnect during approval invalidates a pending signature", async () => {
+  for (const change of [
+    f => f.wrapper.newInnerDocument(),
+    f => { f.wrapper.ws.ws = {readyState: 1}; },
+    f => { f.frame.contentWindow = {}; }
+  ]) {
+    const f = creatorFixture();
+    const pending = f.start();
+    change(f);
+    f.prompts[0].answer("sign");
+    await pending;
+    assert.equal(f.result()?.signature, undefined);
+    assert.equal(f.walletCalls.length, 0);
+  }
 });

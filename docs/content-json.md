@@ -38,6 +38,9 @@ Use [community indexes](community-index.md) to opt into signed xID listings,
 votes and automatic removal through the root's `settings.communityIndex`
 policy. Keep public listing data out of the root and signed files.
 
+Use [creator proofs](creator-proofs.md) to show who signed an item revision
+independently of the account that published its listing.
+
 ## Delegated addresses
 
 Drag the floating icon left and open **Manage → Delegated addresses**.
