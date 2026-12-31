@@ -186,6 +186,7 @@ impl AppState {
         self.private_channel_changes.send_replace(());
         self.optional_requests.changed.send_replace(());
         if serving {
+            self.wake_publish_retry(address);
             self.wake_selected_for(address);
             self.request_xite_update(address).await;
         } else {

@@ -231,7 +231,7 @@ async fn dispatch(
             // admin socket. `sign:false` - the CLI signs via `siteSign`, so this
             // publishes the already-signed content.json as-is (CLI semantics).
             let live_params =
-                serde_json::json!({ "inner_path": inner_path, "sign": false, "publish_receipt": true });
+                serde_json::json!({ "inner_path": inner_path, "sign": false, "publish_status": true });
             if let Some(reply) =
                 admin_call(data_root, "sitePublish", Some(address), live_params).await?
             {
@@ -268,7 +268,11 @@ async fn dispatch(
                 }
             }
             let content_path = state.content_inner_path(address, &inner_path).await;
-            let published = state.publish(address, &content_path, None, true).await?;
+            let delivery = state.publish_with_receipt(address, &content_path, None, true).await?;
+            if delivery.queued() {
+                return Err("No peer confirmed. EpixNet will retry when the node is online.".into());
+            }
+            let published = delivery.peers;
             if published == 0 {
                 return Err("Saved locally. No peer confirmed this publication. Retry publishing.".into());
             }
@@ -602,6 +606,9 @@ async fn admin_call(
 // An older running node also returned "ok" on a local-only publish.
 // Require the explicit peer count so a mixed-version CLI cannot report a false success.
 fn confirmed_peers(reply: &serde_json::Value) -> Result<u64, String> {
+    if reply["queued"] == true {
+        return Err("No peer confirmed yet. EpixNet will retry automatically.".into());
+    }
     if reply == "ok" {
         return Err("The running node cannot confirm delivery. Update the node and retry.".into());
     }
@@ -673,6 +680,8 @@ mod tests {
         ] {
             assert!(confirmed_peers(&reply).is_err());
         }
+        assert!(confirmed_peers(&json!({"queued":true, "published":false, "peers":0}))
+            .unwrap_err().contains("automatically"));
         assert_eq!(confirmed_peers(&json!({"published":true, "peers":1})), Ok(1));
     }
 

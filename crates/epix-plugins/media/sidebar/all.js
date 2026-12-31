@@ -737,6 +737,7 @@ window.initScrollable = function (chrome) {
     }
 
     status(message, error = false) {
+      this.queuedRoot = false;
       const status = this.statusText;
       status.textContent = this.t(message);
       status.classList.toggle("error", error);
@@ -829,16 +830,31 @@ window.initScrollable = function (chrome) {
       this.status("Signed locally. Publishing to peers…");
       // Reuse the signed manifest. Asking sitePublish to sign again would use a
       // different credential and could include other edits.
-      // Peers must learn the grant before receiving its first owner edition.
+      // Offer the root grant first. An offline owner needs the signed
+      // directory edition queued too, without granting inbox cleanup.
+      let queued = false, legacy = false;
       for (const inner_path of initialPath ? [path, initialPath] : [path]) {
         this.checkContext();
-        const result = await this.request("sitePublish", {inner_path, sign: false});
-        if (result !== "ok") throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
+        const result = await this.request("sitePublish", {inner_path, sign: false, publish_status: true});
+        if (result === "ok") {
+          legacy = true;
+          continue;
+        }
+        if (result.published === true) continue;
+        if (result.published !== false || result.queued !== true) {
+          throw new Error(this.t("Signed locally. Retry publishing when peers are available."));
+        }
+        queued = true;
       }
-      // "ok" acknowledges the queue. Keep a retry available in case the
-      // asynchronous notification reports that no peer accepted the manifest.
+      if (queued) {
+        this.lastSigned = null;
+        this.retry.hidden = true;
+        this.status("Signed locally. EpixNet queued the update for automatic retry.");
+        this.queuedRoot = path === "content.json" && !initialPath;
+        return;
+      }
       this.retry.textContent = this.t("Publish again");
-      this.status("Signed locally. Check the publish notification for peer delivery.");
+      this.status(legacy ? "Signed locally. Check the publish notification for peer delivery." : "Changes published.");
     }
   }
 
@@ -1574,6 +1590,13 @@ window.initScrollable = function (chrome) {
     };
 
     Sidebar.prototype.setXiteInfo = function(xite_info) {
+      // Only the root has a siteInfo flag. Do not clear an independent
+      // directory notice when that root is delivered or superseded.
+      if (xite_info.address === this.wrapper.xite_info?.address && xite_info.publish_pending === false) {
+        for (const panel of [this.signers, this.directories]) {
+          if (panel?.queuedRoot) panel.status("");
+        }
+      }
       if (this.update_requested && xite_info.update_request_id === this.update_request_id && xite_info.address === this.wrapper.xite_info.address && xite_info.event && xite_info.event[0] === "updated") {
         this.update_requested = false;
         this.setActionBusy("#button-update", false);
@@ -2032,11 +2055,15 @@ window.initScrollable = function (chrome) {
 
     Sidebar.prototype.publish = function(inner_path, privatekey, sign) {
       if (inner_path === "content.json" && privatekey === null && sign !== false && this.signers) return this.signers.sign("local", true);
-      // The backend reports actual peer acceptance. Do not add a second
-      // success message for its acknowledgement of a queued publish.
+      // The node sends one notification for each outcome, including a
+      // manual retry if the queue could not be saved. Only command errors
+      // need a separate notice here.
       return this.runAction("#button-sign-publish", "sitePublish", {
-        privatekey: privatekey, inner_path: inner_path, sign: sign !== false, update_changed_files: true
-      }, {error: "Publishing failed"});
+        privatekey, inner_path, sign: sign !== false, update_changed_files: true, publish_status: true
+      }, {
+        accept: result => result === "ok" || (!result?.error && typeof result?.published === "boolean"),
+        error: "Publishing failed"
+      });
     };
 
     Sidebar.prototype.withSigningKey = function(inner_path, action) {

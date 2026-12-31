@@ -340,6 +340,9 @@ impl AppState {
             .lock()
             .unwrap()
             .retain(|key, _| !remove.contains(key));
+        for key in &target.cache_keys {
+            self.cancel_publish_retries(key);
+        }
         self.clone_retry_wakes
             .lock()
             .unwrap()

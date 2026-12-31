@@ -309,6 +309,31 @@ async fn directory_developer_delivers_signed_html_to_the_owner_over_edx() {
 }
 
 #[tokio::test]
+async fn queued_sidebar_publish_reaches_a_late_peer_without_a_second_command() {
+    let receiver = Node::start(&manifest(100, "Before", json!({})), &[]).await;
+    let sender = Node::start(&manifest(200, "Queued", json!({})), &[]).await;
+    let signed = sender.storage.read("content.json").unwrap();
+    let queued = sender
+        .command("sitePublish", json!({"sign":false, "publish_status":true}))
+        .await;
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["published"], false);
+    assert_eq!(queued["sha512"], XiteStorage::hash_bytes(&signed));
+    assert_eq!(sender.state.xite_info(&sender.address).await["publish_pending"], true);
+
+    let worker = tokio::spawn(sender.state.clone().publish_retry_loop());
+    sender.connect_to(&receiver).await;
+    timeout(Duration::from_secs(12), async {
+        while sender.state.xite_info(&sender.address).await["publish_pending"] == true {
+            sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("peer discovery did not wake publication");
+    worker.abort();
+    assert_eq!(receiver.storage.read("content.json").unwrap(), signed);
+    assert_eq!(sender.storage.read("content.json").unwrap(), signed);
+}
+
+#[tokio::test]
 async fn sidebar_zero_peer_publish_reports_failure_without_success() {
     let node = Node::start(&manifest(100, "No peers", json!({})), &[]).await;
     let mut events = node.state.subscribe_events();

@@ -504,7 +504,8 @@ async function testDirectoryPublishing(newPage) {
   info.privatekey = true;
   info.content.epix_publisher = {v: 2, secp256k1: "fixture-owner", ml_dsa_65: "fixture-key"};
   const directory = "web/images";
-  const root = {inner_path: "content.json", sign: false}, child = {inner_path: directory + "/content.json", sign: false};
+  const root = {inner_path: "content.json", sign: false, publish_status: true};
+  const child = {...root, inner_path: directory + "/content.json"};
   let page = await newPage();
   const ready = () => waitFor(page, () => document.querySelector("#directory-publishing").getAttribute("aria-busy") === "false");
   async function capture(name) {
@@ -663,7 +664,7 @@ async function testXiteSigners(newPage) {
     const requests = commands.slice(offset).filter(item => item.cmd.startsWith("siteSigner") || item.cmd === "sitePublish");
     assert.deepEqual(requests.map(item => item.cmd), commandName === "siteSignerComplete"
       ? ["siteSignerPrepare", commandName, "sitePublish"] : [commandName, "sitePublish"]);
-    assert.deepEqual(requests.at(-1).params, {inner_path: "content.json", sign: false});
+    assert.deepEqual(requests.at(-1).params, {inner_path: "content.json", sign: false, publish_status: true});
     return requests.at(-2).params;
   }
   const input = page.locator("#signer-address");
@@ -732,7 +733,7 @@ async function testXiteSigners(newPage) {
   publishFailure = false;
   const retry = await command(page, "sitePublish", () => page.locator("#signers-publish").click());
   await ready();
-  assert.deepEqual(retry.params, {inner_path: "content.json", sign: false});
+  assert.deepEqual(retry.params, {inner_path: "content.json", sign: false, publish_status: true});
   assert.equal(await page.locator("#signers-publish").innerText(), "Publish again");
   await page.locator("#xite-signers").screenshot({path: path.join(output, "manage-signers.png")});
   await page.close();
@@ -1124,6 +1125,7 @@ async function testXiteSigners(newPage) {
     assert.equal(await page.locator('.contents-content[data-content-path="data/users/content.json"]').getAttribute("aria-pressed"), "true");
     const published = await command(page, "sitePublish", () => page.locator("#button-sign-publish").click());
     assert.equal(published.params.inner_path, "data/users/content.json"); assert.equal(published.params.sign, true);
+    assert.equal(published.params.publish_status, true);
     await clearTimedNotifications(page);
     await page.locator("#menu-sign-publish").click();
     await page.locator(".menu.visible .menu-item").filter({hasText: /^Sign$/}).evaluate(item => {item.focus(); window.focusedPublishItem = item;});
@@ -1136,6 +1138,7 @@ async function testXiteSigners(newPage) {
     await page.locator("#menu-sign-publish").click();
     const publishOnly = await command(page, "sitePublish", () => page.locator(".menu.visible .menu-item").filter({hasText: /^Publish$/}).click());
     assert.equal(publishOnly.params.sign, false);
+    assert.equal(publishOnly.params.publish_status, true);
     results.cases.push("maintenance, ownership recovery, metadata, manifest choice, sign and publish variants");
 
     await page.locator("#settings-title").fill("Unsaved title draft");

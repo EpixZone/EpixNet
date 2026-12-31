@@ -234,6 +234,7 @@ const WRITE_COMMANDS: &[&str] = &[
     "fileDelete",
     "siteSign",
     "sitePublish",
+    "sitePublishStatus",
     "identitySelect",
     "identitySetDefault",
     "identityLinkComplete",
@@ -257,6 +258,7 @@ const CORS_REFUSED_COMMANDS: &[&str] = &[
     "fileDelete",
     "siteSign",
     "sitePublish",
+    "sitePublishStatus",
     "optionalFileDelete",
 ];
 
@@ -314,6 +316,7 @@ const GATEWAY_READ_COMMANDS: &[&str] = &[
 struct Publication {
     attempt: u64,
     confirmed: Option<(String, String)>,
+    pending: Option<(String, String, crate::state::PendingPublication)>,
 }
 
 /// Per-connection context handed to every command.
@@ -1074,6 +1077,7 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(XiteSign),
         Arc::new(XiteSignHybrid),
         Arc::new(XitePublish),
+        Arc::new(XitePublishStatus),
         Arc::new(FileWrite),
         Arc::new(FileWriteSign),
         Arc::new(FileDelete),
@@ -2957,6 +2961,7 @@ impl WsCommand for XitePublish {
         let attempt = if inner_path == "content.json" {
             let mut publication = s.publication.lock().await;
             publication.confirmed = None;
+            publication.pending = None;
             publication.attempt = publication.attempt.wrapping_add(1);
             Some(publication.attempt)
         } else {
@@ -3025,32 +3030,86 @@ impl WsCommand for XitePublish {
         // first batch of dead candidates instead of giving up at 20.
         let result = s.state.publish_with_receipt(&address, &inner_path, Some(s.id), true).await;
         s.state.push_xite_info(&address).await;
-        let (peers, sha512) = result.inspect_err(|_| {
+        let outcome = result.inspect_err(|_| {
             if sign {
                 progress("Publication failed.", -1);
             }
         })?;
+        let queued = outcome.queued();
+        let peers = outcome.peers;
         let published = peers > 0;
-        const UNCONFIRMED: &str = "Saved locally. No peer confirmed this publication. Retry publishing.";
-        if published {
-            if let Some(attempt) = attempt.filter(|_| receipt) {
-                let target = s.state.canonical_key(&address).await;
-                let mut publication = s.publication.lock().await;
-                if publication.attempt != attempt {
-                    return Err("A newer publish has replaced this receipt".into());
-                }
+        let sha512 = outcome.sha512;
+        if let Some(attempt) = attempt.filter(|_| receipt && (published || queued)) {
+            let target = s.state.canonical_key(&address).await;
+            let mut publication = s.publication.lock().await;
+            if publication.attempt != attempt {
+                return Err("A newer publish has replaced this receipt".into());
+            }
+            if let Some(pending) = outcome.pending {
+                publication.pending = Some((target, sha512.clone(), pending));
+            } else {
                 publication.confirmed = Some((target, sha512.clone()));
             }
-            s.state.push_notification_to(s.id, "done", "Changes published.", 5000);
-        } else {
-            s.state.push_notification_to(s.id, "error", UNCONFIRMED, 7000);
         }
-        if receipt {
-            Ok(json!({ "published": published, "peers": peers, "sha512": sha512 }))
+        let (level, message) = if published {
+            ("done", "Changes published.")
+        } else if queued {
+            ("info", "No peer confirmed yet. EpixNet will retry automatically.")
+        } else {
+            ("error", "Saved locally. No peer confirmed this publication. Retry publishing.")
+        };
+        s.state.push_notification_to(s.id, level, message, 6000);
+        if receipt || p.get("publish_status").and_then(Value::as_bool) == Some(true) {
+            let mut reply = json!({ "published": published, "peers": peers, "sha512": sha512 });
+            if queued {
+                reply["queued"] = Value::Bool(true);
+            }
+            Ok(reply)
         } else if published {
             Ok(Value::from("ok"))
         } else {
-            Err(UNCONFIRMED.into())
+            Err(message.into())
+        }
+    }
+}
+
+/// The queue can outlive a browser. Authority to consume an inbox file cannot.
+/// Only the initiating session can collect its last requested root receipt.
+struct XitePublishStatus;
+#[async_trait]
+impl WsCommand for XitePublishStatus {
+    fn name(&self) -> &'static str {
+        "sitePublishStatus"
+    }
+
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let path = p["inner_path"].as_str().ok_or("Missing publication path")?;
+        let digest = p["sha512"].as_str().ok_or("Missing publication digest")?;
+        let (address, inner_path, _) = s.resolve_write_target(path).await?;
+        if inner_path != "content.json" {
+            return Err("Only signed root receipts can be collected".into());
+        }
+        let target = s.state.canonical_key(&address).await;
+        let mut publication = s.publication.lock().await;
+        if let Some((_, _, pending)) = publication.pending.as_ref()
+            .filter(|(site, hash, _)| site == &target && hash == digest)
+        {
+            match pending.delivered() {
+                None => return Ok(json!({
+                    "published": false, "queued": true, "peers": 0, "sha512": digest
+                })),
+                Some(true) => {
+                    publication.pending = None;
+                    publication.confirmed = Some((target.clone(), digest.to_owned()));
+                }
+                Some(false) => publication.pending = None,
+            }
+        }
+        if publication.confirmed.as_ref().is_some_and(|(site, hash)| site == &target && hash == digest) {
+            // One is the guaranteed lower bound, even if other dials succeeded.
+            Ok(json!({ "published": true, "queued": false, "peers": 1, "sha512": digest }))
+        } else {
+            Err("This session has no current receipt for that publication".into())
         }
     }
 }

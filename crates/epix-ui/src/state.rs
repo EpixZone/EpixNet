@@ -4,6 +4,8 @@
 mod child_promotion;
 mod live_updates;
 mod modified_files;
+mod publish_queue;
+pub(crate) use publish_queue::PendingPublication;
 mod update_sync;
 pub use update_sync::{SignedReply, VerifiedRoot};
 use update_sync::RootProbe;
@@ -4925,6 +4927,7 @@ pub struct AppState {
     /// for the whole core set instead of booting half-downloaded.
     clones_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
     clone_statuses: std::sync::Mutex<HashMap<String, CloneStatus>>,
+    publish_queue: publish_queue::Queue,
     clone_retry_wakes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     clone_retry_dirty: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Per address, how many of its registrations a removal ended this run
@@ -5819,6 +5822,19 @@ impl PublishRun {
     }
 }
 
+/// Delivery status for the exact signed bytes submitted by an author.
+pub struct PublicationOutcome {
+    pub peers: usize,
+    pub sha512: String,
+    pub(crate) pending: Option<PendingPublication>,
+}
+
+impl PublicationOutcome {
+    pub fn queued(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 pub(crate) struct PublishOptions {
     /// An author needs evidence of delivery. Background relays and pool
     /// offers keep their own acknowledgement rules.
@@ -6624,6 +6640,7 @@ impl AppState {
             unreachable_peers: std::sync::Mutex::new(UnreachablePeers::default()),
             clones_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_statuses: std::sync::Mutex::new(HashMap::new()),
+            publish_queue: publish_queue::Queue::load(persist.data_root.as_deref()),
             clone_retry_wakes: std::sync::Mutex::new(HashMap::new()),
             clone_retry_dirty: std::sync::Mutex::new(std::collections::HashSet::new()),
             clone_generations: std::sync::Mutex::new(HashMap::new()),
@@ -9766,6 +9783,7 @@ impl AppState {
         // dashboard row live, like EpixNet's peers_added.
         if grew {
             self.wake_clone_retry(address);
+            self.wake_publish_retry(address);
             self.request_xite_update(address).await;
             self.push_xite_info(address).await;
         }
@@ -9813,6 +9831,7 @@ impl AppState {
         };
         if grew {
             self.wake_clone_retry(address);
+            self.wake_publish_retry(address);
             self.request_xite_update(address).await;
             self.push_xite_info(address).await;
         }
@@ -11155,6 +11174,9 @@ impl AppState {
         let Some(x) = xites.get_mut(address) else { return };
         let newly_live = connected && x.peers.get(addr).is_some_and(|p| !p.connected);
         x.peers.set_connected(addr, connected, now_secs());
+        if newly_live && x.settings.serving {
+            self.wake_publish_retry(address);
+        }
         if newly_live && x.settings.serving && x.sync.needs_check() {
             self.queue_registered_update(address, x.membership_generation);
         }
@@ -15865,6 +15887,7 @@ impl AppState {
         }
         drop(xites);
         for address in revived {
+            self.wake_publish_retry(&address);
             self.request_xite_update(&address).await;
         }
     }
@@ -21135,6 +21158,7 @@ impl AppState {
         let mut params = json!({
             "address": address,
             "clone_status": self.clone_status(address),
+            "publish_pending": self.publish_pending(address),
             "peers": 0,
             "tasks": 0,
             "started_task_num": 0,
@@ -31999,16 +32023,16 @@ impl AppState {
     ) -> Result<usize, String> {
         self.publish_with_receipt(address, inner_path, origin, exhaustive)
             .await
-            .map(|(peers, _)| peers)
+            .map(|outcome| outcome.peers)
     }
 
-    pub(crate) async fn publish_with_receipt(
+    pub async fn publish_with_receipt(
         self: &Arc<Self>,
         address: &str,
         inner_path: &str,
         origin: Option<u64>,
         exhaustive: bool,
-    ) -> Result<(usize, String), String> {
+    ) -> Result<PublicationOutcome, String> {
         let (merge_deltas, merge_receipts) = self.merge_deltas(address, inner_path).await?;
         let payload = UpdatePayload {
             diffs: self.take_diffs(address, inner_path).await,
@@ -32016,6 +32040,13 @@ impl AppState {
             merge_objects: HashMap::new(),
             require_merge_delivery: false,
             defer_required_fetch: false,
+        };
+        // One-shot background offers (such as the periodic beacon) already
+        // have their own schedule. Only enqueue an explicit author request.
+        let ticket = if exhaustive || origin.is_some() {
+            self.begin_publication(address, inner_path, &payload).await
+        } else {
+            None
         };
         let (result, digest) = self
             .publish_to(
@@ -32034,7 +32065,9 @@ impl AppState {
         if result.payload_aware > 0 {
             self.acknowledge_merge_snapshots(address, merge_receipts).await;
         }
-        Ok((result.delivered(), digest))
+        let peers = result.delivered();
+        let pending = self.finish_publication(ticket, &digest, peers).await;
+        Ok(PublicationOutcome { peers, sha512: digest, pending })
     }
 
     /// Publish to at most `limit` connectable peers per batch. The
@@ -37500,6 +37533,7 @@ impl AppState {
             "initial_sync": initial_sync,
             "sync_step": sync_step,
             "clone_status": self.clone_status(address),
+            "publish_pending": self.publish_pending(address),
             // How far the current phase has got, for the row's progress bar:
             // `{done, total}`, or null when the phase has nothing countable
             // (staging a content.json, waiting out a retry backoff). Better an

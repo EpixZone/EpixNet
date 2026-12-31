@@ -120,7 +120,9 @@ owner's key. Check the plaintext hash against the reviewed input. The node
 can verify both hashes independently, but only the application can confirm
 that decrypting the stored object reproduces the input.
 
-After a peer accepts the signed root, use the same connection to request
+Request a [publication receipt](hybrid-publishing.md#websocket-api).
+If delivery is queued, wait for confirmation using `sitePublishStatus`.
+After a peer confirms the signed root, use the same connection to request
 cleanup. Pass the target-relative `fileUpload` path even for a merged Xite.
 Use the first 32 bytes of SHA-512 in lowercase hex for each hash.
 

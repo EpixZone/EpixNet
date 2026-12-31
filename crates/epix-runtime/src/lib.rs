@@ -308,6 +308,18 @@ impl NodeRuntime {
             let _coordinator = coordinator;
             updates.await;
         }));
+        // Author retries belong to the node. No tab, wallet or signing key
+        // is needed to deliver an already signed revision after a restart.
+        let publisher = self.state.clone();
+        let shutdown = self.shutdown.clone();
+        self.handles.push(spawn_after_startup_hold(&self.shutdown, async move {
+            if await_peer_route(&publisher, tor_always, &shutdown).await {
+                tokio::select! {
+                    _ = shutdown.notified() => {}
+                    _ = publisher.publish_retry_loop() => {}
+                }
+            }
+        }));
         // Client half of store-and-forward propagation: poll peers for update
         // hints and resync the hinted xites right away, so a published post
         // appears in seconds instead of waiting for the full resync tick.
