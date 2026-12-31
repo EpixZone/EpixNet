@@ -41,6 +41,73 @@ The response lists all changes under `modified_files`, with additions
 and removals also identified by `new_files` and `deleted_files`.
 Page requests without the flag see changes to declared root files only.
 
+## Confirm publication to a peer
+
+**Sign** saves the revision on this device. **Publish** succeeds after a
+peer confirms delivery. If no peer confirms immediately, EpixNet keeps
+the signed revision on disk and queues the publication. You can close
+the tab or restart EpixNet. The node retries when it discovers a peer
+or a connection recovers. It also retries periodically, backing off
+from 15 seconds to at most 30 minutes between attempts. A paused Xite
+waits for you to resume it.
+
+The queue stores the Xite address, signed path and digests in the local
+profile. It holds up to 1,024 requests across Xites. A new publish for
+the same path replaces the old request. Removing the Xite cancels its
+requests. Retries never sign, and never substitute a different manifest
+or different inline records. Review newer edits and publish them separately.
+
+The signing panel shows when EpixNet is retrying. If the queue is full
+or cannot be saved, the panel offers **Retry publish** instead. The CLI
+exits with a nonzero status until a peer confirms, including when the
+request was queued. Start the node to run retries from an offline CLI
+invocation.
+
+For a root update, EpixNet checks that the accepting peer serves the
+exact signed `content.json`. A peer still fetching required files may
+need time to finish. An earlier or conflicting revision cannot confirm
+the update. Ordinary child manifests also require the signed bytes.
+For inline merge records, a capable peer must acknowledge applying the
+records. It can do so under a newer child manifest.
+
+Optional files remain on demand. Confirmation of a root tells you
+that a peer serves its manifest. It gives no guarantee that anyone
+else has downloaded or retained the optional files.
+
+### WebSocket API
+
+By default, `sitePublish` returns `"ok"` only after confirmation. A
+local save without confirmation returns an error. For structured
+delivery status on an already signed revision, send
+
+```json
+{"inner_path":"content.json","sign":false,"publish_status":true}
+```
+
+The response includes `published`, `peers` and `sha512`. The digest uses
+the same 64 hexadecimal characters as a Xite file declaration and covers
+the exact signed manifest offered to peers. The command can return
+after the first confirmation, so `peers` counts confirmations received
+so far. With no confirmation, `published` is false and `peers` is zero.
+When `queued` is true, EpixNet has saved the retry. The root flag
+`siteInfo.publish_pending` updates via `setSiteInfo`. A cleared flag
+can also mean a request was superseded. Never treat it as confirmation.
+Signing and validation errors still fail the command.
+
+For inbox cleanup, publish the root with `publish_receipt: true` in
+place of `publish_status`. This also binds a receipt to the initiating
+socket. If queued, ask `sitePublishStatus` on that socket using the
+same `inner_path` and the returned `sha512`. This reads the result
+without repeating the publish. For a managed Xite, include the same
+merged path prefix in both commands. While waiting, the response has
+`queued: true`, `published: false` and `peers: 0`. On success, check
+`published: true`, a positive peer count and the exact digest of the
+expected root. A delayed receipt reports one confirmed peer.
+
+The next root publish attempt clears that receipt, even if it fails.
+After reconnecting or changing the root, request a new receipt. A
+digest supplied by the page cannot authorize cleanup.
+
 ## Back up the publishing keys
 
 Keep a secure backup of the publishing profile's master seed, the Xite

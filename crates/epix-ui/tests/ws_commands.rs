@@ -495,11 +495,11 @@ async fn multisig_root_survives_legacy_authoring_and_clones_under_a_new_key() {
     assert_eq!(rules["signers"], json!([signer, address]));
 
     // This offline fixture stops at the EDX transport, after checking the root.
-    let transport = state
+    let peers = state
         .publish(&address, "content.json", None, false)
         .await
-        .unwrap_err();
-    assert!(transport.contains("publishing requires EDX"), "{transport}");
+        .unwrap();
+    assert_eq!(peers, 0);
     let session = WsSession::new_wrapper(state.clone(), Some(address.clone()));
     let commands = CommandRegistry::with_defaults();
     for cmd in ["siteSign", "sitePublish"] {

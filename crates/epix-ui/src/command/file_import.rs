@@ -17,6 +17,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+mod consume;
 mod directory;
 use directory::Directory;
 
@@ -43,6 +44,7 @@ enum Action {
     List,
     Hash,
     Read,
+    Consume,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +57,10 @@ struct Request {
     revision: Option<String>,
     offset: Option<u64>,
     length: Option<u64>,
+    directory_id: Option<String>,
+    sha512: Option<String>,
+    stored_path: Option<String>,
+    stored_sha512: Option<String>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -130,7 +136,7 @@ impl Entry {
     }
 }
 
-fn hash(file: &mut File, size: u64) -> Result<Value, &'static str> {
+fn hash(file: &mut File, size: u64) -> Result<String, &'static str> {
     // A continuously growing file must not keep this worker indefinitely.
     let mut input = file.take(size + 1);
     let mut buffer = [0_u8; 64 * 1024];
@@ -145,7 +151,7 @@ fn hash(file: &mut File, size: u64) -> Result<Value, &'static str> {
     if input.limit() != 1 {
         return Err(CHANGED);
     }
-    Ok(json!({"sha512":hex::encode(&digest.finalize()[..32])}))
+    Ok(hex::encode(&digest.finalize()[..32]))
 }
 
 impl Request {
@@ -154,13 +160,22 @@ impl Request {
             return Err(INVALID);
         }
         let reading = self.action == Action::Read;
-        if reading && self.source != Source::Inbox {
+        let consuming = self.action == Action::Consume;
+        if (reading || consuming) && self.source != Source::Inbox {
             return Err(INVALID);
         }
         if reading != self.offset.is_some() || reading != self.length.is_some() {
             return Err(INVALID);
         }
-        if reading || self.action == Action::Hash {
+        if !consuming
+            && (self.directory_id.is_some()
+                || self.sha512.is_some()
+                || self.stored_path.is_some()
+                || self.stored_sha512.is_some())
+        {
+            return Err(INVALID);
+        }
+        if reading || consuming || self.action == Action::Hash {
             let name = self
                 .name
                 .as_deref()
@@ -208,7 +223,13 @@ impl Request {
         match self.action {
             Action::Prepare => Ok(result),
             Action::List => {
-                let mut names = folder.names().map_err(|_| UNAVAILABLE)?;
+                let mut names = folder.names(self.source == Source::Inbox).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        "Inbox cleanup is pending. If it was interrupted, check hidden .epix-import- folders for originals."
+                    } else {
+                        UNAVAILABLE
+                    }
+                })?;
                 names.sort_unstable();
                 let mut rows = Vec::new();
                 let mut manifest = None;
@@ -246,6 +267,7 @@ impl Request {
                 Ok(result)
             }
             Action::Hash | Action::Read => self.read(&folder),
+            Action::Consume => Err(INVALID), // Requires a publication guard.
         }
     }
 
@@ -256,7 +278,7 @@ impl Request {
         let entry = Entry::inspect(&file)?;
         entry.matches(revision)?;
         let result = if self.action == Action::Hash {
-            hash(&mut file, entry.size)?
+            json!({"sha512":hash(&mut file, entry.size)?})
         } else {
             let length = self
                 .length
@@ -314,6 +336,11 @@ impl WsCommand for FileImport {
             return Err(UNAVAILABLE.into());
         }
         require_file_permission(session, &target, &path, &caller).await?;
+        if request.action == Action::Consume {
+            return request
+                .consume(session, root, directory, &caller, &target)
+                .await;
+        }
         let generation = state.xite_membership_generation(&target).await;
         let reply = tokio::task::spawn_blocking(move || request.execute(&root, &directory))
             .await

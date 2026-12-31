@@ -58,8 +58,8 @@ means unknown. Polling reads local telemetry and sends no probes.
 A local owner page can check `serverInfo.file_import` and call `fileImport`
 on Windows or Unix. A manager can supply its authorized merged path for an
 owned Xite. A cross-origin read grant does not permit imports. The command
-is unavailable to ordinary gateway users. It never signs, publishes,
-deletes or overwrites a file.
+is unavailable to ordinary gateway users. It never signs, publishes or
+overwrites a file. Only the inbox action `consume` removes a local input.
 
 Choose the source and folder before asking the owner to copy files.
 
@@ -72,9 +72,9 @@ Choose the source and folder before asking the owner to copy files.
   `imports/<calling address>/<target address>/<folder ID>` relative to the
   node data root, outside all Xite trees. Another manager of the same Xite
   gets a separate inbox. The active user must hold the target signing
-  key. Only put files here that the requesting Xite may
-  read. For private imports, encrypt each chunk before uploading it to the
-  Xite. Plaintext originals stay in the inbox until the owner removes them.
+  key. Only put files here that the requesting Xite may read and remove
+  after import. For private imports, encrypt each chunk before uploading it
+  to the Xite. Explain cleanup to the owner before accepting the import.
   Moving the node's `private/` and `data/` trees does not move the inboxes.
 
 ```js
@@ -97,8 +97,8 @@ const snapshot = await request("list");
    removals from a missing folder, changed directory ID, partial preview
    or failed scan. The scan skips the same dotfiles, `Thumbs.db`,
    `desktop.ini` and scratch files as the signer. Links and special
-   entries fail the scan. Unsupported
-   public extensions remain visible for review.
+   entries fail the scan. Unsupported public extensions remain visible
+   for review.
 3. `hash` takes `name` and `revision`, checks the reviewed file and returns
    `sha512` using the signed manifest format. A public file must have a
    supported passive extension. Check the content hash before committing
@@ -111,6 +111,48 @@ const snapshot = await request("list");
 Show additions, changes and removals for owner approval. Applications
 that maintain a catalog must update their own indexes and sign the
 affected pages and root before publishing.
+
+### Removing a verified inbox original
+
+If the owner chooses to remove a local input, verify the installed copy
+first. For encrypted imports, read back and decrypt every chunk with the
+owner's key. Check the plaintext hash against the reviewed input. The node
+can verify both hashes independently, but only the application can confirm
+that decrypting the stored object reproduces the input.
+
+Request a [publication receipt](hybrid-publishing.md#websocket-api).
+If delivery is queued, wait for confirmation using `sitePublishStatus`.
+After a peer confirms the signed root, use the same connection to request
+cleanup. Pass the target-relative `fileUpload` path even for a merged Xite.
+Use the first 32 bytes of SHA-512 in lowercase hex for each hash.
+
+```js
+await request("consume", {
+  directory_id: snapshot.directory_id,
+  name: file.name,
+  revision: file.revision,
+  sha512: plaintextHash,
+  stored_path: "data/public/objects/ab/sealed.bin",
+  stored_sha512: ciphertextHash
+});
+```
+
+Success returns `{ consumed: true }`. The current signed root must match
+this session's confirmed publication. The root or a page pinned by it must
+declare the exact installed optional file. The node streams both files
+locally and rejects partial objects, links, changed inputs and missing
+copies. On error, list the inbox again and review it before retrying.
+This action cannot remove a public file or a signed declaration.
+
+Windows keeps the checked input open against replacement and removes it
+by handle. Linux, Android and Apple platforms temporarily isolate it in
+a private `.epix-import-*` folder inside the inbox. If verification fails,
+the node restores the input without overwriting a newer copy. If a crash
+or a conflicting name prevents restoration, show hidden files, recover any
+originals from that folder and remove the empty folder before rescanning.
+Systems without safe removal support leave cleanup to the owner.
+
+### Removing an absent optional listing
 
 After the owner explicitly confirms removal of an absent optional file,
 call `fileDelete` with `{ inner_path, only_if_missing: true }`. This

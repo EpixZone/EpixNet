@@ -910,7 +910,8 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Infopanel.prototype.setAction = function (title, func) {
-      return this.elem.find(".button").text(title).off("click").on("click", func);
+      const button = this.elem.find(".button").off("click").toggle(!!title);
+      if (title) button.text(title).on("click", func);
     };
 
     return Infopanel;
@@ -1814,7 +1815,7 @@ if (window.getComputedStyle(document.body).transform) {
       if (this.locked || quorum || window.ui_restrict) this.requested = false;
       const path = document.getElementById("input-contents");
       this.render("checkbox-hybrid", !path || path.value !== "content.json", quorum);
-      this.render("infopanel-hybrid", false, quorum);
+      this.render("infopanel-hybrid", !!this.wrapper.queued_notice, quorum);
     }
 
     render(id, hidden, quorum) {
@@ -1906,8 +1907,8 @@ if (window.getComputedStyle(document.body).transform) {
         if (refreshSidebar) refreshSidebar();
         // Publish the exact root just signed. A publish failure cannot undo
         // local enrollment and retrying publication needs no private key.
-        if (publish) wrapper.ws.cmd("sitePublish", {inner_path: "content.json", sign: false}, response => {
-          if (response !== "ok") wrapper.notifications.add("hybrid-publish", "error",
+        if (publish) wrapper.sitePublish("content.json", response => {
+          wrapper.notifications.add("hybrid-publish", "error",
             "Hybrid signing is enabled. Publishing failed. " + this.plain(cmdError(response)));
         });
       });
@@ -4829,6 +4830,9 @@ if (window.getComputedStyle(document.body).transform) {
       var pending = this.pending_socket_close = {};
       this.modified_scan = null;
       this.modified_scan_due = 0;
+      this.publish_probe = null;
+      if (this.publishing_root) this.retry_root = !this.xite_info?.publish_pending;
+      this.publishing_root = null;
       this.connection_probe = null;
       if (this.sync_panel) this.sync_panel.hidden = true;
       this.wrapperWsInited = false;
@@ -5629,11 +5633,20 @@ if (window.getComputedStyle(document.body).transform) {
       // Refresh the "modified files - sign them" panel when the content
       // changed OR when the user just claimed the xite ("This is my xite"),
       // so the sign prompt appears immediately instead of after a refresh.
+      const wasPending = this.xite_info?.publish_pending === true;
       this.xite_info = xite_info;
+      if (now_own && !window.ui_restrict && wasPending !== (xite_info.publish_pending === true)) {
+        this.setPublishPending(xite_info.publish_pending === true);
+      }
       if (now_own && (modified_changed || !was_own)) {
         this.updateModifiedPanel();
       } else if (!now_own && was_own) {
         this.modified_scan = null;
+        this.modified_result = null;
+        this.publish_probe = null;
+        this.publishing_root = null;
+        this.retry_root = false;
+        this.queued_notice = false;
         this.infopanel.hide();
       }
       if (this.loading.screen_visible && xite_info.settings.size > xite_info.size_limit * 1024 * 1024) {
@@ -5698,16 +5711,69 @@ if (window.getComputedStyle(document.body).transform) {
       }
     };
 
-    Wrapper.prototype.sitePublish = function (inner_path) {
-      return this.ws.cmd("sitePublish", {
-        "inner_path": inner_path,
-        "sign": false
+    Wrapper.prototype.sitePublish = function (inner_path, onFailure) {
+      if (this.publishing_root || window.ui_restrict || !this.xite_info.settings.own) return false;
+      const request = this.publishing_root = {};
+      // Discard a scan of the old draft. Keep any newer edits found while
+      // waiting for the publish response.
+      this.modified_scan = null;
+      this.publish_probe = null;
+      this.retry_root = false;
+      if (this.xite_info.publish_pending === true) this.xite_info.publish_pending = false;
+      this.renderModifiedFiles({modified_files: []});
+      this.ws.cmd("sitePublish", {inner_path, sign: false}, result => {
+        if (this.publishing_root !== request) return;
+        this.publishing_root = null;
+        if (result === "ok" && request.queued) this.xite_info.publish_pending = false;
+        this.retry_root = result !== "ok" && !request.queued && !this.xite_info.publish_pending;
+        this.modified_scan_due = 0;
+        if (this.retry_root) {
+          const failed = () => { if (this.retry_root && onFailure) onFailure(result); };
+          if (this.xite_info.publish_pending === false) this.refreshPublishStatus(failed);
+          else failed();
+        }
+        this.renderModifiedFiles(this.modified_result);
       });
+      return false;
+    };
+
+    // The node owns the retry, including across browser and node restarts.
+    // A confirmation may arrive before the original command returns.
+    Wrapper.prototype.setPublishPending = function (pending) {
+      this.publish_probe = null;
+      this.xite_info.publish_pending = pending;
+      this.retry_root = false;
+      if (pending && this.publishing_root) this.publishing_root.queued = true;
+      this.renderModifiedFiles(this.modified_result || {modified_files: []});
+    };
+
+    Wrapper.prototype.refreshPublishStatus = function (onUnavailable) {
+      if ((document.hidden && !onUnavailable) || window.ui_restrict || !this.ws?.connected ||
+          !this.xite_info?.settings?.own || this.publish_probe || this.publishing_root) return;
+      const probe = this.publish_probe = {id: this.ws.next_message_id};
+      const reply = info => {
+        if (this.ws.waiting_cb?.[probe.id] === reply) delete this.ws.waiting_cb[probe.id];
+        if (this.publish_probe !== probe) return;
+        this.publish_probe = null;
+        // Read only the queue flag. Never replay a stale siteInfo over a
+        // newer permissions snapshot, another Xite or a new publication.
+        if (window.ui_restrict || !this.xite_info.settings.own) return;
+        if (info?.settings?.own && info.address === this.xite_info.address &&
+            typeof info.publish_pending === "boolean" && info.publish_pending !== this.xite_info.publish_pending) {
+          this.setPublishPending(info.publish_pending);
+        }
+        if (onUnavailable && !this.xite_info.publish_pending) {
+          this.renderModifiedFiles(this.modified_result);
+          onUnavailable();
+        }
+      };
+      this.ws.cmd("siteInfo", {}, reply);
     };
 
     // Reuse the five-second status timer. One request at a time, with
     // extra time between scans on large Xites or slow drives.
     Wrapper.prototype.pollModifiedFiles = function () {
+      if (this.xite_info?.publish_pending === true) this.refreshPublishStatus();
       if (Date.now() >= (this.modified_scan_due || 0)) this.updateModifiedPanel();
     };
 
@@ -5720,8 +5786,11 @@ if (window.getComputedStyle(document.body).transform) {
         this.modified_scan = null;
         const now = Date.now();
         this.modified_scan_due = now + Math.min(60000, Math.max(1000, (now - scan.started) * 5));
-        if (!this.xite_info.settings.own || !Array.isArray(result?.modified_files)) {
-          this.infopanel.hide();
+        if (!this.xite_info.settings.own || window.ui_restrict) return this.infopanel.hide();
+        if (!Array.isArray(result?.modified_files)) {
+          this.modified_result = {modified_files: []};
+          if (this.publishing_root || this.xite_info.publish_pending) this.renderModifiedFiles(this.modified_result);
+          else this.infopanel.hide();
           return;
         }
         this.renderModifiedFiles(result);
@@ -5729,7 +5798,33 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.renderModifiedFiles = function (result) {
+      if (window.ui_restrict || !this.xite_info.settings.own) return this.infopanel.hide();
+      this.modified_result = result;
       const files = result.modified_files;
+      const queued = !files.length && !this.publishing_root && this.xite_info.publish_pending === true;
+      if (queued !== !!this.queued_notice) {
+        this.queued_notice = queued;
+        this.hybridSigning.refresh();
+      }
+      if (queued) {
+        this.infopanel.setTitle("Signed and saved locally", "EpixNet retries automatically.");
+        this.infopanel.setClosedNum("…");
+        this.infopanel.setAction(null);
+        this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+        return;
+      }
+      // A failed queue write still needs a manual retry of the signed root.
+      if (this.publishing_root || (!files.length && this.retry_root)) {
+        const waiting = !!this.publishing_root || !!this.publish_probe;
+        this.infopanel.setTitle(waiting ? "Waiting for a peer" : "Publication unconfirmed",
+          "Changes are signed and saved on this device.");
+        this.infopanel.setClosedNum("…");
+        this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+        this.infopanel.setAction(waiting ? "Publishing…" : "Retry publish",
+          () => !waiting && this.retry_root && !this.modified_result?.modified_files.length
+            ? this.sitePublish("content.json") : false);
+        return;
+      }
       if (!files.length) return this.infopanel.hide();
       const added = new Set(result.new_files || []);
       const deleted = new Set(result.deleted_files || []);
@@ -5754,10 +5849,7 @@ if (window.getComputedStyle(document.body).transform) {
           return false;
         }
         this.siteSign("content.json", ok => {
-          if (ok) {
-            this.notifications.add("sign", "done", "content.json Signed!", 5000);
-            this.sitePublish("content.json");
-          }
+          if (ok) this.sitePublish("content.json");
         });
         return false;
       });

@@ -769,10 +769,8 @@ async fn a_merger_page_publishes_merged_content_signed_as_its_own_xid() {
         .await;
     // This node has no EDX transport to publish over, so the publish step
     // itself fails here; the sign before it is what this checks.
-    match &published {
-        Ok(ok) => assert_eq!(ok, "ok"),
-        Err(error) => assert!(error.contains("publishing requires EDX"), "{error}"),
-    }
+    let error = published.unwrap_err();
+    assert!(error.contains("No peer confirmed"), "{error}");
     let content = signed(&f.storage, "data/users/mi6picked.epix/content.json");
     assert_eq!(content["cert_user_id"], "mi6picked@xid.epix", "{content}");
     assert!(
