@@ -144,6 +144,25 @@ struct CachedHash {
 
 type SignCache = std::collections::HashMap<String, CachedHash>;
 
+fn read_sign_cache(storage: &XiteStorage, max_bytes: u64) -> SignCache {
+    storage
+        .read_bounded(SIGN_CACHE, max_bytes)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Performance hints from the last local sign. Only reuse a hint when
+/// both the current metadata and the signed declaration still match.
+/// A large or invalid sidecar just causes the usual streaming checks.
+pub fn cached_signing_hashes(
+    storage: &XiteStorage,
+) -> impl Iterator<Item = (String, (u64, i64), String)> {
+    read_sign_cache(storage, 64 * 1024 * 1024)
+        .into_iter()
+        .map(|(path, hash)| (path, (hash.size, hash.mtime_ns), hash.sha512))
+}
+
 /// Per-invocation sign options (`siteSign --full`, `--keep-missing`).
 #[derive(Clone, Copy, Default)]
 pub struct SignOpts {
@@ -279,7 +298,7 @@ fn hash_entry(bytes: &[u8]) -> Value {
 }
 
 /// Paths a sign never declares whatever the `ignore` pattern says: dotfiles
-/// (the sign cache), anything inside a git metadata folder (`.git/config`
+/// (the sign cache), Explorer metadata, anything inside a git metadata folder (`.git/config`
 /// and every NTFS or HFS spelling of `.git`) and Mercurial's settings in a
 /// `.hg` folder (`.hg/hgrc`, see
 /// [`epix_content::verify::vcs_control_refusal`]), the `-old`/`-new` swap
@@ -289,9 +308,11 @@ fn hash_entry(bytes: &[u8]) -> Value {
 /// soon as the database is touched again. The `.db` file itself is a
 /// content decision (a xite may ship a static database), so it stays under
 /// `ignore`.
-fn skip_hashing(rel: &str) -> bool {
+pub fn skip_hashing(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
     base.starts_with('.')
+        || base.eq_ignore_ascii_case("thumbs.db")
+        || base.eq_ignore_ascii_case("desktop.ini")
         || epix_content::verify::is_vcs_control_path(rel)
         || rel.ends_with("-old")
         || rel.ends_with("-new")
@@ -303,6 +324,16 @@ fn skip_hashing(rel: &str) -> bool {
 #[cfg(test)]
 mod skip_hashing_tests {
     use super::skip_hashing;
+
+    #[test]
+    fn signers_skip_file_manager_metadata_at_every_depth() {
+        for path in ["Thumbs.db", "Documents/Desktop.ini", "photos/THUMBS.DB", "photos/.DS_Store"] {
+            assert!(skip_hashing(path), "{path}");
+        }
+        for path in ["thumbs.db.jpg", "desktop.ini.txt", ".github/workflows/ci.yml"] {
+            assert!(!skip_hashing(path), "{path}");
+        }
+    }
 
     #[test]
     fn sqlite_runtime_files_are_never_signed() {
@@ -416,6 +447,49 @@ fn unit_file_class(
         return None;
     }
     Some(is_optional)
+}
+
+/// Use exactly the same bounded, no-link traversal for the owner change
+/// panel and the signer. A child unit owns its directory.
+fn signing_unit_paths(
+    storage: &XiteStorage,
+    content: Option<&Value>,
+    dir: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let listing = storage
+        .list_unit_files_checked(dir, XiteStorage::MAX_WALK_ENTRIES)?;
+    // Directories governed by their own content.json own their subtrees.
+    let mut nested_dirs: Vec<String> = listing
+        .iter()
+        .filter_map(|f| f.strip_prefix(prefix.as_str()))
+        .filter(|rel| rel.ends_with("/content.json"))
+        .map(|rel| rel[..rel.len() - "content.json".len()].to_string())
+        .collect();
+    // A root grant reserves its directory even before the first child
+    // arrives. Never absorb its files into the root or its EDX bundles.
+    if dir.is_empty() {
+        let includes = content.and_then(|root| root["includes"].as_object());
+        nested_dirs.extend(includes.into_iter().flatten()
+            .filter(|(_, rules)| rules.get(epix_content::delegation::POLICY).is_some())
+            .filter_map(|(path, _)| path.strip_suffix("content.json").map(str::to_owned)));
+    }
+    Ok((listing, nested_dirs))
+}
+
+/// The on-disk paths that a root signature would hash, before reading any
+/// file payload. Optional files absent from disk are not deletions.
+pub fn root_signing_files(storage: &XiteStorage, root: &Value) -> Result<Vec<String>> {
+    let (mut paths, nested) = signing_unit_paths(storage, Some(root), "")?;
+    let empty = serde_json::Map::new();
+    let declared_optional = root.get("files_optional").and_then(Value::as_object).unwrap_or(&empty);
+    let declared_merged = root.get("files_merged").and_then(Value::as_object).unwrap_or(&empty);
+    let ignore = path_pattern(root.get("ignore"));
+    let optional = path_pattern(root.get("optional"));
+    paths.retain(|rel| {
+        unit_file_class(rel, &nested, declared_optional, declared_merged, &ignore, &optional).is_some()
+    });
+    Ok(paths)
 }
 
 /// Apply a `sign` `extend` map onto a content.json object: every key is added
@@ -1740,24 +1814,7 @@ impl Xite {
         SignCache,
     )> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-        let listing = self
-            .storage
-            .list_unit_files_checked(dir, XiteStorage::MAX_WALK_ENTRIES)?;
-        // Directories governed by their own content.json own their subtrees.
-        let mut nested_dirs: Vec<String> = listing
-            .iter()
-            .filter_map(|f| f.strip_prefix(prefix.as_str()))
-            .filter(|rel| rel.ends_with("/content.json"))
-            .map(|rel| rel[..rel.len() - "content.json".len()].to_string())
-            .collect();
-        // A root grant reserves its directory even before the first child
-        // arrives. Never absorb its files into the root or its EDX bundles.
-        if dir.is_empty() {
-            let includes = self.content.as_ref().and_then(|root| root["includes"].as_object());
-            nested_dirs.extend(includes.into_iter().flatten()
-                .filter(|(_, rules)| rules.get(epix_content::delegation::POLICY).is_some())
-                .filter_map(|(path, _)| path.strip_suffix("content.json").map(str::to_owned)));
-        }
+        let (listing, nested_dirs) = signing_unit_paths(&self.storage, self.content.as_ref(), dir)?;
         let mut files = serde_json::Map::new();
         let mut files_optional = serde_json::Map::new();
         let mut hashed_bytes = std::collections::BTreeMap::new();
@@ -1825,11 +1882,7 @@ impl Xite {
         if full {
             return SignCache::new();
         }
-        self.storage
-            .read(SIGN_CACHE)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        read_sign_cache(&self.storage, u64::MAX)
     }
 
     /// Merge `files_optional` rebuilt by [`hash_unit_files`](Self::hash_unit_files)

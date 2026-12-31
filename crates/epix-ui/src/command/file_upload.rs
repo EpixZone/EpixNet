@@ -17,7 +17,7 @@ const INVALID: &str = "Invalid fileUpload request";
 
 // Existing Xites can keep their media directory (for example video/).
 // Inside the reserved data tree only the public namespace is eligible.
-fn destination(path: &str) -> bool {
+pub(super) fn destination(path: &str) -> bool {
     let Some((folder, _)) = path.split_once('/') else {
         return false;
     };

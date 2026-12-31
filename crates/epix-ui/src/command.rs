@@ -4,6 +4,8 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod download_removal;
+#[cfg(any(unix, windows))]
+mod file_import;
 pub(crate) mod file_join;
 mod file_upload;
 mod file_range;
@@ -226,6 +228,8 @@ const WRITE_COMMANDS: &[&str] = &[
     "fileWrite",
     file_join::COMMAND,
     file_upload::COMMAND,
+    #[cfg(any(unix, windows))]
+    file_import::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -247,6 +251,8 @@ const CORS_REFUSED_COMMANDS: &[&str] = &[
     "fileWrite",
     file_join::COMMAND,
     file_upload::COMMAND,
+    #[cfg(any(unix, windows))]
+    file_import::COMMAND,
     "fileWriteSign",
     "fileDelete",
     "siteSign",
@@ -597,6 +603,14 @@ impl CommandRegistry {
         if cmd == ENROLL_PUBLISHER && (restrict || !session.elevated(req_id)) {
             return Err("Hybrid enrollment requires the local signing UI or operator socket".into());
         }
+        // Only local chrome may see filenames that have never been published.
+        // The page command retains its original declared-files-only view.
+        if cmd == "siteListModifiedFiles"
+            && params.get("include_new") == Some(&Value::Bool(true))
+            && (restrict || !session.elevated(req_id))
+        {
+            return Err("File discovery requires the local signing UI or operator socket".into());
+        }
         // Only the user's local sidebar may control their personal queue.
         // A page forwarded by the wrapper still carries its own small id.
         if (cmd == "sidebarCancelOptionalDownload" && (restrict || !session.elevated(req_id)))
@@ -631,6 +645,12 @@ impl CommandRegistry {
             && (restrict || !session.wrapper || session.elevated(req_id) || session.admin)
         {
             return Err(download_removal::SESSION.into());
+        }
+        #[cfg(any(unix, windows))]
+        if cmd == file_import::COMMAND
+            && (restrict || (!session.wrapper && !session.trusted) || session.admin)
+        {
+            return Err("Importing files requires a local Xite session".into());
         }
         if matches!(cmd, file_join::COMMAND | file_upload::COMMAND)
             && (restrict || (!session.wrapper && !session.trusted) || session.admin)
@@ -1027,6 +1047,8 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(FileDelete),
         Arc::new(file_join::FileJoin),
         Arc::new(file_upload::FileUpload),
+        #[cfg(any(unix, windows))]
+        Arc::new(file_import::FileImport),
         Arc::new(FileRules),
         Arc::new(CorsPermission),
         Arc::new(XiteSetOwned),
@@ -2024,9 +2046,12 @@ impl WsCommand for XiteListModifiedFiles {
     fn name(&self) -> &'static str {
         "siteListModifiedFiles"
     }
-    async fn handle(&self, s: &WsSession, _p: &Value) -> Result<Value, String> {
-        let address = s.address()?.to_string();
-        Ok(json!({ "modified_files": s.state.list_modified_files(&address).await }))
+    async fn handle(&self, s: &WsSession, p: &Value) -> Result<Value, String> {
+        let address = s.address()?;
+        if p.get("include_new") == Some(&Value::Bool(true)) {
+            return s.state.list_owner_changes(address).await;
+        }
+        Ok(json!({ "modified_files": s.state.list_modified_files(address).await }))
     }
 }
 
@@ -2576,8 +2601,13 @@ impl WsCommand for FileDelete {
             .ok_or("fileDelete: inner_path required")?;
         let (address, inner_path, identity_xite) = s.resolve_write_target(inner_path).await?;
         require_file_permission(s, &address, &inner_path, &identity_xite).await?;
+        let missing = match p.get("only_if_missing") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err("fileDelete: only_if_missing must be a boolean".into()),
+        };
         s.state
-            .delete_file_as(&address, &inner_path, Some(s.id), &identity_xite)
+            .delete_optional_or_file(&address, &inner_path, Some(s.id), &identity_xite, missing)
             .await?;
         Ok(Value::from("ok"))
     }
@@ -2851,7 +2881,7 @@ impl WsCommand for XiteSignHybrid {
             || fields.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "inner_path" | "privatekey" | "update_changed_files"
+                    "inner_path" | "privatekey" | "update_changed_files" | "keep_missing"
                 )
             })
         {
@@ -2863,7 +2893,7 @@ impl WsCommand for XiteSignHybrid {
             address,
             "content.json",
             Some(key),
-            Default::default(),
+            sign_opts(p),
             address,
             true,
         )

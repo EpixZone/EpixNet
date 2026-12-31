@@ -107,6 +107,53 @@ async fn file_query_wildcard_and_filter() {
 }
 
 #[tokio::test]
+async fn modified_files_discover_root_copies_only_for_the_local_owner_panel() {
+    let (state, _root, address, _key) = state_with_xite().await;
+    state.set_owned(&address, true).await;
+    let registry = CommandRegistry::with_defaults();
+    let wrapper = WsSession::new_wrapper(state.clone(), Some(address.clone()));
+    let page = WsSession::new(state.clone(), Some(address.clone()));
+    let dir = state.xite_dir(&address).unwrap();
+    let cmd = "siteListModifiedFiles";
+    let discover = json!({"include_new": true});
+    let before = std::fs::read(dir.join("content.json")).unwrap();
+    std::fs::create_dir(dir.join("pictures")).unwrap();
+    std::fs::write(dir.join("pictures/Summer trip.jpg"), b"added").unwrap();
+    std::fs::write(dir.join("data-default/users/child.txt"), b"separate signing unit").unwrap();
+    std::fs::write(dir.join(".sign-cache.json-new"), b"temp").unwrap();
+    std::fs::write(dir.join("data/db.sqlite-wal"), b"temp").unwrap();
+    std::fs::write(dir.join("index.html"), b"changed").unwrap();
+    std::fs::remove_file(dir.join("data/users/alice/data.json")).unwrap();
+
+    for (caller, id) in [(&page, WRAPPER_ID), (&wrapper, 1)] {
+        assert!(registry.dispatch(caller, cmd, &discover, id).await.is_err());
+        let legacy = registry.dispatch(caller, cmd, &json!({}), id).await.unwrap();
+        assert!(!legacy.to_string().contains("Summer trip"));
+    }
+    let review = registry.dispatch(&wrapper, cmd, &discover, WRAPPER_ID).await.unwrap();
+    assert_eq!(review["new_files"], json!(["pictures/Summer trip.jpg"]));
+    assert_eq!(review["deleted_files"], json!(["data/users/alice/data.json"]));
+    let names = review["modified_files"].as_array().unwrap();
+    assert_eq!(names.len(), 3, "{review}");
+    assert!(names.contains(&json!("index.html")));
+    assert_eq!(std::fs::read(dir.join("content.json")).unwrap(), before);
+    let sign = json!({"privatekey":"stored","inner_path":"content.json","keep_missing":true});
+    registry.dispatch(&wrapper, "siteSign", &sign, WRAPPER_ID).await.unwrap();
+    let clean = registry.dispatch(&wrapper, cmd, &discover, WRAPPER_ID).await.unwrap();
+    assert_eq!(clean["modified_files"], json!([]), "{clean}");
+    let manifest = state.content(&address).await.unwrap();
+    assert!(manifest["files"]["pictures/Summer trip.jpg"].is_object());
+    assert!(manifest["files"].get("data/users/alice/data.json").is_none());
+    assert!(manifest["files"].get("data-default/users/child.txt").is_none());
+
+    state.set_owned(&address, false).await;
+    assert!(registry.dispatch(&wrapper, cmd, &discover, WRAPPER_ID).await.is_err());
+    state.set_owned(&address, true).await;
+    state.config_set("ui_restrict", json!(true)).await;
+    assert!(registry.dispatch(&wrapper, cmd, &discover, WRAPPER_ID).await.is_err());
+}
+
+#[tokio::test]
 async fn modified_files_and_settings_value() {
     let (state, _root, address, _key) = state_with_xite().await;
     let registry = CommandRegistry::with_defaults();

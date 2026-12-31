@@ -1151,6 +1151,13 @@ pre.evx-console-source-code { overflow: auto; max-height: min(38vh, 320px); }
 	white-space: normal;
 }
 
+.infopanel.unfolded .message .line-2 {
+	overflow-y: auto;
+	max-height: 32vh;
+	overflow-wrap: anywhere;
+	white-space: pre-line;
+}
+
 .body-sidebar .infopanel {
 	right: 425px;
 }
