@@ -2082,8 +2082,11 @@ if (window.getComputedStyle(document.body).transform) {
       })(this);
       this.chrome = new WrapperChrome();
       this.fixbutton = new Fixbutton();
-      window.addEventListener("message", this.onMessageInner, false);
-      this.inner = document.getElementById("inner-iframe").contentWindow;
+      const frame = document.getElementById("inner-iframe");
+      this.fileManager = frame.hasAttribute("data-file-manager");
+      // The built-in directory has no scripts or Xite message bridge.
+      if (!this.fileManager) window.addEventListener("message", this.onMessageInner, false);
+      this.inner = frame.contentWindow;
       this.ws = new EpixWebsocket(ws_url);
       this.ws.next_message_id = 1000000;
       this.ws.onOpen = this.onOpenWebsocket;
@@ -2114,8 +2117,8 @@ if (window.getComputedStyle(document.body).transform) {
       this.opener_tested = false;
       this.announcer_line = null;
       this.web_notifications = {};
-      this.is_title_changed = false;
-      this.is_viewport_changed = false;
+      this.is_title_changed = this.fileManager;
+      this.is_viewport_changed = this.fileManager;
       this.allowed_event_constructors = [window.MouseEvent, window.KeyboardEvent, window.PointerEvent];
       window.onload = this.onPageLoad;
       document.getElementById("inner-iframe").addEventListener("load", this.onPageLoad);
@@ -5247,7 +5250,7 @@ if (window.getComputedStyle(document.body).transform) {
         return; // the iframe is blank; there is no xite to ask about yet
       }
       this.dismissLoadingScreen(this.xite_info);
-      if (!this.inner_ready) {
+      if (!this.fileManager && !this.inner_ready) {
         this.probeInner();
       }
       if (this.ws.ws.readyState === 1 && !this.xite_info) {
@@ -5465,7 +5468,7 @@ if (window.getComputedStyle(document.body).transform) {
       var ref, ref1, ref2, ref3;
       // On a first network visit, the manifest can arrive after the wrapper
       // was rendered. Apply its hints only for the active xite.
-      if (xite_info.address === (this.address || window.address) && xite_info.content) {
+      if (!this.fileManager && xite_info.address === (this.address || window.address) && xite_info.content) {
         var viewport = xite_info.content.viewport;
         if (!this.is_viewport_changed && typeof viewport === "string" && viewport.trim()) {
           this.setViewport(viewport);
@@ -5640,7 +5643,7 @@ if (window.getComputedStyle(document.body).transform) {
         this.log("Xite too large");
         this.loading.showTooLarge(xite_info);
       }
-      if (xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
+      if (!this.fileManager && xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
       if (this.sync_panel) this.renderSyncStatus();
       if (this.hybridSigning) this.hybridSigning.refresh();
       // Progress can arrive before the first siteInfo response. Permission

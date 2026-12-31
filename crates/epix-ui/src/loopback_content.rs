@@ -280,7 +280,7 @@ fn node_route(path: &str) -> bool {
     )
 }
 
-fn top_navigation(headers: &HeaderMap) -> bool {
+pub(super) fn top_navigation(headers: &HeaderMap) -> bool {
     headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate")
         && headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) == Some("document")
 }
