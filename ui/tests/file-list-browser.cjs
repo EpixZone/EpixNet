@@ -30,10 +30,14 @@ async function openProperties(page, distance) {
 async function inspectManage(page, name) {
   await page.locator("#sidebar-tab-manage").click();
   await page.locator("#sidebar-panel-manage #button-delete").waitFor();
+  // The handle uses jQuery and the drawer has its own CSS transition.
   await page.evaluate(() => new Promise(resolve => window.sidebar.fixbutton.promise().done(() => resolve())));
-  const logo = await page.locator(".fixbutton").boundingBox();
-  const panel = await page.locator(".sidebar").boundingBox();
-  assert.ok(logo.x + logo.width <= panel.x, "the open drawer keeps the icon clear of the controls");
+  await page.waitForFunction(() => document.querySelector(".sidebar").getAnimations().length === 0);
+  const bounds = await page.evaluate(() => ({
+    handleRight: document.querySelector(".fixbutton").getBoundingClientRect().right,
+    drawerLeft: document.querySelector(".sidebar").getBoundingClientRect().left
+  }));
+  assert.ok(bounds.handleRight <= bounds.drawerLeft, "the open drawer keeps the icon clear of the controls");
   await screenshot(page, name);
 }
 
