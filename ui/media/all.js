@@ -2794,6 +2794,7 @@ if (window.getComputedStyle(document.body).transform) {
     }
 
     const creatorChain = "epix_1916-1";
+    const creatorTimeout = 110000;
     const creatorHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 
     class CreatorSigning {
@@ -2805,11 +2806,39 @@ if (window.getComputedStyle(document.body).transform) {
         this.origin = wrapper.expectedInnerOrigin();
         this.nonce = window.wrapper_nonce;
         this.socket = wrapper.ws.ws;
+        this.deadline = Date.now() + creatorTimeout;
+        this.stopped = new Promise(resolve => {
+          this.cancel = () => {
+            this.cancelled = true;
+            resolve();
+          };
+        });
+      }
+
+      // A provider may never settle, even after its UI disappears. Bound
+      // the entire request and invalidate its continuations before retrying.
+      async run() {
+        this.check();
+        const leave = () => {
+          this.left = true;
+          this.cancel();
+        };
+        const timer = window.setTimeout(this.cancel, creatorTimeout);
+        window.addEventListener("pagehide", leave);
+        this.socket.addEventListener("close", this.cancel);
+        try {
+          return await Promise.race([this.sign(), this.stopped]);
+        } finally {
+          window.clearTimeout(timer);
+          window.removeEventListener("pagehide", leave);
+          this.socket.removeEventListener("close", this.cancel);
+          this.prompt?.remove();
+        }
       }
 
       sameDocument() {
         const frame = document.getElementById("inner-iframe");
-        return frame && frame.contentWindow === this.wrapper.inner &&
+        return !this.left && frame && frame.contentWindow === this.wrapper.inner &&
           this.generation === this.wrapper.inner_generation && this.nonce === window.wrapper_nonce &&
           this.origin === this.wrapper.expectedInnerOrigin();
       }
@@ -2817,7 +2846,9 @@ if (window.getComputedStyle(document.body).transform) {
       check() {
         const {kind, xid, author} = this.request;
         const site = this.wrapper.xite_info;
-        if (!this.sameDocument() || window.top !== window || window.ui_restrict ||
+        // Timers may be throttled while the wallet has focus.
+        if (this.cancelled || this.wrapper.creatorSigning !== this || Date.now() >= this.deadline ||
+            !this.sameDocument() || window.top !== window || window.ui_restrict ||
             !this.origin || this.origin === "null" || this.origin === window.location.origin ||
             !this.wrapper.ws.connected || this.socket?.readyState !== 1 || this.socket !== this.wrapper.ws.ws ||
             !pickerAddress(this.caller) || (site?.content?.address || site?.address) !== this.caller ||
@@ -2832,22 +2863,26 @@ if (window.getComputedStyle(document.body).transform) {
         const id = ws.next_message_id;
         let done;
         try {
-          return await new Promise(resolve => {
+          const response = new Promise(resolve => {
             done = resolve;
-            this.socket.addEventListener("close", done, {once: true});
             ws.cmd(cmd, params, done);
           });
+          return await Promise.race([response, this.stopped]);
         } finally {
-          this.socket.removeEventListener("close", done);
           if (ws.waiting_cb?.[id] === done) delete ws.waiting_cb[id];
         }
       }
 
       choice(title, options) {
         this.check();
-        return new Promise(resolve => this.wrapper.displayChoice("creator-sign", title, [
-          {caption: "Cancel", value: "cancel", safe: true}, ...options
-        ], resolve));
+        return new Promise(resolve => {
+          this.prompt = this.wrapper.displayChoice("creator-sign", title, [
+            {caption: "Cancel", value: "cancel", safe: true}, ...options
+          ], answer => {
+            this.prompt = null;
+            resolve(answer);
+          });
+        });
       }
 
       async sign() {
@@ -2871,12 +2906,21 @@ if (window.getComputedStyle(document.body).transform) {
 
       async selectWallet() {
         const native = window.keplr;
+        const wallets = [];
         if (native && ["enable", "getKey", "signEthereum"].every(key => typeof native[key] === "function")) {
-          return {native: true, provider: native};
+          wallets.push({name: "Epix Wallet / Keplr", native: true, provider: native});
         }
-        if (typeof sidebarEpixKit !== "function") return {provider: window.ethereum};
-        const wallets = (await sidebarEpixKit().getWallets()).filter(w => typeof w.provider?.request === "function");
-        if (wallets.length < 2) return wallets[0] || {provider: window.ethereum};
+        const kit = typeof sidebarEpixKit === "function" && sidebarEpixKit();
+        const fallback = [{provider: window.ethereum}];
+        // A failed extension discovery must not hide a directly injected wallet.
+        const discovered = kit ? await kit.getWallets().catch(() => fallback) : fallback;
+        for (const {provider, name, rdns} of discovered) {
+          if (typeof provider?.request !== "function" || wallets.some(w => w.provider === provider)) continue;
+          const isEpix = provider.isEpixWallet || (kit && rdns === kit.EPIX_WALLET_RDNS);
+          if (wallets[0]?.native && provider === native.ethereum) continue;
+          wallets.push({name: isEpix ? "Epix Wallet" : name, provider});
+        }
+        if (wallets.length < 2) return wallets[0] || {};
         const choices = wallets.map((w, i) => ({caption: w.name || "Web3 wallet", value: "wallet-" + i}));
         const selected = await this.choice("Choose a wallet", choices);
         return wallets[choices.findIndex(choice => choice.value === selected)];
@@ -2914,6 +2958,7 @@ if (window.getComputedStyle(document.body).transform) {
           if (active.account !== account || active.identity !== identity) throw new Error("Wallet account changed");
         };
         await confirmAccount();
+        this.check();
         const message = new TextEncoder().encode(payload);
         const signature = wallet.native
           ? creatorHex(await wallet.provider.signEthereum(creatorChain, identity, message, "message"))
@@ -2934,11 +2979,13 @@ if (window.getComputedStyle(document.body).transform) {
       const signing = this.creatorSigning = new CreatorSigning(this, request);
       let result;
       try {
-        result = await signing.sign();
+        result = await signing.run();
         signing.check();
       } catch (error) {
         // Provider errors may carry private account details.
-        result = {error: error?.code === 4001 ? "cancelled" : "Could not sign this revision. Check your selected identity or wallet."};
+        if (Date.now() >= signing.deadline) result = {error: "Signing timed out. Start again."};
+        else if (signing.cancelled || error?.code === 4001) result = {error: "cancelled"};
+        else result = {error: "Could not sign this revision. Check your selected identity or wallet."};
       } finally {
         this.creatorSigning = null;
       }
@@ -4377,7 +4424,8 @@ if (window.getComputedStyle(document.body).transform) {
           safe.focus();
         }
       }
-      return $(".notification").scrollLeft(0);
+      $(".notification").scrollLeft(0);
+      return elem;
     };
 
     // A page's confirm and prompt each get their own toast, keyed by the
@@ -5000,6 +5048,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      this.creatorSigning?.cancel();
       var pending = this.pending_socket_close = {};
       this.modified_scan = null;
       this.modified_scan_due = 0;
@@ -5286,6 +5335,7 @@ if (window.getComputedStyle(document.body).transform) {
     // recovery was the old document's: released, so its late reply cannot
     // navigate the new one.
     Wrapper.prototype.newInnerDocument = function () {
+      this.creatorSigning?.cancel();
       if (this.releasePicker) this.releasePicker();
       this.pickerReady = null;
       this.inner_generation = (this.inner_generation || 0) + 1;

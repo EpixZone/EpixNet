@@ -49,7 +49,7 @@ function fixture({ opaque = false, nonceSecurity = true, src = `${A}/index.html?
     wrapper.onMessageInner(Object.assign({ source: inner, origin, data: message }, overrides));
     return message;
   }
-  return { wrapper, window, document, frame, inner, accepted, directCommands, outgoing, send };
+  return { wrapper, window, document, frame, inner, accepted, directCommands, outgoing, send, context };
 }
 
 test("another xite in the same WindowProxy cannot reuse the wrapper nonce", () => {
@@ -482,7 +482,23 @@ function creatorFixture(options) {
   f.window.top = f.window;
   f.wrapper.xite_info = {address: caller};
   f.prompts = [];
-  f.wrapper.displayChoice = (id, body, choices, answer) => f.prompts.push({body, choices, answer});
+  f.wrapper.displayChoice = (id, body, choices, answer) => {
+    const prompt = {body, choices, answer, remove() { this.removed = true; }};
+    f.prompts.push(prompt);
+    return prompt;
+  };
+  f.now = 1000;
+  f.context.Date = {now: () => f.now};
+  f.listeners = new Map();
+  f.window.addEventListener = (name, fn) => f.listeners.set(name, fn);
+  f.window.removeEventListener = (name, fn) => {
+    if (f.listeners.get(name) === fn) f.listeners.delete(name);
+  };
+  f.window.setTimeout = (fn, ms) => {
+    f.expire = () => { f.now += ms; fn(); };
+    return fn;
+  };
+  f.window.clearTimeout = () => { f.expire = null; };
   f.walletCalls = [];
   f.window.ethereum = {request: async call => {
     f.walletCalls.push(call);
@@ -580,6 +596,7 @@ test("without an xID, personal_sign signs only the exact prepared revision and r
 
 test("Epix Wallet signs the same bytes with its matching account", async () => {
   const f = creatorFixture();
+  delete f.window.ethereum;
   f.window.keplr = {
     enable(chain) { assert.equal(chain, "epix_1916-1"); },
     getKey() { return {address: Buffer.from(account.slice(2), "hex"), bech32Address: caller}; },
@@ -632,4 +649,136 @@ test("navigation or reconnect during approval invalidates a pending signature", 
     assert.equal(f.result()?.signature, undefined);
     assert.equal(f.walletCalls.length, 0);
   }
+});
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+test("multiple wallets require a choice before access and rejection never tries the other wallet", async () => {
+  for (const selection of ["cancel", "wallet-0", "wallet-1"]) {
+    const f = creatorFixture();
+    let nativeAccess = 0, discovery = 0;
+    f.window.keplr = {
+      isEpixWallet: true,
+      enable() { nativeAccess++; throw {code: 4001}; },
+      getKey() {}, signEthereum() {}
+    };
+    f.context.sidebarEpixKit = () => ({
+      EPIX_WALLET_RDNS: "zone.epix.wallet",
+      async getWallets() {
+        discovery++;
+        return [{provider: f.window.ethereum, rdns: "zone.epix.wallet"}, {provider: f.window.ethereum}];
+      }
+    });
+    const pending = f.start();
+    assert.equal(discovery, 0);
+    f.prompts[0].answer("sign");
+    await nextTurn();
+    assert.equal(discovery, 1);
+    assert.deepEqual(Array.from(f.prompts[1].choices, c => c.caption), ["Cancel", "Epix Wallet / Keplr", "Epix Wallet"]);
+    assert.equal(f.walletCalls.length + nativeAccess, 0);
+    f.prompts[1].answer(selection);
+    await pending;
+    assert.equal(nativeAccess, Number(selection === "wallet-0"));
+    if (selection === "wallet-1") assert.equal(f.result().signature, signature);
+    else {
+      assert.equal(f.result().error, "cancelled");
+      assert.equal(f.walletCalls.length, 0);
+    }
+  }
+});
+
+test("a native wallet exposed twice stays available when optional wallet discovery fails", async () => {
+  const f = creatorFixture();
+  f.window.keplr = {
+    ethereum: f.window.ethereum, enable() { throw {code: 4001}; }, getKey() {}, signEthereum() {}
+  };
+  f.context.sidebarEpixKit = () => ({async getWallets() { throw new Error("unavailable"); }});
+  const pending = f.start();
+  f.prompts[0].answer("sign");
+  await pending;
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.result().error, "cancelled");
+  assert.equal(f.walletCalls.length, 0);
+});
+
+test("a stale approval is dismissed without blocking a new request or signing after it expires", async () => {
+  for (const change of ["pagehide", "document", "disconnect", "timeout", "throttled"]) {
+    const f = creatorFixture();
+    Object.assign(f.wrapper.xite_info, {auth_address: caller, xid_directory: "alice.epix"});
+    const pending = f.start(xidRequest);
+    if (change === "pagehide") f.listeners.get("pagehide")();
+    if (change === "document") f.wrapper.newInnerDocument();
+    if (change === "disconnect") f.wrapper.ws.ws.dispatchEvent(new Event("close"));
+    if (change === "timeout") f.expire();
+    if (change === "throttled") {
+      f.now += 119000; // Background tab. The timer has not fired yet.
+      f.prompts[0].answer("sign");
+    }
+    await pending;
+    if (["pagehide", "document"].includes(change)) assert.equal(f.outgoing.length, 0);
+    else assert.ok(f.result().error);
+    if (change !== "throttled") assert.equal(f.prompts[0].removed, true);
+    assert.equal(f.wrapper.creatorSigning, null);
+    assert.equal(f.expire, null);
+    assert.equal(f.listeners.size, 0);
+    const retry = f.start();
+    f.prompts[0].answer("sign");
+    await nextTurn();
+    assert.equal(f.directCommands.length, 0);
+    f.prompts[1].answer("cancel");
+    await retry;
+  }
+});
+
+test("a single deadline covers wallet selection, connection, account checks and signing", async () => {
+  for (const step of ["choice", "eth_requestAccounts", "eth_accounts", "personal_sign"]) {
+    const f = creatorFixture();
+    const request = f.window.ethereum.request;
+    let resume;
+    if (step === "choice") f.window.keplr = {enable() {}, getKey() {}, signEthereum() {}};
+    f.window.ethereum.request = call => {
+      const answer = request(call);
+      if (call.method !== step) return answer;
+      return new Promise(resolve => { resume = () => resolve(answer); });
+    };
+    const pending = f.start();
+    f.now += 60000;
+    f.prompts[0].answer("sign");
+    await nextTurn();
+    f.expire();
+    await pending;
+    assert.match(f.result().error, /timed out/);
+    assert.equal(f.wrapper.creatorSigning, null);
+    assert.equal(f.listeners.size, 0);
+    const calls = f.walletCalls.length;
+    const commands = f.directCommands.length;
+    if (step === "choice") {
+      assert.equal(f.prompts[1].removed, true);
+      f.prompts[1].answer("wallet-1");
+    } else resume();
+    await nextTurn();
+    assert.equal(f.walletCalls.length, calls);
+    assert.equal(f.directCommands.length, commands);
+    assert.equal(f.outgoing.length, 1);
+  }
+});
+
+test("timeout releases the trusted callback and ignores a late creator proof", async () => {
+  const f = creatorFixture();
+  Object.assign(f.wrapper.xite_info, {auth_address: caller, xid_directory: "alice.epix"});
+  const ws = f.wrapper.ws;
+  ws.waiting_cb = {};
+  ws.next_message_id = 1000000;
+  ws.cmd = (command, params, done) => { ws.waiting_cb[ws.next_message_id++] = done; };
+  const pending = f.start(xidRequest);
+  f.prompts[0].answer("sign");
+  await nextTurn();
+  const late = ws.waiting_cb[1000000];
+  f.expire();
+  await pending;
+  assert.deepEqual(ws.waiting_cb, {});
+  late(f.xidProof);
+  await nextTurn();
+  assert.equal(f.outgoing.length, 1);
+  assert.match(f.result().error, /timed out/);
 });
