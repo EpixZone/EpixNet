@@ -2033,10 +2033,8 @@ async fn render_wrapper(
         .and_then(|c| c.get("postmessage_nonce_security"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // A one-time wrapper nonce (released on the inner file request) and a random
-    // CSP script nonce for the wrapper's own inline scripts.
+    // One-time nonce released on the inner file request.
     let nonce = ctx.state.issue_wrapper_nonce();
-    let script_nonce = ctx.state.issue_wrapper_nonce();
     // Forward the request's query string into the iframe src so client-routed
     // xites keep working: EpixTalk links use `<base target="_top">`, the top
     // window lands on `/{address}/?Topic:...`, and the inner page reads the
@@ -2112,7 +2110,6 @@ async fn render_wrapper(
     // every visitor); the wrapper skips the dead-end prompt when it knows.
     let ui_restrict = ctx.state.ui_restrict().await;
     let themeclass = ctx.state.theme_class().await;
-    let lang = ctx.state.ui_language().await;
     // The wrapper also needs this root when content.json arrives over the
     // WebSocket. The iframe may be served from a separate content host.
     let xite_root = if proxy_mode { "/".to_string() } else { format!("/{requested}/") };
@@ -2151,12 +2148,10 @@ async fn render_wrapper(
     };
     let vars: Vec<(&str, String)> = vec![
         ("title", html_escape(&title)),
-        ("rev", WRAPPER_MEDIA_REV.clone()),
+        ("file_manager_view", String::new()),
         ("meta_tags", meta_tags),
         ("body_style", body_style),
         ("themeclass", html_escape(&themeclass)),
-        ("script_nonce", script_nonce.clone()),
-        ("evx_compiler", evx_compiler_hash().into()),
         ("homepage", html_escape(&homepage)),
         ("xite_root", script_string(&xite_root)),
         ("site_file_server", script_string(&site_file_server)),
@@ -2164,7 +2159,6 @@ async fn render_wrapper(
         ("file_inner_path", script_string(&inner_path)),
         ("query_string", script_string(&query_string)),
         ("address", script_string(&wrapper_identity)),
-        ("xid_xite_address", crate::state::XID_XITE_ADDRESS.into()),
         ("wrapper_nonce", nonce),
         ("wrapper_key", wrapper_key),
         ("ajax_key", ajax_key),
@@ -2176,9 +2170,20 @@ async fn render_wrapper(
         ("sandbox_permissions", sandbox_permissions.into()),
         ("wake_lock_allowlist", wake_lock_allowlist.into()),
         ("ui_restrict", if ui_restrict { "true" } else { "false" }.into()),
-        ("server_url", String::new()),
-        ("lang", html_escape(&lang)),
     ];
+    wrapper_response(&ctx, vars).await
+}
+
+async fn wrapper_response(ctx: &Ctx, mut vars: Vec<(&str, String)>) -> Response {
+    let script_nonce = ctx.state.issue_wrapper_nonce();
+    vars.extend([
+        ("script_nonce", script_nonce.clone()),
+        ("rev", WRAPPER_MEDIA_REV.clone()),
+        ("evx_compiler", evx_compiler_hash().into()),
+        ("xid_xite_address", crate::state::XID_XITE_ADDRESS.into()),
+        ("server_url", String::new()),
+        ("lang", html_escape(&ctx.state.ui_language().await)),
+    ]);
     let mut html = render(WRAPPER_HTML, &vars);
     // NoNewSites gateway: every page carries the read-only banner.
     if ctx.state.no_new_xites().await {
@@ -2811,7 +2816,8 @@ async fn serve_file_manager(
     let Some(mut entries) = ctx.state.list_dir(&address, &inner).await else {
         return (StatusCode::NOT_FOUND, "unknown xite or path").into_response();
     };
-    if !ctx.state.ui_restrict().await && ctx.state.xite_owned(&address).await {
+    let restricted = ctx.state.ui_restrict().await;
+    if !restricted && ctx.state.xite_owned(&address).await {
         for entry in &mut entries {
             if entry["is_dir"].as_bool() == Some(false) {
                 let name = entry["name"].as_str().unwrap_or("");
@@ -2831,7 +2837,6 @@ async fn serve_file_manager(
     // gateway) node, like the revert links above.
     let content = ctx.state.content(&address).await;
     let evx = if query.evx.as_deref() == Some("1") {
-        let restricted = ctx.state.ui_restrict().await;
         let grant = if restricted { None } else { ctx.state.evx_grant_summary(&address) };
         // The root is bounded by the xite's own size limit, the guard it was
         // stored under; a read failure (no root on disk) is no declaration.
@@ -2866,11 +2871,74 @@ async fn serve_file_manager(
     } else {
         EvxBlock::None
     };
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_file_manager(&address, &inner, &entries, &theme, evx),
-    )
-        .into_response()
+    // /list is also a public metadata endpoint. A fetch, embedded page or
+    // restricted gateway must never get a chrome socket key from this route.
+    let interactive = loopback_content::top_navigation(&headers)
+        && !headers.contains_key(CONTENT_HOST_MARKER)
+        && !headers.contains_key(header::ORIGIN)
+        && ctx.media.plugins.iter().any(|plugin| plugin.name == "Sidebar")
+        && !restricted
+        && ctx.state.plugin_enabled("Sidebar").await;
+    let listing = render_file_manager(&address, &inner, &entries, &theme, evx, interactive);
+    let mut response = if interactive {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        file_manager_wrapper(&ctx, host, &address, &theme, &listing).await
+    } else {
+        ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], listing).into_response()
+    };
+    response.headers_mut().append(
+        header::VARY, header::HeaderValue::from_static("Sec-Fetch-Mode, Sec-Fetch-Dest, Origin"),
+    );
+    response
+}
+
+/// Reuse the real sidebar and its address-bound WebSocket. Entering the
+/// file manager never visits the Xite, resolves a new name or starts a clone.
+async fn file_manager_wrapper(
+    ctx: &Ctx,
+    host: &str,
+    address: &str,
+    theme: &str,
+    listing: &str,
+) -> Response {
+    ctx.state.allow_ws_origin(host);
+    let (wrapper_key, _) = ctx.state.wrapper_keys(address).await;
+    let proxy = is_proxy_host(strip_port(host));
+    let url = |target: &str| {
+        if proxy {
+            if let Some(origin) = cross_xite_origin(target) {
+                return format!("//{origin}");
+            }
+        }
+        format!("/{}", url_encode(target))
+    };
+    let dashboard = ctx.state.homepage().await
+        .map(|home| format!("{}/", url(&home))).unwrap_or_else(|| "/".into());
+    let view = format!(
+        "data-file-manager data-dashboard='{}' data-listing='{}'",
+        attr_escape(&dashboard), attr_escape(listing),
+    );
+    let mut vars = vec![
+        ("title", format!("Files: {}", html_escape(address))),
+        ("file_manager_view", view),
+        ("homepage", html_escape(&url(address))),
+        ("themeclass", html_escape(theme)),
+        ("address", script_string(address)),
+        ("wrapper_key", wrapper_key),
+        ("file_url", "about:blank".into()),
+        ("permissions", "[]".into()),
+        ("postmessage_nonce_security", "true".into()),
+        ("show_loadingscreen", "false".into()),
+        ("is_homepage", "false".into()),
+        ("ui_restrict", "false".into()),
+    ];
+    // No Xite frame, AJAX credentials, custom page hints or loading screen.
+    for key in ["meta_tags", "body_style", "xite_root", "site_file_server",
+        "file_inner_path", "query_string", "wrapper_nonce", "ajax_key",
+        "resolving_host", "sandbox_permissions", "wake_lock_allowlist"] {
+        vars.push((key, String::new()));
+    }
+    wrapper_response(ctx, vars).await
 }
 
 /// What the file manager shows about EVX above the listing.
@@ -2885,7 +2953,9 @@ enum EvxBlock {
 }
 
 /// Render the file browser for a xite directory.
-fn render_file_manager(address: &str, inner: &str, entries: &[Value], theme: &str, evx: EvxBlock) -> String {
+fn render_file_manager(
+    address: &str, inner: &str, entries: &[Value], theme: &str, evx: EvxBlock, framed: bool,
+) -> String {
     let esc = attr_escape;
     // Escape URL segments independently so literal '#', '%', quotes and
     // non-ASCII filenames survive navigation without becoming markup.
@@ -2978,8 +3048,17 @@ fn render_file_manager(address: &str, inner: &str, entries: &[Value], theme: &st
           .evx-link{{margin:0 0 12px;font-size:13px}}</style>\
          {evx}<div class='files'>{rows}</div>"
     );
-    // From the file browser, the fixbutton returns to the xite being browsed.
-    page_shell("Files", &heading, "", &body, PageHome::plain(address), theme)
+    if framed {
+        // Keep folder, revert and file links in the main tab. Only the
+        // surrounding wrapper owns a fixbutton.
+        format!(
+            "<!doctype html><html><head><meta charset='utf-8'><base target='_top'>\
+             <style>{PAGE_CSS}</style></head><body class='{theme}'>\
+             <h1>{heading}</h1><div class='content'>{body}</div></body></html>"
+        )
+    } else {
+        page_shell("Files", &heading, "", &body, PageHome::plain(address), theme)
+    }
 }
 
 /// Design tokens + shared styles for the server-rendered admin pages, adapted

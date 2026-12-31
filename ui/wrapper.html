@@ -133,7 +133,7 @@ else if (window.opener && window.opener.location.toString()) {
 <!-- A real xite origin is granted only on its separate content host. Shared
      path origins stay opaque unless the user explicitly grants NOSANDBOX.
      The content frame cannot reach this window, its WebSocket, or its keys. -->
-<iframe src='about:blank' id='inner-iframe' sandbox="allow-forms allow-scripts allow-downloads allow-top-navigation allow-popups allow-modals allow-presentation allow-pointer-lock allow-popups-to-escape-sandbox {sandbox_permissions}" allow="screen-wake-lock {wake_lock_allowlist}" allowfullscreen="true"></iframe>
+<iframe src='about:blank' id='inner-iframe' sandbox="allow-forms allow-scripts allow-downloads allow-top-navigation allow-popups allow-modals allow-presentation allow-pointer-lock allow-popups-to-escape-sandbox {sandbox_permissions}" allow="screen-wake-lock {wake_lock_allowlist}" allowfullscreen="true" {file_manager_view}></iframe>
 
 <!-- Xite info -->
 <script id="script_init" nonce="{script_nonce}">
@@ -143,6 +143,14 @@ ui_restrict = {ui_restrict}
 iframe_src = "{site_file_server}{file_url}{query_string}"
 function startInnerFrame() {
 	var frame = document.getElementById("inner-iframe")
+	if (frame.hasAttribute("data-file-manager")) {
+		// Set the tighter sandbox before parsing even the first filename.
+		frame.setAttribute("sandbox", "allow-top-navigation-by-user-activation allow-downloads")
+		frame.title = "Xite files"
+		frame.srcdoc = frame.getAttribute("data-listing")
+		frame.removeAttribute("data-listing")
+		return
+	}
 	frame.src = frame.src  // Workaround for Firefox back button bug
 	frame.src = iframe_src
 }

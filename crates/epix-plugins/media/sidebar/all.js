@@ -1421,6 +1421,7 @@ window.initScrollable = function (chrome) {
       this.page_width = this.wrapper.chrome.width;
       this.page_height = this.wrapper.chrome.height;
       this.frame = $("#inner-iframe");
+      this.fileManager = this.frame[0]?.hasAttribute("data-file-manager");
       this.initFixbutton();
       this.dragStarted = 0;
       this.globe = null;
@@ -1438,21 +1439,36 @@ window.initScrollable = function (chrome) {
       this.translations = {};
       this.update_requested = false;
       this.original_set_xite_info = this.wrapper.setXiteInfo;
-      if (window.top.location.hash === "#EpixNet:OpenSidebar") {
-        this.startDrag();
-        this.moved("x");
-        this.fixbutton_targetx = this.fixbutton_initx - this.width;
-        this.stopDrag();
-      }
+      if (window.top.location.hash === "#EpixNet:OpenSidebar") this.openProperties();
     }
 
+    Sidebar.prototype.openProperties = function() {
+      if (this.opened) return;
+      this.startDrag();
+      this.moved("x");
+      this.fixbutton_targetx = this.fixbutton_initx - this.width;
+      this.stopDrag();
+    };
+
     Sidebar.prototype.initFixbutton = function() {
-      this.fixbutton.find(".fixbutton-bg").attr("aria-keyshortcuts", "ArrowDown").on("keydown", event => {
-        if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const link = this.fixbutton.find(".fixbutton-bg");
+      if (this.fileManager) {
+        link.attr("aria-label", "Open Xite").attr("title", "Open Xite or drag sideways for properties");
+      }
+      const keys = this.fileManager ? "ArrowLeft ArrowRight ArrowDown" : "ArrowDown";
+      link.attr("aria-keyshortcuts", keys).on("keydown", event => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "ArrowDown") {
           event.preventDefault();
           this.console.open();
+        } else if (this.fileManager && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+          event.preventDefault();
+          this.openProperties();
         }
       });
+      this.resized();
+      $(window).on("epixchromechange.sidebar", this.resized);
+      if (this.fileManager) return this.bindFileManagerDrag(link[0]);
       this.fixbutton.on("mousedown touchstart", (function(_this) {
         return function(e) {
           if (e.button > 0) {
@@ -1479,8 +1495,61 @@ window.initScrollable = function (chrome) {
           return _this.stopDrag();
         };
       })(this));
-      this.resized();
-      return $(window).on("epixchromechange.sidebar", this.resized);
+    };
+
+    // The file list links to a page that may immediately redirect. Capture
+    // the pointer across the frame and suppress only the click after a drag.
+    Sidebar.prototype.bindFileManagerDrag = function(link) {
+      let press = null, dragged = false;
+      link.draggable = false;
+      link.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        if (event.pointerType === "touch" && window.Fixbutton.outsideCircle(link, event)) return;
+        dragged = false;
+        press = {id: event.pointerId, ...this.pointer(event)};
+        link.setPointerCapture(event.pointerId);
+      });
+      const move = event => {
+        if (press?.id !== event.pointerId) return;
+        const point = this.pointer(event);
+        const dx = point.left - press.left, dy = point.top - press.top;
+        if (!dragged) {
+          if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+          dragged = true;
+          const origin = this.wrapper.chrome.position(this.fixbutton[0]);
+          this.fixbutton_addx = origin.left - press.left;
+          this.fixbutton_addy = origin.top - press.top;
+          this.startDrag();
+          this.moved(Math.abs(dx) > Math.abs(dy) ? "x" : "y");
+        }
+        if (!this.move_lock) return;
+        this.animDrag(event);
+        // There are only a few pixels between this handle and the right
+        // edge. A short outward pull should open the same drawer.
+        if (this.move_lock === "x" && !this.opened && dx >= 14) {
+          this.fixbutton_targetx = this.fixbutton_initx - this.width;
+        }
+      };
+      link.addEventListener("pointermove", move);
+      link.addEventListener("pointerup", event => {
+        if (press?.id !== event.pointerId) return;
+        move(event);
+        press = null;
+        if (dragged) this.stopDrag();
+      });
+      const cancel = event => {
+        if (press?.id !== event.pointerId) return;
+        press = null;
+        if (!dragged) return;
+        this.fixbutton_targetx = this.opened ? this.fixbutton_initx - this.width : this.fixbutton_initx;
+        this.fixbutton_targety = this.console.opened ? this.page_height - this.fixbutton_inity - this.fixbutton_bottom : this.fixbutton_inity;
+        this.stopDrag();
+      };
+      link.addEventListener("pointercancel", cancel);
+      link.addEventListener("lostpointercapture", cancel);
+      link.addEventListener("click", event => {
+        if (dragged && event.detail) event.preventDefault();
+      });
     };
 
     Sidebar.prototype.pointer = function(e) {
@@ -1515,6 +1584,7 @@ window.initScrollable = function (chrome) {
       this.fixbutton_targetx = this.fixbutton_initx;
       this.fixbutton_targety = this.fixbutton_inity;
       this.fixbutton.addClass("dragging");
+      if (this.fileManager) return;
       if (navigator.userAgent.indexOf('MSIE') !== -1 || navigator.appVersion.indexOf('Trident/') > 0) {
         this.fixbutton.css("pointer-events", "none");
       }
@@ -1895,15 +1965,17 @@ window.initScrollable = function (chrome) {
       var left, top;
       // A programmatic open ends the drag without a touchend. Leaving its
       // one-shot handler armed would swallow the first tap on a control.
-      this.fixbutton.parents().off("mousemove touchmove .sidebarDrag");
-      this.fixbutton.off("mousemove touchmove");
-      this.fixbutton.css("pointer-events", "");
-      $(".drag-bg").remove();
+      if (!this.fileManager) {
+        this.fixbutton.parents().off("mousemove touchmove .sidebarDrag");
+        this.fixbutton.off("mousemove touchmove");
+        this.fixbutton.css("pointer-events", "");
+        $(".drag-bg").remove();
+      }
       if (!this.fixbutton.hasClass("dragging")) {
         return;
       }
       this.fixbutton.removeClass("dragging");
-      if (this.fixbutton_targetx !== this.wrapper.chrome.position(this.fixbutton[0]).left || this.fixbutton_targety !== this.wrapper.chrome.position(this.fixbutton[0]).top) {
+      if (this.fileManager || this.fixbutton_targetx !== this.wrapper.chrome.position(this.fixbutton[0]).left || this.fixbutton_targety !== this.wrapper.chrome.position(this.fixbutton[0]).top) {
         if (this.move_lock === "y") {
           top = this.fixbutton_targety;
           left = this.fixbutton_initx;
@@ -2148,7 +2220,7 @@ window.initScrollable = function (chrome) {
       if (hasKey) question += "<br>" + this.escapeText(this.t("This xite has a saved private key"));
       var options = hasKey ? [this.t("Forget private key and delete xite")] : [this.t("Delete this xite"), this.t("Blacklist")];
       function leaveXite() {
-        document.location = $(".fixbutton-bg").attr("href");
+        document.location = sidebar.fileManager ? sidebar.frame[0].dataset.dashboard || "/" : $(".fixbutton-bg").attr("href");
       }
       function remove() {
         sidebar.runAction("#button-delete", "siteDelete", sidebar.wrapper.xite_info.address, {
