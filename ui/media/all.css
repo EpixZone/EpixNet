@@ -558,12 +558,24 @@ a {
     .notifications:has(.evx-session-consent, .evx-console-source-prompt) .notification { margin-left: auto; }
     .notification:has(.evx-session-consent, .evx-console-source-prompt) { width: 580px !important; }
 }
-.notification .message:has(.evx-session-consent, .evx-console-source-prompt) {
+.notification .message:has(.evx-session-consent, .evx-console-source-prompt, .creator-review) {
     max-height: max(140px, calc(100dvh - 152px));
     overflow-y: auto;
     overscroll-behavior: contain;
     padding-right: 4px;
 }
+
+.creator-review { overflow-wrap: anywhere; }
+.creator-review > b { font-size: 16px; }
+.creator-review p { margin: 6px 0 10px; }
+.creator-review div { margin-top: 6px; color: var(--epix-text-mid); font-size: 13px; }
+.creator-review bdi {
+	display: block;
+	color: var(--epix-text);
+	font: 12px/1.5 var(--epix-font-mono);
+	user-select: text;
+}
+.creator-review details { margin-top: 10px; border-top: 1px solid var(--epix-border); }
 
 /* Interactive terminal approval lives in the wrapper, above the Xite. */
 .evx-approval {
@@ -631,12 +643,14 @@ a {
 .evx-advanced > span:nth-child(5) { grid-column: span 2; }
 .evx-advanced:has(span:nth-child(4):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .evx-review p { margin: 4px 0 8px; }
+.creator-review summary,
 .evx-review summary {
 	padding: 10px 0;
 	color: var(--epix-link);
 	font-weight: 600;
 	cursor: pointer;
 }
+.creator-review summary:focus-visible,
 .evx-review summary:focus-visible { outline: 2px solid var(--epix-focus); outline-offset: -2px; }
 .evx-permissions { border-block: 1px solid var(--epix-border); padding: 12px 0 5px; }
 .evx-permissions > b { display: block; font-size: 14px; }

@@ -558,8 +558,16 @@ test("a selected xID signs only after approval, bound to the source even across 
   const f = creatorFixture();
   Object.assign(f.wrapper.xite_info, {auth_address: caller, xid_directory: "alice.epix"});
   const pending = f.start(xidRequest);
-  for (const field of [caller, provider, subject.scope, subject.id, subject.revision, "alice.epix"]) {
-    assert.ok(f.prompts[0].body.includes(field));
+  const [summary, details] = f.prompts[0].body.split("<details>");
+  for (const field of [caller, provider, "alice.epix", "Signing sends no transaction."]) {
+    assert.ok(summary.includes(field));
+  }
+  assert.match(details, /^<summary>Details<\/summary>/);
+  assert.doesNotMatch(summary, /Scope: |Item: |Revision SHA-256: |Linked key: /);
+  const fields = details.replaceAll(/<[^>]+>/g, "");
+  for (const field of ["Scope: " + subject.scope, "Item: " + subject.id,
+    "Revision SHA-256: " + subject.revision, "Linked key: " + xidRequest.author]) {
+    assert.ok(fields.includes(field));
   }
   assert.equal(f.directCommands.length, 0);
   f.prompts[0].answer("sign");
@@ -577,7 +585,10 @@ test("a selected xID signs only after approval, bound to the source even across 
 
 test("without an xID, personal_sign signs only the exact prepared revision and returns a verified proof", async () => {
   const f = creatorFixture({nonceSecurity: false});
-  const pending = f.start({...walletRequest, account: "other", payload: "ignored"});
+  const pending = f.start({...walletRequest, account: "other", payload: "ignored", name: "private.jpg"});
+  const {body} = f.prompts[0];
+  assert.match(body.split("<details>")[0], /your wallet address/);
+  assert.doesNotMatch(body, /Linked key|private.jpg|ignored|other/);
   f.prompts[0].answer("sign");
   await pending;
   const proof = {v: 2, kind: "wallet", account, signature};

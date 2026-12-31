@@ -2885,16 +2885,25 @@ if (window.getComputedStyle(document.body).transform) {
         });
       }
 
-      async sign() {
+      review() {
         const {kind, subject, xid, author} = this.request;
-        const caller = this.caller === subject.source ? "" : "<br>Requested by: " + this.caller;
-        const signer = kind === "xid" ? xid + " (" + author + ")" : "your selected wallet";
-        // All fields above are restricted to ASCII address and identifier alphabets.
-        const review = "<b>Sign this revision as its creator?</b><br>Signer: " + signer + caller +
-          "<br>Source Xite: " + subject.source + "<br>Scope: " + subject.scope +
-          "<br>Item: " + subject.id + "<br>Revision SHA-256: " + subject.revision +
-          "<br>The Xite can publish this proof. Signing sends no transaction.";
-        const consent = await this.choice(review, [{caption: "Sign", value: "sign"}]);
+        // Only validated ASCII identifiers and addresses enter this prompt.
+        // File names and other page-supplied descriptions stay in the Xite.
+        const field = (label, value) => "<div>" + label + ": <bdi>" + value + "</bdi></div>\n";
+        const signer = kind === "xid" ? xid : "your wallet address";
+        return "<section class='creator-review'><b>Sign as creator?</b>" +
+          "<p>The Xite can show <strong>" + signer + "</strong> as the creator of this version. Signing sends no transaction.</p>" +
+          field("Source Xite", subject.source) +
+          (this.caller === subject.source ? "" : field("Requested by", this.caller)) +
+          "<details><summary>Details</summary>" +
+          field("Scope", subject.scope) + field("Item", subject.id) + field("Revision SHA-256", subject.revision) +
+          (kind === "xid" ? field("Linked key", author) : "") +
+          "</details></section>";
+      }
+
+      async sign() {
+        const {kind, xid, author} = this.request;
+        const consent = await this.choice(this.review(), [{caption: "Sign", value: "sign"}]);
         if (consent !== "sign") return {error: "cancelled"};
         this.check();
         if (kind === "wallet") return this.signWallet();
