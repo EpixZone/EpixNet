@@ -177,3 +177,26 @@ fn overlapping_manifests_in_opposite_order_share_one_pin_and_one_copy() {
         assert_eq!(store.read_bytes(id, 2).unwrap(), bytes);
     }
 }
+
+#[test]
+fn finishing_after_a_flush_error_does_not_retry_the_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let partial = ObjId::of(b"partial");
+    store.ensure_sparse(partial, Ns::Plain, 7, 1).unwrap();
+    let writer = SparseWriteGuard::register(&store, partial);
+    let mut batch = store.small_manifest_batch(2);
+    batch.add(partial, b"partial".to_vec()).unwrap();
+    for n in 1..MAX_FILES as u32 {
+        let bytes = n.to_le_bytes().to_vec();
+        batch.add(ObjId::of(&bytes), bytes).unwrap();
+    }
+    let next = ObjId::of(b"next");
+    let error = batch.add(next, b"next".to_vec()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    drop(writer);
+    batch.finish().unwrap();
+    assert!(!store.is_complete(partial).unwrap());
+    assert!(!store.manifest_claimed(partial).unwrap());
+    assert!(!store.contains(next).unwrap());
+}

@@ -59,23 +59,25 @@ impl SmallManifestBatch<'_> {
         if self.files.is_empty() {
             return Ok(());
         }
+        // Consume the group before any I/O. If a commit fails with an
+        // uncertain outcome, finishing other pending claims must never
+        // implicitly retry this group.
+        let files = std::mem::take(&mut self.files);
+        self.size = 0;
         // An eviction may start as soon as a row is visible. Keep each
         // object until its durable manifest claim has landed.
-        let _holds: Vec<_> = self
-            .files
+        let _holds: Vec<_> = files
             .keys()
             .map(|id| self.store.hold_eviction(*id))
             .collect();
-        let other = self.store.register_slab_files(&self.files, self.now)?;
+        let other = self.store.register_slab_files(&files, self.now)?;
         // Sparse and external records have their own writer barriers and
         // cleanup. Reuse the single-object path outside the group locks.
         for id in other {
             self.store
-                .insert_bytes(id, Ns::Plain, &self.files[&id], self.now)?;
+                .insert_bytes(id, Ns::Plain, &files[&id], self.now)?;
             self.store.claim_manifest(id)?;
         }
-        self.files.clear();
-        self.size = 0;
         Ok(())
     }
 }
