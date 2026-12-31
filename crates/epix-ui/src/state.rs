@@ -3,6 +3,7 @@
 
 mod child_promotion;
 mod live_updates;
+mod modified_files;
 mod update_sync;
 pub use update_sync::{SignedReply, VerifiedRoot};
 use update_sync::RootProbe;
@@ -1191,6 +1192,8 @@ struct VerifiedXiteIndex {
     /// answers.
     stale: bool,
 }
+
+type VerifiedStoreIndexes = Vec<(String, VerifiedXiteIndex)>;
 
 /// The outcome of resolving a verification pass's xID names: the map the
 /// verifier gets, plus the names whose absence is "could not ask" rather than
@@ -4966,10 +4969,7 @@ pub struct AppState {
     /// re-read, so repeat scans are one stat per file instead of a full
     /// read + sha512 of the whole xite. The declared hash is part of the key
     /// because a re-sign changes the judgement without touching the file.
-    modified_scan_cache: std::sync::Mutex<
-        std::collections::HashMap<String, std::collections::HashMap<String, ((u64, i64), String, bool)>,
-        >,
-    >,
+    modified_scan_cache: std::sync::Mutex<HashMap<String, modified_files::FileCache>>,
     /// Live UI connections bound to each xite address (`session.id`s). Pushed
     /// confirms/prompts route to a bound connection; when NONE is bound the
     /// broadcast reaches nobody and the dialog is lost - the "prompt only
@@ -12189,126 +12189,6 @@ impl AppState {
             }
         }
         rows
-    }
-
-    /// Files whose on-disk bytes differ from what the signed content.json
-    /// declares - possibly-unsigned local changes (`siteListModifiedFiles`).
-    /// Paths under an `includes` entry are separately-signed units and are
-    /// skipped, like EpixNet.
-    pub async fn list_modified_files(&self, address: &str) -> Vec<String> {
-        let (storage, content) = {
-            let xites = self.xites.read().await;
-            match self.resolve_xite(&xites, address) {
-                Some(x) => (x.storage.clone(), x.content.clone()),
-                None => return Vec::new(),
-            }
-        };
-        let Some(content) = content else { return Vec::new();
-        };
-        // The scan reads (worst case) every declared file. The wrapper asks on
-        // EVERY page open, and on a cold file cache those opens are real disk
-        // round-trips: a thousand-file xite is ~10s of blocking syscalls. Run
-        // it on the blocking pool - a runtime worker pinned that long stalls
-        // every session's commands, which shows up as the whole page (films,
-        // likes, comments) arriving in one late burst.
-        let cached = self.modified_scan_cache.lock().unwrap().get(address).cloned();
-        let addr = address.to_string();
-        let scanned = tokio::task::spawn_blocking(move || {
-            Self::scan_modified_files(&storage, &content, cached.unwrap_or_default())
-        })
-        .await
-        .unwrap_or_default();
-        let (out, cache) = scanned;
-        self.modified_scan_cache.lock().unwrap().insert(addr, cache);
-        out
-    }
-
-    /// The blocking half of [`Self::list_modified_files`]: compare every
-    /// declared file against its signed size + hash, reusing `cache` verdicts
-    /// for files whose (size, mtime) has not moved since they were last
-    /// hashed. First scan reads everything once; after that a scan is one
-    /// stat per file, so the wrapper's per-open call stays cheap even cold.
-    #[allow(clippy::type_complexity)]
-    fn scan_modified_files(
-        storage: &XiteStorage,
-        content: &Value,
-        cache: std::collections::HashMap<String, ((u64, i64), String, bool)>,
-    ) -> (Vec<String>, std::collections::HashMap<String, ((u64, i64), String, bool)>,
-    ) {
-        let include_dirs: Vec<String> = content
-            .get("includes")
-            .and_then(|v| v.as_object())
-            .map(|m| {
-                m.keys()
-                    .filter_map(|k| k.rsplit_once('/').map(|(d, _)| format!("{d}/")))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        let mut fresh = std::collections::HashMap::new();
-        let files = content.get("files").and_then(|v| v.as_object());
-        for (rel, info) in files.into_iter().flatten() {
-            if include_dirs.iter().any(|d| rel.starts_with(d.as_str())) {
-                continue;
-            }
-            match Self::judge_file(storage, rel, info, &cache) {
-                // Missing on disk = modified, and nothing worth caching.
-                None => out.push(rel.clone()),
-                Some(entry) => {
-                    if entry.2 {
-                        out.push(rel.clone());
-                    }
-                    fresh.insert(rel.clone(), entry);
-                }
-            }
-        }
-        (out, fresh)
-    }
-
-    /// One file's modified verdict for [`Self::scan_modified_files`], plus
-    /// the (size, mtime, declared hash) it was judged against so the next
-    /// scan can reuse it. `None` when the file is missing on disk. A size
-    /// that disagrees with the manifest is modified with no read; a cached
-    /// verdict for the same metadata and declared hash is reused; only
-    /// genuinely new or touched files get read and hashed.
-    fn judge_file(
-        storage: &XiteStorage,
-        rel: &str,
-        info: &Value,
-        cache: &std::collections::HashMap<String, ((u64, i64), String, bool)>,
-    ) -> Option<((u64, i64), String, bool)> {
-        let declared_size = info
-            .get("size")
-            .and_then(epix_content::verify::exact_nonnegative_size);
-        let declared_hash = info.get("sha512").and_then(|v| v.as_str()).unwrap_or("");
-        let meta = Self::file_size_mtime(storage, rel)?;
-        let cached = cache
-            .get(rel)
-            .filter(|(m, h, _)| *m == meta && h == declared_hash)
-            .map(|(_, _, v)| *v);
-        let modified = if declared_size.is_none_or(|size| meta.0 != size as u64) {
-            true
-        } else if let Some(verdict) = cached {
-            verdict
-        } else {
-            storage
-                .read(rel)
-                .map(|bytes| XiteStorage::hash_bytes(&bytes) != declared_hash)
-                .unwrap_or(true)
-        };
-        Some((meta, declared_hash.to_string(), modified))
-    }
-
-    /// A stored file's (size, mtime-in-nanos), or `None` if it is absent.
-    fn file_size_mtime(storage: &XiteStorage, rel: &str) -> Option<(u64, i64)> {
-        let meta = storage.complete_metadata(rel)?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        Some((meta.len(), mtime))
     }
 
     /// Set the one per-xite settings key EpixNet lets a page change
@@ -21655,6 +21535,7 @@ impl AppState {
             "language": language,
         });
         info["file_upload"] = json!(self.data_root.is_some() && !ui_restrict);
+        info["file_import"] = json!(cfg!(any(unix, windows)) && self.data_root.is_some() && !ui_restrict);
         info["xid_record_edits"] = Value::Bool(true);
         info["connected_peers"] = json!(self.live_peer_counts().await.total);
         info
@@ -22901,7 +22782,6 @@ impl AppState {
         // The activation write guard waits for every in-flight manifest/tree
         // mutation and prevents new membership or filesystem changes until
         // the verified indexes and Store are exposed together.
-        let mut verified = Vec::with_capacity(active.len());
         let mut registrations = Vec::with_capacity(active.len());
         let mut authorized = std::collections::HashSet::new();
         let mut desired_manifest_ids = std::collections::HashSet::new();
@@ -22961,10 +22841,9 @@ impl AppState {
                 Address::parse(candidate.canonical.clone())
                     .map_err(|error| error.to_string())?,
                 candidate.storage.clone(),
-                index.manifests.clone(),
+                index,
             ));
             tally.xites = tally.xites.saturating_add(1);
-            verified.push((candidate.canonical.clone(), index));
         }
         // Retained removal roots are deliberately absent from the serving
         // registry. Their authenticated Extern rows may still be the only
@@ -22984,7 +22863,7 @@ impl AppState {
             }
             removal_roots.extend(roots);
         }
-        let (registered, skipped) = Self::reconcile_and_register_verified_store(
+        let (registered, skipped, verified) = Self::reconcile_and_register_verified_store(
             store.clone(),
             authorized,
             registrations,
@@ -23833,10 +23712,10 @@ impl AppState {
     async fn reconcile_and_register_verified_store(
         store: Arc<epix_blob::store::Store>,
         authorized: std::collections::HashSet<(epix_blob::ObjId, PathBuf)>,
-        registrations: Vec<(Address, XiteStorage, Vec<VerifiedManifestUnit>)>,
+        registrations: Vec<(Address, XiteStorage, VerifiedXiteIndex)>,
         removal_roots: Vec<PathBuf>,
-    ) -> Result<(usize, usize), String> {
-        tokio::task::spawn_blocking(move || -> Result<(usize, usize), String> {
+    ) -> Result<(usize, usize, VerifiedStoreIndexes), String> {
+        tokio::task::spawn_blocking(move || {
             let entries = store.extern_entries().map_err(|error| error.to_string())?;
             for entry in entries {
                 store
@@ -23861,9 +23740,14 @@ impl AppState {
             let now = now_secs().max(0) as u64;
             let mut registered = 0usize;
             let mut skipped = 0usize;
-            for (address, storage, manifests) in registrations {
+            // Pass ownership of the verified indexes through this worker.
+            // Avoid a second deep copy of every signed declaration
+            // while the activation gate is held.
+            let mut verified = Vec::with_capacity(registrations.len());
+            for (address, storage, index) in registrations {
+                let canonical = address.to_string();
                 let xite = Xite::new(address, storage);
-                for manifest in manifests {
+                for manifest in &index.manifests {
                     // A single manifest that cannot register (a malformed
                     // declared path, an unregisterable entry) skips with a
                     // warning: its files stay on the xite tree and simply
@@ -23890,8 +23774,9 @@ impl AppState {
                         }
                     }
                 }
+                verified.push((canonical, index));
             }
-            Ok((registered, skipped))
+            Ok((registered, skipped, verified))
         })
         .await
         .map_err(|error| format!("Store reconciliation task failed: {error}"))?
@@ -24039,7 +23924,7 @@ impl AppState {
 
     fn install_verified_store_indexes(
         &self,
-        indexes: Vec<(String, VerifiedXiteIndex)>,
+        indexes: VerifiedStoreIndexes,
     ) {
         let mut paths: HashMap<epix_blob::ObjId, Vec<ObjectDeclarationCandidate>> =
             HashMap::new();
@@ -24060,8 +23945,8 @@ impl AppState {
                 canonical.clone(),
                 index
                     .manifests
-                    .iter()
-                    .map(|manifest| (manifest.inner_path.clone(), manifest.content.clone()))
+                    .into_iter()
+                    .map(|manifest| (manifest.inner_path, manifest.content))
                     .collect(),
             );
             chains.insert(canonical, index.manifest_chains.into_iter().collect());
@@ -28593,6 +28478,19 @@ impl AppState {
         origin: Option<u64>,
         identity_xite: &str,
     ) -> Result<(), String> {
+        self.delete_optional_or_file(address, inner_path, origin, identity_xite, false).await
+    }
+
+    // When reconciling a deletion in a file manager, remove only the
+    // optional declaration. Never unlink a file recreated during review.
+    pub(crate) async fn delete_optional_or_file(
+        &self,
+        address: &str,
+        inner_path: &str,
+        origin: Option<u64>,
+        identity_xite: &str,
+        only_if_missing: bool,
+    ) -> Result<(), String> {
         // Every check below and the delete itself use this one spelling.
         let inner_path = crate::page_path::canonical(inner_path)?;
         let inner_path = inner_path.as_str();
@@ -28660,6 +28558,9 @@ impl AppState {
             }
         };
         let is_optional = verified_optional || local_optional;
+        if only_if_missing && (!is_optional || storage.exists(inner_path)) {
+            return Err("Expected a missing optional file. Review the directory again.".into());
+        }
         self.check_local_root_edit(address, &storage, inner_path, None).await?;
         if governing == "content.json" && is_optional {
             if let Some(root) = self.content(address).await {
@@ -28693,6 +28594,9 @@ impl AppState {
                 storage
                     .write_atomic_durable(&governing, out.as_bytes())
                     .map_err(|error| format!("Could not update {governing}: {error}"))?;
+            }
+            if only_if_missing {
+                return Ok(());
             }
             if storage.exists(inner_path) {
                 storage
@@ -49834,6 +49738,14 @@ mod tests {
             state.content_inner_path(&address, "child/avatar.jpg").await,
             "child/content.json",
         );
+
+        assert!(state
+            .delete_optional_or_file(&address, "child/avatar.jpg", None, &address, true)
+            .await
+            .is_err());
+        assert!(storage.exists("child/avatar.jpg"));
+        assert!(serde_json::from_slice::<Value>(&storage.read("child/content.json").unwrap())
+            .unwrap()["files_optional"].get("avatar.jpg").is_some());
 
         state
             .delete_file(&address, "child/avatar.jpg", None)

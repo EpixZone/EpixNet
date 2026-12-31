@@ -1891,7 +1891,7 @@ if (window.getComputedStyle(document.body).transform) {
       const wrapper = this.wrapper;
       wrapper.displayProgress("sign", "Signing with both keys…", 0);
       wrapper.ws.cmd("siteSignHybrid", {
-        inner_path: "content.json", privatekey: key, update_changed_files: true
+        inner_path: "content.json", privatekey: key, update_changed_files: true, keep_missing: true
       }, result => {
         if (result !== "hybrid-v1") {
           this.finish();
@@ -2066,13 +2066,17 @@ if (window.getComputedStyle(document.body).transform) {
       this.notifications = new Notifications($(".notifications"));
       this.infopanel = new Infopanel($(".infopanel"));
       this.hybridSigning = new HybridSigning(this);
+      document.addEventListener("visibilitychange", () => this.pollModifiedFiles());
+      window.addEventListener("focus", () => this.pollModifiedFiles());
       this.infopanel.onClosed = (function (_this) {
         return function () {
+          _this.xite_info.settings.modified_files_notification = false;
           return _this.ws.cmd("siteSetSettingsValue", ["modified_files_notification", false]);
         };
       })(this);
       this.infopanel.onOpened = (function (_this) {
         return function () {
+          _this.xite_info.settings.modified_files_notification = true;
           return _this.ws.cmd("siteSetSettingsValue", ["modified_files_notification", true]);
         };
       })(this);
@@ -4626,6 +4630,7 @@ if (window.getComputedStyle(document.body).transform) {
         this.notif_poll_timer = setInterval(((function (_this) {
           return function () {
             if (_this.sync_badge) _this.pollConnectionStatus();
+            _this.pollModifiedFiles();
             return _this.pollNotificationCount();
           };
         })(this)), 5000);
@@ -4822,6 +4827,8 @@ if (window.getComputedStyle(document.body).transform) {
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
       var pending = this.pending_socket_close = {};
+      this.modified_scan = null;
+      this.modified_scan_due = 0;
       this.connection_probe = null;
       if (this.sync_panel) this.sync_panel.hidden = true;
       this.wrapperWsInited = false;
@@ -5622,15 +5629,18 @@ if (window.getComputedStyle(document.body).transform) {
       // Refresh the "modified files - sign them" panel when the content
       // changed OR when the user just claimed the xite ("This is my xite"),
       // so the sign prompt appears immediately instead of after a refresh.
+      this.xite_info = xite_info;
       if (now_own && (modified_changed || !was_own)) {
         this.updateModifiedPanel();
+      } else if (!now_own && was_own) {
+        this.modified_scan = null;
+        this.infopanel.hide();
       }
       if (this.loading.screen_visible && xite_info.settings.size > xite_info.size_limit * 1024 * 1024) {
         this.log("Xite too large");
         this.loading.showTooLarge(xite_info);
       }
       if (xite_info.canonical_domain) this.applyCanonicalDomain(xite_info);
-      this.xite_info = xite_info;
       if (this.sync_panel) this.renderSyncStatus();
       if (this.hybridSigning) this.hybridSigning.refresh();
       // Progress can arrive before the first siteInfo response. Permission
@@ -5670,6 +5680,7 @@ if (window.getComputedStyle(document.body).transform) {
         return this.ws.cmd("siteSign", {
           privatekey: "stored",
           inner_path: inner_path,
+          keep_missing: true,
           update_changed_files: true
         }, onSigned);
       } else {
@@ -5679,6 +5690,7 @@ if (window.getComputedStyle(document.body).transform) {
             return _this.ws.cmd("siteSign", {
               privatekey: privatekey,
               inner_path: inner_path,
+              keep_missing: true,
               update_changed_files: true
             }, onSigned);
           };
@@ -5693,38 +5705,62 @@ if (window.getComputedStyle(document.body).transform) {
       });
     };
 
+    // Reuse the five-second status timer. One request at a time, with
+    // extra time between scans on large Xites or slow drives.
+    Wrapper.prototype.pollModifiedFiles = function () {
+      if (Date.now() >= (this.modified_scan_due || 0)) this.updateModifiedPanel();
+    };
+
     Wrapper.prototype.updateModifiedPanel = function () {
-      return this.ws.cmd("siteListModifiedFiles", [], (function (_this) {
-        return function (res) {
-          var closed, num, ref;
-          num = (ref = res.modified_files) != null ? ref.length : void 0;
-          if (num > 0) {
-            closed = _this.xite_info.settings.modified_files_notification === false;
-            _this.infopanel.show(closed);
-          } else {
-            _this.infopanel.hide();
+      if (document.hidden || window.ui_restrict || !this.ws?.connected ||
+          !this.xite_info?.settings?.own || this.modified_scan) return;
+      const scan = this.modified_scan = { started: Date.now() };
+      this.ws.cmd("siteListModifiedFiles", { include_new: true }, result => {
+        if (this.modified_scan !== scan) return;
+        this.modified_scan = null;
+        const now = Date.now();
+        this.modified_scan_due = now + Math.min(60000, Math.max(1000, (now - scan.started) * 5));
+        if (!this.xite_info.settings.own || !Array.isArray(result?.modified_files)) {
+          this.infopanel.hide();
+          return;
+        }
+        this.renderModifiedFiles(result);
+      });
+    };
+
+    Wrapper.prototype.renderModifiedFiles = function (result) {
+      const files = result.modified_files;
+      if (!files.length) return this.infopanel.hide();
+      const added = new Set(result.new_files || []);
+      const deleted = new Set(result.deleted_files || []);
+      const labels = files.map(path => {
+        if (added.has(path)) return "New · " + path;
+        if (deleted.has(path)) return "Removed · " + path;
+        return "Changed · " + path;
+      });
+      const summary = [
+        [added.size, "new"], [files.length - added.size - deleted.size, "changed"],
+        [deleted.size, "removed"]
+      ].filter(([count]) => count).map(([count, kind]) => count + " " + kind);
+      // Infopanel renders both fields as text, including arbitrary filenames.
+      const title = summary.join(" · ") + (summary.length === 1 ? (files.length === 1 ? " file" : " files") : "");
+      this.infopanel.setTitle(title, labels.join("\n"));
+      this.infopanel.setClosedNum(files.length);
+      this.infopanel.show(this.xite_info.settings.modified_files_notification === false);
+      this.infopanel.setAction("Sign & Publish", () => {
+        if (!this.xite_info.settings.own || window.ui_restrict || this.hybridSigning.busy) return false;
+        if (this.hybridSigning.requested) {
+          this.hybridSigning.start(true);
+          return false;
+        }
+        this.siteSign("content.json", ok => {
+          if (ok) {
+            this.notifications.add("sign", "done", "content.json Signed!", 5000);
+            this.sitePublish("content.json");
           }
-          if (num > 0) {
-            _this.infopanel.setTitle(res.modified_files.length + " modified file" + (num > 1 ? 's' : ''), res.modified_files.join(", "));
-            _this.infopanel.setClosedNum(num);
-            _this.infopanel.setAction("Sign & Publish", function () {
-              if (_this.hybridSigning.busy) return false;
-              if (_this.hybridSigning.requested) {
-                _this.hybridSigning.start(true);
-                return false;
-              }
-              _this.siteSign("content.json", function (res) {
-                if (res) {
-                  _this.notifications.add("sign", "done", "content.json Signed!", 5000);
-                  return _this.sitePublish("content.json");
-                }
-              });
-              return false;
-            });
-          }
-          return _this.log("siteListModifiedFiles", num, res);
-        };
-      })(this));
+        });
+        return false;
+      });
     };
 
     Wrapper.prototype.setAnnouncerInfo = function (announcer_info) {

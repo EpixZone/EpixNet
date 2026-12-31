@@ -53,6 +53,72 @@ in bytes, `age` is in seconds and `map` summarizes up to 100 intervals.
 `h` means full coverage, `p` partial and `.` absent. A missing report
 means unknown. Polling reads local telemetry and sends no probes.
 
+## File manager imports
+
+A local owner page can check `serverInfo.file_import` and call `fileImport`
+on Windows or Unix. A manager can supply its authorized merged path for an
+owned Xite. A cross-origin read grant does not permit imports. The command
+is unavailable to ordinary gateway users. It never signs, publishes,
+deletes or overwrites a file.
+
+Choose the source and folder before asking the owner to copy files.
+
+- `public` uses an existing Xite path such as `video/Films` or
+  `data/public/Photos`. The directory follows the same rules as a
+  `fileUpload` destination. Files placed there can become public during
+  signing. Use this mode only for files intended for publication.
+- `inbox` takes `imports/<32 lowercase hex digits>` as its inner path.
+  Use a stable random folder ID. The node keeps these local inputs in
+  `imports/<calling address>/<target address>/<folder ID>` relative to the
+  node data root, outside all Xite trees. Another manager of the same Xite
+  gets a separate inbox. The active user must hold the target signing
+  key. Only put files here that the requesting Xite may
+  read. For private imports, encrypt each chunk before uploading it to the
+  Xite. Plaintext originals stay in the inbox until the owner removes them.
+  Moving the node's `private/` and `data/` trees does not move the inboxes.
+
+```js
+const options = { source: "inbox", inner_path: "imports/" + folderId };
+const request = (action, fields = {}) =>
+  frame.cmd("fileImport", { ...options, action, ...fields });
+const { directory } = await request("prepare");
+const snapshot = await request("list");
+```
+
+1. `prepare` creates a missing folder and returns its profile-relative
+   `directory`. Display this location to the owner. The inbox response
+   also includes an opaque `directory_id` tied to this local directory.
+2. `list` returns `directory`, `exists`, `manifest_modified` and up to
+   4,096 direct `files`. Each row includes `name`, `size`, `modified`,
+   `revision` and `partial`. Times are Unix milliseconds. A public
+   `content.json` contributes its modification time instead of a row.
+   Otherwise `manifest_modified` is null. Existing inboxes also return
+   `directory_id`. Listing does not create missing folders. Never infer
+   removals from a missing folder, changed directory ID, partial preview
+   or failed scan. The scan skips the same dotfiles, `Thumbs.db`,
+   `desktop.ini` and scratch files as the signer. Links and special
+   entries fail the scan. Unsupported
+   public extensions remain visible for review.
+3. `hash` takes `name` and `revision`, checks the reviewed file and returns
+   `sha512` using the signed manifest format. A public file must have a
+   supported passive extension. Check the content hash before committing
+   a change. Metadata and revision tokens alone do not authenticate bytes.
+4. Inbox-only `read` takes `name`, `revision`, a byte `offset` and a
+   `length` from 1 to 1,048,576. It returns the exact window as base64.
+   The node rejects changed inputs and marked partial files. Refresh and
+   review the new revision before continuing a failed import.
+
+Show additions, changes and removals for owner approval. Applications
+that maintain a catalog must update their own indexes and sign the
+affected pages and root before publishing.
+
+After the owner explicitly confirms removal of an absent optional file,
+call `fileDelete` with `{ inner_path, only_if_missing: true }`. This
+updates the optional declaration without unlinking a file restored after
+the scan. An ordinary eviction or an unavailable directory is not an
+instruction to remove a listing. Sign with `keep_missing: true` to retain
+other remote-only declarations.
+
 ## Resumable uploads
 
 Check `serverInfo.file_upload` on a disk-backed node. Any Xite can call

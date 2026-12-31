@@ -37,6 +37,8 @@ use crate::verified::{self, outboard_size, OutboardBytes};
 use crate::partial::{set_sparse_len, MAX_DENSE_RESERVATION};
 use crate::{Ns, ObjId};
 
+mod manifest_batch;
+pub use manifest_batch::SmallManifestBatch;
 mod staged_outboard;
 use staged_outboard::StagedOutboard;
 
@@ -947,10 +949,17 @@ impl Store {
 
     fn object_mutation_lock(&self, id: ObjId) -> Arc<Mutex<()>> {
         let mut locks = self.object_mutation_locks.lock().expect("object_mutation_locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        Self::mutation_lock_for(&mut locks, id)
+    }
+
+    fn mutation_lock_for(
+        locks: &mut HashMap<ObjId, Weak<Mutex<()>>>,
+        id: ObjId,
+    ) -> Arc<Mutex<()>> {
         if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
             return lock;
         }
-        locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = Arc::new(Mutex::new(()));
         locks.insert(id, Arc::downgrade(&lock));
         lock
@@ -1236,138 +1245,8 @@ impl Store {
             }
         }
 
-        let mut open = self.open_slab.lock().expect("slab lock");
-        let (slab, off) = (open.0, open.1);
-        let slab_path = self.slab_path(slab);
-        let slab_existed = slab_path.exists();
-        let mut f = OpenOptions::new().create(true).append(true).open(&slab_path)?;
-        if f.metadata()?.len() != off {
-            // A runtime-discovered torn slab can be physically shorter than
-            // its committed tracked length. Restore the append position
-            // before recording this verified repair at `off`.
-            f.set_len(off)?;
-            f.sync_data()?;
-        }
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_data()) {
-            // Torn append (e.g. disk full): shrink the slab back to the
-            // pre-write offset so the next insert is not mis-addressed.
-            let _ = f.set_len(off);
-            let _ = f.sync_data();
-            return Err(e);
-        }
-        if !slab_existed {
-            sync_directory_entry(self.root.join("slabs").as_path())?;
-        }
-        let new_len = off + bytes.len() as u64;
-
-        let txn = self.db.begin_write().map_err(db_err)?;
-        let previous;
-        {
-            let mut objects = txn.open_table(OBJECTS).map_err(db_err)?;
-            previous = objects
-                .get(id.0.as_slice())
-                .map_err(db_err)?
-                .map(|guard| dec::<ObjRecord>(guard.value()))
-                .transpose()?;
-            let rec = ObjRecord {
-                size: bytes.len() as u64,
-                ns: ns_to_u8(ns),
-                loc: Loc::Slab { slab, off },
-                present: Vec::new(),
-                refcount: previous.as_ref().map(|record| record.refcount).unwrap_or(0),
-                last_access: previous
-                    .as_ref()
-                    .map(|record| record.last_access.max(now))
-                    .unwrap_or(now),
-            };
-            objects
-                .insert(id.0.as_slice(), enc(&rec).as_slice())
-                .map_err(db_err)?;
-            if previous
-                .as_ref()
-                .is_some_and(|record| matches!(record.loc, Loc::Extern))
-            {
-                Self::put_extern_in(&txn, id, None)?;
-            }
-
-            let mut slabs = txn.open_table(SLABS).map_err(db_err)?;
-            let mut m: SlabMeta = slabs
-                .get(slab)
-                .map_err(db_err)?
-                .map(|g| dec(g.value()))
-                .transpose()?
-                .unwrap_or_default();
-            m.len = new_len;
-            if let Some(ObjRecord {
-                loc: Loc::Slab { slab: old_slab, .. },
-                size: old_size,
-                ..
-            }) = previous.as_ref()
-            {
-                if *old_slab == slab {
-                    m.dead = m.dead.saturating_add(*old_size);
-                } else {
-                    let mut old: SlabMeta = slabs
-                        .get(*old_slab)
-                        .map_err(db_err)?
-                        .map(|guard| dec(guard.value()))
-                        .transpose()?
-                        .unwrap_or_default();
-                    old.dead = old.dead.saturating_add(*old_size);
-                    slabs
-                        .insert(*old_slab, enc(&old).as_slice())
-                        .map_err(db_err)?;
-                }
-            }
-            if m.len >= self.cfg.slab_seal_bytes {
-                m.sealed = true;
-                slabs.insert(slab + 1, enc(&SlabMeta::default()).as_slice()).map_err(db_err)?;
-            }
-            slabs.insert(slab, enc(&m).as_slice()).map_err(db_err)?;
-        }
-        let next_open = if new_len >= self.cfg.slab_seal_bytes {
-            (slab + 1, 0)
-        } else {
-            (slab, new_len)
-        };
-        if let Err(commit_error) = txn.commit().map_err(db_err) {
-            match self.get_record(id) {
-                Ok(Some(record))
-                    if record.loc == (Loc::Slab { slab, off })
-                        && record.size == bytes.len() as u64 =>
-                {
-                    // The new row is visible, but the failed commit did not
-                    // prove it durable. Keep every prior backing intact and
-                    // return the original error. A later idempotent insert can
-                    // verify this row and finish cleanup.
-                    *open = next_open;
-                }
-                Ok(_) => {
-                    // A successful status read proves this process still sees
-                    // the prior row. Roll back only the unindexed append.
-                    if f.set_len(off).and_then(|()| f.sync_data()).is_err() {
-                        let recovery =
-                            self.book_dead_slab_append(slab, new_len, bytes.len() as u64);
-                        *open = next_open;
-                        if let Err(recovery_error) = recovery {
-                            return Err(io::Error::other(format!(
-                                "{commit_error}; could not record failed slab append: {recovery_error}"
-                            )));
-                        }
-                    }
-                }
-                Err(_) => {
-                    // The outcome is unknown. Never truncate bytes that a
-                    // durable row may name. Stop appending to this slab for
-                    // this process. Startup will reconcile its physical tail
-                    // against the committed metadata.
-                    *open = (slab.saturating_add(1), 0);
-                }
-            }
-            return Err(commit_error);
-        }
-        *open = next_open;
-        if let Some(previous) = previous {
+        self.append_verified(&[(id, bytes)], ns, now)?;
+        if let Some(previous) = existing {
             match previous.loc {
                 Loc::Sparse => {
                     let _ = remove_file_durable(&self.sparse_path(id));

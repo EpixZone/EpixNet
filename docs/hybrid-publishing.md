@@ -19,6 +19,28 @@ links. Wallets, xID identities and EpixChain accounts keep their existing
 address format. EpixChain name resolution and ownership still depend on
 the chain's own rules.
 
+## Review changes made in a file manager
+
+Open an owned Xite on your local node. While the tab is visible, EpixNet
+checks for new, changed and removed files on the existing five-second
+status timer. Slow scans increase the interval. Expand the notice to
+review the paths. **Sign & Publish** signs the root on disk and sends
+that signed update to peers. Finish copying files before you approve.
+Closing the notice leaves the change count at the edge of the page.
+
+The root check follows the signer's ignore rules and skips separately
+signed directories. A rename appears as one removal and one addition.
+The quick action preserves optional files missing locally because a
+peer may have evicted them or never downloaded them. An application
+with a separate catalog or encrypted storage should review imports
+through its own interface before signing.
+
+Only the local wrapper and the operator socket can request
+`siteListModifiedFiles` with `{"include_new":true}` for an owned Xite.
+The response lists all changes under `modified_files`, with additions
+and removals also identified by `new_files` and `deleted_files`.
+Page requests without the flag see changes to declared root files only.
+
 ## Back up the publishing keys
 
 Keep a secure backup of the publishing profile's master seed, the Xite
