@@ -201,8 +201,8 @@ impl PreparedRootSign {
     }
 }
 
-/// A fully verified child candidate plus data-file edits required by its
-/// `max_items` rules. None of these bytes have been written yet.
+/// A fully verified child candidate plus staged data edits and any changed
+/// file index pages. None of these bytes have been written yet.
 pub struct PreparedChildSign {
     content: Value,
     bytes: Vec<u8>,
@@ -420,18 +420,20 @@ pub fn ignores_paths<'a>(manifest: &Value, paths: impl IntoIterator<Item = &'a s
 #[derive(Default)]
 struct UnitPatterns {
     tree: bool,
+    file_tree: bool,
     ignore: Option<fancy_regex::Regex>,
     optional: Option<fancy_regex::Regex>,
 }
 
 impl UnitPatterns {
     fn compile(ignore: Option<&Value>, optional: Option<&Value>) -> Self {
-        Self { tree: false, ignore: path_pattern(ignore), optional: path_pattern(optional) }
+        Self { ignore: path_pattern(ignore), optional: path_pattern(optional), ..Self::default() }
     }
 
     fn from_manifest(map: &serde_json::Map<String, Value>) -> Self {
         let mut patterns = Self::compile(map.get("ignore"), map.get("optional"));
         patterns.tree = map.get("optional_tree").and_then(Value::as_u64) == Some(1);
+        patterns.file_tree = map.get("file_tree").and_then(Value::as_u64) == Some(1);
         patterns
     }
 }
@@ -465,7 +467,9 @@ fn unit_file_class(
     // Re-signing must not pull them back into the flat manifest.
     if patterns.tree {
         if let Some(page) = crate::optional_tree::Page::parse(rel) {
-            return (page.depth() == 1).then_some(true);
+            // Managed descriptor pages are generated from the payloads
+            // after hashing and never become payloads themselves.
+            return (page.depth() == 1 && !patterns.file_tree).then_some(true);
         }
     }
     let is_optional = pattern_matches(&patterns.optional, rel);
@@ -1858,8 +1862,11 @@ impl Xite {
             };
             // Stat BEFORE any read (see stat_size_mtime for why).
             let override_bytes = overrides.and_then(|files| files.get(&inner));
-            let stat = override_bytes
-                .is_none()
+            // A child optional file is streamed unconditionally. No child
+            // sign cache is persisted, so avoid a second open and retaining
+            // every payload's hashes in a throwaway cache.
+            let need_stat = !is_optional || cache.is_some() || dir.is_empty();
+            let stat = (override_bytes.is_none() && need_stat)
                 .then(|| stat_size_mtime(&self.storage, &inner))
                 .flatten();
             let entry = match reuse_cached(&rel, stat, is_optional, cache) {
@@ -2428,6 +2435,22 @@ impl Xite {
         }
         let (mut registered, mut skipped) =
             self.register_file_entries(store, content, dir_prefix, now)?;
+        if content["file_tree"] == 1 {
+            // Startup can use a fresh Xite with no in-memory root. Resolve
+            // the signed root again before walking any cached branches.
+            let root = self.verify_root_content(&self.storage.read("content.json")?, i64::MAX)?;
+            crate::file_tree::visit_local_leaves(
+                &root, inner_path, content, &self.storage,
+                |rows| -> Result<()> {
+                    let mut unit = json!({});
+                    unit["files_optional"] = Value::Object(rows.into_iter().collect());
+                    let (added, missed) = self.register_file_entries(store, &unit, dir_prefix, now)?;
+                    registered += added;
+                    skipped += missed;
+                    Ok(())
+                },
+            )?;
+        }
         let (bundles, bundle_skips) =
             self.register_bundles(store, content, dir_prefix, now)?;
         registered += bundles;
@@ -2979,6 +3002,8 @@ impl Xite {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
             Err(error) => return Err(error),
         };
+        let file_pages = crate::file_tree::unpack(&self.storage, inner_path, &mut content, context)
+            .map_err(Error::Protocol)?;
         let map = content
             .as_object_mut()
             .ok_or_else(|| Error::Protocol("content.json is not a JSON object".into()))?;
@@ -3023,9 +3048,9 @@ impl Xite {
         // (they may not be on disk); new files matching this content's
         // `optional` pattern sign as optional.
         let declared_optional: serde_json::Map<String, Value> = map
-            .get("files_optional")
-            .and_then(|v| v.as_object())
-            .cloned()
+            .get_mut("files_optional")
+            .and_then(Value::as_object_mut)
+            .map(std::mem::take)
             .unwrap_or_default();
         // Declared merge files (a user's posts.json) are re-emitted untouched
         // and never hashed - integrity is per-record, not whole-file.
@@ -3067,13 +3092,13 @@ impl Xite {
         // "File not allowed", leaving the user unable to publish anything -
         // including the key bundle that gets them onto the new scheme. Declare
         // only what the rules permit; the data file itself is left untouched.
-        if let Some(rules) = rules.as_ref() {
-            if let Some(pat) = rules.get("files_allowed").and_then(|v| v.as_str()) {
-                files.retain(|name, _| epix_content::verify::regex_full_match(pat, name));
-            }
-            if let Some(pat) = rules.get("files_allowed_optional").and_then(|v| v.as_str()) {
-                files_optional.retain(|name, _| epix_content::verify::regex_full_match(pat, name));
-            }
+        for (section, rule) in [
+            (&mut files, "files_allowed"),
+            (&mut files_optional, "files_allowed_optional"),
+        ] {
+            let Some(pattern) = rules.as_ref().and_then(|r| r[rule].as_str()) else { continue };
+            let allowed = epix_content::verify::full_match_pattern(pattern);
+            section.retain(|name, _| allowed.as_ref().is_some_and(|re| re.is_match(name)));
         }
         for path in replacements.keys() {
             let relative = path.strip_prefix(&format!("{dir}/"));
@@ -3095,6 +3120,11 @@ impl Xite {
         });
         map.insert("files".into(), Value::Object(files));
         Self::merge_files_optional(map, files_optional, declared_optional);
+        if let Some(rules) = &rules {
+            crate::file_tree::stage(
+                &self.storage, dir, rules, map, &file_pages, &mut pruned_files,
+            ).map_err(Error::Protocol)?;
+        }
         if modified.fract() == 0.0 {
             map.insert("modified".into(), json!(modified as i64));
         } else {

@@ -768,6 +768,11 @@ fn verify_content_rules(
         }
     }
     verify_file_metadata(content)?;
+    if content.get("file_tree").is_some() {
+        let root = ctx.loaded_content("content.json")
+            .ok_or_else(|| VerifyError("Missing file tree owner".into()))?;
+        crate::file_tree::verify_header(&root, inner_path, content).map_err(VerifyError)?;
+    }
     // A merge file (`files_merged`, verified per-record, no whole-file hash)
     // may NEVER also appear as a hashed file - that would re-arm the
     // last-writer-wins overwrite this class exists to prevent. Universal
@@ -876,6 +881,11 @@ fn verify_content_rules(
         ("files", "files_allowed", "File"),
         ("files_optional", "files_allowed_optional", "Optional file"),
     ] {
+        // This exact set is checked above as reserved index names. The
+        // parent's optional pattern still applies to every payload leaf.
+        if node == "files_optional" && content["file_tree"] == 1 {
+            continue;
+        }
         let Some(pattern) = rules.get(rule).and_then(Value::as_str) else { continue };
         let Some(files) = content.get(node).and_then(Value::as_object) else { continue };
         if files.is_empty() {
@@ -946,32 +956,42 @@ pub(crate) fn verify_file_metadata(content: &Value) -> Result<(), VerifyError> {
         let Some(files) = value.as_object() else {
             return err(format!("Invalid {node}: expected an object"));
         };
-        for (path, value) in files {
-            let Some(metadata) = value.as_object() else {
-                return err(format!("Invalid {node} entry {path}: expected an object"));
-            };
-            // Every consumer uses the same exact decoder. Integral floats from
-            // legacy signers remain valid without bypassing availability or
-            // aggregate-size checks.
-            let size_ok = metadata
-                .get("size")
-                .and_then(exact_nonnegative_size)
-                .is_some();
-            if !size_ok {
-                return err(format!(
-                    "Invalid {node} entry {path}: size must be a nonnegative integer"
-                ));
-            }
-            if !metadata.get("sha512").is_some_and(is_lower_hash_hex) {
-                return err(format!(
-                    "Invalid {node} entry {path}: sha512 must be 64 lowercase hexadecimal characters"
-                ));
-            }
-            if metadata.get("b3").is_some_and(|value| !is_hash_hex(value)) {
-                return err(format!(
-                    "Invalid {node} entry {path}: b3 must be 64 hexadecimal characters"
-                ));
-            }
+        verify_hashed_entries(node, files)?;
+    }
+    Ok(())
+}
+
+/// Check flat declarations and authenticated leaves without re-encoding
+/// either representation or materializing a second copy of the directory.
+pub fn verify_hashed_entries<'a>(
+    node: &str,
+    files: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Result<(), VerifyError> {
+    for (path, value) in files {
+        let Some(metadata) = value.as_object() else {
+            return err(format!("Invalid {node} entry {path}: expected an object"));
+        };
+        // Every consumer uses the same exact decoder. Integral floats from
+        // legacy signers remain valid without bypassing availability or
+        // aggregate-size checks.
+        let size_ok = metadata
+            .get("size")
+            .and_then(exact_nonnegative_size)
+            .is_some();
+        if !size_ok {
+            return err(format!(
+                "Invalid {node} entry {path}: size must be a nonnegative integer"
+            ));
+        }
+        if !metadata.get("sha512").is_some_and(is_lower_hash_hex) {
+            return err(format!(
+                "Invalid {node} entry {path}: sha512 must be 64 lowercase hexadecimal characters"
+            ));
+        }
+        if metadata.get("b3").is_some_and(|value| !is_hash_hex(value)) {
+            return err(format!(
+                "Invalid {node} entry {path}: b3 must be 64 hexadecimal characters"
+            ));
         }
     }
     Ok(())
@@ -1492,7 +1512,9 @@ pub fn regex_full_match(pattern: &str, text: &str) -> bool {
     full_match_pattern(pattern).is_some_and(|re| re.is_match(text))
 }
 
-fn full_match_pattern(pattern: &str) -> Option<regex::Regex> {
+/// Compile an include rule once for a whole directory, with the same
+/// anchoring as a single `regex_full_match` lookup.
+pub fn full_match_pattern(pattern: &str) -> Option<regex::Regex> {
     regex::Regex::new(&format!("^(?:{pattern})$")).ok()
 }
 

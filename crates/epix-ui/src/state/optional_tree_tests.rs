@@ -275,3 +275,281 @@ mod optional_tree_transport {
         assert!(c.state.file_need(&c.address, LEAF).await.is_err());
     }
 }
+
+mod file_tree_transport {
+    use super::{AppState, HardeningFetcher, XiteEntry};
+    use epix_content::{dumps_content, publisher};
+    use epix_xite::{
+        file_tree::route,
+        optional_tree::{encode, Descriptor},
+        XiteStorage,
+    };
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+
+    const CHILD: &str = "media/content.json";
+
+    fn branch(
+        storage: &XiteStorage,
+        child: &mut serde_json::Value,
+        name: &str,
+    ) -> (String, Vec<u8>) {
+        let hash = route(name);
+        let top = format!("pages/files-{}.json", &hash[..1]);
+        let leaf = format!("pages/files-{}.json", &hash[..2]);
+        let payload = Descriptor::of(name.as_bytes());
+        let bytes = serde_json::to_vec(&json!({(name):payload})).unwrap();
+        let index = encode(&[(leaf.clone(), Descriptor::of(&bytes))].into()).unwrap();
+        storage.write(&format!("media/{top}"), &index).unwrap();
+        child["files_optional"][top] = json!(Descriptor::of(&index));
+        (format!("media/{leaf}"), bytes)
+    }
+
+    #[tokio::test]
+    async fn demand_fetches_one_proof_and_sync_all_resumes_remaining_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path().join("site"));
+        let key = epix_crypt::new_seed();
+        let seed = [17; 32];
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let mut root = json!({
+            "address":address, "inner_path":"content.json", "modified":1, "files":{},
+            "includes":{(CHILD):{"optional_page":true,"hybrid_owner":true,"includes_allowed":false,
+                "files_allowed":"^$","files_allowed_optional":"^[^/]+$"}}
+        });
+        publisher::approve(&mut root, &key, &seed).unwrap();
+        let mut child = json!({
+            "address":address,"inner_path":CHILD,"modified":2,"files":{},
+            "file_tree":1,"optional_tree":1,"files_optional":{}
+        });
+        let first = "clip.mp4";
+        let second = (0..100)
+            .map(|n| format!("song{n}.mp3"))
+            .find(|name| route(name)[..1] != route(first)[..1])
+            .unwrap();
+        let (first_path, first_data) = branch(&storage, &mut child, first);
+        let (second_path, second_data) = branch(&storage, &mut child, &second);
+        publisher::sign_include(&root, &mut child, &key, &seed).unwrap();
+        let bytes = dumps_content(&child);
+        storage.write(CHILD, bytes.as_bytes()).unwrap();
+        root["includes"][CHILD]["page_sha512"] = json!(XiteStorage::hash_bytes(bytes.as_bytes()));
+        publisher::sign(&mut root, &key, &seed).unwrap();
+        storage
+            .write("content.json", dumps_content(&root).as_bytes())
+            .unwrap();
+        let state = AppState::new("test");
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: storage.clone(),
+                    content: Some(root),
+                },
+            )
+            .await;
+        state
+            .add_peers(
+                &address,
+                [epix_core::PeerAddr::parse("203.0.113.15:26552").unwrap()],
+            )
+            .await;
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        state
+            .set_edx_fetcher(Arc::new(HardeningFetcher {
+                page_requests: Some(tx),
+                ..Default::default()
+            }))
+            .await;
+        {
+            let mut sites = state.xites.write().await;
+            let settings = &mut sites.get_mut(&address).unwrap().settings;
+            settings.serving = true;
+            settings.download_optional = true;
+            settings.autodownloadoptional = false;
+        }
+        let first_file = format!("media/{first}");
+        let second_file = format!("media/{second}");
+        let demand = state.need_file_proof(&address, &first_file);
+        let reply = async {
+            let (paths, reply) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(paths, [first_path.clone()]);
+            reply.send([(first_path, first_data)].into()).unwrap();
+        };
+        let (result, ()) = tokio::join!(demand, reply);
+        result.unwrap();
+        state.need_file_proof(&address, &first_file).await.unwrap();
+        assert!(state.file_info_any(&address, &first_file).await.is_some());
+        assert!(state.file_info_any(&address, &second_file).await.is_none());
+        assert_eq!(state.fetch_optional_pages(&address, None).await, 0);
+        assert!(requests.try_recv().is_err());
+        state
+            .xites
+            .write()
+            .await
+            .get_mut(&address)
+            .unwrap()
+            .settings
+            .autodownloadoptional = true;
+
+        let sync = state.fetch_optional_pages(&address, None);
+        let reply = async {
+            let (paths, reply) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(paths, [second_path.clone()]);
+            reply.send([(second_path, second_data)].into()).unwrap();
+        };
+        let (failures, ()) = tokio::join!(sync, reply);
+        assert_eq!(failures, 0);
+        let missing = state.missing_optional_files(&address, None).await;
+        assert_eq!(missing.len(), 2);
+        for file in [first_file, second_file] {
+            assert!(!storage.exists(&file));
+            assert!(missing.iter().any(|(path, _)| *path == file));
+            assert!(state.file_info_any(&address, &file).await.is_some());
+        }
+        assert!(requests.try_recv().is_err());
+
+        // A partially streamed file may have verified ranges in the store
+        // without any visible mirror. Withdrawing the root must retire it.
+        let store = epix_blob::store::Store::open(dir.path().join("store")).unwrap();
+        let live = state.content(&address).await.unwrap();
+        let prior = [("content.json".into(), live.clone()), (CHILD.into(), child)].into();
+        let now = [("content.json".into(), json!({}))].into();
+        let count =
+            || crate::state::retirement::root_changes(&storage, Some(&store), &prior, &now).len();
+        let before = count();
+        let id = epix_blob::ObjId::of(second.as_bytes());
+        store
+            .ensure_sparse(id, epix_blob::Ns::Plain, second.len() as u64, 1)
+            .unwrap();
+        assert!(!store.is_complete(id).unwrap());
+        assert_eq!(count(), before + 1);
+
+        // After a restart the cached leaves contribute to the declaration
+        // total, but only the actual local payload enters the hashfield.
+        storage.write("media/clip.mp4", first.as_bytes()).unwrap();
+        let (field, downloaded, declared) =
+            crate::state::compute_optional_state(&storage, Some(&live), &Default::default());
+        let digest = XiteStorage::hash_bytes(first.as_bytes());
+        assert!(field.has_hash(&digest));
+        assert_eq!(declared - downloaded, second.len() as i64);
+        {
+            let mut sites = state.xites.write().await;
+            let target = sites.get_mut(&address).unwrap();
+            let mut affected = epix_xite::Hashfield::new();
+            affected.add_hash(&digest);
+            target.hashfield.remove_hash(&digest);
+            state.restore_matching_hashes(&address, target, &affected);
+            assert!(target.hashfield.has_hash(&digest));
+        }
+        assert_eq!(
+            state
+                .optional_help_add(&address, "media/clip", "Clip")
+                .await,
+            Some((1, first.len() as i64)),
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_promotion_stages_payload_indexes_before_the_root_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(dir.path().join("site"));
+        let state = AppState::new("test");
+        let key = epix_crypt::new_seed();
+        let address = epix_crypt::privatekey_to_address(&key).unwrap();
+        let seed = state.publisher_seed(&address, &address).await;
+        let mut root = json!({
+            "address":address, "inner_path":"content.json", "modified":1,"files":{},
+            "includes":{(CHILD):{"optional_page":true,"hybrid_owner":true,"includes_allowed":false,
+               "files_allowed":"^$","files_allowed_optional":"^[^/]+$"}}
+        });
+        publisher::sign(&mut root, &key, &seed).unwrap();
+        storage
+            .write("content.json", dumps_content(&root).as_bytes())
+            .unwrap();
+        state
+            .add_xite(
+                &address,
+                XiteEntry {
+                    storage: storage.clone(),
+                    content: Some(root.clone()),
+                },
+            )
+            .await;
+        let store = Arc::new(
+            epix_blob::store::Store::open_with(
+                dir.path().join("store"),
+                epix_blob::store::StoreConfig {
+                    xite_root: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        state.set_edx_store(store.clone()).await.unwrap();
+
+        let mut draft = json!({"optional":"^[^/]+$", "files":{}, "files_optional":{}});
+        let remote = json!(Descriptor::of(b"remote"));
+        for n in 0..4097 {
+            draft["files_optional"][format!("remote-{n}.bin")] = remote.clone();
+        }
+        storage
+            .write(CHILD, &serde_json::to_vec(&draft).unwrap())
+            .unwrap();
+        storage.write("media/local.bin", b"local").unwrap();
+        state
+            .sign_user_content(&address, CHILD, Some(key.clone()), None)
+            .await
+            .unwrap();
+        let bytes = storage.read(CHILD).unwrap();
+        let child: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(child["file_tree"], 1);
+        let entries = epix_xite::file_tree::list(&root["includes"][CHILD], &child, |page, desc| {
+            storage
+                .read_bounded(&format!("media/{page}"), desc.size)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 4098);
+        assert!(!store.is_complete(epix_blob::ObjId::of(b"local")).unwrap());
+
+        root["includes"][CHILD]["page_sha512"] = json!(XiteStorage::hash_bytes(&bytes));
+        storage
+            .write("content.json", dumps_content(&root).as_bytes())
+            .unwrap();
+        state.sign_xite(&address, &key).await.unwrap();
+        assert!(store.is_complete(epix_blob::ObjId::of(b"local")).unwrap());
+        assert!(state
+            .file_info_any(&address, "media/local.bin")
+            .await
+            .is_some());
+
+        storage.write("media/next.bin", b"second").unwrap();
+        state
+            .sign_user_content(&address, CHILD, Some(key.clone()), None)
+            .await
+            .unwrap();
+        assert!(store.is_complete(epix_blob::ObjId::of(b"local")).unwrap());
+        assert!(!store.is_complete(epix_blob::ObjId::of(b"second")).unwrap());
+        assert!(state
+            .file_info_any(&address, "media/next.bin")
+            .await
+            .is_none());
+        let bytes = storage.read(CHILD).unwrap();
+        root["includes"][CHILD]["page_sha512"] = json!(XiteStorage::hash_bytes(&bytes));
+        storage
+            .write("content.json", dumps_content(&root).as_bytes())
+            .unwrap();
+        state.sign_xite(&address, &key).await.unwrap();
+        assert!(store.is_complete(epix_blob::ObjId::of(b"second")).unwrap());
+        assert!(state
+            .file_info_any(&address, "media/next.bin")
+            .await
+            .is_some());
+    }
+}

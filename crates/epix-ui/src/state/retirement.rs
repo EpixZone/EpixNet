@@ -58,7 +58,73 @@ pub(super) fn changes(governing: &str, old: &Value, new: Option<&Value>) -> Batc
     changes
 }
 
+// A replacement pin withdraws every old branch immediately. Only enqueue
+// local payloads, including partial files, and wait for the corresponding
+// new branch before deciding whether the same bytes are still authorized.
+fn local_payloads(
+    storage: &XiteStorage,
+    store: Option<&Store>,
+    root: &Value,
+    governing: &str,
+    old: &Value,
+    batch: &mut Batch,
+) {
+    let Some(dir) = governing.strip_suffix("content.json") else {
+        return;
+    };
+    epix_xite::file_tree::visit_local(root, governing, old, storage, |name, entry| {
+        let path = format!("{dir}{name}");
+        // A mirror marked incomplete is deliberately invisible to exists().
+        // Some platforms keep uncommitted ranges only in the object store.
+        let object = entry["b3"].as_str().and_then(ObjId::from_hex);
+        let mirror = storage
+            .path(&path)
+            .ok()
+            .and_then(|p| p.symlink_metadata().ok());
+        if !mirror.is_some_and(|m| m.is_file())
+            && !store
+                .zip(object)
+                .is_some_and(|(store, id)| store.contains(id).unwrap_or(true))
+        {
+            return;
+        }
+        if let (Some(hash), Some(size)) = (entry["sha512"].as_str(), entry["size"].as_u64()) {
+            batch.insert(Revision {
+                governing: governing.into(),
+                path,
+                sha512: hash.into(),
+                size,
+                object,
+                bundle: None,
+                local_author: false,
+            });
+        }
+    });
+}
+
+fn missing_proof(storage: &XiteStorage, root: &Value, current: &Value, file: &Revision) -> bool {
+    let Some(dir) = file.governing.strip_suffix("content.json") else {
+        return false;
+    };
+    let Some(name) = file.path.strip_prefix(dir) else {
+        return false;
+    };
+    if name.contains('/') || current["file_tree"] != 1 {
+        return false;
+    }
+    let rules = &root["includes"][&file.governing];
+    epix_xite::file_tree::lookup(rules, current, name, |page, info| {
+        storage
+            .read_bounded(&format!("{dir}{page}"), info.size)
+            .map(Some)
+            .map_err(|err| err.to_string())
+    })
+    .is_err()
+}
+
 pub(super) fn root_changes(
+    storage: &XiteStorage,
+    store: Option<&Store>,
     previous: &HashMap<String, Value>,
     current: &HashMap<String, Value>,
 ) -> Batch {
@@ -82,6 +148,9 @@ pub(super) fn root_changes(
         }
         if next != Some(old) {
             batch.extend(changes(path, old, next));
+            if old["file_tree"] == 1 {
+                local_payloads(storage, store, prior, path, old, &mut batch);
+            }
         }
     }
     batch
@@ -299,7 +368,9 @@ impl AppState {
                     {
                         break;
                     }
-                    if state
+                    if digest.is_empty() {
+                        progress |= state.need_file_proof(&address, &page).await.is_ok();
+                    } else if state
                         .pull_page(&address, &site, &page, &digest, MAX_PAGE)
                         .await
                         .is_ok()
@@ -390,14 +461,24 @@ impl AppState {
             for file in files {
                 affected.add_hash(&file.sha512);
                 if let Some(digest) = page_digest(&root, &file.governing) {
-                    if !owned
-                        && state
-                            .with_verified_manifest(&canonical, &file.governing, |_| ())
-                            .is_none()
-                    {
-                        pages.insert(file.governing.clone(), digest.to_string());
-                        retry.insert(file);
-                        continue;
+                    if !owned && !file.local_author {
+                        let proof =
+                            state.with_verified_manifest(&canonical, &file.governing, |unit| {
+                                missing_proof(&disk, &root, unit, &file)
+                            });
+                        match proof {
+                            None => {
+                                pages.insert(file.governing.clone(), digest.to_string());
+                            }
+                            Some(true) => {
+                                pages.insert(file.path.clone(), String::new());
+                            }
+                            Some(false) => {}
+                        }
+                        if proof != Some(false) {
+                            retry.insert(file);
+                            continue;
+                        }
                     }
                 }
                 let complete = disk.present_at_size(&file.path, file.size);

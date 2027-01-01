@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub const MAX_PAGE: usize = 512 * 1024;
+pub use epix_content::file_tree::MAX_PAGE;
 pub const MAX_ROWS: usize = 256;
 const INVALID: &str = "Invalid recursive optional page";
 pub type Directory = BTreeMap<String, Descriptor>;
@@ -33,6 +33,9 @@ pub fn allowed(root: &Value, governing: &str, page: &Page) -> bool {
         return true;
     }
     let rules = &root["includes"][governing];
+    if page.stem() == "files" && epix_content::file_tree::permitted(rules) {
+        return true;
+    }
     if rules.get("max_size_optional").is_some() || rules["includes_allowed"] != false {
         return false;
     }
@@ -206,6 +209,7 @@ pub fn verify_path<B: AsRef<[u8]>>(
 /// Group a collection by its routing key. A route is a 64-digit lowercase
 /// hash chosen by the application. Only the caller defines row semantics.
 pub trait Layout: Copy {
+    const ROW_LIMIT: usize = MAX_ROWS;
     fn stem(self) -> &'static str;
     fn route(self, key: &str) -> Result<String, String>;
 }
@@ -349,11 +353,29 @@ impl Tree {
 
     /// Build a newly populated namespace from rows, such as a legacy import.
     pub fn initialize(&mut self, layout: impl Layout, rows: Rows) -> Result<(), String> {
+        self.rebuild(layout, rows, &Directory::new())
+    }
+
+    /// Preserve old branch paths for managed files. A delete can empty
+    /// a leaf, but must not leave an unowned page in the payload folder
+    /// which a later split might silently overwrite.
+    pub(crate) fn rebuild(
+        &mut self,
+        layout: impl Layout,
+        rows: Rows,
+        previous: &Directory,
+    ) -> Result<(), String> {
         let stem = format!("pages/{}-", layout.stem());
         if self.roots.keys().any(|name| name.starts_with(&stem)) {
             return Err("Optional tree already initialized".into());
         }
-        let leaves = self.split(layout, rows, 1)?;
+        let mut retained = BTreeMap::<String, Vec<String>>::new();
+        for name in previous.keys() {
+            let page = Page::parse(name).ok_or(INVALID)?;
+            let parent = page.prefix()[..page.depth() - 1].to_owned();
+            retained.entry(parent).or_default().push(name.clone());
+        }
+        let leaves = self.split(layout, rows, 1, retained)?;
         let roots = self.collect_indexes(leaves, 1)?;
         self.roots.extend(roots);
         Ok(())
@@ -364,25 +386,34 @@ impl Tree {
         layout: impl Layout,
         rows: Rows,
         start: usize,
+        mut retained: BTreeMap<String, Vec<String>>,
     ) -> Result<Vec<(Page, Descriptor)>, String> {
-        let mut pending = vec![(start, rows)];
+        let mut pending = vec![(start, rows, String::new())];
         let mut leaves = Vec::new();
-        while let Some((depth, rows)) = pending.pop() {
+        while let Some((depth, rows, parent)) = pending.pop() {
             if depth > 64 {
                 return Err(INVALID.into());
             }
             let mut groups = BTreeMap::<String, Rows>::new();
+            for name in retained.remove(&parent).unwrap_or_default() {
+                groups.insert(name, Rows::new());
+            }
             for (key, value) in rows {
                 let page = target(layout, &key)?.ancestor(depth);
                 groups.entry(page.name()).or_default().insert(key, value);
             }
             for (name, group) in groups {
-                if let Some(data) = leaf_bytes(&group)? {
-                    let page = Page::parse(&name).ok_or(INVALID)?;
+                let page = Page::parse(&name).ok_or(INVALID)?;
+                let bytes = if retained.contains_key(page.prefix()) {
+                    None
+                } else {
+                    leaf_bytes(layout, &group)?
+                };
+                if let Some(data) = bytes {
                     let d = self.stage(&page, data, None);
                     leaves.push((page, d));
                 } else {
-                    pending.push((depth + 1, group));
+                    pending.push((depth + 1, group, page.prefix));
                 }
             }
         }
@@ -405,11 +436,11 @@ impl Tree {
             return Err("Optional tree changed during edit".into());
         }
         validate_routes(layout, &page, &rows)?;
-        let data = if let Some(data) = leaf_bytes(&rows)? {
+        let data = if let Some(data) = leaf_bytes(layout, &rows)? {
             data
         } else {
             let depth = page.depth() + 1;
-            let leaves = self.split(layout, rows, depth)?;
+            let leaves = self.split(layout, rows, depth, BTreeMap::new())?;
             encode(&self.collect_indexes(leaves, depth)?)?
         };
         let mut d = self.stage(&page, data, old);
@@ -435,17 +466,17 @@ fn validate_routes(layout: impl Layout, page: &Page, rows: &Rows) -> Result<(), 
     Ok(())
 }
 
-fn decode_rows(layout: impl Layout, page: &Page, bytes: &[u8]) -> Result<Rows, String> {
+fn decode_rows<L: Layout>(layout: L, page: &Page, bytes: &[u8]) -> Result<Rows, String> {
     let rows: Rows = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    if rows.len() > MAX_ROWS {
+    if rows.len() > L::ROW_LIMIT {
         return Err(INVALID.into());
     }
     validate_routes(layout, page, &rows)?;
     Ok(rows)
 }
 
-fn leaf_bytes(rows: &Rows) -> Result<Option<Vec<u8>>, String> {
-    if rows.len() > MAX_ROWS {
+fn leaf_bytes<L: Layout>(_: L, rows: &Rows) -> Result<Option<Vec<u8>>, String> {
+    if rows.len() > L::ROW_LIMIT {
         return Ok(None);
     }
     let data = serde_json::to_vec(rows).map_err(|_| INVALID)?;

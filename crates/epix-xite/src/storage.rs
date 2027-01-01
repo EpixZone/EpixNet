@@ -189,23 +189,17 @@ fn list_regular_files_from(
 
     // Resume each parent after its child. Entries across a wide layer of
     // buckets must never require one live descriptor per sibling.
-    let mut stack = vec![(Dir::new(root)?, PathBuf::from(prefix))];
+    let mut stack = vec![(Dir::new(root)?, PathBuf::from(prefix), 0usize)];
     let mut files = Vec::new();
     let mut visited = 0usize;
-    while let Some((directory, relative)) = stack.last_mut() {
+    while let Some((directory, relative, local)) = stack.last_mut() {
         if let Some(entry) = directory.next() {
             let entry = entry.map_err(std::io::Error::from)?;
             let name_bytes = entry.file_name().to_bytes();
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            visited = visited.saturating_add(1);
-            if visited > max_entries {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("xite walk exceeds {max_entries} entries"),
-                ));
-            }
+            *local = local.saturating_add(1);
             let name = std::ffi::OsStr::from_bytes(name_bytes);
             let opened = rustix::fs::openat(
                 directory.fd()?,
@@ -217,12 +211,25 @@ fn list_regular_files_from(
             .map_err(std::io::Error::from)?;
             let metadata = rustix::fs::fstat(&opened).map_err(std::io::Error::from)?;
             let file_type = FileType::from_raw_mode(metadata.st_mode);
+            // A manifest inventory retains only directories and manifests.
+            // Bound those globally and all entries per directory. Payloads
+            // in unrelated signed directories do not exhaust each other's
+            // budget. General and signing walks still count every entry.
+            if walk != Walk::ChildManifests || !file_type.is_file() || name_bytes == b"content.json" {
+                visited = visited.saturating_add(1);
+            }
+            if *local > max_entries || visited > max_entries {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("xite walk exceeds {max_entries} entries"),
+                ));
+            }
             if file_type.is_dir() {
                 if walk == Walk::SigningUnit && has_manifest(&opened)? {
                     continue;
                 }
                 let child = relative.join(name);
-                stack.push((Dir::new(opened)?, child));
+                stack.push((Dir::new(opened)?, child, 0));
             } else if file_type.is_file() {
                 let child = relative.join(name);
                 let path = child.to_str().ok_or_else(|| {
@@ -1087,7 +1094,7 @@ impl XiteStorage {
             }
             list_regular_files_from(directory, unit, max_entries, Walk::SigningUnit).map_err(Error::Io)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if unit.is_empty() {
             return self.list_files_checked(max_entries);
         }
@@ -1095,7 +1102,7 @@ impl XiteStorage {
         {
             let mut path = self.root.clone();
             let mut pins = vec![epix_fs::pin_windows_directory(&path)?];
-            for name in unit.split('/') {
+            for name in unit.split('/').filter(|name| !name.is_empty()) {
                 path.push(name);
                 match epix_fs::pin_windows_directory(&path) {
                     Ok(child) => pins.push(child),
@@ -1103,7 +1110,12 @@ impl XiteStorage {
                     Err(error) => return Err(Error::Io(error)),
                 }
             }
-            let files = epix_fs::list_regular_files_beneath(&path, max_entries)?;
+            let files = epix_fs::list_xite_files_beneath(
+                &path, max_entries, epix_fs::XiteWalk::SigningUnit,
+            )?;
+            if unit.is_empty() {
+                return Ok(files);
+            }
             Ok(files.into_iter().map(|name| format!("{unit}/{name}")).collect())
         }
         #[cfg(not(any(unix, windows)))]
@@ -1189,7 +1201,13 @@ impl XiteStorage {
             list_regular_files_from(root, "", Self::MAX_WALK_ENTRIES, Walk::ChildManifests)
                 .map_err(Error::Io)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            epix_fs::list_xite_files_beneath(
+                &self.root, Self::MAX_WALK_ENTRIES, epix_fs::XiteWalk::ChildManifests,
+            ).map_err(Error::Io)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let mut paths = self.list_files()?;
             paths.retain(|path| path.ends_with("/content.json"));
@@ -1374,6 +1392,25 @@ mod tests {
             storage.list_child_manifests().unwrap(),
             ["objects/ab/content.json", "objects/ab/meta/content.json"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_inventory_budgets_payloads_by_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = XiteStorage::new(temp.path());
+        for dir in ["a", "b"] {
+            for name in ["content.json", "1.bin", "2.bin", "3.bin"] {
+                storage.write(&format!("{dir}/{name}"), b"payload").unwrap();
+            }
+        }
+        let inventory = || list_regular_files_from(
+            open_xite_root(temp.path(), false).unwrap(), "", 4, Walk::ChildManifests,
+        );
+        assert_eq!(inventory().unwrap(), ["a/content.json", "b/content.json"]);
+        assert!(storage.list_files_checked(4).is_err());
+        storage.write("b/4.bin", b"one too many").unwrap();
+        assert!(inventory().is_err());
     }
 
     #[cfg(unix)]

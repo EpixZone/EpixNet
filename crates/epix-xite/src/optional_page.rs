@@ -75,6 +75,7 @@ pub fn verify_pin(root: &Value, path: &str, bytes: &[u8]) -> Result<(), String> 
             .get("files_optional")
             .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty()))
             && page.get("bundles").is_none()
+            && page.get("file_tree").is_none()
         {
             return Ok(());
         }

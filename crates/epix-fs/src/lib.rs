@@ -199,6 +199,36 @@ pub fn read_regular_file_beneath(root: &Path, relative: &Path) -> io::Result<Vec
 /// while it is being classified.
 #[cfg(windows)]
 pub fn list_regular_files_beneath(root: &Path, max_entries: usize) -> io::Result<Vec<String>> {
+    list_xite_files_beneath(root, max_entries, XiteWalk::All)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum XiteWalk {
+    All,
+    SigningUnit,
+    ChildManifests,
+}
+
+#[cfg(windows)]
+fn has_manifest(directory: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    match std::fs::symlink_metadata(directory.join("content.json")) {
+        Ok(meta) => Ok(meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Keep the same scope and bounds as the Unix descriptor-based walk.
+#[cfg(windows)]
+pub fn list_xite_files_beneath(
+    root: &Path,
+    max_entries: usize,
+    walk: XiteWalk,
+) -> io::Result<Vec<String>> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -213,19 +243,21 @@ pub fn list_regular_files_beneath(root: &Path, max_entries: usize) -> io::Result
     let mut visited = 0usize;
     while let Some((absolute, relative, directory_handle)) = stack.pop() {
         let entries = std::fs::read_dir(&absolute)?;
-        for entry in entries {
+        for (index, entry) in entries.enumerate() {
             let entry = entry?;
-            visited = visited.saturating_add(1);
-            if visited > max_entries {
+            let name = entry.file_name();
+            let child_absolute = absolute.join(&name);
+            let child_relative = relative.join(&name);
+            let metadata = std::fs::symlink_metadata(&child_absolute)?;
+            if walk != XiteWalk::ChildManifests || !metadata.is_file() || name == "content.json" {
+                visited = visited.saturating_add(1);
+            }
+            if index >= max_entries || visited > max_entries {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("xite walk exceeds {max_entries} entries"),
                 ));
             }
-            let name = entry.file_name();
-            let child_absolute = absolute.join(&name);
-            let child_relative = relative.join(&name);
-            let metadata = std::fs::symlink_metadata(&child_absolute)?;
             if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -234,8 +266,16 @@ pub fn list_regular_files_beneath(root: &Path, max_entries: usize) -> io::Result
             }
             if metadata.is_dir() {
                 let child_handle = pin_windows_directory(&child_absolute)?;
+                if walk == XiteWalk::SigningUnit && has_manifest(&child_absolute)? {
+                    continue;
+                }
                 stack.push((child_absolute, child_relative, child_handle));
             } else if metadata.is_file() {
+                if walk == XiteWalk::ChildManifests
+                    && (name != "content.json" || relative.as_os_str().is_empty())
+                {
+                    continue;
+                }
                 files.push(
                     child_relative
                         .to_str()

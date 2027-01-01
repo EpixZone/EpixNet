@@ -61,7 +61,11 @@ impl AppState {
             .filter(|r| r.page.depth() > 1)
     }
 
-    async fn tree_request<'a>(&self, address: &'a str, path: &'a str) -> Option<TreeRequest<'a>> {
+    pub(super) async fn tree_request<'a>(
+        &self,
+        address: &'a str,
+        path: &'a str,
+    ) -> Option<TreeRequest<'a>> {
         let (parent, _) = path.rsplit_once('/')?;
         let directory = parent.strip_suffix("pages")?;
         if (!directory.is_empty() && !directory.ends_with('/'))
@@ -191,7 +195,11 @@ impl TreeRequest<'_> {
             .ok_or(CHANGED)?
     }
 
-    async fn local(&self, state: &AppState, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    pub(super) async fn local(
+        &self,
+        state: &AppState,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
         let authority = state
             .verified_signed_manifest_authority(self.address, &self.governing)
             .await?;
@@ -257,28 +265,45 @@ impl TreeRequest<'_> {
         let authority = state
             .verified_signed_manifest_authority(self.address, &self.governing)
             .await?;
+        self.fetch_bytes(state, &authority, limit)
+            .await
+            .map(|_| true)
+    }
+
+    /// A traversal can reuse one signed snapshot across several pages.
+    /// Each installation still verifies its live authority under the lock.
+    pub(super) async fn fetch_bytes(
+        &self,
+        state: &AppState,
+        authority: &VerifiedSignedManifestAuthority,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
+        if self.governing != authority.governing {
+            return Err(CHANGED.into());
+        }
         let limit = limit.unwrap_or(MAX_PAGE as u64);
-        let mut step = self.step(state, &authority, limit, Access::Need).await?;
+        let mut step = self.step(state, authority, limit, Access::Need).await?;
         for _ in 0..self.page.depth() {
             let Step::Missing { path, direct, file } = step else {
-                return Ok(true);
+                break;
             };
             step = if direct {
                 state
                     .file_need_at(self.address, &path, false, None, None)
                     .await?;
-                self.step(state, &authority, limit, Access::Need).await?
+                self.step(state, authority, limit, Access::Need).await?
             } else {
                 let bytes = self
                     .download(state, &authority.canonical, &path, &file)
                     .await?;
-                self.step(state, &authority, limit, Access::Cache(&path, &bytes))
+                self.step(state, authority, limit, Access::Cache(&path, &bytes))
                     .await?
             };
         }
-        matches!(step, Step::Ready(_))
-            .then_some(true)
-            .ok_or_else(|| CHANGED.to_owned())
+        match step {
+            Step::Ready(bytes) => Ok(bytes),
+            Step::Missing { .. } => Err(CHANGED.into()),
+        }
     }
 }
 
