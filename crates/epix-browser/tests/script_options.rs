@@ -87,6 +87,8 @@ fn a_request_without_a_running_node_fails_and_starts_nothing() {
     assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
     let said = failure(&ask(&["--export-xite", DASH, "dash.zip"]), 1);
     assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
+    let said = failure(&ask(&["--export-xite", DASH, "--directory", "new folder"]), 1);
+    assert!(said.contains("EpixNet is not running for the data folder"), "{said}");
     // The launcher takes any other word for a xite to open. Beside a script
     // request that is a mistake, and it must not open anything.
     for arguments in [
@@ -94,6 +96,7 @@ fn a_request_without_a_running_node_fails_and_starts_nothing() {
         &["--resolve", "talk.epix", "blog.epix"],
         &["--background", "--resolve", DASH],
         &["--export-xite", DASH],
+        &["--export-xite", DASH, "--directory"],
         &["--resolve", DASH, "--print-data-dir"],
         &["--print-data-dir", "--resolve", DASH],
         &["--resolve=talk.epix"],

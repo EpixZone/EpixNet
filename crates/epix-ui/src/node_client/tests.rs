@@ -236,3 +236,88 @@ async fn a_link_keeps_pointing_at_the_file_that_gets_the_archive() {
     assert_eq!(names(&kept), ["real.zip"]);
     assert_eq!(names(folder.path()), ["kept", "latest.zip"]);
 }
+
+fn stored_archive(paths: &[&str], with_link: bool) -> Vec<u8> {
+    use std::io::{Cursor, Write as _};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    for path in paths {
+        zip.start_file(path, options).unwrap();
+        zip.write_all(b"{}").unwrap();
+    }
+    if with_link {
+        zip.add_symlink("link", "../outside", options).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn invalid_archives_leave_no_directory_or_staging_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let output = folder.path().join("copy");
+    let mut truncated = stored_archive(&["content.json", "child/file.txt"], false);
+    truncated.pop();
+    let mut trailing = stored_archive(&["content.json"], false);
+    trailing.push(0);
+    for (case, body) in [
+        ("truncated footer", truncated),
+        ("trailing bytes", trailing),
+        ("missing manifest", stored_archive(&["index.html"], false)),
+        ("parent path", stored_archive(&["content.json", "../outside"], false)),
+        ("case collision", stored_archive(&["content.json", "A", "a"], false)),
+        ("link", stored_archive(&["content.json"], true)),
+    ] {
+        let node = listen(move |asked| match asked.path.as_str() {
+            NMH_STATUS_PATH => signed_status(asked),
+            _ => http(200, "application/zip", body.len(), &body),
+        })
+        .await;
+        let result = export_directory(node.endpoint, &token(), DASH, &output).await;
+        assert!(matches!(result, Err(Failure::Refused(_))), "{case}: {result:?}");
+        assert!(names(folder.path()).is_empty(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn directory_export_never_replaces_a_destination_even_if_it_appears_during_download() {
+    let folder = tempfile::tempdir().unwrap();
+    let output = folder.path().join("copy");
+    let competing = output.clone();
+    let node = listen(move |asked| match asked.path.as_str() {
+        NMH_STATUS_PATH => signed_status(asked),
+        _ => {
+            // A plain rename can silently replace an empty directory on Unix.
+            std::fs::create_dir(&competing).unwrap();
+            let body = stored_archive(&["content.json"], false);
+            http(200, "application/zip", body.len(), &body)
+        }
+    })
+    .await;
+    assert!(export_directory(node.endpoint, &token(), DASH, &output).await.is_err());
+    assert_eq!(names(folder.path()), ["copy"]);
+    assert!(names(&output).is_empty());
+}
+
+#[tokio::test]
+async fn directory_export_refuses_existing_files_and_dangling_links() {
+    let node = listen(|asked| match asked.path.as_str() {
+        NMH_STATUS_PATH => signed_status(asked),
+        _ => words(),
+    })
+    .await;
+    let folder = tempfile::tempdir().unwrap();
+    let output = folder.path().join("copy");
+    std::fs::write(&output, b"keep").unwrap();
+    assert!(export_directory(node.endpoint, &token(), DASH, &output).await.is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&output).unwrap();
+        std::os::unix::fs::symlink("absent", &output).unwrap();
+        assert!(export_directory(node.endpoint, &token(), DASH, &output).await.is_err());
+        assert!(output.is_symlink());
+    }
+    assert!(node.asked().iter().all(|path| path == NMH_STATUS_PATH));
+    assert_eq!(names(folder.path()), ["copy"]);
+}

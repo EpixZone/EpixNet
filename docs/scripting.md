@@ -8,14 +8,16 @@ assume.
 | --- | --- |
 | The data folder | `--print-data-dir` |
 | The address of a `.epix` name | `--resolve <name.epix>` |
-| A checked copy of a xite | `--export-xite <xite> <file.zip>` |
+| A ZIP of the signed public files | `--export-xite <xite> <file.zip>` |
+| The same files in a new folder | `--export-xite <xite> --directory <folder>` |
 | To know if EpixNet is running | `GET /EpixNet-Internal/Status` |
 | The dashboard port | the `ui_port` file in the data folder |
 
 The three options exist in `epix-server` and in `epix-browser`, with the
 same answers. On Windows and in EpixNet Portable only `epix-browser` is
-installed, so use that one there. All three print their answer and exit.
-They start no node, take no lock and write nothing in the data folder.
+installed, so use that one there. A successful export is silent. The other
+two options print one line. The browser handles all three before starting
+Firefox, the tray or a node. They take no node lock.
 
 Exit codes are the same for all three: `0` for an answer, `1` when there is
 none (the reason is on the standard error), `2` for a command line that is
@@ -102,6 +104,11 @@ As a pattern, after you have ruled out the alias:
 epix-server --resolve talk.epix       # prints the epix1... address on one line
 ```
 
+The answer is the xite address from the name's `EPIXNET` record (type
+65280). A name can also have A, AAAA and MX records. The command ignores
+those records. With only IP or mail records and no cached xite address,
+it exits with code 1 and leaves standard output empty.
+
 The running EpixNet answers. It uses its cache when the entry is fresh, and
 asks the name registry when it is not. It checks the registry's answer the
 same way it does for the browser. Nothing is downloaded.
@@ -127,13 +134,14 @@ the registry does not answer.
 
 ## Saving a xite
 
-Do not copy the xite's folder (see below). Ask for the archive:
+Choose a ZIP file or a new folder. Both commands need a running node.
 
 ```sh
 epix-server --export-xite talk.epix talk.zip
+epix-server --export-xite talk.epix --directory ./talk
 ```
 
-This is the sidebar's **Save as .zip**. The running EpixNet builds the
+Both use the sidebar's **Save as .zip**. The running EpixNet builds the
 archive from the signed `content.json` files and checks the size and hash of
 every file it puts in.
 
@@ -143,6 +151,22 @@ every file it puts in.
   cache files and all keys and settings.
 - Paths in the zip start at the xite's root. There is no folder named after
   the address. Files are stored, not compressed.
+
+### Directory output
+
+With `--directory`, the example creates `./talk/content.json` and the
+rest of the xite under `./talk`. Choose a new path in an existing parent
+folder. An existing file, link or directory, even an empty one, makes the
+command fail without changing it.
+
+The client unpacks the archive as it arrives, without saving a separate ZIP.
+It builds the tree in a temporary folder beside the destination and renames
+it into place only after the whole archive checks out. A failed export
+removes the temporary folder. Killing the process can leave a folder whose
+name starts with `.epix-export-`.
+
+### ZIP output
+
 - The archive is written to `<file>.part` beside the output, and takes the
   output's place in one step after it has arrived whole. A failed export
   leaves an older file as it was and removes the `.part` file. A run that is
@@ -150,6 +174,8 @@ every file it puts in.
   over it.
 - The folder of the output file must exist. A link as the output file is
   written through to the file it names.
+
+### Export errors
 
 The export fails with exit code 1, and says why, when:
 

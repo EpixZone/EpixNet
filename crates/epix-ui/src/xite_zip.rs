@@ -27,7 +27,7 @@ const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_SPOOL_BYTES: u64 = MAX_TOTAL_BYTES + 64 * 1024 * 1024;
+pub(super) const MAX_SPOOL_BYTES: u64 = MAX_TOTAL_BYTES + 64 * 1024 * 1024;
 const MAX_SHARDS: usize = (MAX_ENTRY_BYTES / epix_selfenc::CHUNK_SIZE as u64) as usize + 1;
 
 pub(crate) struct MergeRule {
@@ -327,7 +327,7 @@ impl Root {
 }
 
 #[derive(Default)]
-struct Paths {
+pub(super) struct Paths {
     lower: HashMap<String, (String, bool)>,
     upper: HashMap<String, (String, bool)>,
     count: usize,
@@ -335,7 +335,7 @@ struct Paths {
 }
 
 impl Paths {
-    fn add(&mut self, path: &str) -> Result<(), String> {
+    pub(super) fn add(&mut self, path: &str) -> Result<(), String> {
         validate_path(path)?;
         self.count += 1;
         if self.count > MAX_ENTRIES {
@@ -922,12 +922,7 @@ impl VerifiedWriter<'_> {
     }
 }
 
-fn start<'a>(
-    zip: &'a mut zip::ZipWriter<Spool>,
-    path: &str,
-    size: u64,
-    total: &mut u64,
-) -> Result<VerifiedWriter<'a>, String> {
+pub(super) fn account_file(total: &mut u64, size: u64) -> Result<(), String> {
     *total = total
         .checked_add(size)
         .filter(|n| *n <= MAX_TOTAL_BYTES)
@@ -935,6 +930,16 @@ fn start<'a>(
     if size > MAX_ENTRY_BYTES {
         return Err(unavailable("file exceeds the 8 GiB export limit"));
     }
+    Ok(())
+}
+
+fn start<'a>(
+    zip: &'a mut zip::ZipWriter<Spool>,
+    path: &str,
+    size: u64,
+    total: &mut u64,
+) -> Result<VerifiedWriter<'a>, String> {
+    account_file(total, size)?;
     zip.start_file(
         path,
         zip::write::SimpleFileOptions::default()
@@ -980,6 +985,7 @@ pub(crate) fn build(input: ExportInput, cancelled: Arc<AtomicBool>) -> Result<Fi
         cancelled: cancelled.clone(),
     };
     let mut zip = zip::ZipWriter::new(spool);
+    let planned_count = entries.len();
     let mut total = 0;
     let mut manifest_bytes = 0;
     for entry in entries {
@@ -1044,6 +1050,13 @@ pub(crate) fn build(input: ExportInput, cancelled: Arc<AtomicBool>) -> Result<Fi
     }
     check_cancelled(&cancelled).map_err(unavailable)?;
     root.check_current()?;
+    // The streaming reader treats the maximum ZIP32 count and offset as
+    // ZIP64 markers. The writer only switches automatically above them.
+    if planned_count >= u16::MAX as usize
+        || zip.get_ref().is_some_and(|spool| spool.position == u32::MAX as u64)
+    {
+        zip.set_raw_zip64_extensible_data_sector(Box::default());
+    }
     let mut spool = zip.finish().map_err(unavailable)?;
     spool.file.rewind().map_err(unavailable)?;
     Ok(spool.file)
