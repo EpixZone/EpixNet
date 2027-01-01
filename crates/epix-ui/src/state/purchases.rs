@@ -1,6 +1,7 @@
 //! Host-owned delivery. A guest cannot select recipients, credentials or endpoints.
 mod chain;
 mod ledger;
+mod pages;
 use super::AppState;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chain::{address, hash, Network};
@@ -212,8 +213,7 @@ async fn create(
     let item = item_id(text(&sale.subject, "id")?)?;
     sale.scope(site, item)?;
     let ledger = Ledger::read(app, site).await?;
-    ledger.ensure_capacity()?;
-    if ledger.items.contains_key(item) {
+    if ledger.listing(app, site, item).await?.is_some() {
         return Err("This item already has a sale".into());
     }
     let data = sale.create_data()?;
@@ -245,7 +245,7 @@ async fn create(
 pub(crate) async fn info(app: &AppState, site: &str, params: &Value) -> Result<Value, String> {
     let item = item_id(text(params, "item")?)?;
     let ledger = Ledger::read(app, site).await?;
-    let Some(listing) = ledger.items.get(item) else {
+    let Some(listing) = ledger.listing(app, site, item).await? else {
         return Ok(Value::Null);
     };
     let sale = &listing.offer;
@@ -257,11 +257,17 @@ pub(crate) async fn info(app: &AppState, site: &str, params: &Value) -> Result<V
     view["count"] = json!(state.count);
     if let Some(encoded) = params["recipient"].as_str() {
         let key = hash(&key_bytes(encoded)?);
-        view["paid"] = json!(net.paid(sale, &key).await?);
-        view["delivery"] = json!(listing
-            .deliveries
-            .get(&key)
-            .map(|b| json!({"context":sale.context(),"box":b})));
+        let paid = net.paid(sale, &key).await?;
+        view["paid"] = json!(paid);
+        view["delivery"] = Value::Null;
+        // While the first payment awaits fulfillment this prefix can only
+        // contain unrelated grants. Wait for a signed delivery checkpoint.
+        if paid && listing.next > 0 {
+            view["delivery"] = json!(ledger
+                .delivery(app, site, &sale.id, &key)
+                .await?
+                .map(|b| json!({"context":sale.context(),"box":b})));
+        }
     }
     Ok(view)
 }
@@ -291,7 +297,8 @@ pub(crate) async fn prepare(
     }
     let item = item_id(text(p, "item")?)?;
     let ledger = Ledger::read(app, site).await?;
-    let sale = &ledger.items.get(item).ok_or(WRONG)?.offer;
+    let listing = ledger.listing(app, site, item).await?.ok_or(WRONG)?;
+    let sale = &listing.offer;
     sale.scope(site, item)?;
     if register || p["id"] != sale.id || net.status(sale).await?.closed {
         return Err(WRONG.into());
@@ -303,7 +310,6 @@ pub(crate) async fn prepare(
     if action != "buy" {
         return Err(INVALID.into());
     }
-    ledger.ensure_capacity()?;
     let key = check_recipient(app, site, text(p, "recipient")?).await?;
     if net.paid(sale, &hash(&key)).await? {
         return Err("This recipient already paid".into());
@@ -340,7 +346,11 @@ impl Pass<'_> {
         // commit partial progress, even with a large queue of paid orders.
         self.remaining > 0 && has_time(self.deadline)
     }
-    async fn apply(&mut self, ledger: &mut Ledger, permit: Permit) -> Result<bool, String> {
+    async fn apply(
+        &mut self,
+        old: Option<Listing>,
+        permit: Permit,
+    ) -> Result<Option<Listing>, String> {
         let offer = &permit.offer;
         let item = item_id(text(&offer.subject, "id")?)?.to_owned();
         offer.scope(self.site, &item)?;
@@ -348,8 +358,8 @@ impl Pass<'_> {
         let state = self.net.status(offer).await?;
         (self.authorized)()?;
         let secret = permit.open(self.seed)?;
-        let mut changed = !ledger.items.contains_key(&item);
-        let listing = ledger.items.entry(item).or_insert_with(|| Listing {
+        let mut changed = old.is_none();
+        let mut listing = old.unwrap_or_else(|| Listing {
             offer: offer.clone(),
             next: 0,
             deliveries: BTreeMap::new(),
@@ -366,7 +376,7 @@ impl Pass<'_> {
             self.remaining -= 1;
             changed = true;
         }
-        Ok(changed)
+        Ok(changed.then_some(listing))
     }
 }
 
@@ -387,7 +397,11 @@ pub(crate) async fn activate(app: &Arc<AppState>, site: &str, id: &str) -> Resul
         remaining: 0,
         deadline: Instant::now(),
     };
-    if pass.apply(&mut ledger, request).await? {
+    let old = ledger
+        .listing(app, site, text(&request.offer.subject, "id")?)
+        .await?;
+    if let Some(listing) = pass.apply(old, request).await? {
+        ledger.record(app, site, listing).await?;
         ledger.commit(app, site, pass.authorized).await?;
     }
     Ok(Value::Bool(true))
@@ -451,12 +465,17 @@ impl AppState {
             let request = permit(self, site, &name)?;
             // A wallet may have declined an offer. Only report errors on published
             // offers and finish other deliveries before returning the error.
-            let published = ledger
-                .items
-                .values()
-                .any(|entry| entry.offer.id == request.offer.id);
-            match pass.apply(&mut ledger, request).await {
-                Ok(update) => changed |= update,
+            let old = ledger
+                .listing(self, site, text(&request.offer.subject, "id")?)
+                .await?;
+            let published = old.is_some();
+            match pass.apply(old, request).await {
+                Ok(Some(listing)) => {
+                    authorized()?;
+                    ledger.record(self, site, listing).await?;
+                    changed = true;
+                }
+                Ok(None) => {}
                 Err(error) if published => {
                     authorized()?;
                     result = Err(error);

@@ -1,5 +1,6 @@
 //! A sales grant can only replace this child. Never sign the seller's
 //! general working tree or pick up files dropped into the directory.
+use super::pages::{grant_id, Kind, Pages, PATTERN};
 use super::{AppState, Offer, Permission, INVALID};
 use crate::state::{now_secs, tracker_contribution::Contribution};
 use epix_core::Address;
@@ -12,23 +13,24 @@ use zeroize::Zeroizing;
 pub(super) const CHILD: &str = "data/purchases/content.json";
 const FILE: &str = "data/purchases/ledger.json";
 const CHANGED: &str = "The signed purchase ledger changed or is incomplete";
-const LIMIT: u64 = 64 << 20;
-const MANIFEST_LIMIT: u64 = 256 << 10;
+const MANIFEST_LIMIT: u64 = epix_edx::fetch::MAX_SIGNED_BYTES as u64;
+// Bound legacy imports by what the previous writer could have created.
+const LEGACY_IMPORT_BYTES: u64 = 64 << 20;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Listing {
     pub offer: Offer,
     pub next: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deliveries: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
 pub(super) struct Ledger {
-    pub items: BTreeMap<String, Listing>,
+    pages: Pages,
     original: Option<String>,
     modified: u64,
-    size: u64,
 }
 
 pub(super) async fn root(app: &AppState, site: &str) -> Result<Value, String> {
@@ -37,6 +39,9 @@ pub(super) async fn root(app: &AppState, site: &str) -> Result<Value, String> {
     if manifest["address"] != site
         || rules["files_allowed"] != r"^ledger\.json$"
         || rules["includes_allowed"] != false
+        || rules
+            .get("files_allowed_optional")
+            .is_some_and(|r| r != PATTERN)
         || !epix_content::publisher::requires_owner(&manifest, CHILD)
     {
         return Err("This Xite needs a dedicated owner-signed sales directory".into());
@@ -62,28 +67,80 @@ impl Ledger {
         {
             return Err(CHANGED.into());
         }
-        let data = state.read_xite_file_bounded(site, FILE, LIMIT).await?;
+        let bound = if doc["optional"] == PATTERN {
+            MANIFEST_LIMIT
+        } else {
+            LEGACY_IMPORT_BYTES
+        };
+        let data = state.read_xite_file_bounded(site, FILE, bound).await?;
         let digest = XiteStorage::hash_bytes(&data);
         if signed["size"] != data.len() || signed["sha512"] != digest {
             return Err(CHANGED.into());
         }
-        let items = serde_json::from_slice(&data).map_err(|_| CHANGED)?;
+        let mut pages = Pages::open(doc.get("files_optional"))?;
+        if doc.get("optional").is_some_and(|v| v != PATTERN) {
+            return Err(CHANGED.into());
+        }
+        if serde_json::from_slice::<Value>(&data).map_err(|_| CHANGED)? != directory(&pages) {
+            if doc["files_optional"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+            {
+                return Err(CHANGED.into());
+            }
+            pages = import(&data, site)?;
+        }
         Ok(Self {
-            items,
+            pages,
             original: Some(text),
-            size: data.len() as u64,
             modified,
         })
     }
 
-    // Leave room for outstanding payments and concurrently submitted orders.
-    pub fn ensure_capacity(&self) -> Result<(), String> {
-        if self.size >= LIMIT - (1 << 20) {
-            return Err(
-                "This Xite needs space for existing orders. New checkouts are paused.".into(),
-            );
+    pub async fn listing(
+        &self,
+        app: &AppState,
+        site: &str,
+        item: &str,
+    ) -> Result<Option<Listing>, String> {
+        let Some(row) = self.pages.get(app, site, Kind::Offer, item).await? else {
+            return Ok(None);
+        };
+        let listing: Listing = serde_json::from_value(row).map_err(|_| CHANGED)?;
+        listing.offer.scope(site, item)?;
+        if !listing.deliveries.is_empty() {
+            return Err(CHANGED.into());
         }
-        Ok(())
+        Ok(Some(listing))
+    }
+
+    pub async fn delivery(
+        &self,
+        app: &AppState,
+        site: &str,
+        id: &str,
+        key: &str,
+    ) -> Result<Option<Value>, String> {
+        self.pages
+            .get(app, site, Kind::Grant, &grant_id(id, key))
+            .await
+    }
+
+    pub async fn record(
+        &mut self,
+        app: &AppState,
+        site: &str,
+        mut listing: Listing,
+    ) -> Result<(), String> {
+        for (recipient, packet) in std::mem::take(&mut listing.deliveries) {
+            let key = grant_id(&listing.offer.id, &recipient);
+            self.pages
+                .put(app, site, Kind::Grant, key, Value::String(packet))
+                .await?;
+        }
+        let key = super::text(&listing.offer.subject, "id")?.to_owned();
+        let row = serde_json::to_value(listing).map_err(|_| INVALID)?;
+        self.pages.put(app, site, Kind::Offer, key, row).await
     }
 
     fn unchanged(&self, storage: &XiteStorage) -> Result<(), String> {
@@ -142,10 +199,7 @@ impl Ledger {
         site: &str,
         authorized: Permission<'_>,
     ) -> Result<(), String> {
-        let data = serde_json::to_vec(&self.items).map_err(|_| INVALID)?;
-        if data.len() as u64 > LIMIT {
-            return Err("Purchase ledger exceeds the node's transfer limit".into());
-        }
+        let data = serde_json::to_vec(&directory(&self.pages)).map_err(|_| INVALID)?;
         let addr = Address::parse(site.to_string()).map_err(|_| INVALID)?;
         let guard = app.acquire_manifest_guard(site, CHILD).await?;
         let parent = root(app, site).await?;
@@ -156,6 +210,7 @@ impl Ledger {
         let modified = (now_secs().max(0) as u64).max(self.modified.checked_add(1).ok_or(INVALID)?);
         let mut child = json!({
             "address":site,"inner_path":CHILD,"modified":modified,
+            "optional":PATTERN,"files_optional":self.pages.descriptors()?,
             "files":{"ledger.json":{"size":data.len(),"sha512":XiteStorage::hash_bytes(&data),
             "b3":epix_blob::ObjId::of(&data).to_string()}}
         });
@@ -165,11 +220,16 @@ impl Ledger {
             if user.xite_privatekey(site).as_deref() != Some(private.as_str()) {
                 return Err(CHANGED.into());
             }
-            self.unchanged(&storage)
+            self.unchanged(&storage)?;
+            self.pages.unchanged(&storage)
         };
         verify()?;
         epix_content::publisher::sign_include(&parent, &mut child, &private, &seed)?;
-        let pending = outbox(&epix_content::dumps_content(&child));
+        let signed = epix_content::dumps_content(&child);
+        if signed.len() as u64 > MANIFEST_LIMIT {
+            return Err("Purchase manifest exceeds the signed Xite metadata limit".into());
+        }
+        let pending = outbox(&signed);
         super::store(app, site)?
             .write_atomic_durable(&pending, b"pending")
             .map_err(|_| CHANGED)?;
@@ -182,6 +242,7 @@ impl Ledger {
                 file: FILE,
                 child,
                 data: &data,
+                optional: &self.pages.writes,
                 guard,
             },
             &verify,
@@ -208,14 +269,32 @@ async fn dispatch(
         .map_err(|_| CHANGED.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn stop_new_payments_before_the_delivery_limit() {
-        let mut ledger = Ledger::default();
-        assert!(ledger.ensure_capacity().is_ok());
-        ledger.size = LIMIT - 1024;
-        assert!(ledger.ensure_capacity().is_err());
-    }
+fn directory(pages: &Pages) -> Value {
+    json!({"version":2,"offers":pages.offers()})
 }
+
+// The first successful write commits all legacy deliveries and their exact
+// cursors together. Reading alone never publishes or changes the old files.
+fn import(data: &[u8], site: &str) -> Result<Pages, String> {
+    let listings: BTreeMap<String, Listing> = serde_json::from_slice(data).map_err(|_| CHANGED)?;
+    let mut grants = BTreeMap::new();
+    let mut offers = BTreeMap::new();
+    for (item, mut listing) in listings {
+        listing.offer.scope(site, &item)?;
+        for (recipient, packet) in std::mem::take(&mut listing.deliveries) {
+            grants.insert(
+                grant_id(&listing.offer.id, &recipient),
+                Value::String(packet),
+            );
+        }
+        offers.insert(item, serde_json::to_value(listing).map_err(|_| INVALID)?);
+    }
+    let mut pages = Pages::default();
+    pages.replace(Kind::Offer, "", offers)?;
+    pages.replace(Kind::Grant, "", grants)?;
+    Ok(pages)
+}
+
+#[cfg(test)]
+#[path = "tests/ledger.rs"]
+mod tests;

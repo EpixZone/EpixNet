@@ -52,13 +52,20 @@ wildcard rule that delegates writes to users.
     "signers_required": 1,
     "hybrid_owner": true,
     "includes_allowed": false,
-    "files_allowed": "^ledger\\.json$"
+    "files_allowed": "^ledger\\.json$",
+    "files_allowed_optional": "^pages/[og]-[0-9a-f]{1,64}\\.json$"
   }
 }
 ```
 
-Initialize `data/purchases/ledger.json` to `{}` and the child manifest to
-`{"files":{}}`. Sign the root first, then the child. On a cloneable Xite
+Initialize `data/purchases/ledger.json` to `{"version":2,"offers":[]}`.
+Use this empty child manifest to keep the pages optional.
+
+```json
+{"files":{},"optional":"^pages/[og]-[0-9a-f]{1,64}\\.json$"}
+```
+
+Sign the root first, then the child. On a cloneable Xite
 ship these empty files in `data-default/purchases/` with the child named
 `content.json-default`. Never seed a clone with a seller's existing orders.
 
@@ -147,14 +154,34 @@ contract transfers funds immediately without escrow or a delivery refund.
 The node encrypts each local authorization with a Xite-specific key
 derived from the seller's profile. Retain that profile and its private
 `purchases` directory. Reconciliation processes bounded batches, including
-orders placed while the seller was offline. A signed ledger checkpoint
-holds the next order and recipient packets together. The Xite's other
-files and manifests are never signed by this job.
+orders placed while the seller was offline. The seller can close an offer while
+deliveries are pending. The next job still checks those orders.
 
-Unlimited offers have no fixed buyer count on chain. This version uses
-one signed delivery ledger per Xite with a 64 MiB transfer limit. Nodes
-pause new checkout and offer preparation at 63 MiB. Direct contract
-calls can still send payments, so monitor
-its size and close offers with room for outstanding deliveries. For larger
-catalogs, start a separate selling Xite before reaching that limit. Keep
-the original Xite available for past buyers.
+## How the delivery pages work
+
+The owner signs one dedicated child manifest. Its required `ledger.json`
+contains the format version and the occupied offer prefixes. The child
+pins the size, SHA-512 digest and BLAKE3 object ID of each optional page.
+No order history is required to open a Xite.
+
+- Offer pages (`pages/o-<prefix>.json`) map item IDs to terms and the next
+  undelivered order. Route by the Xite file hash of the UTF-8 item ID.
+- Grant pages (`pages/g-<prefix>.json`) map a sale and recipient to a sealed
+  key. Route by the Xite file hash of the offer ID, a slash and the
+  lowercase hexadecimal recipient hash without its 0x prefix. The offer
+  ID includes its 0x prefix. Only fetch that page after confirming payment.
+
+The file hash is the first 32 bytes of SHA-512 in lowercase hexadecimal.
+Each page holds at most 256 entries and 512 KiB. Prefixes start at one
+hex digit. When a page fills, the node splits just that page by the next
+digit. No page is an ancestor of another in the same directory of offers
+or grants. Readers select the matching prefix from the signed file map.
+
+The node stages changed pages with the directory and order cursor in one
+manifest transaction. It refuses to sign over local edits. Previous
+single-file ledgers retain their cursors and grants on the next successful
+write. No contract upgrade or repeat payment is needed.
+
+The node applies no aggregate grant byte limit. The usual Xite storage
+policy and the protocol limit on a single signed manifest still apply.
+The manifest grows by one descriptor per occupied page.
