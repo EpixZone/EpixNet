@@ -13704,9 +13704,9 @@ impl AppState {
         // synchronous critical section under the tree and registry guards.
         let mut xites = self.xites.write().await;
         let previous_declarations = self.verified_object_declarations_for(canonical);
-        let commit_result = self.promote_root_locked(
+        let commit_result = signing_io(|| self.promote_root_locked(
             &root, &xites, &databases, &mut commit_xite, archive, store.as_ref(),
-        );
+        ));
         let mut adoption = RootAdoption::default();
         if commit_result.is_ok() {
             self.withhold_replaced_files(canonical, &previous_declarations, &verified_index.declarations);
@@ -14785,6 +14785,11 @@ impl AppState {
         before_promotion: Option<&(dyn Fn() -> Result<(), String> + Send + Sync)>,
     ) -> Result<Vec<String>, String> {
         let ChildCandidate { key, xite, inner_path, bytes, files, transaction } = candidate;
+        // A signed child is still a local draft until the root pins it.
+        // Retain the prior authority and its Store claims in the meantime.
+        // Replaced branches no longer match their old digests and cannot
+        // be read through the old index. The new payloads cannot serve yet.
+        let file_draft = before_promotion.is_some() && transaction.lease.content["file_tree"] == 1;
         let lease = &transaction.lease;
         if lease.governing != inner_path || epix_blob::ObjId::of(bytes) != lease.digest {
             return Err("child commit transaction does not match the signed candidate".into());
@@ -14929,10 +14934,12 @@ impl AppState {
                 check()?;
             }
             signing_io(|| {
-                let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
-                    retirement::changes(inner_path, old, Some(&lease.content))
-                }).unwrap_or_default();
-                self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
+                if !file_draft {
+                    let withdrawals = self.with_verified_manifest(&lease.canonical, inner_path, |old| {
+                        retirement::changes(inner_path, old, Some(&lease.content))
+                    }).unwrap_or_default();
+                    self.queue_retirements(&lease.canonical, &xite.storage, withdrawals)?;
+                }
                 let mut promotion = Self::begin_staged_promotion(
                     &xite.storage,
                     transaction,
@@ -14945,49 +14952,31 @@ impl AppState {
                     .storage
                     .path(inner_path)
                     .map_err(|error| error.to_string())?;
-                if let Err(error) = promotion.apply() {
-                    let rollback = promotion.rollback(&xite.storage, inner_path);
-                    return Err(match rollback {
-                        Ok(()) => format!("could not apply child promotion: {error}"),
-                        Err(rollback) => {
-                            format!("{error}; child promotion rollback also failed: {rollback}")
-                        }
-                    });
-                }
-                if let Err(error) = commit_xite.commit_prepared_archive_update(prepared) {
-                    let rollback = promotion.rollback(&xite.storage, inner_path);
-                    return Err(match rollback {
-                        Ok(()) => format!("could not commit child manifest: {error}"),
-                        Err(rollback) => {
-                            format!("{error}; child manifest rollback also failed: {rollback}")
-                        }
-                    });
-                }
-                if let Err(error) = promotion.mark_manifest_committed(&governing_path) {
-                    let rollback = promotion.rollback(&xite.storage, inner_path);
-                    return Err(match rollback {
-                        Ok(()) => format!(
-                            "could not persist committed child promotion phase: {error}"
-                        ),
-                        Err(rollback) => format!(
-                            "could not persist committed child promotion phase: {error}; rollback also failed: {rollback}"
-                        ),
-                    });
-                }
-                if let Err(error) = self.refresh_verified_governing_paths(
-                    key,
-                    &lease.canonical,
-                    &xite.storage,
-                    inner_path,
-                    (&parent_path, &parent_chain),
-                    &lease.content,
-                ) {
-                    let rollback = promotion.rollback(&xite.storage, inner_path);
-                    return Err(match rollback {
-                        Ok(()) => format!("verified declaration refresh failed: {error}"),
-                        Err(rollback) => format!(
-                            "verified declaration refresh failed: {error}; child rollback also failed: {rollback}"
-                        ),
+                // Roll back the same staged files and signed header on
+                // any failure, including an in-memory authority refresh.
+                let commit = || -> Result<(), String> {
+                    promotion.apply()
+                        .map_err(|error| format!("could not apply child promotion: {error}"))?;
+                    commit_xite.commit_prepared_archive_update(prepared)
+                        .map_err(|error| format!("could not commit child manifest: {error}"))?;
+                    promotion.mark_manifest_committed(&governing_path)
+                        .map_err(|error| format!("could not persist committed child promotion phase: {error}"))?;
+                    if !file_draft {
+                        self.refresh_verified_governing_paths(
+                            key,
+                            &lease.canonical,
+                            &xite.storage,
+                            inner_path,
+                            (&parent_path, &parent_chain),
+                            &lease.content,
+                        ).map_err(|error| format!("verified declaration refresh failed: {error}"))?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = commit() {
+                    return Err(match promotion.rollback(&xite.storage, inner_path) {
+                        Ok(()) => error,
+                        Err(rollback) => format!("{error}; child promotion rollback also failed: {rollback}"),
                     });
                 }
                 let (promoted, warnings, retired) = promotion.finish(transaction);
@@ -15020,11 +15009,7 @@ impl AppState {
         }
         if first_slot {
             self.register_xid_slot(lease, &xite.storage).await;
-        } else if before_promotion.is_none() || lease.content["file_tree"] != 1 {
-            // A locally signed file index is a draft until the parent pins
-            // it. The refresh above already withdrew the old serving paths.
-            // Reconcile object ownership once at root promotion, otherwise
-            // one changed leaf evicts and reimports the entire directory.
+        } else if !file_draft {
             self.register_new_manifest_objects(
                 &lease.canonical, &xite.storage, transaction, Vec::new(),
             ).await;
@@ -31708,6 +31693,41 @@ impl AppState {
         })
     }
 
+    fn stage_signed_edits(
+        transaction: &ManifestTransaction,
+        storage: &XiteStorage,
+        prepared: &epix_xite::xite::PreparedChildSign,
+        edits: &[SignedFileWrite],
+    ) -> Result<(), String> {
+        let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
+        for (inner_path, bytes) in prepared.pruned_files() {
+            let staged_inner = transaction
+                .lease
+                .register_staged_bytes(storage, inner_path, bytes)?;
+            stage_storage
+                .write_atomic_durable(&staged_inner, bytes)
+                .map_err(|error| error.to_string())?;
+        }
+        for edit in edits {
+            let Some(expected) = edit.expected.as_deref() else { continue };
+            if expected == edit.bytes {
+                continue;
+            }
+            // Preserve the first JSON version until the existing inline diff
+            // publisher consumes it. The snapshot is committed with the edit,
+            // so a rejected signature cannot leave even a transient draft.
+            let old_path = format!("{}-old", edit.inner_path);
+            if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
+                let staged_inner = transaction.lease.register_staged_bytes(
+                    storage, &old_path, expected,
+                )?;
+                stage_storage.write_atomic_durable(&staged_inner, expected)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     async fn sign_user_content_owned(
         &self,
         address: &str,
@@ -31838,35 +31858,7 @@ impl AppState {
                 _manifest: Some(manifest),
             },
         )?;
-        let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
-        signing_io(|| {
-            for (inner_path, bytes) in prepared.pruned_files() {
-                let staged_inner = transaction
-                    .lease
-                    .register_staged_bytes(&storage, inner_path, bytes)?;
-                stage_storage
-                    .write_atomic_durable(&staged_inner, bytes)
-                    .map_err(|error| error.to_string())?;
-            }
-            for edit in &edits {
-                let Some(expected) = edit.expected.as_deref() else { continue };
-                if expected == edit.bytes {
-                    continue;
-                }
-                // Preserve the first JSON version until the existing inline diff
-                // publisher consumes it. The snapshot is committed with the edit,
-                // so a rejected signature cannot leave even a transient draft.
-                let old_path = format!("{}-old", edit.inner_path);
-                if edit.inner_path.ends_with(".json") && !storage.exists(&old_path) {
-                    let staged_inner = transaction.lease.register_staged_bytes(
-                        &storage, &old_path, expected,
-                    )?;
-                    stage_storage.write_atomic_durable(&staged_inner, expected)
-                        .map_err(|error| error.to_string())?;
-                }
-            }
-            Ok::<_, String>(())
-        })?;
+        signing_io(|| Self::stage_signed_edits(&transaction, &storage, &prepared, &edits))?;
         drop(tree);
         // A fresh root could still authorize the same key. Bind this UI
         // confirmation to the original root across the lock handoff too.

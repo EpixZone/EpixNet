@@ -4382,6 +4382,68 @@ enum Pumped {
     Lagged,
 }
 
+/// Routing a merged event can wait on a root promotion. Keep one ordered
+/// stream of notifications while the socket continues accepting commands
+/// and sending replies, including the wrapper's keepalive.
+fn notifications(
+    session: &WsSession,
+    events: tokio::sync::mpsc::UnboundedReceiver<Pumped>,
+) -> impl futures_util::Stream<Item = String> + '_ {
+    futures_util::stream::unfold(events, move |mut queue| async move {
+        while let Some(item) = queue.recv().await {
+            match item {
+                Pumped::Event(event) => {
+                    if let Some(payload) = notification_payload(session, event).await {
+                        return Some((payload, queue));
+                    }
+                }
+                // Repair any closing "updated" event lost before the pump.
+                Pumped::Lagged => session.state.push_missed_update_results(session.id).await,
+            }
+        }
+        None
+    })
+}
+
+async fn notification_payload(session: &WsSession, ev: state::UiEvent) -> Option<String> {
+    if ev.exclude == Some(session.id) {
+        return None;
+    }
+    let state = &session.state;
+    let bound = session.xite.as_deref();
+    if let Some(only) = ev.only {
+        if only != session.id {
+            return None;
+        }
+        if let (Some(target), Some(xite)) = (&ev.target, bound) {
+            if target != xite && merger_receives(state, bound, target).await {
+                return Some(merger_payload(state, bound, ev.payload).await);
+            }
+        }
+        return Some(ev.payload);
+    }
+    let channel = ev.channel.as_deref();
+    if channel.is_some_and(|ch| !session.in_channel(ch)) {
+        return None;
+    }
+    if let Some(target) = ev.target.as_deref() {
+        if bound != Some(target) && !channel.is_some_and(|ch| session.in_allsite(ch)) {
+            if !merger_receives(state, bound, target).await {
+                return None;
+            }
+            return Some(merger_payload(state, bound, ev.payload).await);
+        }
+    }
+    if channel == Some("serverChanged") && session.direct_desktop() {
+        let mut event = serde_json::from_str::<Value>(&ev.payload).ok()?;
+        if event["cmd"] == "setServerInfo" {
+            session.scope_browser_info(&mut event["params"]);
+        }
+        return Some(event.to_string());
+    }
+    Some(ev.payload)
+}
+
 async fn handle_ws(
     socket: WebSocket,
     ctx: Ctx,
@@ -4406,7 +4468,7 @@ async fn handle_ws(
     // connection's own unbounded queue can't fall behind, so nothing is
     // dropped (EpixNet writes to each websocket's own queue the same way).
     let mut broadcast_rx = ctx.state.subscribe_events();
-    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Pumped>();
+    let (event_tx, events) = tokio::sync::mpsc::unbounded_channel::<Pumped>();
     let bound_xite = session.xite.clone();
     let pump = tokio::spawn(async move {
         loop {
@@ -4439,6 +4501,8 @@ async fn handle_ws(
             ctx.state.deliver_payload_to(session.id, payload);
         }
     }
+    let events = notifications(&session, events);
+    tokio::pin!(events);
     let (mut sink, mut stream) = socket.split();
     // Replies from concurrently-running command handlers (the sink has one
     // writer: this loop).
@@ -4472,102 +4536,17 @@ async fn handle_ws(
                     _ => break, // stream closed or errored
                 }
             }
-            // A finished command's response.
+            // Both sources use one writer. A pending route lookup remains
+            // in the stream when an incoming command wins this select.
             Some(reply) = replies.recv() => {
                 if sink.send(Message::Text(reply.into())).await.is_err() {
                     break;
                 }
             }
-            // Server -> xite pushed events (setSiteInfo, setAnnouncerInfo, …).
-            event = events.recv() => {
-                match event {
-                    Some(Pumped::Event(ev)) => {
-                        // Per-connection routing first: an event caused by this
-                        // connection's own command is never echoed back to it
-                        // (EpixNet's `ws != self` - the page already knows what
-                        // it did, and the echo re-renders it mid-interaction),
-                        // and a single-recipient event reaches only its
-                        // addressee (EpixNet's `self.cmd`).
-                        if ev.exclude == Some(session.id) {
-                            continue;
-                        }
-                        if let Some(only) = ev.only {
-                            if only != session.id {
-                                continue;
-                            }
-                            let merged = match (&ev.target, session.xite.as_deref()) {
-                                (Some(addr), Some(xite)) if addr != xite => {
-                                    merger_receives(&ctx.state, Some(xite), addr).await
-                                }
-                                _ => false,
-                            };
-                            let payload = if merged {
-                                merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
-                            } else {
-                                ev.payload
-                            };
-                            if sink.send(Message::Text(payload.into())).await.is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                        // Deliver only if the connection joined the event's
-                        // channel (ungated events always pass) and it is for this
-                        // connection's xite (untargeted events always pass).
-                        let channel_ok = match &ev.channel {
-                            None => true,
-                            Some(ch) => session.in_channel(ch),
-                        };
-                        // None: not for this connection. Some(true): a merged
-                        // xite's event on its merger's page.
-                        let delivery = match (&ev.target, &ev.channel) {
-                            (None, _) => Some(false),
-                            // Bound xite matches, or the connection joined this
-                            // channel for all xites (channelJoinAllsite), or the
-                            // event is for a xite merged into this connection's
-                            // merger xite (EpixNet forwards merged xites' events
-                            // to their merger's sockets - Git Epix's repo pages
-                            // track their repo xite's download this way).
-                            (Some(addr), channel) => {
-                                if session.xite.as_deref() == Some(addr.as_str())
-                                    || channel.as_deref().is_some_and(|ch| session.in_allsite(ch))
-                                {
-                                    Some(false)
-                                } else if merger_receives(&ctx.state, session.xite.as_deref(), addr).await {
-                                    Some(true)
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-                        let Some(merged) = delivery.filter(|_| channel_ok) else {
-                            continue;
-                        };
-                        let payload = if merged {
-                            merger_payload(&ctx.state, session.xite.as_deref(), ev.payload).await
-                        } else if ev.channel.as_deref() == Some("serverChanged") && session.direct_desktop() {
-                            // Apply the same connection scope as a serverInfo request.
-                            let Ok(mut event) = serde_json::from_str::<Value>(&ev.payload) else { continue };
-                            if event["cmd"] == "setServerInfo" {
-                                session.scope_browser_info(&mut event["params"]);
-                            }
-                            event.to_string()
-                        } else {
-                            ev.payload
-                        };
-                        if sink.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    // Events were dropped before reaching this connection's
-                    // queue. Re-send the closing `updated` event for every
-                    // finished xite: if the drop swallowed one, its row's
-                    // "Updating..." pill would never clear (a harmless extra
-                    // "Updated!" flash otherwise).
-                    Some(Pumped::Lagged) => {
-                        ctx.state.push_missed_update_results(session.id).await;
-                    }
-                    None => break, // pump ended (state shutting down)
+            event = events.next() => {
+                let Some(payload) = event else { break };
+                if sink.send(Message::Text(payload.into())).await.is_err() {
+                    break;
                 }
             }
         }

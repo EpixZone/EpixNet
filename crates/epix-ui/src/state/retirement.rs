@@ -200,6 +200,29 @@ impl Revision {
             || declared(VerifiedDeclarationSection::Merged).is_some()
     }
 
+    /// Request just the missing proof. The signed replacement may have
+    /// left this file unchanged even though its parent pin changed.
+    fn pending_proof(
+        &self,
+        state: &AppState,
+        site: &str,
+        storage: &XiteStorage,
+        root: &Value,
+    ) -> Option<(String, String)> {
+        if self.local_author {
+            return None;
+        }
+        let digest = page_digest(root, &self.governing)?;
+        let missing = state.with_verified_manifest(site, &self.governing, |unit| {
+            missing_proof(storage, root, unit, self)
+        });
+        match missing {
+            None => Some((self.governing.clone(), digest.to_string())),
+            Some(true) => Some((self.path.clone(), String::new())),
+            Some(false) => None,
+        }
+    }
+
     // Caller holds the Xite tree. Preserve shared objects before unlinking
     // their canonical backing file, including independently pinned copies.
     fn retire(
@@ -460,25 +483,13 @@ impl AppState {
             let count = files.len();
             for file in files {
                 affected.add_hash(&file.sha512);
-                if let Some(digest) = page_digest(&root, &file.governing) {
-                    if !owned && !file.local_author {
-                        let proof =
-                            state.with_verified_manifest(&canonical, &file.governing, |unit| {
-                                missing_proof(&disk, &root, unit, &file)
-                            });
-                        match proof {
-                            None => {
-                                pages.insert(file.governing.clone(), digest.to_string());
-                            }
-                            Some(true) => {
-                                pages.insert(file.path.clone(), String::new());
-                            }
-                            Some(false) => {}
-                        }
-                        if proof != Some(false) {
-                            retry.insert(file);
-                            continue;
-                        }
+                if !owned {
+                    if let Some((path, digest)) =
+                        file.pending_proof(&state, &canonical, &disk, &root)
+                    {
+                        pages.insert(path, digest);
+                        retry.insert(file);
+                        continue;
                     }
                 }
                 let complete = disk.present_at_size(&file.path, file.size);

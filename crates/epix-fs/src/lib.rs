@@ -222,6 +222,57 @@ fn has_manifest(directory: &Path) -> io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+impl XiteWalk {
+    fn checked_metadata(
+        self,
+        path: &Path,
+        index: usize,
+        visited: &mut usize,
+        limit: usize,
+    ) -> io::Result<std::fs::Metadata> {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let metadata = std::fs::symlink_metadata(path)?;
+        if self != Self::ChildManifests || !metadata.is_file() || path.ends_with("content.json") {
+            *visited = visited.saturating_add(1);
+        }
+        if index >= limit || *visited > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("xite walk exceeds {limit} entries"),
+            ));
+        }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("xite walk crosses a reparse point: {}", path.display()),
+            ));
+        }
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("xite walk found a non-regular entry: {}", path.display()),
+            ));
+        }
+        Ok(metadata)
+    }
+
+    fn record_file(self, relative: &Path, files: &mut Vec<String>) -> io::Result<()> {
+        if self == Self::ChildManifests
+            && (!relative.ends_with("content.json") || relative == Path::new("content.json"))
+        {
+            return Ok(());
+        }
+        let path = relative
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "xite path is not UTF-8"))?;
+        files.push(path.replace('\\', "/"));
+        Ok(())
+    }
+}
+
 /// Keep the same scope and bounds as the Unix descriptor-based walk.
 #[cfg(windows)]
 pub fn list_xite_files_beneath(
@@ -229,66 +280,30 @@ pub fn list_xite_files_beneath(
     max_entries: usize,
     walk: XiteWalk,
 ) -> io::Result<Vec<String>> {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
     let root = if root.is_absolute() {
         root.to_path_buf()
     } else {
         std::env::current_dir()?.join(root)
     };
     let root_handle = pin_windows_directory(&root)?;
-    let mut stack = vec![(root.clone(), std::path::PathBuf::new(), root_handle)];
+    let mut stack = vec![(root, std::path::PathBuf::new(), root_handle)];
     let mut files = Vec::new();
     let mut visited = 0usize;
     while let Some((absolute, relative, directory_handle)) = stack.pop() {
         let entries = std::fs::read_dir(&absolute)?;
         for (index, entry) in entries.enumerate() {
-            let entry = entry?;
-            let name = entry.file_name();
+            let name = entry?.file_name();
             let child_absolute = absolute.join(&name);
             let child_relative = relative.join(&name);
-            let metadata = std::fs::symlink_metadata(&child_absolute)?;
-            if walk != XiteWalk::ChildManifests || !metadata.is_file() || name == "content.json" {
-                visited = visited.saturating_add(1);
+            let metadata =
+                walk.checked_metadata(&child_absolute, index, &mut visited, max_entries)?;
+            if metadata.is_file() {
+                walk.record_file(&child_relative, &mut files)?;
+                continue;
             }
-            if index >= max_entries || visited > max_entries {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("xite walk exceeds {max_entries} entries"),
-                ));
-            }
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("xite walk crosses a reparse point: {}", child_absolute.display()),
-                ));
-            }
-            if metadata.is_dir() {
-                let child_handle = pin_windows_directory(&child_absolute)?;
-                if walk == XiteWalk::SigningUnit && has_manifest(&child_absolute)? {
-                    continue;
-                }
-                stack.push((child_absolute, child_relative, child_handle));
-            } else if metadata.is_file() {
-                if walk == XiteWalk::ChildManifests
-                    && (name != "content.json" || relative.as_os_str().is_empty())
-                {
-                    continue;
-                }
-                files.push(
-                    child_relative
-                        .to_str()
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "xite path is not UTF-8")
-                        })?
-                        .replace('\\', "/"),
-                );
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("xite walk found a non-regular entry: {}", child_absolute.display()),
-                ));
+            let handle = pin_windows_directory(&child_absolute)?;
+            if walk != XiteWalk::SigningUnit || !has_manifest(&child_absolute)? {
+                stack.push((child_absolute, child_relative, handle));
             }
         }
         drop(directory_handle);

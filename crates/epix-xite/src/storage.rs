@@ -178,13 +178,56 @@ fn has_manifest(dir: &std::fs::File) -> std::io::Result<bool> {
 }
 
 #[cfg(unix)]
+impl Walk {
+    // Count every entry locally. The manifest inventory only charges
+    // directories and manifests against the global budget.
+    fn checked_type(
+        self,
+        file: &std::fs::File,
+        path: &Path,
+        local: usize,
+        visited: &mut usize,
+        limit: usize,
+    ) -> std::io::Result<rustix::fs::FileType> {
+        let stat = rustix::fs::fstat(file).map_err(std::io::Error::from)?;
+        let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+        if self != Self::ChildManifests || !kind.is_file() || path.ends_with("content.json") {
+            *visited = visited.saturating_add(1);
+        }
+        if local > limit || *visited > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("xite walk exceeds {limit} entries"),
+            ));
+        }
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("xite walk found a non-regular entry: {}", path.display()),
+            ));
+        }
+        Ok(kind)
+    }
+
+    fn record_file(self, child: &Path, files: &mut Vec<String>) -> std::io::Result<()> {
+        let path = child.to_str().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "xite path is not UTF-8")
+        })?;
+        if self != Self::ChildManifests || path.ends_with("/content.json") {
+            files.push(path.to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn list_regular_files_from(
     root: std::fs::File,
     prefix: &str,
     max_entries: usize,
     walk: Walk,
 ) -> std::io::Result<Vec<String>> {
-    use rustix::fs::{Dir, FileType, Mode, OFlags};
+    use rustix::fs::{Dir, Mode, OFlags};
     use std::os::unix::ffi::OsStrExt;
 
     // Resume each parent after its child. Entries across a wide layer of
@@ -193,59 +236,31 @@ fn list_regular_files_from(
     let mut files = Vec::new();
     let mut visited = 0usize;
     while let Some((directory, relative, local)) = stack.last_mut() {
-        if let Some(entry) = directory.next() {
-            let entry = entry.map_err(std::io::Error::from)?;
-            let name_bytes = entry.file_name().to_bytes();
-            if name_bytes == b"." || name_bytes == b".." {
-                continue;
-            }
-            *local = local.saturating_add(1);
-            let name = std::ffi::OsStr::from_bytes(name_bytes);
-            let opened = rustix::fs::openat(
-                directory.fd()?,
-                name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map(std::fs::File::from)
-            .map_err(std::io::Error::from)?;
-            let metadata = rustix::fs::fstat(&opened).map_err(std::io::Error::from)?;
-            let file_type = FileType::from_raw_mode(metadata.st_mode);
-            // A manifest inventory retains only directories and manifests.
-            // Bound those globally and all entries per directory. Payloads
-            // in unrelated signed directories do not exhaust each other's
-            // budget. General and signing walks still count every entry.
-            if walk != Walk::ChildManifests || !file_type.is_file() || name_bytes == b"content.json" {
-                visited = visited.saturating_add(1);
-            }
-            if *local > max_entries || visited > max_entries {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("xite walk exceeds {max_entries} entries"),
-                ));
-            }
-            if file_type.is_dir() {
-                if walk == Walk::SigningUnit && has_manifest(&opened)? {
-                    continue;
-                }
-                let child = relative.join(name);
-                stack.push((Dir::new(opened)?, child, 0));
-            } else if file_type.is_file() {
-                let child = relative.join(name);
-                let path = child.to_str().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "xite path is not UTF-8")
-                })?;
-                if walk != Walk::ChildManifests || path.ends_with("/content.json") {
-                    files.push(path.to_string());
-                }
-            } else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("xite walk found a non-regular entry: {}", relative.join(name).display()),
-                ));
-            }
-        } else {
+        let Some(entry) = directory.next() else {
             stack.pop();
+            continue;
+        };
+        let entry = entry.map_err(std::io::Error::from)?;
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        *local = local.saturating_add(1);
+        let name = std::ffi::OsStr::from_bytes(name_bytes);
+        let opened = rustix::fs::openat(
+            directory.fd()?,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(std::fs::File::from)
+        .map_err(std::io::Error::from)?;
+        let child = relative.join(name);
+        let kind = walk.checked_type(&opened, &child, *local, &mut visited, max_entries)?;
+        if kind.is_file() {
+            walk.record_file(&child, &mut files)?;
+        } else if walk != Walk::SigningUnit || !has_manifest(&opened)? {
+            stack.push((Dir::new(opened)?, child, 0));
         }
     }
     files.sort();

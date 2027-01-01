@@ -306,6 +306,61 @@ mod file_tree_transport {
     }
 
     #[tokio::test]
+    async fn signing_does_not_block_keepalives_or_reorder_notifications() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_data_dir("signing", dir.path());
+        let site = "1Page";
+        let storage = XiteStorage::new(dir.path().join(site));
+        state
+            .add_xite(
+                site,
+                XiteEntry {
+                    storage,
+                    content: Some(json!({"address": site})),
+                },
+            )
+            .await;
+        let (key, _) = state.wrapper_keys(site).await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let router = crate::UiServer::new(state.clone()).router();
+        let task = tokio::spawn(async move { axum::serve(server, router).await.unwrap() });
+        let url = format!("ws://{addr}/EpixNet-Internal/Websocket?wrapper_key={key}");
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let ping = |id| Message::Text(json!({"cmd":"ping","id":id}).to_string().into());
+        let (mut out, mut incoming) = socket.split();
+        async fn receive<S: futures_util::Stream + Unpin>(stream: &mut S) -> S::Item {
+            tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        out.send(ping(1)).await.unwrap();
+        let frame = receive(&mut incoming).await.unwrap();
+        assert!(frame.to_text().unwrap().contains("Pong!"));
+        // Simulate a long root promotion. Routing an unrelated event must
+        // wait to check merger permissions without stalling this socket.
+        let registry = state.xites.write().await;
+        state.push_event("other", json!({}), None, Some("1Other".into()));
+        for name in ["first", "second"] {
+            state.push_event(name, json!({}), None, Some(site.into()));
+        }
+        tokio::task::yield_now().await;
+        out.send(ping(2)).await.unwrap();
+        let response = receive(&mut incoming).await.unwrap();
+        assert!(response.to_text().unwrap().contains("Pong!"));
+        drop(registry);
+        for name in ["first", "second"] {
+            let frame = receive(&mut incoming).await.unwrap();
+            let event: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(event["cmd"], name);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn demand_fetches_one_proof_and_sync_all_resumes_remaining_leaves() {
         let dir = tempfile::tempdir().unwrap();
         let storage = XiteStorage::new(dir.path().join("site"));
