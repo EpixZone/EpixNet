@@ -41,7 +41,9 @@ async function approve(port, xite, expected) {
     const browser = await chromium.connect(launch.wsEndpoint());
     const context = await browser.newContext({viewport:{width:1100,height:900}});
     const origin = "http://127.0.0.1:" + port;
-    const localOrigins = new Set([origin, "http://epix-" + xite + ".localhost:" + port]);
+    // Native Xite addresses already fill one DNS label.
+    const label = xite.length === 63 ? xite : "epix-" + xite;
+    const localOrigins = new Set([origin, "http://" + label + ".localhost:" + port]);
     await context.route("**/*", route => localOrigins.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     const page = await context.newPage();
     page.setDefaultTimeout(12000);

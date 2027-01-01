@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "programs": {
+    "fulfill": {
+      "runtime_profile": "wasm-core-v1",
+      "entry": "evx/fulfill.wasm",
+      "capabilities": [{ "api": "purchases.fulfill" }],
+      "allow_run_once": false,
+      "limits": {
+        "memory_bytes": 65536,
+        "fuel": 10000,
+        "host_calls": 1,
+        "storage_bytes": 0,
+        "wall_seconds": 30
+      }
+    }
+  },
+  "jobs": {
+    "fulfill": {
+      "program": "fulfill",
+      "schedule": { "type": "interval", "seconds": 300, "anchor": "unix_epoch", "missed": "coalesce" },
+      "max_concurrency": 1
+    }
+  }
+}

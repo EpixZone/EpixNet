@@ -27,6 +27,9 @@ pub(super) async fn read_local(
     path: &str,
     limit: Option<u64>,
 ) -> Result<Option<Vec<u8>>, String> {
+    if let Some(local) = state.read_tree_page(address, path, limit).await {
+        return local;
+    }
     let Some(max) = limit else {
         return Ok(state.read_file(address, path).await);
     };

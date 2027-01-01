@@ -258,7 +258,14 @@ async fn open(session: &WsSession, p: &Open<'_>, scope: &Approval) -> Result<Val
         let recipient = xid::Recipient::new(&seed);
         boxes
             .into_iter()
-            .map(|(context, packet)| recipient.open(&address, &signer, &context, &packet))
+            .map(|(context, packet)| {
+                // Sales identify the recipient by the selected X-Wing key.
+                // The public order does not need to carry an xID name.
+                let target = if context.starts_with(super::purchases::BOX_DOMAIN) {
+                    super::purchases::BOX_TARGET
+                } else { &signer };
+                recipient.open(&address, target, &context, &packet)
+            })
             .collect::<Vec<_>>()
     })
     .await

@@ -120,7 +120,7 @@ async fn signing_requires_local_wrapper_authority_and_a_scoped_source() {
     let wrapper = WsSession::new_wrapper(page.state.clone(), Some(SOURCE.into()));
     let params =
         json!({"kind":"wallet","subject":subject(),"account":format!("0x{}", "ab".repeat(20))});
-    for cmd in ["creatorPrepare", "creatorSign"] {
+    for cmd in ["creatorPrepare", "creatorSign", "purchasePrepare", "purchaseRegister", "purchaseSync"] {
         for (session, id) in [(&page, WRAPPER_ID_BASE), (&wrapper, 1)] {
             let error = registry
                 .dispatch(session, cmd, &params, id)

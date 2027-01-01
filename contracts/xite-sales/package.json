@@ -1,0 +1,20 @@
+{
+  "name": "epix-xite-sales",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test sales.test.mjs",
+    "deploy:devnet": "node devnet.mjs"
+  },
+  "devDependencies": {
+    "@ethereumjs/util": "10.2.0",
+    "@ethereumjs/vm": "10.2.0",
+    "ethers": "6.18.0",
+    "solc": "0.8.39"
+  },
+  "overrides": {
+    "tmp": "0.2.7",
+    "ws": "8.23.4"
+  }
+}

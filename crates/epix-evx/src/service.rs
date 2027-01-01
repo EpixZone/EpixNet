@@ -84,6 +84,9 @@ mod activity;
 #[path = "service_source.rs"]
 mod review;
 
+#[path = "service_purchases.rs"]
+mod purchases;
+
 #[path = "service_recovery.rs"]
 mod recovery;
 
@@ -2119,8 +2122,8 @@ impl EvxService {
     }
 
     // Recheck live authority before each network or publication step. The
-    // worker can finish well before the last tracker request does.
-    fn check_tracker_refresh(
+    // worker can finish well before the last host request does.
+    fn check_host_action(
         &self,
         xite: &str,
         admitted: &Admitted,
@@ -2137,11 +2140,11 @@ impl EvxService {
         let _policy = self.policy_lock.lock().map_err(|_| "EVX policy unavailable")?;
         if self.scheduler.stopped() || plugin_changes.has_changed().unwrap_or(true) {
             plugin_interrupted.store(true, Ordering::Release);
-            return Err("plugin configuration changed during tracker refresh".into());
+            return Err("plugin configuration changed during host action".into());
         }
         let stored = self.authority_stands(xite, admitted)?;
         if stored.as_ref().map(|(_, g)| g.limits_generation) != limits_generation {
-            return Err("limits changed during tracker refresh".into());
+            return Err("limits changed during host action".into());
         }
         if let Some((grant, _)) = stored {
             let allowed = match admitted.authority {
@@ -2149,10 +2152,10 @@ impl EvxService {
                 Authority::Grant => grant.allow_run_once,
                 Authority::Scheduled => grant.allow_background,
             };
-            if !allowed { return Err("tracker refresh permission changed".into()); }
+            if !allowed { return Err("EVX permission changed".into()); }
         }
         if std::time::Instant::now() >= deadline {
-            return Err("tracker refresh deadline exceeded".into());
+            return Err("EVX deadline exceeded".into());
         }
         Ok(())
     }
@@ -2315,6 +2318,25 @@ impl EvxService {
         .await
         .map_err(|error| format!("EVX run task failed: {error}"))?;
         let (mut outcome, checkpoint_result) = run?;
+        let limits_generation = inspection.grant.as_ref().map(|(_, g)| g.limits_generation);
+        // Post-run effects share the invocation's deadline and live authority.
+        let wall = admitted.limits.wall_seconds.min(declared.limits.wall_seconds);
+        let deadline = started_instant + std::time::Duration::from_secs_f64(wall);
+        #[cfg(mobile_evx)]
+        let deadline = self.mobile.deadline(deadline);
+        let authorized = || {
+            self.check_host_action(
+                xite,
+                &admitted,
+                limits_generation,
+                &plugin_changes,
+                &plugin_interrupted,
+                deadline,
+            )
+        };
+        purchases::fulfill(
+            app, xite, &admitted, &mut outcome.result, checkpoint_result.is_ok(), deadline, &authorized,
+        ).await;
         let mut tracker_message = None;
         if outcome.result.tracker_refresh_requested {
             let signer = tracker_signer.as_deref().ok_or("tracker refresh without a signing identity")?;
@@ -2325,23 +2347,6 @@ impl EvxService {
                 declaration_digest: &digest,
                 approved_urls: urls,
                 require_exact_scope: admitted.authority == Authority::Once,
-            };
-            let limits_generation = inspection.grant.as_ref().map(|(_, g)| g.limits_generation);
-            // The broker call only queues the intent. The subsequent node work
-            // shares the original invocation's remaining wall-clock budget.
-            let wall = admitted.limits.wall_seconds.min(declared.limits.wall_seconds);
-            let deadline = started_instant + std::time::Duration::from_secs_f64(wall);
-            #[cfg(mobile_evx)]
-            let deadline = self.mobile.deadline(deadline);
-            let authorized = || {
-                self.check_tracker_refresh(
-                    xite,
-                    &admitted,
-                    limits_generation,
-                    &plugin_changes,
-                    &plugin_interrupted,
-                    deadline,
-                )
             };
             let refreshed = match authorized() {
                 Ok(()) => crate::trackers::refresh(app, scope, deadline, authorized).await,

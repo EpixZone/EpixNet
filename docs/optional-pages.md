@@ -231,3 +231,47 @@ checks each input and refuses to replace an existing path. It returns
 `sha512` and `size`. Remove staged files, sign the affected page and
 update its root pin before publishing. The caller is responsible for
 its catalog and for cleanup if an operation fails.
+
+## Recursive indexes for JSON collections
+
+Use a recursive tree when a list of optional page hashes could itself
+outgrow a signed manifest. This is an opt-in format for a Xite root or a
+direct owner-signed child. Existing optional file pages keep their format.
+
+Set `"optional_tree": 1` on the manifest that owns the collection. Reserve
+`pages/<name>-<prefix>.json` relative to that manifest. Use 1 to 24 lowercase
+letters for the name. Use a 64-digit lowercase hex routing key per row.
+For a child, require `hybrid_owner`, set `includes_allowed` to false and
+permit the page paths in `files_allowed_optional`. A delegated signer cannot
+add a recursive tree. A child with an aggregate `max_size_optional` rule
+cannot use indirect pages.
+
+The signed `files_optional` section holds only the first hex digit of each
+occupied branch, at most 16 entries per collection. For example, to look up
+an item whose hash starts with `a72`, first request `pages/topics-a.json`.
+If the page is an index, follow the entry for `pages/topics-a7.json`, then
+`pages/topics-a72.json` if needed. A missing entry means there is no such
+record. An unavailable or invalid page is an error.
+
+- A leaf is a JSON object of at most 256 rows and 512 KiB. Reserve the
+  pair `"epix_index": 1` for indexes.
+- An index is a compact, sorted JSON object with `epix_index` set to 1
+  and a `files_optional` map of 1 to 16 entries. Each entry contains
+  `b3`, `sha512` and `size` in the same format as a signed optional file.
+  Each child adds exactly one hex digit to its parent's prefix.
+- Use `epix_xite::optional_tree::Tree` to build the collection. Implement
+  `Layout` for routing, use `initialize` for a new collection and use
+  `seek` followed by `replace` to edit a branch. Install `writes` and the
+  new `roots` together. Keep the previous revision if any step fails.
+  The signer lists only top-level pages. Editing a descendant alone
+  cannot update the hashes that authorize it.
+- A Xite can call `fileNeed` on a known path, then read it with `fileGet`.
+  The node retrieves missing ancestors on demand and verifies each link
+  against the current signature before caching or serving the bytes.
+  Optional download preferences still apply. A peer that stops sharing
+  a top-level page also stops serving its descendants. Indirect pages are
+  local caches, not separate dashboard entries.
+
+A split replaces the old leaf with an index at the same path. No sibling
+needs to be fetched or rewritten. Per-page bounds and the 8 MiB signed
+message limit remain in effect regardless of the size of the collection.

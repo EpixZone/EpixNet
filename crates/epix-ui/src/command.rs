@@ -4,6 +4,7 @@
 //! and plugins register additional commands into the [`CommandRegistry`].
 
 mod creator;
+mod purchases;
 mod download_removal;
 #[cfg(any(unix, windows))]
 mod file_import;
@@ -654,7 +655,7 @@ impl CommandRegistry {
         {
             return Err(format!("{cmd} requires the local sidebar"));
         }
-        if (crate::state::xite_signers::COMMANDS.contains(&cmd) || creator::wrapper_only(cmd))
+        if (crate::state::xite_signers::COMMANDS.contains(&cmd) || creator::wrapper_only(cmd) || purchases::wrapper_only(cmd))
             && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
         {
             return Err("Xite signers require local wrapper authority".into());
@@ -952,7 +953,7 @@ impl CommandRegistry {
             if inner_cmd == user_sync::COMMAND || public_file::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("User directories cannot be synced through as".into());
             }
-            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) || creator::wrapper_only(&inner_cmd) {
+            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) || creator::wrapper_only(&inner_cmd) || purchases::wrapper_only(&inner_cmd) {
                 return Err("Xite signers cannot be accessed through as".into());
             }
             if AvatarCommand::is_cache_command(&inner_cmd) {
@@ -1155,6 +1156,10 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(creator::Command::Prepare),
         Arc::new(creator::Command::Sign),
         Arc::new(creator::Command::Verify),
+        Arc::new(purchases::Purchase::Prepare),
+        Arc::new(purchases::Purchase::Register),
+        Arc::new(purchases::Purchase::Sync),
+        Arc::new(purchases::Purchase::Info),
         Arc::new(XidResolveName),
         Arc::new(EccPrivToPub),
         Arc::new(EccPubToAddr),
@@ -4154,7 +4159,14 @@ impl WsCommand for FileNeed {
                 return Ok(Value::from("ok"));
             }
         }
-        if let Some(max) = public_file::read_limit(p)? {
+        let limit = public_file::read_limit(p)?;
+        if let Some(result) = s.state.need_optional_tree_page(
+            &address, &inner_path, limit, s.state.dialog_conn(s.id),
+        ).await {
+            result?;
+            return Ok(Value::from("ok"));
+        }
+        if let Some(max) = limit {
             let (entry, _) = s.state.file_info_any(&address, &inner_path).await
                 .ok_or("File has no signed declaration")?;
             if u64::try_from(entry.size).map_or(true, |size| size > max) {

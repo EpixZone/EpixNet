@@ -419,13 +419,20 @@ pub fn ignores_paths<'a>(manifest: &Value, paths: impl IntoIterator<Item = &'a s
 /// Compile both path filters once per signed unit.
 #[derive(Default)]
 struct UnitPatterns {
+    tree: bool,
     ignore: Option<fancy_regex::Regex>,
     optional: Option<fancy_regex::Regex>,
 }
 
 impl UnitPatterns {
     fn compile(ignore: Option<&Value>, optional: Option<&Value>) -> Self {
-        Self { ignore: path_pattern(ignore), optional: path_pattern(optional) }
+        Self { tree: false, ignore: path_pattern(ignore), optional: path_pattern(optional) }
+    }
+
+    fn from_manifest(map: &serde_json::Map<String, Value>) -> Self {
+        let mut patterns = Self::compile(map.get("ignore"), map.get("optional"));
+        patterns.tree = map.get("optional_tree").and_then(Value::as_u64) == Some(1);
+        patterns
     }
 }
 
@@ -453,6 +460,13 @@ fn unit_file_class(
     }
     if nested_dirs.iter().any(|d| rel.starts_with(d.as_str())) {
         return None;
+    }
+    // A recursive collection owns its descendants through parent hashes.
+    // Re-signing must not pull them back into the flat manifest.
+    if patterns.tree {
+        if let Some(page) = crate::optional_tree::Page::parse(rel) {
+            return (page.depth() == 1).then_some(true);
+        }
     }
     let is_optional = pattern_matches(&patterns.optional, rel);
     if !is_optional && declared_optional.contains_key(rel) {
@@ -496,7 +510,7 @@ pub fn root_signing_files(storage: &XiteStorage, root: &Value) -> Result<Vec<Str
     let empty = serde_json::Map::new();
     let declared_optional = root.get("files_optional").and_then(Value::as_object).unwrap_or(&empty);
     let declared_merged = root.get("files_merged").and_then(Value::as_object).unwrap_or(&empty);
-    let patterns = UnitPatterns::compile(root.get("ignore"), root.get("optional"));
+    let patterns = UnitPatterns::from_manifest(root.as_object().unwrap_or(&empty));
     paths.retain(|rel| {
         unit_file_class(rel, &nested, declared_optional, declared_merged, &patterns).is_some()
     });
@@ -1906,6 +1920,11 @@ impl Xite {
         declared_optional: serde_json::Map<String, Value>,
     ) {
         for (rel, entry) in declared_optional {
+            if map.get("optional_tree").and_then(Value::as_u64) == Some(1)
+                && crate::optional_tree::Page::parse(&rel).is_some_and(|p| p.depth() > 1)
+            {
+                continue;
+            }
             files_optional.entry(rel).or_insert(entry);
         }
         if !files_optional.is_empty() {
@@ -2081,7 +2100,7 @@ impl Xite {
             .cloned()
             .unwrap_or_default();
 
-        let patterns = UnitPatterns::compile(content.get("ignore"), content.get("optional"));
+        let patterns = UnitPatterns::from_manifest(content.as_object().ok_or_else(|| Error::Protocol("Invalid Xite root".into()))?);
         // Files matching the `shard` pattern are self-encrypted (private).
         let shard = path_pattern(content.get("shard"));
         let sign_cache = self.load_sign_cache(opts.full);
@@ -3015,7 +3034,7 @@ impl Xite {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        let patterns = UnitPatterns::compile(map.get("ignore"), map.get("optional"));
+        let patterns = UnitPatterns::from_manifest(map);
         // Child units are not EDX-bundled, so the hashed bytes are dropped.
         let (mut files, mut files_optional, _, _) = self.hash_unit_files(
             dir,

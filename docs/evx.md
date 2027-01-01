@@ -355,6 +355,14 @@ on a desktop do not establish iOS device support.
   and an external independent audit remain release gates.
 
 
+## Scheduled purchase delivery
+
+The [purchase job example](../examples/purchases/README.md) uses a
+dedicated `purchases.fulfill` program to request delivery for offers the
+seller approved separately. A successful scheduled run returning `1` asks
+the node to check those offers. The guest receives no keys or RPC access.
+Run-once permission cannot authorize delivery.
+
 ## Signed tracker contributions
 
 A xite can declare the argument-free `trackers.refresh` capability and a
