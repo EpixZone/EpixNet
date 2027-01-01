@@ -74,7 +74,73 @@ fn verify_prior(
     }
 }
 
+pub(super) struct Contribution<'a> {
+    pub xite: &'a str,
+    pub addr: Address,
+    pub storage: XiteStorage,
+    pub manifest_path: &'a str,
+    pub file: &'a str,
+    pub child: Value,
+    pub data: &'a [u8],
+    pub guard: super::ManifestGuard,
+}
+
 impl AppState {
+    /// Commit exactly one already signed child and its sole data file. The
+    /// caller verifies the prior revision under the same manifest guard.
+    pub(super) async fn commit_contribution(
+        &self,
+        contribution: Contribution<'_>,
+        check: &(dyn Fn() -> Result<(), String> + Send + Sync),
+    ) -> Result<Vec<u8>, String> {
+        let Contribution {
+            xite,
+            addr,
+            storage,
+            manifest_path,
+            file,
+            child,
+            data,
+            guard,
+        } = contribution;
+        let signed = epix_content::dumps_content(&child).into_bytes();
+        let transaction =
+            Self::bind_manifest_transaction(&storage, xite, manifest_path, &signed, guard)?;
+        let staged = transaction
+            .lease
+            .register_staged_bytes(&storage, file, data)?;
+        XiteStorage::new(transaction.lease.stage_root.clone())
+            .write_atomic_durable(&staged, data)
+            .map_err(|e| e.to_string())?;
+        let files = Self::signed_child_required_files(manifest_path, &child)?;
+        self.commit_child_candidate_owned(
+            super::ChildCandidate {
+                key: xite,
+                xite: &Xite::new(addr, storage.clone()),
+                inner_path: manifest_path,
+                bytes: &signed,
+                files: &files,
+                transaction: &transaction,
+            },
+            &mut UpdatePayload::default(),
+            Some(check),
+        )
+        .await?;
+        if let Err(e) = self
+            .verify_current_store_xite_activated(xite, xite, &storage)
+            .await
+        {
+            self.log(
+                "WARN",
+                format!("Signed contribution committed; Store refresh deferred: {e}"),
+            )
+            .await;
+        }
+        transaction.lease.release_activation();
+        self.ingest_file_from(xite, manifest_path, None).await;
+        Ok(signed)
+    }
+
     /// Sign only the supplied list, even if other locally edited files exist.
     /// The child verifier enforces the xite's signed user-content rules and
     /// the same store, journal and promotion path used by fileWriteSign.
@@ -149,41 +215,21 @@ impl AppState {
         };
         check()?;
         epix_content::sign(&mut child, &identity.auth_privatekey).map_err(|e| e.to_string())?;
-        let signed = epix_content::dumps_content(&child).into_bytes();
-        let transaction =
-            Self::bind_manifest_transaction(&storage, xite, &manifest_path, &signed, guard)?;
-        let staged = transaction
-            .lease
-            .register_staged_bytes(&storage, &tracker_path, data)?;
-        XiteStorage::new(transaction.lease.stage_root.clone())
-            .write_atomic_durable(&staged, data)
-            .map_err(|e| e.to_string())?;
-        let files = Self::signed_child_required_files(&manifest_path, &child)?;
-        self.commit_child_candidate_owned(
-            super::ChildCandidate {
-                key: xite,
-                xite: &Xite::new(addr, storage.clone()),
-                inner_path: &manifest_path,
-                bytes: &signed,
-                files: &files,
-                transaction: &transaction,
-            },
-            &mut UpdatePayload::default(),
-            Some(&check),
-        )
-        .await?;
-        if let Err(e) = self
-            .verify_current_store_xite_activated(xite, xite, &storage)
-            .await
-        {
-            self.log(
-                "WARN",
-                format!("Tracker contribution committed; Store refresh deferred: {e}"),
+        let signed = self
+            .commit_contribution(
+                Contribution {
+                    xite,
+                    addr,
+                    storage: storage.clone(),
+                    manifest_path: &manifest_path,
+                    file: &tracker_path,
+                    child,
+                    data,
+                    guard,
+                },
+                &check,
             )
-            .await;
-        }
-        transaction.lease.release_activation();
-        self.ingest_file_from(xite, &manifest_path, None).await;
+            .await?;
         Ok(TrackerContribution {
             xite: xite.to_owned(),
             auth_address: auth.to_owned(),

@@ -149,6 +149,9 @@ async fn fixture_with_program(
     if let Some(bytes) = requested_storage {
         content["evx"]["programs"]["calc"]["limits"]["storage_bytes"] = json!(bytes);
     }
+    if capability == "purchases.fulfill" {
+        content["evx"]["programs"]["calc"]["allow_run_once"] = json!(false);
+    }
     if capability == "trackers.refresh" {
         install_tracker_fixture(&app, &storage, &mut content, &key);
     }
@@ -451,7 +454,7 @@ async fn tracker_refresh_rechecks_policy_after_clean_guest_exit() {
         }));
         let result = service.run_once(&app, &xite, "calc", None).await.unwrap();
         assert_eq!(result["status"], "denied", "{result}");
-        let expected = if revoke { "execution grant revoked" } else { "limits changed during tracker refresh" };
+        let expected = if revoke { "execution grant revoked" } else { "limits changed during host action" };
         assert_eq!(result["error"], expected);
         assert_eq!(service.durable().runs(&xite).unwrap()[0].message.as_deref(), Some(expected));
     }
@@ -659,3 +662,24 @@ async fn a_queued_request_cannot_miss_plugin_disable_and_reenable() {
 
 #[path = "tracker_url_browser_tests.rs"]
 mod tracker_url_browser_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purchase_job_rechecks_its_grant_after_the_guest_exits() {
+    // Match the compiler output of examples/purchases/evx/fulfill.ts.
+    let guest = r#"(module
+        (func (export "run") (result i32) (i32.const 1))
+        (memory (export "memory") 0))"#;
+    let (_dir, app, service, xite) =
+        fixture_with_program(true, false, guest, "purchases.fulfill", None).await;
+    assert!(service.run_once(&app, &xite, "calc", None).await.is_err());
+    let state = Arc::clone(&service);
+    let target = xite.clone();
+    service.before_run_classification.lock().unwrap().replace(Box::new(move |_, result| {
+        assert_eq!(result.status, evx_api::Status::Ok);
+        assert_eq!(result.value, Some(1));
+        state.durable().revoke_xite(&target).unwrap();
+    }));
+    let result = service.run_job(&app, &xite, "sync").await.unwrap();
+    assert_eq!(result["status"], "denied", "{result}");
+    assert_eq!(result["error"], "execution grant revoked");
+}

@@ -793,3 +793,158 @@ test("timeout releases the trusted callback and ignores a late creator proof", a
   assert.equal(f.outgoing.length, 1);
   assert.match(f.result().error, /timed out/);
 });
+
+function purchaseFixture(action = "create") {
+  const f = creatorFixture({nonceSecurity: false});
+  Object.assign(f.wrapper.xite_info, {auth_address: caller, xid_directory: "alice.epix"});
+  const hash = "0x" + "92".repeat(32);
+  const id = "0x" + "55".repeat(32);
+  const chain = "0x1670c";
+  const data = {
+    buy: "0x9b6ec0db" + id.slice(2) + "0".repeat(2560),
+    create: "0xa0104e7f" + "0".repeat(256),
+    close: "0x39c79e0c" + id.slice(2)
+  };
+  const fields = {
+    price: "1000000000000000001", single: true, payout: account, digest: "8".repeat(64),
+    proof: {v: 2, kind: "wallet", account, signature}, subject: {...subject, source: caller}
+  };
+  const sale = {id, seller: account, contract: "0x" + "ac".repeat(20), chain, ...fields};
+  const value = action === "buy" ? "0x" + BigInt(sale.price).toString(16) : "0x0";
+  f.prepared = {sale, data: data[action], value};
+  f.params = action === "create" ? {action, ...fields, secret: Buffer.alloc(32, 2).toString("base64")}
+    : {action, id, item: subject.id};
+  if (action === "buy") f.params.recipient = Buffer.alloc(1216, 3).toString("base64");
+  f.wrapper.ws.cmd = (command, params, done) => {
+    f.directCommands.push({command, params: structuredClone(params)});
+    const responses = {
+      purchasePrepare: f.prepared, purchaseRegister: f.registered || f.prepared,
+      creatorVerify: f.verified, purchaseSync: true
+    };
+    done(structuredClone(responses[command]));
+  };
+  f.walletResult = {
+    eth_requestAccounts: [account], eth_accounts: [account], eth_chainId: chain,
+    eth_sendTransaction: hash, eth_getTransactionReceipt: {transactionHash: hash, status: "0x1"}
+  };
+  f.window.ethereum.request = async call => {
+    f.walletCalls.push(structuredClone(call));
+    return f.walletResult[call.method];
+  };
+  f.begin = (params = f.params, event = {}) => f.start(null, {
+    data: {cmd: "wrapperPurchase", id: 40, wrapper_nonce: "fixtureNonce", params}, ...event
+  });
+  f.sent = () => f.walletCalls.filter(c => c.method === "eth_sendTransaction");
+  return f;
+}
+
+async function reviewPurchase(f) {
+  f.pending = f.begin();
+  assert.equal(f.walletCalls.length, 0);
+  assert.equal(f.directCommands.length, 0);
+  f.prompts[0].answer("connect");
+  await nextTurn();
+  assert.equal(f.sent().length, 0);
+}
+
+test("purchase review separates wallet access, sale authorization and transaction submission", async () => {
+  for (const action of ["create", "buy", "close"]) {
+    const f = purchaseFixture(action);
+    const {sale, data, value} = f.prepared;
+    const original = structuredClone(f.params);
+    Object.assign(f.params, {to: "page", account: "page", data: "page", value: "page", chainId: "page"});
+    await reviewPurchase(f);
+    assert.deepEqual(f.directCommands[0], {command: "purchasePrepare", params: {...original, account}});
+    assert.ok(!f.directCommands.some(c => c.command === "purchaseRegister"));
+    const body = f.prompts[1].body;
+    for (const label of [sale.contract, sale.seller, sale.payout, sale.chain, sale.subject.id, "One buyer", "1.000000000000000001 EPIX"]) {
+      assert.ok(body.includes(label));
+    }
+    if (action === "buy") {
+      assert.match(body, /alice\.epix/);
+      assert.match(body, /No automatic refunds/);
+    }
+    if (action === "create") assert.ok(!body.includes(original.secret));
+    f.prompts[1].answer("submit");
+    await f.pending;
+    assert.deepEqual(f.sent(), [{method: "eth_sendTransaction",
+      params: [{from: account, to: sale.contract, chainId: sale.chain, data, value}]}]);
+    assert.deepEqual(f.result(), {hash: f.walletResult.eth_sendTransaction});
+    if (action === "create") {
+      assert.deepEqual(f.directCommands.slice(1), [
+        {command: "purchaseRegister", params: {...original, account, id: sale.id}},
+        {command: "purchaseSync", params: {id: sale.id}}
+      ]);
+    }
+  }
+});
+
+test("purchase prompts bind their page, signer, source and separate approvals", async () => {
+  const f = purchaseFixture();
+  await f.begin(f.params, {origin: B});
+  await f.begin(f.params, {data: {id: 40, cmd: "wrapperPurchase", wrapper_nonce: "old", params: f.params}});
+  for (const change of [{subject}, {price: "0"}, {single: 1}, {price: "1e18"}, {digest: "bad"},
+    {payout: "<img>"}, {secret: []}, {action: "other"}]) {
+    await f.begin({...f.params, ...change});
+  }
+  assert.equal(f.prompts.length, 0);
+  const first = f.begin();
+  await f.begin();
+  assert.equal(f.prompts.length, 1);
+  f.prompts[0].answer("cancel");
+  await first;
+  assert.deepEqual(f.walletCalls, []);
+  assert.deepEqual(f.directCommands, []);
+  const second = purchaseFixture();
+  await reviewPurchase(second);
+  second.prompts[1].answer("cancel");
+  await second.pending;
+  assert.equal(second.sent().length, 0);
+  assert.equal(second.directCommands.length, 1);
+});
+
+test("purchase submission refuses a stale account, chain, approval, document or changed registration", async () => {
+  for (const changed of ["eth_accounts", "eth_chainId", "signer", "navigation", "deadline", "registration"]) {
+    const f = purchaseFixture();
+    await reviewPurchase(f);
+    if (changed.startsWith("eth_")) f.walletResult[changed] = null;
+    if (changed === "signer") f.wrapper.xite_info.auth_address = provider;
+    if (changed === "navigation") f.wrapper.newInnerDocument();
+    if (changed === "deadline") f.expire();
+    if (changed === "registration") f.registered = {...f.prepared, data: "0x7777"};
+    f.prompts[1].answer("submit");
+    await f.pending;
+    assert.deepEqual(f.sent(), []);
+    if (changed === "navigation") assert.equal(f.outgoing.length, 0);
+    else assert.ok(f.result().error);
+  }
+});
+
+test("a purchase receipt must match the transaction and failed payments are never retried", async () => {
+  for (const change of [{status: "0x0"}, {transactionHash: "other"}]) {
+    const f = purchaseFixture("buy");
+    Object.assign(f.walletResult.eth_getTransactionReceipt, change);
+    await reviewPurchase(f);
+    f.prompts[1].answer("submit");
+    await f.pending;
+    assert.equal(f.sent().length, 1);
+    assert.ok(f.result().error);
+    assert.equal(f.result().hash, undefined);
+  }
+});
+
+test("a purchase cannot advertise unverified creators, unrelated items or unexpected calldata", async () => {
+  for (const change of ["proof", "item", "data", "value", "contract", "price"]) {
+    const f = purchaseFixture("buy");
+    if (change === "proof") f.verified = false;
+    if (change === "item") f.prepared.sale.subject.id = "different";
+    if (change === "data") f.prepared.data = "0xdeadbeef";
+    if (change === "value") f.prepared.value = "0x1";
+    if (change === "contract") f.prepared.sale.contract = "<b>forged</b>";
+    if (change === "price") f.prepared.sale.price = "900";
+    await reviewPurchase(f);
+    assert.equal(f.prompts.length, 1);
+    await f.pending;
+    assert.ok(f.result().error);
+  }
+});

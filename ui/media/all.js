@@ -2697,8 +2697,8 @@ if (window.getComputedStyle(document.body).transform) {
         });
       } else if (cmd === "wrapperOpenWindow") {
         return this.actionOpenWindow(message.params);
-      } else if (cmd === "wrapperCreatorSign") {
-        return this.actionCreatorSign(message);
+      } else if (cmd === "wrapperCreatorSign" || cmd === "wrapperPurchase") {
+        return this.actionWalletRequest(message);
       } else if (cmd === "wrapperPermissionAdd") {
         return this.actionPermissionAdd(message);
       } else if (cmd === "permissionAdd") {
@@ -2729,6 +2729,8 @@ if (window.getComputedStyle(document.body).transform) {
         return this.actionEvxRequest(message);
       } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
                  cmd === "creatorSign" || cmd === "creatorPrepare" ||
+                 cmd === "purchasePrepare" || cmd === "purchaseRegister" || cmd === "purchaseSync" ||
+                 cmd === "multi" || cmd === "multiCall" || cmd === "multiCmd" || cmd === "batch" ||
                  cmd === "siteSignHybrid" || cmd === "siteSignerList" || cmd === "siteSignerReview" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
                  cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete") {
         // Only the trusted wrapper can manage grants, change root signers
@@ -2798,7 +2800,8 @@ if (window.getComputedStyle(document.body).transform) {
     const creatorHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 
     class CreatorSigning {
-      constructor(wrapper, request) {
+      constructor(wrapper, request, timeout = creatorTimeout) {
+        this.timeout = timeout;
         this.wrapper = wrapper;
         this.request = request;
         this.generation = wrapper.inner_generation;
@@ -2806,7 +2809,7 @@ if (window.getComputedStyle(document.body).transform) {
         this.origin = wrapper.expectedInnerOrigin();
         this.nonce = window.wrapper_nonce;
         this.socket = wrapper.ws.ws;
-        this.deadline = Date.now() + creatorTimeout;
+        this.deadline = Date.now() + timeout;
         this.stopped = new Promise(resolve => {
           this.cancel = () => {
             this.cancelled = true;
@@ -2823,7 +2826,7 @@ if (window.getComputedStyle(document.body).transform) {
           this.left = true;
           this.cancel();
         };
-        const timer = window.setTimeout(this.cancel, creatorTimeout);
+        const timer = window.setTimeout(this.cancel, this.timeout);
         window.addEventListener("pagehide", leave);
         this.socket.addEventListener("close", this.cancel);
         try {
@@ -2913,14 +2916,14 @@ if (window.getComputedStyle(document.body).transform) {
         return proof;
       }
 
-      async selectWallet() {
+      async selectWallet(web3Only = false) {
         const native = window.keplr;
         const wallets = [];
-        if (native && ["enable", "getKey", "signEthereum"].every(key => typeof native[key] === "function")) {
+        if (!web3Only && native && ["enable", "getKey", "signEthereum"].every(key => typeof native[key] === "function")) {
           wallets.push({name: "Epix Wallet / Keplr", native: true, provider: native});
         }
         const kit = typeof sidebarEpixKit === "function" && sidebarEpixKit();
-        const fallback = [{provider: window.ethereum}];
+        const fallback = [{provider: window.ethereum || native?.ethereum}];
         // A failed extension discovery must not hide a directly injected wallet.
         const discovered = kit ? await kit.getWallets().catch(() => fallback) : fallback;
         for (const {provider, name, rdns} of discovered) {
@@ -2980,19 +2983,236 @@ if (window.getComputedStyle(document.body).transform) {
       }
     }
 
-    Wrapper.prototype.actionCreatorSign = async function (message) {
+    // The page supplies a sale intent, never a provider, a caller account,
+    // a contract address or transaction bytes. Only the native host chooses
+    // the network and constructs a transaction against the pinned contract.
+    const saleText = (s, pattern) => typeof s === "string" && pattern.test(s);
+    const saleHash = s => saleText(s, /^0x[0-9a-f]{64}$/);
+    const saleDigest = s => saleText(s, /^[0-9a-f]{64}$/);
+    const saleAddress = s => saleText(s, /^0x[0-9a-f]{40}$/) && s !== "0x" + "0".repeat(40);
+    const saleAmount = s => saleText(s, /^[1-9]\d{0,38}$/) && BigInt(s) < (1n << 128n);
+
+    function purchaseProof(subject, proof) {
+      if (proof?.v !== 2 || !creatorRequest({...proof, subject})) return null;
+      const {v, kind, xid, author, account, signature} = proof;
+      if (kind === "wallet") {
+        return saleAddress(account) && saleText(signature, /^0x[0-9a-f]{130}$/) ? {v, kind, account, signature} : null;
+      }
+      return saleText(signature, /^[A-Za-z0-9+/]{87}=$/) ? {v, kind, xid, author, signature} : null;
+    }
+
+    function purchaseIntent({wrapper_nonce, params}) {
+      if (!window.wrapper_nonce || wrapper_nonce !== window.wrapper_nonce) return null;
+      const {action, item, id, recipient} = params || {};
+      if (action === "create") {
+        const {digest, price, payout, single, secret} = params;
+        const proof = purchaseProof(params.subject, params.proof);
+        if (!proof || !saleDigest(digest) || !saleAmount(price) || typeof single !== "boolean" ||
+            !(payout === "" || saleAddress(payout)) || !saleText(secret, /^[A-Za-z0-9+/]{43}=$/)) return null;
+        const {source, scope, id, revision} = params.subject;
+        return {action, subject: {source, scope, id, revision}, proof, digest, price, payout, single, secret};
+      }
+      if (!saleHash(id) || !saleText(item, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/)) return null;
+      if (action === "close") return {action, item, id};
+      if (action !== "buy" || !saleText(recipient, /^[A-Za-z0-9+/]{1622}==$/)) return null;
+      return {action, item, id, recipient};
+    }
+
+    class PurchaseError extends Error {}
+
+    function purchaseCheck(ok, message = "Unexpected sale details. Check the offer and network.") {
+      if (!ok) throw new PurchaseError(message);
+    }
+
+    function validatePurchaseIntent(request, account, sale) {
+      if (request.action !== "buy") purchaseCheck(sale.seller === account);
+      if (request.action !== "create") {
+        purchaseCheck(request.id === sale.id && request.item === sale.subject.id);
+        return;
+      }
+      purchaseCheck(request.price === sale.price && request.single === sale.single &&
+        (request.payout || account) === sale.payout && request.digest === sale.digest);
+      purchaseCheck(Object.entries(request.subject).every(([key, value]) => sale.subject[key] === value));
+      purchaseCheck(Object.entries(request.proof).every(([key, value]) => sale.proof[key] === value));
+    }
+
+    function validatePurchase(request, account, caller, prepared) {
+      const {sale, value, data} = prepared || {};
+      purchaseCheck(sale && saleHash(sale.id) && saleDigest(sale.digest) && saleAmount(sale.price) &&
+        typeof sale.single === "boolean" && saleText(sale.chain, /^0x[1-9a-f][0-9a-f]{0,15}$/));
+      purchaseCheck(saleAddress(sale.contract) && saleAddress(sale.seller) && saleAddress(sale.payout));
+      purchaseCheck(sale.subject?.source === caller && purchaseProof(sale.subject, sale.proof));
+      purchaseCheck(sale.proof.kind !== "wallet" || sale.proof.account === sale.seller);
+      validatePurchaseIntent(request, account, sale);
+      const methods = {create: /^0xa0104e7f[0-9a-f]{256}$/, buy: /^0x9b6ec0db[0-9a-f]{2624}$/, close: /^0x39c79e0c[0-9a-f]{64}$/};
+      purchaseCheck(saleText(data, methods[request.action]));
+      purchaseCheck(request.action === "create" || data.slice(10, 74) === sale.id.slice(2));
+      purchaseCheck(value === (request.action === "buy" ? "0x" + BigInt(sale.price).toString(16) : "0x0"));
+      return {from: account, to: sale.contract, chainId: sale.chain, data, value};
+    }
+
+    function purchasePrice(price) {
+      const decimals = price.slice(-18).padStart(18, "0");
+      let digits = decimals.length;
+      while (digits && decimals[digits - 1] === "0") digits--;
+      return (price.slice(0, -18) || "0") + (digits ? "." + decimals.slice(0, digits) : "") + " EPIX";
+    }
+
+    function purchaseReview(action, prepared, account, xid) {
+      const {sale} = prepared;
+      const amount = purchasePrice(sale.price);
+      const title = {create: "Create sale?", close: "Close sale?", buy: "Pay " + amount + "?"};
+      const warning = {
+        create: "The creator proof, digest and terms become public. EpixNet will store the delivery secret locally and EVX can send it encrypted to paying buyers.",
+        buy: "Your linked public encryption key will be public on chain. Payment is immediate. Delivery requires the seller’s node. No automatic refunds.",
+        close: "This stops further payments. Buyers keep their existing access."
+      };
+      const field = (label, value) => {
+        const plain = value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        return "<div>" + label + ": <bdi>" + plain + "</bdi></div>";
+      };
+      return "<section class='creator-review purchase-review'><b>" + title[action] + "</b>" +
+        "<p>" + warning[action] + " Network fees apply.</p>" +
+        field("Price per purchase", amount) + field("Limit", sale.single ? "One buyer" : "Unlimited buyers") +
+        (action === "buy" ? field("Deliver to", xid) : "") +
+        field("Creator", sale.proof.kind === "wallet" ? sale.proof.account : sale.proof.xid) + field("Item", sale.subject.id) +
+        field("Your wallet", account) + field("Seller", sale.seller) + field("Payout", sale.payout) +
+        field("Contract", sale.contract) + field("Chain ID", sale.chain) +
+        "<details><summary>Details</summary>" + field("Source Xite", sale.subject.source) +
+        field("Scope", sale.subject.scope) + field("Revision", sale.subject.revision) +
+        field("Digest", sale.digest) + field("Offer", sale.id) + "</details></section>";
+    }
+
+    class PurchaseSigning extends CreatorSigning {
+      constructor(wrapper, request) {
+        super(wrapper, request, 240000);
+        this.xid = wrapper.xite_info?.xid_directory;
+        this.signer = wrapper.xite_info?.auth_address;
+      }
+
+      check() {
+        super.check();
+        const {action, subject, proof} = this.request;
+        const site = this.wrapper.xite_info;
+        purchaseCheck(site.auth_address === this.signer && site.xid_directory === this.xid);
+        if (action === "buy") purchaseCheck(pickerAddress(this.signer) &&
+          saleText(this.xid, /^[a-z0-9][a-z0-9-]{0,63}\.epix$/), "Select a linked xID before purchasing.");
+        if (action === "create") {
+          purchaseCheck(subject.source === this.caller);
+          purchaseCheck(proof.kind !== "xid" || (proof.author === this.signer && proof.xid === this.xid));
+        }
+      }
+
+      async confirmWallet() {
+        const active = await this.account(this.wallet, false);
+        this.check();
+        purchaseCheck(active.account === this.accountId, "The wallet account changed.");
+        const chain = await this.wallet.provider.request({method: "eth_chainId"});
+        this.check();
+        purchaseCheck(chain === this.tx.chainId, "Select the sales network in your wallet.");
+      }
+
+      async prepare() {
+        const {account} = await this.account(this.wallet, true);
+        purchaseCheck(saleAddress(account));
+        this.accountId = account;
+        const prepared = await this.command("purchasePrepare", {...this.request, account});
+        this.tx = validatePurchase(this.request, account, this.caller, prepared);
+        if (this.request.action === "buy") {
+          const {subject, proof} = prepared.sale;
+          purchaseCheck(await this.command("creatorVerify", {subject, proof}) === true, "This creator could not be verified.");
+        }
+        await this.confirmWallet();
+        return prepared;
+      }
+
+      async register(prepared) {
+        const params = {...this.request, account: this.accountId, id: prepared.sale.id};
+        const result = await this.command("purchaseRegister", params);
+        purchaseCheck(JSON.stringify(result) === JSON.stringify(prepared), "Sale registration changed. Check the offer.");
+        await this.confirmWallet();
+      }
+
+      async pause() {
+        let timer;
+        const wait = new Promise(resolve => { timer = window.setTimeout(resolve, 1500); });
+        try { await Promise.race([wait, this.stopped]); }
+        finally { window.clearTimeout(timer); }
+        this.check();
+      }
+
+      async receipt(hash) {
+        while (Date.now() < this.deadline) {
+          this.check();
+          const receipt = await this.wallet.provider.request({method: "eth_getTransactionReceipt", params: [hash]});
+          if (receipt) {
+            purchaseCheck(receipt.transactionHash === hash);
+            purchaseCheck(receipt.status === "0x1", "Transaction failed. Check the receipt and network fees in your wallet.");
+            return;
+          }
+          await this.pause();
+        }
+        throw new PurchaseError("Confirmation delayed. Check your wallet before sending another transaction.");
+      }
+
+      async sync(id) {
+        // A successful receipt may precede finality. The persisted EVX
+        // permit also covers a closed browser or delayed confirmation.
+        const until = Date.now() + 35000;
+        do {
+          if (await this.command("purchaseSync", {id}) === true) return;
+          await this.pause();
+        } while (Date.now() < until);
+      }
+
+      async sign() {
+        const connect = await this.choice("Connect a wallet to review a sale for <bdi>" + this.caller +
+          "</bdi>? A transaction needs a separate approval.", [{caption: "Connect wallet", value: "connect"}]);
+        if (connect !== "connect") return {error: "cancelled"};
+        this.check();
+        this.wallet = await this.selectWallet(true);
+        if (!this.wallet) return {error: "cancelled"};
+        purchaseCheck(this.wallet.provider, "Open this Xite with a Web3 wallet.");
+        const prepared = await this.prepare();
+        const action = this.request.action;
+        const title = purchaseReview(action, prepared, this.accountId, this.xid);
+        const consent = await this.choice(title, [{caption: "Continue to wallet", value: "submit"}]);
+        if (consent !== "submit") return {error: "cancelled"};
+        await this.confirmWallet();
+        if (action === "create") await this.register(prepared);
+        this.check();
+        this.submitting = true;
+        const hash = await this.wallet.provider.request({method: "eth_sendTransaction", params: [this.tx]});
+        purchaseCheck(saleHash(hash), "Check your wallet for this transaction before trying again.");
+        await this.receipt(hash);
+        if (action === "create") await this.sync(prepared.sale.id);
+        return {hash};
+      }
+
+      failure(error) {
+        if (error instanceof PurchaseError) return error.message;
+        if (error?.code === 4001 && !this.submitting) return "cancelled";
+        if (this.submitting) return "Confirmation unavailable. Check your wallet before sending another transaction.";
+        return "Could not prepare the transaction. Check the sale, wallet and network.";
+      }
+    }
+
+    Wrapper.prototype.actionWalletRequest = async function (message) {
       if (!Number.isSafeInteger(message.id) || message.id < 0 || message.id >= 1000000) return false;
       const reply = result => this.sendInner({cmd: "response", to: message.id, result});
-      const request = creatorRequest(message.params);
-      if (!request || this.creatorSigning) return reply({error: "Invalid or pending creator request."});
-      const signing = this.creatorSigning = new CreatorSigning(this, request);
+      const purchase = message.cmd === "wrapperPurchase";
+      const request = purchase ? purchaseIntent(message) : creatorRequest(message.params);
+      if (!request || this.creatorSigning) return reply({error: "Invalid or pending wallet request."});
+      const Signing = purchase ? PurchaseSigning : CreatorSigning;
+      const signing = this.creatorSigning = new Signing(this, request);
       let result;
       try {
         result = await signing.run();
         signing.check();
       } catch (error) {
         // Provider errors may carry private account details.
-        if (Date.now() >= signing.deadline) result = {error: "Signing timed out. Start again."};
+        if (purchase) result = {error: signing.failure(error)};
+        else if (Date.now() >= signing.deadline) result = {error: "Signing timed out. Start again."};
         else if (signing.cancelled || error?.code === 4001) result = {error: "cancelled"};
         else result = {error: "Could not sign this revision. Check your selected identity or wallet."};
       } finally {
@@ -4006,6 +4226,18 @@ if (window.getComputedStyle(document.body).transform) {
         " seconds each. Fuel limit " + esc(budget.fuel) + ".</small></details></section>";
     };
 
+    Wrapper.prototype.evxPurchaseConsent = function (decl, names) {
+      if (names.some(function (name) {
+        var declared = decl.programs[name];
+        return declared && declared.usable && Array.isArray(declared.capabilities) &&
+          declared.capabilities.includes("purchases.fulfill");
+      })) {
+        return "<br><br><b>Deliver purchases in the background</b><br>" +
+          "EpixNet can check payments for offers you approve on this Xite and publish encrypted access for buyers, even after you close this page.";
+      }
+      return "";
+    };
+
     // The consent text, built only from the inspect payload and escaped
     // field by field with a strict local escaper (not toHtmlSafe, which
     // re-enables <br>, <b>, <u>, <i> and <small>), so a publisher-chosen
@@ -4141,6 +4373,7 @@ if (window.getComputedStyle(document.body).transform) {
       }
       body += "<br><small>Xite: <b>" + esc(payload.xite) + "</b> &middot; Publisher: " + esc(payload.publisher) + "</small>";
       body += "<br><small>Integrity: " + esc(payload.integrity) + " &middot; Declaration: " + esc(String(payload.declaration_digest).slice(0, 16)) + "\u2026</small>";
+      body += this.evxPurchaseConsent(decl, names);
       if (tracker === void 0) tracker = this.evxTrackerConsent(payload);
       if (tracker) {
         body += this.evxTrackerFeedHtml(tracker);

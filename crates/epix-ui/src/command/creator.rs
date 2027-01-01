@@ -172,7 +172,7 @@ fn verify_wallet(subject: &Subject, account: &str, signature: &str) -> bool {
     epix_content::verify_personal_signature(&subject.wallet_message(account), &identity, &compact)
 }
 
-async fn verify(state: &AppState, params: &Value) -> bool {
+pub(super) async fn verify(state: &AppState, params: &Value) -> bool {
     let Ok(Verification { subject, proof }) = serde_json::from_value(params.clone()) else {
         return false;
     };

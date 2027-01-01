@@ -54,6 +54,7 @@ mod sidebar_peers;
 mod merger_index;
 pub(crate) mod merger_setting;
 pub(crate) mod xid_box;
+pub(crate) mod purchases;
 pub(crate) mod xid_secret;
 pub(crate) mod addon_install;
 pub(crate) mod avatar_cache;

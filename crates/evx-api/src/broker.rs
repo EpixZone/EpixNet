@@ -12,9 +12,8 @@ use crate::network::{self, PeerAction, SocketAction};
 use crate::strict;
 use crate::{validate_relative_path, Denied, MAX_FILE, MAX_REQUEST};
 
-/// Capability names a grant can hold. One capability authorizes one request
-/// kind; the set is closed so a grant cannot name an operation that does not
-/// exist.
+/// A capability authorizes one broker operation or one post-run action.
+/// The set is closed so a grant cannot name an operation that does not exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Capability {
     #[serde(rename = "workspace.read")]
@@ -43,6 +42,10 @@ pub enum Capability {
     NetworkHttp,
     #[serde(rename = "epix.connect")]
     EpixConnect,
+    /// A scheduled guest can ask the host to process approved orders by
+    /// returning 1. There is no guest request carrying payment or key data.
+    #[serde(rename = "purchases.fulfill")]
+    PurchasesFulfill,
 }
 
 impl Capability {
@@ -62,7 +65,7 @@ impl Capability {
     pub fn is_interactive(self) -> bool {
         self.is_channel() || self.is_network() || matches!(self, Self::ProgramRead | Self::TerminalStorage)
     }
-    pub fn all() -> [Capability; 13] {
+    pub fn all() -> [Capability; 14] {
         [
             Capability::WorkspaceRead,
             Capability::WorkspaceWrite,
@@ -77,6 +80,7 @@ impl Capability {
             Capability::NetworkUdp,
             Capability::NetworkHttp,
             Capability::EpixConnect,
+            Capability::PurchasesFulfill,
         ]
     }
 
@@ -95,6 +99,7 @@ impl Capability {
             Capability::NetworkUdp => "network.udp",
             Capability::NetworkHttp => "network.http",
             Capability::EpixConnect => "epix.connect",
+            Capability::PurchasesFulfill => "purchases.fulfill",
         }
     }
 

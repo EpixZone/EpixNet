@@ -679,7 +679,10 @@ fn capability_names_are_case_sensitive_and_closed() {
     .unwrap();
     assert_eq!(
         decl.programs["score"].capabilities,
-        Capability::all().into_iter().collect()
+        Capability::all()
+            .into_iter()
+            .filter(|cap| *cap != Capability::PurchasesFulfill)
+            .collect()
     );
     let decl = parse_evx(set(evx(), "/programs/score/capabilities", json!([]))).unwrap();
     assert!(decl.programs["score"].capabilities.is_empty());
@@ -1219,4 +1222,33 @@ fn error_messages_name_the_rule_without_content() {
         DeclarationError::Manifest("a: b".into()).to_string(),
         "manifest binding failed: a: b"
     );
+}
+
+#[test]
+fn purchase_delivery_is_a_dedicated_job_without_guest_control_over_the_host() {
+    let mut declaration: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../examples/purchases/evx.json")).unwrap();
+    let accepted = parse_evx(declaration.clone()).unwrap();
+    assert!(accepted.jobs.contains_key("fulfill"));
+    let program = &accepted.programs["fulfill"];
+    assert!(!program.allow_run_once);
+    assert_eq!(program.capabilities, [Capability::PurchasesFulfill].into());
+    assert!(evx_api::Request::decode(br#"{"op":"purchases.fulfill"}"#).is_err());
+
+    let once = set(
+        declaration.clone(),
+        "/programs/fulfill/allow_run_once",
+        json!(true),
+    );
+    assert!(!parse_evx(once).unwrap().programs.contains_key("fulfill"));
+
+    let extra = set(
+        declaration.clone(),
+        "/programs/fulfill/capabilities",
+        json!([{ "api": "purchases.fulfill" }, { "api": "workspace.read" }]),
+    );
+    assert!(!parse_evx(extra).unwrap().programs.contains_key("fulfill"));
+
+    declaration["programs"]["fulfill"]["capabilities"][0]["recipient"] = json!("other");
+    assert!(malformed(declaration).contains("unknown field"));
 }
