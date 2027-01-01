@@ -14785,11 +14785,6 @@ impl AppState {
         before_promotion: Option<&(dyn Fn() -> Result<(), String> + Send + Sync)>,
     ) -> Result<Vec<String>, String> {
         let ChildCandidate { key, xite, inner_path, bytes, files, transaction } = candidate;
-        // A signed child is still a local draft until the root pins it.
-        // Retain the prior authority and its Store claims in the meantime.
-        // Replaced branches no longer match their old digests and cannot
-        // be read through the old index. The new payloads cannot serve yet.
-        let file_draft = before_promotion.is_some() && transaction.lease.content["file_tree"] == 1;
         let lease = &transaction.lease;
         if lease.governing != inner_path || epix_blob::ObjId::of(bytes) != lease.digest {
             return Err("child commit transaction does not match the signed candidate".into());
@@ -14808,6 +14803,11 @@ impl AppState {
             )?;
             (parent_path, parent_chain, snapshot, parent_content)
         };
+        // A move can update a flat directory and a tree in either order.
+        // Until the new root pins both, retain the previous authority and
+        // Store claims. Replaced branches fail the previous digest check.
+        let file_draft = before_promotion.is_some()
+            && epix_content::file_tree::permitted(&parent_content["includes"][inner_path]);
         let mut xid_names = parent_snapshot
             .children
             .iter()
@@ -31881,9 +31881,9 @@ impl AppState {
             Some(&check),
         )
         .await?;
-        // File tree drafts have no authority to register payloads until
-        // their new digest is covered by the owner's root signature.
-        let store_result = if signed["file_tree"] == 1 {
+        // A whole-site scan while signing one optional directory would
+        // evict every file in a sibling with an outstanding root pin.
+        let store_result = if epix_content::file_tree::permitted(&rules) {
             Ok(None)
         } else {
             self.verify_current_store_xite_activated(address, &canonical, &storage).await

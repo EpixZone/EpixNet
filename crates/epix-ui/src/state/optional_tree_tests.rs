@@ -523,6 +523,8 @@ mod file_tree_transport {
             "includes":{(CHILD):{"optional_page":true,"hybrid_owner":true,"includes_allowed":false,
                "files_allowed":"^$","files_allowed_optional":"^[^/]+$"}}
         });
+        let other = "docs/content.json";
+        root["includes"][other] = root["includes"][CHILD].clone();
         publisher::sign(&mut root, &key, &seed).unwrap();
         storage
             .write("content.json", dumps_content(&root).as_bytes())
@@ -595,12 +597,30 @@ mod file_tree_transport {
             .file_info_any(&address, "media/next.bin")
             .await
             .is_none());
-        let bytes = storage.read(CHILD).unwrap();
-        root["includes"][CHILD]["page_sha512"] = json!(XiteStorage::hash_bytes(&bytes));
+        // Signing a second, flat destination must not discard the first
+        // folder's live Store claims or activate either draft prematurely.
+        let empty = json!({"optional":"^[^/]+$", "files":{}, "files_optional":{}});
         storage
-            .write("content.json", dumps_content(&root).as_bytes())
+            .write(other, &serde_json::to_vec(&empty).unwrap())
             .unwrap();
+        storage.write("docs/note.txt", b"third").unwrap();
+        state
+            .sign_user_content(&address, other, Some(key.clone()), None)
+            .await
+            .unwrap();
+        assert!(store.is_complete(epix_blob::ObjId::of(b"local")).unwrap());
+        assert!(!store.is_complete(epix_blob::ObjId::of(b"third")).unwrap());
+        for path in [CHILD, other] {
+            let bytes = storage.read(path).unwrap();
+            root["includes"][path]["page_sha512"] = json!(XiteStorage::hash_bytes(&bytes));
+        }
+        state
+            .write_file(&address, "content.json", dumps_content(&root).as_bytes())
+            .await
+            .unwrap();
+        assert!(store.is_complete(epix_blob::ObjId::of(b"local")).unwrap());
         state.sign_xite(&address, &key).await.unwrap();
+        assert!(store.is_complete(epix_blob::ObjId::of(b"third")).unwrap());
         assert!(store.is_complete(epix_blob::ObjId::of(b"second")).unwrap());
         assert!(state
             .file_info_any(&address, "media/next.bin")
