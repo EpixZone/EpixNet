@@ -98,7 +98,8 @@ pub fn wallet_root_message(payload: &str, signer: &str) -> Option<String> {
     Some(message)
 }
 
-fn verify_personal_signature(payload: &str, signer: &str, sig: &str) -> bool {
+/// Verify an EIP-191 message with a compact signature and the expected Epix address.
+pub fn verify_personal_signature(payload: &str, signer: &str, sig: &str) -> bool {
     use base64::Engine as _;
     if sig.len() != 88 || !epix_crypt::is_canonical_recoverable_signature(sig) {
         return false;

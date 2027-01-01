@@ -3,7 +3,7 @@
 
 use super::{valid_address, valid_key, MAX_ENTRIES, MAX_VOTERS, MAX_VOTES};
 use crate::AppState;
-use epix_chain::{XidIdentitySnapshot, XidIdentityStatus};
+use crate::state::linked_signer::{canonical_xid, linked};
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,6 @@ const MAX_ENTRY_BYTES: usize = 32 * 1024;
 const LOOKUPS: usize = 8;
 const INVALID: &str = "Invalid signed directory record";
 const NOT_ACTIVE: &str = "This signer is not an active linked xID identity";
-const UNAVAILABLE: &str = "Cannot verify directory signers against the chain";
 const TOO_MANY: &str = "Directory verification limit exceeded";
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -39,15 +38,6 @@ enum Statement<'a> {
     Listing(&'a str),
 }
 
-fn canonical_xid(xid: &str) -> bool {
-    xid.strip_suffix(".epix").is_some_and(|name| {
-        name.len() <= 64
-            && AppState::valid_xid_label(name)
-            && !name.ends_with('-')
-            && epix_core::classify_label(name) == epix_core::LabelClass::Name
-    })
-}
-
 fn valid_vote(key: &str, reason: &str) -> bool {
     valid_key(key) && matches!(reason, "malware" | "abuse" | "scam" | "keep")
 }
@@ -72,36 +62,6 @@ fn payload(index: &str, xid: &str, auth: &str, statement: Statement<'_>) -> Resu
         _ => return Err(INVALID.into()),
     };
     Ok(message.to_string())
-}
-
-fn active(snapshot: &XidIdentitySnapshot, xid: &str, auth: &str) -> bool {
-    snapshot.canonical_name == xid
-        && snapshot.status_for(auth) == Some(XidIdentityStatus::Active)
-        && snapshot
-            .identities
-            .iter()
-            .filter(|i| i.auth_address == auth)
-            .all(|i| i.revoked_at == 0 && i.revoked_at_time == 0)
-}
-
-async fn linked(state: &AppState, xid: &str, signers: &BTreeSet<&str>) -> Result<bool, String> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(links) = crate::state::xid_test::lookup(xid) {
-        return Ok(signers.iter().all(|auth| {
-            links.iter().any(|link| {
-                link.address == *auth
-                    && link.active
-                    && link.revoked_at == 0
-                    && link.revoked_at_time == 0
-            })
-        }));
-    }
-    // A failed proof or RPC cannot be silently dropped from a vote denominator.
-    let snapshot = state
-        .xid_identity_snapshot(xid)
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-    Ok(snapshot.is_some_and(|s| signers.iter().all(|auth| active(&s, xid, auth))))
 }
 
 async fn sign_statement(

@@ -3,6 +3,7 @@
 //! This is the seam the plugin system extends - each command is a [`WsCommand`],
 //! and plugins register additional commands into the [`CommandRegistry`].
 
+mod creator;
 mod download_removal;
 #[cfg(any(unix, windows))]
 mod file_import;
@@ -653,7 +654,7 @@ impl CommandRegistry {
         {
             return Err(format!("{cmd} requires the local sidebar"));
         }
-        if crate::state::xite_signers::COMMANDS.contains(&cmd)
+        if (crate::state::xite_signers::COMMANDS.contains(&cmd) || creator::wrapper_only(cmd))
             && (restrict || !session.wrapper || !session.elevated(req_id) || session.xite.is_none())
         {
             return Err("Xite signers require local wrapper authority".into());
@@ -951,7 +952,7 @@ impl CommandRegistry {
             if inner_cmd == user_sync::COMMAND || public_file::COMMANDS.contains(&inner_cmd.as_str()) {
                 return Err("User directories cannot be synced through as".into());
             }
-            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) {
+            if crate::state::xite_signers::COMMANDS.contains(&inner_cmd.as_str()) || creator::wrapper_only(&inner_cmd) {
                 return Err("Xite signers cannot be accessed through as".into());
             }
             if AvatarCommand::is_cache_command(&inner_cmd) {
@@ -1151,6 +1152,9 @@ fn default_commands() -> Vec<Arc<dyn WsCommand>> {
         Arc::new(VrfMultiBlockBeacon),
         Arc::new(VrfDeriveRandom),
         Arc::new(VrfInvalidateCache),
+        Arc::new(creator::Command::Prepare),
+        Arc::new(creator::Command::Sign),
+        Arc::new(creator::Command::Verify),
         Arc::new(XidResolveName),
         Arc::new(EccPrivToPub),
         Arc::new(EccPubToAddr),
@@ -3399,6 +3403,7 @@ impl WsCommand for EcdsaSign {
                 // manifest signature in the same way.
                 if data.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
                     || data.starts_with(epix_content::signers::DOMAIN)
+                    || data.starts_with(creator::DOMAIN)
                     || is_xite_signer_list(data)
                 {
                     return Err("ecdsaSign: the identity key does not sign content.json \
@@ -3458,6 +3463,7 @@ impl WsCommand for SiteSignMessage {
         let message = arg_str(p, "message", 0).ok_or("siteSignMessage: message required")?;
         if message.starts_with(epix_content::signers::DOMAIN)
             || message.starts_with(epix_content::CONTENT_SIGN_DOMAIN)
+            || message.starts_with(creator::DOMAIN)
             || is_xite_signer_list(message)
             // A bare JSON manifest is also a valid root signature. Continue
             // accepting ordinary JSON challenges for ownership verification.

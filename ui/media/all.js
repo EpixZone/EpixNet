@@ -2697,6 +2697,8 @@ if (window.getComputedStyle(document.body).transform) {
         });
       } else if (cmd === "wrapperOpenWindow") {
         return this.actionOpenWindow(message.params);
+      } else if (cmd === "wrapperCreatorSign") {
+        return this.actionCreatorSign(message);
       } else if (cmd === "wrapperPermissionAdd") {
         return this.actionPermissionAdd(message);
       } else if (cmd === "permissionAdd") {
@@ -2726,6 +2728,7 @@ if (window.getComputedStyle(document.body).transform) {
         // forwarding it (the node refuses it from a page id regardless).
         return this.actionEvxRequest(message);
       } else if (cmd === "evxRevoke" || cmd === "evxSetLimits" || cmd === "evxCheckBuild" || cmd === "evxSetSourcePolicy" ||
+                 cmd === "creatorSign" || cmd === "creatorPrepare" ||
                  cmd === "siteSignHybrid" || cmd === "siteSignerList" || cmd === "siteSignerReview" || cmd === "siteSignerChange" || cmd === "siteSignerSign" ||
                  cmd === "siteSignerAddress" || cmd === "siteSignerPrepare" || cmd === "siteSignerComplete") {
         // Only the trusted wrapper can manage grants, change root signers
@@ -2773,6 +2776,229 @@ if (window.getComputedStyle(document.body).transform) {
           return this.log("Invalid inner message id");
         }
       }
+    };
+
+    // A page may nominate a revision, never the wallet, account, message
+    // bytes or signature method. Rebuild the request from scalar fields.
+    function creatorRequest(params) {
+      const {kind, xid, author} = params || {};
+      const {source, scope, id, revision} = params?.subject || {};
+      const valid = (value, pattern) => typeof value === "string" && pattern.test(value);
+      if (!pickerAddress(source) || !valid(scope, /^[a-z0-9][a-z0-9._-]{0,63}$/) ||
+          !valid(id, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/) || !valid(revision, /^[a-f0-9]{64}$/)) return null;
+      const subject = {source, scope, id, revision};
+      if (kind === "wallet") return {kind, subject};
+      if (kind !== "xid" || !valid(xid, /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.epix$/) ||
+          !pickerAddress(author) || author.length !== 43) return null;
+      return {kind, subject, xid, author};
+    }
+
+    const creatorChain = "epix_1916-1";
+    const creatorTimeout = 110000;
+    const creatorHex = bytes => "0x" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+
+    class CreatorSigning {
+      constructor(wrapper, request) {
+        this.wrapper = wrapper;
+        this.request = request;
+        this.generation = wrapper.inner_generation;
+        this.caller = wrapper.xite_info?.content?.address || wrapper.xite_info?.address;
+        this.origin = wrapper.expectedInnerOrigin();
+        this.nonce = window.wrapper_nonce;
+        this.socket = wrapper.ws.ws;
+        this.deadline = Date.now() + creatorTimeout;
+        this.stopped = new Promise(resolve => {
+          this.cancel = () => {
+            this.cancelled = true;
+            resolve();
+          };
+        });
+      }
+
+      // A provider may never settle, even after its UI disappears. Bound
+      // the entire request and invalidate its continuations before retrying.
+      async run() {
+        this.check();
+        const leave = () => {
+          this.left = true;
+          this.cancel();
+        };
+        const timer = window.setTimeout(this.cancel, creatorTimeout);
+        window.addEventListener("pagehide", leave);
+        this.socket.addEventListener("close", this.cancel);
+        try {
+          return await Promise.race([this.sign(), this.stopped]);
+        } finally {
+          window.clearTimeout(timer);
+          window.removeEventListener("pagehide", leave);
+          this.socket.removeEventListener("close", this.cancel);
+          this.prompt?.remove();
+        }
+      }
+
+      sameDocument() {
+        const frame = document.getElementById("inner-iframe");
+        return !this.left && frame && frame.contentWindow === this.wrapper.inner &&
+          this.generation === this.wrapper.inner_generation && this.nonce === window.wrapper_nonce &&
+          this.origin === this.wrapper.expectedInnerOrigin();
+      }
+
+      check() {
+        const {kind, xid, author} = this.request;
+        const site = this.wrapper.xite_info;
+        // Timers may be throttled while the wallet has focus.
+        if (this.cancelled || this.wrapper.creatorSigning !== this || Date.now() >= this.deadline ||
+            !this.sameDocument() || window.top !== window || window.ui_restrict ||
+            !this.origin || this.origin === "null" || this.origin === window.location.origin ||
+            !this.wrapper.ws.connected || this.socket?.readyState !== 1 || this.socket !== this.wrapper.ws.ws ||
+            !pickerAddress(this.caller) || (site?.content?.address || site?.address) !== this.caller ||
+            (kind === "xid" && (site.auth_address !== author || site.xid_directory !== xid))) {
+          throw new Error("Creator signing context changed");
+        }
+      }
+
+      async command(cmd, params) {
+        this.check();
+        const ws = this.wrapper.ws;
+        const id = ws.next_message_id;
+        let done;
+        try {
+          const response = new Promise(resolve => {
+            done = resolve;
+            ws.cmd(cmd, params, done);
+          });
+          return await Promise.race([response, this.stopped]);
+        } finally {
+          if (ws.waiting_cb?.[id] === done) delete ws.waiting_cb[id];
+        }
+      }
+
+      choice(title, options) {
+        this.check();
+        return new Promise(resolve => {
+          this.prompt = this.wrapper.displayChoice("creator-sign", title, [
+            {caption: "Cancel", value: "cancel", safe: true}, ...options
+          ], answer => {
+            this.prompt = null;
+            resolve(answer);
+          });
+        });
+      }
+
+      review() {
+        const {kind, subject, xid, author} = this.request;
+        // Only validated ASCII identifiers and addresses enter this prompt.
+        // File names and other page-supplied descriptions stay in the Xite.
+        const field = (label, value) => "<div>" + label + ": <bdi>" + value + "</bdi></div>\n";
+        const signer = kind === "xid" ? xid : "your wallet address";
+        return "<section class='creator-review'><b>Sign as creator?</b>" +
+          "<p>The Xite can show <strong>" + signer + "</strong> as the creator of this version. Signing sends no transaction.</p>" +
+          field("Source Xite", subject.source) +
+          (this.caller === subject.source ? "" : field("Requested by", this.caller)) +
+          "<details><summary>Details</summary>" +
+          field("Scope", subject.scope) + field("Item", subject.id) + field("Revision SHA-256", subject.revision) +
+          (kind === "xid" ? field("Linked key", author) : "") +
+          "</details></section>";
+      }
+
+      async sign() {
+        const {kind, xid, author} = this.request;
+        const consent = await this.choice(this.review(), [{caption: "Sign", value: "sign"}]);
+        if (consent !== "sign") return {error: "cancelled"};
+        this.check();
+        if (kind === "wallet") return this.signWallet();
+        const proof = await this.command("creatorSign", this.request);
+        if (proof?.v !== 2 || proof.kind !== kind || proof.xid !== xid || proof.author !== author ||
+            typeof proof.signature !== "string" || !proof.signature) throw new Error("Invalid creator proof");
+        return proof;
+      }
+
+      async selectWallet() {
+        const native = window.keplr;
+        const wallets = [];
+        if (native && ["enable", "getKey", "signEthereum"].every(key => typeof native[key] === "function")) {
+          wallets.push({name: "Epix Wallet / Keplr", native: true, provider: native});
+        }
+        const kit = typeof sidebarEpixKit === "function" && sidebarEpixKit();
+        const fallback = [{provider: window.ethereum}];
+        // A failed extension discovery must not hide a directly injected wallet.
+        const discovered = kit ? await kit.getWallets().catch(() => fallback) : fallback;
+        for (const {provider, name, rdns} of discovered) {
+          if (typeof provider?.request !== "function" || wallets.some(w => w.provider === provider)) continue;
+          const isEpix = provider.isEpixWallet || (kit && rdns === kit.EPIX_WALLET_RDNS);
+          if (wallets[0]?.native && provider === native.ethereum) continue;
+          wallets.push({name: isEpix ? "Epix Wallet" : name, provider});
+        }
+        if (wallets.length < 2) return wallets[0] || {};
+        const choices = wallets.map((w, i) => ({caption: w.name || "Web3 wallet", value: "wallet-" + i}));
+        const selected = await this.choice("Choose a wallet", choices);
+        return wallets[choices.findIndex(choice => choice.value === selected)];
+      }
+
+      async account({native, provider}, connect) {
+        this.check();
+        if (!native) {
+          const accounts = await provider.request({method: connect ? "eth_requestAccounts" : "eth_accounts"});
+          if (typeof accounts?.[0] !== "string") throw new Error("No account");
+          return {account: accounts[0].toLowerCase()};
+        }
+        if (connect) await provider.enable(creatorChain);
+        this.check();
+        const key = await provider.getKey(creatorChain);
+        return {account: creatorHex(key.address), identity: key.bech32Address};
+      }
+
+      async signWallet() {
+        const wallet = await this.selectWallet();
+        if (!wallet) return {error: "cancelled"};
+        if (!wallet.provider) return {error: "Open this Xite with Epix Wallet or a Web3 wallet."};
+        const {account, identity} = await this.account(wallet, true);
+        if (!/^0x[0-9a-f]{40}$/.test(account) || /^0x0+$/.test(account)) throw new Error("Invalid wallet address");
+        const {kind, subject} = this.request;
+        const prepared = await this.command("creatorPrepare", {kind, account, subject});
+        const payload = "EpixNet creator proof v2\nSource: " + subject.source + "\nScope: " + subject.scope +
+          "\nItem: " + subject.id + "\nRevision SHA-256: " + subject.revision + "\nWallet: " + account;
+        if (prepared?.account !== account || prepared.payload !== payload ||
+            !pickerAddress(prepared.identity) || prepared.identity.length !== 43 ||
+            (wallet.native && prepared.identity !== identity)) throw new Error("Unexpected wallet message");
+        const confirmAccount = async () => {
+          const active = await this.account(wallet, false);
+          this.check();
+          if (active.account !== account || active.identity !== identity) throw new Error("Wallet account changed");
+        };
+        await confirmAccount();
+        this.check();
+        const message = new TextEncoder().encode(payload);
+        const signature = wallet.native
+          ? creatorHex(await wallet.provider.signEthereum(creatorChain, identity, message, "message"))
+          : await wallet.provider.request({method: "personal_sign", params: [creatorHex(message), account]});
+        if (typeof signature !== "string" || !/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error("Invalid signature");
+        await confirmAccount();
+        const proof = {v: 2, kind, account, signature: signature.toLowerCase()};
+        if (await this.command("creatorVerify", {subject, proof}) !== true) throw new Error("Unverified proof");
+        return proof;
+      }
+    }
+
+    Wrapper.prototype.actionCreatorSign = async function (message) {
+      if (!Number.isSafeInteger(message.id) || message.id < 0 || message.id >= 1000000) return false;
+      const reply = result => this.sendInner({cmd: "response", to: message.id, result});
+      const request = creatorRequest(message.params);
+      if (!request || this.creatorSigning) return reply({error: "Invalid or pending creator request."});
+      const signing = this.creatorSigning = new CreatorSigning(this, request);
+      let result;
+      try {
+        result = await signing.run();
+        signing.check();
+      } catch (error) {
+        // Provider errors may carry private account details.
+        if (Date.now() >= signing.deadline) result = {error: "Signing timed out. Start again."};
+        else if (signing.cancelled || error?.code === 4001) result = {error: "cancelled"};
+        else result = {error: "Could not sign this revision. Check your selected identity or wallet."};
+      } finally {
+        this.creatorSigning = null;
+      }
+      if (signing.sameDocument()) return reply(result);
     };
 
     Wrapper.prototype.toRelativeQuery = function (query) {
@@ -4207,7 +4433,8 @@ if (window.getComputedStyle(document.body).transform) {
           safe.focus();
         }
       }
-      return $(".notification").scrollLeft(0);
+      $(".notification").scrollLeft(0);
+      return elem;
     };
 
     // A page's confirm and prompt each get their own toast, keyed by the
@@ -4830,6 +5057,7 @@ if (window.getComputedStyle(document.body).transform) {
     };
 
     Wrapper.prototype.onCloseWebsocket = function (e) {
+      this.creatorSigning?.cancel();
       var pending = this.pending_socket_close = {};
       this.modified_scan = null;
       this.modified_scan_due = 0;
@@ -5116,6 +5344,7 @@ if (window.getComputedStyle(document.body).transform) {
     // recovery was the old document's: released, so its late reply cannot
     // navigate the new one.
     Wrapper.prototype.newInnerDocument = function () {
+      this.creatorSigning?.cancel();
       if (this.releasePicker) this.releasePicker();
       this.pickerReady = null;
       this.inner_generation = (this.inner_generation || 0) + 1;
