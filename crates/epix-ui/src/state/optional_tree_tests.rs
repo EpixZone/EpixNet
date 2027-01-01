@@ -550,6 +550,21 @@ mod file_tree_transport {
         );
         state.set_edx_store(store.clone()).await.unwrap();
 
+        let empty = json!({"optional":"^[^/]+$", "files":{}, "files_optional":{}});
+        storage
+            .write(other, &serde_json::to_vec(&empty).unwrap())
+            .unwrap();
+        state
+            .sign_user_content(&address, other, Some(key.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .accepted_file_parent(&address, "docs/note.txt")
+                .as_deref(),
+            Some(other)
+        );
+
         let mut draft = json!({"optional":"^[^/]+$", "files":{}, "files_optional":{}});
         let remote = json!(Descriptor::of(b"remote"));
         for n in 0..4097 {
@@ -599,10 +614,6 @@ mod file_tree_transport {
             .is_none());
         // Signing a second, flat destination must not discard the first
         // folder's live Store claims or activate either draft prematurely.
-        let empty = json!({"optional":"^[^/]+$", "files":{}, "files_optional":{}});
-        storage
-            .write(other, &serde_json::to_vec(&empty).unwrap())
-            .unwrap();
         storage.write("docs/note.txt", b"third").unwrap();
         state
             .sign_user_content(&address, other, Some(key.clone()), None)

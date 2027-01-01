@@ -15,6 +15,14 @@ use std::collections::{BTreeSet, HashMap};
 
 const MISSING: &str = "Signed file listing unavailable or changed";
 
+/// The initial empty, signed directory is a valid upload destination
+/// before its first pin. Only defer directories whose bytes still need
+/// a new root signature. Use the same bootstrap rules as peer ingress.
+pub(super) fn pending_pin(root: &Value, path: &str, bytes: &[u8]) -> bool {
+    epix_content::file_tree::permitted(&root["includes"][path])
+        && epix_xite::optional_page::verify_pin(root, path, bytes).is_err()
+}
+
 fn lookup(
     storage: &XiteStorage,
     root: &Value,

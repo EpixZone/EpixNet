@@ -14807,7 +14807,7 @@ impl AppState {
         // Until the new root pins both, retain the previous authority and
         // Store claims. Replaced branches fail the previous digest check.
         let file_draft = before_promotion.is_some()
-            && epix_content::file_tree::permitted(&parent_content["includes"][inner_path]);
+            && file_tree::pending_pin(&parent_content, inner_path, bytes);
         let mut xid_names = parent_snapshot
             .children
             .iter()
@@ -31883,7 +31883,9 @@ impl AppState {
         .await?;
         // A whole-site scan while signing one optional directory would
         // evict every file in a sibling with an outstanding root pin.
-        let store_result = if epix_content::file_tree::permitted(&rules) {
+        let store_result = if live_contents.get("content.json").is_some_and(|root| {
+            file_tree::pending_pin(root, content_inner_path, &signed_bytes)
+        }) {
             Ok(None)
         } else {
             self.verify_current_store_xite_activated(address, &canonical, &storage).await
