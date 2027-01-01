@@ -1,39 +1,35 @@
-//! A sparse prefix tree. The signed optional-file map is the directory of
-//! leaves. A lookup goes straight to its leaf, even after multiple splits.
+//! Purchase-specific routing on the generic optional tree. Both namespaces
+//! fit in the signed child regardless of how many buyers or offers exist.
 use super::AppState;
-use epix_xite::XiteStorage;
-use serde::{Deserialize, Serialize};
+use epix_xite::{
+    optional_tree::{Descriptor, Directory, Layout, Page, Rows, Tree},
+    XiteStorage,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub(super) const PATTERN: &str = r"^pages/[og]-[0-9a-f]{1,64}\.json$";
+const DIR: &str = "data/purchases/";
 const BAD: &str = "The delivery page is missing, invalid or has changed";
-const MAX_ROWS: usize = 256;
-const MAX_BYTES: usize = 512 * 1024;
-type Rows = BTreeMap<String, Value>;
-type Files = BTreeMap<String, File>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Offer,
     Grant,
 }
-impl Kind {
+
+impl Layout for Kind {
     fn stem(self) -> &'static str {
         match self {
-            Self::Offer => "pages/o-",
-            Self::Grant => "pages/g-",
+            Self::Offer => "o",
+            Self::Grant => "g",
         }
     }
     fn route(self, key: &str) -> Result<String, String> {
         match self {
             Self::Offer => Ok(XiteStorage::hash_bytes(super::item_id(key)?.as_bytes())),
-            Self::Grant if key.len() == 64 && hex_prefix(key) => Ok(key.to_owned()),
-            _ => Err(BAD.into()),
+            Self::Grant => Ok(key.to_owned()),
         }
-    }
-    fn name(self, prefix: &str) -> String {
-        format!("{}{prefix}.json", self.stem())
     }
 }
 
@@ -41,137 +37,60 @@ pub(super) fn grant_id(sale: &str, key: &str) -> String {
     XiteStorage::hash_bytes(format!("{sale}/{key}").as_bytes())
 }
 
-fn hex_prefix(text: &str) -> bool {
-    (1..=64).contains(&text.len())
-        && text
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
-fn parse_path(path: &str) -> Result<(Kind, &str), String> {
-    let stem = path.strip_suffix(".json").ok_or(BAD)?;
-    for kind in [Kind::Offer, Kind::Grant] {
-        if let Some(prefix) = stem.strip_prefix(kind.stem()).filter(|s| hex_prefix(s)) {
-            return Ok((kind, prefix));
-        }
-    }
-    Err(BAD.into())
-}
-
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct File {
-    size: u64,
-    sha512: String,
-    b3: String,
-}
-impl File {
-    fn of(data: &[u8]) -> Self {
-        Self {
-            size: data.len() as u64,
-            sha512: XiteStorage::hash_bytes(data),
-            b3: epix_blob::ObjId::of(data).to_string(),
-        }
-    }
-    fn decode(&self, data: &[u8], kind: Kind, prefix: &str) -> Result<Rows, String> {
-        if data.len() > MAX_BYTES || *self != Self::of(data) {
-            return Err(BAD.into());
-        }
-        let rows: Rows = serde_json::from_slice(data).map_err(|_| BAD)?;
-        if rows.is_empty() || rows.len() > MAX_ROWS {
-            return Err(BAD.into());
-        }
-        for key in rows.keys() {
-            if !kind.route(key)?.starts_with(prefix) {
-                return Err(BAD.into());
-            }
-        }
-        Ok(rows)
-    }
-}
-
 #[derive(Default)]
-pub(super) struct Pages {
-    files: Files,
-    // Track only paths this transaction will remove or replace.
-    prior: BTreeMap<String, Option<String>>,
-    pub writes: BTreeMap<String, Vec<u8>>,
+pub(super) struct Pages(pub Tree);
+
+async fn load(app: &AppState, site: &str, name: String, d: Descriptor) -> Result<Vec<u8>, String> {
+    let path = format!("{DIR}{name}");
+    let storage = app.xite_storage(site).await.ok_or(BAD)?;
+    let read = || {
+        storage
+            .read_bounded(&path, d.size)
+            .map_err(|_| BAD.to_owned())
+    };
+    let local = read();
+    if local.as_ref().is_ok_and(|bytes| d.verify(bytes).is_ok()) {
+        return local;
+    }
+    if app.xite_owned(site).await
+        || !app.optional_fetch_allowed(site).await
+        || !app.file_need(site, &path).await?
+    {
+        return Err(BAD.into());
+    }
+    read()
 }
 
 impl Pages {
-    pub fn open(value: Option<&Value>) -> Result<Self, String> {
-        let Some(value) = value else {
-            return Ok(Self::default());
-        };
-        let files: Files = serde_json::from_value(value.clone()).map_err(|_| BAD)?;
-        let mut prior = "";
-        for (name, file) in &files {
-            parse_path(name)?;
-            if file.size == 0
-                || file.size > MAX_BYTES as u64
-                || file.sha512.len() != 64
-                || !hex_prefix(&file.sha512)
-            {
-                return Err(BAD.into());
+    pub fn open(value: Option<&Value>, legacy: Option<&Value>) -> Result<Self, String> {
+        let mut files = Directory::new();
+        let mut offers = Vec::new();
+        if let Some(value) = value {
+            for (name, file) in value.as_object().ok_or(BAD)? {
+                let page = Page::parse(name).ok_or(BAD)?;
+                match page.stem() {
+                    "o" => offers.push(page.prefix().to_owned()),
+                    "g" => (),
+                    _ => return Err(BAD.into()),
+                }
+                files.insert(name.clone(), Descriptor::parse(file)?);
             }
-            // '.' sorts before hex digits. Ancestors precede descendants.
-            if !prior.is_empty() && name.starts_with(prior) {
-                return Err(BAD.into());
-            }
-            prior = name.strip_suffix(".json").ok_or(BAD)?;
         }
-        Ok(Self {
-            files,
-            ..Self::default()
-        })
+        offers.sort_unstable();
+        if legacy.is_some_and(|doc| *doc != serde_json::json!({"version":2,"offers":offers})) {
+            return Err(BAD.into());
+        }
+        Ok(Self(Tree::open(files, legacy.is_some())?))
     }
-    pub fn descriptors(&self) -> Result<Value, String> {
-        serde_json::to_value(&self.files).map_err(|_| BAD.into())
-    }
-    pub fn offers(&self) -> Vec<&str> {
-        self.files
-            .keys()
-            .filter_map(|n| n.strip_prefix(Kind::Offer.stem())?.strip_suffix(".json"))
+
+    pub fn offers(&self) -> BTreeMap<&str, &Descriptor> {
+        self.0
+            .roots
+            .iter()
+            .filter_map(|(name, d)| {
+                Some((name.strip_prefix("pages/o-")?.strip_suffix(".json")?, d))
+            })
             .collect()
-    }
-    fn locate(&self, kind: Kind, key: &str) -> Result<String, String> {
-        let route = kind.route(key)?;
-        for depth in 1..=route.len() {
-            let prefix = &route[..depth];
-            let start = format!("{}{prefix}", kind.stem());
-            let next = self.files.range(start.clone()..).next();
-            if next.is_none_or(|(n, _)| !n.starts_with(&start) || n == &kind.name(prefix)) {
-                return Ok(prefix.to_owned());
-            }
-        }
-        Err(BAD.into())
-    }
-    async fn rows(
-        &self,
-        app: &AppState,
-        site: &str,
-        kind: Kind,
-        prefix: &str,
-    ) -> Result<Rows, String> {
-        let name = kind.name(prefix);
-        let Some(file) = self.files.get(&name) else {
-            return Ok(Rows::new());
-        };
-        if let Some(bytes) = self.writes.get(&name) {
-            return file.decode(bytes, kind, prefix);
-        }
-        let path = format!("data/purchases/{name}");
-        let storage = app.xite_storage(site).await.ok_or(BAD)?;
-        if storage.regular_file_size(&path).map_err(|_| BAD)?.is_none() {
-            if !app.optional_fetch_allowed(site).await || app.xite_owned(site).await {
-                return Err(BAD.into());
-            }
-            if !app.file_need(site, &path).await? {
-                return Err(BAD.into());
-            }
-        }
-        let bytes = storage.read_bounded(&path, file.size).map_err(|_| BAD)?;
-        file.decode(&bytes, kind, prefix)
     }
     pub async fn get(
         &self,
@@ -180,8 +99,11 @@ impl Pages {
         kind: Kind,
         key: &str,
     ) -> Result<Option<Value>, String> {
-        let prefix = self.locate(kind, key)?;
-        Ok(self.rows(app, site, kind, &prefix).await?.remove(key))
+        let mut branch = self
+            .0
+            .seek(kind, key, |name, d| load(app, site, name, d))
+            .await?;
+        Ok(branch.rows.remove(key))
     }
     pub async fn put(
         &mut self,
@@ -191,56 +113,18 @@ impl Pages {
         key: String,
         value: Value,
     ) -> Result<(), String> {
-        let prefix = self.locate(kind, &key)?;
-        let mut rows = self.rows(app, site, kind, &prefix).await?;
-        rows.insert(key, value);
-        self.replace(kind, &prefix, rows)
+        let mut branch = self
+            .0
+            .seek(kind, &key, |name, d| load(app, site, name, d))
+            .await?;
+        branch.rows.insert(key, value);
+        self.0.replace(kind, branch)
     }
-    // Split only the overflowing leaf. Untouched leaves keep their object IDs.
-    pub fn replace(&mut self, kind: Kind, prefix: &str, rows: Rows) -> Result<(), String> {
-        if !prefix.is_empty() {
-            let name = kind.name(prefix);
-            let old = self.files.remove(&name);
-            self.prior
-                .entry(name.clone())
-                .or_insert_with(|| old.map(|f| f.sha512));
-            self.writes.remove(&name);
-            if rows.len() <= MAX_ROWS {
-                let data = serde_json::to_vec(&rows).map_err(|_| BAD)?;
-                if data.len() <= MAX_BYTES {
-                    self.files.insert(name.clone(), File::of(&data));
-                    self.writes.insert(name, data);
-                    return Ok(());
-                }
-            }
-        }
-        let depth = prefix.len() + 1;
-        let mut children = BTreeMap::<String, Rows>::new();
-        for (key, value) in rows {
-            let route = kind.route(&key)?;
-            let child = route.get(..depth).ok_or(BAD)?;
-            children
-                .entry(child.to_owned())
-                .or_default()
-                .insert(key, value);
-        }
-        for (name, group) in children {
-            self.replace(kind, &name, group)?;
-        }
-        Ok(())
+    pub fn initialize(&mut self, kind: Kind, rows: Rows) -> Result<(), String> {
+        self.0.initialize(kind, rows)
     }
     pub fn unchanged(&self, storage: &XiteStorage) -> Result<(), String> {
-        for (name, prior) in &self.prior {
-            let path = format!("data/purchases/{name}");
-            let valid = match prior {
-                Some(hash) => storage.verify(&path, hash),
-                None => storage.regular_file_size(&path).map_err(|_| BAD)?.is_none(),
-            };
-            if !valid {
-                return Err(BAD.into());
-            }
-        }
-        Ok(())
+        self.0.unchanged(storage, DIR)
     }
 }
 

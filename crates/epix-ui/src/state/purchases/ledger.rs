@@ -39,6 +39,7 @@ pub(super) async fn root(app: &AppState, site: &str) -> Result<Value, String> {
     if manifest["address"] != site
         || rules["files_allowed"] != r"^ledger\.json$"
         || rules["includes_allowed"] != false
+        || rules.get("max_size_optional").is_some()
         || rules
             .get("files_allowed_optional")
             .is_some_and(|r| r != PATTERN)
@@ -77,19 +78,7 @@ impl Ledger {
         if signed["size"] != data.len() || signed["sha512"] != digest {
             return Err(CHANGED.into());
         }
-        let mut pages = Pages::open(doc.get("files_optional"))?;
-        if doc.get("optional").is_some_and(|v| v != PATTERN) {
-            return Err(CHANGED.into());
-        }
-        if serde_json::from_slice::<Value>(&data).map_err(|_| CHANGED)? != directory(&pages) {
-            if doc["files_optional"]
-                .as_object()
-                .is_some_and(|m| !m.is_empty())
-            {
-                return Err(CHANGED.into());
-            }
-            pages = import(&data, site)?;
-        }
+        let pages = read_pages(&doc, &data, site)?;
         Ok(Self {
             pages,
             original: Some(text),
@@ -210,7 +199,7 @@ impl Ledger {
         let modified = (now_secs().max(0) as u64).max(self.modified.checked_add(1).ok_or(INVALID)?);
         let mut child = json!({
             "address":site,"inner_path":CHILD,"modified":modified,
-            "optional":PATTERN,"files_optional":self.pages.descriptors()?,
+            "optional_tree":1,"optional":PATTERN,"files_optional":self.pages.0.roots,
             "files":{"ledger.json":{"size":data.len(),"sha512":XiteStorage::hash_bytes(&data),
             "b3":epix_blob::ObjId::of(&data).to_string()}}
         });
@@ -242,7 +231,7 @@ impl Ledger {
                 file: FILE,
                 child,
                 data: &data,
-                optional: &self.pages.writes,
+                optional: &self.pages.0.writes,
                 guard,
             },
             &verify,
@@ -269,8 +258,30 @@ async fn dispatch(
         .map_err(|_| CHANGED.to_string())
 }
 
+fn read_pages(doc: &Value, data: &[u8], site: &str) -> Result<Pages, String> {
+    if doc.get("optional").is_some_and(|v| v != PATTERN) {
+        return Err(CHANGED.into());
+    }
+    let listing: Value = serde_json::from_slice(data).map_err(|_| CHANGED)?;
+    let entries = doc.get("files_optional");
+    if doc.get("optional_tree").is_some() {
+        let pages = Pages::open(entries, None)?;
+        if doc["optional_tree"] != 1 || doc["optional"] != PATTERN || listing != directory(&pages) {
+            return Err(CHANGED.into());
+        }
+        return Ok(pages);
+    }
+    if listing["version"] == 2 {
+        return Pages::open(entries, Some(&listing));
+    }
+    if entries.is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
+        return Err(CHANGED.into());
+    }
+    import(data, site)
+}
+
 fn directory(pages: &Pages) -> Value {
-    json!({"version":2,"offers":pages.offers()})
+    json!({"version":3,"offers":pages.offers()})
 }
 
 // The first successful write commits all legacy deliveries and their exact
@@ -290,8 +301,8 @@ fn import(data: &[u8], site: &str) -> Result<Pages, String> {
         offers.insert(item, serde_json::to_value(listing).map_err(|_| INVALID)?);
     }
     let mut pages = Pages::default();
-    pages.replace(Kind::Offer, "", offers)?;
-    pages.replace(Kind::Grant, "", grants)?;
+    pages.initialize(Kind::Offer, offers)?;
+    pages.initialize(Kind::Grant, grants)?;
     Ok(pages)
 }
 

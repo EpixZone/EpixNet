@@ -64,3 +64,25 @@ fn signed_entries_cannot_stage_outside_their_child_or_replace_a_manifest() {
         );
     }
 }
+
+#[test]
+fn descendant_writes_require_a_complete_authenticated_path_in_the_same_commit() {
+    let top = "pages/g-a.json";
+    let leaf = br#"{"order":"reference"}"#.to_vec();
+    let parent =
+        serde_json::to_vec(&json!({"epix_index":1,"files_optional":{(PAGE):entry(&leaf)}}))
+            .unwrap();
+    let mut doc = child();
+    doc["optional_tree"] = json!(1);
+    doc["files_optional"] = json!({(top):entry(&parent)});
+    let mut writes = BTreeMap::from([(top.to_string(), parent), (PAGE.to_string(), leaf.clone())]);
+    assert_eq!(
+        stage_plan(CHILD, &doc, FILE, b"{}", &writes).unwrap().len(),
+        3
+    );
+    writes.insert(PAGE.to_string(), b"{}".to_vec());
+    assert!(stage_plan(CHILD, &doc, FILE, b"{}", &writes).is_err());
+    writes.insert(PAGE.to_string(), leaf);
+    writes.remove(top);
+    assert!(stage_plan(CHILD, &doc, FILE, b"{}", &writes).is_err());
+}

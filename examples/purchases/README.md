@@ -58,11 +58,11 @@ wildcard rule that delegates writes to users.
 }
 ```
 
-Initialize `data/purchases/ledger.json` to `{"version":2,"offers":[]}`.
+Initialize `data/purchases/ledger.json` to `{"version":3,"offers":{}}`.
 Use this empty child manifest to keep the pages optional.
 
 ```json
-{"files":{},"optional":"^pages/[og]-[0-9a-f]{1,64}\\.json$"}
+{"files":{},"optional_tree":1,"optional":"^pages/[og]-[0-9a-f]{1,64}\\.json$"}
 ```
 
 Sign the root first, then the child. On a cloneable Xite
@@ -160,8 +160,9 @@ deliveries are pending. The next job still checks those orders.
 ## How the delivery pages work
 
 The owner signs one dedicated child manifest. Its required `ledger.json`
-contains the format version and the occupied offer prefixes. The child
-pins the size, SHA-512 digest and BLAKE3 object ID of each optional page.
+contains the format version and at most 16 offer descriptors keyed by the
+first hex digit. The child pins at most 16 offer pages and 16 grant pages.
+Each descriptor binds the size, SHA-512 digest and BLAKE3 object ID.
 No order history is required to open a Xite.
 
 - Offer pages (`pages/o-<prefix>.json`) map item IDs to terms and the next
@@ -174,14 +175,16 @@ No order history is required to open a Xite.
 The file hash is the first 32 bytes of SHA-512 in lowercase hexadecimal.
 Each page holds at most 256 entries and 512 KiB. Prefixes start at one
 hex digit. When a page fills, the node splits just that page by the next
-digit. No page is an ancestor of another in the same directory of offers
-or grants. Readers select the matching prefix from the signed file map.
+digit. The old leaf becomes an index pointing to the new children.
+Each index can hold up to 16 hashes. See the [recursive page format](../../docs/optional-pages.md#recursive-indexes-for-json-collections)
+for signing, verification and on-demand reads.
 
-The node stages changed pages with the directory and order cursor in one
-manifest transaction. It refuses to sign over local edits. Previous
-single-file ledgers retain their cursors and grants on the next successful
-write. No contract upgrade or repeat payment is needed.
+The node stages changed pages with their ancestor indexes, directory and
+order cursor in one manifest transaction. It refuses to sign over local
+edits. Single-file and version 2 ledgers migrate on the next successful
+write. Existing encrypted records and cursors survive without new
+payments or a contract update. Install the new Xite code before using
+the version 3 directory for local management.
 
-The node applies no aggregate grant byte limit. The usual Xite storage
-policy and the protocol limit on a single signed manifest still apply.
-The manifest grows by one descriptor per occupied page.
+The node applies no aggregate delivery or index byte limit. Xite storage
+policy, per-message bounds and available disk space still apply.

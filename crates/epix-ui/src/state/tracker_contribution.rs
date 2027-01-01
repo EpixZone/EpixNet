@@ -90,6 +90,16 @@ pub(super) struct Contribution<'a> {
     pub guard: super::ManifestGuard,
 }
 
+fn verify_direct(entry: &Value, bytes: &[u8]) -> Result<(), String> {
+    if entry["size"].as_u64() != Some(bytes.len() as u64)
+        || entry["sha512"] != XiteStorage::hash_bytes(bytes)
+        || entry["b3"] != epix_blob::ObjId::of(bytes).to_string()
+    {
+        return Err("Contribution bytes differ from the signed file entry".into());
+    }
+    Ok(())
+}
+
 // Recovery binds locally staged bytes to their own digest. Also bind every
 // destination and its exact bytes to the signed section before staging.
 fn stage_plan<'a>(
@@ -121,12 +131,10 @@ fn stage_plan<'a>(
         {
             return Err("Invalid contribution file path".into());
         }
-        let entry = &child[section][relative];
-        if entry["size"].as_u64() != Some(bytes.len() as u64)
-            || entry["sha512"] != XiteStorage::hash_bytes(bytes)
-            || entry["b3"] != epix_blob::ObjId::of(bytes).to_string()
-        {
-            return Err("Contribution bytes differ from the signed file entry".into());
+        if section == "files_optional" && child["optional_tree"] == 1 {
+            epix_xite::optional_tree::verify_staged(child, optional, relative)?;
+        } else {
+            verify_direct(&child[section][relative], bytes)?;
         }
         plan.push((format!("{directory}{relative}"), bytes));
     }

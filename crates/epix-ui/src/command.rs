@@ -4159,7 +4159,14 @@ impl WsCommand for FileNeed {
                 return Ok(Value::from("ok"));
             }
         }
-        if let Some(max) = public_file::read_limit(p)? {
+        let limit = public_file::read_limit(p)?;
+        if let Some(result) = s.state.need_optional_tree_page(
+            &address, &inner_path, limit, s.state.dialog_conn(s.id),
+        ).await {
+            result?;
+            return Ok(Value::from("ok"));
+        }
+        if let Some(max) = limit {
             let (entry, _) = s.state.file_info_any(&address, &inner_path).await
                 .ok_or("File has no signed declaration")?;
             if u64::try_from(entry.size).map_or(true, |size| size > max) {

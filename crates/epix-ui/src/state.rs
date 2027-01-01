@@ -40,6 +40,7 @@ mod private_channels;
 mod sidebar_mutations;
 mod optional_requests;
 mod optional_pages;
+mod optional_tree;
 mod retirement;
 mod seeding;
 pub use optional_pages::is_optional_page;
@@ -2972,8 +2973,15 @@ fn verify_recovery_old_file(
     })?;
     let entry = ["files", "files_optional"]
         .into_iter()
-        .find_map(|section| old.get(section)?.get(relative))
-        .ok_or_else(|| format!("old manifest did not declare {}", file.inner_path))?;
+        .find_map(|section| old.get(section)?.get(relative));
+    if entry.is_none() && old["optional_tree"] == 1 {
+        // Indirect pages have no flat declaration. Recheck every restored
+        // ancestor from the old signed manifest through the final leaf.
+        return epix_xite::optional_tree::verify_path(&old, relative, |name, limit| {
+            storage.read_bounded(&format!("{prefix}{name}"), limit).map_err(|e| e.to_string())
+        });
+    }
+    let entry = entry.ok_or_else(|| format!("old manifest did not declare {}", file.inner_path))?;
     let sha512 = entry
         .get("sha512")
         .and_then(Value::as_str)
@@ -3058,6 +3066,10 @@ fn normalize_recovery_rollback(
             }
             rename_recovery_path(&file.final_path, &file.staged_path)?;
         }
+    }
+    // The reverse rename order can restore a leaf before its parent index.
+    // Wait for the whole old branch before verifying any descendant.
+    for file in &plan.files {
         if file.had_final && recovery_path_exists(&file.final_path)? {
             verify_recovery_old_file(storage, plan, file)?;
         }
@@ -10404,7 +10416,7 @@ impl AppState {
         }
     }
 
-    /// Read one accepted signed manifest or merge file while retaining its
+    /// Read one accepted signed manifest, tree page or merge file while retaining its
     /// activation, exact governing-manifest, tree, and merge authority through
     /// the bounded regular-file read.
     pub async fn edx_read_verified_signed(
@@ -10422,6 +10434,9 @@ impl AppState {
             return None;
         }
         if !is_manifest {
+            if let Some(tree) = self.optional_tree_request(address, inner_path).await {
+                return tree.serve(self, max_bytes).await;
+            }
             return self
                 .read_verified_merge_file_bounded(address, inner_path, max_bytes)
                 .await
@@ -10431,35 +10446,37 @@ impl AppState {
             .verified_signed_manifest_authority(address, inner_path)
             .await
             .ok()?;
+        self.with_live_signed_manifest(address, &authority, |content, _| {
+            let bytes = read_regular_xite_file_bounded(
+                &authority.storage, inner_path, max_bytes,
+            ).ok()?;
+            (serde_json::from_slice::<Value>(&bytes).ok()? == *content).then_some(bytes)
+        }).await
+    }
+
+    /// Hold the exact accepted authority through the last read or cache write.
+    /// In particular, a network fetch never retains these locks across a dial.
+    async fn with_live_signed_manifest<T>(
+        &self,
+        address: &str,
+        authority: &VerifiedSignedManifestAuthority,
+        access: impl FnOnce(&Value, &ManagedXite) -> Option<T>,
+    ) -> Option<T> {
         let _activation = self.xite_activation_gate.clone().read_owned().await;
         let _manifest = self
             .acquire_manifest_mutex(&authority.canonical, &authority.governing)
             .await
             .ok()?;
-        let current_matches = {
-            let xites = self.xites.read().await;
-            xites.get(address).is_some_and(|xite| {
-                canonical_address(xite.content.as_ref(), address) == authority.canonical
-                    && xite.storage.root() == authority.storage.root()
-            })
-        };
-        if !current_matches {
+        let _tree = self.tree_mutation_lock(&authority.canonical).lock_owned().await;
+        let content = self.verify_signed_manifest_authority_locked(authority).ok()?;
+        let xites = self.xites.read().await;
+        let entry = xites.get(address)?;
+        if canonical_address(entry.content.as_ref(), address) != authority.canonical
+            || entry.storage.root() != authority.storage.root()
+        {
             return None;
         }
-        let _tree = self
-            .tree_mutation_lock(&authority.canonical)
-            .lock_owned()
-            .await;
-        let content = self
-            .verify_signed_manifest_authority_locked(&authority)
-            .ok()?;
-        let bytes = read_regular_xite_file_bounded(
-            &authority.storage,
-            inner_path,
-            max_bytes,
-        )
-        .ok()?;
-        (serde_json::from_slice::<Value>(&bytes).ok()? == content).then_some(bytes)
+        access(&content, entry)
     }
 
     /// Our optional-file hashfield bytes for a xite (`getHashfield` reply).
@@ -18539,6 +18556,9 @@ impl AppState {
     /// so the fetch runs at the tight deadline. Background work uses
     /// [`Self::file_need_background`].
     pub async fn file_need(&self, address: &str, inner_path: &str) -> Result<bool, String> {
+        if let Some(tree) = self.optional_tree_request(address, inner_path).await {
+            return tree.fetch(self, None).await;
+        }
         self.file_need_at(address, inner_path, false, None, None).await
     }
 
@@ -39162,6 +39182,7 @@ mod tests {
     include!("state/merger_cache_tests.rs");
     include!("state/child_promotion_tests.rs");
     include!("state/optional_page_tests.rs");
+    include!("state/optional_tree_tests.rs");
     include!("state/startup_seeding_tests.rs");
     #[cfg(any(unix, windows))]
     include!("state/tests/publish_receipt.rs");
@@ -41639,10 +41660,12 @@ mod tests {
         .unwrap();
         let stage_storage = XiteStorage::new(transaction.lease.stage_root.clone());
         for (inner_path, bytes) in staged_files {
-            let staged_inner = transaction
-                .lease
-                .register_staged(storage, inner_path, None)
-                .unwrap();
+            let staged_inner = if transaction.lease.content["optional_tree"] == 1 {
+                transaction.lease.register_staged_bytes(storage, inner_path, bytes)
+            } else {
+                transaction.lease.register_staged(storage, inner_path, None)
+            }
+            .unwrap();
             stage_storage.write(&staged_inner, bytes).unwrap();
         }
         let mut promotion =
