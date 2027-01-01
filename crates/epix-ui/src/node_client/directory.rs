@@ -29,7 +29,7 @@ pub async fn export_directory(
     let parent = output
         .parent()
         .ok_or_else(|| refused("Choose a new folder for the export"))?;
-    match fs::symlink_metadata(&output) {
+    match tokio::fs::symlink_metadata(&output).await {
         Ok(_) => {
             return Err(refused(format!(
                 "{} already exists. Choose a new folder",
